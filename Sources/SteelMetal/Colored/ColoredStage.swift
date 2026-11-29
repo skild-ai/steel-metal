@@ -285,7 +285,7 @@ public struct ColoredShaders {
         options.preprocessorMacros?["MESH_WORK_PASS"] = "\(stage.meshWorkPass)" as NSString
         options.preprocessorMacros?["BUILD_MANIFOLDS"] = (stage == .buildManifolds || stage == .buildManifoldsWide ? "1u" : "0u") as NSString
         options.preprocessorMacros?["WIDE_MANIFOLDS"] = (stage == .buildManifoldsWide ? "1u" : "0u") as NSString
-        options.preprocessorMacros?["NPC_SIMD_SUPPORT"] = (stage == .buildManifoldsWide ? "1" : "0") as NSString
+        options.preprocessorMacros?["NPC_SIMD"] = (stage == .buildManifoldsWide ? "1" : "0") as NSString
         let library: MTLLibrary
         do {
             library = try device.makeLibrary(source: source(of: stage), options: options)

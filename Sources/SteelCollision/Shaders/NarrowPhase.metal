@@ -84,7 +84,17 @@ inline void npWriteManifold(device ContactManifold& m,
 struct MeshSDFCollider;
 #endif
 
-template <bool CONVEX_PASS, bool SDF_PASS = false>
+#ifndef NPC_SKIP_LARGE
+#define NPC_SKIP_LARGE 0
+#endif
+
+// A convex pair whose hull exceeds NPC_COOPERATIVE_VERTICES runs as one SIMD group.
+inline bool npLargeConvexPair(thread const NPPair& p, device const uint2* ranges) {
+    return (p.stA == SHAPE_HULL && ranges[p.ia].y > NPC_COOPERATIVE_VERTICES)
+        || (p.stB == SHAPE_HULL && ranges[p.ib].y > NPC_COOPERATIVE_VERTICES);
+}
+
+template <bool CONVEX_PASS, bool SDF_PASS = false, bool COOP = false>
 inline void npCollidePass(device const float4* posLin,
                           device const float4* posAng,
                           device const float4* velLin,
@@ -115,7 +125,8 @@ inline void npCollidePass(device const float4* posLin,
                           device const float4* samples = nullptr,
                           uint lane = 0u, uint width = 1u, threadgroup atomic_uint* edgeBins = nullptr,
                           threadgroup MeshContactRow* meshRows = nullptr,
-                          device ManifoldOverflowRow* overflow = nullptr) {
+                          device ManifoldOverflowRow* overflow = nullptr,
+                          device uint* largePairs = nullptr) {
     uint numPairs = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
     if (gid >= numPairs)
         return;
@@ -131,6 +142,11 @@ inline void npCollidePass(device const float4* posLin,
     // Reject the other pass's pairs before loading poses.
     if (SDF_PASS != sdfPair || (!SDF_PASS && CONVEX_PASS != hullPair))
         return;
+    // Large convex pairs belong to the cooperative pass when the scene has one.
+    if (CONVEX_PASS && !SDF_PASS && !COOP && NPC_SKIP_LARGE && npLargeConvexPair(p, colliderHullRange)) {
+        largePairs[atomic_fetch_add_explicit(&counters[CTR_LARGE_PAIRS], 1u, memory_order_relaxed)] = gid;
+        return;
+    }
 
     p.ba = colliderOwner[p.ia];
     p.bb = colliderOwner[p.ib];
@@ -185,7 +201,9 @@ inline void npCollidePass(device const float4* posLin,
     {
         const NPCollisionHullTables hulls{colliderHullRange, convexHullVertices, colliderConvexAssetID,
                                          convexHulls, convexFaces, convexFaceVertexIndices, convexEdges};
-        npQueryOrdinaryPair<CONVEX_PASS>(p, pairParams, hulls, counters, convexQueryPoison, primitive);
+        // In a cooperative pass every lane evaluates the query; lane 0 alone records statistics.
+        npQueryOrdinaryPair<CONVEX_PASS>(p, pairParams, hulls, COOP && lane != 0u ? nullptr : counters,
+                                         COOP && lane != 0u ? nullptr : convexQueryPoison, primitive);
         if (p.stA == SHAPE_BOX && p.stB == SHAPE_BOX) roundA = roundB = false;
     }
 #if NP_ENABLE_MESH_SDF
@@ -226,6 +244,8 @@ inline void npCollidePass(device const float4* posLin,
         found.count = kept;
     }
 #endif
+    if (COOP && lane != 0u)
+        return;
     // Only a pair with contacts takes a manifold from the pool. The pool's order is whichever
     // thread came first; the export walks the candidates in their own order.
     if (found.count == 0) {
@@ -267,16 +287,47 @@ inline void npCollidePass(device const float4* posLin,
         device const uint* convexFaceVertexIndices [[buffer(19)]],                                                     \
         device const ConvexEdgeGPU* convexEdges [[buffer(20)]], device atomic_uint* convexQueryPoison [[buffer(21)]],  \
         device uint* manifoldOfPair [[buffer(22)]], constant uint& manifoldCapacity [[buffer(23)]],                    \
-        uint gid [[thread_position_in_grid]]) {                                                                        \
+        device uint* largePairs [[buffer(28)]], uint gid [[thread_position_in_grid]]) {                                \
         npCollidePass<CONVEX>(posLin, posAng, velLin, velAng, pairs, counters, manifolds, P, colliderOwner, shapeType, \
                               shape, colliderLocalPosition, colliderLocalRotation, colliderFriction,                   \
                               colliderHullRange, convexHullVertices, colliderConvexAssetID, convexHulls, convexFaces,  \
                               convexFaceVertexIndices, convexEdges, convexQueryPoison, manifoldOfPair,                 \
-                              manifoldCapacity, gid);                                                                  \
+                              manifoldCapacity, gid, nullptr, nullptr, nullptr, 0u, 1u, nullptr, nullptr, nullptr,     \
+                              largePairs);                                                                             \
     }
 
 NARROWPHASE_KERNEL(np_collide_analytic, false)
 NARROWPHASE_KERNEL(np_collide_convex, true)
+
+#if NPC_COOPERATIVE_PASS
+// The convex pass queues large pairs; each SIMD group takes one at a time, all lanes cooperating.
+kernel void np_collide_convex_wide(
+    device const float4* posLin [[buffer(0)]], device const float4* posAng [[buffer(1)]],
+    device const float4* velLin [[buffer(2)]], device const float4* velAng [[buffer(3)]],
+    device const uint2* pairs [[buffer(4)]], device atomic_uint* counters [[buffer(5)]],
+    device ContactManifold* manifolds [[buffer(6)]], constant CollisionParams& P [[buffer(7)]],
+    device const uint* colliderOwner [[buffer(8)]], device const uint* shapeType [[buffer(9)]],
+    device const float4* shape [[buffer(10)]], device const float4* colliderLocalPosition [[buffer(11)]],
+    device const float4* colliderLocalRotation [[buffer(12)]],
+    device const float4* colliderFriction [[buffer(13)]], device const uint2* colliderHullRange [[buffer(14)]],
+    device const float4* convexHullVertices [[buffer(15)]], device const uint* colliderConvexAssetID [[buffer(16)]],
+    device const ConvexHullGPU* convexHulls [[buffer(17)]], device const ConvexFaceGPU* convexFaces [[buffer(18)]],
+    device const uint* convexFaceVertexIndices [[buffer(19)]], device const ConvexEdgeGPU* convexEdges [[buffer(20)]],
+    device atomic_uint* convexQueryPoison [[buffer(21)]], device uint* manifoldOfPair [[buffer(22)]],
+    constant uint& manifoldCapacity [[buffer(23)]], device uint* largePairs [[buffer(28)]],
+    uint gid [[thread_position_in_grid]], uint grid [[threads_per_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint width [[threads_per_simdgroup]]) {
+    const uint queued = atomic_load_explicit(&counters[CTR_LARGE_PAIRS], memory_order_relaxed);
+    for (uint k = gid / width; k < queued; k += grid / width) {
+        npCollidePass<true, false, true>(posLin, posAng, velLin, velAng, pairs, counters, manifolds, P, colliderOwner,
+                                         shapeType, shape, colliderLocalPosition, colliderLocalRotation,
+                                         colliderFriction, colliderHullRange, convexHullVertices, colliderConvexAssetID,
+                                         convexHulls, convexFaces, convexFaceVertexIndices, convexEdges,
+                                         convexQueryPoison, manifoldOfPair, manifoldCapacity, largePairs[k], nullptr,
+                                         nullptr, nullptr, lane, width);
+    }
+}
+#endif
 
 #if NP_ENABLE_MESH_SDF
 kernel void np_collide_mesh_sdf(

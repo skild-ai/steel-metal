@@ -242,6 +242,8 @@ struct NPCResult {
 #define NPC_FEATURE_SMOOTH 0xF0000000u
 #define NPC_MPR_ITERATIONS 30
 #define NPC_GJK_ITERATIONS 30
+// A convex pair with a hull above this many vertices runs as one SIMD group.
+#define NPC_COOPERATIVE_VERTICES 32u
 // Per-thread polygon clipping workspace; the host raises it for hulls with
 // faces of more than 16 vertices (ConvexHullGPU.clipWorkspaceVertices).
 #ifndef NPC_MAX_FACE_VERTICES
@@ -267,7 +269,8 @@ struct NPCResult {
 #define CTR_CONVEX_BOUNDS_SEPARATED 13
 #define CTR_MANIFOLDS 14 // manifolds taken from the pool (pairs with contacts)
 #define CTR_OVERFLOW_ROWS 15 // reserved rows beyond inline anchors
-#define CTR_TOTAL 16
+#define CTR_LARGE_PAIRS 16 // large convex pairs queued for the SIMD-group pass
+#define CTR_TOTAL 17
 
 // A candidate pair's manifold is a place in the pool, or one of these: the pair has no contacts,
 // or it has some and the pool was full (the export header then reports more pairs than it holds).

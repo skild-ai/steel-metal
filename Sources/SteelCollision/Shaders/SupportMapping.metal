@@ -1,6 +1,3 @@
-#ifndef NPC_SIMD_SUPPORT
-#define NPC_SIMD_SUPPORT 0
-#endif
 // SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -22,6 +19,41 @@ using namespace metal;
 // hull. Primitive-only pairs keep their specialized paths
 // (40_pair_contacts.metal). Torus is non-convex and is rejected when the
 // producer is built.
+#ifndef NPC_SIMD
+#define NPC_SIMD 0
+#endif
+
+// Cooperative convex queries. With NPC_SIMD a whole SIMD group evaluates one
+// pair: scalar state is identical on every lane, and per-vertex, per-face and
+// per-edge loops stride over the lanes before a deterministic reduction.
+// Without it these helpers are the identity and the loops run on one thread.
+#if NPC_SIMD
+inline uint npcLane() { return simd_prefix_exclusive_sum(1u); }
+inline uint npcLanes() { return simd_sum(1u); }
+inline bool npcAny(bool value) { return simd_any(value); }
+inline float npcMax(float value) { return simd_max(value); }
+inline uint npcMinU(uint value) { return simd_min(value); }
+inline uint npcSumU(uint value) { return simd_sum(value); }
+inline ulong npcBallot(bool value) { return ulong(simd_vote::vote_t(simd_ballot(value))); }
+// One lane's value on every lane: the other lanes contribute the reduction's identity.
+inline float3 npcFrom(float3 value, uint lane) {
+    const bool mine = npcLane() == lane;
+    return float3(simd_max(mine ? value.x : -FLT_MAX), simd_max(mine ? value.y : -FLT_MAX),
+                  simd_max(mine ? value.z : -FLT_MAX));
+}
+inline uint npcFromU(uint value, uint lane) { return simd_min(npcLane() == lane ? value : UINT_MAX); }
+#else
+inline uint npcLane() { return 0u; }
+inline uint npcLanes() { return 1u; }
+inline bool npcAny(bool value) { return value; }
+inline float npcMax(float value) { return value; }
+inline uint npcMinU(uint value) { return value; }
+inline uint npcSumU(uint value) { return value; }
+inline ulong npcBallot(bool value) { return value ? 1ul : 0ul; }
+inline float3 npcFrom(float3 value, uint) { return value; }
+inline uint npcFromU(uint value, uint) { return value; }
+#endif
+
 inline float3 npcSafeNormalize(float3 v, float3 fallback) {
     float l2 = dot(v, v);
     if (!finite_bits(l2) || l2 <= 1.0e-20f)
@@ -47,11 +79,12 @@ inline float3 npcCurvedSupport(uint kind, float3 s, float3 d) {
     return float3(radius * radial, z);
 }
 
-inline NPCShapePoint npcShapeSupport(thread const NPCShape& s,
-                                     float3 worldDirection,
-                                     device const uint2* colliderHullRange,
-                                     device const float4* convexHullVertices,
-                                     bool centeredBoxTies) {
+inline NPCShapePoint npcShapeSupportImpl(thread const NPCShape& s,
+                                         float3 worldDirection,
+                                         device const uint2* colliderHullRange,
+                                         device const float4* convexHullVertices,
+                                         bool centeredBoxTies,
+                                         bool lanes) {
     NPCShapePoint result;
     float3 direction = finite3(worldDirection) ? worldDirection : float3(1, 0, 0);
     result.feature = 0u;
@@ -69,14 +102,10 @@ inline NPCShapePoint npcShapeSupport(thread const NPCShape& s,
         uint best = 0u;
         // Full scan is Newton's deterministic correctness path. Canonical
         // vertex order plus the strict comparison gives stable tie-breaking.
-#if NPC_SIMD_SUPPORT
-        // A whole SIMD group evaluates the same query: split the scan across
-        // its lanes, then keep the largest product at the lowest index.
-        const uint lane = simd_prefix_exclusive_sum(1u), width = simd_sum(1u);
+        // In a cooperative query the scan splits across the lanes and keeps
+        // the largest product at the lowest index, as the serial scan does.
+        const uint lane = lanes ? npcLane() : 0u, width = lanes ? npcLanes() : 1u;
         for (uint i = lane; i < range.y; i += width) {
-#else
-        for (uint i = 0u; i < range.y; i++) {
-#endif
             float3 v = convexHullVertices[range.x + i].xyz;
             float d = dot(v, localDirection);
             if (d > bestDot) {
@@ -84,10 +113,10 @@ inline NPCShapePoint npcShapeSupport(thread const NPCShape& s,
                 best = i;
             }
         }
-#if NPC_SIMD_SUPPORT
-        const float top = simd_max(bestDot);
-        best = simd_min(bestDot == top ? best : UINT_MAX);
-#endif
+        if (lanes) {
+            const float top = npcMax(bestDot);
+            best = npcMinU(bestDot == top ? best : UINT_MAX);
+        }
         result.point = s.center + q_rotate(s.rotation, convexHullVertices[range.x + best].xyz);
         result.feature = (4u << 28) | (best & 0x0FFFFFFFu);
         return result;
@@ -138,11 +167,23 @@ inline NPCShapePoint npcShapeSupport(thread const NPCShape& s,
     return result;
 }
 
+// Uniform callers: cooperative under NPC_SIMD.
+inline NPCShapePoint npcShapeSupport(thread const NPCShape& s, float3 worldDirection,
+                                     device const uint2* colliderHullRange, device const float4* convexHullVertices,
+                                     bool centeredBoxTies) {
+    return npcShapeSupportImpl(s, worldDirection, colliderHullRange, convexHullVertices, centeredBoxTies, true);
+}
 inline NPCShapePoint npcShapeSupport(thread const NPCShape& s,
                                      float3 worldDirection,
                                      device const uint2* colliderHullRange,
                                      device const float4* convexHullVertices) {
-    return npcShapeSupport(s, worldDirection, colliderHullRange, convexHullVertices, false);
+    return npcShapeSupportImpl(s, worldDirection, colliderHullRange, convexHullVertices, false, true);
+}
+// Callers inside a lane-strided loop: always one thread's scan.
+inline NPCShapePoint npcShapeSupportSerial(thread const NPCShape& s, float3 worldDirection,
+                                           device const uint2* colliderHullRange,
+                                           device const float4* convexHullVertices) {
+    return npcShapeSupportImpl(s, worldDirection, colliderHullRange, convexHullVertices, false, false);
 }
 
 // Every generic convex query is solved in shape A's local frame, so all

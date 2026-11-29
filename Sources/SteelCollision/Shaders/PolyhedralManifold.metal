@@ -219,8 +219,9 @@ inline NPCPolyFace npcBestPolyFace(thread const NPCShape& shape,
     NPCPolyFace best;
     best.valid = false;
     alignment = -FLT_MAX;
+    uint bestIndex = UINT_MAX;
     uint count = npcPolyFaceCount(shape, colliderConvexAssetID, convexHulls);
-    for (uint index = 0u; index < count; index++) {
+    for (uint index = npcLane(); index < count; index += npcLanes()) {
         NPCPolyFace face = npcPolyFace(shape, index, colliderConvexAssetID, convexHulls, convexFaces);
         if (!face.valid)
             continue;
@@ -229,8 +230,23 @@ inline NPCPolyFace npcBestPolyFace(thread const NPCShape& shape,
             || (fabs(value - alignment) <= 1.0e-7f && face.localIndex < best.localIndex)) {
             best = face;
             alignment = value;
+            bestIndex = index;
         }
     }
+#if NPC_SIMD
+    // The best alignment wins; within its tolerance the lowest local index.
+    const float top = npcMax(best.valid ? alignment : -FLT_MAX);
+    const uint key = best.valid && alignment >= top - 1.0e-7f ? best.localIndex : UINT_MAX;
+    const uint localWinner = npcMinU(key);
+    if (localWinner == UINT_MAX) {
+        best.valid = false;
+        alignment = -FLT_MAX;
+        return best;
+    }
+    bestIndex = npcMinU(key == localWinner ? bestIndex : UINT_MAX);
+    best = npcPolyFace(shape, bestIndex, colliderConvexAssetID, convexHulls, convexFaces);
+    alignment = dot(best.normal, direction);
+#endif
     return best;
 }
 
@@ -466,26 +482,35 @@ inline bool npcBestEdgeContact(thread const NPCShape& a,
     EdgeIndex supportingB[NPC_MAX_POLY_EDGES];
     uint supportingCountA = 0u;
     uint supportingCountB = 0u;
-    for (uint indexA = 0u; indexA < countA; indexA++) {
-        NPCPolyEdge edgeA = npcPolyEdge(a, indexA, colliderConvexAssetID, convexHulls, convexEdges, convexHullVertices);
-        if (!edgeA.valid)
-            continue;
-        float deficitA = max(fabs(supportA - dot(edgeA.a, normalAtoB)), fabs(supportA - dot(edgeA.b, normalAtoB)));
-        if (deficitA <= supportTolerance) {
+    // Lanes test the edges; every lane then appends the supporting ones in
+    // index order, so all lanes hold the same compacted lists.
+    const uint lanes = npcLanes(), lane = npcLane();
+    for (uint base = 0u; base < countA; base += lanes) {
+        const uint indexA = base + lane;
+        bool supporting = false;
+        if (indexA < countA) {
+            NPCPolyEdge edgeA = npcPolyEdge(a, indexA, colliderConvexAssetID, convexHulls, convexEdges, convexHullVertices);
+            supporting = edgeA.valid && max(fabs(supportA - dot(edgeA.a, normalAtoB)),
+                                            fabs(supportA - dot(edgeA.b, normalAtoB))) <= supportTolerance;
+        }
+        for (ulong mask = npcBallot(supporting); mask != 0ul; mask &= mask - 1ul) {
             if (supportingCountA == NPC_MAX_POLY_EDGES)
                 return false;
-            supportingA[supportingCountA++] = EdgeIndex(indexA);
+            supportingA[supportingCountA++] = EdgeIndex(base + uint(ctz(mask)));
         }
     }
-    for (uint indexB = 0u; indexB < countB; indexB++) {
-        NPCPolyEdge edgeB = npcPolyEdge(b, indexB, colliderConvexAssetID, convexHulls, convexEdges, convexHullVertices);
-        if (!edgeB.valid)
-            continue;
-        float deficitB = max(fabs(dot(edgeB.a, normalAtoB) - supportB), fabs(dot(edgeB.b, normalAtoB) - supportB));
-        if (deficitB <= supportTolerance) {
+    for (uint base = 0u; base < countB; base += lanes) {
+        const uint indexB = base + lane;
+        bool supporting = false;
+        if (indexB < countB) {
+            NPCPolyEdge edgeB = npcPolyEdge(b, indexB, colliderConvexAssetID, convexHulls, convexEdges, convexHullVertices);
+            supporting = edgeB.valid && max(fabs(dot(edgeB.a, normalAtoB) - supportB),
+                                            fabs(dot(edgeB.b, normalAtoB) - supportB)) <= supportTolerance;
+        }
+        for (ulong mask = npcBallot(supporting); mask != 0ul; mask &= mask - 1ul) {
             if (supportingCountB == NPC_MAX_POLY_EDGES)
                 return false;
-            supportingB[supportingCountB++] = EdgeIndex(indexB);
+            supportingB[supportingCountB++] = EdgeIndex(base + uint(ctz(mask)));
         }
     }
     uint supportingPairCount = supportingCountA * supportingCountB;
@@ -493,12 +518,13 @@ inline bool npcBestEdgeContact(thread const NPCShape& a,
         return false;
     edgePairTests += supportingPairCount;
 
-    for (uint candidateA = 0u; candidateA < supportingCountA; candidateA++) {
+    for (uint pair = lane; pair < supportingPairCount; pair += lanes) {
+        const uint candidateA = pair / supportingCountB, candidateB = pair % supportingCountB;
         uint indexA = uint(supportingA[candidateA]);
         NPCPolyEdge edgeA = npcPolyEdge(a, indexA, colliderConvexAssetID, convexHulls, convexEdges, convexHullVertices);
         float deficitA = max(fabs(supportA - dot(edgeA.a, normalAtoB)), fabs(supportA - dot(edgeA.b, normalAtoB)));
         float3 directionA = normalize(edgeA.b - edgeA.a);
-        for (uint candidateB = 0u; candidateB < supportingCountB; candidateB++) {
+        {
             uint indexB = uint(supportingB[candidateB]);
             NPCPolyEdge edgeB =
                 npcPolyEdge(b, indexB, colliderConvexAssetID, convexHulls, convexEdges, convexHullVertices);
@@ -522,6 +548,21 @@ inline bool npcBestEdgeContact(thread const NPCShape& a,
             }
         }
     }
+#if NPC_SIMD
+    // The best score wins; within its tolerance the lowest (edge A, edge B).
+    const float top = npcMax(found ? bestScore : -FLT_MAX);
+    const uint key = found && bestScore >= top - 1.0e-7f ? (bestA << 16) | (bestB & 0xFFFFu) : UINT_MAX;
+    const uint winner = npcMinU(key);
+    found = winner != UINT_MAX;
+    if (found) {
+        bestA = winner >> 16;
+        bestB = winner & 0xFFFFu;
+        chosenA = npcPolyEdge(a, bestA, colliderConvexAssetID, convexHulls, convexEdges, convexHullVertices);
+        chosenB = npcPolyEdge(b, bestB, colliderConvexAssetID, convexHulls, convexEdges, convexHullVertices);
+        const float3 axis = cross(normalize(chosenA.b - chosenA.a), normalize(chosenB.b - chosenB.a));
+        alignment = fabs(dot(axis * rsqrt(max(dot(axis, axis), 1.0e-30f)), normalAtoB));
+    }
+#endif
     if (!found)
         return false;
     npClosestSegSeg(chosenA.a, chosenA.b, chosenB.a, chosenB.b, contact.pointA, contact.pointB);
@@ -628,13 +669,33 @@ inline int npcBuildPolyhedralManifold(thread const NPCShape& a,
     // can have several supporting triangles with distinct material depths.
     const uint peerCount = incidentAlignment >= coplanarNormal && incidentShape.kind == SHAPE_HULL
         ? npcPolyFaceCount(incidentShape, colliderConvexAssetID, convexHulls) : 0u;
-    for (uint pass = 0u; pass <= peerCount; ++pass) {
+    // Lanes filter the co-facing facets; each one found is clipped in face order.
+    const uint facetLanes = npcLanes();
+    ulong peers = 0ul;
+    uint peerBase = 0u;
+    for (uint pass = 0u; pass <= peerCount;) {
         NPCPolyFace facet = incidentFace;
         if (pass > 0u) {
-            const uint index = pass - 1u;
+            if (peers == 0ul) {
+                if (peerBase >= peerCount) break;
+                const uint index = peerBase + npcLane();
+                bool coplanar = false;
+                if (index < peerCount) {
+                    const NPCPolyFace peer = npcPolyFace(incidentShape, index, colliderConvexAssetID, convexHulls, convexFaces);
+                    coplanar = peer.valid && peer.localIndex != incidentFace.localIndex
+                        && dot(peer.normal, incidentFace.normal) >= coplanarNormal;
+                }
+                peers = npcBallot(coplanar);
+                const uint chunk = peerBase;
+                peerBase += facetLanes;
+                if (peers == 0ul) continue;
+                pass = chunk + 1u;
+            }
+            const uint index = pass - 1u - ((pass - 1u) % facetLanes) + uint(ctz(peers));
+            peers &= peers - 1ul;
             facet = npcPolyFace(incidentShape, index, colliderConvexAssetID, convexHulls, convexFaces);
-            if (!facet.valid || facet.localIndex == incidentFace.localIndex
-                || dot(facet.normal, incidentFace.normal) < coplanarNormal) continue;
+        } else {
+            pass = 1u;
         }
         int polygonCount = int(facet.count);
         for (int index = 0; index < polygonCount; index++) {

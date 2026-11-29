@@ -34,20 +34,23 @@ final class CollisionShaderLibrary {
         let contactSlots: Int
         let predictive: Bool
         let meshSDF: Bool
+        let cooperativeConvex: Bool
     }
     private static var cache: [Key: CollisionShaderLibrary] = [:]
     private static let lock = NSLock()
 
     static func shared(device: MTLDevice, clipWorkspaceVertices: Int, wideEdgeIndices: Bool = false,
                        contactSlots: Int = collisionConvexMaxContacts, predictive: Bool = false,
-                       meshSDF: Bool = false) throws -> CollisionShaderLibrary {
+                       meshSDF: Bool = false, cooperativeConvex: Bool = false) throws -> CollisionShaderLibrary {
         let key = Key(device: device.registryID, clipWorkspaceVertices: clipWorkspaceVertices,
-                      wideEdgeIndices: wideEdgeIndices, contactSlots: contactSlots, predictive: predictive, meshSDF: meshSDF)
+                      wideEdgeIndices: wideEdgeIndices, contactSlots: contactSlots, predictive: predictive, meshSDF: meshSDF,
+                      cooperativeConvex: cooperativeConvex)
         lock.lock()
         defer { lock.unlock() }
         if let library = cache[key] { return library }
         let library = try CollisionShaderLibrary(device: device, clipWorkspaceVertices: clipWorkspaceVertices,
-            wideEdgeIndices: wideEdgeIndices, contactSlots: contactSlots, predictive: predictive, meshSDF: meshSDF)
+            wideEdgeIndices: wideEdgeIndices, contactSlots: contactSlots, predictive: predictive, meshSDF: meshSDF,
+            cooperativeConvex: cooperativeConvex)
         cache[key] = library
         return library
     }
@@ -60,7 +63,7 @@ final class CollisionShaderLibrary {
     }
 
     private init(device: MTLDevice, clipWorkspaceVertices: Int, wideEdgeIndices: Bool,
-                 contactSlots: Int, predictive: Bool, meshSDF: Bool) throws {
+                 contactSlots: Int, predictive: Bool, meshSDF: Bool, cooperativeConvex: Bool) throws {
         var source = "#include <metal_stdlib>\nusing namespace metal;\n"
         source += meshContactLayoutDefines(capacity: contactSlots)
         if wideEdgeIndices { source += "#define NPC_WIDE_EDGE_INDICES 1\n" }
@@ -103,7 +106,9 @@ final class CollisionShaderLibrary {
         }
         let library: MTLLibrary
         do {
-            library = try device.makeLibrary(source: source, options: options)
+            // With a cooperative pass the scalar convex kernel leaves large pairs to it.
+            library = try device.makeLibrary(
+                source: (cooperativeConvex ? "#define NPC_SKIP_LARGE 1\n" : "") + source, options: options)
         } catch {
             throw RigidContactGPUProducer.ProducerError.shaderCompile("\(error)")
         }
@@ -114,6 +119,20 @@ final class CollisionShaderLibrary {
                 throw RigidContactGPUProducer.ProducerError.kernelMissing(name)
             }
             pipelines[name] = try device.makeLabeledPipeline(function)
+        }
+        if cooperativeConvex {
+            // The same convex query compiled for one SIMD group per pair.
+            let cooperative: MTLLibrary
+            do {
+                cooperative = try device.makeLibrary(
+                    source: "#define NPC_SIMD 1\n#define NPC_COOPERATIVE_PASS 1\n" + source, options: options)
+            } catch {
+                throw RigidContactGPUProducer.ProducerError.shaderCompile("\(error)")
+            }
+            guard let function = cooperative.makeFunction(name: "np_collide_convex_wide") else {
+                throw RigidContactGPUProducer.ProducerError.kernelMissing("np_collide_convex_wide")
+            }
+            pipelines["np_collide_convex_wide"] = try device.makeLabeledPipeline(function)
         }
         self.pipelines = pipelines
     }

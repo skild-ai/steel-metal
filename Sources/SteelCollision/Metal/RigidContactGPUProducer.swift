@@ -134,7 +134,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     private var scanBlockSums: MTLBuffer
     private let scanTotal, scanMetadata: MTLBuffer
     // Narrow phase and export.
-    private let counters, dispatchArgs, manifolds, manifoldOfPair, poison: MTLBuffer
+    private let counters, dispatchArgs, manifolds, manifoldOfPair, largePairs, poison: MTLBuffer
     private let manifoldOverflow, pairExtraStarts: MTLBuffer
     private let records, materials, pairContactCounts, pairShapes, pairFeatures, pairWorlds, header: MTLBuffer
     private var shapeIdentities, worldOrigins, worldPairDemand, worldFailures: MTLBuffer
@@ -213,7 +213,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             clipWorkspaceVertices: ConvexHullGPU.clipWorkspaceVertices(
                 largestSourceFace: convex.largestFaceVertexCount), wideEdgeIndices: convex.needsWideEdgeIndices,
             contactSlots: contactSlotsPerPair, predictive: scene.settings.speculativeContactGapMax != nil,
-            meshSDF: meshEnabled)
+            meshSDF: meshEnabled, cooperativeConvex: Self.hasCooperativeHull(convex))
         if meshEnabled,
             library.pipeline("np_collide_mesh_sdf").threadExecutionWidth != 32 {
             throw ProducerError.invalidEncoding("mesh SDF collision requires a 32-lane SIMD group")
@@ -329,6 +329,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         manifoldOverflow = try buffer(overflowRowCapacity * 32, "extra manifold rows")
         pairExtraStarts = try buffer(overflowRowCapacity > 0 ? contactPairCapacity * 4 : 0, "extra contact row starts")
         manifoldOfPair = try buffer(pairCapacity * 4, "manifoldOfPair")
+        largePairs = try buffer(Self.hasCooperativeHull(convex) ? pairCapacity * 4 : 4, "large convex pairs")
         // Word 0: sticky failure flag; words 2-27: first failing pair.
         poison = try buffer(32 * 4, "convexQueryPoison")
 
@@ -435,6 +436,13 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         guard overflowRowCapacity > 0 else { return nil }
         return .init(pairOffsets: pairExtraStarts, rowCapacity: overflowRowCapacity,
                      maxContactsPerPair: contactSlotsPerPair)
+    }
+
+    /// A hull above NPC_COOPERATIVE_VERTICES (32) sends its convex pairs to the SIMD-group pass.
+    static let cooperativeGroups = 1024
+
+    static func hasCooperativeHull(_ convex: ConvexGPUUpload) -> Bool {
+        convex.colliderRanges.contains { $0.y > 32 }
     }
 
     // MARK: - Configuration
@@ -907,7 +915,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         library = try CollisionShaderLibrary.shared(device: device,
             clipWorkspaceVertices: ConvexHullGPU.clipWorkspaceVertices(largestSourceFace: convex.largestFaceVertexCount),
             wideEdgeIndices: convex.needsWideEdgeIndices, contactSlots: contactSlotsPerPair, predictive: true,
-            meshSDF: !meshSDFBuffers.isEmpty)
+            meshSDF: !meshSDFBuffers.isEmpty, cooperativeConvex: Self.hasCooperativeHull(convex))
         params.predictiveMax = cap
         uploadBroadphase()
     }
@@ -1111,10 +1119,16 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
                     self.hullEdges, self.poison, self.manifoldOfPair,
                 ], offsets: Array(repeating: 0, count: 15), range: 8..<23)
             e.setBytes(&contactCapacity, length: 4, index: 23)
+            e.setBuffer(self.largePairs, offset: 0, index: 28)
         }
         dispatchIndirect(encoder, "np_collide_analytic", bindNarrowPhase)
         if hasPotentialHullPair {
             dispatchIndirect(encoder, "np_collide_convex", bindNarrowPhase)
+            if Self.hasCooperativeHull(convex) {
+                // One SIMD group per queued pair, striding over the queue.
+                dispatch(encoder, "np_collide_convex_wide", min(pairCapacity, Self.cooperativeGroups) * 32,
+                         bindNarrowPhase)
+            }
         }
 
         if !meshSDFBuffers.isEmpty {

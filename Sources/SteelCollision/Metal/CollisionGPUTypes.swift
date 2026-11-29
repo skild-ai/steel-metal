@@ -156,7 +156,8 @@ enum CollisionCounters {
     static let convexBoundsSeparated = 13
     static let manifolds = 14
     static let overflowRows = 15
-    static let total = 16
+    static let largePairs = 16
+    static let total = 17
 }
 
 /// Failure bits of a batch header (`EXPORT_FAILURE_*` in

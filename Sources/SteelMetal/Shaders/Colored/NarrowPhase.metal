@@ -398,8 +398,8 @@ kernel void narrow_phase(device const float4* scene_f [[buffer(0)]],
             if (slot < capacity) {
                 bool large = false;
 #if HAS_LARGE_HULLS && NP_HAS_HULLS
-                large = (kindA == SHAPE_HULL && hulls.ranges[shapes.x].y > 256u)
-                        || (kindB == SHAPE_HULL && hulls.ranges[shapes.y].y > 256u);
+                large = (kindA == SHAPE_HULL && hulls.ranges[shapes.x].y > NPC_COOPERATIVE_VERTICES)
+                        || (kindB == SHAPE_HULL && hulls.ranges[shapes.y].y > NPC_COOPERATIVE_VERTICES);
 #endif
                 jobs[slot] = uint2(shapes.x | (large ? LARGE_HULL_JOB : 0u), shapes.y);
                 continue;

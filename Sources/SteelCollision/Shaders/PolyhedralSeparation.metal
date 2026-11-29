@@ -143,6 +143,36 @@ inline bool npcSATAxis(thread const NPCShape& a,
     return true;
 }
 
+// One axis inside a lane-strided loop: the four support scans run on this lane.
+inline bool npcSATAxisSerial(thread const NPCShape& a, thread const NPCShape& b, float3 axis,
+                             device const uint2* ranges, device const float4* vertices,
+                             thread float& bestGap, thread float3& bestNormal) {
+    float lengthSquared = dot(axis, axis);
+    if (!finite_bits(lengthSquared))
+        return false;
+    if (lengthSquared == 0.0f)
+        return true;
+    float3 n = axis * rsqrt(lengthSquared);
+    if (!finite3(n))
+        return false;
+    float aMax = dot(npcShapeSupportSerial(a, n, ranges, vertices).point, n);
+    float aMin = dot(npcShapeSupportSerial(a, -n, ranges, vertices).point, n);
+    float bMax = dot(npcShapeSupportSerial(b, n, ranges, vertices).point, n);
+    float bMin = dot(npcShapeSupportSerial(b, -n, ranges, vertices).point, n);
+    float forward = bMin - aMax, reverse = aMin - bMax;
+    if (!finite_bits(forward) || !finite_bits(reverse))
+        return false;
+    if (forward > bestGap) {
+        bestGap = forward;
+        bestNormal = n;
+    }
+    if (reverse > bestGap) {
+        bestGap = reverse;
+        bestNormal = -n;
+    }
+    return true;
+}
+
 // A portal on the enlarged CSO converges to a supporting plane of the
 // dilated shapes, not to their closest direction. Its corrected distance is
 // only the undilated shapes' support gap along that portal normal: a lower
@@ -210,43 +240,50 @@ inline NPCResult npcPolySATWitness(thread const NPCShape& a,
     if (facesA == 0u || facesB == 0u || edgesA == 0u || edgesB == 0u || facesA > 2048u || facesB > 2048u
         || edgesA > 2048u || edgesB > 2048u || edgesA * edgesB > 131072u)
         return out;
+    // Every face axis and edge cross axis, split over the lanes; each lane
+    // keeps its best gap, then the group keeps the largest at the lowest lane.
     float bestGap = -FLT_MAX;
     float3 bestNormal = float3(1, 0, 0);
-    for (uint side = 0u; side < 2u; ++side) {
-        NPCShape shape = side == 0u ? localA : localB;
-        uint count = side == 0u ? facesA : facesB;
-        for (uint f = 0u; f < count; ++f) {
-            NPCPolyFace face = npcPolyFace(shape, f, assetIDs, hulls, faces);
-            if (!face.valid || !npcSATAxis(localA, localB, face.normal, ranges, vertices, bestGap, bestNormal))
-                return out;
-        }
+    const uint lane = npcLane(), lanes = npcLanes();
+    bool failed = false;
+    for (uint f = lane; f < facesA + facesB && !failed; f += lanes) {
+        const bool onA = f < facesA;
+        NPCPolyFace face = npcPolyFace(onA ? localA : localB, onA ? f : f - facesA, assetIDs, hulls, faces);
+        failed = !face.valid || !npcSATAxisSerial(localA, localB, face.normal, ranges, vertices, bestGap, bestNormal);
     }
-    for (uint i = 0u; i < edgesA; ++i) {
+    uint tested = 0u, pruned = 0u;
+    for (uint k = lane; k < edgesA * edgesB && !failed; k += lanes) {
+        const uint i = k / edgesB, j = k % edgesB;
         NPCPolyEdge ea = npcPolyEdge(localA, i, assetIDs, hulls, edges, vertices);
         if (!ea.valid) {
-            if (ea.degenerate)
-                continue;
-            return out;
+            failed = !ea.degenerate;
+            continue;
         }
-        float3 na0 = float3(0), na1 = float3(0);
-        bool arcsA = npcPolyEdgeFaceNormals(localA, i, assetIDs, hulls, faces, edges, na0, na1);
-        for (uint j = 0u; j < edgesB; ++j) {
-            float3 nb0 = float3(0), nb1 = float3(0);
-            if (arcsA && npcPolyEdgeFaceNormals(localB, j, assetIDs, hulls, faces, edges, nb0, nb1)
-                && npcEdgePairCannotBeMinkowskiFace(na0, na1, nb0, nb1)) {
-                ++edgePairsPruned;
-                continue;
-            }
-            NPCPolyEdge eb = npcPolyEdge(localB, j, assetIDs, hulls, edges, vertices);
-            if (!eb.valid) {
-                if (eb.degenerate)
-                    continue;
-                return out;
-            }
-            ++edgeAxesTested;
-            if (!npcSATAxis(localA, localB, cross(ea.b - ea.a, eb.b - eb.a), ranges, vertices, bestGap, bestNormal))
-                return out;
+        float3 na0 = float3(0), na1 = float3(0), nb0 = float3(0), nb1 = float3(0);
+        if (npcPolyEdgeFaceNormals(localA, i, assetIDs, hulls, faces, edges, na0, na1)
+            && npcPolyEdgeFaceNormals(localB, j, assetIDs, hulls, faces, edges, nb0, nb1)
+            && npcEdgePairCannotBeMinkowskiFace(na0, na1, nb0, nb1)) {
+            ++pruned;
+            continue;
         }
+        NPCPolyEdge eb = npcPolyEdge(localB, j, assetIDs, hulls, edges, vertices);
+        if (!eb.valid) {
+            failed = !eb.degenerate;
+            continue;
+        }
+        ++tested;
+        failed = !npcSATAxisSerial(localA, localB, cross(ea.b - ea.a, eb.b - eb.a), ranges, vertices, bestGap,
+                                   bestNormal);
+    }
+    edgeAxesTested += npcSumU(tested);
+    edgePairsPruned += npcSumU(pruned);
+    if (npcAny(failed))
+        return out;
+    {
+        const float top = npcMax(bestGap);
+        const uint winner = npcMinU(bestGap == top ? lane : UINT_MAX);
+        bestNormal = npcFrom(bestNormal, winner);
+        bestGap = top;
     }
     // A separation certified beyond the detection band is an answer, not a
     // failure: the caller discards any pair whose distance exceeds its band,
