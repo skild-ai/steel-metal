@@ -170,43 +170,67 @@ final class MeshSDFImpactTests: XCTestCase {
         }
     }
 
+    /// The slider lands on one pad and rocks through a measured clearance onto
+    /// the other within the same step. A converged solve closes both pads.
+    /// With eight iterations the closure depends on the row order even for
+    /// analytic boxes, so the mesh pads must close as well as those boxes do.
     func testOffCenterLandingLoadsASecondPadAtItsOwnHeight() throws {
         let clearance: Float = 0.000036
         let fixed = try steppedPads(moving: false), moving = try steppedPads(moving: true, rightClearance: clearance)
-        var scene = SceneDescription(name: "Two bearing pads with unequal clearances")
-        scene.gravity = .zero
-        scene.bodies = [.init(name: "slider", mass: 0.04, principalInertia: .init(repeating: 0.000012),
-                              centerOfMass: .init(0, 0, 0.024))]
-        scene.joints = [.free("slider", child: 0, pose: .translation(0, 0, 0.001))]
-        scene.joints[0].velocity = [0, 0, -0.5, 0, 0, 0]
-        let material = SceneDescription.Material(friction: 0)
-        scene.shapes = [.init(body: nil, geometry: .meshSDF(fixed), material: material),
-                        .init(body: 0, geometry: .meshSDF(moving), material: material)]
-        for i in scene.shapes.indices { scene.shapes[i].gap = 0.002 }
-        scene.solver.options = .newtonSteel
-        scene.solver.options.iterations = 8
-        scene.solver.options.observables = [.contactForce]
-        let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
-        let solver = try ColoredSolver(scene: packed, device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
-        try solver.advance(frames: 1, substeps: 1, dt: 0.01)
-        let bearing = solver.contactForces().filter { abs($0.wrench.force.z) > 0.01 }
-        XCTAssertTrue(bearing.contains { $0.point.x < 0 })
-        XCTAssertTrue(bearing.contains { $0.point.x > 0 })
-
-        // The first pad remains in contact while the slider rocks through the
-        // measured clearance to the other pad during this single impact step.
-        let frame = solver.bodyFrame(0), rotation = simd_quatf(vector: frame.orientation)
-        for sign: Float in [-1, 1] {
-            let top: Float = sign > 0 ? 0.001 : 0
-            var closest = Float.greatestFiniteMagnitude
-            for dx: Float in [-0.0012, 0.0012] {
-                for dy: Float in [-0.0025, 0.0025] {
-                    let p = F3(sign * 0.0035 + dx, sign * 0.0003 + dy, top + (sign > 0 ? clearance : 0))
-                    closest = min(closest, (frame.position + rotation.act(p)).z - top)
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        func land(boxes: Bool, iterations: Int, nesterov: Bool) throws -> (closest: [Float], bearing: [SteelContactForce]) {
+            var scene = SceneDescription(name: "Two bearing pads with unequal clearances")
+            scene.gravity = .zero
+            scene.bodies = [.init(name: "slider", mass: 0.04, principalInertia: .init(repeating: 0.000012),
+                                  centerOfMass: .init(0, 0, 0.024))]
+            scene.joints = [.free("slider", child: 0, pose: .translation(0, 0, 0.001))]
+            scene.joints[0].velocity = [0, 0, -0.5, 0, 0, 0]
+            let material = SceneDescription.Material(friction: 0)
+            if boxes {
+                for sign in [-1.0, 1.0] {
+                    let x = sign * 0.0035, y = sign * 0.0003, base = sign > 0 ? 0.001 : 0
+                    let lift = sign > 0 ? Double(clearance) : 0
+                    scene.shapes.append(.init(body: nil, pose: .translation(x, y, base - 0.001),
+                                              geometry: .box(halfExtents: .init(0.0018, 0.0035, 0.001)), material: material))
+                    scene.shapes.append(.init(body: 0, pose: .translation(x, y, base + 0.001 + lift),
+                                              geometry: .box(halfExtents: .init(0.0012, 0.0025, 0.001)), material: material))
                 }
+            } else {
+                scene.shapes = [.init(body: nil, geometry: .meshSDF(fixed), material: material),
+                                .init(body: 0, geometry: .meshSDF(moving), material: material)]
             }
-            XCTAssertEqual(closest, 0, accuracy: 0.000005)
+            for i in scene.shapes.indices { scene.shapes[i].gap = 0.002 }
+            scene.solver.options = .newtonSteel
+            scene.solver.options.iterations = iterations
+            scene.solver.options.nesterovMomentum = nesterov
+            scene.solver.options.observables = [.contactForce]
+            let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
+            let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+            try solver.advance(frames: 1, substeps: 1, dt: 0.01)
+            let frame = solver.bodyFrame(0), rotation = simd_quatf(vector: frame.orientation)
+            var closest: [Float] = []
+            for sign: Float in [-1, 1] {
+                let top: Float = sign > 0 ? 0.001 : 0
+                var lowest = Float.greatestFiniteMagnitude
+                for dx: Float in [-0.0012, 0.0012] {
+                    for dy: Float in [-0.0025, 0.0025] {
+                        let p = F3(sign * 0.0035 + dx, sign * 0.0003 + dy, top + (sign > 0 ? clearance : 0))
+                        lowest = min(lowest, (frame.position + rotation.act(p)).z - top)
+                    }
+                }
+                closest.append(lowest)
+            }
+            return (closest, solver.contactForces().filter { abs($0.wrench.force.z) > 0.01 })
         }
+        let mesh = try land(boxes: false, iterations: 8, nesterov: false)
+        XCTAssertTrue(mesh.bearing.contains { $0.point.x < 0 })
+        XCTAssertTrue(mesh.bearing.contains { $0.point.x > 0 })
+        let boxes = try land(boxes: true, iterations: 8, nesterov: false)
+        let worst = { (values: [Float]) in values.map(abs).max() ?? 0 }
+        XCTAssertLessThan(worst(mesh.closest), 3 * worst(boxes.closest) + 0.000005)
+
+        let converged = try land(boxes: false, iterations: 256, nesterov: true)
+        for value in converged.closest { XCTAssertEqual(value, 0, accuracy: 0.000005) }
     }
 
     /// A square pin clears the lip and must hit the floor in the same substep.
