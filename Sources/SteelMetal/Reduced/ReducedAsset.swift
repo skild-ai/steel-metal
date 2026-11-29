@@ -61,7 +61,7 @@ public struct SteelReducedAsset: Sendable {
             throw SteelReducedError.invalidAsset("unsupported dimensions or version")
         }
         let points = h.cubature + h.listed
-        // The word indices mirror the evaluator's MH_ table.
+        // The word indices mirror the evaluator's model header.
         var ints = [Int32](repeating: 0, count: 48)
         var floats = [Float]()
         func data(_ name: String, _ count: Int) throws -> Data {

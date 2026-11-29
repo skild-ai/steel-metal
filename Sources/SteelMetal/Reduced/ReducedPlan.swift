@@ -43,7 +43,7 @@ struct ReducedPlan {
             blocks.append(contentsOf: tileWork.blocks.map(UInt32.init))
         }
 
-        // The words mirror IT_ in Evaluate.metal. Buffers use 32-bit word offsets.
+        // The words mirror the instance table in Evaluate.metal. Buffers use 32-bit word offsets.
         var words = [UInt32](repeating: 0, count: 48)
         var used = 0
         func allocate(_ word: Int, _ count: Int) throws {
@@ -73,11 +73,8 @@ struct ReducedPlan {
         words[23] = UInt32(tilesA)
         words[24] = 4                  // cubature positions in the output
         try allocate(26, b.pairs * (84 + 21 * b.order) * 4)
-        words[27] = UInt32.max
         words[31] = UInt32(b.listed)
         try allocate(34, 9 * p + 4)        // previous Green strain and evaluator counters
-        words[35] = UInt32.max
-        words[36] = 1
         words[37] = Float(1).bitPattern
         words[41] = UInt32(pairsPerGroup)
         if b.nodes > 1 { try allocate(42, b.nodes * (84 + 21 * b.order) * 4) }

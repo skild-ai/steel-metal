@@ -108,7 +108,9 @@ public final class SteelReducedSolver {
         self.hasLoads = !pointLoads.isEmpty
         self.timeStep = timeStep
 
-        let source = try SteelShaderResources.source("Reduced/Evaluate") + "\n" + SteelShaderResources.source("Reduced/Step")
+        let source = try ["Deformation", "Evaluate", "Assemble", "Step"]
+            .map { try SteelShaderResources.source("Reduced/" + $0) }
+            .joined(separator: "\n")
         let options = MTLCompileOptions()
         options.languageVersion = .version4_0
         options.mathMode = .safe
@@ -119,7 +121,7 @@ public final class SteelReducedSolver {
         ]
         let library = try SteelShaderResources.library(device: device, source: source, options: options)
         var pipelines = [String: MTLComputePipelineState]()
-        for name in ["ev_front", "ev_point", "ev_xval", "ev_gemm", "ev_finish",
+        for name in ["reducedEvaluateTreeAndMaps", "reducedEvaluateSample", "reducedEvaluatePositions", "reducedAssembleProducts", "reducedFinishAssembly",
                      "reducedInitialize", "reducedBegin", "reducedPointLoads", "reducedFactorAndUpdate", "reducedCommit"] {
             guard let f = library.makeFunction(name: name) else {
                 throw SteelReducedError.unavailable("missing GPU kernel \(name)")
@@ -208,7 +210,7 @@ public final class SteelReducedSolver {
             dispatch(encoder, "reducedBegin", [parameters, state, masses, history, inputs, control],
                      groups: groups(for: max(p, count)))
             for iteration in 0..<iterations {
-                evaluateFront(encoder, work: front)
+                evaluateTreeAndMaps(encoder, work: front)
                 evaluatePoints(encoder, work: materialPoints, captureStrain: iteration == 0)
                 assemble(encoder)
                 if hasLoads {
@@ -238,7 +240,7 @@ public final class SteelReducedSolver {
         let command = try beginCommand("Steel reduced readback")
         let encoder = try makeEncoder(command)
         if observationPoints.groups > 0 {
-            evaluateFront(encoder, work: front)
+            evaluateTreeAndMaps(encoder, work: front)
             evaluatePoints(encoder, work: observationPoints)
         }
         encoder.endEncoding()
@@ -324,10 +326,8 @@ public final class SteelReducedSolver {
         encoder.setBuffer(buffer, offset: 0, index: index)
     }
 
-    private func evaluateFront(_ encoder: MTLComputeCommandEncoder, work: Work) {
-        bind(encoder, index: 11, buffer: dummy)
-        bind(encoder, index: 13, buffer: dummy)
-        dispatch(encoder, "ev_front", [model, material, instance, state, scratch, work.buffer], groups: work.groups, threads: 32)
+    private func evaluateTreeAndMaps(_ encoder: MTLComputeCommandEncoder, work: Work) {
+        dispatch(encoder, "reducedEvaluateTreeAndMaps", [model, material, instance, state, scratch, work.buffer], groups: work.groups, threads: 32)
     }
 
     private func evaluatePoints(_ encoder: MTLComputeCommandEncoder, work: Work, captureStrain: Bool = false) {
@@ -338,25 +338,22 @@ public final class SteelReducedSolver {
         let bytes = 4 * (288 + 100 * asset.maxPairs)
         encoder.setThreadgroupMemoryLength((bytes + 15) / 16 * 16, index: 0)
         bind(encoder, index: 9, buffer: out)
-        bind(encoder, index: 14, buffer: state)
-        dispatch(encoder, "ev_point", [model, material, instance, state, scratch, work.buffer, inputs, points],
+        dispatch(encoder, "reducedEvaluateSample", [model, material, instance, state, scratch, work.buffer, inputs, points],
                  groups: work.groups, threads: 32)
     }
 
     private func assemble(_ encoder: MTLComputeCommandEncoder) {
-        var mode: UInt32 = 0
-        encoder.setBytes(&mode, length: 4, index: 12)
-        dispatch(encoder, "ev_gemm", [model, dummy, instance, dummy, scratch, products.buffer, productBlocks],
+        dispatch(encoder, "reducedAssembleProducts", [model, dummy, instance, dummy, scratch, products.buffer, productBlocks],
                  groups: products.groups)
-        dispatch(encoder, "ev_finish", [model, dummy, instance, dummy, scratch, finish.buffer, system, out],
+        dispatch(encoder, "reducedFinishAssembly", [model, dummy, instance, dummy, scratch, finish.buffer, system, out],
                  groups: finish.groups, threads: 256)
     }
 
     private func evaluateValues(_ encoder: MTLComputeCommandEncoder) {
-        evaluateFront(encoder, work: placementOnly)
+        evaluateTreeAndMaps(encoder, work: placementOnly)
         bind(encoder, index: 7, buffer: points)
         bind(encoder, index: 9, buffer: out)
-        dispatch(encoder, "ev_xval", [model, material, instance, state, scratch, values.buffer],
+        dispatch(encoder, "reducedEvaluatePositions", [model, material, instance, state, scratch, values.buffer],
                  groups: values.groups, threads: 32)
     }
 }
