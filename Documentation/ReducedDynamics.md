@@ -41,6 +41,12 @@ restore include their coordinates, material history and last accepted surface.
 A reduced failure rolls back the affected body and is reported through the
 resident world failure policy. Contact currently operates on the rigid bodies.
 
+A full `upload(_ state: SteelState)` installs the supplied rigid state and
+returns every reduced body to its configured initial state. Use
+`writeState(.current, ...)` for rigid coordinates and velocities in selected
+worlds while preserving the reduced state. A resident `snapshot` and `restore`
+carry the current state of both body types.
+
 Readback through `reducedSnapshot(body:world:)` is explicit. Probe Jacobians have
 three rows per probe, with columns for the internal coordinates and any free
 frame coordinates. The asset supports up to 384 coordinates, 48 tree nodes and

@@ -1237,6 +1237,10 @@ public final class SteelResidentSolver {
     /// every world, makes q/qd every world's reset template, and clears all
     /// history, failures and the step counter. Never imports a host adapter's
     /// identity table into the resident domain.
+    ///
+    /// Reduced bodies return to their configured initial states. Use
+    /// `writeState` for rigid state updates within selected worlds or
+    /// `restore` to recover a saved rigid and reduced state.
     public func upload(_ state: SteelState) throws {
         guard !running else { throw SteelResidentError.reentrant("host upload during resident run") }
         // Recovery: wait for queued runs and drop their outcome.
