@@ -4,13 +4,8 @@
 // Kelvin–Voigt tangents into reduced coordinates. The split-K product computes
 // the reduced Hessian and gradient together. A float4 carries each scalar
 // value and its three rest-space derivatives.
-#include <metal_stdlib>
-// no floating-point contraction anywhere: an expression rounds the same wherever instance is inlined (a sample's position on either list,
-// every world alike)
-#pragma METAL fp contract(off)
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-using namespace metal;
 using namespace mpp::tensor_ops;
 
 #ifndef AXSPLIT
@@ -208,59 +203,6 @@ struct ContributionEvaluation {
     RestDual displacement[3];
     RestDual skeletalDerivatives[36];
 };
-static inline float3x3 loadRowMajorMatrix(device const float* a) {
-    return float3x3(float3(a[0], a[3], a[6]), float3(a[1], a[4], a[7]), float3(a[2], a[5], a[8]));
-} // columns
-static float3x3 rotationJacobian(float3 rotationVector) {
-    float angle = length(rotationVector);
-    float3x3 skew =
-        float3x3(float3(0, rotationVector.z, -rotationVector.y), float3(-rotationVector.z, 0, rotationVector.x),
-                 float3(rotationVector.y, -rotationVector.x, 0)); // Cross-product matrix, specified by columns.
-    float a, b;
-    if (angle < 0.1f) {
-        float angleSquared = angle * angle;
-        a = 0.5f - angleSquared / 24 + angleSquared * angleSquared / 720;
-        b = 1.0f / 6 - angleSquared / 120 + angleSquared * angleSquared / 5040;
-    } else {
-        float sinHalfAngle = sin(0.5f * angle);
-        a = 2 * sinHalfAngle * sinHalfAngle / (angle * angle);
-        b = (angle - sin(angle)) / (angle * angle * angle);
-    }
-    return float3x3(1.0f) + a * skew + b * (skew * skew);
-}
-static float3x3 rotationExponential(float3 rotationVector) {
-    float angle = length(rotationVector);
-    float3x3 skew =
-        float3x3(float3(0, rotationVector.z, -rotationVector.y), float3(-rotationVector.z, 0, rotationVector.x),
-                 float3(rotationVector.y, -rotationVector.x, 0));
-    float a, b;
-    if (angle < 1e-3f) {
-        a = 1 - angle * angle / 6;
-        b = 0.5f - angle * angle / 24;
-    } else {
-        float sinHalfAngle = sin(0.5f * angle);
-        a = sin(angle) / angle;
-        b = 2 * sinHalfAngle * sinHalfAngle / (angle * angle);
-    }
-    return float3x3(1.0f) + a * skew + b * (skew * skew);
-}
-// the runtime's rotateBodyPoint: rotation point + (exp(rotationVector) - I) rotation point, continuous at rotationVector = 0
-static float3 rotateBodyPoint(float3x3 rotation, float3 rotationVector, float3 point) {
-    float3 rotatedPoint = rotation * point;
-    float angle = length(rotationVector);
-    if (angle < 1e-20f)
-        return rotatedPoint;
-    float3 axis = rotationVector / angle, axisCrossPoint = cross(axis, rotatedPoint);
-    float sinHalfAngle = sin(0.5f * angle);
-    return rotatedPoint
-           + (sin(angle) * axisCrossPoint + (2 * sinHalfAngle * sinHalfAngle) * cross(axis, axisCrossPoint));
-}
-// -[v]point J  (columns)
-static float3x3 pointRotationJacobian(float3 v, float3x3 J) {
-    float3x3 negativePointSkew = float3x3(float3(0, -v.z, v.y), float3(v.z, 0, -v.x), float3(-v.y, v.x, 0));
-    return negativePointSkew * J;
-}
-
 // placement scratch (floats from InstancePlacement): currentRotation (9, row-major), rotationLeftJacobian (9, row-major), per node R (9 row-major) t (3), then PT (nodeCount x 12 x coordinateCount)
 #define PlacementRotation 0
 #define PlacementRotationJacobian 9
@@ -320,20 +262,12 @@ static void evaluateTreePlacement(device const int* modelIntegers,
     device float* attachmentModalDisplacement = (device float*)(attachments + nodeCount);
     device float* nodePlacements = placementScratch + PlacementNodePoses;
     if (threadIndex == 0) {
-        float3 rotationVector = float3(committedFrame[15], committedFrame[16], committedFrame[17]);
+        float3 rotationVector = loadPackedFloat3(committedFrame + 15);
         if (modelHeader[ModelHasFreeFrame])
-            rotationVector += float3(coordinates[internalCoordinateCount], coordinates[internalCoordinateCount + 1],
-                                     coordinates[internalCoordinateCount + 2]);
-        float3x3 committedRotation = float3x3(float3(committedFrame[0], committedFrame[3], committedFrame[6]),
-                                              float3(committedFrame[1], committedFrame[4], committedFrame[7]),
-                                              float3(committedFrame[2], committedFrame[5], committedFrame[8]));
-        float3x3 currentRotation = rotationExponential(rotationVector) * committedRotation,
-                 rotationLeftJacobian = rotationJacobian(rotationVector);
-        for (int a = 0; a < 3; ++a)
-            for (int b = 0; b < 3; ++b) {
-                placementScratch[PlacementRotation + 3 * a + b] = currentRotation[b][a];
-                placementScratch[PlacementRotationJacobian + 3 * a + b] = rotationLeftJacobian[b][a];
-            }
+            rotationVector += loadPackedFloat3(coordinates + internalCoordinateCount);
+        const float3x3 currentRotation = rotationExponential(rotationVector) * loadRowMajor3x3(committedFrame);
+        storeRowMajor3x3(placementScratch + PlacementRotation, currentRotation);
+        storeRowMajor3x3(placementScratch + PlacementRotationJacobian, rotationLeftJacobian(rotationVector));
     }
     { // Record whether the sample is at the start of the substep.
         device const float* startCoordinates = bodyState + instance[InstanceStartCoordinates];
@@ -966,22 +900,15 @@ static float3 evaluateMaterialPosition(thread const MapContributionTables& contr
     return restPoint + weightedDisplacement;
 }
 
-// localContribution listed point's (or localContribution contact sample's) world x by the value-only map - one function, contraction off, for both of its callers
+// Both value paths use the same rotation and translation order for world positions.
 static inline float3 toWorldPosition(float3 bodyPosition,
                                      device const float* committedFrame,
                                      float3 rotationVector,
                                      float3 translationIncrement,
                                      float3x3 committedRotation) {
-    float3 rotatedPoint = committedRotation * bodyPosition;
-    const float angle = length(rotationVector);
-    if (angle >= 1e-20f) {
-        const float3 k = rotationVector / angle, axisCrossPoint = cross(k, rotatedPoint);
-        const float sinHalfAngle = sin(0.5f * angle);
-        rotatedPoint =
-            rotatedPoint + (sin(angle) * axisCrossPoint + (2 * sinHalfAngle * sinHalfAngle) * cross(k, axisCrossPoint));
-    }
-    return float3(committedFrame[9], committedFrame[10], committedFrame[11])
-           + float3(committedFrame[12], committedFrame[13], committedFrame[14]) + translationIncrement + rotatedPoint;
+    const float3 rotatedPoint = rotateByRotationVector(rotationVector, committedRotation * bodyPosition);
+    return loadPackedFloat3(committedFrame + 9) + loadPackedFloat3(committedFrame + 12) + translationIncrement
+           + rotatedPoint;
 }
 static float3 evaluateWorldPosition(thread const MapContributionTables& contributions,
                                     int firstContribution,

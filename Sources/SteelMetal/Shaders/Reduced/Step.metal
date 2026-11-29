@@ -18,15 +18,6 @@ struct ReducedLoad {
     float damping;
 };
 
-inline float3 reducedLoad3(device const float* values) {
-    return float3(values[0], values[1], values[2]);
-}
-
-inline void reducedStore3(device float* destination, float3 value) {
-    for (uint c = 0; c < 3; ++c)
-        destination[c] = value[c];
-}
-
 kernel void reducedInitialize(constant ReducedStep& parameters [[buffer(0)]],
                               device const float* evaluationOutput [[buffer(1)]],
                               device const float* points [[buffer(2)]],
@@ -34,14 +25,14 @@ kernel void reducedInitialize(constant ReducedStep& parameters [[buffer(0)]],
                               device float* probeHistory [[buffer(4)]],
                               uint i [[thread_position_in_grid]]) {
     if (i < parameters.cubatureCount) {
-        const float3 x = reducedLoad3(evaluationOutput + 4 + 3 * i);
-        reducedStore3(cubatureHistory + 12 * i, x);
-        reducedStore3(cubatureHistory + 12 * i + 3, x);
+        const float3 x = loadPackedFloat3(evaluationOutput + 4 + 3 * i);
+        storePackedFloat3(cubatureHistory + 12 * i, x);
+        storePackedFloat3(cubatureHistory + 12 * i + 3, x);
     }
     if (i < parameters.probeCount) {
-        const float3 x = reducedLoad3(points + (3 + 3 * parameters.coordinateCount) * i);
-        reducedStore3(probeHistory + 6 * i, x);     // support target
-        reducedStore3(probeHistory + 6 * i + 3, x); // previous committed position
+        const float3 x = loadPackedFloat3(points + (3 + 3 * parameters.coordinateCount) * i);
+        storePackedFloat3(probeHistory + 6 * i, x);     // support target
+        storePackedFloat3(probeHistory + 6 * i + 3, x); // previous committed position
     }
 }
 
@@ -65,17 +56,19 @@ kernel void reducedBegin(constant ReducedStep& parameters [[buffer(0)]],
     // derivative again gives 9/(4h²) in the inertial Hessian.
     const float inertiaMultiplier = startup ? 1.f : 2.25f;
     device const float* sampleHistory = cubatureHistory + 12 * sample;
-    const float3 currentPosition = reducedLoad3(sampleHistory), previousPosition = reducedLoad3(sampleHistory + 3);
-    const float3 currentVelocity = reducedLoad3(sampleHistory + 6), previousVelocity = reducedLoad3(sampleHistory + 9);
+    const float3 currentPosition = loadPackedFloat3(sampleHistory);
+    const float3 previousPosition = loadPackedFloat3(sampleHistory + 3);
+    const float3 currentVelocity = loadPackedFloat3(sampleHistory + 6);
+    const float3 previousVelocity = loadPackedFloat3(sampleHistory + 9);
     const float3 target = startup ? currentPosition + timeStep * currentVelocity
                                   : (4.f * currentPosition - previousPosition) / 3.f
                                         + (2.f * timeStep / 9.f) * (4.f * currentVelocity - previousVelocity);
     inputs[sample] = (inertiaMultiplier + drag) * masses[sample] / (timeStep * timeStep);
-    reducedStore3(inputs + parameters.cubatureCount + 3 * sample,
-                  (inertiaMultiplier * target + drag * currentPosition) / (inertiaMultiplier + drag)
-                      - reducedLoad3(state + 2 * parameters.coordinateCount + 9));
-    reducedStore3(inputs + 4 * parameters.cubatureCount + 3 * sample,
-                  masses[sample] * parameters.gravityAndTimeStep.xyz);
+    storePackedFloat3(inputs + parameters.cubatureCount + 3 * sample,
+                      (inertiaMultiplier * target + drag * currentPosition) / (inertiaMultiplier + drag)
+                          - loadPackedFloat3(state + 2 * parameters.coordinateCount + 9));
+    storePackedFloat3(inputs + 4 * parameters.cubatureCount + 3 * sample,
+                      masses[sample] * parameters.gravityAndTimeStep.xyz);
 }
 
 // Each thread owns one entry of the reduced matrix or gradient.
@@ -103,9 +96,9 @@ kernel void reducedPointLoads(constant ReducedStep& parameters [[buffer(0)]],
             float3(probe[3 + row], probe[3 + coordinateCount + row], probe[3 + 2 * coordinateCount + row]);
         if (isGradient) {
             device const float* probeStartPositions = probeHistory + 6 * load.point;
-            const float3 position = reducedLoad3(probe);
-            total += dot(rowJacobian, stiffness * (position - reducedLoad3(probeStartPositions))
-                                          + damping * (position - reducedLoad3(probeStartPositions + 3))
+            const float3 position = loadPackedFloat3(probe);
+            total += dot(rowJacobian, stiffness * (position - loadPackedFloat3(probeStartPositions))
+                                          + damping * (position - loadPackedFloat3(probeStartPositions + 3))
                                           - load.forceAndStiffness.xyz);
         } else {
             total += (stiffness + damping)
@@ -304,14 +297,6 @@ kernel void reducedFactorAndUpdate(constant ReducedStep& parameters [[buffer(0)]
         reducedSubstitute(parameters, system, lowerFactor, diagonalScale, coordinateIncrement, state, stepStatus);
 }
 
-// Rebuild a right-handed orthonormal frame after accumulating a rotation in float32.
-static inline float3x3 orthonormalizeRotation(float3x3 rotation) {
-    const float3 firstAxis = normalize(rotation[0]);
-    const float3 thirdAxis = normalize(cross(firstAxis, rotation[1]));
-    const float3 secondAxis = cross(thirdAxis, firstAxis);
-    return float3x3(firstAxis, secondAxis, thirdAxis);
-}
-
 kernel void reducedCommit(constant ReducedStep& parameters [[buffer(0)]],
                           device float* state [[buffer(1)]],
                           device const float* evaluationOutput [[buffer(2)]],
@@ -332,11 +317,11 @@ kernel void reducedCommit(constant ReducedStep& parameters [[buffer(0)]],
 
     if (failureAtEntry == ReducedStepHealthy) {
         for (uint sample = lane; sample < parameters.cubatureCount; sample += width) {
-            if (!all(isfinite(reducedLoad3(evaluationOutput + 4 + 3 * sample))))
+            if (!all(isfinite(loadPackedFloat3(evaluationOutput + 4 + 3 * sample))))
                 atomic_store_explicit(&invalid, 1u, memory_order_relaxed);
         }
         for (uint sample = lane; sample < parameters.probeCount; sample += width) {
-            if (!all(isfinite(reducedLoad3(points + (3 + 3 * parameters.coordinateCount) * sample))))
+            if (!all(isfinite(loadPackedFloat3(points + (3 + 3 * parameters.coordinateCount) * sample))))
                 atomic_store_explicit(&invalid, 1u, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -353,35 +338,34 @@ kernel void reducedCommit(constant ReducedStep& parameters [[buffer(0)]],
     const float timeStep = parameters.gravityAndTimeStep.w;
     for (uint sample = lane; sample < parameters.cubatureCount; sample += width) {
         device float* sampleHistory = cubatureHistory + 12 * sample;
-        const float3 acceptedPosition = reducedLoad3(evaluationOutput + 4 + 3 * sample);
-        const float3 currentPosition = reducedLoad3(sampleHistory), previousPosition = reducedLoad3(sampleHistory + 3);
+        const float3 acceptedPosition = loadPackedFloat3(evaluationOutput + 4 + 3 * sample);
+        const float3 currentPosition = loadPackedFloat3(sampleHistory);
+        const float3 previousPosition = loadPackedFloat3(sampleHistory + 3);
         const float3 acceptedVelocity =
             startup ? (acceptedPosition - currentPosition) / timeStep
                     : (3.f * (acceptedPosition - currentPosition) - (currentPosition - previousPosition))
                           * (0.5f / timeStep);
-        reducedStore3(sampleHistory + 9, reducedLoad3(sampleHistory + 6));
-        reducedStore3(sampleHistory + 6, acceptedVelocity);
-        reducedStore3(sampleHistory + 3, currentPosition);
-        reducedStore3(sampleHistory, acceptedPosition);
+        storePackedFloat3(sampleHistory + 9, loadPackedFloat3(sampleHistory + 6));
+        storePackedFloat3(sampleHistory + 6, acceptedVelocity);
+        storePackedFloat3(sampleHistory + 3, currentPosition);
+        storePackedFloat3(sampleHistory, acceptedPosition);
     }
     for (uint sample = lane; sample < parameters.probeCount; sample += width)
-        reducedStore3(probeHistory + 6 * sample + 3,
-                      reducedLoad3(points + (3 + 3 * parameters.coordinateCount) * sample));
+        storePackedFloat3(probeHistory + 6 * sample + 3,
+                          loadPackedFloat3(points + (3 + 3 * parameters.coordinateCount) * sample));
     if (lane == 0 && parameters.framed) {
         device float *committedFrame = state + 2 * parameters.coordinateCount,
                      *frameIncrement = state + parameters.internalCoordinateCount;
+        const float3 rotationVector = loadPackedFloat3(committedFrame + 15) + loadPackedFloat3(frameIncrement);
         const float3x3 rotation =
-            orthonormalizeRotation(rotationExponential(reducedLoad3(committedFrame + 15) + reducedLoad3(frameIncrement))
-                                   * loadRowMajorMatrix(committedFrame));
-        for (uint r = 0; r < 3; ++r)
-            for (uint c = 0; c < 3; ++c)
-                committedFrame[3 * r + c] = rotation[c][r];
+            orthonormalizeRotation(rotationExponential(rotationVector) * loadRowMajor3x3(committedFrame));
+        storeRowMajor3x3(committedFrame, rotation);
         const float3 translation =
-            reducedLoad3(committedFrame + 9) + reducedLoad3(committedFrame + 12) + reducedLoad3(frameIncrement + 3);
+            loadPackedFloat3(committedFrame + 9) + loadPackedFloat3(committedFrame + 12) + loadPackedFloat3(frameIncrement + 3);
         const float3 translationHigh = floor(1024.f * translation + 0.5f) / 1024.f;
-        reducedStore3(committedFrame + 9, translationHigh);
-        reducedStore3(committedFrame + 12, translation - translationHigh);
-        reducedStore3(committedFrame + 15, 0.f);
+        storePackedFloat3(committedFrame + 9, translationHigh);
+        storePackedFloat3(committedFrame + 12, translation - translationHigh);
+        storePackedFloat3(committedFrame + 15, 0.f);
         for (uint sample = 0; sample < 6; ++sample)
             frameIncrement[sample] = 0;
     }

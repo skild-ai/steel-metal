@@ -66,7 +66,12 @@ public enum SteelShaderResources {
 
     /// The text of `Shaders/<name>.metal`.
     static func source(_ name: String) throws -> String {
-        let url = try shaderDirectory().appendingPathComponent(name + ".metal")
+        try sourceFile(name + ".metal")
+    }
+
+    /// The text of a shader source or header relative to `Shaders/`.
+    static func sourceFile(_ relativePath: String) throws -> String {
+        let url = try shaderDirectory().appendingPathComponent(relativePath)
         guard let text = try? String(contentsOf: url, encoding: .utf8) else {
             throw SteelShaderResourceError.unreadable(path: url.path)
         }

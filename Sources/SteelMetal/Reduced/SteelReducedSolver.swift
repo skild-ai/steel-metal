@@ -191,9 +191,13 @@ public final class SteelReducedSolver {
     }
 
     static func shaderLibrary(device: MTLDevice) throws -> MTLLibrary {
-        let source = try ["Deformation", "Evaluate", "Assemble", "Step"]
-            .map { try SteelShaderResources.source("Reduced/" + $0) }
-            .joined(separator: "\n")
+        let source = try [
+            "Reduced/Util.h",
+            "Reduced/Deformation.metal",
+            "Reduced/Evaluate.metal",
+            "Reduced/Assemble.metal",
+            "Reduced/Step.metal",
+        ].map(SteelShaderResources.sourceFile).joined(separator: "\n")
         let options = MTLCompileOptions()
         options.languageVersion = .version4_0
         options.mathMode = .safe

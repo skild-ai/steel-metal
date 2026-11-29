@@ -254,10 +254,20 @@ final class SteelReducedTests: XCTestCase {
         // In units of g·h², two backward-Euler positions are 1 and 3.
         // BDF2 has v_n = n·h·g, giving positions 17/3 and 83/9 at steps 3 and 4.
         let expectedOrigin = origin + (Float(83) / 9) * timeStep * timeStep * gravity
+        let rotatedProbe = rotation.act(probe)
         XCTAssertEqual(result.substeps, 4)
         XCTAssertLessThan(simd_distance(result.translation, expectedOrigin), 2e-6)
-        XCTAssertLessThan(simd_distance(result.points[0], expectedOrigin + rotation.act(probe)), 2e-6)
-        XCTAssertLessThan(simd_distance(result.rotation.act(probe), rotation.act(probe)), 2e-6)
+        XCTAssertLessThan(simd_distance(result.points[0], expectedOrigin + rotatedProbe), 2e-6)
+        XCTAssertLessThan(simd_distance(result.rotation.act(probe), rotatedProbe), 2e-6)
+
+        // A small world-frame rotation about an axis moves the probe along axis × offset.
+        let worldAxes: [SIMD3<Float>] = [SIMD3(1, 0, 0), SIMD3(0, 1, 0), SIMD3(0, 0, 1)]
+        for (column, axis) in worldAxes.enumerated() {
+            let expected = simd_cross(axis, rotatedProbe)
+            for row in 0..<3 {
+                XCTAssertEqual(result.pointJacobians[6 * row + column], expected[row], accuracy: 2e-6)
+            }
+        }
     }
 }
 #endif

@@ -65,25 +65,17 @@ static inline void evaluatePositionWork(device const int* modelIntegers,
     const int firstContribution = modelIntegers[modelHeader[ModelPointContributionOffsets] + point],
               contributionCount =
                   modelIntegers[modelHeader[ModelPointContributionOffsets] + point + 1] - firstContribution;
-    const float3 restPoint = float3(modelScalars[modelHeader[ModelRestPositions] + 3 * point],
-                                    modelScalars[modelHeader[ModelRestPositions] + 3 * point + 1],
-                                    modelScalars[modelHeader[ModelRestPositions] + 3 * point + 2]);
+    const float3 restPoint = loadPackedFloat3(modelScalars + modelHeader[ModelRestPositions] + 3 * point);
     device const float *coordinates = bodyState + instance[InstanceCoordinates],
                        *committedFrame = bodyState + instance[InstanceCommittedFrame],
                        *placementScratch = scratch + instance[InstancePlacement];
     const int internalCoordinateCount = modelHeader[ModelInternalCoordinateCount];
-    float3 rotationVector = float3(committedFrame[15], committedFrame[16], committedFrame[17]),
-           translationIncrement = float3(0);
+    float3 rotationVector = loadPackedFloat3(committedFrame + 15), translationIncrement = float3(0);
     if (modelHeader[ModelHasFreeFrame]) {
-        rotationVector += float3(coordinates[internalCoordinateCount], coordinates[internalCoordinateCount + 1],
-                                 coordinates[internalCoordinateCount + 2]);
-        translationIncrement =
-            float3(coordinates[internalCoordinateCount + 3], coordinates[internalCoordinateCount + 4],
-                   coordinates[internalCoordinateCount + 5]);
+        rotationVector += loadPackedFloat3(coordinates + internalCoordinateCount);
+        translationIncrement = loadPackedFloat3(coordinates + internalCoordinateCount + 3);
     }
-    const float3x3 committedRotation = float3x3(float3(committedFrame[0], committedFrame[3], committedFrame[6]),
-                                                float3(committedFrame[1], committedFrame[4], committedFrame[7]),
-                                                float3(committedFrame[2], committedFrame[5], committedFrame[8]));
+    const float3x3 committedRotation = loadRowMajor3x3(committedFrame);
     const float3 worldPoint = evaluateWorldPosition(
         contributions, firstContribution, contributionCount, restPoint, coordinates,
         modelIntegers + modelHeader[ModelNodeCoordinateIndices], modelIntegers + modelHeader[ModelClampedNodes],
@@ -92,9 +84,7 @@ static inline void evaluatePositionWork(device const int* modelIntegers,
     device float* destination = point < cubatureCount
                                     ? evaluationOutput + instance[InstanceCubaturePositions] + 3 * point
                                     : probeResults + long(point - cubatureCount) * (3 + 3 * coordinateCount);
-    destination[0] = worldPoint.x;
-    destination[1] = worldPoint.y;
-    destination[2] = worldPoint.z;
+    storePackedFloat3(destination, worldPoint);
 }
 static inline void evaluateSampleWork(device const int* modelIntegers,
                                       device const float* modelScalars,
@@ -203,24 +193,18 @@ static inline void evaluateSampleWork(device const int* modelIntegers,
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // 3. the frame
-    float3x3 currentRotation = loadRowMajorMatrix(placementScratch + PlacementRotation),
-             rotationLeftJacobian = loadRowMajorMatrix(placementScratch + PlacementRotationJacobian);
-    float3 rotationVector = float3(committedFrame[15], committedFrame[16], committedFrame[17]),
-           translationIncrement = float3(0);
+    const float3x3 currentRotation = loadRowMajor3x3(placementScratch + PlacementRotation);
+    const float3x3 rotationJacobian = loadRowMajor3x3(placementScratch + PlacementRotationJacobian);
+    float3 rotationVector = loadPackedFloat3(committedFrame + 15), translationIncrement = float3(0);
     if (modelHeader[ModelHasFreeFrame]) {
-        rotationVector += float3(coordinates[internalCoordinateCount], coordinates[internalCoordinateCount + 1],
-                                 coordinates[internalCoordinateCount + 2]);
-        translationIncrement =
-            float3(coordinates[internalCoordinateCount + 3], coordinates[internalCoordinateCount + 4],
-                   coordinates[internalCoordinateCount + 5]);
+        rotationVector += loadPackedFloat3(coordinates + internalCoordinateCount);
+        translationIncrement = loadPackedFloat3(coordinates + internalCoordinateCount + 3);
     }
-    float3x3 committedRotation = float3x3(float3(committedFrame[0], committedFrame[3], committedFrame[6]),
-                                          float3(committedFrame[1], committedFrame[4], committedFrame[7]),
-                                          float3(committedFrame[2], committedFrame[5], committedFrame[8]));
+    const float3x3 committedRotation = loadRowMajor3x3(committedFrame);
     const float3 bodyPosition = float3(pointScratch[SampleBodyPosition], pointScratch[SampleBodyPosition + 1],
                                        pointScratch[SampleBodyPosition + 2]),
-                 rotatedBodyPosition = rotateBodyPoint(committedRotation, rotationVector, bodyPosition),
-                 translationLow = float3(committedFrame[12], committedFrame[13], committedFrame[14]);
+                 rotatedBodyPosition = rotateByRotationVector(rotationVector, committedRotation * bodyPosition),
+                 translationLow = loadPackedFloat3(committedFrame + 12);
     device float* probeOutput =
         isProbe ? probeResults + long(point - cubatureCount) * (3 + 3 * coordinateCount) : nullptr;
     if (isProbe) {
@@ -660,7 +644,7 @@ static inline void evaluateSampleWork(device const int* modelIntegers,
     }
     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     // 5. the Jacobian rows, one lane localContribution column
-    const float3x3 rotationColumns = pointRotationJacobian(rotatedBodyPosition, rotationLeftJacobian);
+    const float3x3 rotationColumns = pointRotationJacobian(rotatedBodyPosition, rotationJacobian);
     const int jacobianStride = int(instance[InstanceJacobianStride]),
               productStride = int(instance[InstanceProductStride]);
     const int sortedSampleRow =
