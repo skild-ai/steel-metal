@@ -165,11 +165,18 @@ extension SteelMetalSolver {
                 var layout = SIMD2(UInt32(model.contactBodyOfShape.count), 0)
                 encoder.setBytes(&layout, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 14)
             }
-            if !observables.isEmpty { bind([bRowBlockMeta], from: 15) }
+            if hasObservedRows { bind([bRowBlockMeta], from: 15) }
             if let angular = bModel["shapeAngularFriction"] {
                 bind([angular], from: 16)
                 var layout = SIMD2(UInt32(model.contactBodyOfShape.count), 0)
                 encoder.setBytes(&layout, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 17)
+            }
+            if contactProbeLibrary {
+                // A freshly constructed scratch solver may be stepped before probes are enabled.
+                var base = UInt32(contactProbeBatch?.base ?? model.worldCount)
+                bind([contactProbeBatch?.bodies ?? bodyA, contactProbeBatch?.perturbations ?? bBodyQ], from: 18)
+                encoder.setBytes(&base, length: MemoryLayout<UInt32>.stride, index: 20)
+                encoder.setBuffer(contactProbeBatch?.stationaryLinks ?? bodyB, offset: 0, index: 21)
             }
             dispatchPairs(externalContacts)
             predict(records.points)
@@ -200,7 +207,7 @@ extension SteelMetalSolver {
             if let bodyAdhesion = bModel["bodyAdhesion"], let staticAdhesion = bModel["staticAdhesion"] {
                 bind([bodyAdhesion, staticAdhesion], from: 16)
             }
-            if !observables.isEmpty { bind([bRowBlockMeta], from: 18) }
+            if hasObservedRows { bind([bRowBlockMeta], from: 18) }
             bind([modelBuffer("bodyResponds")], from: 19)
             dispatchPairs(contacts)
             predict(nil)

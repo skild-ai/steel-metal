@@ -3,12 +3,34 @@
 from __future__ import annotations
 
 import ctypes
+from enum import IntEnum, IntFlag
 import os
 from pathlib import Path
 
 from .errors import raise_for_status
 
 ABI_VERSION = 1
+
+
+class BackwardRecordFlag(IntFlag):
+    HELD_INTERVAL = 1
+    DEFER_CONTACT_SOLVE = 2
+
+
+class BackwardBuffer(IntEnum):
+    FACTORS = 0
+    PROBE_JACOBIAN = 1
+    PROBE_SAMPLES = 2
+    DRIVE_GAINS = 3
+    FREE_COLUMNS = 4
+    EFFECTIVE_MASS = 5
+    ACTIVE_DRIVES = 6
+    ROOT_QUATERNIONS = 9
+    SUPPORT_MODES = 10
+    CONTACT_BASIS = 11
+    CONTACT_GEOMETRY = 12
+    ANCHOR_BIRTH = 13
+    ANCHOR_RESPONSE = 14
 
 FRICTION_LAW = {"preset": 0, "material": 1, "fixed_normal": 2, "bisection": 3,
                 "bisection_desaxce": 4, "bisection_de_saxce": 4, "coulomb_newton": 5}
@@ -345,6 +367,96 @@ def _load() -> ctypes.CDLL:
         fn = getattr(lib, name)
         fn.argtypes = argtypes
         fn.restype = restype
+    if hasattr(lib, "steel_backward_release_buffer"):
+        lib.steel_backward_release_buffer.argtypes = [vp]
+        lib.steel_backward_release_buffer.restype = None
+    if hasattr(lib, "steel_backward_destroy"):
+        lib.steel_backward_destroy.argtypes = [vp]
+        lib.steel_backward_destroy.restype = None
+    optional = {
+        "steel_backward_create_scene": [
+            vp,
+            P(ctypes.c_int32),
+            P(ctypes.c_float),
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            P(ctypes.c_float),
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_int32,
+            P(vp),
+        ],
+        "steel_backward_create_scene_with_barrier": [
+            vp,
+            P(ctypes.c_int32),
+            P(ctypes.c_float),
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            P(ctypes.c_float),
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_int32,
+            P(vp),
+        ],
+        "steel_backward_anchor_points": [vp, ctypes.POINTER(ctypes.c_uint32)],
+        "steel_backward_anchor_lineage": [
+            vp,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint64),
+            vp,
+            vp,
+        ],
+        "steel_backward_copy_anchor_derivatives": [
+            vp,
+            ctypes.c_uint32,
+            vp,
+            ctypes.c_uint64,
+        ],
+        "steel_fd_sim_create": [vp, P(SimDesc), P(vp)],
+        "steel_fd_configure": [
+            vp,
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_float,
+        ],
+        "steel_fd_configure_directions": [
+            vp, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_float, ctypes.c_float, P(ctypes.c_float),
+        ],
+        "steel_sim_set_contact_refresh_substeps": [vp, ctypes.c_uint32],
+        "steel_fd_velocity": [vp, P(vp)],
+        "steel_backward_finish_batch": [P(vp), ctypes.c_uint32],
+        "steel_backward_discard_batch": [P(vp), ctypes.c_uint32],
+        "steel_backward_record_steps": [
+            P(vp),
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            P(ctypes.c_double),
+        ],
+        "steel_backward_get_contact_row_capacity": [vp, P(ctypes.c_uint32)],
+        "steel_backward_recorded_buffer": [vp, ctypes.c_uint32, P(vp)],
+        "steel_backward_get_contact_residuals": [vp, P(ctypes.c_float), ctypes.c_uint32],
+        "steel_backward_get_normal_impulses": [vp, P(ctypes.c_float), ctypes.c_uint64],
+        "steel_backward_step": [vp, ctypes.c_uint32, P(ctypes.c_double)],
+        "steel_backward_apply": [
+            vp,
+            P(ctypes.c_float),
+            ctypes.c_uint64,
+            P(ctypes.c_float),
+            ctypes.c_uint64,
+            P(ctypes.c_float),
+            P(ctypes.c_double),
+        ],
+        "steel_sim_serial_gpu_time": [vp, P(ctypes.c_double)],
+    }
+    for name, argtypes in optional.items():
+        fn = getattr(lib, name, None)
+        if fn is not None:
+            fn.argtypes = argtypes
+            fn.restype = st
     abi = lib.steel_abi_version()
     if abi != ABI_VERSION:
         raise ImportError(f"{path} has C ABI version {abi}; this package expects {ABI_VERSION}")

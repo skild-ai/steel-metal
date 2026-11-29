@@ -89,6 +89,14 @@ final class SteelDeviceMotionPublication {
             MTLSize(width: solver.model.articulationCount, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(
                 width: min(64, solver.publishMotion.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
+        if let probe = solver.contactProbeBatch {
+            var worlds = UInt32(solver.model.worldCount)
+            encoder.setBytes(&worlds, length: 4, index: 0)
+            for (i, b) in [probe.bodies, probe.perturbations, targets, positions, linear].enumerated() {
+                encoder.setBuffer(b, offset: 0, index: i + 1)
+            }
+            solver.dispatch(encoder, probe.publish, threads: Int(worlds))
+        }
         if let prescribedRotations, let pipeline = solver.publishPrescribedMotion {
             var seconds = Float(time)
             encoder.setBytes(&seconds, length: MemoryLayout<Float>.stride, index: 0)

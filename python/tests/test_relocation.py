@@ -24,6 +24,11 @@ print(float(sim.joint_q.numpy()[0, 2]))
 arm = sm.Sim(sm.pushing_arm(), worlds=1)  # the collision pipeline compiles its own shaders
 arm.step()
 assert arm.contact_pipeline == "pipeline"
+with sm.Sim(sm.free_box(), worlds=1, preset="newton") as recorded:
+    tape = recorded.backward_tape()
+    tape.step(1)
+    seed = np.ones((1, recorded.dofs_per_world), dtype=np.float32)
+    assert np.isfinite(tape.backward(seed, seed)["qd"]).all()
 """
 
 
@@ -46,7 +51,8 @@ def test_staged_library_loads_shaders_from_its_own_folder(tmp_path):
     bundle = (folder / stage_native.BUNDLE).resolve()
     relative = Path(shaders).resolve().relative_to(bundle)
     assert relative in (Path("Shaders"), Path("Contents/Resources/Shaders"))
-    assert (bundle / relative / "steel.metal").is_file()
+    for shader in ["Serial/Solver.metal", "Serial/ContactBlocks.metal"]:
+        assert (bundle / relative / shader).is_file()
     assert 0.0 < float(height) < 0.5  # the box fell toward the ground
     assert (folder / "steel-metal_SteelCollision.bundle").is_dir()
 

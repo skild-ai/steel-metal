@@ -1162,3 +1162,86 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         return result
     }
 }
+
+extension RigidContactGPUProducer {
+    /// Pose-independent capacity for recording compact adjoint tapes. The
+    /// narrow phase's inline manifold limit bounds all other primitive pairs.
+    package func backwardWitnessCapacity(upTo limit: Int) -> Int? {
+        guard let pairs = precomputedPairs(limitDensity: false) else { return nil }
+        let kinds = shapeType.contents().assumingMemoryBound(to: UInt32.self)
+        let boundedKinds: Set<UInt32> = [
+            ColliderKindGPU.box, ColliderKindGPU.sphere, ColliderKindGPU.torus, ColliderKindGPU.capsule,
+            ColliderKindGPU.cylinder, ColliderKindGPU.cone, ColliderKindGPU.ellipsoid,
+            ColliderKindGPU.hull, ColliderKindGPU.plane,
+        ]
+        var counts = [Int](repeating: 0, count: layout.worldOrigins.count)
+        for pair in pairs {
+            let a = Int(pair.x), b = Int(pair.y)
+            let w = max(layout.identities[a].world, layout.identities[b].world)
+            let ka = kinds[a] & ~ColliderKindGPU.worldRoundAnchor
+            let kb = kinds[b] & ~ColliderKindGPU.worldRoundAnchor
+            guard boundedKinds.contains(ka), boundedKinds.contains(kb) else { return nil }
+            let witnesses: Int
+            if ka == ColliderKindGPU.plane || kb == ColliderKindGPU.plane {
+                switch ka == ColliderKindGPU.plane ? kb : ka {
+                case ColliderKindGPU.plane: witnesses = 0
+                case ColliderKindGPU.sphere, ColliderKindGPU.ellipsoid: witnesses = 1
+                case ColliderKindGPU.capsule: witnesses = 2
+                case ColliderKindGPU.cylinder, ColliderKindGPU.cone, ColliderKindGPU.torus: witnesses = 4
+                default: witnesses = collisionMaxContacts
+                }
+            } else {
+                witnesses = collisionMaxContacts
+            }
+            counts[Int(w)] += witnesses
+            if counts[Int(w)] > limit { return nil }
+        }
+        return max(1, counts.max() ?? 0)
+    }
+
+    /// Use during recording to append the query to the forward command.
+    package func encodeBackwardCandidates(
+        into command: MTLCommandBuffer,
+        publish: (MTLCommandBuffer) throws -> Void
+    ) throws -> RigidContactMetalBatch {
+        try reserveRigidEncoding(into: command)
+        do {
+            try publish(command)
+            return try encodeRigidContacts(into: command)
+        } catch {
+            try? cancelRigidEncoding(command)
+            throw error
+        }
+    }
+
+    /// Read a query only after its owner has waited for the command.
+    package func readBackwardCandidates(_ batch: RigidContactMetalBatch) throws -> [RigidContactRecord] {
+        try finishBackwardCandidates(batch)
+        let pairCount = Int(batch.header.contents().assumingMemoryBound(to: UInt32.self).pointee)
+        return try batch.storage.hostRecords(pairCount: pairCount)
+    }
+
+    /// Validate a GPU-consumed stream after its forward owner has synchronized.
+    package func finishBackwardCandidates(_ batch: RigidContactMetalBatch) throws {
+        guard let command = encodedCommand, batch.header === header else {
+            throw ProducerError.invalidEncoding("missing backward candidate submission")
+        }
+        guard command.status == .completed else {
+            throw ProducerError.commandFailed(command.error.map { "\($0)" } ?? "unknown")
+        }
+        encodedCommand = nil
+        try checkCompletedDetection()
+    }
+
+    /// The first step of a rollout has no previous forward submission.
+    package func backwardCandidates(
+        publish: (MTLCommandBuffer) throws -> Void
+    ) throws -> [RigidContactRecord] {
+        guard let command = queue.makeCommandBuffer() else { throw ProducerError.commandBufferUnavailable }
+        command.label = "Steel backward contact candidates"
+        let batch = try encodeBackwardCandidates(into: command, publish: publish)
+        command.commit()
+        command.waitUntilCompleted()
+        return try readBackwardCandidates(batch)
+    }
+}

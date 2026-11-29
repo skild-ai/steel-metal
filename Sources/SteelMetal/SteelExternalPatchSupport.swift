@@ -8,6 +8,8 @@ public struct SteelContactPatchLeaf: Sendable, Equatable {
     public var center: F3
     public var radius: Float
     public var dynamicFriction: Float
+    /// A spherical collision witness has a world-normal surface offset on a plane.
+    public var isSphere: Bool = false
 
     public init(center: F3, radius: Float, dynamicFriction: Float) {
         self.center = center
@@ -48,6 +50,7 @@ public struct SteelContactPatchLeaf: Sendable, Equatable {
             }
         }
         self.init(center: center, radius: radius, dynamicFriction: c.dynamicFriction)
+        isSphere = !c.isInfinitePlane && c.shape == .sphere && c.convexAssetID == nil && c.convexHullVertices.isEmpty
     }
 }
 
@@ -113,6 +116,7 @@ extension SteelModel {
                 if owner >= 0, Int(owner) < perWorld {
                     let b = w * perWorld + Int(owner)
                     leaf.radius = bodyShape[b].patchRadius
+                    if case .sphere = bodyShape[b] { leaf.isSphere = true }
                     leaf.dynamicFriction = bodyFriction[b]
                 } else if owner == -1 {
                     leaf.radius = 1e6

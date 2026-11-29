@@ -459,6 +459,8 @@ typedef struct steel_link_info {
 } steel_link_info;
 
 steel_status steel_model_get_link_info(const steel_model* model, uint32_t link, steel_link_info* out);
+/* Maximum substeps between serial collision refreshes. Probe batches always refresh every substep. */
+steel_status steel_sim_set_contact_refresh_substeps(steel_sim* sim, uint32_t substeps);
 steel_status steel_sim_get_link_info(const steel_sim* sim, uint32_t link, steel_link_info* out);
 
 typedef int32_t steel_buffer_id;
@@ -614,6 +616,71 @@ steel_status steel_sim_restore(steel_sim* sim, const steel_snapshot* snapshot, c
 /* Number of worlds held by a snapshot (0 for NULL). */
 uint64_t steel_snapshot_world_count(const steel_snapshot* snapshot);
 void steel_snapshot_destroy(steel_snapshot* snapshot);
+
+/* One reusable control-step tape. points_xyzw contains local center xyz and radius per link.
+ * Terrain is center xyz followed by half-extents xyz for a box, or center.z for a plane. */
+typedef struct steel_backward_tape steel_backward_tape;
+steel_status steel_backward_create_scene(steel_sim* sim,
+                                const int32_t* links,
+                                const float* points_xyzw,
+                                uint32_t count,
+                                int32_t is_box,
+                                const float* terrain,
+                                float band,
+                                float friction,
+                                int32_t finite_difference, steel_backward_tape** out);
+/* As above, with an explicit positive contact barrier energy in joules per shape pair. */
+steel_status steel_backward_create_scene_with_barrier(steel_sim* sim, const int32_t* links,
+                                const float* points_xyzw, uint32_t count, int32_t is_box,
+                                const float* terrain, float band, float friction,
+                                float contact_barrier_energy, int32_t finite_difference, steel_backward_tape** out);
+steel_status steel_backward_anchor_points(steel_backward_tape* tape, uint32_t* count);
+steel_status steel_backward_anchor_lineage(steel_backward_tape* tape, uint32_t count, uint64_t* generation, uint64_t* origins, int32_t* indices);
+steel_status steel_backward_copy_anchor_derivatives(steel_backward_tape* tape, uint32_t index, float* out, uint64_t count);
+/* Create a serial simulator with the contact probe kernels. The descriptor ABI is shared with steel_sim_create. */
+steel_status steel_fd_sim_create(const steel_model* model, const steel_sim_desc* desc, steel_sim** out);
+/* A scratch serial sim contains base nominal worlds and 8 signed replicas per support.
+ * For one support pass -1 for right. All worlds must receive identical replicated controls. */
+steel_status steel_fd_configure(steel_sim* sim, uint32_t base, int32_t left, int32_t right, float gap, float speed);
+/* As above, with one world-space unit gap direction (xyz) per support. NULL uses +z. */
+steel_status steel_fd_configure_directions(steel_sim* sim, uint32_t base, int32_t left, int32_t right,
+                                          float gap, float speed, const float* directions);
+/* Retained pre-integration solver velocity; release with steel_backward_release_buffer. */
+steel_status steel_fd_velocity(steel_sim* sim, void** buffer);
+/* HELD_INTERVAL preserves the hard contact cadence across a held control.
+ * DEFER_CONTACT_SOLVE groups independent contact pullbacks for finish_batch. The flags may be combined. */
+enum { STEEL_BACKWARD_HELD_INTERVAL = 1, STEEL_BACKWARD_DEFER_CONTACT_SOLVE = 2 };
+steel_status steel_backward_record_steps(steel_backward_tape* const* tapes, uint32_t count, int32_t flags, double* gpu_seconds);
+/* Finish deferred contact pullbacks on distinct tapes from the same simulator. */
+steel_status steel_backward_finish_batch(steel_backward_tape* const* tapes, uint32_t count);
+/* Drop recordings and deferred contact solves without submitting GPU work. */
+steel_status steel_backward_discard_batch(steel_backward_tape* const* tapes, uint32_t count);
+steel_status steel_backward_step(steel_backward_tape* tape, uint32_t substeps, double* gpu_seconds);
+/* World-major arrays within each plane. state_seeds: 2*dofs (pose tangent, velocity);
+ * normal_seeds: sites or NULL; output: 5*dofs (pose tangent, velocity, pos/vel target, torque). */
+steel_status steel_backward_apply(steel_backward_tape* tape,
+                                  const float* state_seeds,
+                                  uint64_t dofs,
+                                  const float* normal_seeds,
+                                  uint64_t sites,
+                                  float* output,
+                                  double* gpu_seconds);
+steel_status steel_backward_get_normal_impulses(steel_backward_tape* tape, float* output, uint64_t sites);
+/* Absolute scaled residual for each world with the sign bit set when a damped adjoint was used. */
+steel_status steel_backward_get_contact_residuals(steel_backward_tape* tape, float* output, uint32_t worlds);
+/* Row capacity per world for the recorded basis and contact-geometry slopes. */
+steel_status steel_backward_get_contact_row_capacity(steel_backward_tape* tape, uint32_t* capacity);
+/* Retained read-only Metal buffers, valid until tape reuse. Release with steel_backward_release_buffer. */
+enum {
+    STEEL_BACKWARD_FACTORS, STEEL_BACKWARD_PROBE_JACOBIAN, STEEL_BACKWARD_PROBE_SAMPLES, STEEL_BACKWARD_DRIVE_GAINS,
+    STEEL_BACKWARD_FREE_COLUMNS, STEEL_BACKWARD_EFFECTIVE_MASS, STEEL_BACKWARD_ACTIVE_DRIVES,
+    STEEL_BACKWARD_ROOT_QUATERNIONS = 9, STEEL_BACKWARD_SUPPORT_MODES, STEEL_BACKWARD_CONTACT_BASIS,
+    STEEL_BACKWARD_CONTACT_GEOMETRY, STEEL_BACKWARD_ANCHOR_BIRTH, STEEL_BACKWARD_ANCHOR_RESPONSE
+};
+steel_status steel_backward_recorded_buffer(steel_backward_tape* tape, uint32_t index, void** buffer);
+void steel_backward_release_buffer(void* buffer);
+void steel_backward_destroy(steel_backward_tape* tape);
+steel_status steel_sim_serial_gpu_time(steel_sim* sim, double* seconds);
 
 /* Per-world status bits. */
 enum {

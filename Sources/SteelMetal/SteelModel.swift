@@ -602,6 +602,8 @@ public enum SteelDeterminism: Int32, Sendable {
 }
 
 public struct SteelOptions: Sendable {
+    /// Compile the support-perturbation kernels for a dedicated serial contact probe batch.
+    public var contactProbeKernels = false
     public var deterministic: SteelDeterminism = .notGuaranteed
     public var constraintFamilies: SteelConstraintFamilyLimits?
     public var propagationColorOrder: SteelPropagationColorOrder = .native

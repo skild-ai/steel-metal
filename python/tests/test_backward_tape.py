@@ -1,0 +1,186 @@
+"""Articulation, drive, integration and tape regressions for the serial VJP."""
+
+import numpy as np
+import pytest
+import steel_metal as sm
+
+from backward_fixtures import DT, assert_state, basis, mlx_vjp, record, scene, serial, signed, state
+
+
+@pytest.mark.parametrize("steps", [1, 4])
+def test_free_swing_control_pullback_and_tape_reuse(steps):
+    with serial(sm.pendulum_chain(2, stiffness=0.8, damping=0.03), 2, dt=.002) as sim:
+        q = np.tile([.3, -.4], (2, 1)).astype("f")
+        v = np.tile([.45, -.6], (2, 1)).astype("f")
+        pose, rate = np.eye(2, dtype="f"), np.array([[.2, 1], [1, .2]], "f")
+        direction = np.tile([.7, -.2], (2, 1)).astype("f")
+        sim.set_state(q, v)
+        tape = record(sim, steps)
+        grad = tape.backward(pose, rate)
+        for channel in ("joint_torque", "target_pos", "target_vel"):
+            losses = []
+            for sign in (1, -1):
+                sim.set_state(q, v)
+                sim.step(steps, **{channel: sign * .1 * direction})
+                p, u = state(sim)
+                losses.append((p * pose + u * rate).sum(axis=1))
+            np.testing.assert_allclose((grad[channel] * direction).sum(1),
+                                       (losses[0] - losses[1]) / .2, rtol=.04, atol=3e-6)
+            sim.set_inputs(**{channel: 0})
+        np.testing.assert_array_equal(tape.backward(pose, rate)["joint_torque"], grad["joint_torque"])
+
+
+@pytest.mark.parametrize("active", [True, False], ids=["active", "saturated"])
+def test_capped_revolute_drive_and_gravity(active):
+    dt, mass, arm, inertia = DT, 1.2, .4, .025
+    kp, kd, angle = 80., 2., .6
+    motor = sm.Link(joint="revolute", axis=(0, 1, 0), com=(arm, 0, 0), mass=mass,
+                    inertia=(inertia,) * 3, stiffness=kp, damping=kd, effort_limit=1.5)
+    with serial(scene(motor, gravity=(0, 0, -9.81)), 3, iterations=12) as sim:
+        epsilon = .001
+        q = np.array([[angle], [angle + epsilon], [angle - epsilon]], "f")
+        sim.set_state(q)
+        tape = record(sim, target_pos=angle + (.01 if active else 1.0))
+        seed = np.ones_like(q)
+        grad = tape.backward(0 * seed, seed)
+        effective = inertia + mass * arm**2 + active * dt * (kd + dt * kp)
+        expected_q = dt * (-mass * 9.81 * arm * np.sin(angle) - active * kp) / effective
+        np.testing.assert_allclose([signed(state(sim)[1], epsilon)[0, 0], grad["q_tangent"][0, 0]],
+                                   expected_q, rtol=.001, atol=1e-4)
+        for name, expected in {
+            "target_pos": active * dt * kp / effective,
+            "target_vel": active * dt * kd / effective,
+            "qd": 1 - active * dt * (kd + dt * kp) / effective,
+            "joint_torque": dt / effective,
+        }.items():
+            np.testing.assert_allclose(grad[name][0], expected, atol=1e-4, rtol=.001)
+
+
+@pytest.mark.parametrize("gap,beta", [(.002, 1.), (-.001, .2)])
+def test_joint_stop_transfers_pitch_to_parent(gap, beta):
+    model = scene(sm.Link(joint="revolute", inertia=(.4,) * 3),
+                  sm.Link(joint="revolute", parent=0, inertia=(.1,) * 3, limits=(0, 2)))
+    q = np.zeros((3, 2), "f")
+    q[:, 1] = gap + np.array([0, 1e-4, -1e-4])
+    v = np.tile([0, -1], (3, 1)).astype("f")
+    with serial(model, 3, iterations=12) as sim:
+        sim.set_state(q, v)
+        tape = record(sim)
+        measured = signed(state(sim)[1], 1e-4)[0]
+        for axis, transfer in enumerate((-.2, 1.)):
+            seed = basis(v, axis)
+            grad = tape.backward(0 * seed, seed)
+            np.testing.assert_allclose([measured[axis], grad["q_tangent"][0, 1]],
+                                       -transfer * beta / DT, rtol=.001)
+            np.testing.assert_allclose(grad["qd"][0, 1], .2 if axis == 0 else 0, atol=1e-4)
+
+
+@pytest.mark.parametrize("joints", [7, 17, 35, 65])
+def test_dense_chain_matches_known_mass_matrix(joints):
+    inertia = np.linspace(.08, .19, joints)
+    armature = np.linspace(.35, .62, joints)
+    links = [sm.Link(parent=i - 1, axis=(0, 1, 0), inertia=(float(m),) * 3,
+                     armature=float(a)) for i, (m, a) in enumerate(zip(inertia, armature, strict=True))]
+    upstream = np.tril(np.ones((joints, joints)))
+    mass = upstream.T @ (inertia[:, None] * upstream) + np.diag(armature)
+    torque, seed = np.random.default_rng(joints).uniform(-1, 1, (2, 3, joints)).astype("f")
+    epsilon = .01
+    with serial(scene(*links), 6, iterations=12) as sim:
+        tape = record(sim, joint_torque=epsilon * np.concatenate((torque, -torque)))
+        rate = state(sim)[1]
+        np.testing.assert_allclose((rate[:3] - rate[3:]) / (2 * epsilon),
+                                   DT * np.linalg.solve(mass, torque.T).T, rtol=2e-4, atol=3e-7)
+        seed = np.tile(seed, (2, 1))
+        np.testing.assert_allclose(tape.backward(0 * seed, seed)["joint_torque"],
+                                   DT * np.linalg.solve(mass, seed.T).T, rtol=2e-4, atol=3e-7)
+
+
+@pytest.mark.parametrize("joint", ["ball", "d6"])
+def test_multiaxis_pendulum_signed_pose_rate_and_torque(joint):
+    axes = {} if joint == "ball" else dict(linear_axes=[sm.JointAxis((0, 0, 1))],
+                                          angular_axes=[sm.JointAxis((1, 0, 0)), sm.JointAxis((0, 1, 0))])
+    link = sm.Link(joint=joint, mass=2, inertia=(.2, .3, .35), com=(.2, -.1, .12), **axes)
+    with serial(scene(link, gravity=(0, 0, -9.81)), 7) as sim:
+        q, _ = state(sim)
+        if joint == "d6":
+            q[:] = [.12, .28, -.32]
+        v = np.tile([.3, -.21, .17], (7, 1)).astype("f")
+        tau = np.tile([.1, -.18, .4], (7, 1)).astype("f")
+        direction, width = np.array([.4, -.3, .9], "f"), .002
+        delta = width * direction
+        v[1:3] += [delta, -delta]
+        tau[3:5] += [delta, -delta]
+        if joint == "ball":
+            scalar = np.sqrt(1 - delta @ delta / 4)
+            q[5:7] = [[*(delta / 2), scalar], [*(-delta / 2), scalar]]
+        else:
+            q[5:7] += [delta, -delta]
+        sim.set_state(q, v)
+        tape = record(sim, joint_torque=tau)
+        seed = np.tile([.8, .2, -.3], (7, 1)).astype("f")
+        grad = tape.backward(0 * seed, seed)
+        measured = signed(state(sim)[1] @ seed[0], width)
+        predicted = [grad[field][0] @ direction for field in ("qd", "joint_torque", "q_tangent")]
+        np.testing.assert_allclose(predicted, measured, atol=3e-5, rtol=.006)
+
+
+def test_grouped_two_root_snapshots_and_damped_integration():
+    from steel_metal.backward_mlx import MLXRecording
+
+    dt = .02
+    model = scene(sm.Link(joint="revolute"))
+    for i in range(2):
+        model.add_articulation([sm.Link(name=f"root_{i}", joint="free", mass=1 + i,
+                                        inertia=(1,) * 3, angular_damping=2)])
+    with serial(model, 3, dt=dt) as sim:
+        q, v = state(sim)
+        q[:, 8] = 2
+        v[:, 4:7] = [[0, 0, 0], [.001, 0, 0], [-.001, 0, 0]]
+        v[:, 10:13] = [0, .4, 0]
+        sim.set_state(q, v)
+        start = sim.snapshot()
+        hard = []
+        for _ in range(2):
+            sim.step(1)
+            hard.append(state(sim))
+        sim.restore(start)
+        tapes = [sim.backward_tape(band=band) for band in (.015, .025)]
+        tapes[0].step_sequence(tapes)
+        assert_state(sim, hard[-1])
+        for tape, (pose, _) in zip(tapes, hard, strict=True):
+            np.testing.assert_array_equal(MLXRecording.grouped_root(tape),
+                                          np.stack([pose[:, 4:8], pose[:, 11:15]], axis=1))
+        tape = tapes[0]
+        seed = basis(v, 4)
+        pose = tape.backward(seed, 0 * seed)
+        rate = tape.backward(0 * seed, seed)
+        angle = 2 * np.arctan2(hard[0][0][:, 4], hard[0][0][:, 7])
+        np.testing.assert_allclose([signed(angle, .001)[0], pose["qd"][0, 4],
+                                    pose["joint_torque"][0, 4] / dt], dt, atol=2e-6)
+        np.testing.assert_allclose(rate["qd"][0, [0, 4, 10]], [0, 1 - 2 * dt, 0], atol=2e-6)
+        np.testing.assert_allclose(mlx_vjp(tape, seed, 0 * seed),
+                                   np.stack(list(pose.values())), rtol=2e-5, atol=1e-6)
+
+
+def test_distal_torque_through_floating_branched_tree():
+    links = [sm.Link(joint="free", angular_damping=0)]
+    for x, y in ((-.3, -.18), (.3, -.18), (-.3, .18), (.3, .18)):
+        parent = 0
+        for anchor, axis in [((x, y, 0), (0, 1, 0)), ((0, 0, -.18), (1, 0, 0)),
+                             ((0, 0, -.18), (0, 0, 1))]:
+            links.append(sm.Link(joint="revolute", parent=parent, axis=axis, parent_anchor=sm.Pose(anchor),
+                                 com=(.02, .01, -.09), inertia=(.04, .05, .02), mass=.7))
+            parent = len(links) - 1
+    with serial(scene(*links, gravity=(0, 0, -9.81)), 3) as sim:
+        q, v = state(sim)
+        q[:, 7:] = .25
+        torque = np.zeros_like(v)
+        torque[:, -1] = [0, .02, -.02]
+        sim.set_state(q, v)
+        tape = record(sim, joint_torque=torque)
+        expected = signed(state(sim)[1], .02)[0]
+        assert np.max(np.abs(expected[:-1])) > .001
+        for axis, slope in enumerate(expected):
+            seed = basis(v, axis)
+            np.testing.assert_allclose(tape.backward(0 * seed, seed)["joint_torque"][0, -1],
+                                       slope, atol=6e-5, rtol=.003)

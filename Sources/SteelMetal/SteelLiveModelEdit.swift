@@ -3,11 +3,11 @@ import SteelCore
 import simd
 
 /// One authored collider may expand into several ordered narrow-phase leaves.
-struct SteelEditedCollider {
+package struct SteelEditedCollider {
     let source: Int
-    let leaves: [Int]
+    package let leaves: [Int]
 
-    init<Owner: BinaryInteger>(body: Int, slot: Int, owners: [Owner], sources: [Int]) throws {
+    package init<Owner: BinaryInteger>(body: Int, slot: Int, owners: [Owner], sources: [Int]) throws {
         var seen: Set<Int> = [], selected: Int?, result: [Int] = []
         for leaf in owners.indices where Int(owners[leaf]) == body {
             let id = sources.indices.contains(leaf) ? sources[leaf] : leaf

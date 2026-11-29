@@ -469,7 +469,6 @@ def test_contact_observation_balances_weight(mode):
 
 
 @pytest.mark.parametrize("mode,option,reason", [
-    ("serial", {"contact_warmstart": True}, "warmstart"),
     ("colored", {"velocity_iterations": 1}, "velocity_iterations"),
     ("colored", {"contact_compliance": True}, "torsion"),
 ])
@@ -502,16 +501,24 @@ def test_torsion_capacity_loss_raises_even_with_warnings_disabled(mode):
             sim.step()
 
 
-def test_colored_torsion_rejects_a_mixed_persistent_patch():
-    model = sm.Model(ground=sm.Ground(friction=.5), gravity=(0, 0, -10)).add_articulation([
-        sm.Link(joint="free", angular_damping=0),
-        sm.Link(joint="fixed", parent=0, angular_damping=0, colliders=[
-            sm.Collider(sm.Sphere(.1), sm.Pose(position=(0., 0., .1)), friction=.5, min_torsional_patch_radius=.2),
-            sm.Collider(sm.Sphere(.1), sm.Pose(position=(.02, 0., .1)), friction=.5)])])
-    with sm.Sim(model, 1, solve_mode="colored", preset="newton", dt=.01, friction_anchor_beta=.2) as sim:
-        sim.set_state([[0., 0., -.00001, 0., 0., 0., 1.]], [[0., 0., 0., 0., 0., 1.]])
-        with pytest.raises(sm.UnsupportedModelError, match="patch mixes contacts"):
-            sim.step()
+@pytest.mark.parametrize("mode", ["serial", "colored"])
+def test_torsion_in_a_warm_started_mixed_patch(mode):
+    def spin(radius):
+        model = sm.Model(ground=sm.Ground(friction=.5), gravity=(0, 0, -10)).add_articulation([
+            sm.Link(joint="free", inertia=(1, 1, 1), angular_damping=0),
+            sm.Link(joint="fixed", parent=0, inertia=(1, 1, 1), angular_damping=0, colliders=[
+                sm.Collider(sm.Sphere(.1), sm.Pose(position=(0., 0., .0999)),
+                            friction=.5, min_torsional_patch_radius=radius),
+                sm.Collider(sm.Sphere(.1), sm.Pose(position=(.02, 0., .1)), friction=.5),
+                sm.Collider(sm.Sphere(.1), sm.Pose(position=(-.02, 0., .1)), friction=.5)])])
+        with sm.Sim(model, 1, solve_mode=mode, preset="newton", dt=.01,
+                    friction_anchor_beta=.2, contact_warmstart=True) as sim:
+            sim.set_state([[0., 0., -.00001, 0., 0., 0., 1.]], [[0., 0., 0., 0., 0., 3.]])
+            for _ in range(4):
+                sim.step()
+            return sim.joint_qd.numpy()[0, 5]
+
+    assert spin(.2) < spin(0) - 1e-4
 
 
 @pytest.mark.parametrize("anchors", [0., .2])

@@ -80,6 +80,7 @@ public enum SteelShaderResources {
             source("Shared/ContactHistory"),
             source("Shared/ContactGeometry"),
             source("Shared/FrictionAnchorHistory"),
+            source("Shared/SerialContactState"),
             source("Shared/SleepPolicy"),
             source("Shared/ContactReduction"),
             source("Shared/SupportPolygon"),
@@ -91,6 +92,26 @@ public enum SteelShaderResources {
 
     private static let libraryLock = NSLock()
     nonisolated(unsafe) private static var libraries: [String: MTLLibrary] = [:]
+    nonisolated(unsafe) private static var backwardPipelines: [ObjectIdentifier: [String: MTLComputePipelineState]] = [:]
+
+    static func backwardPipeline(_ name: String, in library: MTLLibrary) throws -> MTLComputePipelineState {
+        let key = ObjectIdentifier(library as AnyObject)
+        libraryLock.lock()
+        if let pipeline = backwardPipelines[key]?[name] {
+            libraryLock.unlock()
+            return pipeline
+        }
+        libraryLock.unlock()
+        guard let function = library.makeFunction(name: name) else {
+            throw SteelConfigurationError.unsupported("missing backward kernel \(name)")
+        }
+        let pipeline = try library.device.makeLabeledPipeline(function)
+        libraryLock.lock()
+        defer { libraryLock.unlock() }
+        if let cached = backwardPipelines[key]?[name] { return cached }
+        backwardPipelines[key, default: [:]][name] = pipeline
+        return pipeline
+    }
 
     /// `device.makeLibrary(source:options:)` through a process-wide cache keyed
     /// by device, source and compile options, so a second solver of the same

@@ -72,7 +72,9 @@ def test_errors_name_the_element(tmp_path):
     assert error.value.element == "robot/link[@name='a']/collision[0]/geometry/mesh"
 
     unknown = tmp_path / "unknown.urdf"
-    unknown.write_text("<robot name='x'><link name='a'/><link name='b'/>"
+    # Give both links valid volume so validation reaches the unknown joint type.
+    volume = "<collision><geometry><box size='1 1 1'/></geometry></collision>"
+    unknown.write_text(f"<robot name='x'><link name='a'>{volume}</link><link name='b'>{volume}</link>"
                        "<joint name='spin' type='screw'><parent link='a'/><child link='b'/></joint></robot>")
     with pytest.raises(sm.AssetError, match="screw") as error:
         sm.load(unknown)
