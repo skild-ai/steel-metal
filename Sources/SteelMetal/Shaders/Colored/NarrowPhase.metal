@@ -7,6 +7,14 @@ constant uint geometry_cylinder = 6u;
 constant uint geometry_box = 7u;
 constant uint geometry_cone = 9u;
 constant uint geometry_mesh_sdf = 11u;
+// Marks a queued manifold job whose hull is large enough for the SIMD-group pass.
+constant uint LARGE_HULL_JOB = 0x80000000u;
+#ifndef HAS_LARGE_HULLS
+#define HAS_LARGE_HULLS 0
+#endif
+#ifndef WIDE_MANIFOLDS
+#define WIDE_MANIFOLDS 0
+#endif
 
 // Adaptive detection only runs again if a body leaves its predicted path.
 inline float mesh_detection_interval(float dt, float frameDt, float detectionSlack, uint substep) {
@@ -230,7 +238,7 @@ struct ColoredNarrowPhase {
     }
 
     void collide_ordinary(uint2 shapes, device const float4* hullCenters,
-                          thread const NPCollisionHullTables& hulls) const {
+                          thread const NPCollisionHullTables& hulls, bool writes = true) const {
         const NPCShape a = ordinary_shape(shapes.x, hullCenters), b = ordinary_shape(shapes.y, hullCenters);
         const int ba = int(shape_field(shapes.x, 0u).x), bb = int(shape_field(shapes.y, 0u).x);
         NPPair pair = {};
@@ -258,6 +266,7 @@ struct ColoredNarrowPhase {
 #endif
             return;
         }
+        if (!writes) return;
         const uint seed = hash(shapes.x * 7919u + shapes.y * 104729u);
         const float3 normal = -found.normalBA;
         for (int i = 0; i < found.count; ++i) {
@@ -360,9 +369,21 @@ kernel void narrow_phase(device const float4* scene_f [[buffer(0)]],
     constexpr uint capacity = MAXC * 6u * sizeof(float4) / sizeof(uint2);
 #if BUILD_MANIFOLDS
     const uint count = min(load(&adapter.counters[15]), capacity);
-    for (uint i = group.x * threads.x + lane; i < count; i += groups.x * threads.x) {
-        adapter.collide_ordinary(jobs[i], hullCenters, hulls);
+#if WIDE_MANIFOLDS
+    // One SIMD group per large-hull job. Every lane runs the same query; the
+    // support scans split across lanes and lane 0 writes the contacts.
+    for (uint i = group.x; i < count; i += groups.x) {
+        const uint2 job = jobs[i];
+        if ((job.x & LARGE_HULL_JOB) == 0u) continue;
+        adapter.collide_ordinary(uint2(job.x & ~LARGE_HULL_JOB, job.y), hullCenters, hulls, lane == 0u);
     }
+#else
+    for (uint i = group.x * threads.x + lane; i < count; i += groups.x * threads.x) {
+        const uint2 job = jobs[i];
+        if (job.x & LARGE_HULL_JOB) continue;
+        adapter.collide_ordinary(job, hullCenters, hulls);
+    }
+#endif
     return;
 #endif
 #endif
@@ -375,7 +396,12 @@ kernel void narrow_phase(device const float4* scene_f [[buffer(0)]],
         if (kindA != SHAPE_PLANE && kindB != SHAPE_PLANE && ((kindA == SHAPE_BOX && kindB == SHAPE_BOX) || npUsesConvexQuery(kindA, kindB))) {
             const uint slot = fetch_add(&adapter.counters[15], 1u);
             if (slot < capacity) {
-                jobs[slot] = shapes;
+                bool large = false;
+#if HAS_LARGE_HULLS && NP_HAS_HULLS
+                large = (kindA == SHAPE_HULL && hulls.ranges[shapes.x].y > 64u)
+                        || (kindB == SHAPE_HULL && hulls.ranges[shapes.y].y > 64u);
+#endif
+                jobs[slot] = uint2(shapes.x | (large ? LARGE_HULL_JOB : 0u), shapes.y);
                 continue;
             }
         }

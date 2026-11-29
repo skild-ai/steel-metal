@@ -1,3 +1,6 @@
+#ifndef NPC_SIMD_SUPPORT
+#define NPC_SIMD_SUPPORT 0
+#endif
 // SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -66,7 +69,14 @@ inline NPCShapePoint npcShapeSupport(thread const NPCShape& s,
         uint best = 0u;
         // Full scan is Newton's deterministic correctness path. Canonical
         // vertex order plus the strict comparison gives stable tie-breaking.
+#if NPC_SIMD_SUPPORT
+        // A whole SIMD group evaluates the same query: split the scan across
+        // its lanes, then keep the largest product at the lowest index.
+        const uint lane = simd_prefix_exclusive_sum(1u), width = simd_sum(1u);
+        for (uint i = lane; i < range.y; i += width) {
+#else
         for (uint i = 0u; i < range.y; i++) {
+#endif
             float3 v = convexHullVertices[range.x + i].xyz;
             float d = dot(v, localDirection);
             if (d > bestDot) {
@@ -74,6 +84,10 @@ inline NPCShapePoint npcShapeSupport(thread const NPCShape& s,
                 best = i;
             }
         }
+#if NPC_SIMD_SUPPORT
+        const float top = simd_max(bestDot);
+        best = simd_min(bestDot == top ? best : UINT_MAX);
+#endif
         result.point = s.center + q_rotate(s.rotation, convexHullVertices[range.x + best].xyz);
         result.feature = (4u << 28) | (best & 0x0FFFFFFFu);
         return result;

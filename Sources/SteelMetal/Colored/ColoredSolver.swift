@@ -444,7 +444,7 @@ public final class ColoredSolver {
             bindings += collision.bindings(for: stage, motion: motion, grid: grid)
             if stage.usesMeshSDF {
                 bindings += (meshSDFBuffers + meshWork).enumerated().map { (index: 21 + $0.offset, buffer: $0.element) }
-            } else if stage == .narrowPhase || stage == .buildManifolds {
+            } else if stage == .narrowPhase || stage == .buildManifolds || stage == .buildManifoldsWide {
                 bindings += pairHullBuffers.enumerated().map { (index: 21 + $0.offset, buffer: $0.element) }
             }
             if stage == .solve || stage == .solveWide {
@@ -1218,6 +1218,9 @@ public final class ColoredSolver {
             // One thread per queued pair: each runs a complete convex query.
             let width = dispatch.threads.width
             groups = MTLSize(width: (narrowGroups + width - 1) / width, height: 1, depth: 1)
+        } else if dispatch.stage == .buildManifoldsWide {
+            // One SIMD group per queued pair with a large hull; the others skip it.
+            groups = MTLSize(width: min(narrowGroups, 4096), height: 1, depth: 1)
         }
         if dispatch.stage == .contactUpdate {
             // The kernel strides over the candidates by the threads it is dispatched with.

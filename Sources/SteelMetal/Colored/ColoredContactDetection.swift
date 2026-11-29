@@ -39,6 +39,7 @@ struct ColoredContactDetection {
             (.meshSDFGatherEnd, narrowInputs + [(10, .articulations)], size(512), size(32)),
             (.meshSDFContacts, narrowInputs + [(10, .articulations)], nil, size(32)),
             (.buildManifolds, narrowInputs, nil, size(64)),
+            (.buildManifoldsWide, narrowInputs, nil, size(32)),
         ]
     }
 
@@ -50,7 +51,7 @@ struct ColoredContactDetection {
         case .gridCount: return [(3, motion), (5, grid)]
         case .gridOffsets, .gridFill: return [(5, grid)]
         case .broadPhase: return [(3, motion), (6, grid)]
-        case .narrowPhase, .meshSDFJobs, .meshSDFGather, .meshSDFProjectEnd, .meshSDFGatherEnd, .meshSDFContacts, .buildManifolds: return [(3, motion)] + manifoldBindings(pointsIndex: 6)
+        case .narrowPhase, .meshSDFJobs, .meshSDFGather, .meshSDFProjectEnd, .meshSDFGatherEnd, .meshSDFContacts, .buildManifolds, .buildManifoldsWide: return [(3, motion)] + manifoldBindings(pointsIndex: 6)
         case .contactSortBlocks, .contactSortMerge: return manifoldBindings(pointsIndex: 14)
         default: return []
         }
