@@ -140,7 +140,8 @@ final class SteelReducedTests: XCTestCase {
         }
     }
 
-    private func runStepKernels(_ kernels: [(String, [MTLBuffer])], on gpu: MTLDevice) throws {
+    private func runStepKernels(_ kernels: [(String, [MTLBuffer])], on gpu: MTLDevice,
+                                threads: Int = 128, scratchBytes: Int = 0) throws {
         let library = try SteelReducedSolver.shaderLibrary(device: gpu)
         let queue = try XCTUnwrap(gpu.makeCommandQueue())
         let command = try XCTUnwrap(queue.makeCommandBuffer())
@@ -150,13 +151,57 @@ final class SteelReducedTests: XCTestCase {
             let pipeline = try gpu.makeComputePipelineState(function: function)
             encoder.setComputePipelineState(pipeline)
             for (index, buffer) in buffers.enumerated() { encoder.setBuffer(buffer, offset: 0, index: index) }
+            if scratchBytes > 0 { encoder.setThreadgroupMemoryLength(scratchBytes, index: 0) }
             encoder.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                                         threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
         }
         encoder.endEncoding()
         command.commit()
         command.waitUntilCompleted()
         XCTAssertEqual(command.status, .completed, command.error?.localizedDescription ?? "")
+    }
+
+    func testDenseReducedSolveAcrossFactorizationPaths() throws {
+        let gpu = try device()
+        let onChipLimit = ReducedLimits.onChipCoordinates
+        for count in [onChipLimit, onChipLimit + 1, ReducedLimits.maximumCoordinates] {
+            let diagonal = (0..<count).map { Float(2 + $0 % 5) }
+            let coupling = (0..<count).map { Float($0 % 9 - 4) / 32 }
+            let expected = (0..<count).map { Float($0 % 11 - 5) / 8 }
+            let configuration = StepParameters(coordinates: UInt32(count), internalCoordinates: UInt32(count))
+            let projection = zip(coupling, expected).reduce(Float(0)) { $0 + $1.0 * $1.1 }
+
+            // H = diag(diagonal) + coupling * coupling^T. The solver adds
+            // regularization times diag(H) before solving for the increment.
+            var system = [Float](repeating: 0, count: count * count + count)
+            for row in 0..<count {
+                for column in 0..<count {
+                    system[row * count + column] = coupling[row] * coupling[column]
+                }
+                let diagonalIndex = row * count + row
+                system[diagonalIndex] += diagonal[row]
+                let regularizedDiagonal = diagonal[row] + configuration.regularization * system[diagonalIndex]
+                system[count * count + row] = -(regularizedDiagonal * expected[row] + coupling[row] * projection)
+            }
+
+            let parameters = try upload([configuration], to: gpu)
+            let coefficients = try upload(system, to: gpu)
+            let output = try upload([Float](repeating: 0, count: 4), to: gpu)
+            let state = try upload([Float](repeating: 0, count: count), to: gpu)
+            let status = try upload([UInt32(0), 0], to: gpu)
+            let factor = try XCTUnwrap(gpu.makeBuffer(length: count * count * MemoryLayout<Float>.stride,
+                                                       options: .storageModePrivate))
+            let columns = count <= onChipLimit ? count : ReducedLimits.panelColumns + 1
+            let scratchBytes = MemoryLayout<Float>.stride * (count * columns + 2 * count)
+            try runStepKernels([("reducedFactorAndUpdate", [parameters, coefficients, output, state, status, factor])],
+                               on: gpu, threads: 256, scratchBytes: (scratchBytes + 15) / 16 * 16)
+
+            XCTAssertEqual(status.contents().assumingMemoryBound(to: UInt32.self)[1], 0, "DOFs \(count)")
+            let coordinates = state.contents().assumingMemoryBound(to: Float.self)
+            for (index, value) in expected.enumerated() {
+                XCTAssertEqual(coordinates[index], value, accuracy: 5e-5, "DOFs \(count), coordinate \(index)")
+            }
+        }
     }
 
     func testCommitReorthonormalizesFreeFrame() throws {

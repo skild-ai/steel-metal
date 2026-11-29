@@ -109,6 +109,32 @@ kernel void reducedPointLoads(constant ReducedStep& parameters [[buffer(0)]],
     system[entry] += total;
 }
 
+// Subtract in coordinate order. Load products in groups of four so memory
+// fetches can overlap while the ordered additions keep the solve reproducible.
+template <typename MatrixPointer>
+static float subtractFactorRow(float rhs,
+                               MatrixPointer factorRow,
+                               threadgroup const float* solution,
+                               uint firstColumn,
+                               uint lastColumn) {
+    uint column = firstColumn;
+    for (; column + 3 < lastColumn; column += 4) {
+        const float4 factor = float4(factorRow[column], factorRow[column + 1], factorRow[column + 2],
+                                     factorRow[column + 3]);
+        const float4 values = float4(solution[column], solution[column + 1], solution[column + 2],
+                                     solution[column + 3]);
+        const float4 products = factor * values;
+        rhs -= products.x;
+        rhs -= products.y;
+        rhs -= products.z;
+        rhs -= products.w;
+    }
+    for (; column < lastColumn; ++column)
+        rhs -= factorRow[column] * solution[column];
+    return rhs;
+}
+
+// L is stored below the diagonal and its transpose above it, so both solves stream rows.
 template <typename MatrixPointer>
 void reducedSubstitute(constant ReducedStep& parameters,
                        device const float* system,
@@ -119,16 +145,16 @@ void reducedSubstitute(constant ReducedStep& parameters,
                        device ReducedStepStatus* stepStatus) {
     const uint coordinateCount = parameters.coordinateCount, hessianEntries = coordinateCount * coordinateCount;
     for (uint row = 0; row < coordinateCount; ++row) {
-        float rhs = -diagonalScale[row] * system[hessianEntries + row];
-        for (uint column = 0; column < row; ++column)
-            rhs -= lowerFactor[row * coordinateCount + column] * coordinateIncrement[column];
-        coordinateIncrement[row] = rhs / lowerFactor[row * coordinateCount + row];
+        MatrixPointer factorRow = lowerFactor + row * coordinateCount;
+        const float rhs = subtractFactorRow(-diagonalScale[row] * system[hessianEntries + row], factorRow,
+                                            coordinateIncrement, 0, row);
+        coordinateIncrement[row] = rhs / factorRow[row];
     }
     for (int row = int(coordinateCount) - 1; row >= 0; --row) {
-        float rhs = coordinateIncrement[row];
-        for (uint column = uint(row) + 1; column < coordinateCount; ++column)
-            rhs -= lowerFactor[column * coordinateCount + row] * coordinateIncrement[column];
-        coordinateIncrement[row] = rhs / lowerFactor[row * coordinateCount + row];
+        MatrixPointer factorRow = lowerFactor + row * coordinateCount;
+        const float rhs = subtractFactorRow(coordinateIncrement[row], factorRow, coordinateIncrement,
+                                            uint(row) + 1, coordinateCount);
+        coordinateIncrement[row] = rhs / factorRow[row];
     }
     for (uint coordinate = 0; coordinate < coordinateCount; ++coordinate) {
         if (!isfinite(state[coordinate] + diagonalScale[coordinate] * coordinateIncrement[coordinate])) {
@@ -191,8 +217,12 @@ bool reducedFactorPanels(device float* lowerFactor,
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint entryIndex = lane; entryIndex < rows * size; entryIndex += width) {
             const uint row = entryIndex / size, column = entryIndex % size;
-            if (row >= column)
-                lowerFactor[(panelStart + row) * coordinateCount + panelStart + column] = panel[row * stride + column];
+            if (row >= column) {
+                const float factor = panel[row * stride + column];
+                lowerFactor[(panelStart + row) * coordinateCount + panelStart + column] = factor;
+                if (row != column)
+                    lowerFactor[(panelStart + column) * coordinateCount + panelStart + row] = factor;
+            }
         }
         for (uint row = size + lane / 32; row < rows; row += width / 32) {
             for (uint column = size + lane % 32; column <= row; column += 32) {
@@ -226,7 +256,6 @@ kernel void reducedFactorAndUpdate(constant ReducedStep& parameters [[buffer(0)]
                       *diagonalScale =
                           lowerFactor + (large ? (REDUCED_PANEL_COLUMNS + 1) * coordinateCount : hessianEntries),
                       *coordinateIncrement = diagonalScale + coordinateCount;
-    threadgroup float pivot;
     threadgroup bool panelValid;
     threadgroup atomic_uint invalid;
     if (lane == 0)
@@ -271,20 +300,23 @@ kernel void reducedFactorAndUpdate(constant ReducedStep& parameters [[buffer(0)]
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint pivotColumn = 0; pivotColumn < coordinateCount; ++pivotColumn) {
-        if (lane == 0) {
-            const float diagonal = lowerFactor[pivotColumn * coordinateCount + pivotColumn];
-            pivot = diagonal > 0 && isfinite(diagonal) ? sqrt(diagonal) : 0.f;
-            lowerFactor[pivotColumn * coordinateCount + pivotColumn] = pivot;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // The previous update synchronized this diagonal. Write the pivot only
+        // after every lane has read it and finished scaling its column entries.
+        const float diagonal = lowerFactor[pivotColumn * coordinateCount + pivotColumn];
+        const float pivot = diagonal > 0 && isfinite(diagonal) ? sqrt(diagonal) : 0.f;
         if (pivot == 0) {
             if (lane == 0)
                 stepStatus->failure = ReducedStepNeedsRollback;
             return;
         }
-        for (uint row = pivotColumn + 1 + lane; row < coordinateCount; row += width)
-            lowerFactor[row * coordinateCount + pivotColumn] /= pivot;
+        for (uint row = pivotColumn + 1 + lane; row < coordinateCount; row += width) {
+            const float factor = lowerFactor[row * coordinateCount + pivotColumn] / pivot;
+            lowerFactor[row * coordinateCount + pivotColumn] = factor;
+            lowerFactor[pivotColumn * coordinateCount + row] = factor;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0)
+            lowerFactor[pivotColumn * coordinateCount + pivotColumn] = pivot;
         for (uint row = pivotColumn + 1 + lane / 32; row < coordinateCount; row += width / 32) {
             const float pivotEntry = lowerFactor[row * coordinateCount + pivotColumn];
             for (uint column = pivotColumn + 1 + lane % 32; column <= row; column += 32)
