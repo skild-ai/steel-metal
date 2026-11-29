@@ -369,6 +369,7 @@ public final class SteelReducedSolver {
         evaluateTreeAndMaps(encoder, work: placementOnly)
         bind(encoder, index: 7, buffer: points)
         bind(encoder, index: 9, buffer: out)
+        bind(encoder, index: 11, buffer: stepStatus)
         dispatch(encoder, "reducedEvaluatePositions", [model, material, instance, state, scratch, values.buffer],
                  groups: values.groups, threads: 32)
     }
