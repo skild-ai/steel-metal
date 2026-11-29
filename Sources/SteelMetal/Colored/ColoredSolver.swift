@@ -985,7 +985,8 @@ public final class ColoredSolver {
     /// Sizes the dispatches whose work the host cannot know while encoding, from the last frame
     /// that has finished. Every size does all the work; a good one does it fastest.
     ///
-    /// - The narrow phase: a threadgroup per pair of the last detection, with a quarter to spare.
+    /// - Narrow phase: one thread per ordinary pair and one SIMD group per mesh pair,
+    ///   with a quarter to spare.
     /// - The loops over contacts (the contact update, the reduction, the coloring, the rows): two
     ///   threads per contact of the last substep, in at most 32 threadgroups, which is as many as
     ///   an M5 runs at once; more only queue.
@@ -1204,7 +1205,12 @@ public final class ColoredSolver {
     private func encodeWhole(_ dispatch: Dispatch, parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder) {
         encoder.setComputePipelineState(dispatch.pipeline)
         var groups = dispatch.groups
-        if dispatch.stage == .narrowPhase || dispatch.stage == .meshSDFContacts { groups = MTLSize(width: narrowGroups, height: 1, depth: 1) }
+        if dispatch.stage == .narrowPhase {
+            let width = dispatch.threads.width
+            groups = MTLSize(width: (narrowGroups + width - 1) / width, height: 1, depth: 1)
+        } else if dispatch.stage == .meshSDFContacts {
+            groups = MTLSize(width: narrowGroups, height: 1, depth: 1)
+        }
         if [.buildManifolds, .reductionKeys, .reductionWinners].contains(dispatch.stage) {
             groups = MTLSize(width: updateGroups, height: 1, depth: 1)
         }

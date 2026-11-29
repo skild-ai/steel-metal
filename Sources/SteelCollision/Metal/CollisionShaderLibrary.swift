@@ -2,6 +2,17 @@ import Darwin
 import Foundation
 import Metal
 
+private func meshContactLayoutDefines(capacity: Int) -> String {
+    """
+    #define MESH_MANIFOLD_CAPACITY \(capacity)
+    #define MESH_SURFACE_PATCH_CAPACITY \(collisionSurfacePatchContacts)
+    #define MESH_EDGE_NORMAL_BINS \(collisionMeshEdgeNormalBins)
+    #define MESH_DIRECTION_SLOTS \(collisionMeshDirectionSlots)
+    #define MESH_SPATIAL_SLOTS \(collisionMeshSpatialSlots)
+
+    """
+}
+
 /// Compiles the collision kernels (Shaders/*.metal, concatenated in filename
 /// order; see Shaders/README.md) and caches one pipeline set per device and
 /// clip-workspace size, so producers built for many scenes share them.
@@ -51,7 +62,7 @@ final class CollisionShaderLibrary {
     private init(device: MTLDevice, clipWorkspaceVertices: Int, wideEdgeIndices: Bool,
                  contactSlots: Int, predictive: Bool, meshSDF: Bool) throws {
         var source = "#include <metal_stdlib>\nusing namespace metal;\n"
-        source += "#define MESH_MANIFOLD_CAPACITY \(contactSlots)\n"
+        source += meshContactLayoutDefines(capacity: contactSlots)
         if wideEdgeIndices { source += "#define NPC_WIDE_EDGE_INDICES 1\n" }
         if predictive { source += "#define NPC_PREDICT 1\n" }
         if clipWorkspaceVertices != 32 {
@@ -78,7 +89,7 @@ final class CollisionShaderLibrary {
             #if NP_ENABLE_MESH_SDF
             static_assert(sizeof(MeshSDFCollider) == \(MemoryLayout<MeshSDFColliderGPU>.stride), "MeshSDFCollider layout");
             #endif
-            static_assert(sizeof(ContactManifold) == \(collisionManifoldStride(contactSlots: contactSlots)), "ContactManifold layout");
+            static_assert(sizeof(ContactManifold) == \(collisionManifoldStride(contactSlots: collisionConvexMaxContacts)), "ContactManifold layout");
             static_assert(MESH_MANIFOLD_CAPACITY == \(contactSlots), "contact slots per pair");
             static_assert(CTR_TOTAL == \(CollisionCounters.total), "counter layout");
             static_assert(HIERARCHY_MAX_LEAVES == \(RigidBroadphaseHierarchy.maxLeavesPerProxy)u, "leaves per proxy");
@@ -203,7 +214,7 @@ package func meshSDFQueryMetalSource() throws -> String {
         ["CollisionTypes.metal", "MeshSDF.metal", "MeshSDFTranslation.metal", "MeshSDFMotion.metal", "MeshNarrowPhaseWork.metal"].contains($0.lastPathComponent)
     }
     let source = try files.map { try String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")
-    return "#define MESH_MANIFOLD_CAPACITY \(collisionMaxContacts)\n" + source + "\nstatic_assert(sizeof(MeshSDFCollider) == \(MemoryLayout<MeshSDFColliderGPU>.stride), \"MeshSDFCollider layout\");\n"
+    return meshContactLayoutDefines(capacity: collisionMaxContacts) + source + "\nstatic_assert(sizeof(MeshSDFCollider) == \(MemoryLayout<MeshSDFColliderGPU>.stride), \"MeshSDFCollider layout\");\n"
 }
 
 /// The ordinary narrow phase can read a consumer's body state without linking

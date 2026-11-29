@@ -160,7 +160,9 @@ final class MeshSDFTests: XCTestCase {
         scene.colliders.append(SceneCollider(body: mesh, meshSDF: field, friction: 0.5))
         let binding = try RigidContactBinding(template: scene, bodyOfSolverBody: [mesh], worlds: 3)
         let producer = try binding.makeGPUProducer(maxPairsPerBody: 4)
-        XCTAssertEqual(try producer.detectRigidContactsMetal().contactStride, collisionSurfacePatchContacts)
+        let stream = try producer.detectRigidContactsMetal()
+        XCTAssertEqual(stream.contactStride, collisionConvexMaxContacts)
+        XCTAssertNil(stream.overflow)
     }
 
     func testGridPreservesConcavityAndGradient() throws {
@@ -504,7 +506,40 @@ final class MeshSDFTests: XCTestCase {
         let stream = try producer.detectRigidContactsMetal()
         XCTAssertEqual(stream.pairCount, 1)
         XCTAssertEqual(stream.pairCapacity, 1)
-        XCTAssertEqual(stream.contactStride, collisionMaxContacts)
+        XCTAssertEqual(stream.contactStride, collisionConvexMaxContacts)
+        XCTAssertEqual(stream.overflow?.rowCapacity, collisionMaxContacts - collisionConvexMaxContacts)
+    }
+
+    func testOneMeshPairLeavesOrdinarySerialPairsInline() throws {
+        try CollisionTestSupport.requireMetal()
+        let field = try tube()
+        var scene = PhysicsScene(name: "one mesh pair and sixteen ordinary pairs")
+        for density: Float in [0, 1] {
+            let body = scene.addBody(size: field.size, density: density, friction: 0, position: .zero, collisionEnabled: false)
+            scene.colliders.append(SceneCollider(body: body, meshSDF: field, friction: 0, collisionGroup: 2))
+        }
+        for i in 1...16 {
+            scene.addBody(size: F3(repeating: 0.1), density: 0, friction: 0, position: F3(Float(i), 0, 0),
+                          collisionGroup: 1)
+            scene.addBody(size: F3(repeating: 0.1), density: 1, friction: 0, position: F3(Float(i), 0, 0.09),
+                          collisionGroup: 1)
+        }
+        let producer = try RigidContactGPUProducer(scene: scene)
+        let stream = try producer.detectRigidContactsMetal()
+        let overflow = try XCTUnwrap(stream.overflow)
+        XCTAssertEqual(stream.contactStride, 8)
+        XCTAssertEqual(overflow.rowCapacity, collisionMaxContacts - 8)
+        XCTAssertEqual(stream.records.length / MemoryLayout<RigidContactRecord>.stride,
+                       stream.pairCapacity * 8 + overflow.rowCapacity)
+        XCTAssertEqual(stream.pairCount, 17)
+        let shapes = stream.pairShapes.contents().assumingMemoryBound(to: SIMD2<Int32>.self)
+        let counts = stream.pairContactCounts.contents().assumingMemoryBound(to: UInt32.self)
+        let rows = stream.records.contents().assumingMemoryBound(to: RigidContactRecord.self)
+        for pair in 0..<stream.pairCount where shapes[pair].x > 1 {
+            XCTAssertEqual(counts[pair], 4)
+            XCTAssertEqual(rows[pair * 8].shapeA, shapes[pair].x)
+            XCTAssertEqual(rows[pair * 8].shapeB, shapes[pair].y)
+        }
     }
 
     func testMeshPairExportsOpposingNormals() throws {

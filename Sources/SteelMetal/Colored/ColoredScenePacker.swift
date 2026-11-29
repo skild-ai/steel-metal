@@ -438,26 +438,8 @@ public enum ColoredScenePacker {
         guard input.replicas >= 1, shapeCount % input.replicas == 0, input.bodies.count % input.replicas == 0 else {
             throw ColoredSceneError.unsupported("\(input.replicas) copies that are not alike")
         }
-        let hullVertexCounts = hulls.map(\.vertexCount), hullFaceCounts = hulls.map(\.faceCount)
-        let vertexTotal = hullVertexCounts.reduce(0, +), faceTotal = hullFaceCounts.reduce(0, +)
-        let faceVertexTotal = hulls.reduce(0) { $0 + $1.faceVertices.count }
-        // Unique hull edges (v0 < v1) with their two faces, for the Gauss-map edge test.
-        var hullEdges: [[[UInt32]]] = []
-        for (h, hull) in hulls.enumerated() {
-            let faceStart = hull.faceStart, faceVertices = hull.faceVertices
-            var facesOfEdge: [UInt32: [UInt32]] = [:], edges: [(UInt32, UInt32, UInt32)] = []
-            for f in 0..<hullFaceCounts[h] {
-                let n = Int(faceStart[f + 1] - faceStart[f])
-                for i in 0..<n {
-                    let a = faceVertices[Int(faceStart[f]) + i], b = faceVertices[Int(faceStart[f]) + (i + 1) % n]
-                    let key = min(a, b) * 65536 + max(a, b)
-                    facesOfEdge[key, default: []].append(UInt32(f))
-                    if a < b { edges.append((a, b, key)) }
-                }
-            }
-            hullEdges.append(edges.map { [$0.0, $0.1, facesOfEdge[$0.2]!.first!, facesOfEdge[$0.2]!.last!] })
-        }
-        let edgeTotal = hullEdges.reduce(0) { $0 + $1.count }
+        let hullVertexCounts = hulls.map(\.vertexCount)
+        let vertexTotal = hullVertexCounts.reduce(0, +)
         let targetFrames = Double(input.bakedTargets?.frames ?? 0), drivenDofs = Double(input.bakedTargets?.driven ?? 0)
 
         // Static float tables, in float4 records.
@@ -491,7 +473,6 @@ public enum ColoredScenePacker {
         let hullBoundsTable = reserve("SF_HAABB", hullCount * 2, in: &floatOffsets)
         var hullDiagonals = [Double](repeating: 0, count: hullCount)
         let vertexTable = reserve("SF_VERTS", vertexTotal, in: &floatOffsets)
-        let planeTable = reserve("SF_FPLANE", faceTotal, in: &floatOffsets)
         let linkTable = reserve("SF_LINK", max(linkCount, 1) * 6, in: &floatOffsets)
         let dofTable = reserve("SF_DOF", max(dofCount, 1) * 5, in: &floatOffsets)
         let pathTable = reserve("SF_PATH", Int((targetFrames * drivenDofs / 4).rounded(.up)), in: &floatOffsets)
@@ -532,11 +513,7 @@ public enum ColoredScenePacker {
         // Static word tables.
         var wordOffsets: [(String, Int)] = []
         cursor = 0
-        let hullWords = reserve("SU_HULL", hullCount * 4, in: &wordOffsets)
-        let faceWords = reserve("SU_FACE", faceTotal * 2, in: &wordOffsets)
-        let faceVertexWords = reserve("SU_FV", faceVertexTotal, in: &wordOffsets)
-        let hullEdgeWords = reserve("SU_HEDGE", hullCount * 2, in: &wordOffsets)
-        let edgeWords = reserve("SU_EDGE", edgeTotal * 4, in: &wordOffsets)
+        let hullWords = reserve("SU_HULL", hullCount * 2, in: &wordOffsets)
         let articulationWords = reserve("SU_ART", max(articulationCount, 1) * 4, in: &wordOffsets)
         let constrainedWords = reserve("SU_ACON", max(articulationCount, 1), in: &wordOffsets)
         // A bit per ordered shape pair that must not collide.
@@ -801,17 +778,9 @@ public enum ColoredScenePacker {
             }
         }
         // Hull geometry.
-        var vertexCursor = 0, faceCursor = 0, faceVertexCursor = 0, edgeCursor = 0
+        var vertexCursor = 0
         for (h, hull) in hulls.enumerated() {
-            sceneWords[hullEdgeWords + h * 2] = UInt32(edgeCursor)
-            sceneWords[hullEdgeWords + h * 2 + 1] = UInt32(hullEdges[h].count)
-            for (k, edge) in hullEdges[h].enumerated() {
-                sceneWords.replaceSubrange(
-                    edgeWords + (edgeCursor + k) * 4..<edgeWords + (edgeCursor + k) * 4 + 4, with: edge)
-            }
-            edgeCursor += hullEdges[h].count
-            let vertices = hull.vertices, planes = hull.facePlanes
-            let faceStart = hull.faceStart, faceVertices = hull.faceVertices
+            let vertices = hull.vertices
             var low = [1e30, 1e30, 1e30], high = [-1e30, -1e30, -1e30]
             defer {
                 let extent: [Double] = [high[0] - low[0], high[1] - low[1], high[2] - low[2]]
@@ -831,22 +800,9 @@ public enum ColoredScenePacker {
                     (low[0] + high[0]) / 2, (low[1] + high[1]) / 2, (low[2] + high[2]) / 2, 0,
                     (high[0] - low[0]) / 2, (high[1] - low[1]) / 2, (high[2] - low[2]) / 2, 0,
                 ], at: (hullBoundsTable + h * 2) * 4)
-            sceneWords.replaceSubrange(
-                hullWords + h * 4..<hullWords + h * 4 + 4,
-                with: [
-                    UInt32(vertexCursor), UInt32(hullVertexCounts[h]), UInt32(faceCursor), UInt32(hullFaceCounts[h]),
-                ])
-            for f in 0..<hullFaceCounts[h] {
-                sceneFloats.set(Array(planes[f * 4..<f * 4 + 4]), at: (planeTable + faceCursor + f) * 4)
-                sceneWords[faceWords + (faceCursor + f) * 2] = UInt32(faceVertexCursor) + faceStart[f]
-                sceneWords[faceWords + (faceCursor + f) * 2 + 1] = faceStart[f + 1] - faceStart[f]
-            }
-            sceneWords.replaceSubrange(
-                faceVertexWords + faceVertexCursor..<faceVertexWords + faceVertexCursor + faceVertices.count,
-                with: faceVertices)
+            sceneWords[hullWords + h * 2] = UInt32(vertexCursor)
+            sceneWords[hullWords + h * 2 + 1] = UInt32(hullVertexCounts[h])
             vertexCursor += hullVertexCounts[h]
-            faceCursor += hullFaceCounts[h]
-            faceVertexCursor += faceVertices.count
         }
 
         // Newton's patch scale is the enclosure about the authored body origin. The

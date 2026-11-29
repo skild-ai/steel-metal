@@ -6,11 +6,15 @@ import SteelCore
 // float4/uint4-granular so the layouts match exactly; RigidContactGPUProducer
 // checks the strides when it compiles the library.
 
-/// Contacts per narrow-phase manifold, and record slots per exported pair.
+/// Inline ordinary rows and the mesh query's scratch capacity.
 let collisionConvexMaxContacts = 8
 let collisionSurfacePatchContacts = 16
+let collisionMeshEdgeNormalBins = 20
+let collisionMeshDirectionSlots = 7
+let collisionMeshSpatialSlots = 100
 // Reserve the ordinary patch plus the directional and material-cell winners.
-let collisionMaxContacts = collisionSurfacePatchContacts + 20 * 7 + 100
+let collisionMaxContacts = collisionSurfacePatchContacts
+    + collisionMeshEdgeNormalBins * collisionMeshDirectionSlots + collisionMeshSpatialSlots
 
 /// `CollisionParams` in 00_collision_types.metal.
 struct CollisionParamsGPU {
@@ -34,6 +38,7 @@ struct CollisionParamsGPU {
     /// 1: a world over `worldPairCapacity` is flagged in the per-world failure
     /// buffer instead of the batch header (failure isolation).
     var worldFailureMode: UInt32 = 0
+    var contactOverflowRows: UInt32 = 0
 }
 
 /// `BroadphaseItem` in 20_broadphase_grid.metal: a collider, or a
@@ -150,7 +155,8 @@ enum CollisionCounters {
     static let convexSATEdgePairsPruned = 12
     static let convexBoundsSeparated = 13
     static let manifolds = 14
-    static let total = 15
+    static let overflowRows = 15
+    static let total = 16
 }
 
 /// Failure bits of a batch header (`EXPORT_FAILURE_*` in
@@ -166,6 +172,8 @@ public struct RigidContactBatchFailure: OptionSet, Sendable {
     public static let worldCapacity = RigidContactBatchFailure(rawValue: 4)
     /// The broad phase found more candidate pairs than `RigidContactGPUProducer.pairCapacity`.
     public static let candidates = RigidContactBatchFailure(rawValue: 8)
+    /// The producer exceeded its extra contact-row arena.
+    public static let contactRows = RigidContactBatchFailure(rawValue: 16)
 }
 
 /// How the support-mapped (hull) pairs of the last detection resolved. Every

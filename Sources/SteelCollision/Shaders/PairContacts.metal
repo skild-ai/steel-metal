@@ -33,6 +33,23 @@ struct NPPair {
     NPBox A, B;              // oriented boxes of both colliders
 };
 
+inline bool npHasBearingCap(uint kind, float3 size, float3 direction) {
+    if (kind == SHAPE_CYLINDER && size.z == 0.f)
+        return fabs(direction.z) >= 0.92387953f; // within 22.5 degrees of the cap axis
+    if (kind == SHAPE_CYLINDER || kind == SHAPE_CONE) {
+        if (fabs(direction.z) < 0.99999f || (kind == SHAPE_CONE && direction.z >= 0.f)) return false;
+        return fabs(npcCurvedSupport(kind, size, direction).z) == size.y;
+    }
+    return false;
+}
+
+inline float2 npQuarterTurn(float2 radial, uint index) {
+    if (index == 1u) return float2(-radial.y, radial.x);
+    if (index == 2u) return -radial;
+    if (index == 3u) return float2(radial.y, -radial.x);
+    return radial;
+}
+
 // One-sided, unbounded plane. A sufficiently deep or high-valence footprint
 // retains the deepest witnesses, breaking ties by stable local feature ID.
 inline void npPlanePairContacts(thread const NPPair& p, float reach, device const uint2* hullRanges,
@@ -52,8 +69,9 @@ inline void npPlanePairContacts(thread const NPPair& p, float reach, device cons
     const float3 localN = q_rotate(q_conj(rotation), n), size = shape.xyz;
     const uint2 hull = kind == SHAPE_HULL ? hullRanges[id] : uint2(0);
     const float radial = length(localN.xy);
-    const bool cap = radial <= 1e-6f && (kind == SHAPE_CYLINDER || (kind == SHAPE_CONE && localN.z > 0));
-    const bool side = kind == SHAPE_CYLINDER && size.z == 0 && abs(localN.z) <= 1e-6f;
+    const bool cap = npHasBearingCap(kind, size, -localN);
+    const bool side = !cap && kind == SHAPE_CYLINDER && size.z == 0.f;
+    const float2 downhill = radial > 1e-6f ? -localN.xy / radial : float2(1, 0);
     const uint count = cap ? 4u : side ? 2u : kind == SHAPE_HULL ? hull.y : kind == SHAPE_BOX ? 8u : kind == SHAPE_CAPSULE ? 2u
                        : kind == SHAPE_TORUS && radial <= 1e-6f ? 4u : 1u;
     float depths[MAX_CONTACTS];
@@ -67,7 +85,7 @@ inline void npPlanePairContacts(thread const NPPair& p, float reach, device cons
         else if (kind >= SHAPE_CYLINDER) {
             local = npcCurvedSupport(kind, size, -localN);
             if (cap)
-                local.xy = size.x * (k == 0 ? float2(1, 0) : k == 1 ? float2(0, 1) : k == 2 ? float2(-1, 0) : float2(0, -1));
+                local.xy = size.x * npQuarterTurn(downhill, k);
             else if (side) local.z = k == 0 ? -size.y : size.y;
         }
         else if (kind == SHAPE_TORUS) {
@@ -89,6 +107,138 @@ inline void npPlanePairContacts(thread const NPPair& p, float reach, device cons
         out.contacts[slot] = NPContact{planeA ? surface : point, planeA ? point : surface, k};
         depths[slot] = gap;
     }
+}
+
+// A capsule flank or straight cylinder side supplies a material segment.
+inline bool npSideSegment(thread const NPCShape& shape, float3 direction, thread float3& a, thread float3& b) {
+    const float3 axis = q_rotate(shape.rotation, float3(0, 0, 1));
+    const float axial = dot(direction, axis);
+    if (fabs(axial) >= 0.0348995f) return false; // only a co-facing side can support a line
+    float halfHeight, radius;
+    if (shape.kind == SHAPE_CAPSULE) {
+        halfHeight = 0.5f * shape.dimensions.x;
+        radius = shape.dimensions.y;
+    } else if (shape.kind == SHAPE_CYLINDER && shape.dimensions.z == 0.f) {
+        halfHeight = shape.dimensions.y;
+        radius = shape.dimensions.x;
+        direction = normalize(direction - axial * axis);
+    } else return false;
+    const float3 center = shape.center + radius * direction;
+    a = center - halfHeight * axis;
+    b = center + halfHeight * axis;
+    return halfHeight > 0.f;
+}
+
+inline int npConvexSideOrCapAgainstFace(thread const NPCShape& incident, thread const NPCShape& reference,
+                                       float3 towardIncident, float detect, bool incidentIsA,
+                                       device const uint* assets, device const ConvexHullGPU* hulls,
+                                       device const ConvexFaceGPU* faces, device const uint* corners,
+                                       device const float4* vertices, thread NPCManifoldContact* out) {
+    float alignment;
+    const NPCPolyFace face = npcBestPolyFace(reference, towardIncident, assets, hulls, faces, alignment);
+    if (!face.valid || alignment < 0.99939f) return 0;
+    const float3 n = face.normal;
+    float3 a, b;
+    const bool segment = npSideSegment(incident, -n, a, b);
+    const float3 localN = q_rotate(q_conj(incident.rotation), -n);
+    if (!segment && !npHasBearingCap(incident.kind, incident.dimensions.xyz, localN)) return 0;
+    float3 points[4];
+    uint count = 4u;
+    if (segment) {
+        float lo = 0.f, hi = 1.f;
+        for (uint i = 0; i < face.count; ++i) {
+            uint feature;
+            const float3 x = npcPolyFaceVertex(reference, face, i, assets, hulls, corners, vertices, feature);
+            const float3 y = npcPolyFaceVertex(reference, face, (i + 1u) % face.count, assets, hulls, corners, vertices, feature);
+            const float3 side = cross(y - x, n);
+            const float gapA = dot(side, a - x), gapB = dot(side, b - x);
+            if (gapA > 0.f && gapB > 0.f) return 0;
+            if (gapA > 0.f) lo = max(lo, gapA / (gapA - gapB));
+            if (gapB > 0.f) hi = min(hi, gapA / (gapA - gapB));
+        }
+        if (hi <= lo) return 0;
+        points[0] = mix(a, b, lo);
+        points[1] = mix(a, b, hi);
+        count = 2u;
+    } else {
+        const float r = length(localN.xy);
+        const float2 radial = r > 1e-6f ? localN.xy / r : float2(1, 0);
+        const float4 size = incident.dimensions;
+        for (uint i = 0; i < count; ++i)
+            points[i] = incident.center + q_rotate(incident.rotation,
+                float3(size.x * npQuarterTurn(radial, i), copysign(size.y, localN.z)));
+    }
+
+    int kept = 0;
+    for (uint i = 0; i < count; ++i) {
+        const float3 point = points[i];
+        const float gap = dot(n, point) - face.distance;
+        if (gap > detect) continue;
+        const float3 onFace = point - gap * n;
+        bool inside = true;
+        for (uint edge = 0; !segment && edge < face.count; ++edge) {
+            uint feature;
+            const float3 x = npcPolyFaceVertex(reference, face, edge, assets, hulls, corners, vertices, feature);
+            const float3 y = npcPolyFaceVertex(reference, face, (edge + 1u) % face.count, assets, hulls, corners, vertices, feature);
+            inside &= dot(cross(y - x, n), onFace - x) <= 0.f;
+        }
+        if (!inside) continue;
+        const uint curved = NPC_FEATURE_SMOOTH | (i + 1u);
+        const uint planar = npcFaceFeature(reference, face.localIndex);
+        out[kept++] = incidentIsA ? NPCManifoldContact{point, onFace, uint2(curved, planar)}
+                                  : NPCManifoldContact{onFace, point, uint2(planar, curved)};
+    }
+    return kept > 1 ? kept : 0;
+}
+
+// The cap candidates are material points on the disk. Reproject each
+// candidate only if it falls within the facing disk on the other shape.
+inline int npCylinderPairPatch(thread const NPCShape& a, thread const NPCShape& b,
+                               float3 normalAB, float detect, thread NPCManifoldContact* out) {
+    if (a.kind != SHAPE_CYLINDER || b.kind != SHAPE_CYLINDER) return 0;
+    const float3 da = q_rotate(q_conj(a.rotation), normalAB);
+    const float3 db = q_rotate(q_conj(b.rotation), -normalAB);
+    int count = 0;
+    if (npHasBearingCap(a.kind, a.dimensions.xyz, da) && npHasBearingCap(b.kind, b.dimensions.xyz, db)) {
+        for (uint side = 0u; side < 2u; ++side) {
+            const NPCShape incident = side == 0u ? a : b, reference = side == 0u ? b : a;
+            const float3 d = side == 0u ? da : db;
+            const float z = copysign(incident.dimensions.y, d.z);
+            const float referenceZ = copysign(reference.dimensions.y, side == 0u ? db.z : da.z);
+            const float3 n = q_rotate(reference.rotation, float3(0, 0, sign(referenceZ)));
+            const float3 center = reference.center + q_rotate(reference.rotation, float3(0, 0, referenceZ));
+            const float r = length(d.xy);
+            const float2 radial = r > 1e-6f ? d.xy / r : float2(1, 0);
+            for (uint i = 0u; i < 4u && count < MAX_CONTACTS; ++i) {
+                const float3 point = incident.center + q_rotate(incident.rotation,
+                    float3(incident.dimensions.x * npQuarterTurn(radial, i), z));
+                const float gap = dot(point - center, n);
+                if (gap > detect) continue;
+                const float3 projected = point - gap * n;
+                const float radiusSquared = reference.dimensions.x * reference.dimensions.x;
+                if (distance_squared(projected, center) > radiusSquared * (1.f + 8.f * FLT_EPSILON)) continue;
+                const uint2 key(NPC_FEATURE_SMOOTH | (side * 4u + i + 1u), NPC_FEATURE_SMOOTH);
+                const float merge = 1e-5f * min(a.dimensions.x, b.dimensions.x);
+                npcAddManifoldContact(out, count, side == 0u ? point : projected, side == 0u ? projected : point,
+                                      side == 0u ? key : key.yx, merge * merge);
+            }
+        }
+    } else {
+        float3 a0, a1, b0, b1;
+        if (!npSideSegment(a, normalAB, a0, a1) || !npSideSegment(b, -normalAB, b0, b1)) return 0;
+        const float3 axisA = normalize(a1 - a0), axisB = normalize(b1 - b0);
+        if (fabs(dot(axisA, axisB)) < 0.99939f) return 0;
+        const float bLow = dot(b0 - a0, axisA), bHigh = dot(b1 - a0, axisA);
+        const float lo = max(0.f, min(bLow, bHigh)), hi = min(length(a1 - a0), max(bLow, bHigh));
+        if (hi - lo <= 1e-5f) return 0;
+        for (uint i = 0u; i < 2u; ++i) {
+            const float t = i == 0u ? lo : hi;
+            const float3 pointA = a0 + t * axisA, pointB = mix(b0, b1, (t - bLow) / (bHigh - bLow));
+            if (dot(pointB - pointA, normalAB) > detect) continue;
+            out[count++] = {pointA, pointB, uint2(NPC_FEATURE_SMOOTH | (i + 1u), NPC_FEATURE_SMOOTH)};
+        }
+    }
+    return count > 1 ? count : 0;
 }
 
 // ----------------------------------------------------------------------------
@@ -316,6 +466,14 @@ inline bool npHullPairContacts(thread const NPPair& p,
         contactCount = npcBuildPolyhedralManifold(
             convexA, convexB, normalAtoB, detect, colliderHullRange, convexHullVertices, colliderConvexAssetID,
             convexHulls, convexFaces, convexFaceVertexIndices, convexEdges, convexContacts, convexEdgePairTests);
+    } else if (polyA != polyB) {
+        const bool incidentIsA = polyB;
+        const NPCShape incident = incidentIsA ? convexA : convexB, reference = incidentIsA ? convexB : convexA;
+        contactCount = npConvexSideOrCapAgainstFace(incident, reference, incidentIsA ? normal : -normal,
+            detect, incidentIsA, colliderConvexAssetID, convexHulls, convexFaces, convexFaceVertexIndices,
+            convexHullVertices, convexContacts);
+    } else {
+        contactCount = npCylinderPairPatch(convexA, convexB, normalAtoB, detect, convexContacts);
     }
     if (counters && convexEdgePairTests > 0u) {
         atomic_fetch_add_explicit(&counters[CTR_CONVEX_EDGE_PAIRS], convexEdgePairTests, memory_order_relaxed);

@@ -1979,7 +1979,7 @@ public final class SteelMetalSolver {
             [
                 stream.pairContactCounts, stream.pairShapes,
                 stream.pairFeatures,
-            ] + (stream.pairWorlds.map { [$0] } ?? [])
+            ] + (stream.pairWorlds.map { [$0] } ?? []) + (stream.overflow.map { [$0.pairOffsets] } ?? [])
         guard
             ([stream.records, stream.materials] + metadata).allSatisfy({
                 $0.device.registryID == device.registryID
@@ -2000,25 +2000,27 @@ public final class SteelMetalSolver {
                 demanded: stream.candidatePairCount, emitted: stream.pairCount)
         }
         let contactStride = stream.contactStride
+        let extra = stream.overflow
+        let extraRows = extra?.rowCapacity ?? 0
+        let maxContacts = extra?.maxContactsPerPair ?? contactStride
+        let inlinePairCount = extra == nil ? stream.pairCount : stream.pairCapacity
         guard contactStride >= Self.slotsPerPair, contactStride.isMultiple(of: Self.slotsPerPair),
-              contactStride <= Int(Int32.max), stream.pairCount <= Int(Int32.max) / contactStride else {
+              maxContacts >= contactStride, maxContacts <= Int(Int32.max), maxContacts.isMultiple(of: Self.slotsPerPair),
+              extraRows >= 0, extraRows < Int(Int32.max), extraRows.isMultiple(of: Self.slotsPerPair),
+              extra == nil || (contactStride == Self.slotsPerPair && extraRows > 0),
+              inlinePairCount <= (Int(Int32.max) - extraRows) / contactStride else {
             throw SteelMetalRunError.invalidContactBuffers("invalid contact record stride or count")
         }
         let blocks = contactStride / Self.slotsPerPair
-        // Divide buffer lengths before checking counts so malformed Int.max
-        // declarations cannot overflow host arithmetic before validation.
+        let inlineRows = inlinePairCount * contactStride
+        let rowCapacity = inlineRows + extraRows
         guard
-            stream.records.length
-                / (contactStride
-                    * MemoryLayout<RigidContactRecord>.stride) >= stream.pairCount,
-            stream.materials.length
-                / (contactStride
-                    * MemoryLayout<RigidContactMaterial>.stride) >= stream.pairCount,
+            stream.records.length / MemoryLayout<RigidContactRecord>.stride >= rowCapacity,
+            stream.materials.length / MemoryLayout<RigidContactMaterial>.stride >= rowCapacity,
             stream.pairContactCounts.length / MemoryLayout<UInt32>.stride >= stream.pairCount,
             stream.pairShapes.length / MemoryLayout<SIMD2<Int32>>.stride >= stream.pairCount,
-            stream.pairFeatures.length
-                / (contactStride
-                    * MemoryLayout<Int32>.stride) >= stream.pairCount,
+            stream.pairFeatures.length / MemoryLayout<Int32>.stride >= rowCapacity,
+            extra.map({ $0.pairOffsets.length / MemoryLayout<UInt32>.stride >= stream.pairCount }) ?? true,
             stream.pairWorlds.map({ $0.length / MemoryLayout<Int32>.stride >= stream.pairCount }) ?? true
         else {
             throw SteelMetalRunError.invalidContactBuffers(
@@ -2029,6 +2031,7 @@ public final class SteelMetalSolver {
         let shapePtr = stream.pairShapes.contents().assumingMemoryBound(to: SIMD2<Int32>.self)
         let featurePtr = stream.pairFeatures.contents().assumingMemoryBound(to: Int32.self)
         let worldPtr = stream.pairWorlds?.contents().assumingMemoryBound(to: Int32.self)
+        let offsets = extra?.pairOffsets.contents().assumingMemoryBound(to: UInt32.self)
         let bodiesPerWorld = model.bodyCount / model.worldCount
         func body(for shape: Int32, world: Int) throws -> Int32 {
             guard shape >= 0 else { return -1 }
@@ -2062,7 +2065,7 @@ public final class SteelMetalSolver {
         var pairsPerWorld = [Int](repeating: 0, count: model.worldCount)
         for sourcePair in 0..<stream.pairCount where countPtr[sourcePair] > 0 {
             let count = Int(countPtr[sourcePair])
-            guard count <= contactStride else {
+            guard count <= maxContacts else {
                 throw SteelMetalRunError.invalidContactBuffers(
                     "pair \(sourcePair) contains \(count) contacts")
             }
@@ -2084,6 +2087,11 @@ public final class SteelMetalSolver {
                     index: sourcePair * contactStride)
             }
             let source = sourcePair * contactStride
+            let extraStart = count > contactStride ? Int(offsets?[sourcePair] ?? 0) : 0
+            if count > contactStride,
+                (!extraStart.isMultiple(of: Self.slotsPerPair) || extraStart > extraRows || count - contactStride > extraRows - extraStart) {
+                throw SteelMetalRunError.invalidContactBuffers("pair \(sourcePair) exceeds the extra row arena")
+            }
             let activeBlocks = (count + Self.slotsPerPair - 1) / Self.slotsPerPair
             let responds = steelContactCanRespond(Int(bodyA), Int(bodyB), bodyHasResponseDof)
             if responds {
@@ -2097,9 +2105,10 @@ public final class SteelMetalSolver {
             for block in 0..<activeBlocks {
                 let start = block * Self.slotsPerPair
                 let length = min(Self.slotsPerPair, count - start)
+                let row = start < contactStride ? source + start : inlineRows + extraStart + start - contactStride
                 var features = SIMD8<Int32>(repeating: 0)
                 for j in 0..<length {
-                    let feature = featurePtr[source + start + j]
+                    let feature = featurePtr[row + j]
                     guard seenFeatures.insert(feature).inserted else {
                         throw SteelContactStreamError.duplicateFeature(
                             world: world, shapeA: shapes.x, shapeB: shapes.y, feature: feature)
@@ -2109,7 +2118,7 @@ public final class SteelMetalSolver {
                 if responds {
                     var blockKey = key
                     blockKey.page = block
-                    runs.append(DeviceRun(sourcePair: sourcePair * blocks + block, count: length,
+                    runs.append(DeviceRun(sourcePair: row / Self.slotsPerPair, count: length,
                                           bodyA: bodyA, bodyB: bodyB, key: blockKey, features: features))
                 }
             }
@@ -2118,6 +2127,9 @@ public final class SteelMetalSolver {
         for world in 0..<model.worldCount {
             worldStart[world + 1] = worldStart[world] + Int32(pairsPerWorld[world])
         }
+        // Visit the physical pages in the same order as the resident GPU
+        // adapter so both consume inline rows before the overflow arena.
+        if extra != nil { runs.sort { $0.sourcePair < $1.sourcePair } }
         // Broadphase source order can interleave worlds. Stable counting
         // partition groups only metadata in O(pairs + worlds), retaining
         // each world's producer order and leaving geometry in place.
@@ -2132,8 +2144,8 @@ public final class SteelMetalSolver {
             runs = ordered
         }
 
-        if blocks > 1 {
-            let bytes = max(1, stream.pairCount * blocks) * MemoryLayout<UInt32>.stride
+        if blocks > 1 || extra != nil {
+            let bytes = max(1, rowCapacity / Self.slotsPerPair) * MemoryLayout<UInt32>.stride
             if (externalPageCounts?.length ?? 0) < bytes {
                 guard let buffer = device.makeBuffer(length: bytes, options: .storageModeShared) else {
                     throw SteelMetalRunError.scratchAllocationFailed(name: "contact page counts", bytes: bytes)
@@ -2288,7 +2300,8 @@ public final class SteelMetalSolver {
         try runEncoded(
             steps: steps, dt: dt, contacts: .stream(.init(
                 records: stream.records, materials: stream.materials,
-                pairContactCounts: stream.contactStride == Self.slotsPerPair ? stream.pairContactCounts : externalPageCounts!,
+                pairContactCounts: stream.contactStride == Self.slotsPerPair && stream.overflow == nil
+                    ? stream.pairContactCounts : externalPageCounts!,
                 count: pairCount)))
     }
 
@@ -2438,7 +2451,8 @@ public final class SteelMetalSolver {
         return try runProfiled(
             dt: dt, contacts: .stream(.init(
                 records: stream.records, materials: stream.materials,
-                pairContactCounts: stream.contactStride == Self.slotsPerPair ? stream.pairContactCounts : externalPageCounts!,
+                pairContactCounts: stream.contactStride == Self.slotsPerPair && stream.overflow == nil
+                    ? stream.pairContactCounts : externalPageCounts!,
                 count: pairCount)))
     }
 

@@ -160,7 +160,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
             kernel void detection_interval(constant float4* values [[buffer(0)]],
                                            device float* result [[buffer(1)]], uint i [[thread_position_in_grid]]) {
                 const float4 input = values[i];
-                result[i] = mesh_detection_interval(input.x, input.y, input.z);
+                result[i] = mesh_detection_interval(input.x, input.y, input.z, uint(input.w));
             }
             """
         let library = try device.makeLibrary(source: source, options: options)
@@ -168,12 +168,16 @@ final class SceneDescriptionCompileTests: XCTestCase {
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let command = try XCTUnwrap(queue.makeCommandBuffer())
         let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
-        let parameters = [0 as Float, -1, 0.001].map { SIMD4<Float>(0.004, 0.016, $0, 0) }
-        let output = try XCTUnwrap(device.makeBuffer(length: 3 * MemoryLayout<Float>.stride, options: .storageModeShared))
+        let parameters: [SIMD4<Float>] = [
+            SIMD4(0.004, 0.016, 0, 0), SIMD4(0.004, 0.016, -1, 0),
+            SIMD4(0.004, 0.016, 0.001, 0), SIMD4(0.004, 0.016, 0.001, 2),
+        ]
+        let output = try XCTUnwrap(device.makeBuffer(
+            length: parameters.count * MemoryLayout<Float>.stride, options: .storageModeShared))
         encoder.setComputePipelineState(pipeline)
         parameters.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 0) }
         encoder.setBuffer(output, offset: 0, index: 1)
-        let grid = MTLSize(width: 3, height: 1, depth: 1)
+        let grid = MTLSize(width: parameters.count, height: 1, depth: 1)
         encoder.dispatchThreads(grid, threadsPerThreadgroup: grid)
         encoder.endEncoding()
         command.commit()
@@ -182,7 +186,33 @@ final class SceneDescriptionCompileTests: XCTestCase {
         let times = output.contents().assumingMemoryBound(to: Float.self)
         XCTAssertEqual(times[0], 0.016, accuracy: 1e-7)
         XCTAssertEqual(times[1], 0.004, accuracy: 1e-7)
-        XCTAssertEqual(times[2], 0.004, accuracy: 1e-7)
+        XCTAssertEqual(times[2], 0.016, accuracy: 1e-7)
+        XCTAssertEqual(times[3], 0.008, accuracy: 1e-7)
+    }
+
+    func testAdaptiveMeshDetectionCoversImpactAfterTheFirstSubstep() throws {
+        // The surfaces start 9 mm apart. At 0.9 m/s they touch 10 ms into a
+        // 16 ms frame, while the first substep only spans 4 ms.
+        let scene = try meshSweepScene(height: 0.033, speed: 0.9)
+        let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+        solver.detectionSlack = 0.1
+        try solver.advance(frames: 1, substeps: 4, dt: 0.004)
+        let height = solver.bodyFrame(0).position.z
+        XCTAssertEqual(height, 0.024, accuracy: 0.0002)
+    }
+
+    func testMeshPlaneReachIncludesTravelBeyondRestingGap() throws {
+        var scene = try meshSweepScene(height: 0.020, speed: 0.9)
+        scene.shapes[0].geometry = .plane
+        scene.solver.options.contactGapGate = 0.002
+        let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
+        let solver = try ColoredSolver(scene: packed, device: XCTUnwrap(MTLCreateSystemDefaultDevice()),
+                                       keepsGPUWarm: false)
+        try solver.advance(frames: 1, substeps: 4, dt: 0.004)
+        XCTAssertGreaterThan(solver.statistics.peakDetectedContacts, 0)
+        XCTAssertGreaterThanOrEqual(solver.bodyFrame(0).position.z, 0.0118)
     }
 
     func testMeshSweepPickupStaysInTheViewedReplica() throws {

@@ -55,16 +55,21 @@ inline float meshTriangleCast(thread const MeshCastTriangle& a,
     if (!meshCastAxis(a, b, delta, na, tolerance, time)
         || !meshCastAxis(a, b, delta, nb, tolerance, time))
         return FLT_MAX;
-    const float angularTolerance = 8.f * FLT_EPSILON;
-    if (length_squared(cross(na, nb)) <= angularTolerance * angularTolerance * length_squared(na) * length_squared(nb)) {
-        // Parallel triangles also need in-plane axes. The edge cross products
-        // all point along the shared plane normal in this case.
+    const float normalProduct = length_squared(na) * length_squared(nb);
+    const float crossSquared = length_squared(cross(na, nb));
+    const float extent = max(length(a.upper() - a.lower()), length(b.upper() - b.lower()));
+    const float rounding = 8.f * FLT_EPSILON;
+    const float angularTolerance = max(rounding, tolerance / max(extent, tolerance));
+    if (crossSquared <= angularTolerance * angularTolerance * normalProduct) {
+        // Include in-plane axes when the tilt across these triangles is at
+        // the spatial tolerance. Retain edge axes whenever the tilt is resolvable.
         for (uint i = 0; i < 3u; ++i) {
             if (!meshCastAxis(a, b, delta, cross(na, a.edge(i)), tolerance, time)
                 || !meshCastAxis(a, b, delta, cross(nb, b.edge(i)), tolerance, time))
                 return FLT_MAX;
         }
-    } else {
+    }
+    if (crossSquared > rounding * rounding * normalProduct) {
         for (uint i = 0; i < 3u; ++i)
             for (uint j = 0; j < 3u; ++j)
                 if (!meshCastAxis(a, b, delta, cross(a.edge(i), b.edge(j)), tolerance, time))

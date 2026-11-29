@@ -128,6 +128,60 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
         }
     }
 
+    func testCPUContactStreamPagesAWidePair() throws {
+        var scene = PhysicsScene(name: "wide CPU contact stream")
+        _ = scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5, position: .zero)
+        let model = try SteelSceneCompiler.compile(from: scene).model
+        let solver = SteelCPUSolver(model: model)
+        var stream = RigidContactStream(capacity: 13)
+        for i in 0..<13 {
+            stream.append(.init(shapeA: 0, shapeB: -1, worldIndex: 0, feature: Int32(i),
+                                pointA: .zero, thicknessA: 0, pointB: .zero, thicknessB: 0,
+                                normal: F3(0, 0, -1), friction: 0), material: .init(restitution: 0))
+        }
+        let runs = try solver.validatedExternalContactRuns(stream)
+        XCTAssertEqual(runs.map { $0.end - $0.start }, [8, 5])
+        XCTAssertEqual(runs.map { $0.key.page }, [0, 1])
+    }
+
+    func testPackedOverflowFeedsHostAndResidentPageAdapters() throws {
+        var scene = PhysicsScene(name: "contact row arena")
+        _ = scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5, position: .zero)
+        _ = scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5, position: F3(1, 0, 0))
+        let model = try SteelSceneCompiler.compile(from: scene).model
+        let gpu = try SteelMetalSolver(model: model,
+            capacity: SteelCapacity(maxRowsPerWorld: 512, maxContactPairsPerWorld: 32), contactStorage: .externalOnly)
+        let device = gpu.device
+        let records = try XCTUnwrap(device.makeBuffer(length: 32 * 64, options: .storageModeShared))
+        let materials = try XCTUnwrap(device.makeBuffer(length: 32 * 8, options: .storageModeShared))
+        let counts = buffer([UInt32(13), 1, 0], device: device)
+        let shapes = buffer([SIMD2<Int32>(0, -1), SIMD2<Int32>(1, -1), .zero], device: device)
+        let features = buffer((0..<32).map(Int32.init), device: device)
+        let worlds = buffer([Int32](repeating: 0, count: 3), device: device)
+        let overflow = RigidContactMetalOverflow(pairOffsets: buffer([UInt32(0), 0, 0], device: device),
+                                                 rowCapacity: 8, maxContactsPerPair: 16)
+        let stream = RigidContactMetalStream(records: records, materials: materials, pairContactCounts: counts,
+            pairShapes: shapes, pairFeatures: features, pairWorlds: worlds, pairCount: 2, candidatePairCount: 2,
+            pairCapacity: 3, overflow: overflow)
+        XCTAssertEqual(try gpu.prepareExternalContacts(stream), 3)
+        let sources = gpu.bExternalSourcePair.contents().assumingMemoryBound(to: Int32.self)
+        XCTAssertEqual(Array(UnsafeBufferPointer(start: sources, count: 3)), [0, 1, 3])
+
+        let preparation = try SteelDeviceContactPreparation(solver: gpu)
+        let command = try XCTUnwrap(device.makeCommandQueue()?.makeCommandBuffer())
+        let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
+        let result = try preparation.encode(.init(storage: stream.storage,
+            header: buffer([UInt32(2), 2, 0, 8], device: device)), into: encoder)
+        XCTAssertTrue(result.stream?.manifolds.records.points === records)
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertEqual(command.status, .completed, String(describing: command.error))
+        XCTAssertEqual(preparation.errors.contents().load(as: UInt32.self), 0)
+        XCTAssertEqual(preparation.totalPairs.contents().load(as: UInt32.self), 3)
+        XCTAssertEqual(Array(UnsafeBufferPointer(start: sources, count: 3)), [0, 1, 3])
+    }
+
     func testWideFeatureValidationAcrossPartialTiles() throws {
         var scene = PhysicsScene(name: "feature validation")
         _ = scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5, position: .zero)

@@ -8,9 +8,9 @@ constant uint geometry_box = 7u;
 constant uint geometry_cone = 9u;
 constant uint geometry_mesh_sdf = 11u;
 
-// The host schedules fresh collision work every substep when slack is nonzero.
-inline float mesh_detection_interval(float dt, float frameDt, float detectionSlack) {
-    return detectionSlack != 0.f ? dt : frameDt;
+// Adaptive detection only runs again if a body leaves its predicted path.
+inline float mesh_detection_interval(float dt, float frameDt, float detectionSlack, uint substep) {
+    return detectionSlack < 0.f ? dt : max(dt, frameDt - float(substep) * dt);
 }
 
 struct ColoredNarrowPhase {
@@ -33,6 +33,11 @@ struct ColoredNarrowPhase {
     bool is_mesh(uint shape) const { return order_key(shape) == geometry_mesh_sdf; }
     float surface_margin(uint a, uint b) const { return shape_field(a, 1u).w + shape_field(b, 1u).w; }
     float pair_gap(uint a, uint b) const { return min(shape_field(a, 0u).w + shape_field(b, 0u).w, params.contact_gap); }
+    float detection_interval(uint a, uint b) const {
+        return is_mesh(a) || is_mesh(b)
+            ? mesh_detection_interval(params.dt, params.frame_dt, params.detection_slack, params.substep)
+            : params.frame_dt;
+    }
 
     float3 hull_centre(uint hull) const { return scene_f[SF_HAABB + hull * 2u].xyz; }
     float3 hull_half(uint hull) const { return scene_f[SF_HAABB + hull * 2u + 1u].xyz; }
@@ -57,15 +62,17 @@ struct ColoredNarrowPhase {
         // A candidate (ContactRefresh.metal): within the shapes' gaps, or closing fast enough at
         // the contact point to get there before the next detection. Half a frame of free fall
         // covers a pair that starts closing from rest.
-        const float gap = min(shape_field(sa, 0u).w + shape_field(sb, 0u).w, params.contact_gap);
+        const float gap = pair_gap(sa, sb);
+        const float interval = detection_interval(sa, sb);
         const float closing = dot(n, point_velocity(ba, p) - point_velocity(bb, p));
 #if HAS_PREDICT_CONTACTS
-        const float candidateGap = min(params.contact_gap, max(gap, min(F_PREDICT_CAP, max(0.0f,closing)*params.frame_dt)));
+        const float predictedGap = max(gap, min(F_PREDICT_CAP, max(0.f, closing) * interval));
+        const float candidateGap = is_mesh(sa) || is_mesh(sb) ? predictedGap : min(params.contact_gap, predictedGap);
         if (phi > candidateGap) return;
-        const float impact = phi > gap ? max(0.0f, params.frame_dt-phi/closing) : -1.0f;
+        const float impact = phi > gap ? max(0.f, interval - phi / closing) : -1.f;
 #else
-        const float reach = max(closing, 0.0f) * params.frame_dt
-                            + 0.5f * max(length(world_gravity(params, poses, scene_f, ba)), length(world_gravity(params, poses, scene_f, bb))) * params.frame_dt * params.frame_dt;
+        const float reach = max(closing, 0.0f) * interval
+                            + 0.5f * max(length(world_gravity(params, poses, scene_f, ba)), length(world_gravity(params, poses, scene_f, bb))) * interval * interval;
         if (phi > gap + reach) {
             return;
         }
@@ -152,12 +159,11 @@ struct ColoredNarrowPhase {
         const float surface = shape_field(sa, 1u).w + shape_field(sb, 1u).w;
         const float gravity = max(length(world_gravity(params, poses, scene_f, body_a)),
                                   length(world_gravity(params, poses, scene_f, body_b)));
-        const bool sweep = uint(shape_field(sa, 6u).x) == geometry_mesh_sdf
-                        && uint(shape_field(sb, 6u).x) == geometry_mesh_sdf;
-        const float interval = sweep ? mesh_detection_interval(params.dt, params.frame_dt, params.detection_slack) : params.frame_dt;
+        const bool meshPair = is_mesh(sa) || is_mesh(sb);
+        const float interval = detection_interval(sa, sb);
         const float closing = poses[P_SHAPE + sa * 2u].w + poses[P_SHAPE + sb * 2u].w
                             + (length(vb - va) + 0.5f * gravity * interval) * interval;
-        return (sweep ? min(gap, params.contact_gap) + closing : min(gap + closing, params.contact_gap)) + surface;
+        return (meshPair ? min(gap, params.contact_gap) + closing : min(gap + closing, params.contact_gap)) + surface;
     }
 
     NPCShape shape_at(uint shape) const {
@@ -185,12 +191,12 @@ struct ColoredNarrowPhase {
     uint2 sdf_hull_range(uint shape, uint kind) const {
         if (kind != SHAPE_HULL) return uint2(0);
         const uint hull = uint(shape_field(shape, 0u).y);
-        return uint2(scene_u[SU_HULL + 4u * hull], scene_u[SU_HULL + 4u * hull + 1u]);
+        return uint2(scene_u[SU_HULL + 2u * hull], scene_u[SU_HULL + 2u * hull + 1u]);
     }
 
     MeshSDFMotion sdf_motion(thread const MeshSDFPair& query, uint sa, uint sb) const {
         MeshSDFMotion motion = {};
-        const float interval = mesh_detection_interval(params.dt, params.frame_dt, params.detection_slack);
+        const float interval = detection_interval(sa, sb);
         if (query.a.kind == SHAPE_MESH_SDF && query.b.kind == SHAPE_MESH_SDF) {
             const Bodies bodies{scene_f};
             for (uint j = 0; j < 2; ++j) {

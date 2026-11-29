@@ -52,8 +52,8 @@ struct MeshSDFMotion {
 };
 
 constant uint meshNormalBinCount = 12;
-constant uint meshDirectionSlots = 7;
-constant uint meshSpatialSlots = 100;
+constant uint meshDirectionSlots = MESH_DIRECTION_SLOTS;
+constant uint meshSpatialSlots = MESH_SPATIAL_SLOTS;
 constant uint meshPatchSlots = meshNormalBinCount * meshDirectionSlots + meshSpatialSlots;
 
 inline bool sampleMeshSDF(float3 point, MeshSDFCollider field, device const float* distances,
@@ -1903,7 +1903,7 @@ inline void binFittedSurfaceWitness(thread MeshPatchBin* bins,
 
 // Material edges contribute independent forces and moments over each flank.
 // Partition normals using the face centers of an icosahedron.
-constant uint meshEdgeNormalBins = 20;
+constant uint meshEdgeNormalBins = MESH_EDGE_NORMAL_BINS;
 constant float3 meshEdgeNormalFaces[meshEdgeNormalBins] = {
     float3(0.801030710f, 0.296408060f, -0.520088510f), float3(0.296408080f, 0.801030700f, -0.520088510f),
     float3(-0.296408060f, 0.520088510f, -0.801030710f), float3(-0.158165950f, -0.158165960f, -0.974662540f),

@@ -17,7 +17,7 @@ struct PrepareParams {
 // The solver works on eight-contact blocks. The producer owns the witnesses;
 // only the metadata is expanded. A block keeps its original shape IDs for
 // body lookup and a separate key for its warm-start history.
-kernel void contact_page_metadata(constant uint3& layout [[buffer(0)]],
+kernel void contact_page_metadata(constant uint4& layout [[buffer(0)]],
                                   const device uint* header [[buffer(1)]],
                                   const device uint* counts [[buffer(2)]],
                                   const device int2* shapes [[buffer(3)]],
@@ -29,29 +29,46 @@ kernel void contact_page_metadata(constant uint3& layout [[buffer(0)]],
                                   device int* pageWorlds [[buffer(9)]],
                                   device int2* historyKeys [[buffer(10)]],
                                   device atomic_uint* errors [[buffer(11)]],
+                                  const device uint* extraStarts [[buffer(12)]],
                                   uint pair [[threadgroup_position_in_grid]],
                                   uint lane [[thread_index_in_threadgroup]],
                                   uint width [[threads_per_threadgroup]]) {
     const uint capacity = layout.x, pages = layout.y, shapeCount = layout.z;
+    const bool packed = layout.w != 0u;
+    const bool invalidArena = packed && ((header[2] & 16u) != 0u
+        || header[3] > layout.w || header[3] % 8u != 0u);
+    const uint extraRows = packed ? min(header[3], layout.w) : 0u;
     if (pair == 0 && lane == 0) {
         validate_contact_header(header, capacity, errors);
-        pageHeader[0] = min(header[0], capacity) * pages;
-        pageHeader[1] = min(header[1], capacity) * pages;
+        if (invalidArena) atomic_fetch_or_explicit(errors, 2u, memory_order_relaxed);
+        pageHeader[0] = invalidArena ? 0u : packed ? capacity + extraRows / 8u : min(header[0], capacity) * pages;
+        pageHeader[1] = packed ? pageHeader[0] : min(header[1], capacity) * pages;
         pageHeader[2] = header[2];
         pageHeader[3] = 0;
     }
-    if (pair >= min(header[0], capacity)) return;
+    if (invalidArena) return;
+    if (pair >= min(header[0], capacity)) {
+        if (packed && lane == 0) pageCounts[pair] = 0u;
+        return;
+    }
     const uint count = counts[pair], stride = pages * 8u;
-    if (count > stride && lane == 0) atomic_fetch_or_explicit(errors, 2u, memory_order_relaxed);
+    const uint extra = packed && count > 8u ? extraStarts[pair] : 0u;
+    const uint required = count > 8u ? count - 8u : 0u;
+    const bool invalid = count > stride
+        || (packed && (extra % 8u != 0u || extra > extraRows || required > extraRows - extra));
+    if (invalid && lane == 0) atomic_fetch_or_explicit(errors, 2u, memory_order_relaxed);
+    const uint inlinePage = packed ? pair : pair * pages;
+    const uint extraPage = packed ? capacity + extra / 8u : inlinePage + 1u;
     const int2 shape = shapes[pair];
-    for (uint page = lane; page < pages; page += width) {
-        const uint id = pair * pages + page, start = page * 8u;
-        pageCounts[id] = count > stride || start >= count ? 0u : min(8u, count - start);
+    const uint pageLimit = packed ? (invalid ? 1u : max(1u, (count + 7u) / 8u)) : pages;
+    for (uint page = lane; page < pageLimit; page += width) {
+        const uint id = page == 0u ? inlinePage : extraPage + page - 1u;
+        const uint start = page * 8u;
+        pageCounts[id] = invalid || start >= count ? 0u : min(8u, count - start);
         if (!pageCounts[id]) continue;
         pageShapes[id] = shape;
         pageWorlds[id] = worlds[pair];
-        // Every valid pair contains at least one modeled shape. Its index and
-        // the block ordinal form a reversible mixed-radix history key.
+        // The ordinal belongs to this pair, independent of its address in the overflow arena.
         int2 key = shape;
         if (key.y >= 0) key.y = int(uint(key.y) + page * shapeCount);
         else if (key.x >= 0) key.x = int(uint(key.x) + page * shapeCount);
@@ -60,16 +77,19 @@ kernel void contact_page_metadata(constant uint3& layout [[buffer(0)]],
     // The ordinary eight-row validator handles a single page. For a wide
     // pair, sort its feature IDs in shared memory without moving its rows or
     // changing their warm-start order. A feature may use every bit of an int.
-    if (count <= 8u || count > stride) return;
+    if (count <= 8u || invalid) return;
     constexpr uint tileSize = 256u;
     threadgroup uint sorted[tileSize];
-    const device int* ids = features + pair * stride;
+    const device int* ids = features + inlinePage * 8u;
+    const device int* extraIDs = features + extraPage * 8u;
     bool duplicate = false;
     for (uint start = 0; start < count; start += tileSize) {
         const uint n = min(count - start, tileSize);
         const uint padded = n == 1u ? 1u : 1u << (32u - clz(n - 1u));
-        for (uint i = lane; i < padded; i += width)
-            sorted[i] = i < n ? as_type<uint>(ids[start + i]) : UINT_MAX;
+        for (uint i = lane; i < padded; i += width) {
+            const uint row = start + i;
+            sorted[i] = i >= n ? UINT_MAX : as_type<uint>(row < 8u ? ids[row] : extraIDs[row - 8u]);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint span = 2u; span <= padded; span <<= 1u) {
             for (uint step = span >> 1u; step; step >>= 1u) {
@@ -88,7 +108,7 @@ kernel void contact_page_metadata(constant uint3& layout [[buffer(0)]],
         // Custom producers may supply a stride larger than the built-in
         // manifold. Check later tiles against this one using binary search.
         for (uint i = start + n + lane; i < count; i += width) {
-            const uint key = as_type<uint>(ids[i]);
+            const uint key = as_type<uint>(i < 8u ? ids[i] : extraIDs[i - 8u]);
             uint lo = 0u, hi = n;
             while (lo < hi) {
                 const uint mid = (lo + hi) / 2u;

@@ -70,6 +70,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     public let device: MTLDevice
     let queue: MTLCommandQueue
     private let contactSlotsPerPair: Int
+    private let overflowRowCapacity: Int
     private var library: CollisionShaderLibrary
     private var scene: PhysicsScene
     private var policy: CollisionPairPolicy
@@ -134,6 +135,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     private let scanTotal, scanMetadata: MTLBuffer
     // Narrow phase and export.
     private let counters, dispatchArgs, manifolds, manifoldOfPair, poison: MTLBuffer
+    private let manifoldOverflow, pairExtraStarts: MTLBuffer
     private let records, materials, pairContactCounts, pairShapes, pairFeatures, pairWorlds, header: MTLBuffer
     private var shapeIdentities, worldOrigins, worldPairDemand, worldFailures: MTLBuffer
 
@@ -184,21 +186,10 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         self.hierarchy = hierarchy
         var allocationPolicy = policy
         if let exportLayout { allocationPolicy.worlds = exportLayout.identities.map(\.world) }
-        contactSlotsPerPair = Self.requiredContactSlots(scene: scene, policy: allocationPolicy)
         let enabled = scene.colliders.indices.filter {
             scene.colliders[$0].collisionEnabled && policy.participates($0)
         }
         let meshEnabled = enabled.contains { scene.colliders[$0].meshSDF != nil }
-        library = try CollisionShaderLibrary.shared(
-            device: device,
-            clipWorkspaceVertices: ConvexHullGPU.clipWorkspaceVertices(
-                largestSourceFace: convex.largestFaceVertexCount), wideEdgeIndices: convex.needsWideEdgeIndices,
-            contactSlots: contactSlotsPerPair, predictive: scene.settings.speculativeContactGapMax != nil,
-            meshSDF: meshEnabled)
-        if meshEnabled,
-            library.pipeline("np_collide_mesh_sdf").threadExecutionWidth != 32 {
-            throw ProducerError.invalidEncoding("mesh SDF collision requires a 32-lane SIMD group")
-        }
         bodyCount = scene.bodies.count
         colliderCount = scene.colliders.count
         timeStep = scene.settings.dt
@@ -211,6 +202,22 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         // single slot for an empty scene so all Metal bindings remain valid.
         let possiblePairs = max(1, enabled.count * (enabled.count - 1) / 2)
         contactPairCapacity = min(pairCapacity, possiblePairs, max(1024, enabled.count * maxContactPairsPerBody))
+        let overflow = Self.meshContactBudget(scene: scene, policy: allocationPolicy, pairCapacity: contactPairCapacity)
+        contactSlotsPerPair = overflow.maxContacts
+        overflowRowCapacity = overflow.rows
+        guard overflowRowCapacity <= Int(Int32.max) - contactPairCapacity * collisionConvexMaxContacts else {
+            throw ProducerError.invalidEncoding("contact row arena exceeds Metal indexing")
+        }
+        library = try CollisionShaderLibrary.shared(
+            device: device,
+            clipWorkspaceVertices: ConvexHullGPU.clipWorkspaceVertices(
+                largestSourceFace: convex.largestFaceVertexCount), wideEdgeIndices: convex.needsWideEdgeIndices,
+            contactSlots: contactSlotsPerPair, predictive: scene.settings.speculativeContactGapMax != nil,
+            meshSDF: meshEnabled)
+        if meshEnabled,
+            library.pipeline("np_collide_mesh_sdf").threadExecutionWidth != 32 {
+            throw ProducerError.invalidEncoding("mesh SDF collision requires a 32-lane SIMD group")
+        }
         itemCount = hierarchy?.proxies.count ?? scene.colliders.count
         let gridItems = hierarchy?.proxies.count ?? enabled.count
         gridHashSize = Self.nextPowerOfTwo(max(64, 2 * max(1, gridItems)))
@@ -318,12 +325,14 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         counters = try buffer(CollisionCounters.total * 4, "counters")
         dispatchArgs = try buffer(6 * 4, "dispatchArgs")
         // A manifold for each pair with contacts, and each candidate's place among them.
-        manifolds = try buffer(contactPairCapacity * collisionManifoldStride(contactSlots: contactSlotsPerPair), "manifolds")
+        manifolds = try buffer(contactPairCapacity * collisionManifoldStride(contactSlots: collisionConvexMaxContacts), "manifolds")
+        manifoldOverflow = try buffer(overflowRowCapacity * 32, "extra manifold rows")
+        pairExtraStarts = try buffer(overflowRowCapacity > 0 ? contactPairCapacity * 4 : 0, "extra contact row starts")
         manifoldOfPair = try buffer(pairCapacity * 4, "manifoldOfPair")
         // Word 0: sticky failure flag; words 2-27: first failing pair.
         poison = try buffer(32 * 4, "convexQueryPoison")
 
-        let slots = contactPairCapacity * contactSlotsPerPair
+        let slots = contactPairCapacity * collisionConvexMaxContacts + overflowRowCapacity
         records = try buffer(slots * MemoryLayout<RigidContactRecord>.stride, "rigidContactRecords")
         materials = try buffer(slots * MemoryLayout<RigidContactMaterial>.stride, "rigidContactMaterials")
         pairContactCounts = try buffer(contactPairCapacity * 4, "rigidContactPairCounts")
@@ -340,6 +349,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             guard cap.isFinite && cap >= 0 else { throw ProducerError.invalidEncoding("invalid speculative contact gap") }
             params.predictiveMax = cap
         }
+        params.contactOverflowRows = UInt32(overflowRowCapacity)
         params.defaultShapeGap = scene.settings.collisionMargin / 2
         params.gridHashSize = UInt32(gridHashSize)
         params.maxPairs = UInt32(pairCapacity)
@@ -385,25 +395,46 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         return kind | (centeredRound ? ColliderKindGPU.worldRoundAnchor : 0)
     }
 
-    private static func requiredContactSlots(scene: PhysicsScene, policy: CollisionPairPolicy) -> Int {
-        let meshes = scene.colliders.indices.filter {
-            scene.colliders[$0].collisionEnabled && scene.colliders[$0].meshSDF != nil && policy.participates($0)
+    private static func meshContactBudget(scene: PhysicsScene, policy: CollisionPairPolicy,
+                                          pairCapacity: Int) -> (maxContacts: Int, rows: Int) {
+        let enabled = scene.colliders.indices.filter {
+            scene.colliders[$0].collisionEnabled && policy.participates($0)
         }
-        let meshesByWorld = Dictionary(grouping: meshes, by: { policy.worlds[$0] })
-        let sharedMeshes = meshesByWorld[-1, default: []]
-        func hasWidePeer(_ a: Int, in candidates: [Int]) -> Bool {
+        let meshes = enabled.filter { scene.colliders[$0].meshSDF != nil }
+        guard !meshes.isEmpty else { return (collisionConvexMaxContacts, 0) }
+        let byWorld = Dictionary(grouping: enabled, by: { policy.worlds[$0] })
+        let shared = byWorld[-1, default: []]
+        var meshPairs = 0, planePairs = 0, otherPairs = 0
+        for a in meshes {
             let ownerA = scene.colliders[a].body
-            return candidates.contains { b in
-                let ownerB = scene.colliders[b].body
-                return ownerA != ownerB && (scene.bodies[ownerA].isDynamic || scene.bodies[ownerB].isDynamic)
-                    && policy.pairAllowed(colliderA: a, colliderB: b, bodyA: ownerA, bodyB: ownerB)
+            let world = policy.worlds[a]
+            let peers = world < 0 ? enabled : byWorld[world, default: []] + shared
+            for b in peers {
+                let other = scene.colliders[b]
+                let ownerB = other.body
+                if ownerA == ownerB || (other.meshSDF != nil && b < a)
+                    || (!scene.bodies[ownerA].isDynamic && !scene.bodies[ownerB].isDynamic)
+                    || !policy.pairAllowed(colliderA: a, colliderB: b, bodyA: ownerA, bodyB: ownerB) {
+                    continue
+                }
+                if other.meshSDF != nil { meshPairs += 1 }
+                else if other.isInfinitePlane { planePairs += 1 }
+                else { otherPairs += 1 }
             }
+            if meshPairs >= pairCapacity { break }
         }
-        let hasWidePair = sharedMeshes.contains { hasWidePeer($0, in: meshes) } || meshesByWorld.contains { world, local in
-            world >= 0 && local.contains { hasWidePeer($0, in: local) }
-        }
-        if hasWidePair { return collisionMaxContacts }
-        return meshes.isEmpty ? collisionConvexMaxContacts : collisionSurfacePatchContacts
+        // Plane contacts can use the wider mesh workspace for sampled hull witnesses.
+        let maxContacts = meshPairs > 0 ? collisionMaxContacts : collisionSurfacePatchContacts
+        let wide = min(pairCapacity, meshPairs > 0 ? meshPairs + planePairs : 0)
+        let surface = min(pairCapacity - wide, otherPairs + (meshPairs == 0 ? planePairs : 0))
+        return (maxContacts, wide * (maxContacts - collisionConvexMaxContacts)
+                + surface * (collisionSurfacePatchContacts - collisionConvexMaxContacts))
+    }
+
+    private var contactOverflow: RigidContactMetalOverflow? {
+        guard overflowRowCapacity > 0 else { return nil }
+        return .init(pairOffsets: pairExtraStarts, rowCapacity: overflowRowCapacity,
+                     maxContactsPerPair: contactSlotsPerPair)
     }
 
     // MARK: - Configuration
@@ -422,8 +453,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         let layout = try ContactExportLayout(identities: shapes, worldOrigins: origins, scene: scene)
         var configured = policy
         configured.worlds = layout.identities.map(\.world)
-        guard Self.requiredContactSlots(scene: scene, policy: configured) <= contactSlotsPerPair else {
-            throw ProducerError.invalidEncoding("export layout requires wider mesh manifolds than the producer allocated")
+        let overflow = Self.meshContactBudget(scene: scene, policy: configured, pairCapacity: contactPairCapacity)
+        guard overflow.rows <= overflowRowCapacity, overflow.maxContacts <= contactSlotsPerPair else {
+            throw ProducerError.invalidEncoding("export layout requires more extra mesh contact rows than the producer allocated")
         }
         try scene.validateTorusHullPairs(policy: configured)
         torusHullPairsChecked = true
@@ -689,7 +721,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             records: records, materials: materials, pairContactCounts: pairContactCounts,
             pairShapes: pairShapes, pairFeatures: pairFeatures, pairWorlds: pairWorlds,
             pairCount: Int(values[0]), candidatePairCount: Int(values[1]), pairCapacity: contactPairCapacity,
-            contactStride: contactSlotsPerPair)
+            contactStride: collisionConvexMaxContacts, overflow: contactOverflow)
     }
 
     /// Updates material tables used by the next collision export, preserving the producer's
@@ -723,10 +755,14 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         let recordPointer = records.contents().assumingMemoryBound(to: RigidContactRecord.self)
         let materialPointer = materials.contents().assumingMemoryBound(to: RigidContactMaterial.self)
         let counts = pairContactCounts.contents().assumingMemoryBound(to: UInt32.self)
+        let offsets = pairExtraStarts.contents().assumingMemoryBound(to: UInt32.self)
+        let inlineRows = contactPairCapacity * collisionConvexMaxContacts
         var exported: [(RigidContactRecord, RigidContactMaterial)] = []
         for pair in 0..<stream.pairCount {
             for contact in 0..<Int(counts[pair]) {
-                let slot = pair * contactSlotsPerPair + contact
+                let slot = contact < collisionConvexMaxContacts
+                    ? pair * collisionConvexMaxContacts + contact
+                    : inlineRows + Int(offsets[pair]) + contact - collisionConvexMaxContacts
                 exported.append((recordPointer[slot], materialPointer[slot]))
             }
         }
@@ -798,6 +834,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             throw ProducerError.contactPairCapacity(required: Int(exported[1]), capacity: contactPairCapacity)
         }
         let failure = lastBatchFailure
+        if failure.contains(.contactRows) {
+            throw ProducerError.invalidEncoding("mesh contacts exceeded the extra row arena")
+        }
         if failure.contains(.geometry) {
             let words = poison.contents().assumingMemoryBound(to: UInt32.self)
             let shapes = UnsafeBufferPointer(
@@ -897,7 +936,8 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             storage: RigidContactMetalStorage(
                 records: records, materials: materials, pairContactCounts: pairContactCounts,
                 pairShapes: pairShapes, pairFeatures: pairFeatures, pairWorlds: pairWorlds,
-                pairCapacity: contactPairCapacity, contactStride: contactSlotsPerPair), header: header)
+                pairCapacity: contactPairCapacity, contactStride: collisionConvexMaxContacts, overflow: contactOverflow),
+            header: header)
     }
 
     // MARK: - Encoding
@@ -1081,6 +1121,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             dispatchIndirect(encoder, "np_collide_mesh_sdf", argumentsOffset: 12) { e in
                 bindNarrowPhase(e)
                 e.setBuffers(self.meshSDFBuffers.map { Optional($0) }, offsets: [0, 0, 0], range: 24..<27)
+                e.setBuffer(self.manifoldOverflow, offset: 0, index: 27)
             }
         }
 
@@ -1091,9 +1132,11 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             e.setBytes(&candidateCapacity, length: 4, index: 3)
         }
         try scanActivePairs(capacity: pairCapacity)
+        var extraCapacity = UInt32(overflowRowCapacity)
         dispatch(encoder, "rigid_contact_export_header", 1) { e in
             e.setBuffers([self.counters, self.header, self.scanTotal], offsets: [0, 0, 0], range: 0..<3)
             e.setBytes(&contactCapacity, length: 4, index: 3)
+            e.setBytes(&extraCapacity, length: 4, index: 4)
         }
         dispatchIndirect(encoder, "rigid_contact_export") { e in
             e.setBuffers(
@@ -1110,6 +1153,8 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             e.setBuffer(self.pairScanStart, offset: 0, index: 17)
             e.setBytes(&contactCapacity, length: 4, index: 18)
             e.setBuffer(self.manifoldOfPair, offset: 0, index: 19)
+            e.setBuffer(self.manifoldOverflow, offset: 0, index: 20)
+            e.setBuffer(self.pairExtraStarts, offset: 0, index: 21)
         }
         encoder.endEncoding()
     }

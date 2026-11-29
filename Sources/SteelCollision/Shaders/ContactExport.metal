@@ -12,6 +12,7 @@ using namespace metal;
 #define EXPORT_FAILURE_GEOMETRY 1u       // a support-mapped query had no certified witness
 #define EXPORT_FAILURE_CROSS_WORLD 2u    // a pair joined two different worlds
 #define EXPORT_FAILURE_WORLD_CAPACITY 4u // a world demanded more than worldPairCapacity pairs
+#define EXPORT_FAILURE_CONTACT_ROWS 16u
 #define EXPORT_FAILURE_CANDIDATES 8u     // the broad phase found more candidate pairs than it holds
 
 // Per-world failure words (worldFailures[world], P.worldFailureMode == 1).
@@ -71,6 +72,8 @@ kernel void rigid_contact_export(device const ContactManifold* manifolds [[buffe
                                  device const uint* pairPlace [[buffer(17)]],
                                  constant uint& contactPairCapacity [[buffer(18)]],
                                  device const uint* manifoldOfPair [[buffer(19)]],
+                                 device const ManifoldOverflowRow* overflow [[buffer(20)]],
+                                 device uint* pairExtraStarts [[buffer(21)]],
                                  uint candidate [[thread_position_in_grid]]) {
     uint pairCount = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
     if (candidate >= pairCount || manifoldOfPair[candidate] >= MANIFOLD_OVERFLOW)
@@ -85,6 +88,8 @@ kernel void rigid_contact_export(device const ContactManifold* manifolds [[buffe
     if (pair >= contactPairCapacity)
         return;
     pairContactCounts[pair] = count;
+    const uint extra = manifold.colliders.z;
+    if (P.contactOverflowRows > 0u) pairExtraStarts[pair] = extra;
 
     uint bodyA = manifold.header.x;
     uint bodyB = manifold.header.y;
@@ -116,21 +121,25 @@ kernel void rigid_contact_export(device const ContactManifold* manifolds [[buffe
         combine_restitution(colliderRestitution[shapeA], colliderRestitution[shapeB], P.restitutionCombineMode);
 
     for (uint contact = 0u; contact < count; ++contact) {
-        uint index = pair * uint(MESH_MANIFOLD_CAPACITY) + contact;
+        const bool inlineRow = contact < MAX_CONTACTS;
+        const uint extraRow = extra + contact - MAX_CONTACTS;
+        const uint index = inlineRow ? pair * MAX_CONTACTS + contact : contactPairCapacity * MAX_CONTACTS + extraRow;
+        const float4 anchorA = inlineRow ? manifold.anchorA[contact] : overflow[extraRow].anchorA;
+        const float4 anchorB = inlineRow ? manifold.anchorB[contact] : overflow[extraRow].anchorB;
         RigidContactRecordGPU record;
-        record.metadata = int4(a.x, b.x, world, as_type<int>(manifold.anchorA[contact].w));
+        record.metadata = int4(a.x, b.x, world, as_type<int>(anchorA.w));
         pairFeatures[index] = record.metadata.w;
         record.pointAThickness =
-            float4(rigid_contact_witness(manifold.anchorA[contact].xyz, bodyA, roundA, posLin, posAng), manifold.material.y);
+            float4(rigid_contact_witness(anchorA.xyz, bodyA, roundA, posLin, posAng), manifold.material.y);
         record.pointBThickness =
-            float4(rigid_contact_witness(manifold.anchorB[contact].xyz, bodyB, roundB, posLin, posAng), manifold.material.z);
+            float4(rigid_contact_witness(anchorB.xyz, bodyB, roundB, posLin, posAng), manifold.material.z);
         if (posLin[bodyA].w == 0.0f)
             record.pointAThickness.xyz -= origin;
         if (posLin[bodyB].w == 0.0f)
             record.pointBThickness.xyz -= origin;
         record.normalFriction = manifold.normalFriction;
         if ((manifold.header.w & MANIFOLD_POINT_NORMALS) != 0u)
-            record.normalFriction.xyz = unpack_contact_normal(as_type<uint>(manifold.anchorB[contact].w));
+            record.normalFriction.xyz = unpack_contact_normal(as_type<uint>(anchorB.w));
         records[index] = record;
         materials[index] = float2(restitution, manifold.material.x);
     }
@@ -142,6 +151,7 @@ kernel void rigid_contact_export_header(device const atomic_uint* counters [[buf
                                         device uint* header [[buffer(1)]],
                                         device const uint* pairsWithContacts [[buffer(2)]],
                                         constant uint& contactPairCapacity [[buffer(3)]],
+                                        constant uint& extraCapacity [[buffer(4)]],
                                         uint gid [[thread_position_in_grid]]) {
     if (gid != 0)
         return;
@@ -153,6 +163,8 @@ kernel void rigid_contact_export_header(device const atomic_uint* counters [[buf
     if (atomic_load_explicit(&counters[CTR_PAIR_CANDIDATES], memory_order_relaxed)
         > atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed))
         failure |= EXPORT_FAILURE_CANDIDATES;
+    const uint used = atomic_load_explicit(&counters[CTR_OVERFLOW_ROWS], memory_order_relaxed);
+    if (used > extraCapacity) failure |= EXPORT_FAILURE_CONTACT_ROWS;
     header[2] = failure;
-    header[3] = 0;
+    header[3] = min(used, extraCapacity);
 }

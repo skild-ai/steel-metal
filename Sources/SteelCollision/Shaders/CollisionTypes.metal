@@ -31,8 +31,8 @@ using namespace metal;
 #endif
 
 // Space reserved for the ordinary surface patch, including swept impacts.
-#if MESH_MANIFOLD_CAPACITY >= 16
-#define MESH_PATCH_CAPACITY 16
+#if defined(MESH_SURFACE_PATCH_CAPACITY) && MESH_MANIFOLD_CAPACITY >= MESH_SURFACE_PATCH_CAPACITY
+#define MESH_PATCH_CAPACITY MESH_SURFACE_PATCH_CAPACITY
 #else
 #define MESH_PATCH_CAPACITY MESH_MANIFOLD_CAPACITY
 #endif
@@ -164,6 +164,7 @@ struct CollisionParams {
     uint worldCount;
     uint worldPairCapacity; // per-world pair budget; 0 = unlimited
     uint worldFailureMode;  // 1: over-budget worlds are flagged per world, not in the header
+    uint contactOverflowRows; // extra eight-row pages in the serial contact arena
 };
 
 // ----------------------------------------------------------------------------
@@ -173,11 +174,15 @@ struct CollisionParams {
 // ----------------------------------------------------------------------------
 struct ContactManifold {
     uint4 header;                 // bodyA, bodyB, contact count, anchor flags
-    uint4 colliders;              // colliderA, colliderB, 0, 0
+    uint4 colliders;              // colliderA, colliderB, first extra row, reserved
     float4 normalFriction;        // world normal A -> B, dynamic friction
     float4 material;              // static friction, thickness A, thickness B, 0
-    float4 anchorA[MESH_MANIFOLD_CAPACITY]; // xyz anchor, w = feature id bits
-    float4 anchorB[MESH_MANIFOLD_CAPACITY]; // w = octahedral normal bits when MANIFOLD_POINT_NORMALS
+    float4 anchorA[MAX_CONTACTS]; // xyz anchor, w = feature id bits
+    float4 anchorB[MAX_CONTACTS]; // w = octahedral normal bits when MANIFOLD_POINT_NORMALS
+};
+
+struct ManifoldOverflowRow {
+    float4 anchorA, anchorB;
 };
 
 // ----------------------------------------------------------------------------
@@ -261,7 +266,8 @@ struct NPCResult {
 #define CTR_CONVEX_SAT_EDGE_PRUNED 12 // edge pairs skipped by the Gauss map
 #define CTR_CONVEX_BOUNDS_SEPARATED 13
 #define CTR_MANIFOLDS 14 // manifolds taken from the pool (pairs with contacts)
-#define CTR_TOTAL 15
+#define CTR_OVERFLOW_ROWS 15 // reserved rows beyond inline anchors
+#define CTR_TOTAL 16
 
 // A candidate pair's manifold is a place in the pool, or one of these: the pair has no contacts,
 // or it has some and the pool was full (the export header then reports more pairs than it holds).

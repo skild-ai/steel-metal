@@ -44,8 +44,9 @@ inline void npWriteManifold(device ContactManifold& m,
                             bool roundA,
                             bool roundB,
                             device const float4* colliderFriction, // static, dynamic
-                            constant CollisionParams& P) {
-    m.colliders = uint4(p.ia, p.ib, 0u, 0u);
+                            constant CollisionParams& P,
+                            device ManifoldOverflowRow* overflow, uint firstExtra) {
+    m.colliders = uint4(p.ia, p.ib, firstExtra, 0u);
     if (found.count == 0) {
         m.header = uint4(p.ba, p.bb, 0u, 0u);
         return;
@@ -68,8 +69,14 @@ inline void npWriteManifold(device ContactManifold& m,
         const float3 offsetB = (row.xB - p.bodyPB) + radiusB * normal;
         float3 rA = roundA ? offsetA : q_rotate(qAc, offsetA);
         float3 rB = roundB ? offsetB : q_rotate(qBc, offsetB);
-        m.anchorA[i] = float4(rA, as_type<float>(row.feature));
-        m.anchorB[i] = float4(rB, found.mesh ? as_type<float>(pack_contact_normal(normal)) : 0.0f);
+        const float4 anchorA(rA, as_type<float>(row.feature));
+        const float4 anchorB(rB, found.mesh ? as_type<float>(pack_contact_normal(normal)) : 0.0f);
+        if (i < MAX_CONTACTS) {
+            m.anchorA[i] = anchorA;
+            m.anchorB[i] = anchorB;
+        } else {
+            overflow[firstExtra + uint(i - MAX_CONTACTS)] = {anchorA, anchorB};
+        }
     }
 }
 
@@ -107,7 +114,8 @@ inline void npCollidePass(device const float4* posLin,
                           device const float* distances = nullptr,
                           device const float4* samples = nullptr,
                           uint lane = 0u, uint width = 1u, threadgroup atomic_uint* edgeBins = nullptr,
-                          threadgroup MeshContactRow* meshRows = nullptr) {
+                          threadgroup MeshContactRow* meshRows = nullptr,
+                          device ManifoldOverflowRow* overflow = nullptr) {
     uint numPairs = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
     if (gid >= numPairs)
         return;
@@ -229,8 +237,17 @@ inline void npCollidePass(device const float4* posLin,
         manifoldOfPair[gid] = MANIFOLD_OVERFLOW;
         return;
     }
+    uint firstExtra = 0u;
+    if (SDF_PASS && found.count > MAX_CONTACTS) {
+        const uint needed = (uint(found.count - MAX_CONTACTS) + MAX_CONTACTS - 1u) / MAX_CONTACTS * MAX_CONTACTS;
+        firstExtra = atomic_fetch_add_explicit(&counters[CTR_OVERFLOW_ROWS], needed, memory_order_relaxed);
+        if (firstExtra > P.contactOverflowRows || needed > P.contactOverflowRows - firstExtra) {
+            manifoldOfPair[gid] = MANIFOLD_OVERFLOW;
+            return;
+        }
+    }
     manifoldOfPair[gid] = place;
-    npWriteManifold(manifolds[place], p, found, roundA, roundB, colliderFriction, P);
+    npWriteManifold(manifolds[place], p, found, roundA, roundB, colliderFriction, P, overflow, firstExtra);
 }
 
 #define NARROWPHASE_KERNEL(NAME, CONVEX)                                                                               \
@@ -281,6 +298,7 @@ kernel void np_collide_mesh_sdf(
         device const MeshSDFCollider* fields [[buffer(24)]],
         device const float* distances [[buffer(25)]],
         device const float4* samples [[buffer(26)]],
+        device ManifoldOverflowRow* overflow [[buffer(27)]],
         uint gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
         uint width [[threads_per_simdgroup]], uint simdGroup [[simdgroup_index_in_threadgroup]]) {
     // The 64-thread dispatch owns two independent 32-lane pair queries.
@@ -290,6 +308,6 @@ kernel void np_collide_mesh_sdf(
                                 shapeType, shape, colliderLocalPosition, colliderLocalRotation, colliderFriction,
                                 colliderHullRange, convexHullVertices, colliderConvexAssetID, convexHulls, convexFaces,
                                 convexFaceVertexIndices, convexEdges, convexQueryPoison, manifoldOfPair, manifoldCapacity,
-                                gid / width, fields, distances, samples, lane, width, edgeBins[simdGroup], meshRows[simdGroup]);
+                                gid / width, fields, distances, samples, lane, width, edgeBins[simdGroup], meshRows[simdGroup], overflow);
 }
 #endif
