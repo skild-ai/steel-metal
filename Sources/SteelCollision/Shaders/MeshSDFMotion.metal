@@ -1166,13 +1166,6 @@ inline void refineSeparatedMeshSweep(thread const MeshSDFPair& pair, bool fitted
     }
 }
 
-// One bounded contact list belongs to the entire SIMD group. Keep both
-// material witnesses at float precision for the two contact exporters.
-struct MeshContactRow {
-    packed_float3 pointA, pointB, normal;
-    uint feature;
-};
-
 struct MeshContactOutput {
     threadgroup MeshContactRow* rows;
     uint count;

@@ -73,6 +73,10 @@ inline void npWriteManifold(device ContactManifold& m,
     }
 }
 
+#if !NP_ENABLE_MESH_SDF
+struct MeshSDFCollider;
+#endif
+
 template <bool CONVEX_PASS, bool SDF_PASS = false>
 inline void npCollidePass(device const float4* posLin,
                           device const float4* posAng,
@@ -115,7 +119,7 @@ inline void npCollidePass(device const float4* posLin,
     p.stA = shapeType[p.ia] & SHAPE_KIND_MASK;
     p.stB = shapeType[p.ib] & SHAPE_KIND_MASK;
     const bool sdfPair = p.stA == SHAPE_MESH_SDF || p.stB == SHAPE_MESH_SDF;
-    bool hullPair = p.stA == SHAPE_HULL || p.stB == SHAPE_HULL || p.stA >= SHAPE_CYLINDER || p.stB >= SHAPE_CYLINDER;
+    const bool hullPair = npUsesConvexQuery(p.stA, p.stB);
     // Reject the other pass's pairs before loading poses.
     if (SDF_PASS != sdfPair || (!SDF_PASS && CONVEX_PASS != hullPair))
         return;
@@ -133,24 +137,15 @@ inline void npCollidePass(device const float4* posLin,
     p.vA = velLin[p.ba].xyz + cross(velAng[p.ba].xyz, p.centerA - p.bodyPA);
     p.vB = velLin[p.bb].xyz + cross(velAng[p.bb].xyz, p.centerB - p.bodyPB);
     p.relVel = p.vB - p.vA;
+    p.omegaA = velAng[p.ba].xyz;
+    p.omegaB = velAng[p.bb].xyz;
     p.shapeA = shape[p.ia];
     p.shapeB = shape[p.ib];
-    p.A.center = p.centerA;
-    p.A.half3_ = p.shapeA.xyz * 0.5f;
-    p.A.ax0 = q_rotate(p.qA, float3(1, 0, 0));
-    p.A.ax1 = q_rotate(p.qA, float3(0, 1, 0));
-    p.A.ax2 = q_rotate(p.qA, float3(0, 0, 1));
-    p.B.center = p.centerB;
-    p.B.half3_ = p.shapeB.xyz * 0.5f;
-    p.B.ax0 = q_rotate(p.qB, float3(1, 0, 0));
-    p.B.ax1 = q_rotate(p.qB, float3(0, 1, 0));
-    p.B.ax2 = q_rotate(p.qB, float3(0, 0, 1));
+    p.A = npOrientedBox(p.centerA, p.qA, p.shapeA.xyz);
+    p.B = npOrientedBox(p.centerB, p.qB, p.shapeB.xyz);
 
     bool roundA = (shapeType[p.ia] & COLLIDER_WORLD_ROUND_ANCHOR) != 0u;
     bool roundB = (shapeType[p.ib] & COLLIDER_WORLD_ROUND_ANCHOR) != 0u;
-    bool torusPair = p.stA == SHAPE_TORUS || p.stB == SHAPE_TORUS;
-    bool capsulePair = p.stA == SHAPE_CAPSULE || p.stB == SHAPE_CAPSULE;
-    bool spherePair = p.stA == SHAPE_SPHERE || p.stB == SHAPE_SPHERE;
 
     const float aGap = colliderLocalPosition[p.ia].w, bGap = colliderLocalPosition[p.ib].w;
     CollisionParams pairParams = P;
@@ -165,6 +160,7 @@ inline void npCollidePass(device const float4* posLin,
     pairParams.collisionMargin = max(0.0f, pairParams.collisionMargin + margins);
     pairParams.queryMargin = pairParams.collisionMargin;
     NPPairContacts primitive;
+#if NP_ENABLE_MESH_SDF
     MeshContactOutput mesh{meshRows, 0u, float3(0)};
     if (SDF_PASS) {
         const MeshSDFPair query{
@@ -172,30 +168,24 @@ inline void npCollidePass(device const float4* posLin,
             NPCShape{p.ib, p.stB, p.centerB, p.qB, p.shapeB},
             p.stA == SHAPE_HULL ? colliderHullRange[p.ia] : uint2(0),
             p.stB == SHAPE_HULL ? colliderHullRange[p.ib] : uint2(0)};
-        const MeshSDFMotion motion{{P.dt * p.vA, P.dt * p.vB},
-                                   {P.dt * velAng[p.ba].xyz, P.dt * velAng[p.bb].xyz}};
+        const MeshSDFMotion motion{{P.dt * p.vA, P.dt * p.vB}, {P.dt * p.omegaA, P.dt * p.omegaB}};
         meshPairContactsForStep(query, motion, margins, baseGap, pairParams.collisionMargin, convexHullVertices,
                                 fields, distances, samples, lane, width, mesh, edgeBins);
         if (lane != 0u) return;
-    } else if (p.stA == SHAPE_PLANE || p.stB == SHAPE_PLANE) {
-        npPlanePairContacts(p, pairParams.collisionMargin, colliderHullRange, convexHullVertices, primitive);
-    } else if (CONVEX_PASS) {
-        npHullPairContacts(p, pairParams, counters, colliderHullRange, convexHullVertices, colliderConvexAssetID, convexHulls,
-                           convexFaces, convexFaceVertexIndices, convexEdges, convexQueryPoison, primitive);
-    } else if (capsulePair && !torusPair) {
-        npCapsulePairContacts(p, pairParams, primitive);
-    } else if (torusPair) {
-        npTorusPairContacts(p, pairParams, primitive);
-    } else if (spherePair) {
-        npSpherePairContacts(p, pairParams, primitive);
-    } else {
-        // Box anchors are always body-local.
-        npBoxPairContacts(p, pairParams, velAng, primitive);
-        roundA = false;
-        roundB = false;
+    } else
+#endif
+    {
+        const NPCollisionHullTables hulls{colliderHullRange, convexHullVertices, colliderConvexAssetID,
+                                         convexHulls, convexFaces, convexFaceVertexIndices, convexEdges};
+        npQueryOrdinaryPair<CONVEX_PASS>(p, pairParams, hulls, counters, convexQueryPoison, primitive);
+        if (p.stA == SHAPE_BOX && p.stB == SHAPE_BOX) roundA = roundB = false;
     }
+#if NP_ENABLE_MESH_SDF
     NPManifoldView found{SDF_PASS ? nullptr : primitive.contacts, meshRows,
                          SDF_PASS ? int(mesh.count) : primitive.count, SDF_PASS ? mesh.normalBA : primitive.normalBA};
+#else
+    NPManifoldView found{primitive.contacts, nullptr, primitive.count, primitive.normalBA};
+#endif
     // The broad phase and speculative queries cover the largest pair. Enforce
     // authored distances at physical witnesses, without inflating the shapes.
 #if NPC_PREDICT
@@ -271,6 +261,7 @@ inline void npCollidePass(device const float4* posLin,
 NARROWPHASE_KERNEL(np_collide_analytic, false)
 NARROWPHASE_KERNEL(np_collide_convex, true)
 
+#if NP_ENABLE_MESH_SDF
 kernel void np_collide_mesh_sdf(
         device const float4* posLin [[buffer(0)]], device const float4* posAng [[buffer(1)]],
         device const float4* velLin [[buffer(2)]], device const float4* velAng [[buffer(3)]],
@@ -301,3 +292,4 @@ kernel void np_collide_mesh_sdf(
                                 convexFaceVertexIndices, convexEdges, convexQueryPoison, manifoldOfPair, manifoldCapacity,
                                 gid / width, fields, distances, samples, lane, width, edgeBins[simdGroup], meshRows[simdGroup]);
 }
+#endif

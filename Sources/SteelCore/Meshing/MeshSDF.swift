@@ -52,9 +52,28 @@ public final class MeshSDF: Sendable, Equatable {
                 unique.append(vertex)
             }
         }
-        guard let first = unique.first else { throw TriangleMeshDistanceField.Error.noUsableTriangles }
-        let lower = unique.reduce(first) { simd_min($0, $1) }
-        let upper = unique.reduce(first) { simd_max($0, $1) }
+        var usable: [SIMD3<Int>] = []
+        var usedVertices = Set<Int>()
+        for (index, triangle) in mesh.triangles.enumerated() {
+            guard remap.indices.contains(triangle.0), remap.indices.contains(triangle.1),
+                  remap.indices.contains(triangle.2) else {
+                throw TriangleMeshDistanceField.Error.triangleIndexOutOfRange(triangle: index)
+            }
+            let a = remap[triangle.0], b = remap[triangle.1], c = remap[triangle.2]
+            if !TriangleMeshDistanceField.isDegenerate(unique[a], unique[b], unique[c]) {
+                usable.append(SIMD3(a, b, c))
+                usedVertices.formUnion([a, b, c])
+            }
+        }
+        var compactIndices = [Int](repeating: -1, count: unique.count)
+        var referenced: [F3] = []
+        for i in unique.indices where usedVertices.contains(i) {
+            compactIndices[i] = referenced.count
+            referenced.append(unique[i])
+        }
+        guard let first = referenced.first else { throw TriangleMeshDistanceField.Error.noUsableTriangles }
+        let lower = referenced.reduce(first, simd_min)
+        let upper = referenced.reduce(first, simd_max)
         let size = upper - lower
         let center = lower + 0.5 * size
         let voxel = size.max() / Float(resolution)
@@ -70,15 +89,11 @@ public final class MeshSDF: Sendable, Equatable {
         guard count <= 24_000_000 else { throw CookingError.gridTooLarge }
         let origin = -0.5 * voxel * F3(Float(dims.x - 1), Float(dims.y - 1), Float(dims.z - 1))
 
-        let triangles = try mesh.triangles.enumerated().map { index, tri in
-            guard remap.indices.contains(tri.0), remap.indices.contains(tri.1), remap.indices.contains(tri.2) else {
-                throw TriangleMeshDistanceField.Error.triangleIndexOutOfRange(triangle: index)
-            }
-            return (remap[tri.0], remap[tri.1], remap[tri.2])
-        }
-        let vertices = unique.map { $0 - center }
-        let field = try TriangleMeshDistanceField(mesh: SurfaceMesh(
-            vertices: vertices, normals: [], triangles: triangles), buildsSurfaceGrid: false)
+        let triangles = usable.map { (compactIndices[$0.x], compactIndices[$0.y], compactIndices[$0.z]) }
+        let vertices = referenced.map { $0 - center }
+        let field = try TriangleMeshDistanceField(
+            mesh: SurfaceMesh(vertices: vertices, normals: [], triangles: triangles), buildsSurfaceGrid: false,
+            discardedDegenerateTriangles: mesh.triangles.count - usable.count)
 
         let queries = TriangleMeshCookingQueries(field)
 

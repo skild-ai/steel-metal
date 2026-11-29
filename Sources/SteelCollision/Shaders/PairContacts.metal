@@ -27,6 +27,7 @@ struct NPPair {
     float4 qA, qB;           // collider rotations (world)
     float3 vA, vB;           // velocities at the collider centres
     float3 relVel;           // vB - vA
+    float3 omegaA, omegaB;   // angular velocities in world axes
     uint stA, stB;           // collider kinds
     float4 shapeA, shapeB;   // xyz authored size, w bounding radius
     NPBox A, B;              // oriented boxes of both colliders
@@ -93,7 +94,7 @@ inline void npPlanePairContacts(thread const NPPair& p, float reach, device cons
 // ----------------------------------------------------------------------------
 // Hull pairs
 // ----------------------------------------------------------------------------
-inline void npHullPairContacts(thread const NPPair& p,
+inline bool npHullPairContacts(thread const NPPair& p,
                                thread const CollisionParams& P,
                                device atomic_uint* counters,
                                device const uint2* colliderHullRange,
@@ -155,15 +156,14 @@ inline void npHullPairContacts(thread const NPPair& p,
             // Rounding allowance of the bound, relative to the coordinates.
             float error = 2.0e-6f * (1.0f + length(p.centerA) + length(p.centerB) + ra + rb);
             if (fabs(dot(delta, n)) > ra + rb + padding + error) {
-                atomic_fetch_add_explicit(&counters[CTR_CONVEX_BOUNDS_SEPARATED], 1u, memory_order_relaxed);
-                return;
+                if (counters) atomic_fetch_add_explicit(&counters[CTR_CONVEX_BOUNDS_SEPARATED], 1u, memory_order_relaxed);
+                return true;
             }
         }
     }
 
     NPCResult result;
-    const bool analytic = (p.stA == SHAPE_SPHERE || p.stB == SHAPE_SPHERE)
-        && npcRoundCylinderWitness(convexA, convexB, colliderHullRange, convexHullVertices, result);
+    const bool analytic = npcRoundCylinderWitness(convexA, convexB, colliderHullRange, convexHullVertices, result);
     if (!analytic) result = npcMPR(convexA, convexB, colliderHullRange, convexHullVertices);
     if (!analytic && result.valid && result.overlap && !npcCorrectedMPRIsConsistent(result)) {
         // The bounded portal walk may return its last simplex at the
@@ -285,11 +285,13 @@ inline void npHullPairContacts(thread const NPPair& p,
             if (!recovered) {
                 npcFlushConvexQueryStats(counters, cqMPR, cqGJK, cqSwapped, cqEnlarged, cqFace, cqSAT, cqSATQueries,
                                          cqSATEdgeAxes, cqSATEdgePruned);
-                npcCaptureFailure(convexQueryPoison, convexA, convexB);
-                npcCaptureFailureStage(convexQueryPoison, 1u, failedGJK.signedDistance,
-                                       float((failedGJK.valid ? 1u : 0u) | (failedGJK.overlap ? 2u : 0u)), 0.0f);
-                latchConvexQueryFailure(counters, convexQueryPoison);
-                return;
+                if (convexQueryPoison) {
+                    npcCaptureFailure(convexQueryPoison, convexA, convexB);
+                    npcCaptureFailureStage(convexQueryPoison, 1u, failedGJK.signedDistance,
+                                           float((failedGJK.valid ? 1u : 0u) | (failedGJK.overlap ? 2u : 0u)), 0.0f);
+                    latchConvexQueryFailure(counters, convexQueryPoison);
+                }
+                return false;
             }
         }
     }
@@ -303,7 +305,7 @@ inline void npHullPairContacts(thread const NPPair& p,
     float detect = npDetectMargin(normal, p.vA - p.vB, P, p.shapeA.w, p.shapeB.w);
     float rejectionDistance = max(result.signedDistance, enlargedSupportGap);
     if (rejectionDistance > detect)
-        return;
+        return true;
 
     NPCManifoldContact convexContacts[MAX_CONTACTS];
     int contactCount = 0;
@@ -315,7 +317,7 @@ inline void npHullPairContacts(thread const NPPair& p,
             convexA, convexB, normalAtoB, detect, colliderHullRange, convexHullVertices, colliderConvexAssetID,
             convexHulls, convexFaces, convexFaceVertexIndices, convexEdges, convexContacts, convexEdgePairTests);
     }
-    if (convexEdgePairTests > 0u) {
+    if (counters && convexEdgePairTests > 0u) {
         atomic_fetch_add_explicit(&counters[CTR_CONVEX_EDGE_PAIRS], convexEdgePairTests, memory_order_relaxed);
     }
     if (contactCount == 0) {
@@ -340,22 +342,26 @@ inline void npHullPairContacts(thread const NPPair& p,
                 if (!sat.valid)
                     sat = npcCylinderPenetrationWitness(convexA, convexB, colliderHullRange, convexHullVertices);
             }
-            atomic_fetch_add_explicit(&counters[CTR_CONVEX_SAT_QUERIES], 1u, memory_order_relaxed);
-            if (satEdgeAxes > 0u)
-                atomic_fetch_add_explicit(&counters[CTR_CONVEX_SAT_EDGE_AXES], satEdgeAxes, memory_order_relaxed);
-            if (satEdgePruned > 0u)
-                atomic_fetch_add_explicit(&counters[CTR_CONVEX_SAT_EDGE_PRUNED], satEdgePruned, memory_order_relaxed);
+            if (counters) {
+                atomic_fetch_add_explicit(&counters[CTR_CONVEX_SAT_QUERIES], 1u, memory_order_relaxed);
+                if (satEdgeAxes > 0u)
+                    atomic_fetch_add_explicit(&counters[CTR_CONVEX_SAT_EDGE_AXES], satEdgeAxes, memory_order_relaxed);
+                if (satEdgePruned > 0u)
+                    atomic_fetch_add_explicit(&counters[CTR_CONVEX_SAT_EDGE_PRUNED], satEdgePruned, memory_order_relaxed);
+            }
             if (!sat.valid) {
-                npcCaptureFailure(convexQueryPoison, convexA, convexB);
-                npcCaptureFailureStage(convexQueryPoison, 2u, result.signedDistance, enlargedSupportGap,
-                                       sat.signedDistance);
-                latchConvexQueryFailure(counters, convexQueryPoison);
-                return;
+                if (convexQueryPoison) {
+                    npcCaptureFailure(convexQueryPoison, convexA, convexB);
+                    npcCaptureFailureStage(convexQueryPoison, 2u, result.signedDistance, enlargedSupportGap,
+                                           sat.signedDistance);
+                    latchConvexQueryFailure(counters, convexQueryPoison);
+                }
+                return false;
             }
             float3 satNormal = -npcSafeNormalize(sat.normalAB, normalAtoB);
             float satDetect = npDetectMargin(satNormal, p.vA - p.vB, P, p.shapeA.w, p.shapeB.w);
             if (sat.signedDistance > satDetect)
-                return;
+                return true;
             result = sat;
             normal = satNormal;
         }
@@ -373,6 +379,7 @@ inline void npHullPairContacts(thread const NPPair& p,
         // 24 bits of the feature-pair hash (the width avbd-metal exported).
         out.contacts[i].feature = npcFeaturePairHash(convexContacts[i].features) & 0x00FFFFFFu;
     }
+    return true;
 }
 
 // ----------------------------------------------------------------------------
@@ -418,18 +425,40 @@ inline void npCapsulePairContacts(thread const NPPair& p, thread const Collision
         float ro = shapeO.y;
         float3 axO = q_rotate(qO, float3(0, 0, 1));
         float3 o0 = pO - axO * halfO, o1 = pO + axO * halfO;
-        float3 qa, qb;
-        npClosestSegSeg(c0, c1, o0, o1, qa, qb);
-        float3 d = qb - qa;
-        float dist = length(d);
-        float3 nTmp = dist > 1e-6f ? d / dist : float3(0, 0, 1);
-        float detectM = npDetectMargin(nTmp, relCO, P, shapeC.w, shapeO.w);
-        if (dist <= rc + ro + detectM) {
-            nCO = nTmp;
-            hits2[0].xA = qa + nCO * rc;
-            hits2[0].xB = qb - nCO * ro;
-            hits2[0].feature = 0;
-            nh = 1;
+        // Nearly parallel spines can support a line of contact. Keep its
+        // two ends only when both witness gaps admit contact on one normal.
+        const float projection = dot(axC, axO);
+        const float offset = dot(pO - pC, axC), extent = fabs(projection) * halfO;
+        const float lo = max(-half_, offset - extent), hi = min(half_, offset + extent);
+        if (projection * projection > 0.96f && hi - lo > 1e-5f) {
+            const float3 a0 = pC + lo * axC, a1 = pC + hi * axC;
+            const float3 b0 = pO + clamp((lo - offset) / projection, -halfO, halfO) * axO;
+            const float3 b1 = pO + clamp((hi - offset) / projection, -halfO, halfO) * axO;
+            const float3 d0 = b0 - a0, d1 = b1 - a1;
+            const float l0 = length(d0), l1 = length(d1);
+            if (min(l0, l1) > 1e-6f && dot(d0, d1) >= 0.995f * l0 * l1) {
+                const float3 normal = normalize(d0 / l0 + d1 / l1);
+                const float reach = rc + ro + npDetectMargin(normal, relCO, P, shapeC.w, shapeO.w);
+                if (max(l0, l1) <= reach) {
+                    nCO = normal;
+                    hits2[0] = NPContact{a0 + rc * nCO, b0 - ro * nCO, 1u};
+                    hits2[1] = NPContact{a1 + rc * nCO, b1 - ro * nCO, 2u};
+                    nh = 2;
+                }
+            }
+        }
+        if (nh == 0) {
+            float3 qa, qb;
+            npClosestSegSeg(c0, c1, o0, o1, qa, qb);
+            const float3 d = qb - qa;
+            const float dist = length(d);
+            const float3 normal = dist > 1e-6f ? d / dist : float3(0, 0, 1);
+            const float reach = rc + ro + npDetectMargin(normal, relCO, P, shapeC.w, shapeO.w);
+            if (dist <= reach) {
+                nCO = normal;
+                hits2[0] = NPContact{qa + nCO * rc, qb - nCO * ro, 0u};
+                nh = 1;
+            }
         }
     } else {
         // capsule - box: alternating clamp <-> segment, 3 seeds
@@ -785,7 +814,6 @@ inline void npSpherePairContacts(thread const NPPair& p, thread const CollisionP
 // ----------------------------------------------------------------------------
 inline void npBoxPairContacts(thread const NPPair& p,
                               thread const CollisionParams& P,
-                              device const float4* velAng,
                               thread NPPairContacts& out) {
     out.count = 0;
     thread const NPBox& A = p.A;
@@ -910,7 +938,7 @@ inline void npBoxPairContacts(thread const NPPair& p,
                 // point: rotation can close a face while its centre recedes.
                 // The consumer activates each witness itself.
                 float3 pointRelVel =
-                    p.relVel + cross(velAng[p.bb].xyz, xB - p.centerB) - cross(velAng[p.ba].xyz, xA - p.centerA);
+                    p.relVel + cross(p.omegaB, xB - p.centerB) - cross(p.omegaA, xA - p.centerA);
                 float approach = max(0.0f, -dot(pointRelVel, best.normalAB));
                 float band = P.queryMargin + min(approach * P.dt, speculativeCap);
                 witnessSlop = max(witnessSlop, PLANE_EPS + band);

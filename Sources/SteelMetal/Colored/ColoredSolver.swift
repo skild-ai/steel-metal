@@ -226,6 +226,8 @@ public final class ColoredSolver {
     /// The model tables last uploaded. Live edits write the uploaded tables in place and persist
     /// through any reset that loads the same tables.
     let meshSDFBuffers: [MTLBuffer]
+    let pairHullBuffers: [MTLBuffer]
+    var uploadedPairHulls: [ColoredPackedScene.Contents] = []
     var uploadedMeshSDF: [ColoredPackedScene.MeshSDFBuffer] = []
     var uploadedModel: (floats: ColoredPackedScene.Contents?, words: ColoredPackedScene.Contents?)?
     let bodyTable: Int
@@ -293,6 +295,9 @@ public final class ColoredSolver {
         }
         meshSDFBuffers = try zip(scene.meshSDFBuffers, ["SDF shape headers", "SDF distance grids", "SDF samples"])
             .map { try makeBuffer($0.0.size, $0.1, shared: true) }
+        pairHullBuffers = try scene.pairHullBuffers.enumerated().map {
+            try makeBuffer($0.element.size, "convex pair table \($0.offset)", shared: true)
+        }
         func constant(_ name: String) throws -> Int {
             guard let value = scene.constants[name] else {
                 throw ColoredSolverError.scene("the packed scene has no constant \(name)")
@@ -439,6 +444,8 @@ public final class ColoredSolver {
             bindings += collision.bindings(for: stage, motion: motion, grid: grid)
             if stage.usesMeshSDF {
                 bindings += (meshSDFBuffers + meshWork).enumerated().map { (index: 21 + $0.offset, buffer: $0.element) }
+            } else if stage == .narrowPhase || stage == .buildManifolds {
+                bindings += pairHullBuffers.enumerated().map { (index: 21 + $0.offset, buffer: $0.element) }
             }
             if stage == .solve || stage == .solveWide {
                 bindings += [
@@ -809,7 +816,7 @@ public final class ColoredSolver {
             if scene.constants["HAS_CURVED"] == 1 {
                 let words = worldContents(buffers[.counters]!, world).assumingMemoryBound(to: UInt32.self)
                 if words[Int(scene.constants["CURVED_QUERY_STATUS"]!)] != 0 {
-                    throw ColoredSolverError.scene("world \(world): curved convex contact query failed to converge")
+                    throw ColoredSolverError.scene("world \(world): convex contact query failed to converge")
                 }
             }
             if deferContactLoss { continue }

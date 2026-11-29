@@ -279,13 +279,18 @@ struct USDABuilder {
         for b in scene.bodies.indices {
             guard let spec = massSpecs[b] else { continue }
             let path = bodyOfPath.first { $0.value == b }?.key ?? scene.bodies[b].name
+            let explicitInertia = spec.inertia?.count == 3 && spec.inertia?.contains(where: { $0 > 0 }) == true
+            var estimatedOpenMesh = false
+            var missingOpenMeshVolume = false
             let parts = (collisionParts[b] ?? []).compactMap {
                 part -> (mass: Double, com: SIMD3<Double>, inertia: [Double])? in
                 let props: (volume: Double, centroid: SIMD3<Double>, inertia: [Double])?
                 if case let .meshSDF(field) = part.geometry, !field.topology.isClosedManifold,
-                    spec.inertia?.contains(where: { $0 > 0 }) != true {
+                    !explicitInertia, !scene.bodies[b].kinematic {
                     let hull = try? ConvexHull(points: field.vertices.map { $0 + field.center })
                     props = hull?.massProperties
+                    if let props, props.volume > 0 { estimatedOpenMesh = true }
+                    else { missingOpenMeshVolume = true }
                 } else {
                     props = MassProperties.of(part.geometry)
                 }
@@ -297,14 +302,14 @@ struct USDABuilder {
                     AssetGeometry.rotate(inertia: props.inertia.map { $0 * s }, by: part.pose.rotation)
                 )
             }
-            if spec.inertia?.contains(where: { $0 > 0 }) != true,
-                (collisionParts[b] ?? []).contains(where: {
-                    if case let .meshSDF(field) = $0.geometry { return !field.topology.isClosedManifold }
-                    return false
-                }) {
+            var total = AssetGeometry.combine(parts)
+            if missingOpenMeshVolume {
+                // A partial tensor cannot describe a body with a missing collider contribution.
+                total = try AssetGeometry.resolveMissingInertia(
+                    parts: [], policy: options.missingInertia, file: file, path: path, report: &report)
+            } else if estimatedOpenMesh {
                 report.convert(path, "physics:diagonalInertia", "estimated mass properties from the open mesh's convex envelope")
             }
-            var total = AssetGeometry.combine(parts)
             if let mass = spec.mass, mass > 0 {
                 let factor = total.mass > 0 ? mass * kilograms / total.mass : 0
                 total.inertia = total.inertia.map { $0 * factor }
@@ -319,7 +324,7 @@ struct USDABuilder {
                 total.inertia = AssetGeometry.rotate(
                     inertia: [d[0] * s, 0, 0, 0, d[1] * s, 0, 0, 0, d[2] * s], by: axes)
             }
-            if total.mass <= 0 {
+            if total.mass <= 0 && !scene.bodies[b].kinematic {
                 let resolved = try AssetGeometry.resolveMissingInertia(
                     parts: [], policy: options.missingInertia, file: file, path: path, report: &report)
                 total = (resolved.mass, total.com, resolved.inertia)
@@ -351,7 +356,7 @@ struct USDABuilder {
         var pose = ScenePose(position: world.position, rotation: world.rotation)
         let geometry: SceneDescription.Geometry
         var mesh: TriangleMesh?
-        let sdfResolution = prim.attribute("steel:sdfResolution")?.number
+        let collisionEnabled = prim.has("PhysicsCollisionAPI") && prim.attribute("physics:collisionEnabled")?.number != 0
         switch prim.typeName {
         case "Cube":
             let size = prim.attribute("size")?.number ?? 2
@@ -396,11 +401,17 @@ struct USDABuilder {
                 positions: points.map { SIMD3<Float>(Float($0[0] * s.x), Float($0[1] * s.y), Float($0[2] * s.z)) },
                 triangles: reverse ? triangles.map { SIMD3($0.x, $0.z, $0.y) } : triangles)
             mesh = m
-            if prim.has("PhysicsCollisionAPI"), let sdfResolution {
-                let padding = (prim.attribute("steel:sdfPadding")?.number ?? 0.01 / unit) * unit
-                guard (8...256).contains(sdfResolution), sdfResolution.rounded() == sdfResolution,
-                    Float(padding).isFinite, padding >= 0 else {
-                    throw invalid(prim, "steel:sdfResolution", "expected 8–256 cells and finite nonnegative padding")
+            if collisionEnabled, let resolution = prim.attribute("steel:sdfResolution") {
+                guard case let .number(sdfResolution) = resolution, (8...256).contains(sdfResolution),
+                      sdfResolution.rounded() == sdfResolution else {
+                    throw invalid(prim, "steel:sdfResolution", "expected an integer from 8 to 256")
+                }
+                var padding = 0.01
+                if let authored = prim.attribute("steel:sdfPadding") {
+                    guard case let .number(value) = authored, value >= 0, Float(value * unit).isFinite else {
+                        throw invalid(prim, "steel:sdfPadding", "expected finite nonnegative padding")
+                    }
+                    padding = value * unit
                 }
                 let soup = SurfaceMesh(vertices: m.positions,
                     normals: Array(repeating: .zero, count: m.positions.count),
@@ -410,7 +421,7 @@ struct USDABuilder {
                 } catch {
                     throw invalid(prim, "steel:sdfResolution", "could not cook collision mesh: \(error)")
                 }
-            } else if prim.has("PhysicsCollisionAPI") {
+            } else if collisionEnabled {
                 geometry = .convexHull(
                     try AssetGeometry.collisionHull(
                         m, maxVertices: options.maxHullVertices, element: prim.path,
@@ -426,7 +437,7 @@ struct USDABuilder {
         let color = prim.attribute("primvars:displayColor")?.items.first?.numbers.flatMap {
             $0.count == 3 ? SIMD3($0[0], $0[1], $0[2]) : nil
         }
-        guard prim.has("PhysicsCollisionAPI"), prim.attribute("physics:collisionEnabled")?.number != 0 else {
+        guard collisionEnabled else {
             let visual: SceneDescription.Visual.Geometry = mesh.map { .mesh($0) } ?? .shape(geometry)
             if geometry != .plane || mesh != nil {
                 scene.visuals.append(

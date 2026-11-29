@@ -22,8 +22,14 @@ standalone; later files use what earlier files declare.
 | `MeshSDF.metal` | Mesh SDF sampling, analytic distance queries, per-point witnesses | Shared narrow-phase functions |
 | `MeshSDFTranslation.metal` | First contact between translating triangle surfaces and their finite bearing footprints | Shared narrow-phase functions |
 | `MeshSDFMotion.metal` | Current and swept contact selection for mesh pairs | Shared narrow-phase functions |
-| `NarrowPhase.metal` | Pair context and manifold writing | `np_collide_analytic`, `np_collide_convex`, `np_collide_mesh_sdf` |
+| `MeshNarrowPhaseWork.metal` | Optional tiled caches for the mesh query | none |
+| `NarrowPhaseQuery.metal` | Ordinary geometry dispatch shared by both GPU producers | none |
+| `NarrowPhase.metal` | Serial buffer adapter and manifold writing | `np_collide_analytic`, `np_collide_convex`, `np_collide_mesh_sdf` |
 | `ContactExport.metal` | Manifolds to the SteelCore contact ABI, batch header, per-world demand | `rigid_contact_export`, `rigid_contact_export_header` |
+
+The colored buffer adapter calls the same ordinary and mesh queries and exports
+world-space witnesses to the colored solver. Producers without an enabled SDF
+collider omit the mesh shader library.
 
 Dispatch order of one detection (`RigidContactGPUProducer.encodeDetection`):
 

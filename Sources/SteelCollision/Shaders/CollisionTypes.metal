@@ -44,6 +44,13 @@ struct NPContact {
     uint feature;
 };
 
+// One bounded contact list belongs to the entire SIMD group. Keep both
+// material witnesses at float precision for the two contact exporters.
+struct MeshContactRow {
+    packed_float3 pointA, pointB, normal;
+    uint feature;
+};
+
 template <int Capacity> struct NPContactPatch {
     int count;
     float3 normalBA;

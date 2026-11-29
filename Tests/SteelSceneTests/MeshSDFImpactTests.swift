@@ -43,26 +43,75 @@ final class MeshSDFImpactTests: XCTestCase {
                            resolution: 80, padding: 0.002)
     }
 
+    private func checkDirectMeshQuery(_ packed: ColoredPackedScene, against cached: ColoredSolver,
+                                      device: MTLDevice, dt: Float, axialLoad: Float = 0) throws {
+        XCTAssertEqual(packed.constants["HAS_MESH_PAIR"], 1)
+        var direct = packed
+        direct.constants["HAS_MESH_PAIR"] = 0
+        let reference = try ColoredSolver(scene: direct, device: device, keepsGPUWarm: false)
+        if axialLoad != 0 {
+            reference.setJointForces(ArraySlice(repeating: 0, count: 6),
+                                     bodyWrenches: [0, 0, axialLoad, 0, 0, 0], world: 0)
+        }
+        try reference.advance(frames: 1, substeps: 1, dt: dt)
+        let actual = cached.bodyFrame(0), expected = reference.bodyFrame(0)
+        XCTAssertLessThan(simd_distance(actual.position, expected.position), 1e-6)
+        XCTAssertLessThan(simd_distance(actual.orientation, expected.orientation), 1e-5)
+        let cachedRows = cached.contactForces().sorted { $0.feature < $1.feature }
+        let directRows = reference.contactForces().sorted { $0.feature < $1.feature }
+        XCTAssertFalse(cachedRows.isEmpty)
+        XCTAssertEqual(cachedRows.map(\.feature), directRows.map(\.feature))
+        for (a, b) in zip(cachedRows, directRows) {
+            XCTAssertLessThan(simd_distance(a.point, b.point), 1e-6)
+            XCTAssertGreaterThan(simd_dot(a.normal, b.normal), 0.99999)
+        }
+        func reaction(_ rows: [SteelContactForce]) -> (force: F3, torque: F3) {
+            rows.reduce(into: (.zero, .zero)) { sum, row in
+                sum.0 += row.wrench.force
+                sum.1 += simd_cross(row.point - expected.position, row.wrench.force)
+            }
+        }
+        let a = reaction(cachedRows), b = reaction(directRows)
+        XCTAssertLessThan(simd_distance(a.force, b.force), 0.005)
+        XCTAssertLessThan(simd_distance(a.torque, b.torque), 0.0001)
+    }
+
+    private func steppedPadScene(top: MeshSDF, bottom: MeshSDF, iterations: Int, height: Double) -> SceneDescription {
+        let material = SceneDescription.Material(friction: 0.75)
+        var scene = SceneDescription(name: "Stepped bearing surfaces")
+        scene.gravity = .init(0, 0, -9.81)
+        scene.bodies = [.init(name: "insert", mass: 0.04, principalInertia: .init(repeating: 0.000012),
+                              centerOfMass: .init(0, 0, 0.024))]
+        scene.joints = [.free("insert", child: 0, pose: .translation(0.00015, -0.00013, height))]
+        if height > 0 { scene.joints[0].velocity = [0, 0, -0.4, 0, 0, 0] }
+        scene.shapes = [.init(body: nil, geometry: .meshSDF(bottom), material: material),
+                        .init(body: 0, geometry: .meshSDF(top), material: material)]
+        for index in scene.shapes.indices { scene.shapes[index].gap = 0.002 }
+        scene.solver.options = .newtonSteel
+        scene.solver.options.iterations = iterations
+        scene.solver.options.observables = [.contactForce]
+        return scene
+    }
+
+    func testMeshWorkCachePreservesRestingPadWrenches() throws {
+        let scene = steppedPadScene(top: try steppedPads(moving: true), bottom: try steppedPads(moving: false),
+                                    iterations: 8, height: 0)
+        let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+        solver.setJointForces(ArraySlice(repeating: 0, count: 6), bodyWrenches: [0, 0, -1, 0, 0, 0], world: 0)
+        try solver.advance(frames: 1, substeps: 1, dt: 0.01)
+        try checkDirectMeshQuery(packed, against: solver, device: device, dt: 0.01, axialLoad: -1)
+    }
+
     /// The mass centre projects between two bearing pads at different heights.
     /// A purely axial load has a static equilibrium and a straight first impact.
     func testSteppedPadsBalanceAnAxialLoadAtRestAndOnLanding() throws {
         let top = try steppedPads(moving: true), bottom = try steppedPads(moving: false)
-        let material = SceneDescription.Material(friction: 0.75)
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         for (iterations, dt) in [(32, Float(0.005)), (8, Float(0.01))] {
             for height in [0.0, 0.001] {
-                var scene = SceneDescription(name: "Stepped bearing surfaces")
-                scene.gravity = .init(0, 0, -9.81)
-                scene.bodies = [.init(name: "insert", mass: 0.04, principalInertia: .init(repeating: 0.000012),
-                                      centerOfMass: .init(0, 0, 0.024))]
-                scene.joints = [.free("insert", child: 0, pose: .translation(0.00015, -0.00013, height))]
-                if height > 0 { scene.joints[0].velocity = [0, 0, -0.4, 0, 0, 0] }
-                scene.shapes = [.init(body: nil, geometry: .meshSDF(bottom), material: material),
-                                .init(body: 0, geometry: .meshSDF(top), material: material)]
-                for index in scene.shapes.indices { scene.shapes[index].gap = 0.002 }
-                scene.solver.options = .newtonSteel
-                scene.solver.options.iterations = iterations
-                scene.solver.options.observables = [.contactForce]
+                let scene = steppedPadScene(top: top, bottom: bottom, iterations: iterations, height: height)
                 let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
                 let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
                 solver.setJointForces(ArraySlice(repeating: 0, count: 6), bodyWrenches: [0, 0, -1, 0, 0, 0], world: 0)
@@ -144,8 +193,10 @@ final class MeshSDFImpactTests: XCTestCase {
         scene.solver.options.iterations = 8
         scene.solver.options.observables = [.contactForce]
         let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
-        let solver = try ColoredSolver(scene: packed, device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
         try solver.advance(frames: 1, substeps: 1, dt: 0.01)
+        try checkDirectMeshQuery(packed, against: solver, device: device, dt: 0.01)
         let frame = solver.bodyFrame(0)
         XCTAssertEqual(frame.position.z, Float(half.z + 0.002), accuracy: 0.0001)
         XCTAssertLessThan(hypot(frame.position.x, frame.position.y), 0.00005)

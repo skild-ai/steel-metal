@@ -63,7 +63,7 @@ public struct TriangleMeshDistanceField: Sendable {
     }
 
     // MeshSDF queries the same oriented triangles through its cooking BVH.
-    init(mesh: SurfaceMesh, cellSize: Float? = nil, buildsSurfaceGrid: Bool) throws {
+    init(mesh: SurfaceMesh, cellSize: Float? = nil, buildsSurfaceGrid: Bool, discardedDegenerateTriangles: Int = 0) throws {
         for (i, v) in mesh.vertices.enumerated()
         where !(v.x.isFinite && v.y.isFinite && v.z.isFinite) {
             throw Error.nonFiniteVertex(index: i)
@@ -71,7 +71,7 @@ public struct TriangleMeshDistanceField: Sendable {
         let count = mesh.vertices.count
         var tris: [SIMD3<Int32>] = []
         tris.reserveCapacity(mesh.triangles.count)
-        var degenerate = 0
+        var degenerate = discardedDegenerateTriangles
         for (t, tri) in mesh.triangles.enumerated() {
             guard tri.0 >= 0, tri.0 < count, tri.1 >= 0, tri.1 < count,
                 tri.2 >= 0, tri.2 < count
@@ -79,9 +79,7 @@ public struct TriangleMeshDistanceField: Sendable {
                 throw Error.triangleIndexOutOfRange(triangle: t)
             }
             let a = mesh.vertices[tri.0], b = mesh.vertices[tri.1], c = mesh.vertices[tri.2]
-            if tri.0 == tri.1 || tri.1 == tri.2 || tri.0 == tri.2
-                || simd_length_squared(simd_cross(b - a, c - a)) <= 1e-24
-            {
+            if Self.isDegenerate(a, b, c) {
                 degenerate += 1
                 continue
             }
@@ -204,6 +202,10 @@ public struct TriangleMeshDistanceField: Sendable {
         }
         cellStart = counts
         cellTris = packed
+    }
+
+    static func isDegenerate(_ a: F3, _ b: F3, _ c: F3) -> Bool {
+        simd_length_squared(simd_cross(b - a, c - a)) <= 1e-24
     }
 
     private static func coord(

@@ -85,6 +85,7 @@ inline void npcFlushConvexQueryStats(device atomic_uint* counters,
                                      uint satQueries,
                                      uint satEdgeAxes,
                                      uint satEdgePruned) {
+    if (!counters) return;
     if (mpr)
         atomic_fetch_add_explicit(&counters[CTR_CONVEX_MPR_ACCEPTED], mpr, memory_order_relaxed);
     if (gjk)

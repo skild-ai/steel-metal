@@ -252,8 +252,8 @@ public struct ColoredShaders {
         var source = try headers.map(SteelShaderResources.source)
         if stage.usesMeshSDF {
             source.append(try meshSDFQueryMetalSource())
-        } else if constants["HAS_CURVED"] == 1, stage.sourceFiles.contains("NarrowPhase.metal") {
-            source.append(try convexQueryMetalSource())
+        } else if stage == .narrowPhase || stage == .buildManifolds {
+            source.append(try ordinaryNarrowPhaseMetalSource())
         }
         source += try (files + stage.sourceFiles).map(Self.read)
         return source.joined(separator: "\n")

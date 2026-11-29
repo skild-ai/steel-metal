@@ -530,6 +530,30 @@ inline bool npcBestEdgeContact(thread const NPCShape& a,
     return finite3(contact.pointA) && finite3(contact.pointB);
 }
 
+// A face's area divided by its largest in-plane extent bounds the size at
+// which clipping can collapse a thin patch without merging a small full face.
+inline float npcPolyFaceWidth(thread const NPCShape& shape, NPCPolyFace face,
+                             device const uint* assets, device const ConvexHullGPU* hulls,
+                             device const uint* corners, device const float4* vertices) {
+    uint ignored;
+    const float3 origin = npcPolyFaceVertex(shape, face, 0u, assets, hulls, corners, vertices, ignored);
+    float3 prev = npcPolyFaceVertex(shape, face, 1u, assets, hulls, corners, vertices, ignored) - origin;
+    const float3 u = prev / max(length(prev), 1e-8f), v = cross(face.normal, u);
+    float2 lo = min(float2(0), float2(dot(prev, u), dot(prev, v)));
+    float2 hi = max(float2(0), float2(dot(prev, u), dot(prev, v)));
+    float area = 0.f;
+    for (uint i = 2u; i < face.count; ++i) {
+        const float3 p = npcPolyFaceVertex(shape, face, i, assets, hulls, corners, vertices, ignored) - origin;
+        const float2 local = float2(dot(p, u), dot(p, v));
+        lo = min(lo, local);
+        hi = max(hi, local);
+        area += dot(cross(prev, p), face.normal);
+        prev = p;
+    }
+    const float2 span = hi - lo;
+    return 0.5f * fabs(area) / max(max(span.x, span.y), 1e-8f);
+}
+
 inline int npcBuildPolyhedralManifold(thread const NPCShape& a,
                                       thread const NPCShape& b,
                                       float3 normalAtoB,
@@ -567,7 +591,8 @@ inline int npcBuildPolyhedralManifold(thread const NPCShape& a,
         return 1;
     }
 
-    bool referenceIsA = alignmentA >= alignmentB - 1.0e-7f;
+    bool referenceIsA = fabs(alignmentA - alignmentB) <= 1.0e-7f
+        ? faceA.count >= faceB.count : alignmentA > alignmentB;
     NPCShape referenceShape = referenceIsA ? a : b;
     NPCShape incidentShape = referenceIsA ? b : a;
     NPCPolyFace referenceFace = referenceIsA ? faceA : faceB;
@@ -585,59 +610,87 @@ inline int npcBuildPolyhedralManifold(thread const NPCShape& a,
     NPCClipVertex polygonA[NPC_MAX_FACE_VERTICES];
     NPCClipVertex polygonB[NPC_MAX_FACE_VERTICES];
     uint referenceFaceFeature = npcFaceFeature(referenceShape, referenceFace.localIndex);
-    int polygonCount = int(incidentFace.count);
-    for (int index = 0; index < polygonCount; index++) {
-        uint vertexFeature;
-        polygonA[index].point =
-            npcPolyFaceVertex(incidentShape, incidentFace, uint(index), colliderConvexAssetID, convexHulls,
-                              convexFaceVertexIndices, convexHullVertices, vertexFeature);
-        polygonA[index].incidentFeature = vertexFeature;
-        polygonA[index].referenceFeature = referenceFaceFeature;
-    }
-
-    uint clipSteps = 0u;
-    for (uint side = 0u; side < referenceFace.count; side++) {
-        uint ignoredFeature;
-        float3 p0 = npcPolyFaceVertex(referenceShape, referenceFace, side, colliderConvexAssetID, convexHulls,
-                                      convexFaceVertexIndices, convexHullVertices, ignoredFeature);
-        float3 p1 =
-            npcPolyFaceVertex(referenceShape, referenceFace, (side + 1u) % referenceFace.count, colliderConvexAssetID,
-                              convexHulls, convexFaceVertexIndices, convexHullVertices, ignoredFeature);
-        float3 rawNormal = cross(p1 - p0, referenceFace.normal);
-        float rawLenSq = dot(rawNormal, rawNormal);
-        if (!finite_bits(rawLenSq) || rawLenSq <= 1.0e-16f)
-            continue;
-        float3 sideNormal = rawNormal * rsqrt(rawLenSq);
-        uint edgeFeature = npcFaceEdgeFeature(referenceShape, referenceFace.localIndex, side);
-        if ((clipSteps & 1u) == 0u) {
-            polygonCount =
-                npcClipPolygon(polygonA, polygonCount, sideNormal, dot(sideNormal, p0), edgeFeature, polygonB);
-        } else {
-            polygonCount =
-                npcClipPolygon(polygonB, polygonCount, sideNormal, dot(sideNormal, p0), edgeFeature, polygonA);
-        }
-        clipSteps++;
-        if (polygonCount == 0)
-            break;
-    }
-
-    thread NPCClipVertex* clipped = (clipSteps & 1u) == 0u ? polygonA : polygonB;
     NPCManifoldContact candidates[NPC_MAX_FACE_VERTICES];
     int candidateCount = 0;
-    float scale = max(1.0e-3f, max(fabs(a.dimensions.w), fabs(b.dimensions.w)));
+    const float scale = max(1.0e-3f, max(fabs(a.dimensions.w), fabs(b.dimensions.w)));
+    const float faceSlop = detectDistance + max(PLANE_EPS, scale * 1.0e-5f);
     float mergeDistance = max(1.0e-6f, scale * 2.0e-5f);
-    float faceSlop = detectDistance + max(PLANE_EPS, scale * 1.0e-5f);
-    for (int index = 0; index < polygonCount; index++) {
-        float3 incidentPoint = clipped[index].point;
-        float separation = dot(referenceFace.normal, incidentPoint) - referenceFace.distance;
-        if (separation > faceSlop)
-            continue;
-        float3 referencePoint = incidentPoint - referenceFace.normal * separation;
-        float3 pointA = referenceIsA ? referencePoint : incidentPoint;
-        float3 pointB = referenceIsA ? incidentPoint : referencePoint;
-        uint2 features = referenceIsA ? uint2(clipped[index].referenceFeature, clipped[index].incidentFeature)
-                                      : uint2(clipped[index].incidentFeature, clipped[index].referenceFeature);
-        npcAddManifoldContact(candidates, candidateCount, pointA, pointB, features, mergeDistance * mergeDistance);
+    constexpr float coplanarNormal = 0.99999f;
+    if (incidentAlignment >= coplanarNormal && referenceFace.count >= 4u && incidentFace.count >= 4u) {
+        const float widthA = npcPolyFaceWidth(referenceShape, referenceFace, colliderConvexAssetID, convexHulls,
+                                             convexFaceVertexIndices, convexHullVertices);
+        const float widthB = npcPolyFaceWidth(incidentShape, incidentFace, colliderConvexAssetID, convexHulls,
+                                             convexFaceVertexIndices, convexHullVertices);
+        mergeDistance = max(mergeDistance, min(0.0031622777f, 0.5f * min(widthA, widthB)));
+    }
+
+    // Clip each co-facing facet against the reference face. Near-planar hulls
+    // can have several supporting triangles with distinct material depths.
+    const uint peerCount = incidentAlignment >= coplanarNormal && incidentShape.kind == SHAPE_HULL
+        ? npcPolyFaceCount(incidentShape, colliderConvexAssetID, convexHulls) : 0u;
+    for (uint pass = 0u; pass <= peerCount; ++pass) {
+        NPCPolyFace facet = incidentFace;
+        if (pass > 0u) {
+            const uint index = pass - 1u;
+            facet = npcPolyFace(incidentShape, index, colliderConvexAssetID, convexHulls, convexFaces);
+            if (!facet.valid || facet.localIndex == incidentFace.localIndex
+                || dot(facet.normal, incidentFace.normal) < coplanarNormal) continue;
+        }
+        int polygonCount = int(facet.count);
+        for (int index = 0; index < polygonCount; index++) {
+            uint vertexFeature;
+            polygonA[index].point =
+                npcPolyFaceVertex(incidentShape, facet, uint(index), colliderConvexAssetID, convexHulls,
+                                  convexFaceVertexIndices, convexHullVertices, vertexFeature);
+            polygonA[index].incidentFeature = vertexFeature;
+            polygonA[index].referenceFeature = referenceFaceFeature;
+        }
+
+        uint clipSteps = 0u;
+        for (uint side = 0u; side < referenceFace.count; side++) {
+            uint ignoredFeature;
+            float3 p0 = npcPolyFaceVertex(referenceShape, referenceFace, side, colliderConvexAssetID, convexHulls,
+                                          convexFaceVertexIndices, convexHullVertices, ignoredFeature);
+            float3 p1 =
+                npcPolyFaceVertex(referenceShape, referenceFace, (side + 1u) % referenceFace.count, colliderConvexAssetID,
+                                  convexHulls, convexFaceVertexIndices, convexHullVertices, ignoredFeature);
+            float3 rawNormal = cross(p1 - p0, referenceFace.normal);
+            float rawLenSq = dot(rawNormal, rawNormal);
+            if (!finite_bits(rawLenSq) || rawLenSq <= 1.0e-16f)
+                continue;
+            float3 sideNormal = rawNormal * rsqrt(rawLenSq);
+            uint edgeFeature = npcFaceEdgeFeature(referenceShape, referenceFace.localIndex, side);
+            if ((clipSteps & 1u) == 0u) {
+                polygonCount =
+                    npcClipPolygon(polygonA, polygonCount, sideNormal, dot(sideNormal, p0), edgeFeature, polygonB);
+            } else {
+                polygonCount =
+                    npcClipPolygon(polygonB, polygonCount, sideNormal, dot(sideNormal, p0), edgeFeature, polygonA);
+            }
+            clipSteps++;
+            if (polygonCount == 0)
+                break;
+        }
+
+        thread NPCClipVertex* clipped = (clipSteps & 1u) == 0u ? polygonA : polygonB;
+        for (int index = 0; index < polygonCount; index++) {
+            float3 incidentPoint = clipped[index].point;
+            float separation = dot(referenceFace.normal, incidentPoint) - referenceFace.distance;
+            if (separation > faceSlop)
+                continue;
+            float3 referencePoint = incidentPoint - referenceFace.normal * separation;
+            float3 pointA = referenceIsA ? referencePoint : incidentPoint;
+            float3 pointB = referenceIsA ? incidentPoint : referencePoint;
+            uint2 features = referenceIsA ? uint2(clipped[index].referenceFeature, clipped[index].incidentFeature)
+                                          : uint2(clipped[index].incidentFeature, clipped[index].referenceFeature);
+            if (candidateCount == NPC_MAX_FACE_VERTICES) {
+                // Co-facing polygons can produce more candidates than a
+                // single clip workspace. Keep support before visiting the next facet.
+                candidateCount = npcReduceManifold(candidates, candidateCount, -normalAtoB, output);
+                for (int kept = 0; kept < candidateCount; ++kept) candidates[kept] = output[kept];
+            }
+            npcAddManifoldContact(candidates, candidateCount, pointA, pointB, features, mergeDistance * mergeDistance);
+        }
     }
     if (candidateCount == 0) {
         if (haveEdge) {

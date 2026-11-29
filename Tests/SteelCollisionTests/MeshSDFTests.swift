@@ -29,6 +29,47 @@ final class MeshSDFTests: XCTestCase {
                            resolution: 40, padding: 0.01)
     }
 
+    func testUnusedAndDegenerateVerticesDoNotChangeTheCookedGeometry() throws {
+        var vertices: [F3] = [.zero, F3(1, 0, 0), F3(0, 1, 0), F3(0, 0, 1)]
+        let triangles = [(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)]
+        let clean = try MeshSDF(mesh: .init(vertices: vertices, normals: [], triangles: triangles), resolution: 12)
+        vertices += [F3(1000, 0, 0), F3(-1000, 0, 0)]
+        let padded = try MeshSDF(mesh: .init(vertices: vertices, normals: [], triangles: triangles + [(0, 1, 4)]),
+                                 resolution: 12)
+        XCTAssertEqual(padded.size, clean.size)
+        XCTAssertEqual(padded.center, clean.center)
+        XCTAssertEqual(padded.voxelSize, clean.voxelSize)
+        XCTAssertEqual(padded.vertices, clean.vertices)
+        XCTAssertEqual(padded.distances, clean.distances)
+        XCTAssertEqual(padded.surface, clean.surface)
+        XCTAssertEqual(padded.topology.degenerateTriangles, 1)
+
+        try CollisionTestSupport.requireMetal()
+        func contacts(_ field: MeshSDF) throws -> [WorldContact] {
+            var scene = PhysicsScene(name: "tetrahedron with unrelated input points")
+            let fixed = scene.addBody(size: field.size, density: 0, friction: 0, position: .zero, collisionEnabled: false)
+            scene.colliders.append(SceneCollider(body: fixed, meshSDF: field, friction: 0))
+            scene.addBody(size: F3(repeating: 0.2), density: 1, friction: 0, position: F3(0.25, 0.25, -0.05),
+                          shape: .sphere)
+            return CollisionTestSupport.world(try CollisionTestSupport.gpuContacts(scene), scene: scene)
+        }
+        let expected = try XCTUnwrap(contacts(clean).first)
+        let actual = try XCTUnwrap(contacts(padded).first)
+        XCTAssertEqual(actual.pointA, expected.pointA)
+        XCTAssertEqual(actual.pointB, expected.pointB)
+        XCTAssertEqual(actual.normal, expected.normal)
+        XCTAssertEqual(actual.depth, expected.depth)
+    }
+
+    func testPrimitiveShaderLibraryOmitsTheMeshPipeline() throws {
+        try CollisionTestSupport.requireMetal()
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let primitives = try CollisionShaderLibrary.shared(device: device, clipWorkspaceVertices: 32)
+        XCTAssertNotNil(primitives.pipelines["np_collide_analytic"])
+        XCTAssertNotNil(primitives.pipelines["np_collide_convex"])
+        XCTAssertNil(primitives.pipelines["np_collide_mesh_sdf"])
+    }
+
     func testThinPlateRetainsInteriorSamplesOnBothFaces() throws {
         let h: Float = 0.0025
         let vertices = [-h, h].flatMap { z in

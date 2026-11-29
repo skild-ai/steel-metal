@@ -1263,16 +1263,40 @@ public enum ColoredScenePacker {
         // too. `wide_solve` in the scene's solver block chooses for the scene.
         let jointRatesFit = max(dofCount, 1) * 4 + (palette + 2) * 4 + 256 * 4 + 64 <= Capacity.threadgroupBytes
         let wide = sequenced ?? options.sequenced ?? (bodyCount >= Capacity.wideSolveBodies || !jointRatesFit)
-        let hasCurved = shapes.contains { $0.curvedScale != nil }
+        let usedHulls = Set(shapes.compactMap { shape in
+            shape.geometry == .convexHull || shape.geometry == .mesh ? shape.hull : nil
+        }).sorted()
+        let hasConvexQueries = !usedHulls.isEmpty || shapes.contains {
+            $0.geometry == .cylinder || $0.geometry == .cone || $0.geometry == .ellipsoid
+        }
+        let pairHulls: GPUConvexPairTables?
+        if usedHulls.isEmpty {
+            pairHulls = nil
+        } else {
+            let hullMapping = Dictionary(uniqueKeysWithValues: usedHulls.enumerated().map { ($0.element, $0.offset) })
+            pairHulls = try GPUConvexPairTables(hulls: usedHulls.map { index in
+                let hull = hulls[index]
+                let vertices = stride(from: 0, to: hull.vertices.count, by: 3).map {
+                    F3(hull.vertices[$0], hull.vertices[$0 + 1], hull.vertices[$0 + 2])
+                }
+                let planes = stride(from: 0, to: hull.facePlanes.count, by: 4).map {
+                    SIMD4(hull.facePlanes[$0], hull.facePlanes[$0 + 1], hull.facePlanes[$0 + 2], hull.facePlanes[$0 + 3])
+                }
+                return (vertices, ConvexFaceLoops(planes: planes, starts: hull.faceStart, indices: hull.faceVertices))
+            }, hullOfShape: shapes.map { shape in
+                guard shape.geometry == .convexHull || shape.geometry == .mesh, let hull = shape.hull else { return nil }
+                return hullMapping[hull]
+            })
+        }
         let curvedQueryStatus = 16 + (checksGlobal ? globalWorlds + 1 : 0)
         constants["MASS_INTERVAL"] = Double(options.massMatrixInterval)
         constants["HAS_LOCAL_GRAVITY"] = hasLocalGravity ? 1 : 0
         constants["HAS_FREE_ARMATURE"] = hasFreeArmature ? 1 : 0
-        constants["HAS_CURVED"] = hasCurved ? 1 : 0
+        constants["HAS_CURVED"] = hasConvexQueries ? 1 : 0
         if hasMeshSDF { constants["HAS_MESH_SDF"] = 1 }
         if meshOwners.count > 1 { constants["HAS_MESH_PAIR"] = 1 }
         let family = options.constraintFamilies
-        let familyStart = curvedQueryStatus + (hasCurved ? 1 : 0)
+        let familyStart = curvedQueryStatus + (hasConvexQueries ? 1 : 0)
         let flagsOffset = familyStart + maxContacts + dofCount + loopJoints.count + mimics.count + bodyClosures.count
         constants["FAMILY_STATUS"] = family != nil ? Double(familyStart) : 0
         constants["FAMILY_WORLDS"] = Double(logical)
@@ -1283,6 +1307,11 @@ public enum ColoredScenePacker {
         constants["FAMILY_F"] = Double(family?.freeBody ?? 0)
         constants["FAMILY_P"] = Double(family?.effectivePropagation ?? 0)
         constants["CURVED_QUERY_STATUS"] = Double(curvedQueryStatus)
+        if let pairHulls {
+            constants["NP_HAS_HULLS"] = 1
+            constants["NPC_MAX_FACE_VERTICES"] = Double(pairHulls.largestFace)
+            if pairHulls.usesWideEdges { constants["NPC_WIDE_EDGE_INDICES"] = 1 }
+        }
         constants["BIG"] = scratchOnDevice || wide ? 1 : 0
         constants["WIDE"] = wide ? 1 : 0
         // A batch of patches can occupy a SIMD group only if enough pairs can exist.
@@ -1346,6 +1375,12 @@ public enum ColoredScenePacker {
                 .grids(meshSDF.distances),
                 .bytes(contents(meshSDF.samples.count * MemoryLayout<SIMD4<Float>>.stride, meshSDF.samples)),
             ]
+        }
+        if let pairHulls {
+            packed.pairHullBuffers = pairHulls.buffers.map { bytes in
+                let size = max(16, (bytes.count + 15) / 16 * 16)
+                return .init(size: size, initial: bytes)
+            }
         }
         packed.unsolvableGlobalArticulations = unsolvableGlobalArticulations.sorted()
         packed.mimicLayout = mimicLayout

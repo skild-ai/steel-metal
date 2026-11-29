@@ -185,12 +185,17 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         var allocationPolicy = policy
         if let exportLayout { allocationPolicy.worlds = exportLayout.identities.map(\.world) }
         contactSlotsPerPair = Self.requiredContactSlots(scene: scene, policy: allocationPolicy)
+        let enabled = scene.colliders.indices.filter {
+            scene.colliders[$0].collisionEnabled && policy.participates($0)
+        }
+        let meshEnabled = enabled.contains { scene.colliders[$0].meshSDF != nil }
         library = try CollisionShaderLibrary.shared(
             device: device,
             clipWorkspaceVertices: ConvexHullGPU.clipWorkspaceVertices(
                 largestSourceFace: convex.largestFaceVertexCount), wideEdgeIndices: convex.needsWideEdgeIndices,
-            contactSlots: contactSlotsPerPair, predictive: scene.settings.speculativeContactGapMax != nil)
-        if contactSlotsPerPair != collisionConvexMaxContacts,
+            contactSlots: contactSlotsPerPair, predictive: scene.settings.speculativeContactGapMax != nil,
+            meshSDF: meshEnabled)
+        if meshEnabled,
             library.pipeline("np_collide_mesh_sdf").threadExecutionWidth != 32 {
             throw ProducerError.invalidEncoding("mesh SDF collision requires a 32-lane SIMD group")
         }
@@ -198,9 +203,6 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         colliderCount = scene.colliders.count
         timeStep = scene.settings.dt
 
-        let enabled = scene.colliders.indices.filter {
-            scene.colliders[$0].collisionEnabled && policy.participates($0)
-        }
         hasPotentialHullPair = Self.potentialHullPair(in: scene, convex: convex, enabled: enabled, policy: policy)
         // Small scenes are cheap; a saturated pair list would silently drop a
         // scheduling-dependent subset of pairs, so overflow fails instead.
@@ -271,7 +273,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         hullFaces = try array(convex.faces, "convexFaces")
         hullFaceIndices = try array(convex.faceVertexIndices, "convexFaceVertexIndices")
         hullEdges = try array(convex.edges, "convexEdges")
-        if enabled.contains(where: { scene.colliders[$0].meshSDF != nil }) {
+        if meshEnabled {
             let sdf = try MeshSDFUpload(scene: scene, convex: convex)
             let grids = try buffer(sdf.distances.byteCount, "mesh SDF distance grids")
             sdf.distances.copy(to: .init(start: grids.contents(), count: grids.length))
@@ -865,7 +867,8 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         try synchronize()
         library = try CollisionShaderLibrary.shared(device: device,
             clipWorkspaceVertices: ConvexHullGPU.clipWorkspaceVertices(largestSourceFace: convex.largestFaceVertexCount),
-            wideEdgeIndices: convex.needsWideEdgeIndices, contactSlots: contactSlotsPerPair, predictive: true)
+            wideEdgeIndices: convex.needsWideEdgeIndices, contactSlots: contactSlotsPerPair, predictive: true,
+            meshSDF: !meshSDFBuffers.isEmpty)
         params.predictiveMax = cap
         uploadBroadphase()
     }
