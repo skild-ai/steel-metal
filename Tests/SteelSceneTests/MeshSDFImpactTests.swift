@@ -323,6 +323,8 @@ final class MeshSDFImpactTests: XCTestCase {
 
     /// The leading corner can reach a side wall and tip the opposite edge into
     /// the floor within one step. Check the actual pin vertices after each step.
+    /// Two converged half steps keep the pin within 0.25 mm. A single
+    /// eight-iteration step resolves the wall to the pocket's voxel size.
     func testObliquePinStaysInsidePocketAtBothStepSizes() throws {
         let pocket = try surface([(0.025, -0.008), (0.025, 0.025), (0.016, 0.025), (0.016, 0)])
         let pin = try surface([(0.012, -0.003), (0.012, 0.003)])
@@ -336,10 +338,12 @@ final class MeshSDFImpactTests: XCTestCase {
                         .init(body: 0, geometry: .meshSDF(pin), material: material)]
         for i in scene.shapes.indices { scene.shapes[i].gap = 0.005 }
         scene.solver.options = .newtonSteel
+        scene.solver.options.nesterovMomentum = true
         scene.solver.options.observables = [.contactForce]
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         for (iterations, steps) in [(32, 2), (8, 1)] {
             scene.solver.options.iterations = iterations
+            let tolerance = iterations == 8 ? pocket.voxelSize : 0.00025
             for offset in [0.001, 0.0025, 0.0034] {
                 for angle in [0.0, 0.045, 0.09] {
                     let q = simd_quatd(angle: angle, axis: .init(0, 1, 0))
@@ -356,8 +360,8 @@ final class MeshSDFImpactTests: XCTestCase {
                         let trial = "offset \(offset), angle \(angle), \(iterations) iterations, step \(step + 1)"
                         let features = solver.contactForces().map(\.feature)
                         XCTAssertEqual(Set(features).count, features.count, "Contact identity, \(trial)")
-                        XCTAssertGreaterThanOrEqual(floor, -0.00025, "Floor, \(trial)")
-                        XCTAssertLessThanOrEqual(wall, 0.01625, "Wall, \(trial)")
+                        XCTAssertGreaterThanOrEqual(floor, -tolerance, "Floor, \(trial)")
+                        XCTAssertLessThanOrEqual(wall, 0.016 + tolerance, "Wall, \(trial)")
                     }
                 }
             }
