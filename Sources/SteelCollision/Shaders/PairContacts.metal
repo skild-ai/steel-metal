@@ -285,6 +285,54 @@ inline int npCylinderPairPatch(thread const NPCShape& a, thread const NPCShape& 
 // ----------------------------------------------------------------------------
 // Hull pairs
 // ----------------------------------------------------------------------------
+// A clipped face polygon (box or hull) can hold up to eight witnesses. Four span
+// its support patch: the deepest, the farthest from it, the largest triangle with those two,
+// and the largest area on the far side of their edge. Feature ids are unchanged.
+inline int npReduceFaceManifold(thread NPContact* contacts, thread float3* midpoints, int count, float3 n) {
+    int keep[4] = {0, -1, -1, -1};
+    float deepest = FLT_MAX;
+    for (int i = 0; i < count; i++) {
+        float gap = dot(n, contacts[i].xB - contacts[i].xA);
+        if (gap < deepest) { deepest = gap; keep[0] = i; }
+    }
+    float3 p0 = midpoints[keep[0]];
+    float far = -1.0f;
+    for (int i = 0; i < count; i++) {
+        float3 d = midpoints[i] - p0;
+        float planar = dot(d, d) - dot(d, n) * dot(d, n);
+        if (planar > far) { far = planar; keep[1] = i; }
+    }
+    float3 edge = midpoints[keep[1]] - p0;
+    float bestArea = 0.0f;
+    for (int i = 0; i < count; i++) {
+        float area = dot(cross(edge, midpoints[i] - p0), n);
+        if (fabs(area) > fabs(bestArea)) { bestArea = area; keep[2] = i; }
+    }
+    if (keep[2] >= 0) {
+        float opposite = 0.0f;
+        for (int i = 0; i < count; i++) {
+            float area = dot(cross(edge, midpoints[i] - p0), n);
+            if (area * bestArea < 0.0f && fabs(area) > fabs(opposite)) { opposite = area; keep[3] = i; }
+        }
+    }
+    NPContact chosen[4];
+    float3 points[4];
+    int kept = 0;
+    for (int k = 0; k < 4; k++) {
+        if (keep[k] < 0) continue;
+        bool repeated = false;
+        for (int j = 0; j < kept; j++) repeated |= chosen[j].feature == contacts[keep[k]].feature;
+        if (repeated) continue;
+        chosen[kept] = contacts[keep[k]];
+        points[kept++] = midpoints[keep[k]];
+    }
+    for (int k = 0; k < kept; k++) {
+        contacts[k] = chosen[k];
+        midpoints[k] = points[k];
+    }
+    return kept;
+}
+
 inline bool npHullPairContacts(thread const NPPair& p,
                                thread const CollisionParams& P,
                                device atomic_uint* counters,
@@ -577,6 +625,11 @@ inline bool npHullPairContacts(thread const NPPair& p,
         out.contacts[i].xB = convexContacts[i].pointB;
         // 24 bits of the feature-pair hash (the width avbd-metal exported).
         out.contacts[i].feature = npcFeaturePairHash(convexContacts[i].features) & 0x00FFFFFFu;
+    }
+    if (out.count > 4) {
+        float3 midpoints[MAX_CONTACTS];
+        for (int i = 0; i < out.count; i++) midpoints[i] = 0.5f * (out.contacts[i].xA + out.contacts[i].xB);
+        out.count = npReduceFaceManifold(out.contacts, midpoints, out.count, -normal);
     }
     return true;
 }
@@ -1160,6 +1213,8 @@ inline void npBoxPairContacts(thread const NPPair& p,
             float3 xB = npSupport(B, -best.normalAB);
             npAddContact(contacts, count, midpoints, xA, xB, prefix);
         }
+        if (count > 4)
+            count = npReduceFaceManifold(contacts, midpoints, count, best.normalAB);
     }
 
     out.normalBA = -best.normalAB;
