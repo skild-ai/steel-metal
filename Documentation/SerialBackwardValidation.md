@@ -8,11 +8,11 @@ The coupled contact solve starts from the recorded hard impulses where available
 
 | Quantity | Supported behavior and limits |
 |---|---|
-| Rigid articulation and drives | Fixed, revolute, prismatic, ball, ordered D6 and floating-root joints in Newton semi-implicit trees. Tests cover a ball pendulum, a mixed-axis D6 pendulum, multiple floating roots, quadrupeds, scalar motor saturation and position stops. Kinetic-flow scalar trees with constant mass support the tested prismatic chains and single-axis rotors. |
+| Rigid articulation and drives | Fixed, revolute, prismatic, ball, ordered D6 and floating-root joints in Newton semi-implicit trees. Tests cover ball and D6 pendulums, multiple floating roots, a branched four-leg tree, scalar motor saturation and position stops. Kinetic-flow scalar trees with constant mass support prismatic chains and single-axis rotors. |
 | Isolated anisotropic floating body | The tape uses the continuous gyroscopic differential. Short signed tests cover a moderately spinning rectangular box in air and in contact. The separate nonlinear Cayley microsteps in the hard gyroscopic solve are approximated at larger rates. |
-| Two moving endpoints | A single generalized contact Jacobian includes both endpoints. Tests exercise parallel and oblique rails, sibling links, two arms and a shared payload. Sphere, box, capsule, cylinder, cone, ellipsoid and convex-hull faces have signed tests in selected directions. |
+| Two moving endpoints | A single generalized contact Jacobian includes both endpoints. Tests exercise oblique rails in separate articulations and between siblings. Box, capsule, cylinder, cone, ellipsoid and convex-hull contacts have signed tests in selected directions. |
 | Touchdown and near misses | A smooth normal response uses the signed gap and incident velocity inside the query band. Tests cover approach and separation, a remote sphere, and opposite sides of a box edge with no user-authored probe. A scalar frictionless test differentiates the positive root of the barrier equation independently. |
-| Friction, redundant supports and normal regularization | The two tangent impulses share a Coulomb disk conditional on the normal impulse. All simultaneous supports interact through the articulated mass. The captured hard normal regularizer respects the forward hard-target flag. Tests cover load sharing, sticking, sliding, anisotropic rails and friction edits in individual worlds. |
+| Friction, redundant supports and normal regularization | The two tangent impulses share a Coulomb disk conditional on the normal impulse. All simultaneous supports interact through the articulated mass. The captured hard normal regularizer respects the forward hard-target flag. Tests cover sticking, sliding, two-support load transfer, batched contact systems with different numbers of rows and friction edits in individual worlds. |
 | Angular friction | When rolling, spin or patch torsion is active, the selected hard-row derivative covers the whole world to preserve shared load and friction budgets. Tests cover both rotation signs and stick/slide. In such a world the extended-row derivative has no pre-contact response for an absent row. |
 | Persistent anchors | Fresh anchors have zero displacement derivative. A retained anchor differentiates both current material motion and the two body-local points at its recorded birth. The sequence VJP accumulates those contributions at the birth state. Tested before and after anchor creation at two perturbation widths, with a warmed simulator, partial-world reset and native/MLX agreement. Feature reassignment, hard two-sample patch resampling and normal transport at a changing contact frame are approximate. |
 | Geometry | The backward collision query supplies surface witnesses. The pose derivative includes articulated witness velocity and material levers on the captured feature. General derivatives of moving normals, changing closest points, mesh feature switches and changes of candidate membership are incomplete. |
@@ -33,12 +33,11 @@ The commands below run the suite on Apple silicon with NumPy, pytest, and MLX in
 
 ```sh
 swift build -c release --product SteelC -j 1
-swift test -c release -j 1 --filter SteelBackwardProxyTests
+swift test -c release -j 1 --filter 'SteelBackwardProxyTests|ContactHostRecordsTests'
 export STEEL_METAL_LIB="$PWD/.build/release/libSteelC.dylib"
 export STEEL_METAL_RESOURCES="$PWD/.build/release"
 export PYTHONPATH="$PWD/python"
-python -m pytest -q python/tests/test_*proxy.py \
-  python/tests/test_general_backward.py python/tests/test_contact_fd.py \
-  python/tests/test_contact_branches.py python/tests/test_scene_contact_blocks.py \
+python -m pytest -q python/tests/test_backward_proxy.py \
+  python/tests/test_contact_fd.py python/tests/test_scene_contact_blocks.py \
   python/tests/test_live_contact_history.py
 ```

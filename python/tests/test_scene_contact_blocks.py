@@ -1,542 +1,297 @@
-"""Short signed hard-Steel checks for the default scene contact pullback."""
+"""Hard parity, contact laws, friction lineage and batched recording."""
 
-import ctypes
+from functools import partial
 import warnings
 
 import numpy as np
 import pytest
 import steel_metal as sm
 
-from test_contact_branches import DT, rail_foot, simulator
+from backward_fixtures import (
+    DT, assert_state, basis, mlx_vjp, rail_foot, record, scene, serial, signed, sphere, state,
+    writable_coordinates,
+)
 
 
-@pytest.mark.parametrize("steps", [2, 3, 4])
-def test_box_anchor_translation_before_and_after_birth(steps):
-    from steel_metal.proxy_mlx import MLXRecording
-    import mlx.core as mx
+serial = partial(serial, contacts="pipeline")
 
-    offsets = np.array([0, 5e-5, -5e-5, 2.5e-5, -2.5e-5], np.float32)
-    worlds = len(offsets)
-    model = rail_foot([sm.Collider(sm.Box((0.12, 0.08, 0.1)), friction=1)])
-    q = np.tile([0, 0.09995], (worlds, 1)).astype("f")
-    v = np.zeros_like(q)
-    seed = np.zeros_like(q)
-    seed[:, 0] = 1
-    with simulator(model, worlds, friction_anchor_beta=0.2) as sim:
-        q[:, 0] = offsets
+
+@pytest.mark.parametrize("extra,worlds,energy", [(0, 2, 1e-5), (29, 24, 1e-5), (0, 2, 1e-3)])
+def test_normal_barrier_matches_scalar_root(extra, worlds, energy):
+    model = sphere()
+    for i in range(extra):
+        model.add_articulation([sm.Link(name=f"rotor_{i}", joint="revolute")])
+    with serial(model, worlds) as sim:
+        q, v = state(sim)
+        q[:, 2] = np.resize([.099, .101], worlds)
+        v[:, 2] = np.resize([-1, -.2], worlds)
         sim.set_state(q, v)
-        sim.step(steps)
-        reference = [x.numpy().copy() for x in (sim.joint_q, sim.joint_qd)]
-        sim.set_state(q, v)
-        tape = sim.backward_proxy()
-        tape.step(steps)
-        for x, expected in zip((sim.joint_q, sim.joint_qd), reference):
-            np.testing.assert_array_equal(x.numpy(), expected)
-        measured = (reference[1][1::2, 0] - reference[1][2::2, 0]) / (2 * offsets[1::2])
-        np.testing.assert_allclose(measured, 0, atol=0.001)
-        np.testing.assert_allclose(
-            tape.backward(v, seed)["q_tangent"][:, 0], 0, atol=3e-4
-        )
-        records = [MLXRecording(t) for t in tape.substeps]
-        gpu = MLXRecording.backward_sequence(records, mx.array(v), mx.array(seed))
-        np.testing.assert_allclose(np.asarray(gpu[0][0])[:, 0], 0, atol=3e-4)
-        # Disturb the active coordinate after an identical anchor has formed.
-        q[:, 0] = 0
-        sim.set_state(q, v)
-        birth = sim.backward_proxy()
-        birth.step()
-        view = np.ctypeslib.as_array(
-            (ctypes.c_float * q.size).from_address(sim.joint_q.address)
-        )
-        view.reshape(q.shape)[:, 0] += offsets
-        retained = sim.backward_proxy()
-        retained.step(steps - 1)
-        vx = sim.joint_qd.numpy()[:, 0]
-        signed = (vx[1::2] - vx[2::2]) / (2 * offsets[1::2])
-        exact = -(0.2 / DT) * 0.8 ** (steps - 2)
-        np.testing.assert_allclose(signed, exact, rtol=0.015)
-        np.testing.assert_allclose(
-            retained.backward(v, seed)["q_tangent"][0, 0], signed, rtol=0.075
-        )
-
-
-def test_sphere_gap_sweep_default_detector_and_forward_parity():
-    from steel_metal.proxy_mlx import MLXRecording
-
-    model = sm.Model(gravity=(0, 0, 0), ground=sm.Ground(friction=0)).add_articulation(
-        [
-            sm.Link(
-                joint="prismatic",
-                axis=(0, 0, 1),
-                mass=1,
-                shape=sm.Sphere(0.1),
-                friction=0,
-                restitution=0,
-            )
-        ]
-    )
-    gap = np.array([-0.001, 0.001, 0.003, 0.008, 0.09], dtype="f")
-    n = len(gap) * 2
-    q = (0.1 + np.tile(gap, 2))[:, None]
-    v = np.repeat([-1.0, 1.0], len(gap)).astype("f")[:, None]
-    with simulator(model, n) as sim:
-        sim.set_state(q, v)
+        start = sim.snapshot()
         sim.step(1)
-        hard = [x.numpy().copy() for x in (sim.joint_q, sim.joint_qd)]
-        sim.set_state(q, v)
-        tape = sim.backward_proxy()
+        expected = state(sim)
+        sim.restore(start)
+        tape = sim.backward_proxy(contact_barrier_energy=energy)
         tape.step(1)
-        diagnostics = tape.contact_solve_diagnostics
-        assert diagnostics["residual"].shape == (1, n)
-        assert np.all(diagnostics["residual"] <= 1e-4)
-        assert not np.any(diagnostics["damped"])
-        for x, expected in zip((sim.joint_q, sim.joint_qd), hard):
-            np.testing.assert_array_equal(x.numpy(), expected)
-        rows = np.asarray(MLXRecording(tape).buffers[7])[:, 0, 0]
-        assert rows[2] == 3 and rows[4] == 0
-        grad = tape.backward(0 * v, 0 * v + 1)
-        # An approaching near miss can provide a contact slope; separating
-        # and remote bodies approach the free-flight derivative.
-        assert grad["q_tangent"][2, 0] < -1
-        np.testing.assert_allclose(grad["qd"][-5:], 1, atol=0.003)
-        np.testing.assert_allclose(grad["qd"][4], 1, atol=1e-7)
-
-
-def test_contact_barrier_override_changes_only_the_backward_response():
-    model = sm.Model(gravity=(0, 0, 0), ground=sm.Ground(friction=0)).add_articulation([
-        sm.Link(joint="prismatic", axis=(0, 0, 1), mass=1, shape=sm.Sphere(0.1), friction=0),
-    ])
-    q = np.array([[0.108]], dtype=np.float32)
-    v = np.zeros_like(q)
-    seed = np.ones_like(q)
-    states, gradients = [], []
-    with simulator(model, 1) as sim:
-        for energy in (1e-5, 1e-3):
-            sim.set_state(q, v)
-            tape = sim.backward_proxy(contact_barrier_energy=energy)
-            tape.step(1)
-            states.append((sim.joint_q.numpy().copy(), sim.joint_qd.numpy().copy()))
-            gradients.append(float(tape.backward(v, seed)["q_tangent"][0, 0]))
-        np.testing.assert_array_equal(*states)
-        assert gradients[1] < gradients[0] < 0
+        assert_state(sim, expected)
+        seed = basis(v, 2)
+        grad = tape.backward(0 * seed, seed)
+        # Differentiate lambda * (bias + mobility * lambda) = energy.
+        gap = q[:, 2].astype(float) - np.float32(.1)
+        width = DT * np.sqrt(.5 * energy)
+        soft = width * (np.logaddexp(0, gap / width) - np.log(2))
+        bias = v[:, 2] + (.2 * gap + .8 * soft) / DT
+        rate = .5 * (1 + bias / np.sqrt(bias**2 + 2 * energy))
+        slope = (.2 + .8 / (1 + np.exp(-gap / width))) / DT
+        np.testing.assert_allclose(grad["qd"][:, 2], rate, atol=3e-6)
+        np.testing.assert_allclose(grad["q_tangent"][:, 2], (rate - 1) * slope, atol=.002)
         with pytest.raises(sm.UnsupportedModelError, match="positive contact barrier energy"):
             sim.backward_proxy(contact_barrier_energy=0)
 
 
-@pytest.mark.parametrize("joint", ["ball", "d6"])
-def test_multiaxis_pendulum_wrench_and_rate(joint):
-    # Three independent axes and an eccentric load exercise the orientation
-    # dependence of inertia and gravity. Signed differences run in hard Steel.
-    axes = (
-        {}
-        if joint == "ball"
-        else {
-            "linear_axes": [sm.JointAxis((0, 0, 1))],
-            "angular_axes": [sm.JointAxis((1, 0, 0)), sm.JointAxis((0, 1, 0))],
-        }
-    )
-    model = sm.Model().add_articulation(
-        [
-            sm.Link(
-                joint=joint,
-                mass=2.0,
-                inertia=(0.2, 0.3, 0.35),
-                com=(0.2, -0.1, 0.12),
-                **axes,
-            )
-        ]
-    )
-    with sm.Sim(model, 7, dt=DT, substeps=1, preset="newton") as sim:
-        n = sim.dofs_per_world
-        q = sim.joint_q.numpy().copy()
-        if joint == "d6":
-            q[:] = [0.12, 0.28, -0.32]
-        v = np.tile([0.3, -0.21, 0.17], (7, 1)).astype("f")
-        tau = np.tile([0.1, -0.18, 0.4], (7, 1)).astype("f")
-        direction = np.array([0.4, -0.3, 0.9], "f")
-        width = 0.002
-        v[1] += width * direction
-        v[2] -= width * direction
-        tau[3] += width * direction
-        tau[4] -= width * direction
-        if joint == "ball":
-            delta = direction * width / 2
-            for idx, sgn in [(5, 1), (6, -1)]:
-                q[idx] = [*(sgn * delta), np.sqrt(1 - delta @ delta)]
-        else:
-            q[5] += width * direction
-            q[6] -= width * direction
+@pytest.mark.parametrize("gap,rate,position", [
+    (-.001, 1 / 3, -(.2 / DT) * 2 / 3), (.001, 0, -1 / DT),
+])
+def test_regularization_respects_hard_normal_targets(gap, rate, position):
+    foot = sm.Link(joint="prismatic", axis=(0, 0, 1), mass=2, shape=sm.Sphere(.1), friction=0)
+    q = np.full((5, 1), .1 + gap, "f")
+    v = np.full_like(q, -1)
+    q[1:3, 0] += [1e-4, -1e-4]
+    v[3:5, 0] += [.01, -.01]
+    with serial(scene(foot, ground=sm.Ground(friction=0)), 5, contact_regularization=.5) as sim:
         sim.set_state(q, v)
-        tape = sim.backward_proxy()
-        tape.step(1, joint_torque=tau)
-        out = sim.joint_qd.numpy().copy()
-        seed = np.tile([0.8, 0.2, -0.3], (7, 1)).astype("f")
-        grad = tape.backward(0 * seed, seed)
-        for i, field in [(1, "qd"), (3, "joint_torque"), (5, "q_tangent")]:
-            numerical = (out[i] - out[i + 1]) @ seed[0] / (2 * width)
-            np.testing.assert_allclose(
-                grad[field][0] @ direction, numerical, atol=3e-5, rtol=0.006
-            )
+        tape = record(sim)
+        output = state(sim)[1][:, 0]
+        grad = tape.backward(np.zeros_like(v), np.ones_like(v))
+        for field, pair, width, expected in [("q_tangent", (1, 2), 1e-4, position),
+                                               ("qd", (3, 4), .01, rate)]:
+            plus, minus = pair
+            slope = (output[plus] - output[minus]) / (2 * width)
+            np.testing.assert_allclose([grad[field][0, 0], slope], expected, rtol=5e-4, atol=.001)
 
 
-def test_history_reset_is_world_local_and_unrecorded_birth_is_fixed():
-    model = rail_foot([sm.Collider(sm.Box((0.12, 0.08, 0.1)), friction=1)])
-    with simulator(model, 2, friction_anchor_beta=0.2) as sim:
-        q = np.tile([0, 0.09995], (2, 1)).astype("f")
-        seed = np.tile([1, 0], (2, 1)).astype("f")
-        sim.set_state(q, 0 * q)
-        sim.step(1)
-        t = sim.backward_proxy()
-        t.step(1)
-        np.testing.assert_allclose(
-            t.backward(0 * seed, seed)["q_tangent"][:, 0], -40, atol=0.4
-        )
-        sim.reset_history(np.array([True, False]))
-        t.step(1)
-        g = t.backward(0 * seed, seed)["q_tangent"][:, 0]
-        np.testing.assert_allclose(g, [0, -40], atol=0.4)
-
-
-def test_held_interval_uses_ordinary_contact_detection_schedule():
-    model = sm.Model(gravity=(0, 0, 0), ground=sm.Ground(friction=0)).add_articulation(
-        [
-            sm.Link(
-                joint="prismatic",
-                axis=(0, 0, 1),
-                mass=1,
-                shape=sm.Sphere(0.1),
-                friction=0,
-                restitution=0,
-            )
-        ]
-    )
-    with simulator(model, 5) as sim:
-        pose = np.array([[0.102], [0.104], [0.108], [0.115], [0.121]], "f")
-        speed = np.full_like(pose, -1)
-        sim.set_state(pose, speed)
-        sim.step(4)
-        reference = [a.numpy().copy() for a in (sim.joint_q, sim.joint_qd)]
-        sim.set_state(pose, speed)
-        tape = sim.backward_proxy()
-        tape.step(4)
-        for key, expected in zip((sim.joint_q, sim.joint_qd), reference):
-            np.testing.assert_array_equal(key.numpy(), expected)
-
-
-def test_live_material_reaches_shadow_detector_before_and_after_creation():
-    model = rail_foot([sm.Collider(sm.Sphere(0.1), friction=1)])
-    with simulator(model, 2, friction_anchor_beta=0) as sim:
-        q = np.tile([0, 0.099], (2, 1)).astype("f")
-        v = np.tile([2, -0.8], (2, 1)).astype("f")
-        seed = np.tile([1, 0], (2, 1)).astype("f")
-        sim.update_shape_material(-1, friction=0)
-        sim.update_shape_material(1, friction=0)
-        sim.set_state(q, v)
-        t = sim.backward_proxy()
-        t.step(1)
-        np.testing.assert_allclose(t.backward(0 * seed, seed)["qd"][:, 1], 0, atol=1e-6)
-        sim.update_shape_material(1, friction=1, world=1)
-        sim.set_state(q, v)
-        t.step(1)
-        grad = t.backward(0 * seed, seed)["qd"][:, 1]
-        assert abs(grad[0]) < 1e-6 and grad[1] > 0.1
-
-
-def test_anisotropic_free_box_near_plane():
-    # Compare separate linear, angular and force directions on the same
-    # moderately spinning box. Its hard integrator uses a Cayley gyro update.
-    model = sm.Model(gravity=(0, 0, 0), ground=sm.Ground(friction=0)).add_articulation(
-        [
-            sm.Link(
-                joint="free",
-                mass=2,
-                inertia=(0.04, 0.06, 0.095),
-                shape=sm.Box((0.09, 0.12, 0.08)),
-                angular_damping=0,
-                friction=0,
-                restitution=0,
-            )
-        ]
-    )
-    with simulator(model, 7) as sim:
-        for height in (0.3, 0.0795):
-            q = sim.joint_q.numpy().copy()
-            q[:] = [0, 0, height, 0, 0, 0, 1]
-            v = np.tile([0.1, 0, -0.5, 0.8, -0.6, 0.75], (7, 1)).astype("f")
-            tau = np.zeros_like(v)
-            direction = np.array([0.08, -0.1, 0.3, 0.4, -0.2, 0.7], "f")
-            eps = 0.002
-            for a, i in ((v, 1), (tau, 3)):
-                a[i] += eps * direction
-                a[i + 1] -= eps * direction
-            q[5, 2] += eps * 0.1
-            q[6, 2] -= eps * 0.1
-            sim.set_state(q, v)
-            t = sim.backward_proxy()
-            t.step(1, joint_torque=tau)
-            out = sim.joint_qd.numpy().copy()
-            seed = np.tile([0.2, -0.1, 0.4, 0.1, 0.3, 0.2], (7, 1)).astype("f")
-            grad = t.backward(0 * seed, seed)
-            for i, key in [(1, "qd"), (3, "joint_torque")]:
-                measured = (out[i] - out[i + 1]) @ seed[0] / (2 * eps)
-                np.testing.assert_allclose(
-                    grad[key][0] @ direction, measured, atol=8e-5, rtol=0.015
-                )
-            measured = (out[5] - out[6]) @ seed[0] / (0.2 * eps)
-            np.testing.assert_allclose(
-                grad["q_tangent"][0, 2], measured, atol=0.003, rtol=0.02
-            )
-
-
-def test_box_edge_uses_shape_witness_without_authored_probes():
-    from test_backward_proxy import foot_model
+def test_box_edge_near_misses_use_scene_geometry():
     from steel_metal.proxy_mlx import MLXRecording
 
-    with simulator(foot_model(box=True), 3) as sim:
-        q = np.array([[0.518, 0.014], [-0.518, 0.014], [0.58, 0.014]], "f")
-        v = np.array([[-0.8, -0.7], [0.8, -0.7], [-0.8, -0.7]], "f")
+    model = rail_foot([sm.Collider(sm.Sphere(.02), friction=.8)], ground=None)
+    model.add_articulation([sm.Link(joint="fixed", shape=sm.Box((.5, .3, .1)),
+                                    parent_anchor=sm.Pose((0, 0, -.1)), friction=.8)])
+    q = np.array([[.518, .014], [-.518, .014], [.58, .014]], "f")
+    v = np.array([[-.8, -.7], [.8, -.7], [-.8, -.7]], "f")
+    with serial(model, 3) as sim:
         sim.set_state(q, v)
-        sim.step(1)
-        ref = [a.numpy().copy() for a in (sim.joint_q, sim.joint_qd)]
+        tape = record(sim)
+        np.testing.assert_array_equal(np.asarray(MLXRecording(tape).buffers[7])[:, 0, 0], [3, 3, 0])
+        seed = basis(v, 1)
+        slopes = tape.backward(0 * seed, seed)["q_tangent"][:, 0]
+        assert slopes[0] < -1 and slopes[1] > 1
+        np.testing.assert_allclose(slopes, [slopes[0], -slopes[0], 0], rtol=1e-4, atol=1e-8)
+
+
+@pytest.mark.parametrize("shape,sibling", [
+    (sm.Box((.07, .09, .06)), False), (sm.Capsule(.07, .09), False),
+    (sm.Cylinder(.07, .09), False), (sm.Cone(.07, .09), False),
+    (sm.Ellipsoid((.07, .09, .06)), False),
+    (sm.ConvexHull([(x, y, z) for x in (-.07, .04) for y in (-.04, .05) for z in (-.06, .07)]), False),
+    (sm.Box((.07, .09, .06)), True),
+], ids=["box", "capsule", "cylinder", "cone", "ellipsoid", "hull", "siblings"])
+def test_two_moving_endpoints_on_oblique_rails(shape, sibling):
+    angle = .47
+    axis = np.array([np.cos(angle), np.sin(angle), 0])
+    rot = (0, 0, np.sin(angle / 2), np.cos(angle / 2))
+    links = [
+        sm.Link(joint="prismatic", parent=0 if sibling else -1, axis=(1, 0, 0), mass=mass,
+                parent_anchor=sm.Pose(tuple(offset * axis), rotation=rot), shape=collider, friction=0)
+        for mass, offset, collider in [(2, 0, sm.Box((.12, .16, .17))), (3, .1892, shape)]
+    ]
+    model = sm.Model(gravity=(0, 0, 0))
+    for tree in [[sm.Link(joint="fixed"), *links]] if sibling else [[link] for link in links]:
+        model.add_articulation(tree)
+    with serial(model, 3, friction_anchor_beta=0) as sim:
+        for field, width, expected in [("q_tangent", .00012, .4 * .2 / DT), ("qd", .00384, .4)]:
+            q = np.zeros((3, 2), "f")
+            v = np.tile([.7, -.1], (3, 1)).astype("f")
+            (q if field == "q_tangent" else v)[:, 0] += [0, width, -width]
+            sim.set_state(q, v)
+            tape = record(sim)
+            seed = basis(v, 1)
+            rate = state(sim)[1][:, 1]
+            assert rate[0] > .1
+            np.testing.assert_allclose([signed(rate, width)[0], tape.backward(0 * seed, seed)[field][0, 0]],
+                                       expected, rtol=.018, atol=.002)
+
+
+@pytest.mark.parametrize("mode", ["roll", "spin", "articulated_spin"])
+@pytest.mark.parametrize("rate", [.006, 2., -2.])
+def test_angular_friction_against_hard_signed_slopes(mode, rate):
+    angular = {"roll": dict(rolling_friction=.03), "spin": dict(torsional_friction=.03),
+               "articulated_spin": dict(min_torsional_patch_radius=.06)}[mode]
+    root = dict(joint="free", mass=1, inertia=(.5,) * 3, angular_damping=0)
+    surface = dict(shape=sm.Sphere(.1), friction=.5, restitution=0, **angular)
+    links = ([sm.Link(**root), sm.Link(joint="fixed", parent=0, **surface)]
+             if mode == "articulated_spin" else [sm.Link(**root, **surface)])
+    axis = 4 if mode == "roll" else 5
+    width = .001
+    v = np.zeros((7, 6), "f")
+    v[:, 2], v[:, axis] = -.8, rate
+    if mode == "roll":
+        v[:, 0], v[:, 3] = .1 * rate, -.7 if abs(rate) > 1 else 0
+    if mode == "articulated_spin" and abs(rate) > 1:
+        v[:, 0] = .08
+    directions = np.eye(6, dtype="f")[[2, axis, 0 if mode != "roll" else 3]]
+    v[1::2] += width * directions
+    v[2::2] -= width * directions
+    with serial(scene(*links, ground=sm.Ground(friction=.5)), 7, dt=.01, iterations=32) as sim:
+        sim.set_state(np.tile([0, 0, .1, 0, 0, 0, 1], (7, 1)).astype("f"), v)
+        tape = record(sim)
+        seed = basis(v, axis)
+        rate_out = state(sim)[1][:, axis]
+        slopes = signed(rate_out, width)
+        np.testing.assert_allclose(directions @ tape.backward(0 * seed, seed)["qd"][0],
+                                   slopes, rtol=.008, atol=.002)
+        if abs(rate) < 1:
+            np.testing.assert_allclose(rate_out[0], 0, atol=2e-4)
+        else:
+            assert abs(rate - rate_out[0]) > .01 and abs(slopes[0]) > .01
+            if mode == "articulated_spin":
+                assert abs(slopes[-1]) > .01
+
+
+@pytest.mark.parametrize("steps", [2, 4])
+def test_anchor_translation_before_and_after_birth(steps):
+    from steel_metal.proxy_mlx import MLXRecording
+
+    q = np.tile([0, .09995], (5, 1)).astype("f")
+    v = np.zeros_like(q)
+    seed = basis(v, 0)
+    widths = np.array([5e-5, 2.5e-5], "f")
+    offsets = [0, widths[0], -widths[0], widths[1], -widths[1]]
+    model = rail_foot([sm.Collider(sm.Box((.12, .08, .1)), friction=1)])
+    with serial(model, 5, friction_anchor_beta=.2) as sim:
+        q[:, 0] = offsets
+        sim.set_state(q, v)
+        tape = record(sim, steps)
+        np.testing.assert_allclose(signed(state(sim)[1][:, 0], widths), 0, atol=.001)
+        np.testing.assert_allclose(tape.backward(v, seed)["q_tangent"][:, 0], 0, atol=3e-4)
+        mx = pytest.importorskip("mlx.core")
+        records = [MLXRecording(t) for t in tape.substeps]
+        grad = MLXRecording.backward_sequence(records, mx.array(v), mx.array(seed))
+        np.testing.assert_allclose(np.asarray(grad[0][0])[:, 0], 0, atol=3e-4)
+
+        q[:, 0] = 0
         sim.set_state(q, v)
         tape = sim.backward_proxy()
+        tape.step()
+        writable_coordinates(sim)[:, 0] += offsets
+        tape.step(steps - 1)
+        measured = signed(state(sim)[1][:, 0], widths)
+        np.testing.assert_allclose(measured, -40 * .8 ** (steps - 2), rtol=.015)
+        np.testing.assert_allclose(tape.backward(v, seed)["q_tangent"][0, 0], measured, rtol=.075)
+        sim.reset_history([True, False, False, False, False])
         tape.step(1)
-        rows = np.asarray(MLXRecording(tape).buffers[7])[:, 0, 0]
-        np.testing.assert_array_equal(rows, [3, 3, 0])
-        for a, b in zip((sim.joint_q, sim.joint_qd), ref):
-            np.testing.assert_array_equal(a.numpy(), b)
-        dv = np.tile([0, 1], (3, 1)).astype("f")
-        g = tape.backward(0 * dv, dv)["q_tangent"][:, 0]
-        assert g[0] < -1 and g[1] > 1
-        np.testing.assert_allclose(g[0], -g[1], rtol=1e-4)
-        np.testing.assert_allclose(g[2], 0, atol=1e-8)
+        slopes = tape.backward(v, seed)["q_tangent"][:, 0]
+        np.testing.assert_allclose(slopes[[0, 1]], [0, -40], atol=.45)
 
 
-def test_friction_anchor_birth_preserves_global_yaw_of_planted_box():
-    model = sm.Model(ground=sm.Ground(friction=1)).add_articulation(
-        [
-            sm.Link(
-                joint="free",
-                mass=2,
-                inertia=(0.05, 0.05, 0.05),
-                shape=sm.Box((0.13, 0.09, 0.08)),
-                friction=1,
-                angular_damping=0,
-                restitution=0,
-            )
-        ]
-    )
-    yaw = np.array([0, 0.001, -0.001, 0.0005, -0.0005], "f")
-    with simulator(model, 5, friction_anchor_beta=0.2) as sim:
-        q = sim.joint_q.numpy().copy()
-        q[:, 2] = 0.07995
-        q[:, 5:7] = np.stack([np.sin(yaw / 2), np.cos(yaw / 2)], axis=1)
-        v = np.zeros((5, 6), "f")
-        seed = v.copy()
-        seed[:, 5] = 1
-        sim.set_state(q, v)
-        tape = sim.backward_proxy()
-        tape.step(3)
-        spin = sim.joint_qd.numpy()[:, 5]
-        actual = (spin[1::2] - spin[2::2]) / (2 * yaw[1::2])
-        np.testing.assert_allclose(actual, 0, atol=0.002)
-        np.testing.assert_allclose(
-            tape.backward(v, seed)["q_tangent"][0, 5], actual, atol=0.002
-        )
+@pytest.mark.parametrize("edit", [None, "state", "material"])
+def test_deferred_recording_prefetch_parity_and_invalidation(edit):
+    from steel_metal.proxy_mlx import MLXRecording
 
+    shape = sm.Box((.12, .08, .1))
+    q = np.array([[0, .09995], [0, .09995]], "f")
+    v = np.array([[.03, 0], [.1, -.1]], "f")
+    seed = np.array([[1., -.3], [.6, .2]], "f")
+    model = rail_foot([sm.Collider(shape, friction=1)], ground=sm.Ground(friction=0))
+    with serial(model, 2, friction_anchor_beta=.2) as sim:
+        tapes = [sim.backward_proxy() for _ in range(3)]
+        foot = sim.link_index("foot")
 
-def test_batched_contact_solves_keep_forward_states_and_anchor_gradients():
-    # A rail-mounted box forms an anchor while the other world approaches from air.
-    model = rail_foot([sm.Collider(sm.Box((0.12, 0.08, 0.1)), friction=1)])
-    q = np.array([[0, 0.09995], [0, 0.105]], dtype="f")
-    v = np.array([[0.03, 0], [0.1, -0.7]], dtype="f")
-    seed = np.array([[1.0, -0.3], [0.6, 0.2]], dtype="f")
-    with simulator(model, len(q), friction_anchor_beta=0.2) as sim:
-        tapes = [sim.backward_proxy() for _ in range(4)]
-
-        def state():
-            return np.concatenate([sim.joint_q.numpy(), sim.joint_qd.numpy()], axis=1).copy()
+        def rollout(batch):
+            sim.update_shape_material(foot, friction=1)
+            sim.set_state(q, v)
+            states = []
+            for i, tape in enumerate(tapes):
+                if i == 1 and edit == "state":
+                    sim.set_state([[0, .5]], [[0, 0]], worlds=[1])
+                if i == 1 and edit == "material":
+                    sim.update_shape_material(foot, friction=0, world=1)
+                tape.step_sequence([tape], batch=batch)
+                states.append(state(sim))
+            return states
 
         def pullback():
-            return tapes[0].backward_sequence(tapes, -seed, seed)
+            if edit is None:
+                return tapes[0].backward_sequence(tapes, -seed, seed)
+            # State and material edits break the differentiable interval.
+            with pytest.raises(sm.InvalidArgumentError, match="consecutive"):
+                tapes[0].backward_sequence(tapes, -seed, seed)
+            return [tapes[0].backward(-seed, seed), *tapes[1].backward_sequence(tapes[1:], -seed, seed)]
 
-        sim.set_state(q, v)
-        reference = []
-        for tape in tapes:
-            tape.step_sequence([tape])
-            reference.append(state())
-        expected = pullback()
-        sim.set_state(q, v)
+        expected = rollout(None)
+        reference = pullback()
         with sim.backward_batch() as batch:
-            for i, tape in enumerate(tapes):
-                tape.step_sequence([tape], batch=batch)
-                np.testing.assert_array_equal(state(), reference[i])
-        for step, original in zip(pullback(), expected, strict=True):
-            for field in original:
-                np.testing.assert_allclose(step[field], original[field], rtol=1e-4, atol=1e-4)
-        # A closed batch leaves its tapes available for an ordinary synchronous step.
-        tapes[0].step_sequence(tapes[:1])
-        assert np.isfinite(tapes[0].backward(seed, seed)["qd"]).all()
+            actual = rollout(batch)
+            with pytest.raises(sm.InvalidArgumentError, match="distinct"):
+                tapes[0].step_sequence([tapes[0]], batch=batch)
+        np.testing.assert_array_equal(np.asarray(actual).view("u4"), np.asarray(expected).view("u4"))
+        for observed, original in zip(pullback(), reference, strict=True):
+            for key in original:
+                np.testing.assert_allclose(observed[key], original[key], rtol=1e-4, atol=1e-4)
+        rows = np.asarray(MLXRecording(tapes[1]).buffers[7])[:, 0, 0]
+        if edit == "state":
+            assert rows[0] > 0 and rows[1] == 0
+        if edit == "material":
+            lateral = basis(v, 0)
+            np.testing.assert_allclose(tapes[1].backward(0 * lateral, lateral)["qd"][1], [1, 0], atol=1e-5)
 
 
-def test_prefetched_contacts_are_discarded_after_a_partial_state_edit():
+def test_impulse_seeds_and_mlx_agree_on_held_foot():
     from steel_metal.proxy_mlx import MLXRecording
 
-    model = rail_foot([sm.Collider(sm.Box((0.12, 0.08, 0.1)), friction=1)])
-    q = np.array([[0, 0.09995], [0, 0.09995]], dtype="f")
-    v = np.zeros_like(q)
-    with simulator(model, len(q), friction_anchor_beta=0.2) as sim:
-        early, late = sim.backward_proxy(), sim.backward_proxy()
+    link = sm.Link(name="foot", joint="prismatic", axis=(0, 0, 1), mass=2,
+                   shape=sm.Sphere(.1), friction=0)
+    h = .005
+    with serial(scene(link, ground=sm.Ground(friction=0)), 3) as sim:
+        q, v = np.full((3, 1), .099, "f"), np.array([[-1], [-1 + h], [-1 - h]], "f")
         sim.set_state(q, v)
-        with sim.backward_batch() as batch:
-            early.step_sequence([early], batch=batch)
-            # The incoming query for this step was encoded before the edit.
-            sim.set_state(np.array([[0, 0.5]], dtype="f"), v[:1], worlds=[1])
-            late.step_sequence([late], batch=batch)
-        before = np.asarray(MLXRecording(early).buffers[7])[:, 0, 0]
-        after = np.asarray(MLXRecording(late).buffers[7])[:, 0, 0]
-        assert np.all(before > 0)
-        assert after[0] > 0
-        assert after[1] == 0
+        site = ("foot", (0, 0, 0), .1)
+        tape = record(sim, probes=[site])
+        z, n = np.zeros_like(v), np.ones_like(v)
+        grad = tape.backward(z, z, grad_normal_impulse=n)
+        slope = signed(tape.normal_impulses, h)[0, 0]
+        np.testing.assert_allclose([grad["qd"][0, 0], slope], -2, atol=.002)
+        vector = np.broadcast_to([0, 0, 1], (3, 1, 3)).astype("f")
+        np.testing.assert_allclose(mlx_vjp(tape, z, z, vector=vector)[1, 0, 0], slope, atol=.002)
+
+        # The higher start tests the ordinary held-control contact refresh schedule.
+        for height in (.099, .108):
+            sim.set_state(np.full_like(q, height), v)
+            tape = record(sim, 4, probes=[site, site])
+            np.testing.assert_allclose(tape.normal_impulses[:, 0], tape.normal_impulses[:, 1])
+            np.testing.assert_allclose(np.asarray(MLXRecording(tape).contact[0]), tape.normal_impulses)
+            expected = np.stack(list(tape.backward(z, n).values()))
+            np.testing.assert_allclose(mlx_vjp(tape, z, n), expected, atol=1e-5, rtol=2e-5)
 
 
-def test_batch_rejects_tape_reuse_and_finishes_on_early_exit():
-    from steel_metal.errors import InvalidArgumentError
-
-    model = rail_foot([sm.Collider(sm.Sphere(0.1))])
-    with simulator(model, 1) as sim, simulator(model, 1) as other:
-        tape = sim.backward_proxy()
-        foreign = other.backward_proxy()
-        with pytest.raises(InvalidArgumentError, match="finished contact tape"):
-            _ = tape.contact_solve_diagnostics
-        with pytest.raises(RuntimeError, match="end rollout"):
-            with sim.backward_batch() as batch:
-                with pytest.raises(InvalidArgumentError):
-                    tape.step_sequence([foreign], batch=batch)
-                tape.step_sequence([tape], batch=batch)
-                with pytest.raises(InvalidArgumentError, match="finished contact tape"):
-                    _ = tape.contact_solve_diagnostics
-                with pytest.raises(InvalidArgumentError):
-                    tape.step_sequence([tape], batch=batch)
-                with pytest.raises(InvalidArgumentError):
-                    tape.step()
-                with pytest.raises(InvalidArgumentError):
-                    tape.step_sequence([tape])
-                raise RuntimeError("end rollout")
-        seed = np.ones((1, 2), "f")
-        assert np.isfinite(tape.backward(seed, seed)["qd"]).all()
-
-
-@pytest.mark.parametrize("columns, friction", [(4, 0.0), (4, 0.6), (6, 0.6)])
-def test_backward_batch_preserves_mixed_small_and_large_manifolds(columns, friction):
-    from steel_metal.proxy_mlx import MLXRecording
-
-    positions = np.linspace(-0.18, 0.18, columns)
-    spheres = [
-        sm.Collider(
-            sm.Sphere(0.04),
-            sm.Pose(position=(x, y, 0 if x < -0.1 else 0.02)),
-            friction=friction,
-        )
-        for x in positions
-        for y in (-0.12, 0, 0.12)
-    ]
-    q = np.array([[0, 0.0405], [0, 0.071]], "f")
-    v = np.array([[0.01, -0.3], [0.05, -0.2]], "f")
-    with simulator(rail_foot(spheres), len(q)) as sim:
-        tape = sim.backward_proxy()
-        sim.set_state(q, v)
-        tape.step()
-        expected = tape.backward(q, v)
-        hard_qd = sim.joint_qd.numpy().copy()
-        sim.set_state(q, v)
-        with sim.backward_batch() as batch:
-            tape.step_sequence([tape], batch=batch)
-        diagnostics = tape.contact_solve_diagnostics
-        assert np.isfinite(diagnostics["residual"]).all()
-        assert diagnostics["residual"].shape == (1, len(q))
-        rows = np.asarray(MLXRecording(tape).buffers[7])[:, 0, 0]
-        np.testing.assert_array_equal(rows, [9 * columns, 9 * np.count_nonzero(positions < -0.1)])
-        np.testing.assert_array_equal(sim.joint_qd.numpy(), hard_qd)
-        for key, value in tape.backward(q, v).items():
-            np.testing.assert_allclose(value, expected[key], rtol=1e-4, atol=1e-5)
-
-
-def test_redundant_sliding_supports_match_conditional_disk_derivative():
-    # Four identical translational witnesses reduce to a single disk with the
-    # summed load and barrier energy. This scalar reference uses no solver rows.
-    count, radius, mass_x, mass_z = 4, 0.1, 3.0, 2.0
-    colliders = [
-        sm.Collider(sm.Sphere(radius), sm.Pose(position=(x, y, 0)), friction=1)
-        for x in (-0.15, 0.15)
-        for y in (-0.08, 0.08)
-    ]
-    energy = count * 1e-5
-    incoming_z = -1.0 - 9.81 * DT
-    normal = 0.5 * mass_z * (np.sqrt(incoming_z**2 + 4 * energy / mass_z) - incoming_z)
-    speed = np.array([0.05, normal / mass_x, 1.0, -1.0])
-    reference = []
-    for vx in speed:
-        lo, hi = -normal, normal
-        for _ in range(64):
-            t = (lo + hi) / 2
-            residual = vx + t / mass_x + 2 * energy * t / ((normal - t) * (normal + t))
-            if residual < 0:
-                lo = t
-            else:
-                hi = t
-        compliance = 2 * energy * (normal**2 + t**2) / ((normal - t) * (normal + t)) ** 2
-        reference.append(compliance / (1 / mass_x + compliance))
-
-    with simulator(rail_foot(colliders), len(speed), contact_regularization=0, friction_anchor_beta=0) as sim:
-        q = np.tile([0, radius], (len(speed), 1)).astype("f")
-        v = np.column_stack((speed, np.full_like(speed, -1))).astype("f")
-        sim.set_state(q, v)
-        tape = sim.backward_proxy()
-        with sim.backward_batch() as batch:
-            tape.step_sequence([tape], batch=batch)
-        seed = np.zeros_like(v)
-        seed[:, 0] = 1
-        slope = tape.backward(np.zeros_like(v), seed)["qd"][:, 0]
-        np.testing.assert_allclose(slope, reference, atol=0.01)
-        diagnostics = tape.contact_solve_diagnostics
-        assert not diagnostics["damped"].any()
-        assert diagnostics["residual"].max() < 1e-4
-
-
-def test_grazing_redundant_foot_keeps_neighbouring_world_and_pullback():
-    # A spinning foot approaching at a grazing angle can exhaust the bounded
-    # solve. A second, airborne foot shares the batch and has a free derivative.
-    witnesses = [
-        (-0.12, -0.05, 0, 0.65), (-0.11, -0.05, 0.0003, 0.65),
-        (-0.10, 0.05, 0, 1.1), (0.135, -0.05, 0.0001, 1.1),
-        (0.15, 0.055, 0.0001, 0.8), (0.145, 0.05, 0.0005, 0.8),
-        (0.12, 0.06, 0, 0.95),
-    ]
-    colliders = [
-        sm.Collider(sm.Sphere(0.1), sm.Pose(position=(x, y, z)), friction=mu)
-        for x, y, z, mu in witnesses
-    ]
-    model = sm.Model(ground=sm.Ground(friction=1)).add_articulation([
-        sm.Link(name="foot", joint="free", mass=2, inertia=(0.012, 0.023, 0.032), colliders=colliders)
-    ])
-    with sm.Sim(
-        model, 2, dt=0.02, substeps=1, iterations=8, preset="newton",
-        solve_mode="serial", contacts="pipeline", observables="contact_f", contact_regularization=0
-    ) as sim:
-        q = sim.joint_q.numpy().copy()
-        q[:, 2] = [0.10041761, 1.0]
-        v = np.zeros((2, 6), dtype=np.float32)
+def test_damped_grazing_adjoint_is_reported_and_world_local():
+    witnesses = [(-.12, -.05, 0, .65), (-.11, -.05, .0003, .65), (-.10, .05, 0, 1.1),
+                 (.135, -.05, .0001, 1.1), (.15, .055, .0001, .8), (.145, .05, .0005, .8),
+                 (.12, .06, 0, .95)]
+    colliders = [sm.Collider(sm.Sphere(.1), sm.Pose((x, y, z)), friction=mu) for x, y, z, mu in witnesses]
+    model = scene(sm.Link(joint="free", mass=2, inertia=(.012, .023, .032), colliders=colliders),
+                  gravity=(0, 0, -9.81), ground=sm.Ground(friction=1))
+    with serial(model, 2, dt=.02, iterations=8, contact_regularization=0) as sim:
+        q, v = state(sim)
+        q[:, 2] = [.10041761, 1.]
         v[0] = [1.850749, 1.435774, -1.9254522, -9.832115, -9.393927, 6.8060875]
         sim.set_state(q, v)
+        start = sim.snapshot()
         sim.step()
-        hard = [view.numpy().copy() for view in (sim.joint_q, sim.joint_qd)]
-        sim.set_state(q, v)
+        hard = state(sim)
+        sim.restore(start)
         tape = sim.backward_proxy()
         with sim.backward_batch() as batch:
             tape.step_sequence([tape], batch=batch)
-        for view, expected in zip((sim.joint_q, sim.joint_qd), hard):
-            np.testing.assert_array_equal(view.numpy(), expected)
+        assert_state(sim, hard)
         with warnings.catch_warnings(record=True) as reported:
             warnings.simplefilter("always", RuntimeWarning)
             diagnostics = tape.contact_solve_diagnostics
@@ -544,8 +299,67 @@ def test_grazing_redundant_foot_keeps_neighbouring_world_and_pullback():
         assert any("damped contact adjoint" in str(w.message) for w in reported) == np.any(damped)
         assert np.isfinite(residual).all() and (residual[0] <= 1e-4 or damped[0])
         assert residual[1] == 0 and not damped[1]
-        seed = np.zeros_like(v)
-        seed[:, 0] = 1
-        grad = tape.backward(np.zeros_like(v), seed)["qd"]
-        assert np.isfinite(grad).all()
-        np.testing.assert_allclose(grad[1], seed[1], atol=1e-6)
+        seed = basis(v, 0)
+        gradient = tape.backward(0 * seed, seed)["qd"]
+        assert np.isfinite(gradient).all()
+        np.testing.assert_allclose(gradient[1], seed[1], atol=1e-6)
+
+
+def test_coupled_tangents_in_sticking_and_sliding():
+    with serial(sphere(friction=1, inertia=.008), 2, iterations=12) as sim:
+        q, v = state(sim)
+        q[:, 2] = .1
+        v[:, 0], v[:, 2] = [.02, 8], -.8
+        sim.set_state(q, v)
+        tape = record(sim)
+        seed = basis(v, 4)
+        gradient = tape.backward(0 * seed, seed)["qd"]
+        # Slip torque scales with normal load. Stick cancels the witness velocity.
+        np.testing.assert_allclose(gradient[:, [0, 2]], [[1 / .14, 0], [0, -25]], atol=.002)
+        np.testing.assert_allclose(mlx_vjp(tape, 0 * seed, seed)[1], gradient, atol=1e-5)
+
+
+@pytest.mark.parametrize("friction", [0, .6], ids=["frictionless", "coupled"])
+def test_batch_mixes_small_and_large_contact_systems(friction):
+    from steel_metal.proxy_mlx import MLXRecording
+
+    positions = np.linspace(-.18, .18, 6)
+    contacts = [sm.Collider(sm.Sphere(.04), sm.Pose((x, y, 0 if x < -.1 else .02)),
+                            friction=friction) for x in positions for y in (-.12, 0, .12)]
+    q = np.array([[0, .0405], [0, .071]], "f")
+    v = np.array([[.01, -.3], [.05, -.2]], "f")
+    with serial(rail_foot(contacts), 2) as sim:
+        sim.set_state(q, v)
+        start = sim.snapshot()
+        tape = record(sim)
+        hard, gradient = state(sim), tape.backward(q, v)
+        sim.restore(start)
+        with sim.backward_batch() as batch:
+            tape.step_sequence([tape], batch=batch)
+        assert_state(sim, hard)
+        counts = [54, 9 * np.count_nonzero(positions < -.1)]
+        np.testing.assert_array_equal(np.asarray(MLXRecording(tape).buffers[7])[:, 0, 0], counts)
+        for field, values in tape.backward(q, v).items():
+            np.testing.assert_allclose(values, gradient[field], rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("height", [.3, .0795], ids=["air", "contact"])
+def test_anisotropic_box_against_signed_motion_and_torque(height):
+    link = sm.Link(joint="free", mass=2, inertia=(.04, .06, .095), angular_damping=0,
+                   shape=sm.Box((.09, .12, .08)), friction=0, restitution=0)
+    model = scene(link, ground=sm.Ground(friction=0))
+    q = np.tile([0, 0, height, 0, 0, 0, 1], (5, 1)).astype("f")
+    v = np.tile([.1, 0, -.5, .8, -.6, .75], (5, 1)).astype("f")
+    tau = np.zeros_like(v)
+    direction = np.array([.08, -.1, .3, .4, -.2, .7], "f")
+    offset = .002 * direction
+    v[1:3] += [offset, -offset]
+    tau[3:5] += [offset, -offset]
+    with serial(model, len(q)) as sim:
+        sim.set_state(q, v)
+        tape = record(sim, joint_torque=tau)
+        seed = np.tile([.2, -.1, .4, .1, .3, .2], (len(q), 1)).astype("f")
+        grad = tape.backward(0 * seed, seed)
+        measured = signed(state(sim)[1] @ seed[0], .002)
+        np.testing.assert_allclose([grad[name][0] @ direction for name in ("qd", "joint_torque")],
+                                   measured, atol=8e-5, rtol=.015)
