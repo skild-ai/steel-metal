@@ -69,6 +69,7 @@ class BackwardProxy:
         band,
         friction,
         *,
+        contact_barrier_energy=1e-5,
         finite_difference=False,
     ):
         sim._check_open()
@@ -99,20 +100,18 @@ class BackwardProxy:
         self._band, self._friction = float(band), float(friction)
         self._interval = 0
         self._handle = ctypes.c_void_p()
-        native.check(
-            native.lib.steel_proxy_create_scene(
-                sim._handle,
-                links.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                _ptr(points),
-                len(links),
-                int(box is not None),
-                _ptr(terrain),
-                band,
-                friction,
-                int(finite_difference),
-                ctypes.byref(self._handle),
-            )
+        args = (
+            sim._handle, links.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            _ptr(points), len(links), int(box is not None), _ptr(terrain), band, friction,
         )
+        output = int(finite_difference), ctypes.byref(self._handle)
+        if contact_barrier_energy == 1e-5:
+            native.check(native.lib.steel_proxy_create_scene(*args, *output))
+        else:
+            create = getattr(native.lib, "steel_proxy_create_scene_with_barrier", None)
+            if create is None:
+                raise UnsupportedModelError("custom contact barrier energy requires an updated SteelC library")
+            native.check(create(*args, contact_barrier_energy, *output))
         self._support_links = (
             tuple(dict.fromkeys(map(int, links))) if finite_difference else ()
         )
@@ -120,6 +119,7 @@ class BackwardProxy:
         self._subtapes = []
         self._batch = None
         self._constructor = (list(probes), plane_height, box, band, friction)
+        self._barrier_energy = contact_barrier_energy
         self.backward_gpu_seconds = 0.0
 
     def close(self):
@@ -152,6 +152,7 @@ class BackwardProxy:
                     BackwardProxy(
                         self._sim,
                         *self._constructor,
+                        contact_barrier_energy=self._barrier_energy,
                         finite_difference=self.support_modes,
                     )
                 )
@@ -229,9 +230,14 @@ class BackwardProxy:
         elapsed = ctypes.c_double()
         for t in tapes:
             t._interval = 0
+        flags = native.ProxyRecordFlag(0)
+        if held_interval:
+            flags |= native.ProxyRecordFlag.HELD_INTERVAL
+        if deferred:
+            flags |= native.ProxyRecordFlag.DEFER_CONTACT_SOLVE
         native.check(
             native.lib.steel_proxy_record_steps(
-                handles, len(tapes), int(held_interval) | (2 if deferred else 0), ctypes.byref(elapsed)
+                handles, len(tapes), flags, ctypes.byref(elapsed)
             )
         )
         for t in tapes:
@@ -304,8 +310,8 @@ class BackwardProxy:
                 q,
                 v,
                 g["q_tangent"],
-                lambda: read(13, (world, points, 6, n)),
-                lambda: read(14, (world, points, 6, 2, n)),
+                lambda: read(native.ProxyBuffer.ANCHOR_BIRTH, (world, points, 6, n)),
+                lambda: read(native.ProxyBuffer.ANCHOR_RESPONSE, (world, points, 6, 2, n)),
             )
             g["q_tangent"] = q0
             q, v = q0, g["qd"]

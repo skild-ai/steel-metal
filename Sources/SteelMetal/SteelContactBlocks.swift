@@ -59,10 +59,7 @@ struct SteelContactBlockKernels {
 
     init(solver: SteelMetalSolver, library: MTLLibrary) throws {
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
-            guard let f = library.makeFunction(name: name) else {
-                throw SteelConfigurationError.unsupported("missing " + name)
-            }
-            return try solver.device.makeLabeledPipeline(f)
+            try SteelShaderResources.proxyPipeline(name, in: library)
         }
         overlay =
             solver.supportsFreeAngularMaterials || solver.articulatedTorsionK != nil

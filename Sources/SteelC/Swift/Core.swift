@@ -764,7 +764,9 @@ final class SteelSimulation {
             shapes: Set(collider.leaves), worlds: key.world.map { Set([$0]) },
             friction: value, restitution: nil)
     }
-    private var backwardDetector: (gap: Float, pipeline: SteelCollisionPipeline)?
+    private var backwardDetector: (
+        gap: Float, pipeline: SteelCollisionPipeline, publish: (MTLCommandBuffer) throws -> Void
+    )?
     func contactCandidates(gap: Float) throws -> ([RigidContactRecord], [Int32], [SteelContactPatchLeaf]) {
         guard let makeBackwardDetector else { throw Self.unsupportedColored("contact candidates") }
         try resident.synchronize()
@@ -773,32 +775,13 @@ final class SteelSimulation {
             // Global material changes precede any later per-world overrides.
             for (key, mu) in backwardFrictions where key.world == nil { try applyFriction(key, mu, to: pipe) }
             for (key, mu) in backwardFrictions where key.world != nil { try applyFriction(key, mu, to: pipe) }
-            backwardDetector = (gap, pipe)
+            let publish = try resident.makeBackwardMotionPublisher(
+                target: pipe.producer.prepareRigidMotionTarget(),
+                bodyTargets: pipe.bodyTargets, worldOrigins: pipe.origins)
+            backwardDetector = (gap, pipe, publish)
         }
-        let pipe = backwardDetector!.pipeline
-        let state = try resident.state
-        let positions = state.bodyPositions.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-        let rotations = state.bodyRotations.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-        var poses: [BodyPoseRecord] = []
-        for (body, target) in pipe.bodyTargets.enumerated() where target >= 0 {
-            poses.append(
-                BodyPoseRecord(
-                    body: target,
-                    position: F3(positions[body].x, positions[body].y, positions[body].z)
-                        + pipe.origins[body / linksPerWorld],
-                    rotation: simd_quatf(vector: rotations[body])))
-        }
-        try pipe.producer.setBodyStates(poses)
-        let stream = try pipe.producer.detectRigidContactsMetal()
-        let counts = stream.pairContactCounts.contents().assumingMemoryBound(to: UInt32.self)
-        let records = stream.records.contents().assumingMemoryBound(to: RigidContactRecord.self)
-        var contacts: [RigidContactRecord] = []
-        for pair in 0..<stream.pairCount {
-            contacts.append(contentsOf: UnsafeBufferPointer(start: records + 8 * pair, count: Int(counts[pair])))
-        }
-        contacts.sort {
-            ($0.worldIndex, $0.shapeA, $0.shapeB, $0.feature) < ($1.worldIndex, $1.shapeA, $1.shapeB, $1.feature)
-        }
+        let (_, pipe, publish) = backwardDetector!
+        let contacts = try pipe.producer.backwardCandidates(publish: publish)
         return (contacts, pipe.contactBodyOfShape, pipe.patchLeaves)
     }
     let deterministic: SteelDeterminism

@@ -3,12 +3,34 @@
 from __future__ import annotations
 
 import ctypes
+from enum import IntEnum, IntFlag
 import os
 from pathlib import Path
 
 from .errors import raise_for_status
 
 ABI_VERSION = 1
+
+
+class ProxyRecordFlag(IntFlag):
+    HELD_INTERVAL = 1
+    DEFER_CONTACT_SOLVE = 2
+
+
+class ProxyBuffer(IntEnum):
+    FACTORS = 0
+    PROBE_JACOBIAN = 1
+    PROBE_SAMPLES = 2
+    DRIVE_GAINS = 3
+    FREE_COLUMNS = 4
+    EFFECTIVE_MASS = 5
+    ACTIVE_DRIVES = 6
+    ROOT_QUATERNIONS = 9
+    SUPPORT_MODES = 10
+    CONTACT_BASIS = 11
+    CONTACT_GEOMETRY = 12
+    ANCHOR_BIRTH = 13
+    ANCHOR_RESPONSE = 14
 
 FRICTION_LAW = {"preset": 0, "material": 1, "fixed_normal": 2, "bisection": 3,
                 "bisection_desaxce": 4, "bisection_de_saxce": 4, "coulomb_newton": 5}
@@ -359,6 +381,19 @@ def _load() -> ctypes.CDLL:
             ctypes.c_uint32,
             ctypes.c_int32,
             P(ctypes.c_float),
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_int32,
+            P(vp),
+        ],
+        "steel_proxy_create_scene_with_barrier": [
+            vp,
+            P(ctypes.c_int32),
+            P(ctypes.c_float),
+            ctypes.c_uint32,
+            ctypes.c_int32,
+            P(ctypes.c_float),
+            ctypes.c_float,
             ctypes.c_float,
             ctypes.c_float,
             ctypes.c_int32,

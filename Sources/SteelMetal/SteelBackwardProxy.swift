@@ -20,6 +20,12 @@ public enum SteelProxyTerrain {
     case box(center: SIMD3<Float>, halfExtents: SIMD3<Float>)
 }
 
+package enum SteelProxyBuffer: UInt32 {
+    case factors, probeJacobian, probeSamples, driveGains, freeColumns, effectiveMass, activeDrives
+    case rootQuaternions = 9
+    case supportModes, contactBasis, contactGeometry, anchorBirth, anchorResponse
+}
+
 /// Reusable tape for a single synchronous serial control interval. Use separate
 /// tapes for successive steps in a rollout. Ordinary steps never write this tape.
 public final class SteelBackwardProxy {
@@ -37,10 +43,9 @@ public final class SteelBackwardProxy {
     private let resident: SteelResidentSolver
     private let solver: SteelMetalSolver
     private let captureFactors, captureDrives, captureProbes, accumulateLoad, backward: MTLComputePipelineState
-    private let factorBlocks, coordinates, sites, factors, gains, jacobian, samples: MTLBuffer
+    private let factorBlocks, coordinates, wrappedDrives, sites, factors, gains, jacobian, samples: MTLBuffer
     private struct FreeMotion {
         let prepare, factorize, differentiate, rotation, backward: MTLComputePipelineState
-        let factorLanes: Int
         let tree, columns, effective, active, acceleration: MTLBuffer
     }
     private var freeMotion: FreeMotion?
@@ -61,7 +66,10 @@ public final class SteelBackwardProxy {
     private var pendingContactSolve = false
     private var blockHistory: SteelContactAnchorHistory?
     private weak var following: SteelBackwardProxy?
-    private var groupedRoot: (pipeline: MTLComputePipelineState, pose: MTLBuffer, layout: SIMD2<UInt32>)?
+    private var groupedRoot: (
+        pipeline: MTLComputePipelineState, pose: MTLBuffer, offsets: MTLBuffer, layout: SIMD2<UInt32>
+    )?
+    private let barrierEnergy: Float
     private var config: Config
     private var recorded = false
     private var encoded = 0
@@ -70,7 +78,8 @@ public final class SteelBackwardProxy {
 
     public init(
         resident: SteelResidentSolver, probes: [SteelFootProbe] = [], terrain: SteelProxyTerrain = .plane(height: 0),
-        band: Float = 0.04, friction: Float = 0.8, finiteDifference: Bool = false
+        band: Float = 0.04, friction: Float = 0.8, barrierEnergy: Float = 0.00001,
+        finiteDifference: Bool = false
     ) throws {
         let solver = resident.solver, m = solver.model, w = m.worldCount
         func fail(_ reason: String) -> SteelConfigurationError { .unsupported("serial backward proxy: " + reason) }
@@ -81,6 +90,7 @@ public final class SteelBackwardProxy {
         guard n > 0, band.isFinite, band > 0, friction.isFinite, friction >= 0 else {
             throw fail("positive DOF count and band and nonnegative friction required")
         }
+        guard barrierEnergy.isFinite, barrierEnergy > 0 else { throw fail("positive contact barrier energy required") }
         try resident.synchronize()
         try solver.enableTapeObservations()
         // The kernels index world-major arrays with 32-bit device offsets.
@@ -138,6 +148,7 @@ public final class SteelBackwardProxy {
         }
         self.solver = solver
         self.resident = resident
+        self.barrierEnergy = barrierEnergy
         dofCount = m.dofCount
         siteCount = w * probes.count
         config = Config(
@@ -148,8 +159,7 @@ public final class SteelBackwardProxy {
         let library = try SteelShaderResources.library(
             device: solver.device, source: SteelShaderResources.source("Serial/BackwardProxy"), options: options)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
-            guard let function = library.makeFunction(name: name) else { throw fail("missing kernel " + name) }
-            return try solver.device.makeLabeledPipeline(function)
+            try SteelShaderResources.proxyPipeline(name, in: library)
         }
         captureFactors = try pipeline("proxy_factors")
         captureDrives = try pipeline("proxy_drives")
@@ -171,6 +181,10 @@ public final class SteelBackwardProxy {
         }
         factorBlocks = try upload(blocks)
         coordinates = try upload(coords)
+        wrappedDrives = try upload(m.dofJoint.map { joint -> Int32 in
+            solver.options.integrator != .semiImplicitEuler
+                && m.jointType[Int(joint)] == SteelJointType.revolute.rawValue ? 1 : 0
+        })
         sites = try upload(siteData)
         factors = try buffer(w * n * n * 4)
         gains = try buffer(m.dofCount * 8)
@@ -256,8 +270,7 @@ public final class SteelBackwardProxy {
             + SteelShaderResources.source("Serial/FreeMotionProxy")
         let library = try SteelShaderResources.library(device: solver.device, source: source, options: compile)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
-            guard let f = library.makeFunction(name: name) else { throw SteelConfigurationError.unsupported(name) }
-            return try solver.device.makeLabeledPipeline(f)
+            try SteelShaderResources.proxyPipeline(name, in: library)
         }
         func buffer(_ bytes: Int) throws -> MTLBuffer {
             guard bytes <= solver.device.maxBufferLength,
@@ -269,18 +282,10 @@ public final class SteelBackwardProxy {
         }
         let packed = try buffer(tree.count * MemoryLayout<SIMD4<Int32>>.stride)
         tree.withUnsafeBytes { _ = memcpy(packed.contents(), $0.baseAddress!, $0.count) }
-        let cooperative = ProcessInfo.processInfo.environment["STEEL_COOPERATIVE_FORWARD"] == "1"
-            ? library.makeFunction(name: "free_effective_factor_group") : nil
-        let factorize: MTLComputePipelineState
-        if let cooperative {
-            factorize = try solver.device.makeLabeledPipeline(cooperative)
-        } else {
-            factorize = try pipeline("free_effective_factor")
-        }
         freeMotion = try FreeMotion(
-            prepare: pipeline("free_joint_solve"), factorize: factorize,
+            prepare: pipeline("free_joint_solve"), factorize: pipeline("free_effective_factor"),
             differentiate: pipeline("free_inverse_differential"), rotation: pipeline("free_root_rotation"),
-            backward: pipeline("proxy_backward_free"), factorLanes: cooperative == nil ? 1 : 32, tree: packed, columns: buffer(w * 2 * n * n * 4),
+            backward: pipeline("proxy_backward_free"), tree: packed, columns: buffer(w * 2 * n * n * 4),
             effective: buffer(w * n * n * 4), active: buffer(w * n * 16), acceleration: buffer(w * n * 4))
         recorded = false
     }
@@ -302,12 +307,9 @@ public final class SteelBackwardProxy {
             + SteelShaderResources.source("Shared/SerialContactState") + "\n"
             + SteelShaderResources.source("Serial/ContactRowsProxy")
         let library = try SteelShaderResources.library(device: solver.device, source: source, options: options)
-        guard let capture = library.makeFunction(name: "proxy_contact_rows"),
-            let backward = library.makeFunction(name: "proxy_backward_rows")
-        else { throw SteelConfigurationError.unsupported("missing contact-row pipelines") }
         contactRows = try ContactRows(
-            capture: solver.device.makeLabeledPipeline(capture),
-            backward: solver.device.makeLabeledPipeline(backward), basis: basis)
+            capture: SteelShaderResources.proxyPipeline("proxy_contact_rows", in: library),
+            backward: SteelShaderResources.proxyPipeline("proxy_backward_rows", in: library), basis: basis)
         recorded = false
     }
 
@@ -331,10 +333,7 @@ public final class SteelBackwardProxy {
         let library = try SteelShaderResources.library(device: solver.device, source: source, options: compile)
         blockLibrary = library
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
-            guard let function = library.makeFunction(name: name) else {
-                throw SteelConfigurationError.unsupported(name)
-            }
-            return try solver.device.makeLabeledPipeline(function)
+            try SteelShaderResources.proxyPipeline(name, in: library)
         }
         func buffer(_ bytes: Int) throws -> MTLBuffer {
             guard bytes <= solver.device.maxBufferLength,
@@ -441,22 +440,24 @@ public final class SteelBackwardProxy {
         try first.resident.synchronize()
         for tape in tapes { tape.recorded = false }
         let solver = first.solver, model = solver.model
-        let art = model.articulationDofCount.firstIndex(where: { $0 > 0 })!
-        let root = Int(model.articulationJointStart[art])
-        let hasRoot = model.jointType[root] == SteelJointType.free.rawValue
-        if hasRoot && tapes.contains(where: { $0.groupedRoot == nil }) {
+        let roots = (0..<(model.jointCount / model.worldCount)).compactMap { joint -> UInt32? in
+            guard model.jointType[joint] == SteelJointType.free.rawValue, model.jointAncestor[joint] < 0 else { return nil }
+            return UInt32(model.jointQStart[joint]) + 3
+        }
+        if !roots.isEmpty && tapes.contains(where: { $0.groupedRoot == nil }) {
             let source = try SteelShaderResources.source("Serial/ProxyRootSnapshot")
             let library = try SteelShaderResources.library(
                 device: solver.device, source: source, options: MTLCompileOptions())
-            guard let function = library.makeFunction(name: "proxy_root_snapshot") else {
-                throw SteelConfigurationError.unsupported("missing root snapshot kernel")
-            }
-            let pipeline = try solver.device.makeLabeledPipeline(function)
-            let layout = SIMD2(UInt32(model.coordCount / model.worldCount), UInt32(model.jointQStart[root]) + 3)
+            let pipeline = try SteelShaderResources.proxyPipeline("proxy_root_snapshot", in: library)
+            let layout = SIMD2(UInt32(model.coordCount / model.worldCount), UInt32(roots.count))
+            guard let offsets = roots.withUnsafeBytes({ raw in
+                solver.device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)
+            }) else { throw SteelConfigurationError.unsupported("cannot allocate root snapshot offsets") }
             for tape in tapes where tape.groupedRoot == nil {
-                guard let pose = solver.device.makeBuffer(length: model.worldCount * 16, options: .storageModeShared)
+                guard let pose = solver.device.makeBuffer(
+                    length: model.worldCount * roots.count * 16, options: .storageModeShared)
                 else { throw SteelConfigurationError.unsupported("cannot allocate root snapshots") }
-                tape.groupedRoot = (pipeline, pose, layout)
+                tape.groupedRoot = (pipeline, pose, offsets, layout)
             }
         }
         for (i, tape) in tapes.enumerated() {
@@ -540,7 +541,7 @@ public final class SteelBackwardProxy {
         }
         bind(
             enc, free.factorize, [factors, m["dofParams"]!, free.active, free.effective],
-            Int(config.worlds) * free.factorLanes, threadgroup: free.factorLanes == 1 ? 0 : free.factorLanes)
+            Int(config.worlds))
         enc.setBytes(&config, length: MemoryLayout<Config>.stride, index: 0)
         let inputs = [
             free.tree, solver.bBodyQ, solver.bBodyComWorld, m["jointXc"]!, m["bodyCom"]!,
@@ -562,7 +563,8 @@ public final class SteelBackwardProxy {
         let m = solver.bModel
         bind(enc, captureFactors, [solver.bL, factorBlocks, factors], factors.length / 4)
         bind(
-            enc, captureDrives, [m["dofParams"]!, solver.bControls, solver.bQ, solver.bQd, coordinates, gains], dofCount
+            enc, captureDrives,
+            [m["dofParams"]!, solver.bControls, solver.bQ, solver.bQd, coordinates, gains, wrappedDrives], dofCount
         )
         if geometry == nil, let free = freeMotion { captureInverseDynamics(enc, free) }
         if siteCount > 0 {
@@ -600,7 +602,8 @@ public final class SteelBackwardProxy {
                 enc.setBytes(&layout, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 2)
                 var worlds = config.worlds
                 enc.setBytes(&worlds, length: 4, index: 3)
-                solver.dispatch(enc, root.pipeline, threads: Int(worlds))
+                enc.setBuffer(root.offsets, offset: 0, index: 4)
+                solver.dispatch(enc, root.pipeline, threads: Int(worlds) * Int(layout.y))
             }
             if let following { solver.recordingProxy = following }
         }
@@ -744,7 +747,7 @@ public final class SteelBackwardProxy {
                 sites[i].anchorA = SIMD4(anchor.localA, 0)
                 sites[i].anchorB = SIMD4(anchor.localB, 0)
                 // Split the barrier energy across the witnesses of a shape pair.
-                let energy: Float = 0.00001 / Float(multiplicity[SIMD2(r.shapeA, r.shapeB)]!.count)
+                let energy = barrierEnergy / Float(multiplicity[SIMD2(r.shapeA, r.shapeB)]!.count)
                 sites[i].settings = SIMD4(energy, beta / dt, materialAnchor, 0)
             }
         }
@@ -966,21 +969,26 @@ public final class SteelBackwardProxy {
     }
 
     /// Borrowed buffers for a recorded interval, valid until the tape is recorded again.
-    public func recordedBuffer(_ index: Int) throws -> MTLBuffer {
-        if recorded, let b = blocks {
-            if index == 11 { return b.basis }
-            if index == 12 { return b.geometry }
-            if index == 13 { return b.birth }
-            if index == 14 { return b.anchorResponse }
+    package func recordedBuffer(_ kind: SteelProxyBuffer) throws -> MTLBuffer {
+        let buffer: MTLBuffer? = switch kind {
+        case .factors: factors
+        case .probeJacobian: jacobian
+        case .probeSamples: samples
+        case .driveGains: gains
+        case .freeColumns: freeMotion?.columns
+        case .effectiveMass: freeMotion?.effective
+        case .activeDrives: freeMotion?.active
+        case .rootQuaternions: groupedRoot?.pose
+        case .supportModes: analyticSupportModes?.output
+        case .contactBasis: blocks?.basis
+        case .contactGeometry: blocks?.geometry
+        case .anchorBirth: blocks?.birth
+        case .anchorResponse: blocks?.anchorResponse
         }
-        if index == 10, recorded, let modes = analyticSupportModes { return modes.output }
-        if index == 9, recorded, let root = groupedRoot { return root.pose }
-        let buffers =
-            [factors, jacobian, samples, gains] + (freeMotion.map { [$0.columns, $0.effective, $0.active] } ?? [])
-        guard recorded, buffers.indices.contains(index) else {
-            throw SteelConfigurationError.unsupported("expected a recorded proxy buffer")
+        guard recorded, let buffer else {
+            throw SteelConfigurationError.unsupported("expected a recorded proxy buffer: \(kind)")
         }
-        return buffers[index]
+        return buffer
     }
 
     /// World-major float32 within each plane. Seeds are (tangent pose, velocity)

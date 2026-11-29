@@ -2006,6 +2006,8 @@ kernel void steel_external_contacts(constant Params& P [[buffer(0)]],
                 else
                     input.pointAThickness.xyz -= shift;
                 device SurfaceRotation& floor = footA ? staged[pair].motionB : staged[pair].motionA;
+                // A signed probe lane selects exactly one input. For a velocity
+                // lane this tag names its world-space axis and signed offset.
                 for (uint axis = 0; axis < 3; ++axis) {
                     if (x[axis + 1] != 0) {
                         floor.origin.w = float(axis + 1);

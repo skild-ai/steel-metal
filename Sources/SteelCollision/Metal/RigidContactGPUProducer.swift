@@ -1162,3 +1162,31 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         return result
     }
 }
+
+extension RigidContactGPUProducer {
+    /// Publish current solver motion and detect candidates in the same GPU submission.
+    package func backwardCandidates(
+        publish: (MTLCommandBuffer) throws -> Void
+    ) throws -> [RigidContactRecord] {
+        try synchronize()
+        guard let command = queue.makeCommandBuffer() else { throw ProducerError.commandBufferUnavailable }
+        command.label = "Steel backward contact candidates"
+        try reserveRigidEncoding(into: command)
+        let batch: RigidContactMetalBatch
+        do {
+            try publish(command)
+            batch = try encodeRigidContacts(into: command)
+        } catch {
+            try cancelRigidEncoding(command)
+            throw error
+        }
+        command.commit()
+        try synchronize()
+        guard command.status == .completed else {
+            throw ProducerError.commandFailed(command.error.map { "\($0)" } ?? "unknown")
+        }
+        try checkCompletedDetection()
+        let pairCount = Int(batch.header.contents().assumingMemoryBound(to: UInt32.self).pointee)
+        return try batch.storage.hostRecords(pairCount: pairCount)
+    }
+}

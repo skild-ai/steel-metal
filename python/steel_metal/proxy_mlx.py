@@ -7,6 +7,7 @@ from pathlib import Path
 import mlx.core as mx
 
 from . import _dlpack, _native
+from ._native import ProxyBuffer
 from .errors import UnsupportedModelError
 
 
@@ -96,14 +97,18 @@ class MLXRecording:
         w, n, p = self.w, self.n, self.p
         shapes = [(w, n, n), (w, p, n, 4), (w, p, 16), (w, n, 2)]
         shapes.extend([(w, 2 * n, n), (w, n, n), (w, n, 4)])
-        indices = list(range(len(shapes)))
+        indices = [
+            ProxyBuffer.FACTORS, ProxyBuffer.PROBE_JACOBIAN, ProxyBuffer.PROBE_SAMPLES,
+            ProxyBuffer.DRIVE_GAINS, ProxyBuffer.FREE_COLUMNS, ProxyBuffer.EFFECTIVE_MASS,
+            ProxyBuffer.ACTIVE_DRIVES,
+        ]
         capacity = ctypes.c_uint32()
         _native.check(
             _native.lib.steel_proxy_get_contact_row_capacity(
                 tape._handle, ctypes.byref(capacity)
             )
         )
-        indices.extend([11, 12])
+        indices.extend([ProxyBuffer.CONTACT_BASIS, ProxyBuffer.CONTACT_GEOMETRY])
         shapes.extend([(w, capacity.value * (n + 1) + 1, 2), (w, capacity.value, n)])
         self.buffers = [
             mx.zeros(shape)
@@ -115,7 +120,10 @@ class MLXRecording:
         p_anchor = self.anchor_layout[1].shape[1]
         self.anchor_buffers = [
             mx.from_dlpack(_RecordedBuffer(tape, i, shape), copy=False)
-            for i, shape in [(13, (w, p_anchor, 6, n)), (14, (w, p_anchor, 6, 2, n))]
+            for i, shape in [
+                (ProxyBuffer.ANCHOR_BIRTH, (w, p_anchor, 6, n)),
+                (ProxyBuffer.ANCHOR_RESPONSE, (w, p_anchor, 6, 2, n)),
+            ]
         ]
         self._has_support_modes = tape.support_modes
         self._following = (
@@ -181,16 +189,25 @@ class MLXRecording:
 
     @staticmethod
     def grouped_root(tape):
-        """Borrow the free root XYZW quaternion at the end of a grouped physics step."""
+        """Borrow the free-root XYZW quaternions in link order at the end of a grouped step.
+
+        Shape is (worlds, roots, 4), with the root axis omitted for one root.
+        """
+        roots = sum(link.joint == "free" and link.parent < 0 for link in tape._sim.links)
+        if not roots:
+            raise ValueError("the simulation has no free roots")
+        if roots > 1 and not hasattr(_native.lib, "steel_proxy_create_scene_with_barrier"):
+            raise UnsupportedModelError("multi-root snapshots require an updated SteelC library")
+        shape = (tape._sim.worlds, 4) if roots == 1 else (tape._sim.worlds, roots, 4)
         return mx.from_dlpack(
-            _RecordedBuffer(tape, 9, (tape._sim.worlds, 4)), copy=False
+            _RecordedBuffer(tape, ProxyBuffer.ROOT_QUATERNIONS, shape), copy=False
         )
 
     @staticmethod
     def support_modes(tape):
         """Borrow the analytic contact-only velocity columns, in left/right gap, vx, vy, vz order."""
         return mx.from_dlpack(
-            _RecordedBuffer(tape, 10, (tape._sim.worlds, 8, tape._sim.dofs_per_world)),
+            _RecordedBuffer(tape, ProxyBuffer.SUPPORT_MODES, (tape._sim.worlds, 8, tape._sim.dofs_per_world)),
             copy=False,
         )
 

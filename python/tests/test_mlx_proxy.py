@@ -7,6 +7,32 @@ mx = pytest.importorskip("mlx.core")
 from steel_metal.proxy_mlx import MLXRecording
 
 
+def test_grouped_recording_snapshots_every_free_root_in_every_world():
+    model = sm.Model(gravity=(0, 0, 0))
+    for name in ("first", "second"):
+        model.add_articulation([
+            sm.Link(name=name, joint="free", mass=1, inertia=(1, 1, 1), angular_damping=0),
+        ])
+    with sm.Sim(model, 2, dt=0.02, preset="newton") as sim:
+        q = sim.joint_q.numpy().copy()
+        q[:, 7] = 2
+        v = np.zeros((2, 12), dtype=np.float32)
+        v[:, 3:6] = [[1, 0, 0], [0, 1, 0]]
+        v[:, 9:12] = [[0, 0, 2], [1, 0, 1]]
+        sim.set_state(q, v)
+        start = sim.snapshot()
+        expected = []
+        for _ in range(2):
+            sim.step(1)
+            q = sim.joint_q.numpy()
+            expected.append(np.stack([q[:, 3:7], q[:, 10:14]], axis=1))
+        sim.restore(start)
+        tapes = [sim.backward_proxy() for _ in expected]
+        tapes[0].step_sequence(tapes)
+        for tape, quaternions in zip(tapes, expected, strict=True):
+            np.testing.assert_array_equal(np.asarray(MLXRecording.grouped_root(tape)), quaternions)
+
+
 def test_mlx_recording_matches_native_vjp_and_substep_contact_wrenches():
     model = sm.Model(ground=sm.Ground()).add_articulation(
         [

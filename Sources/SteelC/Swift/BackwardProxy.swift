@@ -19,13 +19,13 @@ private final class ProxyHandle {
 
     init(
         sim: SteelSimulation, probes: [SteelFootProbe], terrain: SteelProxyTerrain,
-        band: Float, friction: Float, finiteDifference: Bool
+        band: Float, friction: Float, barrierEnergy: Float, finiteDifference: Bool
     ) throws {
         self.sim = sim
         self.band = band
         tape = try SteelBackwardProxy(
             resident: sim.resident, probes: probes, terrain: terrain, band: band, friction: friction,
-            finiteDifference: finiteDifference)
+            barrierEnergy: barrierEnergy, finiteDifference: finiteDifference)
         guard let q = sim.device.makeCommandQueue(),
             let s = sim.device.makeBuffer(length: tape.dofCount * 8, options: .storageModeShared),
             let p = sim.device.makeBuffer(length: max(4, tape.siteCount * 4), options: .storageModeShared),
@@ -45,6 +45,15 @@ public func steelProxyCreate(
     _ sim: OpaquePointer?, _ links: UnsafePointer<Int32>?, _ points: UnsafePointer<Float>?,
     _ count: UInt32, _ box: Int32, _ terrain: UnsafePointer<Float>?, _ band: Float, _ friction: Float,
     _ finiteDifference: Int32, _ out: UnsafeMutablePointer<OpaquePointer?>?
+) -> steel_status {
+    steelProxyCreateWithBarrier(sim, links, points, count, box, terrain, band, friction, 0.00001, finiteDifference, out)
+}
+
+@_cdecl("steel_proxy_create_scene_with_barrier")
+public func steelProxyCreateWithBarrier(
+    _ sim: OpaquePointer?, _ links: UnsafePointer<Int32>?, _ points: UnsafePointer<Float>?,
+    _ count: UInt32, _ box: Int32, _ terrain: UnsafePointer<Float>?, _ band: Float, _ friction: Float,
+    _ barrierEnergy: Float, _ finiteDifference: Int32, _ out: UnsafeMutablePointer<OpaquePointer?>?
 ) -> steel_status {
     steelCall {
         guard let out, let terrain, box == 0 || box == 1 else { throw SteelCError.invalid("invalid proxy descriptor") }
@@ -69,7 +78,7 @@ public func steelProxyCreate(
                 halfExtents: SIMD3(terrain[3], terrain[4], terrain[5]))
         let proxy = try ProxyHandle(
             sim: simulation, probes: sites, terrain: geometry, band: band, friction: friction,
-            finiteDifference: finiteDifference != 0)
+            barrierEnergy: barrierEnergy, finiteDifference: finiteDifference != 0)
         out.pointee = OpaquePointer(Unmanaged.passRetained(proxy).toOpaque())
     }
 }
@@ -92,11 +101,13 @@ public func steelProxyStep(
 
 @_cdecl("steel_proxy_record_steps")
 public func steelProxyStepSequence(
-    _ handles: UnsafePointer<OpaquePointer?>?, _ count: UInt32, _ heldInterval: Int32,
+    _ handles: UnsafePointer<OpaquePointer?>?, _ count: UInt32, _ flags: Int32,
     _ gpuSeconds: UnsafeMutablePointer<Double>?
 ) -> steel_status {
     steelCall {
-        guard count > 0, let handles, (0...3).contains(heldInterval) else {
+        let heldInterval = Int32(STEEL_PROXY_HELD_INTERVAL)
+        let deferContactSolve = Int32(STEEL_PROXY_DEFER_CONTACT_SOLVE)
+        guard count > 0, let handles, flags & ~(heldInterval | deferContactSolve) == 0 else {
             throw SteelCError.invalid("invalid proxy sequence")
         }
         let sequence = try (0..<Int(count)).map { try unbox(handles[$0], ProxyHandle.self) }
@@ -109,15 +120,15 @@ public func steelProxyStepSequence(
         var elapsed = 0.0
         func record() throws {
             for p in sequence {
-                try p.prepare(batch: (heldInterval & 2) != 0)
-                try SteelBackwardProxy.recordSequence([p.tape], dt: p.sim.dt, everySubstep: (heldInterval & 1) == 0) {
+                try p.prepare(batch: flags & deferContactSolve != 0)
+                try SteelBackwardProxy.recordSequence([p.tape], dt: p.sim.dt, everySubstep: flags & heldInterval == 0) {
                     try p.sim.step(1)
                 }
                 try p.tape.finishContactBlocks(step: p.sim.substepCount)
                 elapsed += p.tape.forwardGPUTime
             }
         }
-        if (heldInterval & 1) != 0 {
+        if flags & heldInterval != 0 {
             try first.sim.resident.withRecordedInterval(length: sequence.count, record)
         } else {
             try record()
@@ -225,9 +236,11 @@ public func steelProxyRecordedBuffer(
     _ handle: OpaquePointer?, _ index: UInt32, _ output: UnsafeMutablePointer<UnsafeMutableRawPointer?>?
 ) -> steel_status {
     steelCall {
-        guard let output else { throw SteelCError.invalid("missing Metal buffer output") }
+        guard let output, let kind = SteelProxyBuffer(rawValue: index) else {
+            throw SteelCError.invalid("missing Metal buffer output or invalid buffer kind")
+        }
         let proxy = try unbox(handle, ProxyHandle.self)
-        output.pointee = Unmanaged.passRetained(try proxy.tape.recordedBuffer(Int(index)) as AnyObject).toOpaque()
+        output.pointee = Unmanaged.passRetained(try proxy.tape.recordedBuffer(kind) as AnyObject).toOpaque()
     }
 }
 
@@ -275,8 +288,10 @@ public func steelProxyCopyAnchorDerivatives(
     _ handle: OpaquePointer?, _ index: UInt32, _ out: UnsafeMutablePointer<Float>?, _ count: UInt64
 ) -> steel_status {
     steelCall {
-        guard let out, index == 13 || index == 14 else { throw SteelCError.invalid("invalid anchor buffer") }
-        let b = try unbox(handle, ProxyHandle.self).tape.recordedBuffer(Int(index))
+        guard let out, let kind = SteelProxyBuffer(rawValue: index), kind == .anchorBirth || kind == .anchorResponse else {
+            throw SteelCError.invalid("invalid anchor buffer")
+        }
+        let b = try unbox(handle, ProxyHandle.self).tape.recordedBuffer(kind)
         guard count == b.length / 4 else { throw SteelCError.invalid("invalid anchor derivative shape") }
         memcpy(out, b.contents(), b.length)
     }

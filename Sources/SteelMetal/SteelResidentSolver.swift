@@ -819,6 +819,21 @@ public final class SteelResidentSolver {
 
     // MARK: - Runs
 
+    package func makeBackwardMotionPublisher(
+        target: RigidBodyMetalMotionTarget, bodyTargets: [Int], worldOrigins: [F3]
+    ) throws -> (MTLCommandBuffer) throws -> Void {
+        let publication = try SteelDeviceMotionPublication(
+            solver: solver, bodyTargets: bodyTargets, worldOrigins: worldOrigins,
+            positions: target.positions, rotations: target.rotations,
+            linear: target.linearVelocities, angular: target.angularVelocities,
+            prescribedMotion: model.kinematicRotations)
+        return { command in
+            let encoder = try self.computeEncoder(command)
+            publication.encode(into: encoder, time: self.solver.simulationTime)
+            encoder.endEncoding()
+        }
+    }
+
     /// Encode a GPU observation of the current state, with fresh body poses and
     /// no physics advance. The callback is read-only and must not retain the
     /// state buffers, submit the command or reenter this owner. Output buffers

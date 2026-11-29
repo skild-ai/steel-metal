@@ -101,6 +101,27 @@ def test_sphere_gap_sweep_default_detector_and_forward_parity():
         np.testing.assert_allclose(grad["qd"][4], 1, atol=1e-7)
 
 
+def test_contact_barrier_override_changes_only_the_backward_response():
+    model = sm.Model(gravity=(0, 0, 0), ground=sm.Ground(friction=0)).add_articulation([
+        sm.Link(joint="prismatic", axis=(0, 0, 1), mass=1, shape=sm.Sphere(0.1), friction=0),
+    ])
+    q = np.array([[0.108]], dtype=np.float32)
+    v = np.zeros_like(q)
+    seed = np.ones_like(q)
+    states, gradients = [], []
+    with simulator(model, 1) as sim:
+        for energy in (1e-5, 1e-3):
+            sim.set_state(q, v)
+            tape = sim.backward_proxy(contact_barrier_energy=energy)
+            tape.step(1)
+            states.append((sim.joint_q.numpy().copy(), sim.joint_qd.numpy().copy()))
+            gradients.append(float(tape.backward(v, seed)["q_tangent"][0, 0]))
+        np.testing.assert_array_equal(*states)
+        assert gradients[1] < gradients[0] < 0
+        with pytest.raises(sm.UnsupportedModelError, match="positive contact barrier energy"):
+            sim.backward_proxy(contact_barrier_energy=0)
+
+
 @pytest.mark.parametrize("joint", ["ball", "d6"])
 def test_multiaxis_pendulum_wrench_and_rate(joint):
     # Three independent axes and an eccentric load exercise the orientation

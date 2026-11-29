@@ -64,6 +64,7 @@ kernel void proxy_drives(constant Config& c [[buffer(0)]],
                          device const float* v [[buffer(4)]],
                          device const int* coord [[buffer(5)]],
                          device float2* gain [[buffer(6)]],
+                         device const int* wrapped [[buffer(7)]],
                          uint i [[thread_position_in_grid]]) {
     uint total = c.worlds * N;
     if (i >= total)
@@ -72,8 +73,12 @@ kernel void proxy_drives(constant Config& c [[buffer(0)]],
     if (coord[i] < 0)
         k = 0;
     else {
-        float requested = k.x * (ctrl[i] - q[coord[i]] - c.dt * v[i]) + k.y * (ctrl[total + i] - v[i]);
-        if (abs(requested) >= abs(params[3 * total + i]))
+        float cap = params[3 * total + i];
+        float error = ctrl[i] - q[coord[i]];
+        if (wrapped[i] && cap > 0)
+            error -= 6.28318530718f * floor((error + 3.14159265359f) / 6.28318530718f);
+        float requested = k.x * (error - c.dt * v[i]) + k.y * (ctrl[total + i] - v[i]);
+        if (abs(requested) >= abs(cap))
             k = 0;
     }
     gain[i] = k;

@@ -629,6 +629,11 @@ steel_status steel_proxy_create_scene(steel_sim* sim,
                                 float band,
                                 float friction,
                                 int32_t finite_difference, steel_proxy** out);
+/* As above, with an explicit positive contact barrier energy in joules per shape pair. */
+steel_status steel_proxy_create_scene_with_barrier(steel_sim* sim, const int32_t* links,
+                                const float* points_xyzw, uint32_t count, int32_t is_box,
+                                const float* terrain, float band, float friction,
+                                float contact_barrier_energy, int32_t finite_difference, steel_proxy** out);
 steel_status steel_proxy_anchor_points(steel_proxy* proxy, uint32_t* count);
 steel_status steel_proxy_anchor_lineage(steel_proxy* proxy, uint32_t count, uint64_t* generation, uint64_t* origins, int32_t* indices);
 steel_status steel_proxy_copy_anchor_derivatives(steel_proxy* proxy, uint32_t index, float* out, uint64_t count);
@@ -660,9 +665,13 @@ steel_status steel_proxy_get_normal_impulses(steel_proxy* proxy, float* output, 
 steel_status steel_proxy_get_contact_residuals(steel_proxy* proxy, float* output, uint32_t worlds);
 /* Row capacity per world for the recorded basis and contact-geometry slopes. */
 steel_status steel_proxy_get_contact_row_capacity(steel_proxy* proxy, uint32_t* capacity);
-/* Retained read-only Metal buffers, valid until tape reuse. Release with steel_proxy_release_buffer.
-   Index 11: basis [worlds, 1 + capacity * (dofs + 1), 2]. Index 12: geometry [worlds, capacity, dofs].
-   Indices 13 and 14: birth tangent [worlds,points,6,dofs] and retained-anchor response [worlds,points,6,2,dofs]. */
+/* Retained read-only Metal buffers, valid until tape reuse. Release with steel_proxy_release_buffer. */
+enum {
+    STEEL_PROXY_FACTORS, STEEL_PROXY_PROBE_JACOBIAN, STEEL_PROXY_PROBE_SAMPLES, STEEL_PROXY_DRIVE_GAINS,
+    STEEL_PROXY_FREE_COLUMNS, STEEL_PROXY_EFFECTIVE_MASS, STEEL_PROXY_ACTIVE_DRIVES,
+    STEEL_PROXY_ROOT_QUATERNIONS = 9, STEEL_PROXY_SUPPORT_MODES, STEEL_PROXY_CONTACT_BASIS,
+    STEEL_PROXY_CONTACT_GEOMETRY, STEEL_PROXY_ANCHOR_BIRTH, STEEL_PROXY_ANCHOR_RESPONSE
+};
 steel_status steel_proxy_recorded_buffer(steel_proxy* proxy, uint32_t index, void** buffer);
 void steel_proxy_release_buffer(void* buffer);
 void steel_proxy_destroy(steel_proxy* proxy);

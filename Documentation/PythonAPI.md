@@ -780,7 +780,7 @@ with sm.Sim(sm.quadruped(), worlds=8, **settings) as sim:
     target_gradient = result["target_pos"]
 ```
 
-Each world has its own candidate count and friction history. The default query band is 0.04 m. The normal and Coulomb interior equations use a positive barrier energy of 10 µJ per shape pair, shared equally among its witnesses. A candidate can therefore have a gradient on either side of the hard detector boundary. The finite width also leaves a small tangential velocity response on deeply sticking contacts. Forward positions, velocities and impulses always come from the configured hard solver.
+Each world has its own candidate count and friction history. The default query band is 0.04 m. Set `contact_barrier_energy` in joules per shape pair to adjust the smoothing for a scene's mass and velocity scales. The default is 10 µJ, shared equally among the pair's witnesses. A candidate can therefore have a gradient on either side of the hard detector boundary. The finite width also leaves a small tangential velocity response on deeply sticking contacts. Forward positions, velocities and impulses always come from the configured hard solver.
 
 ### Backpropagation across contact history
 
@@ -810,7 +810,9 @@ gradients = tapes[0].backward_sequence(tapes, pose_seed, velocity_seed)
 
 `MLXRecording(tape)` borrows the completed Metal buffers. Its `backward` returns five planes in the order pose tangent, velocity, position target, velocity target and applied joint torque. `MLXRecording.backward_sequence(records, pose_seed, velocity_seed)` carries anchor cotangents across actions on the MLX stream. Evaluate dependent MLX arrays before re-recording the underlying tapes.
 
-On a completed tape, `tape.contact_solve_diagnostics` returns two NumPy arrays of shape `(substeps, worlds)`. `residual` is the maximum scaled residual of the smooth contact solve. `damped` identifies the worlds where the bounded solver used a damped implicit derivative at its best iterate. The returned gradient already includes that choice.
+On a completed tape, `tape.contact_solve_diagnostics` returns two NumPy arrays of shape `(substeps, worlds)`. `residual` is the maximum scaled residual of the smooth contact solve. `damped` identifies the worlds where the bounded solver used a damped implicit derivative at its best iterate. Large damping can substantially change the derivative. Callers that use this signal for sensitivity analysis can filter marked worlds.
+
+`MLXRecording.grouped_root(tape)` reads the recorded XYZW rotation of each free root in link order. It returns `(worlds, roots, 4)`, with the root axis omitted when there is one root.
 
 Optional probes `(link, local_center_xyz, radius_m)` supply normal and vector impulse readouts. For these readouts, a site uses a local spherical approximation against a plane or an axis-aligned box. Probes are unnecessary for state gradients. Their `friction`, `plane_height` and `box` arguments apply to the impulse readout. The scene contact derivative uses the shapes’ combined friction. Request `observables="contact_f"` to retrieve hard contact forces separately.
 

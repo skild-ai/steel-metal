@@ -21,6 +21,8 @@ The coupled contact solve starts from the recorded hard impulses where available
 | Other solver features | Nonlinear kinetic-flow integration, non-root free joints, active floating-root velocity limits, prescription, passive material and joint friction, closure/mimic sensitivities, restitution, adhesion, changed regularization parameters and a separate impact-velocity pass lack complete derivatives. The tape approximates a converged response. Short PGS solves can have different local slopes. |
 | Backend and size | Serial Metal with matching articulation, body, joint and DOF topology across batched worlds. Each world's dense contact solve uses quadratic preparation storage in its candidate count and a device-capacity check. The tape releases temporary solver storage after recording. Forward-only simulators allocate row observations when first needed. |
 
+The backward detector publishes motion to the GPU and queries candidates in one submission. The host reads the candidates to prepare the tape and match contact anchors across steps. Tape instances share compiled pipelines and own their recorded buffers. The state VJP still uses one Metal thread per world for its dense contractions.
+
 See the [Python API](PythonAPI.md#serial-backward-proxy) for tape usage and contact solve diagnostics.
 
 ## Regression tests

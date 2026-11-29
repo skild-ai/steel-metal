@@ -92,6 +92,26 @@ public enum SteelShaderResources {
 
     private static let libraryLock = NSLock()
     nonisolated(unsafe) private static var libraries: [String: MTLLibrary] = [:]
+    nonisolated(unsafe) private static var proxyPipelines: [ObjectIdentifier: [String: MTLComputePipelineState]] = [:]
+
+    static func proxyPipeline(_ name: String, in library: MTLLibrary) throws -> MTLComputePipelineState {
+        let key = ObjectIdentifier(library as AnyObject)
+        libraryLock.lock()
+        if let pipeline = proxyPipelines[key]?[name] {
+            libraryLock.unlock()
+            return pipeline
+        }
+        libraryLock.unlock()
+        guard let function = library.makeFunction(name: name) else {
+            throw SteelConfigurationError.unsupported("missing backward kernel \(name)")
+        }
+        let pipeline = try library.device.makeLabeledPipeline(function)
+        libraryLock.lock()
+        defer { libraryLock.unlock() }
+        if let cached = proxyPipelines[key]?[name] { return cached }
+        proxyPipelines[key, default: [:]][name] = pipeline
+        return pipeline
+    }
 
     /// `device.makeLibrary(source:options:)` through a process-wide cache keyed
     /// by device, source and compile options, so a second solver of the same
