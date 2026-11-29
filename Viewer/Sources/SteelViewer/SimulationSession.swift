@@ -86,6 +86,7 @@ public final class SimulationSession {
     public var controller: Controller? { content.controller }
     /// Seconds per solver substep under the current settings.
     public var solverDt: Float { content.frameDt / Float(settings.substeps) }
+    public var reducedPointPositions: SteelReducedPointBuffer? { solver.reducedPointPositions }
 
     /// Advances `frames` frames. Throws `ViewerError.simulation` on a solver error; the session then
     /// refuses to step until `reset()`.

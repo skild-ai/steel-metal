@@ -26,6 +26,8 @@ enum ReducedStepFailure : uint {
 struct ReducedStepStatus {
     uint committedSubsteps;
     ReducedStepFailure failure;
+    uint stepsAtDuration;
+    float duration;
 };
 
 // Word offsets in the model header built by ReducedAsset.swift.
@@ -72,7 +74,7 @@ enum {
     InstanceStartCoordinates,
     InstanceCommittedFrame,
     InstanceTerms,
-    InstanceDampingPerStep,
+    InstanceDampingTime,
     InstanceInertiaStiffness,
     InstanceInertiaTarget,
     InstanceAppliedForce,
@@ -1037,7 +1039,7 @@ kernel void reducedEvaluateTreeAndMaps(device const int* modelIntegers [[buffer(
                                        uint groupIndex [[threadgroup_position_in_grid]],
                                        uint threadIndex [[thread_index_in_threadgroup]],
                                        uint threadCount [[threads_per_threadgroup]]) {
-    if (stepStatus->failure != ReducedStepHealthy)
+    if (stepStatus[work[groupIndex].x].failure != ReducedStepHealthy)
         return;
     threadgroup float modalDerivativeRows[32 * 12];
     evaluateMapWork(modelIntegers, modelScalars, instanceTable, bodyState, scratch, work, groupIndex, threadIndex,

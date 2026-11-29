@@ -27,8 +27,17 @@ public enum DemoSolver {
         model: SteelModel, state: SteelState, options: SteelOptions, capacity: SteelCapacity,
         mode: SteelSolveMode = .serial, backend: DemoBackend, contacts: DemoContacts? = nil,
         articulatedContactResponse: SteelArticulatedContactResponse = .immediate,
-        frameDuration: Float = 1.0 / 60, substeps: Int = 4, name: String = "scene"
+        frameDuration: Float = 1.0 / 60, substeps: Int = 4, name: String = "scene",
+        reducedBodies: [SteelReducedBody] = []
     ) throws -> any SteelSolving {
+        if !reducedBodies.isEmpty {
+            guard mode == .serial, backend == .metal else {
+                throw DemoRunError.invalidConfiguration("reduced bodies require the resident serial Metal solver")
+            }
+            return try ResidentStepper(
+                model: model, state: state, options: options, capacity: capacity, contacts: contacts,
+                response: articulatedContactResponse, reducedBodies: reducedBodies)
+        }
         switch mode {
         case .colored:
             guard backend == .metal, let device = MTLCreateSystemDefaultDevice() else {

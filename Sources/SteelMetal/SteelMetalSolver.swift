@@ -217,6 +217,7 @@ public final class SteelMetalSolver {
     static let packedRowIndices = [2, 17, 27, 28, 29, 30]
     let copyDofs: MTLComputePipelineState
     var linkedFlow: SteelLinkedFlow?
+    var reducedStage: ReducedStage?
     let integrate: MTLComputePipelineState
     let warmSeed: MTLComputePipelineState
     let warmApplyGeneralized: MTLComputePipelineState
@@ -2598,6 +2599,14 @@ public final class SteelMetalSolver {
         -> MTLComputeCommandEncoder
     {
         var enc = initialEncoder
+        if let reducedStage {
+            reducedStage.encodeBegin(enc, dt: dt)
+            reducedStage.encodeNewton(enc, dt: dt)
+            if model.bodyCount == 0 {
+                reducedStage.encodeCommit(enc, dt: dt)
+                return enc
+            }
+        }
         // Debug groups name the stages in a GPU capture (SteelGPUDebugLabels).
         let debugGroups = SteelGPUDebugLabels.enabled
         if debugGroups { enc.pushDebugGroup("Steel dynamics") }
@@ -3397,6 +3406,7 @@ public final class SteelMetalSolver {
                 finalVelocity: bVOut)
         }
         recordingTape?.collectLoad(enc, positionVelocity: needsVelocitySolve ? bVSnap : bVOut)
+        reducedStage?.encodeCommit(enc, dt: dt)
         if debugGroups { enc.popDebugGroup() }
         return enc
     }

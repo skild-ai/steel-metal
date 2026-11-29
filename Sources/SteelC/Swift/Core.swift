@@ -29,7 +29,7 @@ func steelClassify(_ error: Error) -> steel_status {
         }
     case let error as SteelResidentError:
         switch error {
-        case .failedWorlds: return steel_status(STEEL_ERROR_SIM_FAILED)
+        case .failedWorlds, .reducedSubstepFailed: return steel_status(STEEL_ERROR_SIM_FAILED)
         case .contactsIncomplete: return steel_status(STEEL_ERROR_CAPACITY)
         case .unsupported: return steel_status(STEEL_ERROR_UNSUPPORTED)
         case .reentrant, .invalidWorlds, .invalidState, .foreignSnapshot:

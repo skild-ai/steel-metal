@@ -1,7 +1,7 @@
 // Substep history, loads, and the reduced linear solve. All cubatureHistory, point loads, and solves stay on device.
 
 struct ReducedStep {
-    float4 gravityAndTimeStep;
+    float timeStep;
     uint coordinateCount;
     uint internalCoordinateCount;
     uint cubatureCount;
@@ -10,6 +10,7 @@ struct ReducedStep {
     uint framed;
     float regularization;
     float drag;
+    uint renderPointStride;
 };
 
 struct ReducedLoad {
@@ -18,24 +19,21 @@ struct ReducedLoad {
     float damping;
 };
 
-// Publish accepted probe positions without pulling the derivative records to the host.
-kernel void reducedPublishPointPositions(constant ReducedStep& parameters [[buffer(0)]],
-                                         device const float* points [[buffer(1)]],
-                                         device const ReducedStepStatus* stepStatus [[buffer(2)]],
-                                         device float4* positions [[buffer(3)]],
-                                         uint point [[thread_position_in_grid]]) {
-    if (point >= parameters.probeCount || stepStatus->failure != ReducedStepHealthy)
-        return;
-    const uint wordsPerPoint = 3 + 3 * parameters.coordinateCount;
-    positions[point] = float4(loadPackedFloat3(points + long(point) * wordsPerPoint), 1);
-}
-
 kernel void reducedInitialize(constant ReducedStep& parameters [[buffer(0)]],
                               device const float* evaluationOutput [[buffer(1)]],
                               device const float* points [[buffer(2)]],
                               device float* cubatureHistory [[buffer(3)]],
                               device float* probeHistory [[buffer(4)]],
-                              uint i [[thread_position_in_grid]]) {
+                              device const uint* resetMask [[buffer(5)]],
+                              device float4* renderPoints [[buffer(6)]],
+                              uint2 index [[thread_position_in_grid]]) {
+    const uint i = index.x, world = index.y;
+    if (!resetMask[world])
+        return;
+    evaluationOutput += ulong(world) * (4 + 3 * parameters.cubatureCount);
+    points += ulong(world) * parameters.probeCount * (3 + 3 * parameters.coordinateCount);
+    cubatureHistory += ulong(world) * 12 * parameters.cubatureCount;
+    probeHistory += ulong(world) * 6 * parameters.probeCount;
     if (i < parameters.cubatureCount) {
         const float3 x = loadPackedFloat3(evaluationOutput + 4 + 3 * i);
         storePackedFloat3(cubatureHistory + 12 * i, x);
@@ -45,6 +43,7 @@ kernel void reducedInitialize(constant ReducedStep& parameters [[buffer(0)]],
         const float3 x = loadPackedFloat3(points + (3 + 3 * parameters.coordinateCount) * i);
         storePackedFloat3(probeHistory + 6 * i, x);     // support target
         storePackedFloat3(probeHistory + 6 * i + 3, x); // previous committed position
+        renderPoints[ulong(world) * parameters.renderPointStride + i] = float4(x, 1);
     }
 }
 
@@ -54,16 +53,22 @@ kernel void reducedBegin(constant ReducedStep& parameters [[buffer(0)]],
                          device const float* cubatureHistory [[buffer(3)]],
                          device float* inputs [[buffer(4)]],
                          device const ReducedStepStatus* stepStatus [[buffer(5)]],
-                         uint sample [[thread_position_in_grid]]) {
+                         device const float4* gravity [[buffer(6)]],
+                         uint2 index [[thread_position_in_grid]]) {
+    const uint sample = index.x, world = index.y;
+    stepStatus += world;
     if (stepStatus->failure != ReducedStepHealthy)
         return;
+    state += ulong(world) * (2 * parameters.coordinateCount + 18);
+    cubatureHistory += ulong(world) * 12 * parameters.cubatureCount;
+    inputs += ulong(world) * 7 * parameters.cubatureCount;
     // Keep a copy of the previous coordinates for rollback if this substep fails.
     if (sample < parameters.coordinateCount)
         state[parameters.coordinateCount + sample] = state[sample];
     if (sample >= parameters.cubatureCount)
         return;
-    const bool startup = stepStatus->committedSubsteps < 2;
-    const float timeStep = parameters.gravityAndTimeStep.w, drag = parameters.drag * timeStep;
+    const float timeStep = parameters.timeStep, drag = parameters.drag * timeStep;
+    const bool startup = stepStatus->stepsAtDuration < 2 || stepStatus->duration != timeStep;
     // In BDF2, the position coefficient is 3/(2h). Applying the same
     // derivative again gives 9/(4h²) in the inertial Hessian.
     const float inertiaMultiplier = startup ? 1.f : 2.25f;
@@ -80,7 +85,7 @@ kernel void reducedBegin(constant ReducedStep& parameters [[buffer(0)]],
                       (inertiaMultiplier * target + drag * currentPosition) / (inertiaMultiplier + drag)
                           - loadPackedFloat3(state + 2 * parameters.coordinateCount + 9));
     storePackedFloat3(inputs + 4 * parameters.cubatureCount + 3 * sample,
-                      masses[sample] * parameters.gravityAndTimeStep.xyz);
+                      masses[sample] * gravity[world].xyz);
 }
 
 // Each thread owns one entry of the reduced matrix or gradient.
@@ -90,16 +95,20 @@ kernel void reducedPointLoads(constant ReducedStep& parameters [[buffer(0)]],
                               device const float* probeHistory [[buffer(3)]],
                               device float* system [[buffer(4)]],
                               device const ReducedStepStatus* stepStatus [[buffer(5)]],
-                              uint entry [[thread_position_in_grid]]) {
-    if (stepStatus->failure != ReducedStepHealthy)
+                              uint2 index [[thread_position_in_grid]]) {
+    const uint entry = index.x, world = index.y;
+    if (stepStatus[world].failure != ReducedStepHealthy)
         return;
     const uint coordinateCount = parameters.coordinateCount, hessianEntries = coordinateCount * coordinateCount;
     if (entry >= hessianEntries + coordinateCount)
         return;
+    points += ulong(world) * parameters.probeCount * (3 + 3 * coordinateCount);
+    probeHistory += ulong(world) * 6 * parameters.probeCount;
+    system += ulong(world) * (hessianEntries + coordinateCount);
     const bool isGradient = entry >= hessianEntries;
     const uint row = isGradient ? entry - hessianEntries : entry / coordinateCount, column = entry % coordinateCount;
     float total = 0;
-    const float inverseTimeStep = 1.f / parameters.gravityAndTimeStep.w;
+    const float inverseTimeStep = 1.f / parameters.timeStep;
     for (uint loadIndex = 0; loadIndex < parameters.loadCount; ++loadIndex) {
         const ReducedLoad load = loads[loadIndex];
         device const float* probe = points + (3 + 3 * coordinateCount) * load.point;
@@ -259,10 +268,19 @@ kernel void reducedFactorAndUpdate(constant ReducedStep& parameters [[buffer(0)]
                                    device float* largeFactor [[buffer(5)]],
                                    threadgroup float* work [[threadgroup(0)]],
                                    uint lane [[thread_index_in_threadgroup]],
-                                   uint width [[threads_per_threadgroup]]) {
+                                   uint2 threads [[threads_per_threadgroup]],
+                                   uint2 group [[threadgroup_position_in_grid]]) {
+    const uint world = group.y;
+    const uint width = threads.x;
+    stepStatus += world;
     if (stepStatus->failure != ReducedStepHealthy)
         return;
     const uint coordinateCount = parameters.coordinateCount, hessianEntries = coordinateCount * coordinateCount;
+    system += ulong(world) * (hessianEntries + coordinateCount);
+    evaluationOutput += ulong(world) * (4 + 3 * parameters.cubatureCount);
+    state += ulong(world) * (2 * coordinateCount + 18);
+    largeFactor += ulong(world) * (hessianEntries + coordinateCount);
+    device float* persistedScale = largeFactor + hessianEntries;
     const bool large = coordinateCount > REDUCED_ON_CHIP_LIMIT;
     threadgroup float *lowerFactor = work,
                       *diagonalScale =
@@ -279,6 +297,7 @@ kernel void reducedFactorAndUpdate(constant ReducedStep& parameters [[buffer(0)]
             atomic_store_explicit(&invalid, 1u, memory_order_relaxed);
         }
         diagonalScale[entry] = rsqrt(max(diagonal, 1e-20f));
+        persistedScale[entry] = diagonalScale[entry];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (atomic_load_explicit(&invalid, memory_order_relaxed)) {
@@ -337,6 +356,9 @@ kernel void reducedFactorAndUpdate(constant ReducedStep& parameters [[buffer(0)]
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    // The contact stage can reuse either factorization through the same device layout.
+    for (uint entry = lane; entry < hessianEntries; entry += width)
+        largeFactor[entry] = lowerFactor[entry];
     if (lane == 0)
         reducedSubstitute(parameters, system, lowerFactor, diagonalScale, coordinateIncrement, state, stepStatus);
 }
@@ -348,8 +370,20 @@ kernel void reducedCommit(constant ReducedStep& parameters [[buffer(0)]],
                           device float* cubatureHistory [[buffer(4)]],
                           device float* probeHistory [[buffer(5)]],
                           device ReducedStepStatus* stepStatus [[buffer(6)]],
+                          device float4* renderPoints [[buffer(7)]],
                           uint lane [[thread_index_in_threadgroup]],
-                          uint width [[threads_per_threadgroup]]) {
+                          uint2 threads [[threads_per_threadgroup]],
+                          uint2 group [[threadgroup_position_in_grid]]) {
+    const uint world = group.y;
+    const uint width = threads.x;
+    const uint coordinates = parameters.coordinateCount;
+    state += ulong(world) * (2 * coordinates + 18);
+    evaluationOutput += ulong(world) * (4 + 3 * parameters.cubatureCount);
+    points += ulong(world) * parameters.probeCount * (3 + 3 * coordinates);
+    cubatureHistory += ulong(world) * 12 * parameters.cubatureCount;
+    probeHistory += ulong(world) * 6 * parameters.probeCount;
+    renderPoints += ulong(world) * parameters.renderPointStride;
+    stepStatus += world;
     // Every lane reads the old status before any can publish a new one.
     const ReducedStepFailure failureAtEntry = stepStatus->failure;
     if (failureAtEntry == ReducedStepRolledBack)
@@ -378,8 +412,9 @@ kernel void reducedCommit(constant ReducedStep& parameters [[buffer(0)]],
             stepStatus->failure = ReducedStepRolledBack;
         return;
     }
-    const bool startup = stepStatus->committedSubsteps < 2;
-    const float timeStep = parameters.gravityAndTimeStep.w;
+    const float timeStep = parameters.timeStep;
+    const bool durationChanged = stepStatus->duration != timeStep;
+    const bool startup = stepStatus->stepsAtDuration < 2 || durationChanged;
     for (uint sample = lane; sample < parameters.cubatureCount; sample += width) {
         device float* sampleHistory = cubatureHistory + 12 * sample;
         const float3 acceptedPosition = loadPackedFloat3(evaluationOutput + 4 + 3 * sample);
@@ -394,9 +429,11 @@ kernel void reducedCommit(constant ReducedStep& parameters [[buffer(0)]],
         storePackedFloat3(sampleHistory + 3, currentPosition);
         storePackedFloat3(sampleHistory, acceptedPosition);
     }
-    for (uint sample = lane; sample < parameters.probeCount; sample += width)
-        storePackedFloat3(probeHistory + 6 * sample + 3,
-                          loadPackedFloat3(points + (3 + 3 * parameters.coordinateCount) * sample));
+    for (uint sample = lane; sample < parameters.probeCount; sample += width) {
+        const float3 position = loadPackedFloat3(points + (3 + 3 * coordinates) * sample);
+        storePackedFloat3(probeHistory + 6 * sample + 3, position);
+        renderPoints[sample] = float4(position, 1);
+    }
     if (lane == 0 && parameters.framed) {
         device float *committedFrame = state + 2 * parameters.coordinateCount,
                      *frameIncrement = state + parameters.internalCoordinateCount;
@@ -415,6 +452,9 @@ kernel void reducedCommit(constant ReducedStep& parameters [[buffer(0)]],
     }
     // Every lane must read the old startup counter before lane 0 writes it.
     threadgroup_barrier(mem_flags::mem_device);
-    if (lane == 0)
+    if (lane == 0) {
         stepStatus->committedSubsteps += 1;
+        stepStatus->stepsAtDuration = durationChanged ? 1 : stepStatus->stepsAtDuration + 1;
+        stepStatus->duration = timeStep;
+    }
 }
