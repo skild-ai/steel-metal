@@ -143,7 +143,11 @@ class MLXRecording:
         normal_seed=None,
         impulse_seed=None,
     ):
-        """Per-physics-step MLX VJPs, including cotangents through anchor creation."""
+        """Per-physics-step MLX VJPs, including cotangents through anchor creation.
+
+        A shared normal_seed and impulse_seed are applied at each substep, as
+        for a loss on impulses summed over the sequence.
+        """
         from .backward_tape import _AnchorAdjoint
 
         records = [step for r in recordings for step in (r, *r._following)]

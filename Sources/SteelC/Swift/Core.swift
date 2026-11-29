@@ -1263,7 +1263,7 @@ final class SteelSimulation {
                 try? detector.pipeline.producer.cancelRigidEncoding(command)
             }
             if let (command, _) = prefetch, command.status == .notEnqueued, let detector = prefetchBackwardCandidates {
-                try detector.pipeline.producer.cancelRigidEncoding(command)
+                try? detector.pipeline.producer.cancelRigidEncoding(command)
             }
             if !recordContacts.isEmpty { backwardAnchors.invalidate() }
             throw error

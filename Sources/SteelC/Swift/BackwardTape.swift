@@ -192,6 +192,15 @@ public func steelBackwardFinishBatch(_ handles: UnsafePointer<OpaquePointer?>?, 
     }
 }
 
+@_cdecl("steel_backward_discard_batch")
+public func steelBackwardDiscardBatch(_ handles: UnsafePointer<OpaquePointer?>?, _ count: UInt32) -> steel_status {
+    steelCall {
+        guard let handles, count > 0 else { throw SteelCError.invalid("empty backward batch") }
+        let tapes = try (0..<Int(count)).map { try unbox(handles[$0], BackwardTapeHandle.self).tape }
+        for tape in tapes { tape.discardRecording() }
+    }
+}
+
 @_cdecl("steel_backward_apply")
 public func steelBackwardApply(
     _ handle: OpaquePointer?, _ seeds: UnsafePointer<Float>?, _ dofs: UInt64,

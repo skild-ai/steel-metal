@@ -2752,7 +2752,8 @@ public final class SteelMetalSolver {
         if let scratch = bModel["largeDynamicsScratch"] { enc.setBuffer(scratch, offset: 0, index: 28) }
         let dynamicsCount = contactProbeBatch?.nominalArticulations ?? model.articulationCount
         dispatch(enc, dynamics, threads: dynamicsCount)
-        if refreshMass, let wideMassFactor {
+        // FD scratch worlds are limited to 64 DOFs and borrow the nominal factors.
+        if refreshMass, contactProbeBatch == nil, let wideMassFactor {
             enc.setBuffer(M("wideMassFactorArticulations"), offset: 0, index: 24)
             enc.setComputePipelineState(wideMassFactor)
             enc.dispatchThreadgroups(MTLSize(width: wideMassFactorCount, height: 1, depth: 1),

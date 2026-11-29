@@ -1209,7 +1209,7 @@ extension RigidContactGPUProducer {
             try publish(command)
             return try encodeRigidContacts(into: command)
         } catch {
-            try cancelRigidEncoding(command)
+            try? cancelRigidEncoding(command)
             throw error
         }
     }

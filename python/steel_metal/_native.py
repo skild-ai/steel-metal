@@ -429,6 +429,7 @@ def _load() -> ctypes.CDLL:
         "steel_sim_set_contact_refresh_substeps": [vp, ctypes.c_uint32],
         "steel_fd_velocity": [vp, P(vp)],
         "steel_backward_finish_batch": [P(vp), ctypes.c_uint32],
+        "steel_backward_discard_batch": [P(vp), ctypes.c_uint32],
         "steel_backward_record_steps": [
             P(vp),
             ctypes.c_uint32,

@@ -653,6 +653,8 @@ enum { STEEL_BACKWARD_HELD_INTERVAL = 1, STEEL_BACKWARD_DEFER_CONTACT_SOLVE = 2 
 steel_status steel_backward_record_steps(steel_backward_tape* const* tapes, uint32_t count, int32_t flags, double* gpu_seconds);
 /* Finish deferred contact pullbacks on distinct tapes from the same simulator. */
 steel_status steel_backward_finish_batch(steel_backward_tape* const* tapes, uint32_t count);
+/* Drop recordings and deferred contact solves without submitting GPU work. */
+steel_status steel_backward_discard_batch(steel_backward_tape* const* tapes, uint32_t count);
 steel_status steel_backward_step(steel_backward_tape* tape, uint32_t substeps, double* gpu_seconds);
 /* World-major arrays within each plane. state_seeds: 2*dofs (pose tangent, velocity);
  * normal_seeds: sites or NULL; output: 5*dofs (pose tangent, velocity, pos/vel target, torque). */

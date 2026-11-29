@@ -272,6 +272,28 @@ def test_impulse_seeds_and_mlx_agree_on_held_foot():
             np.testing.assert_allclose(mlx_vjp(tape, z, n), expected, atol=1e-5, rtol=2e-5)
 
 
+def test_failed_backward_batch_discards_recording_and_keeps_body_error(monkeypatch):
+    from steel_metal import _native
+
+    def unexpected_finish(*_):
+        pytest.fail("an aborted batch must not submit the backward solve")
+
+    with serial(sphere(), 1) as sim:
+        tape = sim.backward_tape()
+        with monkeypatch.context() as patch:
+            patch.setattr(_native.lib, "steel_backward_finish_batch", unexpected_finish)
+            with pytest.raises(RuntimeError, match="policy failed"):
+                with sim.backward_batch() as batch:
+                    tape.step_sequence([tape], batch=batch)
+                    raise RuntimeError("policy failed")
+        q, v = state(sim)
+        with pytest.raises(sm.InvalidArgumentError, match="record"):
+            tape.backward(np.zeros_like(v), np.ones_like(v))
+        with sim.backward_batch() as batch:
+            tape.step_sequence([tape], batch=batch)
+        assert np.isfinite(tape.backward(np.zeros_like(v), np.ones_like(v))["qd"]).all()
+
+
 def test_grouped_band_change_preserves_hard_state_and_anchor_history():
     box = sm.Collider(sm.Box((.12, .08, .1)), friction=1)
     model = rail_foot([box], ground=sm.Ground(friction=1))

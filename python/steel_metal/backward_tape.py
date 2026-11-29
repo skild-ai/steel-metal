@@ -43,18 +43,23 @@ class BackwardBatch:
         return BackwardTape._record_steps(tapes, False, inputs, deferred=True)
 
     def __exit__(self, exc_type, exc, tb):
+        completed = False
         try:
             live = [t._handle for t in self._tapes if t._handle]
             if live:
                 handles = (ctypes.c_void_p * len(live))(*live)
-                try:
+                if exc_type is None:
                     native.check(native.lib.steel_backward_finish_batch(handles, len(handles)))
-                except Exception:
-                    for tape in self._tapes:
-                        tape._interval = 0
-                    raise
+                else:
+                    native.check(native.lib.steel_backward_discard_batch(handles, len(handles)))
+            completed = exc_type is None
+        except Exception:
+            if exc_type is None:
+                raise
         finally:
             for tape in self._tapes:
+                if not completed:
+                    tape._interval = 0
                 tape._batch = None
             self._active = False
             self._tapes.clear()
@@ -289,7 +294,8 @@ class BackwardTape:
 
         Returns each substep's input cotangents in forward order. The first entry
         contains the initial state gradient. Sum control cotangents across the
-        substeps over which a control was held.
+        substeps over which a control was held. The same grad_normal_impulse is
+        applied at every substep, as for a loss on their summed impulses.
         """
         steps = [step for tape in tapes for step in tape.substeps]
         if not steps or any(t._sim is not steps[0]._sim for t in steps):
