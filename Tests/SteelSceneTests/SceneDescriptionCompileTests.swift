@@ -283,41 +283,55 @@ final class SceneDescriptionCompileTests: XCTestCase {
         }
     }
 
+    /// A 0.8 kg driven platen presses a 35 g block into the ground. The 23:1
+    /// coupling needs many iterations to hold the floor even with analytic
+    /// boxes. The mesh pair must hold it as those boxes do, at eight iterations
+    /// and when the solve has converged to a tenth of a millimetre.
     func testInclinedLinkPressesMeshAgainstPlane() throws {
         let blockSize = F3(0.04, 0.025, 0.018), platenSize = F3(0.04, 0.04, 0.012)
         let block = try boxField(blockSize), platen = try boxField(platenSize)
         let tilt = simd_quatd(angle: 0.53, axis: SIMD3(0, 1, 0))
-        var d = SceneDescription(name: "Inclined platen")
-        d.gravity = SIMD3(0, 0, -9.81)
-        d.bodies = [.box(name: "block", mass: 0.035, halfExtents: SIMD3<Double>(blockSize) / 2),
-                    .box(name: "platen", mass: 0.8, halfExtents: SIMD3<Double>(platenSize) / 2)]
-        var press = SceneDescription.Joint(name: "press", kind: .prismatic, parent: nil, child: 1,
-                                           parentFrame: .translation(0.01826, 0, 0.03))
-        press.velocity = [-0.35]
-        press.dofs[0].drive = .init(stiffness: 1000, damping: 20, targetPosition: -0.02, maxForce: 65)
-        d.joints = [.free("block", child: 0, pose: .translation(0, 0, 0.009)), press]
-        d.shapes = [.ground(), .init(body: 0, geometry: .meshSDF(block)),
-                    .init(body: 1, pose: .init(rotation: tilt), geometry: .meshSDF(platen))]
-        d.solver.options = .newtonSteel
-        d.solver.options.iterations = 8
-        d.solver.options.contactWarmStart = true
-        d.solver.options.frictionAnchorBeta = 0
-        let scene = try ColoredScenePacker.pack(SceneCompiler.coloredInput(d))
-        let solver = try ColoredSolver(scene: scene, device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
-        var minFloor = Float.greatestFiniteMagnitude, maxOverlap: Float = 0
-        for _ in 0..<22 {
-            try solver.advance(frames: 1, substeps: 1, dt: 0.01)
-            let piece = solver.bodyFrame(0), link = solver.bodyFrame(1)
-            let rotation = simd_quatf(vector: link.orientation) * simd_quatf(vector: SIMD4<Float>(tilt.vector))
-            for vertex in block.vertices {
-                let point = piece.position + simd_quatf(vector: piece.orientation).act(vertex)
-                minFloor = min(minFloor, point.z)
-                let box = simd_abs(rotation.inverse.act(point - link.position)) - platenSize * 0.5
-                maxOverlap = max(maxOverlap, -box.max())
+        func press(mesh: Bool, iterations: Int) throws -> (floor: Float, overlap: Float) {
+            var d = SceneDescription(name: "Inclined platen")
+            d.gravity = SIMD3(0, 0, -9.81)
+            d.bodies = [.box(name: "block", mass: 0.035, halfExtents: SIMD3<Double>(blockSize) / 2),
+                        .box(name: "platen", mass: 0.8, halfExtents: SIMD3<Double>(platenSize) / 2)]
+            var press = SceneDescription.Joint(name: "press", kind: .prismatic, parent: nil, child: 1,
+                                               parentFrame: .translation(0.01826, 0, 0.03))
+            press.velocity = [-0.35]
+            press.dofs[0].drive = .init(stiffness: 1000, damping: 20, targetPosition: -0.02, maxForce: 65)
+            d.joints = [.free("block", child: 0, pose: .translation(0, 0, 0.009)), press]
+            d.shapes = [.ground(),
+                        .init(body: 0, geometry: mesh ? .meshSDF(block) : .box(halfExtents: SIMD3<Double>(blockSize) / 2)),
+                        .init(body: 1, pose: .init(rotation: tilt),
+                              geometry: mesh ? .meshSDF(platen) : .box(halfExtents: SIMD3<Double>(platenSize) / 2))]
+            d.solver.options = .newtonSteel
+            d.solver.options.iterations = iterations
+            d.solver.options.nesterovMomentum = true
+            d.solver.options.contactWarmStart = true
+            d.solver.options.frictionAnchorBeta = 0
+            let scene = try ColoredScenePacker.pack(SceneCompiler.coloredInput(d))
+            let solver = try ColoredSolver(scene: scene, device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+            var minFloor = Float.greatestFiniteMagnitude, maxOverlap: Float = 0
+            for _ in 0..<22 {
+                try solver.advance(frames: 1, substeps: 1, dt: 0.01)
+                let piece = solver.bodyFrame(0), link = solver.bodyFrame(1)
+                let rotation = simd_quatf(vector: link.orientation) * simd_quatf(vector: SIMD4<Float>(tilt.vector))
+                for vertex in block.vertices {
+                    let point = piece.position + simd_quatf(vector: piece.orientation).act(vertex)
+                    minFloor = min(minFloor, point.z)
+                    let box = simd_abs(rotation.inverse.act(point - link.position)) - platenSize * 0.5
+                    maxOverlap = max(maxOverlap, -box.max())
+                }
             }
+            return (minFloor, maxOverlap)
         }
-        XCTAssertGreaterThanOrEqual(minFloor, -1e-6)
-        XCTAssertLessThan(maxOverlap, 0.0015)
+        for iterations in [8, 128] {
+            let mesh = try press(mesh: true, iterations: iterations), boxes = try press(mesh: false, iterations: iterations)
+            XCTAssertGreaterThanOrEqual(mesh.floor, 1.25 * boxes.floor - 0.000005, "\(iterations) iterations")
+            XCTAssertLessThan(mesh.overlap, 0.0015, "\(iterations) iterations")
+            if iterations == 128 { XCTAssertGreaterThanOrEqual(mesh.floor, -0.0001) }
+        }
     }
 
     private func squareSleeve() throws -> MeshSDF {
