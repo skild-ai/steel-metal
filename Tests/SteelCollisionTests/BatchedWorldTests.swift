@@ -96,35 +96,9 @@ final class BatchedWorldTests: XCTestCase {
         let listed = try binding.makeGPUProducer(maxPairsPerBody: 4, broadPhase: .precomputed)
         XCTAssertNil(automatic.precomputedPairCount)
         XCTAssertEqual(listed.precomputedPairCount, 1)
-        XCTAssertEqual(listed.contactPairCapacity, 1)
         let contacts = records(try listed.detectRigidContacts(capacity: 16), world: 0)
         XCTAssertEqual(contacts.count, 4)
         XCTAssertTrue(contacts.allSatisfy { Set([$0.shapeA, $0.shapeB]) == [0, 1] })
-    }
-
-    func testPrecomputedPlaneContactsPreserveGridOrderForCompoundFeet() throws {
-        try CollisionTestSupport.requireMetal()
-        var scene = PhysicsScene(name: "compound sole")
-        scene.addBody(size: F3(1, 1, 0), density: 0, friction: 0.5, position: .zero)
-        scene.colliders[0].isInfinitePlane = true
-        let foot = scene.addBody(
-            size: F3(repeating: 0.2), density: 100, friction: 0.5,
-            position: F3(0, 0, 0.099), shape: .sphere)
-        // The hierarchy visits the left sphere before the first authored shape.
-        for x: Float in [-0.15, 0.15] {
-            scene.addCollider(body: foot, size: F3(repeating: 0.2), localPosition: F3(x, 0, 0), shape: .sphere)
-        }
-        let binding = try RigidContactBinding(template: scene, bodyOfSolverBody: [foot], worlds: 2)
-        func shapePairs(_ phase: RigidBroadPhase) throws -> [SIMD2<Int32>] {
-            let producer = try binding.makeGPUProducer(maxPairsPerBody: 4, broadPhase: phase)
-            let stream = try producer.detectRigidContactsMetal()
-            return Array(UnsafeBufferPointer(
-                start: stream.pairShapes.contents().assumingMemoryBound(to: SIMD2<Int32>.self),
-                count: stream.pairCount))
-        }
-        let grid = try shapePairs(.spatialGrid)
-        XCTAssertEqual(grid.count, 6)
-        XCTAssertEqual(try shapePairs(.precomputed), grid)
     }
 
     func testEveryReplicaHonorsExclusionsAgainstSharedFloors() throws {
@@ -166,7 +140,6 @@ final class BatchedWorldTests: XCTestCase {
         try grid.configureRigidContactExport(shapes: ids, worldOrigins: origins)
         try listed.configureRigidContactExport(shapes: ids, worldOrigins: origins, broadPhase: .precomputed)
         XCTAssertEqual(listed.precomputedPairCount, 3 * origins.count - 1)
-        XCTAssertEqual(listed.contactPairCapacity, 3 * origins.count - 1)
         for z: Float in [0.3, 0.099, 0.5, 0.1] {
             let pose = BodyPoseRecord(body: 1, position: F3(0, 0, z), rotation: CollisionTestSupport.identity)
             try grid.setBodyStates([pose])
@@ -192,7 +165,6 @@ final class BatchedWorldTests: XCTestCase {
         }
         try listed.configureRigidContactExport(shapes: ids, worldOrigins: origins)
         XCTAssertNil(listed.precomputedPairCount)
-        XCTAssertEqual(listed.contactPairCapacity, grid.contactPairCapacity)
         XCTAssertEqual(try listed.detectRigidContacts(capacity: 256).count, try grid.detectRigidContacts(capacity: 256).count)
     }
 

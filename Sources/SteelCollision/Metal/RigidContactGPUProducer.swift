@@ -80,9 +80,8 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     public let colliderCount: Int
     /// Broad-phase pair (and exported pair) capacity.
     public let pairCapacity: Int
-    private let spatialContactCapacity: Int
     /// Pairs with contacts the stream holds; `pairCapacity` is the broad phase's candidates.
-    public private(set) var contactPairCapacity: Int
+    public let contactPairCapacity: Int
     /// Whether any pair with a cooked hull can collide; otherwise the convex
     /// narrow-phase kernel is never dispatched.
     public private(set) var hasPotentialHullPair: Bool
@@ -132,9 +131,8 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     private var scanBlockSums: MTLBuffer
     private let scanTotal, scanMetadata: MTLBuffer
     // Narrow phase and export.
-    private let counters, dispatchArgs, manifoldOfPair, poison, header: MTLBuffer
-    private var manifolds: MTLBuffer
-    private var records, materials, pairContactCounts, pairShapes, pairFeatures, pairWorlds: MTLBuffer
+    private let counters, dispatchArgs, manifolds, manifoldOfPair, poison: MTLBuffer
+    private let records, materials, pairContactCounts, pairShapes, pairFeatures, pairWorlds, header: MTLBuffer
     private var shapeIdentities, worldOrigins, worldPairDemand, worldFailures: MTLBuffer
 
     private var encodedCommand: MTLCommandBuffer?
@@ -191,8 +189,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         // Small scenes are cheap; a saturated pair list would silently drop a
         // scheduling-dependent subset of pairs, so overflow fails instead.
         pairCapacity = max(4096, enabled.count * maxPairsPerBody)
-        spatialContactCapacity = min(pairCapacity, max(1024, enabled.count * maxContactPairsPerBody))
-        contactPairCapacity = spatialContactCapacity
+        contactPairCapacity = min(pairCapacity, max(1024, enabled.count * maxContactPairsPerBody))
         itemCount = hierarchy?.proxies.count ?? scene.colliders.count
         let gridItems = hierarchy?.proxies.count ?? enabled.count
         gridHashSize = Self.nextPowerOfTwo(max(64, 2 * max(1, gridItems)))
@@ -396,81 +393,12 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         if broadPhase == .precomputed || (broadPhase == .automatic && origins.count >= 1024),
             let schedule = precomputedPairs(limitDensity: broadPhase == .automatic)
         {
-            let ordered = planeScheduleInGridOrder(schedule) ?? schedule
-            ordered.withUnsafeBytes { bytes in
+            schedule.withUnsafeBytes { bytes in
                 if let base = bytes.baseAddress { pairs.contents().copyMemory(from: base, byteCount: bytes.count) }
             }
             let n = UInt32(schedule.count)
             fixedPairHeader = try array([n, n, (n + 63) / 64, 1, 1], "precomputed pair dispatch")
         }
-        // A fixed candidate can export at most one manifold per scheduled pair.
-        // Reconfiguration has synchronized outstanding GPU work and invalidates
-        // earlier export streams. Restore the spatial budget on a later switch.
-        let capacity = precomputedPairCount.map { min(spatialContactCapacity, max(1, $0)) } ?? spatialContactCapacity
-        try resizeContactOutputs(capacity)
-    }
-
-    private func resizeContactOutputs(_ capacity: Int) throws {
-        guard capacity != contactPairCapacity else { return }
-        func resized(_ previous: MTLBuffer, stride: Int) throws -> MTLBuffer {
-            let label = previous.label ?? "contact stream"
-            let bytes = max(16, capacity * stride)
-            guard let result = device.makeBuffer(length: bytes, options: .storageModeShared) else {
-                throw ProducerError.allocationFailed(label)
-            }
-            result.label = label
-            memset(result.contents(), 0, bytes)
-            return result
-        }
-        let newManifolds = try resized(manifolds, stride: MemoryLayout<ContactManifoldGPU>.stride)
-        let newRecords = try resized(records, stride: collisionMaxContacts * MemoryLayout<RigidContactRecord>.stride)
-        let material = try resized(materials, stride: collisionMaxContacts * MemoryLayout<RigidContactMaterial>.stride)
-        let counts = try resized(pairContactCounts, stride: 4)
-        let shapes = try resized(pairShapes, stride: 8)
-        let features = try resized(pairFeatures, stride: collisionMaxContacts * 4)
-        let worlds = try resized(pairWorlds, stride: 4)
-        (manifolds, records, materials, pairContactCounts, pairShapes, pairFeatures, pairWorlds)
-            = (newManifolds, newRecords, material, counts, shapes, features, worlds)
-        contactPairCapacity = capacity
-    }
-
-    /// For a plane-only candidate graph the grid producer order is independent
-    /// of pose. Recover that order before bypassing the grid. Row ordering
-    /// matters to the fixed-iteration solver even when all witnesses agree.
-    private func planeScheduleInGridOrder(_ pairs: [SIMD2<UInt32>]) -> [SIMD2<UInt32>]? {
-        guard !pairs.isEmpty else { return nil }
-        var owner = Array(repeating: -1, count: scene.colliders.count)
-        var ordinal = owner
-        if let hierarchy {
-            let stride = RigidBroadphaseHierarchy.maxLeavesPerProxy
-            for p in hierarchy.proxies.indices {
-                for j in 0..<stride {
-                    let leaf = hierarchy.leaves[p * stride + j]
-                    if leaf == UInt32.max { break }
-                    owner[Int(leaf)] = p
-                    ordinal[Int(leaf)] = j
-                }
-            }
-        } else {
-            owner = Array(scene.colliders.indices)
-            ordinal = Array(repeating: 0, count: owner.count)
-        }
-        let hashed = Set(UnsafeBufferPointer(start: hashedIdx.contents().assumingMemoryBound(to: UInt32.self), count: numHashed).map(Int.init))
-        typealias Rank = (Int, Int, Int, Int)
-        var ordered: [(Rank, SIMD2<UInt32>)] = []
-        for pair in pairs {
-            let a = Int(pair.x), b = Int(pair.y)
-            let planeA = scene.colliders[a].isInfinitePlane, planeB = scene.colliders[b].isInfinitePlane
-            guard planeA != planeB else { return nil }
-            let plane = owner[planeA ? a : b], leaf = planeA ? b : a
-            let body = owner[leaf]
-            guard plane >= 0, body >= 0, !hashed.contains(plane) else { return nil }
-            let key: Rank = hashed.contains(body)
-                ? (0, body, plane, ordinal[leaf])
-                : (1, min(plane, body), max(plane, body), ordinal[leaf])
-            ordered.append((key, pair))
-        }
-        return ordered.sorted { $0.0 < $1.0 }.map { $0.1 }
     }
 
     /// Shared colliders are static. Each potential pair therefore belongs to
