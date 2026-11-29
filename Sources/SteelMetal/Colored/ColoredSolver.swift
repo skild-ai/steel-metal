@@ -1211,8 +1211,13 @@ public final class ColoredSolver {
         } else if dispatch.stage == .meshSDFContacts {
             groups = MTLSize(width: narrowGroups, height: 1, depth: 1)
         }
-        if [.buildManifolds, .reductionKeys, .reductionWinners].contains(dispatch.stage) {
+        if [.reductionKeys, .reductionWinners].contains(dispatch.stage) {
             groups = MTLSize(width: updateGroups, height: 1, depth: 1)
+        }
+        if dispatch.stage == .buildManifolds {
+            // One thread per queued pair: each runs a complete convex query.
+            let width = dispatch.threads.width
+            groups = MTLSize(width: (narrowGroups + width - 1) / width, height: 1, depth: 1)
         }
         if dispatch.stage == .contactUpdate {
             // The kernel strides over the candidates by the threads it is dispatched with.
