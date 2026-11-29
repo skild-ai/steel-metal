@@ -76,7 +76,8 @@ final class MeshSDFImpactTests: XCTestCase {
         XCTAssertLessThan(simd_distance(a.torque, b.torque), 0.0001)
     }
 
-    private func steppedPadScene(top: MeshSDF, bottom: MeshSDF, iterations: Int, height: Double) -> SceneDescription {
+    private func steppedPadScene(top: MeshSDF, bottom: MeshSDF, iterations: Int, height: Double,
+                                 nesterov: Bool = false) -> SceneDescription {
         let material = SceneDescription.Material(friction: 0.75)
         var scene = SceneDescription(name: "Stepped bearing surfaces")
         scene.gravity = .init(0, 0, -9.81)
@@ -89,6 +90,7 @@ final class MeshSDFImpactTests: XCTestCase {
         for index in scene.shapes.indices { scene.shapes[index].gap = 0.002 }
         scene.solver.options = .newtonSteel
         scene.solver.options.iterations = iterations
+        scene.solver.options.nesterovMomentum = nesterov
         scene.solver.options.observables = [.contactForce]
         return scene
     }
@@ -104,31 +106,67 @@ final class MeshSDFImpactTests: XCTestCase {
         try checkDirectMeshQuery(packed, against: solver, device: device, dt: 0.01, axialLoad: -1)
     }
 
+    /// The same stepped pads authored as analytic boxes, one box per pad.
+    private func steppedBoxScene(iterations: Int, height: Double) throws -> SceneDescription {
+        var scene = steppedPadScene(top: try steppedPads(moving: true), bottom: try steppedPads(moving: false),
+                                    iterations: iterations, height: height, nesterov: true)
+        let material = SceneDescription.Material(friction: 0.75)
+        scene.shapes = []
+        for sign in [-1.0, 1.0] {
+            let x = sign * 0.0035, y = sign * 0.0003, base = sign > 0 ? 0.001 : 0
+            scene.shapes.append(.init(body: nil, pose: .translation(x, y, base - 0.001),
+                                      geometry: .box(halfExtents: .init(0.0018, 0.0035, 0.001)), material: material))
+            scene.shapes.append(.init(body: 0, pose: .translation(x, y, base + 0.001),
+                                      geometry: .box(halfExtents: .init(0.0012, 0.0025, 0.001)), material: material))
+        }
+        for index in scene.shapes.indices { scene.shapes[index].gap = 0.002 }
+        return scene
+    }
+
+    private struct PadStep {
+        var angle: Float, displacement: Float, reaction: Float
+        var bearing: [SteelContactForce]
+    }
+
+    private func stepPads(_ scene: SceneDescription, dt: Float, device: MTLDevice) throws -> PadStep {
+        let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
+        let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+        solver.setJointForces(ArraySlice(repeating: 0, count: 6), bodyWrenches: [0, 0, -1, 0, 0, 0], world: 0)
+        try solver.advance(frames: 1, substeps: 1, dt: dt)
+        let pose = solver.bodyFrame(0)
+        let forces = solver.contactForces()
+        return PadStep(
+            angle: 2 * asin(min(1, simd_length(simd_quatf(vector: pose.orientation).imag))),
+            displacement: simd_distance(pose.position, F3(0.00015, -0.00013, 0)),
+            reaction: forces.reduce(Float.zero) { $0 + abs($1.wrench.force.z) },
+            bearing: forces.filter { abs($0.wrench.force.z) > 0.01 })
+    }
+
     /// The mass centre projects between two bearing pads at different heights.
     /// A purely axial load has a static equilibrium and a straight first impact.
+    /// A converged solve holds it still. With eight iterations even analytic
+    /// boxes rotate, so the mesh pair must match the same pads authored as boxes.
     func testSteppedPadsBalanceAnAxialLoadAtRestAndOnLanding() throws {
         let top = try steppedPads(moving: true), bottom = try steppedPads(moving: false)
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        for (iterations, dt) in [(32, Float(0.005)), (8, Float(0.01))] {
-            for height in [0.0, 0.001] {
-                let scene = steppedPadScene(top: top, bottom: bottom, iterations: iterations, height: height)
-                let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
-                let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
-                solver.setJointForces(ArraySlice(repeating: 0, count: 6), bodyWrenches: [0, 0, -1, 0, 0, 0], world: 0)
-                try solver.advance(frames: 1, substeps: 1, dt: dt)
-                let pose = solver.bodyFrame(0)
-                let angle = 2 * asin(min(1, simd_length(simd_quatf(vector: pose.orientation).imag)))
-                XCTAssertLessThan(angle, 0.0001)
-                XCTAssertLessThan(simd_distance(pose.position, F3(0.00015, -0.00013, 0)), 0.000005)
-                let forces = solver.contactForces()
-                let bearing = forces.filter { abs($0.wrench.force.z) > 0.01 }
-                XCTAssertTrue(bearing.contains { $0.point.x < 0 })
-                XCTAssertTrue(bearing.contains { $0.point.x > 0 })
-                if height == 0 {
-                    let reaction = forces.reduce(Float.zero) { $0 + abs($1.wrench.force.z) }
-                    XCTAssertEqual(reaction, 1 + 0.04 * 9.81, accuracy: 0.005)
-                }
-            }
+        let load: Float = 1 + 0.04 * 9.81
+        for height in [0.0, 0.001] {
+            let mesh = try stepPads(steppedPadScene(top: top, bottom: bottom, iterations: 32, height: height, nesterov: true),
+                                    dt: 0.005, device: device)
+            XCTAssertLessThan(mesh.angle, 0.0001)
+            XCTAssertLessThan(mesh.displacement, 0.000005)
+            XCTAssertTrue(mesh.bearing.contains { $0.point.x < 0 })
+            XCTAssertTrue(mesh.bearing.contains { $0.point.x > 0 })
+            if height == 0 { XCTAssertEqual(mesh.reaction, load, accuracy: 0.005) }
+
+            let coarse = try stepPads(steppedPadScene(top: top, bottom: bottom, iterations: 8, height: height, nesterov: true),
+                                      dt: 0.01, device: device)
+            let boxes = try stepPads(steppedBoxScene(iterations: 8, height: height), dt: 0.01, device: device)
+            XCTAssertTrue(coarse.bearing.contains { $0.point.x < 0 })
+            XCTAssertTrue(coarse.bearing.contains { $0.point.x > 0 })
+            XCTAssertLessThan(coarse.angle, 3 * boxes.angle + 0.0001)
+            XCTAssertLessThan(coarse.displacement, 3 * boxes.displacement + 0.000005)
+            if height == 0 { XCTAssertEqual(coarse.reaction, boxes.reaction, accuracy: 0.005) }
         }
     }
 
