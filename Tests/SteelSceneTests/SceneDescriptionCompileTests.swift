@@ -1,5 +1,6 @@
 import simd
 import Metal
+import SteelCollision
 import SteelCore
 import SteelDemos
 @testable import SteelMetal
@@ -726,6 +727,38 @@ final class SceneDescriptionCompileTests: XCTestCase {
         XCTAssertEqual(c.contactSource, .builtIn)
         XCTAssertTrue(c.model.groundEnabled)
         XCTAssertEqual(c.model.bodyShape[0], .box(F3(repeating: 0.1)))
+    }
+
+    func testWideHullOnPlaneKeepsSpreadMaterialWitnessesOnBothMetalPaths() throws {
+        let rim = (0..<16).map { index -> F3 in
+            let angle = 2 * Float.pi * Float(index) / 16
+            return F3(0.12 * cos(angle), 0.12 * sin(angle), 0)
+        }
+        let vertices = rim.flatMap { [$0 - F3(0, 0, 0.05), $0 + F3(0, 0, 0.05)] }
+        let hull = try ConvexHull(points: vertices)
+        var description = droppedBox([.init(body: 0, geometry: .convexHull(hull))], height: 0.0499)
+        description.solver.options.observables = [.contactForce]
+        description.solver.options.contactReductionPolicy = .allWitnesses
+
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let colored = try ColoredSolver(scene: ColoredScenePacker.pack(SceneCompiler.coloredInput(description)),
+                                        device: device, keepsGPUWarm: false)
+        try colored.advance(frames: 1, substeps: 1, dt: 0.01)
+        let coloredPoints = colored.contactForces().map(\.point)
+
+        let scene = try XCTUnwrap(SceneCompiler.compile(description).contacts?.scene)
+        let serial = try RigidContactGPUProducer(scene: scene).detectRigidContacts(capacity: 16)
+        let serialPoints = serial.records.prefix(serial.count).map { row in
+            scene.colliders[Int(row.shapeA)].isInfinitePlane ? row.pointA : row.pointB
+        }
+
+        for points in [coloredPoints, serialPoints] {
+            XCTAssertEqual(points.count, 4)
+            for support in [F3(0.12, 0, 0), F3(-0.12, 0, 0), F3(0, 0.12, 0), F3(0, -0.12, 0)] {
+                let nearest = try XCTUnwrap(points.map { simd_distance(F3($0.x, $0.y, 0), support) }.min())
+                XCTAssertLessThan(nearest, 0.05)
+            }
+        }
     }
 
     /// The raw support map retains the poles and both wide faces of this 278-vertex prism.

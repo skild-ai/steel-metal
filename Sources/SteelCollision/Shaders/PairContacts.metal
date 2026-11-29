@@ -50,8 +50,57 @@ inline float2 npQuarterTurn(float2 radial, uint index) {
     return radial;
 }
 
-// One-sided, unbounded plane. A sufficiently deep or high-valence footprint
-// retains the deepest witnesses, breaking ties by stable local feature ID.
+inline NPContact npPlaneWitness(float3 point, float gap, float3 normal, bool planeA, uint feature) {
+    const float3 projected = point - gap * normal;
+    return {planeA ? projected : point, planeA ? point : projected, feature};
+}
+
+// Start with the deepest hull vertex, then cover the plane footprint with
+// material vertices. Weight depth so stacked or nearly aligned vertices
+// cannot displace the bearing surface in a deep or tilted contact.
+inline void npHullPlanePatch(uint2 hull, device const float4* vertices, float3 localNormal, float3 normal,
+                            float3 center, float4 rotation, float centerGap, float reach, bool planeA,
+                            thread NPPairContacts& out) {
+    const float depthScale = max(1e-6f, 0.1f * reach);
+    float deepest = FLT_MAX;
+    float3 projections[4];
+    for (int slot = 0; slot < 4; ++slot) {
+        uint best = UINT_MAX;
+        float bestScore = -FLT_MAX;
+        float bestGap = 0.f;
+        float3 bestProjection = float3(0);
+        for (uint i = 0; i < hull.y; ++i) {
+            const float3 localPoint = vertices[hull.x + i].xyz;
+            const float height = dot(localNormal, localPoint);
+            const float gap = centerGap + height;
+            if (gap > reach) continue;
+            const float3 projected = localPoint - height * localNormal;
+            float score = -gap;
+            if (slot > 0) {
+                float spread = FLT_MAX;
+                for (int j = 0; j < slot; ++j) {
+                    const float3 delta = projected - projections[j];
+                    spread = min(spread, dot(delta, delta));
+                }
+                const float weight = 1.f + max(0.f, gap - deepest) / depthScale;
+                score = spread / (weight * weight);
+            }
+            if (score > bestScore) {
+                best = i;
+                bestScore = score;
+                bestGap = gap;
+                bestProjection = projected;
+            }
+        }
+        if (best == UINT_MAX || (slot > 0 && bestScore <= 1e-12f)) break;
+        if (slot == 0) deepest = bestGap;
+        projections[slot] = bestProjection;
+        const float3 point = center + q_rotate(rotation, vertices[hull.x + best].xyz);
+        out.contacts[out.count++] = npPlaneWitness(point, bestGap, normal, planeA, best);
+    }
+}
+
+// One-sided, unbounded plane.
 inline void npPlanePairContacts(thread const NPPair& p, float reach, device const uint2* hullRanges,
                                 device const float4* vertices, thread NPPairContacts& out) {
     const bool planeA = p.stA == SHAPE_PLANE;
@@ -67,19 +116,20 @@ inline void npPlanePairContacts(thread const NPPair& p, float reach, device cons
     const float centerGap = dot(center - origin, n);
     if (centerGap > shape.w + reach + 4 * FLT_EPSILON * max(abs(centerGap), shape.w)) return;
     const float3 localN = q_rotate(q_conj(rotation), n), size = shape.xyz;
-    const uint2 hull = kind == SHAPE_HULL ? hullRanges[id] : uint2(0);
+    out.normalBA = planeA ? -n : n;
+    if (kind == SHAPE_HULL) {
+        npHullPlanePatch(hullRanges[id], vertices, localN, n, center, rotation, centerGap, reach, planeA, out);
+        return;
+    }
     const float radial = length(localN.xy);
     const bool cap = npHasBearingCap(kind, size, -localN);
     const bool side = !cap && kind == SHAPE_CYLINDER && size.z == 0.f;
     const float2 downhill = radial > 1e-6f ? -localN.xy / radial : float2(1, 0);
-    const uint count = cap ? 4u : side ? 2u : kind == SHAPE_HULL ? hull.y : kind == SHAPE_BOX ? 8u : kind == SHAPE_CAPSULE ? 2u
+    const uint count = cap ? 4u : side ? 2u : kind == SHAPE_BOX ? 8u : kind == SHAPE_CAPSULE ? 2u
                        : kind == SHAPE_TORUS && radial <= 1e-6f ? 4u : 1u;
-    float depths[MAX_CONTACTS];
-    out.normalBA = planeA ? -n : n;
     for (uint k = 0; k < count; ++k) {
         float3 local;
-        if (kind == SHAPE_HULL) local = vertices[hull.x + k].xyz;
-        else if (kind == SHAPE_BOX) local = size * 0.5f * float3(k & 1u ? 1 : -1, k & 2u ? 1 : -1, k & 4u ? 1 : -1);
+        if (kind == SHAPE_BOX) local = size * 0.5f * float3(k & 1u ? 1 : -1, k & 2u ? 1 : -1, k & 4u ? 1 : -1);
         else if (kind == SHAPE_SPHERE) local = -localN * (size.x * 0.5f);
         else if (kind == SHAPE_CAPSULE) local = float3(0, 0, (float(k) - 0.5f) * size.x) - localN * size.y;
         else if (kind >= SHAPE_CYLINDER) {
@@ -96,16 +146,7 @@ inline void npPlanePairContacts(thread const NPPair& p, float reach, device cons
         const float3 point = center + q_rotate(rotation, local);
         const float gap = dot(point - origin, n);
         if (gap > reach) continue;
-        int slot = out.count;
-        if (slot == MAX_CONTACTS) {
-            slot = 0;
-            for (int i = 1; i < MAX_CONTACTS; ++i)
-                if (depths[i] > depths[slot] || (depths[i] == depths[slot] && out.contacts[i].feature > out.contacts[slot].feature)) slot = i;
-            if (gap >= depths[slot]) continue;
-        } else out.count++;
-        const float3 surface = point - n * gap;
-        out.contacts[slot] = NPContact{planeA ? surface : point, planeA ? point : surface, k};
-        depths[slot] = gap;
+        out.contacts[out.count++] = npPlaneWitness(point, gap, n, planeA, k);
     }
 }
 
