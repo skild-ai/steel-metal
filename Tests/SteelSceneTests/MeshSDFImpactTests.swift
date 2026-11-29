@@ -433,15 +433,17 @@ final class MeshSDFImpactTests: XCTestCase {
 
     /// A centered frictionless impact has zero torque at every tangential speed.
     /// The velocity averaged over a step that includes free flight still carries
-    /// the tip to the plane. Eight sequential iterations do not share a
-    /// speculative impulse evenly between the four tip corners, so a box with
-    /// the same corners rotates too. The mesh tip must land as that box does.
+    /// the tip to the plane. A converged solve lands it flat. Eight sequential
+    /// iterations do not share the speculative impulse evenly between the tip
+    /// corners, so a box with the same corners rotates too; there the mesh tip
+    /// must land as that box does.
     func testFrictionlessMeshLandingBalancesAngularImpulse() throws {
         let tip = try surface([(0.00025, -0.006), (0.003, 0.006)], resolution: 96)
         let material = SceneDescription.Material(friction: 0)
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         for speed in [0.0, 0.8] {
-            func land(_ geometry: SceneDescription.Geometry) throws -> (position: F3, tilt: Float) {
+            func land(_ geometry: SceneDescription.Geometry, iterations: Int = 8,
+                      nesterov: Bool = false) throws -> (position: F3, tilt: Float) {
                 var scene = SceneDescription(name: "Centered impact on a frictionless plane")
                 scene.gravity = .zero
                 scene.bodies = [.init(name: "tip", mass: 0.02, principalInertia: .init(repeating: 3e-7))]
@@ -451,13 +453,19 @@ final class MeshSDFImpactTests: XCTestCase {
                                 .init(body: 0, geometry: geometry, material: material)]
                 for index in scene.shapes.indices { scene.shapes[index].gap = 0.005 }
                 scene.solver.options = .newtonSteel
-                scene.solver.options.iterations = 8
+                scene.solver.options.iterations = iterations
+                scene.solver.options.nesterovMomentum = nesterov
                 let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
                 let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
                 try solver.advance(frames: 1, substeps: 1, dt: 0.01)
                 let frame = solver.bodyFrame(0)
                 return (frame.position, simd_length(simd_quatf(vector: frame.orientation).imag))
             }
+            // A converged solve shares the impulse evenly and lands the tip flat.
+            let converged = try land(.meshSDF(tip), iterations: 256, nesterov: true)
+            XCTAssertEqual(converged.position.z, 0.006, accuracy: 0.00001)
+            XCTAssertEqual(converged.position.x, Float(0.01 * speed), accuracy: 0.000005)
+            XCTAssertLessThan(converged.tilt, 0.0001)
             let mesh = try land(.meshSDF(tip))
             let box = try land(.box(halfExtents: .init(0.00025, 0.00025, 0.006)))
             XCTAssertEqual(mesh.position.z, 0.006, accuracy: 0.00002)
