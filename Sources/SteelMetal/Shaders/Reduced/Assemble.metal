@@ -42,8 +42,11 @@ kernel void reducedAssembleProducts(device const int* modelIntegers [[buffer(0)]
                                     device float* scratch [[buffer(4)]],
                                     device const uint4* work [[buffer(5)]],
                                     device const uint* sampleBlocks [[buffer(6)]],
+                                    device const ReducedStepStatus* stepStatus [[buffer(11)]],
                                     uint groupIndex [[threadgroup_position_in_grid]],
                                     ushort simdgroup [[simdgroup_index_in_threadgroup]]) {
+    if (stepStatus->failure != ReducedStepHealthy)
+        return;
     const uint4 workItem = work[groupIndex];
     device const uint* instance = instanceTable + workItem.x * InstanceTableWords;
 
@@ -94,8 +97,11 @@ kernel void reducedFinishAssembly(device const int* modelIntegers [[buffer(0)]],
                                   device const uint2* work [[buffer(5)]],
                                   device float* assembledSystem [[buffer(6)]],
                                   device float* evaluationOutput [[buffer(7)]],
+                                  device const ReducedStepStatus* stepStatus [[buffer(11)]],
                                   uint groupIndex [[threadgroup_position_in_grid]],
                                   uint threadIndex [[thread_index_in_threadgroup]]) {
+    if (stepStatus->failure != ReducedStepHealthy)
+        return;
     const uint2 workItem = work[groupIndex];
     device const uint* instance = instanceTable + workItem.x * InstanceTableWords;
 

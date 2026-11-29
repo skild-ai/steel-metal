@@ -41,6 +41,11 @@ public final class SteelReducedSolver {
         var regularization, drag: Float
     }
 
+    private struct StepStatus {
+        var committedSubsteps: UInt32
+        var failure: UInt32
+    }
+
     private struct PointLoad {
         var forceAndStiffness: SIMD4<Float>
         var point: UInt32
@@ -61,7 +66,7 @@ public final class SteelReducedSolver {
     private var initialized = false
     private let pipelines: [String: MTLComputePipelineState]
     private let model, material, instance, state, scratch, inputs, history, out, points, system: MTLBuffer
-    private let pointHistory, control, parameters, masses, loads, dummy, productBlocks, factor: MTLBuffer
+    private let pointHistory, stepStatus, parameters, masses, loads, dummy, productBlocks, factor: MTLBuffer
     private let front, placementOnly, materialPoints, observationPoints, values, products, finish: Work
 
     public let timeStep: Float
@@ -108,18 +113,7 @@ public final class SteelReducedSolver {
         self.hasLoads = !pointLoads.isEmpty
         self.timeStep = timeStep
 
-        let source = try ["Deformation", "Evaluate", "Assemble", "Step"]
-            .map { try SteelShaderResources.source("Reduced/" + $0) }
-            .joined(separator: "\n")
-        let options = MTLCompileOptions()
-        options.languageVersion = .version4_0
-        options.mathMode = .safe
-        options.mathFloatingPointFunctions = .precise
-        options.preprocessorMacros = [
-            "REDUCED_ON_CHIP_LIMIT": NSNumber(value: ReducedLimits.onChipCoordinates),
-            "REDUCED_PANEL_COLUMNS": NSNumber(value: ReducedLimits.panelColumns),
-        ]
-        let library = try SteelShaderResources.library(device: device, source: source, options: options)
+        let library = try Self.shaderLibrary(device: device)
         var pipelines = [String: MTLComputePipelineState]()
         for name in ["reducedEvaluateTreeAndMaps", "reducedEvaluateSample", "reducedEvaluatePositions", "reducedAssembleProducts", "reducedFinishAssembly",
                      "reducedInitialize", "reducedBegin", "reducedPointLoads", "reducedFactorAndUpdate", "reducedCommit"] {
@@ -174,7 +168,7 @@ public final class SteelReducedSolver {
         system = try makeBuffer("reduced Hessian and gradient", (n*n + n) * 4)
         factor = try makeBuffer("large factorization", n > ReducedLimits.onChipCoordinates ? 4*n*n : 0)
         pointHistory = try makeBuffer("probe targets and history", b.listed * 6 * 4)
-        control = try makeBuffer("commit count and failure", 8)
+        stepStatus = try makeBuffer("commit count and failure", MemoryLayout<StepStatus>.stride)
         dummy = try upload("empty evaluator inputs", [UInt32](repeating: 0, count: 16))
         parameters = try upload("step parameters", [Parameters(
             gravityAndTimeStep: SIMD4(gravity.x, gravity.y, gravity.z, timeStep),
@@ -196,6 +190,21 @@ public final class SteelReducedSolver {
         finish = try work("Hessian reduction work", plan.finish)
     }
 
+    static func shaderLibrary(device: MTLDevice) throws -> MTLLibrary {
+        let source = try ["Deformation", "Evaluate", "Assemble", "Step"]
+            .map { try SteelShaderResources.source("Reduced/" + $0) }
+            .joined(separator: "\n")
+        let options = MTLCompileOptions()
+        options.languageVersion = .version4_0
+        options.mathMode = .safe
+        options.mathFloatingPointFunctions = .precise
+        options.preprocessorMacros = [
+            "REDUCED_ON_CHIP_LIMIT": NSNumber(value: ReducedLimits.onChipCoordinates),
+            "REDUCED_PANEL_COLUMNS": NSNumber(value: ReducedLimits.panelColumns),
+        ]
+        return try SteelShaderResources.library(device: device, source: source, options: options)
+    }
+
     /// Submit one or more substeps to the solver's GPU queue. No CPU waits or readbacks.
     @discardableResult
     public func advance(substeps: Int = 1) throws -> MTLCommandBuffer {
@@ -207,23 +216,23 @@ public final class SteelReducedSolver {
         let encoder = try makeEncoder(command)
         let p = asset.cubatureCount, count = asset.coordinateCount
         for _ in 0..<substeps {
-            dispatch(encoder, "reducedBegin", [parameters, state, masses, history, inputs, control],
+            dispatch(encoder, "reducedBegin", [parameters, state, masses, history, inputs, stepStatus],
                      groups: groups(for: max(p, count)))
             for iteration in 0..<iterations {
                 evaluateTreeAndMaps(encoder, work: front)
                 evaluatePoints(encoder, work: materialPoints, captureStrain: iteration == 0)
                 assemble(encoder)
                 if hasLoads {
-                    dispatch(encoder, "reducedPointLoads", [parameters, loads, points, pointHistory, system],
+                    dispatch(encoder, "reducedPointLoads", [parameters, loads, points, pointHistory, system, stepStatus],
                              groups: groups(for: count * count + count))
                 }
                 let columns = count <= ReducedLimits.onChipCoordinates ? count : ReducedLimits.panelColumns + 1
                 let bytes = 4 * (count * columns + 2 * count)
                 encoder.setThreadgroupMemoryLength((bytes + 15) / 16 * 16, index: 0)
-                dispatch(encoder, "reducedFactorAndUpdate", [parameters, system, out, state, control, factor], groups: 1, threads: 256)
+                dispatch(encoder, "reducedFactorAndUpdate", [parameters, system, out, state, stepStatus, factor], groups: 1, threads: 256)
             }
             evaluateValues(encoder)
-            dispatch(encoder, "reducedCommit", [parameters, state, out, points, history, pointHistory, control], groups: 1)
+            dispatch(encoder, "reducedCommit", [parameters, state, out, points, history, pointHistory, stepStatus], groups: 1)
         }
         encoder.endEncoding()
         command.commit()
@@ -244,7 +253,7 @@ public final class SteelReducedSolver {
             evaluatePoints(encoder, work: observationPoints)
         }
         encoder.endEncoding()
-        let sources = [state, points, control]
+        let sources = [state, points, stepStatus]
         let copies: [MTLBuffer] = try sources.map { source in
             guard let copy = device.makeBuffer(length: source.length, options: .storageModeShared) else {
                 throw SteelReducedError.unavailable("cannot allocate snapshot")
@@ -262,8 +271,8 @@ public final class SteelReducedSolver {
         initialized = true
         command.waitUntilCompleted()
         if let error = command.error { throw error }
-        let status = copies[2].contents().assumingMemoryBound(to: UInt32.self)
-        if status[1] != 0 { throw SteelReducedError.failedSubstep }
+        let status = copies[2].contents().load(as: StepStatus.self)
+        if status.failure != 0 { throw SteelReducedError.failedSubstep }
         let s = copies[0].contents().assumingMemoryBound(to: Float.self)
         let q = Array(UnsafeBufferPointer(start: s, count: asset.header.internalDOFs))
         let f = s + 2 * asset.coordinateCount
@@ -279,7 +288,7 @@ public final class SteelReducedSolver {
             positions.append(SIMD3(p[0], p[1], p[2]))
             jacobians.append(contentsOf: UnsafeBufferPointer(start: p + 3, count: width))
         }
-        return SteelReducedSnapshot(substeps: status[0], coordinates: q, translation: t, rotation: simd_quatf(R),
+        return SteelReducedSnapshot(substeps: status.committedSubsteps, coordinates: q, translation: t, rotation: simd_quatf(R),
                                     points: positions, pointJacobians: jacobians)
     }
 
@@ -292,7 +301,7 @@ public final class SteelReducedSolver {
             guard let blit = command.makeBlitCommandEncoder() else {
                 throw SteelReducedError.unavailable("cannot initialize GPU storage")
             }
-            for buffer in [scratch, control, history, pointHistory] {
+            for buffer in [scratch, stepStatus, history, pointHistory] {
                 blit.fill(buffer: buffer, range: 0..<buffer.length, value: 0)
             }
             blit.endEncoding()
@@ -327,10 +336,12 @@ public final class SteelReducedSolver {
     }
 
     private func evaluateTreeAndMaps(_ encoder: MTLComputeCommandEncoder, work: Work) {
+        bind(encoder, index: 11, buffer: stepStatus)
         dispatch(encoder, "reducedEvaluateTreeAndMaps", [model, material, instance, state, scratch, work.buffer], groups: work.groups, threads: 32)
     }
 
     private func evaluatePoints(_ encoder: MTLComputeCommandEncoder, work: Work, captureStrain: Bool = false) {
+        bind(encoder, index: 11, buffer: stepStatus)
         var mode: UInt32 = captureStrain ? 16 : 0
         var pairs = UInt32(asset.maxPairs)
         encoder.setBytes(&mode, length: 4, index: 8)
@@ -343,6 +354,7 @@ public final class SteelReducedSolver {
     }
 
     private func assemble(_ encoder: MTLComputeCommandEncoder) {
+        bind(encoder, index: 11, buffer: stepStatus)
         dispatch(encoder, "reducedAssembleProducts", [model, dummy, instance, dummy, scratch, products.buffer, productBlocks],
                  groups: products.groups)
         dispatch(encoder, "reducedFinishAssembly", [model, dummy, instance, dummy, scratch, finish.buffer, system, out],

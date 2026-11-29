@@ -1,7 +1,7 @@
 #if compiler(>=6.2)
 import Foundation
 import Metal
-import SteelMetal
+@testable import SteelMetal
 import XCTest
 import simd
 
@@ -89,6 +89,97 @@ final class SteelReducedTests: XCTestCase {
         let offsets: [Int32] = [0, 3, 2]
         try offsets.withUnsafeBytes { try Data($0).write(to: directory.appendingPathComponent("pair_offsets.bin")) }
         XCTAssertThrowsError(try SteelReducedAsset(contentsOf: directory))
+    }
+
+    private struct StepParameters {
+        var gravityAndTimeStep: SIMD4<Float> = SIMD4(0, 0, -9.81, 1.0 / 240)
+        var coordinates, internalCoordinates: UInt32
+        var cubature: UInt32 = 1
+        var probes: UInt32 = 0
+        var loads: UInt32 = 0
+        var framed: UInt32 = 0
+        var regularization: Float = 1e-6
+        var drag: Float = 0
+    }
+
+    private func upload<T>(_ values: [T], to gpu: MTLDevice) throws -> MTLBuffer {
+        try values.withUnsafeBytes {
+            try XCTUnwrap(gpu.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared))
+        }
+    }
+
+    private func runStepKernels(_ kernels: [(String, [MTLBuffer])], on gpu: MTLDevice) throws {
+        let library = try SteelReducedSolver.shaderLibrary(device: gpu)
+        let queue = try XCTUnwrap(gpu.makeCommandQueue())
+        let command = try XCTUnwrap(queue.makeCommandBuffer())
+        let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
+        for (name, buffers) in kernels {
+            let function = try XCTUnwrap(library.makeFunction(name: name))
+            let pipeline = try gpu.makeComputePipelineState(function: function)
+            encoder.setComputePipelineState(pipeline)
+            for (index, buffer) in buffers.enumerated() { encoder.setBuffer(buffer, offset: 0, index: index) }
+            encoder.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        }
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertEqual(command.status, .completed, command.error?.localizedDescription ?? "")
+    }
+
+    func testCommitReorthonormalizesFreeFrame() throws {
+        let gpu = try device()
+        let parameters = try upload([StepParameters(coordinates: 6, internalCoordinates: 0, framed: 1)], to: gpu)
+        // Seed the small non-orthogonality that can accumulate over a long rollout.
+        let frame: [Float] = [1.002, 0.005, 0, 0, 0.997, 0.003, 0.001, 0, 1.004]
+            + [Float](repeating: 0, count: 9)
+        let state = try upload([Float(0.02), -0.03, 0.01] + [Float](repeating: 0, count: 9) + frame, to: gpu)
+        let output = try upload([Float](repeating: 0, count: 7), to: gpu)
+        let history = try upload([Float](repeating: 0, count: 12), to: gpu)
+        let empty = try upload([Float(0)], to: gpu)
+        let status = try upload([UInt32(0), 0], to: gpu)
+        try runStepKernels([("reducedCommit", [parameters, state, output, empty, history, empty, status])], on: gpu)
+
+        let r = state.contents().assumingMemoryBound(to: Float.self) + 12
+        let x = SIMD3(r[0], r[3], r[6]), y = SIMD3(r[1], r[4], r[7]), z = SIMD3(r[2], r[5], r[8])
+        for axis in [x, y, z] { XCTAssertEqual(simd_length(axis), 1, accuracy: 2e-6) }
+        XCTAssertEqual(simd_dot(x, y), 0, accuracy: 2e-6)
+        XCTAssertEqual(simd_dot(x, z), 0, accuracy: 2e-6)
+        XCTAssertEqual(simd_dot(y, z), 0, accuracy: 2e-6)
+        XCTAssertEqual(simd_dot(simd_cross(x, y), z), 1, accuracy: 2e-6)
+    }
+
+    func testFailedIterationRollsBackAndStopsSubsequentPasses() throws {
+        let gpu = try device()
+        let count = 129 // Include coordinates beyond the commit threadgroup width.
+        let parameters = try upload([StepParameters(coordinates: UInt32(count),
+                                                     internalCoordinates: UInt32(count), probes: 1, loads: 1)], to: gpu)
+        let state = try upload([Float](repeating: 3, count: count)
+                               + [Float](repeating: 2, count: count)
+                               + [Float](repeating: 0, count: 18), to: gpu)
+        let output = try upload([Float](repeating: 0, count: 7), to: gpu)
+        let probes = try upload([Float](repeating: 1, count: 3 + 3 * count), to: gpu)
+        let history = try upload([Float](repeating: 0, count: 12), to: gpu)
+        let probeHistory = try upload([Float](repeating: 0, count: 6), to: gpu)
+        let status = try upload([UInt32(7), 1], to: gpu)
+        let masses = try upload([Float(1)], to: gpu)
+        let inputs = try upload([Float](repeating: 42, count: 7), to: gpu)
+        let system = try upload([Float](repeating: 17, count: count * count + count), to: gpu)
+        let loads = try upload([UInt32(0), 0, 0, Float(5).bitPattern, 0, 0, 0, 0], to: gpu)
+        try runStepKernels([
+            ("reducedCommit", [parameters, state, output, probes, history, probeHistory, status]),
+            ("reducedBegin", [parameters, state, masses, history, inputs, status]),
+            ("reducedPointLoads", [parameters, loads, probes, probeHistory, system, status]),
+            ("reducedCommit", [parameters, state, output, probes, history, probeHistory, status]),
+        ], on: gpu)
+
+        let coordinates = state.contents().assumingMemoryBound(to: Float.self)
+        XCTAssertTrue(UnsafeBufferPointer(start: coordinates, count: count).allSatisfy { $0 == 2 })
+        let words = status.contents().assumingMemoryBound(to: UInt32.self)
+        XCTAssertEqual(words[0], 7)
+        XCTAssertEqual(words[1], 2)
+        XCTAssertEqual(inputs.contents().load(as: Float.self), 42)
+        XCTAssertEqual(system.contents().load(as: Float.self), 17)
     }
 
     private struct Reference: Decodable {

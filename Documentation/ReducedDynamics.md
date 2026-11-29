@@ -11,8 +11,8 @@ reduced gradient and positive-semidefinite Gauss–Newton tangent, factors the r
 system and updates the coordinates. The GPU commits accepted positions and velocity
 history after the iterations. The first two substeps use backward Euler, then BDF2.
 `dampingTime` sets the Kelvin–Voigt time constant in seconds. `velocityDrag` is in inverse
-seconds. The GPU stops committing if it encounters an invalid material evaluation or
-factorization. `snapshot()` reports the failure.
+seconds. The GPU rolls a failed substep back and skips later passes. `snapshot()` reports the failure.
+The accumulated free-frame rotation is re-orthonormalized after each committed substep.
 
 This API requires the Metal 4 SDK and a compatible Apple GPU. The asset supports up to
 384 coordinates, 48 tree nodes and 16 map contributions per material sample. It runs
@@ -21,9 +21,10 @@ Python, scene and viewer bindings belong to later changes.
 
 ## Load and step
 
-Use `Tools/reduced/export_cmg_asset.py` with the CMG lab library from revision `6add693f`.
-It exports the material map tables from either a compiled skeletal asset or a
-`cmg_modal_pack_v1` asset. Use `--points` with a JSON array of rest-space coordinates to
+Pass a CMG checkout with a built compiler as the first argument to
+`Tools/reduced/export_cmg_asset.py`. The tool builds against that checkout's
+pack reader and header. The exporter accepts compiled skeletal assets and
+`cmg_modal_pack_v1` assets. The parity fixtures use CMG revision `6add693f`. Use `--points` with a JSON array of rest-space coordinates to
 export probes, and `--framed` to retain the six free-frame coordinates. All exported
 table files are little-endian 32-bit words. The resulting directory is self-contained.
 

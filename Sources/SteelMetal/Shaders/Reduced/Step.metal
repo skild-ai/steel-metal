@@ -50,14 +50,16 @@ kernel void reducedBegin(constant ReducedStep& parameters [[buffer(0)]],
                          device const float* masses [[buffer(2)]],
                          device const float* cubatureHistory [[buffer(3)]],
                          device float* inputs [[buffer(4)]],
-                         device const uint* stepStatus [[buffer(5)]],
+                         device const ReducedStepStatus* stepStatus [[buffer(5)]],
                          uint sample [[thread_position_in_grid]]) {
+    if (stepStatus->failure != ReducedStepHealthy)
+        return;
     // Keep a copy of the previous coordinates for rollback if this substep fails.
     if (sample < parameters.coordinateCount)
         state[parameters.coordinateCount + sample] = state[sample];
     if (sample >= parameters.cubatureCount)
         return;
-    const bool startup = stepStatus[0] < 2;
+    const bool startup = stepStatus->committedSubsteps < 2;
     const float timeStep = parameters.gravityAndTimeStep.w, drag = parameters.drag * timeStep;
     // In BDF2, the position coefficient is 3/(2h). Applying the same
     // derivative again gives 9/(4h²) in the inertial Hessian.
@@ -82,7 +84,10 @@ kernel void reducedPointLoads(constant ReducedStep& parameters [[buffer(0)]],
                               device const float* points [[buffer(2)]],
                               device const float* probeHistory [[buffer(3)]],
                               device float* system [[buffer(4)]],
+                              device const ReducedStepStatus* stepStatus [[buffer(5)]],
                               uint entry [[thread_position_in_grid]]) {
+    if (stepStatus->failure != ReducedStepHealthy)
+        return;
     const uint coordinateCount = parameters.coordinateCount, hessianEntries = coordinateCount * coordinateCount;
     if (entry >= hessianEntries + coordinateCount)
         return;
@@ -118,7 +123,7 @@ void reducedSubstitute(constant ReducedStep& parameters,
                        threadgroup const float* diagonalScale,
                        threadgroup float* coordinateIncrement,
                        device float* state,
-                       device uint* stepStatus) {
+                       device ReducedStepStatus* stepStatus) {
     const uint coordinateCount = parameters.coordinateCount, hessianEntries = coordinateCount * coordinateCount;
     for (uint row = 0; row < coordinateCount; ++row) {
         float rhs = -diagonalScale[row] * system[hessianEntries + row];
@@ -134,7 +139,7 @@ void reducedSubstitute(constant ReducedStep& parameters,
     }
     for (uint coordinate = 0; coordinate < coordinateCount; ++coordinate) {
         if (!isfinite(state[coordinate] + diagonalScale[coordinate] * coordinateIncrement[coordinate])) {
-            stepStatus[1] = 1;
+            stepStatus->failure = ReducedStepNeedsRollback;
             return;
         }
     }
@@ -215,12 +220,12 @@ kernel void reducedFactorAndUpdate(constant ReducedStep& parameters [[buffer(0)]
                                    device const float* system [[buffer(1)]],
                                    device const float* evaluationOutput [[buffer(2)]],
                                    device float* state [[buffer(3)]],
-                                   device uint* stepStatus [[buffer(4)]],
+                                   device ReducedStepStatus* stepStatus [[buffer(4)]],
                                    device float* largeFactor [[buffer(5)]],
                                    threadgroup float* work [[threadgroup(0)]],
                                    uint lane [[thread_index_in_threadgroup]],
                                    uint width [[threads_per_threadgroup]]) {
-    if (stepStatus[1])
+    if (stepStatus->failure != ReducedStepHealthy)
         return;
     const uint coordinateCount = parameters.coordinateCount, hessianEntries = coordinateCount * coordinateCount;
     const bool large = coordinateCount > REDUCED_ON_CHIP_LIMIT;
@@ -244,7 +249,7 @@ kernel void reducedFactorAndUpdate(constant ReducedStep& parameters [[buffer(0)]
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (atomic_load_explicit(&invalid, memory_order_relaxed)) {
         if (lane == 0)
-            stepStatus[1] = 1;
+            stepStatus->failure = ReducedStepNeedsRollback;
         return;
     }
     if (large) {
@@ -261,7 +266,7 @@ kernel void reducedFactorAndUpdate(constant ReducedStep& parameters [[buffer(0)]
                 reducedSubstitute(parameters, system, largeFactor, diagonalScale, coordinateIncrement, state,
                                   stepStatus);
             else
-                stepStatus[1] = 1;
+                stepStatus->failure = ReducedStepNeedsRollback;
         }
         return;
     }
@@ -281,7 +286,7 @@ kernel void reducedFactorAndUpdate(constant ReducedStep& parameters [[buffer(0)]
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (pivot == 0) {
             if (lane == 0)
-                stepStatus[1] = 1;
+                stepStatus->failure = ReducedStepNeedsRollback;
             return;
         }
         for (uint row = pivotColumn + 1 + lane; row < coordinateCount; row += width)
@@ -299,36 +304,52 @@ kernel void reducedFactorAndUpdate(constant ReducedStep& parameters [[buffer(0)]
         reducedSubstitute(parameters, system, lowerFactor, diagonalScale, coordinateIncrement, state, stepStatus);
 }
 
+// Rebuild a right-handed orthonormal frame after accumulating a rotation in float32.
+static inline float3x3 orthonormalizeRotation(float3x3 rotation) {
+    const float3 firstAxis = normalize(rotation[0]);
+    const float3 thirdAxis = normalize(cross(firstAxis, rotation[1]));
+    const float3 secondAxis = cross(thirdAxis, firstAxis);
+    return float3x3(firstAxis, secondAxis, thirdAxis);
+}
+
 kernel void reducedCommit(constant ReducedStep& parameters [[buffer(0)]],
                           device float* state [[buffer(1)]],
                           device const float* evaluationOutput [[buffer(2)]],
                           device const float* points [[buffer(3)]],
                           device float* cubatureHistory [[buffer(4)]],
                           device float* probeHistory [[buffer(5)]],
-                          device uint* stepStatus [[buffer(6)]],
+                          device ReducedStepStatus* stepStatus [[buffer(6)]],
                           uint lane [[thread_index_in_threadgroup]],
                           uint width [[threads_per_threadgroup]]) {
+    // Every lane reads the old status before any can publish a new one.
+    const ReducedStepFailure failureAtEntry = stepStatus->failure;
+    if (failureAtEntry == ReducedStepRolledBack)
+        return;
     threadgroup atomic_uint invalid;
     if (lane == 0)
-        atomic_store_explicit(&invalid, stepStatus[1], memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint sample = lane; sample < parameters.cubatureCount; sample += width) {
-        if (!all(isfinite(reducedLoad3(evaluationOutput + 4 + 3 * sample))))
-            atomic_store_explicit(&invalid, 1u, memory_order_relaxed);
+        atomic_store_explicit(&invalid, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+    if (failureAtEntry == ReducedStepHealthy) {
+        for (uint sample = lane; sample < parameters.cubatureCount; sample += width) {
+            if (!all(isfinite(reducedLoad3(evaluationOutput + 4 + 3 * sample))))
+                atomic_store_explicit(&invalid, 1u, memory_order_relaxed);
+        }
+        for (uint sample = lane; sample < parameters.probeCount; sample += width) {
+            if (!all(isfinite(reducedLoad3(points + (3 + 3 * parameters.coordinateCount) * sample))))
+                atomic_store_explicit(&invalid, 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (uint sample = lane; sample < parameters.probeCount; sample += width) {
-        if (!all(isfinite(reducedLoad3(points + (3 + 3 * parameters.coordinateCount) * sample))))
-            atomic_store_explicit(&invalid, 1u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (atomic_load_explicit(&invalid, memory_order_relaxed)) {
-        for (uint sample = lane; sample < parameters.coordinateCount; sample += width)
-            state[sample] = state[parameters.coordinateCount + sample];
+    if (failureAtEntry == ReducedStepNeedsRollback || atomic_load_explicit(&invalid, memory_order_relaxed)) {
+        for (uint coordinate = lane; coordinate < parameters.coordinateCount; coordinate += width)
+            state[coordinate] = state[parameters.coordinateCount + coordinate];
+        threadgroup_barrier(mem_flags::mem_device);
         if (lane == 0)
-            stepStatus[1] = 1;
+            stepStatus->failure = ReducedStepRolledBack;
         return;
     }
-    const bool startup = stepStatus[0] < 2;
+    const bool startup = stepStatus->committedSubsteps < 2;
     const float timeStep = parameters.gravityAndTimeStep.w;
     for (uint sample = lane; sample < parameters.cubatureCount; sample += width) {
         device float* sampleHistory = cubatureHistory + 12 * sample;
@@ -349,8 +370,9 @@ kernel void reducedCommit(constant ReducedStep& parameters [[buffer(0)]],
     if (lane == 0 && parameters.framed) {
         device float *committedFrame = state + 2 * parameters.coordinateCount,
                      *frameIncrement = state + parameters.internalCoordinateCount;
-        const float3x3 rotation = rotationExponential(reducedLoad3(committedFrame + 15) + reducedLoad3(frameIncrement))
-                                  * loadRowMajorMatrix(committedFrame);
+        const float3x3 rotation =
+            orthonormalizeRotation(rotationExponential(reducedLoad3(committedFrame + 15) + reducedLoad3(frameIncrement))
+                                   * loadRowMajorMatrix(committedFrame));
         for (uint r = 0; r < 3; ++r)
             for (uint c = 0; c < 3; ++c)
                 committedFrame[3 * r + c] = rotation[c][r];
@@ -366,5 +388,5 @@ kernel void reducedCommit(constant ReducedStep& parameters [[buffer(0)]],
     // Every lane must read the old startup counter before lane 0 writes it.
     threadgroup_barrier(mem_flags::mem_device);
     if (lane == 0)
-        stepStatus[0] += 1;
+        stepStatus->committedSubsteps += 1;
 }

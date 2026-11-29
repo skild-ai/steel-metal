@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import sys
 
-from export_cmg_asset import export
+from export_cmg_asset import build_exporter, export
 
 
 def main():
@@ -32,35 +32,36 @@ def main():
          (0, 2.5, -9.81), [(0.035, 0, 0), (0.074, 0.021, 0), (0.074, -0.021, 0)]),
     ]
     args.output.mkdir(parents=True, exist_ok=False)
-    for name, body, extent, stiffness, damping, tau, origin, gravity, probes in fixtures:
-        points = (c.c_double * 108)()
-        err = c.create_string_buffer(1024)
-        count = sampler(bytes(body.resolve()), 0, 0, extent, 36, points, err, len(err))
-        if count <= 0:
-            raise RuntimeError(f"cannot sample {name} support: {err.value.decode()}")
-        pins = [list(points[3*i:3*i+3]) for i in range(count)]
-        export(library, body, pins + probes, args.output / name, framed=True)
-        checkpoints = []
-        substeps, iterations = 4, 3
-        with lab.LabWorld(gravity=gravity, substeps=substeps, iterations=iterations,
-                          sweeps=1, solver_mode=lab.MODE_SPLIT_PGS) as world:
-            block = world.add_nonlinear_cmg(body, t=origin, damping_tau=tau)
-            actual = world.add_support_band(block, axis=0, value=0, extent=extent,
-                                            stiffness=stiffness, damping=damping)
-            if actual != count:
-                raise RuntimeError(f"{name} support sample count differs from runtime")
-            world.finalize()
-            previous = 0
-            for frame in (0, 1, 10, 35, 90):
-                if frame != previous:
-                    world.step(frame - previous)
-                previous = frame
-                checkpoints.append({"frame": frame, "points": world.eval_block_surface(block, probes).tolist()})
-        info = dict(substeps=substeps, iterations=iterations, frameDuration=lab.FRAME_DT, gravity=gravity,
-                    origin=origin, dampingTime=tau, pinCount=count, pinStiffness=stiffness/count,
-                    pinDamping=damping/count, checkpoints=checkpoints)
-        (args.output / name / "reference.json").write_text(json.dumps(info, indent=2) + "\n")
-        print(name, "tip positions at final frame:", checkpoints[-1]["points"])
+    with build_exporter(root) as executable:
+        for name, body, extent, stiffness, damping, tau, origin, gravity, probes in fixtures:
+            points = (c.c_double * 108)()
+            err = c.create_string_buffer(1024)
+            count = sampler(bytes(body.resolve()), 0, 0, extent, 36, points, err, len(err))
+            if count <= 0:
+                raise RuntimeError(f"cannot sample {name} support: {err.value.decode()}")
+            pins = [list(points[3*i:3*i+3]) for i in range(count)]
+            export(executable, body, pins + probes, args.output / name, framed=True)
+            checkpoints = []
+            substeps, iterations = 4, 3
+            with lab.LabWorld(gravity=gravity, substeps=substeps, iterations=iterations,
+                              sweeps=1, solver_mode=lab.MODE_SPLIT_PGS) as world:
+                block = world.add_nonlinear_cmg(body, t=origin, damping_tau=tau)
+                actual = world.add_support_band(block, axis=0, value=0, extent=extent,
+                                                stiffness=stiffness, damping=damping)
+                if actual != count:
+                    raise RuntimeError(f"{name} support sample count differs from runtime")
+                world.finalize()
+                previous = 0
+                for frame in (0, 1, 10, 35, 90):
+                    if frame != previous:
+                        world.step(frame - previous)
+                    previous = frame
+                    checkpoints.append({"frame": frame, "points": world.eval_block_surface(block, probes).tolist()})
+            info = dict(substeps=substeps, iterations=iterations, frameDuration=lab.FRAME_DT, gravity=gravity,
+                        origin=origin, dampingTime=tau, pinCount=count, pinStiffness=stiffness/count,
+                        pinDamping=damping/count, checkpoints=checkpoints)
+            (args.output / name / "reference.json").write_text(json.dumps(info, indent=2) + "\n")
+            print(name, "tip positions at final frame:", checkpoints[-1]["points"])
 
 
 if __name__ == "__main__":

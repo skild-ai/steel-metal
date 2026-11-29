@@ -821,8 +821,11 @@ kernel void reducedEvaluateSample(device const int* modelIntegers [[buffer(0)]],
                                   device float* evaluationOutput [[buffer(9)]],
                                   constant uint& maxContributions [[buffer(10)]],
                                   threadgroup float* threadgroupScratch [[threadgroup(0)]],
+                                  device const ReducedStepStatus* stepStatus [[buffer(11)]],
                                   uint groupIndex [[threadgroup_position_in_grid]],
                                   uint threadIndex [[thread_index_in_threadgroup]]) {
+    if (stepStatus->failure != ReducedStepHealthy)
+        return;
     evaluateSampleWork(modelIntegers, modelScalars, instanceTable, bodyState, scratch, work, inertiaInputs,
                        probeResults, mode, evaluationOutput, maxContributions, threadgroupScratch, groupIndex,
                        threadIndex);
@@ -836,8 +839,11 @@ kernel void reducedEvaluatePositions(device const int* modelIntegers [[buffer(0)
                                      device const uint2* work [[buffer(5)]],
                                      device float* probeResults [[buffer(7)]],
                                      device float* evaluationOutput [[buffer(9)]],
+                                     device const ReducedStepStatus* stepStatus [[buffer(11)]],
                                      uint groupIndex [[threadgroup_position_in_grid]],
                                      uint threadIndex [[thread_index_in_threadgroup]]) {
+    if (stepStatus->failure != ReducedStepHealthy)
+        return;
     const uint2 workItem = work[groupIndex];
     device const uint* instance = instanceTable + workItem.x * InstanceTableWords;
 

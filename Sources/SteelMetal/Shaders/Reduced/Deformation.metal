@@ -22,6 +22,17 @@ using namespace mpp::tensor_ops;
 #define TPB 128
 #define NSG (TPB / 32)
 
+enum ReducedStepFailure : uint {
+    ReducedStepHealthy = 0,
+    ReducedStepNeedsRollback = 1,
+    ReducedStepRolledBack = 2,
+};
+
+struct ReducedStepStatus {
+    uint committedSubsteps;
+    ReducedStepFailure failure;
+};
+
 // Word offsets in the model header built by ReducedAsset.swift.
 enum {
     ModelCubatureCount,
@@ -1095,9 +1106,12 @@ kernel void reducedEvaluateTreeAndMaps(device const int* modelIntegers [[buffer(
                                        device const float* bodyState [[buffer(3)]],
                                        device float* scratch [[buffer(4)]],
                                        device const uint2* work [[buffer(5)]],
+                                       device const ReducedStepStatus* stepStatus [[buffer(11)]],
                                        uint groupIndex [[threadgroup_position_in_grid]],
                                        uint threadIndex [[thread_index_in_threadgroup]],
                                        uint threadCount [[threads_per_threadgroup]]) {
+    if (stepStatus->failure != ReducedStepHealthy)
+        return;
     threadgroup float modalDerivativeRows[32 * 12];
     evaluateMapWork(modelIntegers, modelScalars, instanceTable, bodyState, scratch, work, groupIndex, threadIndex,
                     threadCount, modalDerivativeRows);
