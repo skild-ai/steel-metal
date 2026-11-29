@@ -769,7 +769,9 @@ from the staged bundle.
 import numpy as np
 import steel_metal as sm
 
-with sm.Sim(sm.quadruped(), worlds=8, preset="newton", solve_mode="serial") as sim:
+settings = dict(dt=0.02, substeps=1, iterations=8, preset="newton", solve_mode="serial",
+                contacts="pipeline", contact_warmstart=True, nesterov=True)
+with sm.Sim(sm.quadruped(), worlds=8, **settings) as sim:
     tape = sim.backward_proxy()
     tape.step(1)
     seed = np.zeros((sim.worlds, sim.dofs_per_world), dtype=np.float32)
@@ -827,8 +829,8 @@ from steel_metal.proxy_mlx import MLXRecording
 
 worlds = len(q)
 sites = [("left", (0, 0, 0), 0.05), ("right", (0, 0, 0), 0.05)]
-settings = dict(dt=0.005, substeps=1, iterations=12, preset="newton",
-                solve_mode="serial", contacts="pipeline", observables="contact_f")
+settings = dict(dt=0.02, substeps=1, iterations=8, preset="newton", solve_mode="serial",
+                contacts="pipeline", observables="contact_f", contact_warmstart=True, nesterov=True)
 with sm.Sim(model, worlds, **settings) as sim, sm.Sim(
     model, worlds * 17, contact_probe_kernels=True, **settings
 ) as scratch:
@@ -851,8 +853,8 @@ For a held control, use `scratch.step(1)` and read the columns after each physic
 The scratch implementation supports one moving articulation of up to 64 DOFs with stationary terrain, one or two probed links, and external collision detection each substep. One support uses eight signed lanes plus one nominal lane. Two use sixteen plus one nominal lane. The integrated MLX replacement currently uses two equally sampled supports on a horizontal plane. The default half-widths are 0.1 mm and 0.02 m/s. At a contact switch the answer is a secant across that interval and depends on the widths.
 
 For a held control, allocate one tape per physics substep on the same simulator.
-`tapes[0].step_sequence(tapes, target_pos=target)` records those steps in one
-GPU submission with collision refresh at each substep. Consume the tapes in
+`tapes[0].step_sequence(tapes, target_pos=target)` records those steps with
+collision refresh at each substep. Consume the tapes in
 reverse order and sum the target cotangents for the held control.
 
-The [validation report and support matrix](SerialBackwardValidation.md) cover the tested derivatives and the limits of the approximation.
+The [support matrix and regression tests](SerialBackwardValidation.md) cover the supported derivatives and the limits of the approximation.

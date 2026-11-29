@@ -10,13 +10,13 @@ from steel_metal.contact_fd import ContactProbeBatch  # noqa: E402
 from steel_metal.proxy_mlx import MLXRecording, recorded_vjp  # noqa: E402
 
 
-def simulator(model, worlds, **options):
+def simulator(model, worlds, *, dt=0.005, iterations=12, **options):
     return sm.Sim(
         model,
         worlds,
-        dt=0.005,
+        dt=dt,
         substeps=1,
-        iterations=12,
+        iterations=iterations,
         solve_mode="serial",
         preset="newton",
         contacts="pipeline",
@@ -313,9 +313,14 @@ def test_warm_probe_lanes_recover_from_independent_states_and_cleared_history():
                 )
 
 
-def test_warm_speed_probes_match_independent_signed_forces_without_resetting_history():
+@pytest.mark.parametrize(
+    "solver_settings",
+    [{}, {"dt": 0.02, "iterations": 8, "nesterov": True}],
+    ids=["5ms-12", "20ms-8-nesterov"],
+)
+def test_warm_speed_probes_match_independent_signed_forces_without_resetting_history(solver_settings):
     model = sphere_model()
-    options = {"contact_warmstart": True, "friction_anchor_beta": 0.2}
+    options = {"contact_warmstart": True, "friction_anchor_beta": 0.2, **solver_settings}
     q = np.array([0, 0, 0.099, 0, 0, 0, 1], dtype="f")
     v = np.array([0.12, -0.03, 0, 0, 0, 0], dtype="f")
     speed = 0.02

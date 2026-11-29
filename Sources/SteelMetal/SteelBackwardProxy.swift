@@ -73,8 +73,11 @@ public final class SteelBackwardProxy {
         band: Float = 0.04, friction: Float = 0.8, finiteDifference: Bool = false
     ) throws {
         let solver = resident.solver, m = solver.model, w = m.worldCount
-        let n = m.dofCount / w, b = m.bodyCount / w
         func fail(_ reason: String) -> SteelConfigurationError { .unsupported("serial backward proxy: " + reason) }
+        guard w > 0, Self.hasReplicatedTopology(m) else {
+            throw fail("batch worlds must have matching body, joint, and DOF topology")
+        }
+        let n = m.dofCount / w, b = m.bodyCount / w
         guard n > 0, band.isFinite, band > 0, friction.isFinite, friction >= 0 else {
             throw fail("positive DOF count and band and nonnegative friction required")
         }
@@ -176,6 +179,45 @@ public final class SteelBackwardProxy {
         try enableFreeMotion()
         try enableContactRows()
         try enableContactGeometry(supportModes: finiteDifference)
+    }
+
+    // The Metal tree is stored once, with world-local indices. Body and joint
+    // parameters are still read per world.
+    private static func hasReplicatedTopology(_ model: SteelModel) -> Bool {
+        let worlds = model.worldCount
+        guard model.jointCount == model.bodyCount, model.jointCount.isMultiple(of: worlds),
+            model.dofCount.isMultiple(of: worlds), model.coordCount.isMultiple(of: worlds),
+            model.articulationCount.isMultiple(of: worlds)
+        else { return false }
+        let joints = model.jointCount / worlds
+        let dofs = model.dofCount / worlds
+        let coordinates = model.coordCount / worlds
+        let articulations = model.articulationCount / worlds
+
+        for world in 0..<worlds {
+            let jointBase = world * joints
+            let articulationBase = world * articulations
+            for local in 0..<joints {
+                let joint = jointBase + local
+                let ancestor = model.jointAncestor[local]
+                let expectedAncestor = ancestor < 0 ? ancestor : ancestor + Int32(jointBase)
+                guard model.bodyWorld[joint] == Int32(world), model.jointChild[joint] == Int32(joint),
+                    model.jointAncestor[joint] == expectedAncestor, model.jointType[joint] == model.jointType[local],
+                    model.jointD6LinearDofCount[joint] == model.jointD6LinearDofCount[local],
+                    model.jointQdStart[joint] == model.jointQdStart[local] + Int32(world * dofs),
+                    model.jointQStart[joint] == model.jointQStart[local] + Int32(world * coordinates),
+                    model.jointArticulation[joint] == model.jointArticulation[local] + Int32(articulationBase)
+                else { return false }
+            }
+            for local in 0..<articulations {
+                let articulation = articulationBase + local
+                guard model.articulationWorld[articulation] == Int32(world),
+                    model.articulationJointStart[articulation] == model.articulationJointStart[local] + Int32(jointBase),
+                    model.articulationDofCount[articulation] == model.articulationDofCount[local]
+                else { return false }
+            }
+        }
+        return true
     }
 
     /// Analytic one-substep inverse-dynamics differential for Newton joint trees.
