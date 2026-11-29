@@ -119,9 +119,9 @@ inline void contact_motion(constant Config& c,
                            device const packed_float3* S,
                            device const float* vel,
                            thread WitnessMotion* links) {
-    int start = w * PROXY_JOINTS;
+    int start = w * BACKWARD_JOINTS;
     const MotionDual zero = {float3(0), float3(0)};
-    for (int j = 0; j < PROXY_JOINTS; ++j) {
+    for (int j = 0; j < BACKWARD_JOINTS; ++j) {
         FreeLink t = tree[j];
         int body = w * c.bodies + t.child, base = w * N + t.dof;
         float3 tp = t.parent < 0 ? float3(0) : links[t.parent].theta, theta = tp;
@@ -188,7 +188,7 @@ kernel void contact_velocity_columns(constant Config& c [[buffer(0)]],
     int count = int(basis[w * (c.maxRows * (N + 1) + 1)].x);
     if (count == 0)
         return;
-    WitnessMotion links[PROXY_JOINTS];
+    WitnessMotion links[BACKWARD_JOINTS];
     contact_motion(c, w, col, tree, poses, comWorld, xc, com, S, vel, links);
     for (int k = 0; k < count; ++k) {
         float4 src = sources[w * c.maxRows + k];

@@ -23,7 +23,7 @@ The coupled contact solve starts from the recorded hard impulses where available
 
 For scenes with a bounded contact workspace, the native tape queries and sorts candidates, builds sites, and carries anchor history within each hard step's Metal command. This includes the first step and changes of candidate band. Larger scenes use exact-sized host packing. When grouped tapes provide the next band, that path can prefetch its candidate query. State and material edits invalidate affected anchor history and discard prefetched results. Tape instances share compiled pipelines and own their recorded buffers. The state VJP uses one Metal thread per world for its dense contractions.
 
-See the [Python API](PythonAPI.md#serial-backward-proxy) for tape usage and contact solve diagnostics.
+See the [Python API](PythonAPI.md#serial-backward-tape) for tape usage and contact solve diagnostics.
 
 ## Regression tests
 
@@ -33,11 +33,11 @@ The commands below run the suite on Apple silicon with NumPy, pytest, and MLX in
 
 ```sh
 swift build -c release --product SteelC -j 1
-swift test -c release -j 1 --filter 'SteelBackwardProxyTests|ContactHostRecordsTests'
+swift test -c release -j 1 --filter 'SteelBackwardTapeTests|ContactHostRecordsTests'
 export STEEL_METAL_LIB="$PWD/.build/release/libSteelC.dylib"
 export STEEL_METAL_RESOURCES="$PWD/.build/release"
 export PYTHONPATH="$PWD/python"
-python -m pytest -q python/tests/test_backward_proxy.py \
+python -m pytest -q python/tests/test_backward_tape.py \
   python/tests/test_contact_fd.py python/tests/test_scene_contact_blocks.py \
   python/tests/test_live_contact_history.py
 ```

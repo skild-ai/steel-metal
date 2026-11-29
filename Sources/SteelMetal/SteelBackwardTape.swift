@@ -15,12 +15,12 @@ public struct SteelFootProbe {
     }
 }
 
-public enum SteelProxyTerrain {
+public enum SteelProbeTerrain {
     case plane(height: Float)
     case box(center: SIMD3<Float>, halfExtents: SIMD3<Float>)
 }
 
-package enum SteelProxyBuffer: UInt32 {
+package enum SteelBackwardBuffer: UInt32 {
     case factors, probeJacobian, probeSamples, driveGains, freeColumns, effectiveMass, activeDrives
     case rootQuaternions = 9
     case supportModes, contactBasis, contactGeometry, anchorBirth, anchorResponse
@@ -28,7 +28,7 @@ package enum SteelProxyBuffer: UInt32 {
 
 /// Reusable tape for a single synchronous serial control interval. Use separate
 /// tapes for successive steps in a rollout. Ordinary steps never write this tape.
-public final class SteelBackwardProxy {
+public final class SteelBackwardTape {
     private struct Config {
         var worlds, bodies, probes, maxRows: UInt32
         var duration, dt, band, friction: Float
@@ -65,7 +65,7 @@ public final class SteelBackwardProxy {
     private var deferContactSolve = false
     private var pendingContactSolve = false
     private var blockHistory: SteelContactAnchorHistory?
-    private weak var following: SteelBackwardProxy?
+    private weak var following: SteelBackwardTape?
     private var groupedRoot: (
         pipeline: MTLComputePipelineState, pose: MTLBuffer, offsets: MTLBuffer, layout: SIMD2<UInt32>
     )?
@@ -77,12 +77,12 @@ public final class SteelBackwardProxy {
     public var forwardGPUTime: Double { resident.lastGPUTime }
 
     public init(
-        resident: SteelResidentSolver, probes: [SteelFootProbe] = [], terrain: SteelProxyTerrain = .plane(height: 0),
+        resident: SteelResidentSolver, probes: [SteelFootProbe] = [], terrain: SteelProbeTerrain = .plane(height: 0),
         band: Float = 0.04, friction: Float = 0.8, barrierEnergy: Float = 0.00001,
         finiteDifference: Bool = false
     ) throws {
         let solver = resident.solver, m = solver.model, w = m.worldCount
-        func fail(_ reason: String) -> SteelConfigurationError { .unsupported("serial backward proxy: " + reason) }
+        func fail(_ reason: String) -> SteelConfigurationError { .unsupported("serial backward tape: " + reason) }
         guard w > 0, Self.hasReplicatedTopology(m) else {
             throw fail("batch worlds must have matching body, joint, and DOF topology")
         }
@@ -96,7 +96,7 @@ public final class SteelBackwardProxy {
         // The kernels index world-major arrays with 32-bit device offsets.
         let maxIndex = Int(UInt32.max)
         guard w <= maxIndex / n / n, probes.count <= maxIndex / w / n else {
-            throw fail("proxy exceeds the device indexing range")
+            throw fail("tape exceeds the device indexing range")
         }
         // Each native factor is local to its articulation. The contact Jacobian
         // spans both endpoints in the world's concatenated generalized coordinates.
@@ -155,17 +155,17 @@ public final class SteelBackwardProxy {
             worlds: UInt32(w), bodies: UInt32(b), probes: UInt32(probes.count), maxRows: UInt32(solver.maxRows),
             duration: 0, dt: 0, band: band, friction: friction, center: center, halfSize: size)
         let options = MTLCompileOptions()
-        options.preprocessorMacros = ["PROXY_DOFS": NSNumber(value: n)]
+        options.preprocessorMacros = ["BACKWARD_DOFS": NSNumber(value: n)]
         let library = try SteelShaderResources.library(
-            device: solver.device, source: SteelShaderResources.source("Serial/BackwardProxy"), options: options)
+            device: solver.device, source: SteelShaderResources.source("Serial/BackwardTape"), options: options)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
-            try SteelShaderResources.proxyPipeline(name, in: library)
+            try SteelShaderResources.backwardPipeline(name, in: library)
         }
-        captureFactors = try pipeline("proxy_factors")
-        captureDrives = try pipeline("proxy_drives")
-        captureProbes = try pipeline("proxy_probes")
-        accumulateLoad = try pipeline("proxy_load")
-        backward = try pipeline("proxy_backward")
+        captureFactors = try pipeline("backward_factors")
+        captureDrives = try pipeline("backward_drives")
+        captureProbes = try pipeline("backward_probes")
+        accumulateLoad = try pipeline("backward_load")
+        backward = try pipeline("backward_backward")
         func buffer(_ bytes: Int) throws -> MTLBuffer {
             guard bytes <= solver.device.maxBufferLength,
                 let result = solver.device.makeBuffer(length: max(16, bytes), options: .storageModeShared)
@@ -264,13 +264,13 @@ public final class SteelBackwardProxy {
                 "free-motion VJP requires a Newton rigid joint tree with scalar joints and optional moving root")
         }
         let compile = MTLCompileOptions()
-        compile.preprocessorMacros = ["PROXY_DOFS": NSNumber(value: n), "PROXY_JOINTS": NSNumber(value: tree.count)]
+        compile.preprocessorMacros = ["BACKWARD_DOFS": NSNumber(value: n), "BACKWARD_JOINTS": NSNumber(value: tree.count)]
         let source =
-            try SteelShaderResources.source("Serial/BackwardProxy") + "\n"
-            + SteelShaderResources.source("Serial/FreeMotionProxy")
+            try SteelShaderResources.source("Serial/BackwardTape") + "\n"
+            + SteelShaderResources.source("Serial/FreeMotionBackward")
         let library = try SteelShaderResources.library(device: solver.device, source: source, options: compile)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
-            try SteelShaderResources.proxyPipeline(name, in: library)
+            try SteelShaderResources.backwardPipeline(name, in: library)
         }
         func buffer(_ bytes: Int) throws -> MTLBuffer {
             guard bytes <= solver.device.maxBufferLength,
@@ -285,7 +285,7 @@ public final class SteelBackwardProxy {
         freeMotion = try FreeMotion(
             prepare: pipeline("free_joint_solve"), factorize: pipeline("free_effective_factor"),
             differentiate: pipeline("free_inverse_differential"), rotation: pipeline("free_root_rotation"),
-            backward: pipeline("proxy_backward_free"), tree: packed, columns: buffer(w * 2 * n * n * 4),
+            backward: pipeline("backward_backward_free"), tree: packed, columns: buffer(w * 2 * n * n * 4),
             effective: buffer(w * n * n * 4), active: buffer(w * n * 16), acceleration: buffer(w * n * 4))
         recorded = false
     }
@@ -301,15 +301,15 @@ public final class SteelBackwardProxy {
             let basis = solver.device.makeBuffer(length: count * 8, options: .storageModeShared)
         else { throw SteelConfigurationError.unsupported("contact-row tape exceeds Metal buffer capacity") }
         let options = MTLCompileOptions()
-        options.preprocessorMacros = ["PROXY_DOFS": NSNumber(value: n)]
+        options.preprocessorMacros = ["BACKWARD_DOFS": NSNumber(value: n)]
         let source =
-            try SteelShaderResources.source("Serial/BackwardProxy") + "\n"
+            try SteelShaderResources.source("Serial/BackwardTape") + "\n"
             + SteelShaderResources.source("Shared/SerialContactState") + "\n"
-            + SteelShaderResources.source("Serial/ContactRowsProxy")
+            + SteelShaderResources.source("Serial/ContactRowsBackward")
         let library = try SteelShaderResources.library(device: solver.device, source: source, options: options)
         contactRows = try ContactRows(
-            capture: SteelShaderResources.proxyPipeline("proxy_contact_rows", in: library),
-            backward: SteelShaderResources.proxyPipeline("proxy_backward_rows", in: library), basis: basis)
+            capture: SteelShaderResources.backwardPipeline("backward_contact_rows", in: library),
+            backward: SteelShaderResources.backwardPipeline("backward_backward_rows", in: library), basis: basis)
         recorded = false
     }
 
@@ -323,17 +323,17 @@ public final class SteelBackwardProxy {
         let joints = free.tree.length / MemoryLayout<SIMD4<Int32>>.stride
         let compile = MTLCompileOptions()
         compile.preprocessorMacros = [
-            "PROXY_DOFS": NSNumber(value: n), "PROXY_JOINTS": NSNumber(value: joints),
+            "BACKWARD_DOFS": NSNumber(value: n), "BACKWARD_JOINTS": NSNumber(value: joints),
             "CONTACT_GEOMETRY": NSNumber(value: 1),
         ]
-        let source = try ["Serial/BackwardProxy", "Serial/FreeMotionProxy", "Shared/SerialContactState",
-            "Serial/ContactRowsProxy", "Serial/ContactGeometryProxy", "Serial/ContactBlocks",
+        let source = try ["Serial/BackwardTape", "Serial/FreeMotionBackward", "Shared/SerialContactState",
+            "Serial/ContactRowsBackward", "Serial/ContactGeometryBackward", "Serial/ContactBlocks",
         ]
         .map { try SteelShaderResources.source($0) }.joined(separator: "\n")
         let library = try SteelShaderResources.library(device: solver.device, source: source, options: compile)
         blockLibrary = library
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
-            try SteelShaderResources.proxyPipeline(name, in: library)
+            try SteelShaderResources.backwardPipeline(name, in: library)
         }
         func buffer(_ bytes: Int) throws -> MTLBuffer {
             guard bytes <= solver.device.maxBufferLength,
@@ -382,7 +382,7 @@ public final class SteelBackwardProxy {
         geometry = try ContactGeometry(
             prepare: pipeline("contact_realized_drives"), wrenches: pipeline("contact_wrenches"),
             differentiate: pipeline("free_inverse_differential"), constraints: pipeline("contact_velocity_columns"),
-            capture: pipeline("proxy_contact_rows"), backward: pipeline("proxy_backward_geometry"),
+            capture: pipeline("backward_contact_rows"), backward: pipeline("backward_backward_geometry"),
             loads: buffer(w * b * 5 * 16), sources: buffer(extendedRowCount * 16),
             slopes: buffer(extendedRowCount * n * 4),
             bodyJoint: joint, radius: radii)
@@ -413,29 +413,29 @@ public final class SteelBackwardProxy {
         if !blockingStep { try resident.synchronize() }
         try steelValidateTimeStep(dt)
         guard substeps > 0, freeMotion == nil || substeps == 1, (Float(substeps) * dt).isFinite,
-            solver.recordingProxy == nil
+            solver.recordingTape == nil
         else {
-            throw SteelConfigurationError.unsupported("invalid or nested backward proxy recording")
+            throw SteelConfigurationError.unsupported("invalid or nested backward tape recording")
         }
         encoded = 0
         config.duration = Float(substeps) * dt
         config.dt = dt
-        solver.recordingProxy = self
-        defer { solver.recordingProxy = nil }
+        solver.recordingTape = self
+        defer { solver.recordingTape = nil }
         try advance()
         if !blockingStep { try resident.synchronize() }
         guard encoded == substeps, resident.lastRunFailures.isEmpty else {
-            throw SteelConfigurationError.unsupported("incomplete or failed proxy interval")
+            throw SteelConfigurationError.unsupported("incomplete or failed tape interval")
         }
         recorded = true
     }
 
     /// Record successive one-step tapes in one submission, preserving a contact refresh every step.
     package static func recordSequence(
-        _ tapes: [SteelBackwardProxy], dt: Float, everySubstep: Bool = true,
+        _ tapes: [SteelBackwardTape], dt: Float, everySubstep: Bool = true,
         blockingStep: Bool = false, advance: () throws -> Void
     ) throws {
-        guard let first = tapes.first, first.solver.recordingProxy == nil,
+        guard let first = tapes.first, first.solver.recordingTape == nil,
             tapes.allSatisfy({ $0.resident === first.resident }),
             Set(tapes.map(ObjectIdentifier.init)).count == tapes.count
         else { throw SteelConfigurationError.unsupported("a sequence needs distinct tapes from one serial simulator") }
@@ -448,10 +448,10 @@ public final class SteelBackwardProxy {
             return UInt32(model.jointQStart[joint]) + 3
         }
         if !roots.isEmpty && tapes.contains(where: { $0.groupedRoot == nil }) {
-            let source = try SteelShaderResources.source("Serial/ProxyRootSnapshot")
+            let source = try SteelShaderResources.source("Serial/RootSnapshot")
             let library = try SteelShaderResources.library(
                 device: solver.device, source: source, options: MTLCompileOptions())
-            let pipeline = try SteelShaderResources.proxyPipeline("proxy_root_snapshot", in: library)
+            let pipeline = try SteelShaderResources.backwardPipeline("backward_root_snapshot", in: library)
             let layout = SIMD2(UInt32(model.coordCount / model.worldCount), UInt32(roots.count))
             guard let offsets = roots.withUnsafeBytes({ raw in
                 solver.device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)
@@ -471,16 +471,16 @@ public final class SteelBackwardProxy {
         }
         let previousCadence = first.resident.contactCadence
         if everySubstep { first.resident.contactCadence = .everySubstep }
-        solver.recordingProxy = first
+        solver.recordingTape = first
         defer {
-            solver.recordingProxy = nil
+            solver.recordingTape = nil
             first.resident.contactCadence = previousCadence
             for tape in tapes { tape.following = nil }
         }
         try advance()
         if !blockingStep { try first.resident.synchronize() }
         guard first.resident.lastRunFailures.isEmpty && tapes.allSatisfy({ $0.encoded == 1 }) else {
-            throw SteelConfigurationError.unsupported("incomplete grouped proxy recording")
+            throw SteelConfigurationError.unsupported("incomplete grouped tape recording")
         }
         for tape in tapes { tape.recorded = true }
     }
@@ -560,7 +560,7 @@ public final class SteelBackwardProxy {
     }
 
     func capture(_ enc: MTLComputeCommandEncoder, dt: Float) throws {
-        guard dt == config.dt else { throw SteelConfigurationError.unsupported("proxy timestep mismatch") }
+        guard dt == config.dt else { throw SteelConfigurationError.unsupported("tape timestep mismatch") }
         defer { encoded += 1 }
         guard encoded == 0 else { return }
         let m = solver.bModel
@@ -608,7 +608,7 @@ public final class SteelBackwardProxy {
                 enc.setBuffer(root.offsets, offset: 0, index: 4)
                 solver.dispatch(enc, root.pipeline, threads: Int(worlds) * Int(layout.y))
             }
-            if let following { solver.recordingProxy = following }
+            if let following { solver.recordingTape = following }
         }
         if geometry != nil, let free = freeMotion { captureInverseDynamics(enc, free) }
         if let rows = contactRows, let free = freeMotion, blocks == nil || blocks?.kernels.overlay != nil {
@@ -866,7 +866,7 @@ public final class SteelBackwardProxy {
     }
 
     /// Finish independent contact linearizations from a closed-loop rollout in one GPU submission.
-    package static func finishBatch(_ tapes: [SteelBackwardProxy]) throws {
+    package static func finishBatch(_ tapes: [SteelBackwardTape]) throws {
         guard let first = tapes.first, tapes.allSatisfy({ $0.resident === first.resident }),
             Set(tapes.map(ObjectIdentifier.init)).count == tapes.count
         else {
@@ -1054,7 +1054,7 @@ public final class SteelBackwardProxy {
     }
 
     /// Borrowed buffers for a recorded interval, valid until the tape is recorded again.
-    package func recordedBuffer(_ kind: SteelProxyBuffer) throws -> MTLBuffer {
+    package func recordedBuffer(_ kind: SteelBackwardBuffer) throws -> MTLBuffer {
         let buffer: MTLBuffer? = switch kind {
         case .factors: factors
         case .probeJacobian: jacobian
@@ -1071,7 +1071,7 @@ public final class SteelBackwardProxy {
         case .anchorResponse: blocks?.anchorResponse
         }
         guard recorded, let buffer else {
-            throw SteelConfigurationError.unsupported("expected a recorded proxy buffer: \(kind)")
+            throw SteelConfigurationError.unsupported("expected a recorded tape buffer: \(kind)")
         }
         return buffer
     }
@@ -1090,7 +1090,7 @@ public final class SteelBackwardProxy {
             stateSeeds !== gradients, normalImpulseSeeds !== gradients
         else {
             throw SteelConfigurationError.unsupported(
-                "proxy requires a completed recording and distinct, correctly sized Metal buffers")
+                "tape requires a completed recording and distinct, correctly sized Metal buffers")
         }
         let hardRows = config.maxRows
         config.maxRows = contactRowCapacity

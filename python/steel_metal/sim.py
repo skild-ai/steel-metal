@@ -807,13 +807,13 @@ class Sim:
 
     def backward_batch(self):
         """Group contact solves across controls. Pass this context to each tape's step_sequence."""
-        from .backward_proxy import BackwardBatch
+        from .backward_tape import BackwardBatch
         self._check_open()
-        if not hasattr(native.lib, "steel_proxy_finish_batch"):
+        if not hasattr(native.lib, "steel_backward_finish_batch"):
             raise UnsupportedModelError("batched backward recording requires an updated SteelC library")
         return BackwardBatch(self)
 
-    def backward_proxy(
+    def backward_tape(
         self,
         probes=(),
         *,
@@ -832,9 +832,9 @@ class Sim:
         contact_barrier_energy is the positive energy in joules per shape pair (default 10 µJ).
         finite_difference=True prepares the columns used by ContactProbeBatch.
         """
-        from .backward_proxy import BackwardProxy
+        from .backward_tape import BackwardTape
 
-        return BackwardProxy(
+        return BackwardTape(
             self,
             probes,
             plane_height,

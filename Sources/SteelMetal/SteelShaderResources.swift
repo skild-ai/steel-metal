@@ -92,12 +92,12 @@ public enum SteelShaderResources {
 
     private static let libraryLock = NSLock()
     nonisolated(unsafe) private static var libraries: [String: MTLLibrary] = [:]
-    nonisolated(unsafe) private static var proxyPipelines: [ObjectIdentifier: [String: MTLComputePipelineState]] = [:]
+    nonisolated(unsafe) private static var backwardPipelines: [ObjectIdentifier: [String: MTLComputePipelineState]] = [:]
 
-    static func proxyPipeline(_ name: String, in library: MTLLibrary) throws -> MTLComputePipelineState {
+    static func backwardPipeline(_ name: String, in library: MTLLibrary) throws -> MTLComputePipelineState {
         let key = ObjectIdentifier(library as AnyObject)
         libraryLock.lock()
-        if let pipeline = proxyPipelines[key]?[name] {
+        if let pipeline = backwardPipelines[key]?[name] {
             libraryLock.unlock()
             return pipeline
         }
@@ -108,8 +108,8 @@ public enum SteelShaderResources {
         let pipeline = try library.device.makeLabeledPipeline(function)
         libraryLock.lock()
         defer { libraryLock.unlock() }
-        if let cached = proxyPipelines[key]?[name] { return cached }
-        proxyPipelines[key, default: [:]][name] = pipeline
+        if let cached = backwardPipelines[key]?[name] { return cached }
+        backwardPipelines[key, default: [:]][name] = pipeline
         return pipeline
     }
 

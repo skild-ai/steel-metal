@@ -2,7 +2,7 @@ import XCTest
 import SteelCore
 @testable import SteelMetal
 
-final class SteelBackwardProxyTests: XCTestCase {
+final class SteelBackwardTapeTests: XCTestCase {
     func testTapeRejectsHeterogeneousJointKindsWithEqualDOFCounts() throws {
         let slider = SteelArticulation(
             bodies: [SteelBody(mass: 1, inertia: F3(repeating: 0.1))],
@@ -13,10 +13,10 @@ final class SteelBackwardProxyTests: XCTestCase {
         let resident = try SteelResidentSolver(
             model: model, initialState: SteelState(model: model), options: .newtonSteel)
         try resident.run(steps: 1, dt: 0.02)
-        XCTAssertThrowsError(try SteelBackwardProxy(resident: resident)) { error in
+        XCTAssertThrowsError(try SteelBackwardTape(resident: resident)) { error in
             XCTAssertEqual(
                 error as? SteelConfigurationError,
-                .unsupported("serial backward proxy: batch worlds must have matching body, joint, and DOF topology"))
+                .unsupported("serial backward tape: batch worlds must have matching body, joint, and DOF topology"))
         }
     }
 }

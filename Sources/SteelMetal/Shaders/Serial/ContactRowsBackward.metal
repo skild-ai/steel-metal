@@ -72,7 +72,7 @@ inline float joint_row(device const float* jac, device const int* meta, uint r, 
 }
 
 // These tags are the serial solver's ROW_* values.
-enum ProxyContactType { normalRow = 0, tangentRow = 2, rollingRow = 11, spinRow = 12, torsionRow = 14 };
+enum BackwardContactType { normalRow = 0, tangentRow = 2, rollingRow = 11, spinRow = 12, torsionRow = 14 };
 
 struct ContactBranch {
     device const int *types, *parents, *meta, *links;
@@ -154,7 +154,7 @@ inline void spin_response(thread float* response,
     }
 }
 
-kernel void proxy_contact_rows(constant Config& c [[buffer(0)]],
+kernel void backward_contact_rows(constant Config& c [[buffer(0)]],
                                device const int* counts [[buffer(1)]],
                                device const int* types [[buffer(2)]],
                                device const int* parent [[buffer(3)]],

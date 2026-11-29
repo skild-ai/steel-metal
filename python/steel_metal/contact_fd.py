@@ -7,7 +7,7 @@ import numpy as np
 
 from . import _native
 from .errors import UnsupportedModelError
-from .proxy_mlx import _RecordedBuffer
+from .backward_mlx import _RecordedBuffer
 
 
 class _SolvedVelocity(_RecordedBuffer):
@@ -96,7 +96,7 @@ class ContactProbeBatch:
             raise ValueError(
                 "the nominal tape and scratch batch must use matching supports, world layout and dt"
             )
-        from .proxy_mlx import MLXRecording
+        from .backward_mlx import MLXRecording
 
         difference = self.columns(subtract=MLXRecording.support_modes(tape, self.gap_directions))
         if self.gap_directions is None:

@@ -761,9 +761,9 @@ them); the package loads `$STEEL_METAL_LIB`, then that staged copy, then the Swi
 `tests/test_relocation.py` stages into a temporary directory and checks that a sim there compiles
 from the staged bundle.
 
-## Serial backward proxy
+## Serial backward tape
 
-`sim.backward_proxy()` records a hard serial Steel step and differentiates the outgoing pose tangent and velocity with respect to the incoming state, drive targets and applied torque. A separate collision query finds nearby witnesses from the scene’s shapes and collision filters. Ordinary frictional witnesses contribute one normal impulse and two tangential impulses. Their response couples every participating body through the drive-effective generalized mass, including bodies in different articulations. Actual rolling or torsion rows use Steel’s extended constraint derivative so their normal and friction budgets stay coupled.
+`sim.backward_tape()` records a hard serial Steel step and differentiates the outgoing pose tangent and velocity with respect to the incoming state, drive targets and applied torque. A separate collision query finds nearby witnesses from the scene’s shapes and collision filters. Ordinary frictional witnesses contribute one normal impulse and two tangential impulses. Their response couples every participating body through the drive-effective generalized mass, including bodies in different articulations. Actual rolling or torsion rows use Steel’s extended constraint derivative so their normal and friction budgets stay coupled.
 
 ```python
 import numpy as np
@@ -772,7 +772,7 @@ import steel_metal as sm
 settings = dict(dt=0.02, substeps=1, iterations=8, preset="newton", solve_mode="serial",
                 contacts="pipeline", contact_warmstart=True, nesterov=True)
 with sm.Sim(sm.quadruped(), worlds=8, **settings) as sim:
-    tape = sim.backward_proxy()
+    tape = sim.backward_tape()
     tape.step(1)
     seed = np.zeros((sim.worlds, sim.dofs_per_world), dtype=np.float32)
     seed[:, 2] = 1
@@ -787,7 +787,7 @@ Each world has its own candidate count and friction history. The default query b
 `tape.step(n)` records the same collision refresh schedule as a held `sim.step(n)`. Its `backward` sums control gradients over the interval and carries cotangents through the creation of an anchor. For separately recorded actions, use the sequence pullback. It treats anchors established before the first recorded step as fixed initial history.
 
 ```python
-early, late = sim.backward_proxy(), sim.backward_proxy()
+early, late = sim.backward_tape(), sim.backward_tape()
 early.step(2, joint_torque=first_torque)
 late.step(2, joint_torque=second_torque)
 steps = early.backward_sequence([early, late], pose_seed, velocity_seed)
@@ -800,7 +800,7 @@ The list contains one result per physics substep in forward order. A new recordi
 For a closed-loop rollout, `sim.backward_batch()` lets the policy read the hard state after every control while the GPU groups independent contact solves across controls. Each physics step needs its own tape. For scenes with bounded contact storage, each hard step also runs its own candidate query, packs contact sites and updates anchor history on the GPU. Larger scenes use exact-sized host packing and can prefetch the next query into the current step. The reported forward GPU time includes any candidate query encoded in that step. A supplied sequence of tapes with up to two candidate bands can share one hard-step submission on the bounded path. Exiting the context finishes and checks all contact derivatives before NumPy or MLX consumes them.
 
 ```python
-tapes = [sim.backward_proxy() for _ in range(horizon)]
+tapes = [sim.backward_tape() for _ in range(horizon)]
 with sim.backward_batch() as batch:
     for tape in tapes:
         target = policy(sim.joint_q, sim.joint_qd)
@@ -827,7 +827,7 @@ import mlx.core as mx
 import numpy as np
 import steel_metal as sm
 from steel_metal.contact_fd import ContactProbeBatch
-from steel_metal.proxy_mlx import MLXRecording
+from steel_metal.backward_mlx import MLXRecording
 
 worlds = len(q)
 sites = [("left", (0, 0, 0), 0.05), ("right", (0, 0, 0), 0.05)]
@@ -839,7 +839,7 @@ with sm.Sim(model, worlds, **settings) as sim, sm.Sim(
     fd = ContactProbeBatch(scratch, worlds, ["left", "right"], gap=0.0001, speed=0.02)
     sim.set_state(q, qd)
     scratch.set_state(np.tile(q, (fd.lanes, 1)), np.tile(qd, (fd.lanes, 1)))
-    tape = sim.backward_proxy(sites, finite_difference=True)
+    tape = sim.backward_tape(sites, finite_difference=True)
     tape.step(1, target_pos=targets)
     scratch.step(1, target_pos=np.tile(targets, (fd.lanes, 1)))
     record = MLXRecording(tape)

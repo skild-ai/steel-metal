@@ -7,7 +7,7 @@ from pathlib import Path
 import mlx.core as mx
 
 from . import _dlpack, _native
-from ._native import ProxyBuffer
+from ._native import BackwardBuffer
 from .errors import UnsupportedModelError
 
 
@@ -16,7 +16,7 @@ class _RecordedBuffer:
         self.shape = shape
         self.ptr = ctypes.c_void_p()
         _native.check(
-            _native.lib.steel_proxy_recorded_buffer(
+            _native.lib.steel_backward_recorded_buffer(
                 tape._handle, index, ctypes.byref(self.ptr)
             )
         )
@@ -36,13 +36,13 @@ class _RecordedBuffer:
 
     def __del__(self):
         if self.ptr:
-            _native.lib.steel_proxy_release_buffer(self.ptr)
+            _native.lib.steel_backward_release_buffer(self.ptr)
 
 
 @lru_cache(maxsize=32)
 def kernel(n, support_fd):
     shader = (
-        Path(_native.shader_directory()) / "Serial/BackwardProxy.metal"
+        Path(_native.shader_directory()) / "Serial/BackwardTape.metal"
     ).read_text()
     inputs = [
         "mass",
@@ -65,7 +65,7 @@ def kernel(n, support_fd):
         name=f"steel_scene_vjp_{n}" + ("_fd" if support_fd else ""),
         input_names=inputs,
         output_names=["out"],
-        header=f"#define PROXY_DOFS {n}\n#define PROXY_CONTACT_FD {int(support_fd)}\n"
+        header=f"#define BACKWARD_DOFS {n}\n#define BACKWARD_CONTACT_FD {int(support_fd)}\n"
         + shader,
         source=f"""
         Config c = {{}};
@@ -73,7 +73,7 @@ def kernel(n, support_fd):
         c.probes = uint(params[5]);
         c.maxRows = (rows_shape[1] - 1) / (N + 1);
         c.duration = params[0]; c.dt = params[1]; c.band = params[2]; c.friction = params[3];
-        proxy_vjp(c, mass, (device const float4*)jac, (device const Sample*)samples,
+        backward_vjp(c, mass, (device const float4*)jac, (device const Sample*)samples,
                   (device const float2*)gains, seeds, normal, vectors, out, thread_position_in_grid.x,
                   columns, effective, (device const float4*)active, (device const float2*)rows, geometry
                   {", supportDifference" if support_fd else ""});
@@ -85,7 +85,7 @@ class MLXRecording:
     """Views of one completed interval. Evaluate all dependent MLX work before recording over the tape."""
 
     def __init__(self, tape, *, _single=False):
-        if not hasattr(_native.lib, "steel_proxy_recorded_buffer"):
+        if not hasattr(_native.lib, "steel_backward_recorded_buffer"):
             raise UnsupportedModelError(
                 "MLX recordings require an updated serial SteelC library"
             )
@@ -98,17 +98,17 @@ class MLXRecording:
         shapes = [(w, n, n), (w, p, n, 4), (w, p, 16), (w, n, 2)]
         shapes.extend([(w, 2 * n, n), (w, n, n), (w, n, 4)])
         indices = [
-            ProxyBuffer.FACTORS, ProxyBuffer.PROBE_JACOBIAN, ProxyBuffer.PROBE_SAMPLES,
-            ProxyBuffer.DRIVE_GAINS, ProxyBuffer.FREE_COLUMNS, ProxyBuffer.EFFECTIVE_MASS,
-            ProxyBuffer.ACTIVE_DRIVES,
+            BackwardBuffer.FACTORS, BackwardBuffer.PROBE_JACOBIAN, BackwardBuffer.PROBE_SAMPLES,
+            BackwardBuffer.DRIVE_GAINS, BackwardBuffer.FREE_COLUMNS, BackwardBuffer.EFFECTIVE_MASS,
+            BackwardBuffer.ACTIVE_DRIVES,
         ]
         capacity = ctypes.c_uint32()
         _native.check(
-            _native.lib.steel_proxy_get_contact_row_capacity(
+            _native.lib.steel_backward_get_contact_row_capacity(
                 tape._handle, ctypes.byref(capacity)
             )
         )
-        indices.extend([ProxyBuffer.CONTACT_BASIS, ProxyBuffer.CONTACT_GEOMETRY])
+        indices.extend([BackwardBuffer.CONTACT_BASIS, BackwardBuffer.CONTACT_GEOMETRY])
         shapes.extend([(w, capacity.value * (n + 1) + 1, 2), (w, capacity.value, n)])
         self.buffers = [
             mx.zeros(shape)
@@ -121,8 +121,8 @@ class MLXRecording:
         self.anchor_buffers = [
             mx.from_dlpack(_RecordedBuffer(tape, i, shape), copy=False)
             for i, shape in [
-                (ProxyBuffer.ANCHOR_BIRTH, (w, p_anchor, 6, n)),
-                (ProxyBuffer.ANCHOR_RESPONSE, (w, p_anchor, 6, 2, n)),
+                (BackwardBuffer.ANCHOR_BIRTH, (w, p_anchor, 6, n)),
+                (BackwardBuffer.ANCHOR_RESPONSE, (w, p_anchor, 6, 2, n)),
             ]
         ]
         self._has_support_modes = tape.support_modes
@@ -144,7 +144,7 @@ class MLXRecording:
         impulse_seed=None,
     ):
         """Per-physics-step MLX VJPs, including cotangents through anchor creation."""
-        from .backward_proxy import _AnchorAdjoint
+        from .backward_tape import _AnchorAdjoint
 
         records = [step for r in recordings for step in (r, *r._following)]
         if not records or any(r._sim is not records[0]._sim for r in records):
@@ -196,11 +196,11 @@ class MLXRecording:
         roots = sum(link.joint == "free" and link.parent < 0 for link in tape._sim.links)
         if not roots:
             raise ValueError("the simulation has no free roots")
-        if roots > 1 and not hasattr(_native.lib, "steel_proxy_create_scene_with_barrier"):
+        if roots > 1 and not hasattr(_native.lib, "steel_backward_create_scene_with_barrier"):
             raise UnsupportedModelError("multi-root snapshots require an updated SteelC library")
         shape = (tape._sim.worlds, 4) if roots == 1 else (tape._sim.worlds, roots, 4)
         return mx.from_dlpack(
-            _RecordedBuffer(tape, ProxyBuffer.ROOT_QUATERNIONS, shape), copy=False
+            _RecordedBuffer(tape, BackwardBuffer.ROOT_QUATERNIONS, shape), copy=False
         )
 
     @staticmethod
@@ -209,7 +209,7 @@ class MLXRecording:
         w, n = tape._sim.worlds, tape._sim.dofs_per_world
         has_xyz = hasattr(_native.lib, "steel_fd_configure_directions")
         columns = mx.from_dlpack(
-            _RecordedBuffer(tape, ProxyBuffer.SUPPORT_MODES, (w, 12 if has_xyz else 8, n)),
+            _RecordedBuffer(tape, BackwardBuffer.SUPPORT_MODES, (w, 12 if has_xyz else 8, n)),
             copy=False,
         )
         if not has_xyz:
@@ -293,10 +293,10 @@ def recorded_vjp(
         or normal_seed.shape != (w, p)
         or impulse_seed.shape != (w, p, 3)
     ):
-        raise ValueError("invalid MLX proxy cotangent shapes")
+        raise ValueError("invalid MLX tape cotangent shapes")
     inputs = [seeds, normal_seed, impulse_seed]
     if any(x.dtype != mx.float32 for x in inputs):
-        raise ValueError("MLX proxy cotangents must be float32")
+        raise ValueError("MLX tape cotangents must be float32")
 
     # MLX declares inputs shorter than eight elements in Metal's constant address space.
     # The shared native kernel takes device pointers, including for single-world recordings.

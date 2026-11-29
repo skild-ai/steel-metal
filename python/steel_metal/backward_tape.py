@@ -40,7 +40,7 @@ class BackwardBatch:
         for tape in tapes:
             tape._batch = self
         self._tapes.extend(tapes)
-        return BackwardProxy._record_steps(tapes, False, inputs, deferred=True)
+        return BackwardTape._record_steps(tapes, False, inputs, deferred=True)
 
     def __exit__(self, exc_type, exc, tb):
         try:
@@ -48,7 +48,7 @@ class BackwardBatch:
             if live:
                 handles = (ctypes.c_void_p * len(live))(*live)
                 try:
-                    native.check(native.lib.steel_proxy_finish_batch(handles, len(handles)))
+                    native.check(native.lib.steel_backward_finish_batch(handles, len(handles)))
                 except Exception:
                     for tape in self._tapes:
                         tape._interval = 0
@@ -60,7 +60,7 @@ class BackwardBatch:
             self._tapes.clear()
 
 
-class BackwardProxy:
+class BackwardTape:
     def __init__(
         self,
         sim,
@@ -75,10 +75,10 @@ class BackwardProxy:
     ):
         sim._check_open()
         if sim.solve_mode != "serial" or not hasattr(
-            native.lib, "steel_proxy_create_scene"
+            native.lib, "steel_backward_create_scene"
         ):
             raise UnsupportedModelError(
-                "the backward proxy requires the serial backend and a proxy-enabled SteelC"
+                "the backward tape requires the serial backend and a backward-enabled SteelC"
             )
         probes = list(probes)
         links = np.array(
@@ -106,9 +106,9 @@ class BackwardProxy:
             _ptr(points), len(links), int(box is not None), _ptr(terrain), band, friction,
         )
         output = int(finite_difference), ctypes.byref(self._handle)
-        create = getattr(native.lib, "steel_proxy_create_scene_with_barrier", None)
+        create = getattr(native.lib, "steel_backward_create_scene_with_barrier", None)
         if contact_barrier_energy is None:
-            native.check(native.lib.steel_proxy_create_scene(*args, *output))
+            native.check(native.lib.steel_backward_create_scene(*args, *output))
         elif create is not None:
             native.check(create(*args, contact_barrier_energy, *output))
         else:
@@ -128,7 +128,7 @@ class BackwardProxy:
             child.close()
         self._subtapes = []
         if getattr(self, "_handle", None):
-            native.lib.steel_proxy_destroy(self._handle)
+            native.lib.steel_backward_destroy(self._handle)
             self._handle = None
 
     def __del__(self):
@@ -140,7 +140,7 @@ class BackwardProxy:
         """
         self._sim._check_open()
         if not self._handle:
-            raise InvalidArgumentError("closed backward proxy")
+            raise InvalidArgumentError("closed backward tape")
         if self._batch is not None:
             raise InvalidArgumentError("finish the backward batch before recording over its tape")
         n = self._sim.substeps if substeps is None else substeps
@@ -150,7 +150,7 @@ class BackwardProxy:
         if n > 1:
             while len(self._subtapes) < n:
                 self._subtapes.append(
-                    BackwardProxy(
+                    BackwardTape(
                         self._sim,
                         *self._constructor,
                         contact_barrier_energy=self._barrier_energy,
@@ -164,7 +164,7 @@ class BackwardProxy:
         keep = self._sim.set_inputs(**inputs)
         elapsed = ctypes.c_double()
         native.check(
-            native.lib.steel_proxy_step(self._handle, int(n), ctypes.byref(elapsed))
+            native.lib.steel_backward_step(self._handle, int(n), ctypes.byref(elapsed))
         )
         self._interval = int(n)
         self._sim._pending.clear()
@@ -177,11 +177,11 @@ class BackwardProxy:
         self._sim._check_open()
         if not self._handle or not self._interval or self._batch is not None:
             raise InvalidArgumentError("expected a finished contact tape")
-        if not hasattr(native.lib, "steel_proxy_get_contact_residuals"):
+        if not hasattr(native.lib, "steel_backward_get_contact_residuals"):
             raise UnsupportedModelError("contact solve diagnostics require an updated SteelC library")
         values = np.empty((len(self.substeps), self._sim.worlds), dtype=np.float32)
         for tape, row in zip(self.substeps, values):
-            native.check(native.lib.steel_proxy_get_contact_residuals(tape._handle, _ptr(row), row.size))
+            native.check(native.lib.steel_backward_get_contact_residuals(tape._handle, _ptr(row), row.size))
         damped = np.signbit(values)
         if np.any(damped):
             warnings.warn(
@@ -196,7 +196,7 @@ class BackwardProxy:
     def normal_impulses(self):
         """Realized normal impulses over the recorded interval, in N s per probe."""
         if not self._handle:
-            raise InvalidArgumentError("closed backward proxy")
+            raise InvalidArgumentError("closed backward tape")
         if self._interval > 1:
             return sum(t._step_impulses() for t in self.substeps)
         return self._step_impulses()
@@ -204,7 +204,7 @@ class BackwardProxy:
     def _step_impulses(self):
         values = np.empty((self._sim.worlds, self._count), dtype=np.float32)
         native.check(
-            native.lib.steel_proxy_get_normal_impulses(
+            native.lib.steel_backward_get_normal_impulses(
                 self._handle, _ptr(values), values.size
             )
         )
@@ -214,13 +214,13 @@ class BackwardProxy:
     def step_sequence(tapes, *, batch=None, **inputs):
         """Record consecutive hard physics steps. A backward_batch finishes their derivatives on exit."""
         if batch is None:
-            return BackwardProxy._record_steps(tapes, False, inputs)
+            return BackwardTape._record_steps(tapes, False, inputs)
         return batch.record(tapes, inputs)
 
     @staticmethod
     def _record_steps(tapes, held_interval, inputs, *, deferred=False):
         tapes = list(tapes)
-        if not tapes or not hasattr(native.lib, "steel_proxy_record_steps"):
+        if not tapes or not hasattr(native.lib, "steel_backward_record_steps"):
             raise UnsupportedModelError(
                 "a nonempty sequence and a grouping-enabled SteelC are required"
             )
@@ -239,13 +239,13 @@ class BackwardProxy:
         elapsed = ctypes.c_double()
         for t in tapes:
             t._interval = 0
-        flags = native.ProxyRecordFlag(0)
+        flags = native.BackwardRecordFlag(0)
         if held_interval:
-            flags |= native.ProxyRecordFlag.HELD_INTERVAL
+            flags |= native.BackwardRecordFlag.HELD_INTERVAL
         if deferred:
-            flags |= native.ProxyRecordFlag.DEFER_CONTACT_SOLVE
+            flags |= native.BackwardRecordFlag.DEFER_CONTACT_SOLVE
         native.check(
-            native.lib.steel_proxy_record_steps(
+            native.lib.steel_backward_record_steps(
                 handles, len(tapes), flags, ctypes.byref(elapsed)
             )
         )
@@ -265,7 +265,7 @@ class BackwardProxy:
     def _anchor_layout(self):
         rows = ctypes.c_uint32()
         native.check(
-            native.lib.steel_proxy_anchor_points(self._handle, ctypes.byref(rows))
+            native.lib.steel_backward_anchor_points(self._handle, ctypes.byref(rows))
         )
         points = rows.value
         shape = self._sim.worlds, points
@@ -273,7 +273,7 @@ class BackwardProxy:
         slots = np.empty(shape, np.int32)
         generation = ctypes.c_uint64()
         native.check(
-            native.lib.steel_proxy_anchor_lineage(
+            native.lib.steel_backward_anchor_lineage(
                 self._handle,
                 origins.size,
                 ctypes.byref(generation),
@@ -308,7 +308,7 @@ class BackwardProxy:
             def read(i, shape):
                 a = np.empty(shape, np.float32)
                 native.check(
-                    native.lib.steel_proxy_copy_anchor_derivatives(
+                    native.lib.steel_backward_copy_anchor_derivatives(
                         t._handle, i, a.ctypes.data, a.size
                     )
                 )
@@ -319,8 +319,8 @@ class BackwardProxy:
                 q,
                 v,
                 g["q_tangent"],
-                lambda: read(native.ProxyBuffer.ANCHOR_BIRTH, (world, points, 6, n)),
-                lambda: read(native.ProxyBuffer.ANCHOR_RESPONSE, (world, points, 6, 2, n)),
+                lambda: read(native.BackwardBuffer.ANCHOR_BIRTH, (world, points, 6, n)),
+                lambda: read(native.BackwardBuffer.ANCHOR_RESPONSE, (world, points, 6, 2, n)),
             )
             g["q_tangent"] = q0
             q, v = q0, g["qd"]
@@ -329,7 +329,7 @@ class BackwardProxy:
 
     def backward(self, grad_q, grad_qd, *, grad_normal_impulse=None):
         if self._interval > 1:
-            gradients = BackwardProxy.backward_sequence(
+            gradients = BackwardTape.backward_sequence(
                 [self], grad_q, grad_qd, grad_normal_impulse=grad_normal_impulse
             )
             self.backward_gpu_seconds = sum(
@@ -367,7 +367,7 @@ class BackwardProxy:
         result = np.empty((5, *shape), dtype=np.float32)
         elapsed = ctypes.c_double()
         native.check(
-            native.lib.steel_proxy_backward(
+            native.lib.steel_backward_apply(
                 self._handle,
                 _ptr(seeds),
                 shape[0] * shape[1],

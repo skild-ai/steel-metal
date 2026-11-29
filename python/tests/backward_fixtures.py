@@ -50,7 +50,7 @@ def record(sim, steps=1, probes=(), **inputs):
     sim.step(steps, **inputs)
     expected = state(sim)
     sim.restore(start)
-    tape = sim.backward_proxy(probes)
+    tape = sim.backward_tape(probes)
     tape.step(steps, **inputs)
     assert_state(sim, expected)
     return tape
@@ -75,7 +75,7 @@ def writable_coordinates(sim):
 
 def mlx_vjp(tape, pose, rate, *, normal=None, vector=None, **options):
     mx = pytest.importorskip("mlx.core")
-    from steel_metal.proxy_mlx import MLXRecording
+    from steel_metal.backward_mlx import MLXRecording
 
     shape = (tape._sim.worlds, tape._count)
     return np.asarray(MLXRecording(tape).backward(

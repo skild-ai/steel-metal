@@ -125,7 +125,7 @@ def test_multiaxis_pendulum_signed_pose_rate_and_torque(joint):
 
 
 def test_grouped_two_root_snapshots_and_damped_integration():
-    from steel_metal.proxy_mlx import MLXRecording
+    from steel_metal.backward_mlx import MLXRecording
 
     dt = .02
     model = scene(sm.Link(joint="revolute"))
@@ -144,7 +144,7 @@ def test_grouped_two_root_snapshots_and_damped_integration():
             sim.step(1)
             hard.append(state(sim))
         sim.restore(start)
-        tapes = [sim.backward_proxy(band=band) for band in (.015, .025)]
+        tapes = [sim.backward_tape(band=band) for band in (.015, .025)]
         tapes[0].step_sequence(tapes)
         assert_state(sim, hard[-1])
         for tape, (pose, _) in zip(tapes, hard, strict=True):

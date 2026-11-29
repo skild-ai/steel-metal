@@ -212,7 +212,7 @@ def test_two_support_fd_replaces_contact_response_once(spin):
         probes = ContactProbeBatch(scratch, 1, names)
         scratch.set_state(np.tile(q, (17, 1)), np.tile(v, (17, 1)))
         hard.set_state(q, v)
-        tape = hard.backward_proxy([(name, (0, 0, 0), .05) for name in names], finite_difference=True)
+        tape = hard.backward_tape([(name, (0, 0, 0), .05) for name in names], finite_difference=True)
         tape.step(1)
         scratch.step(1)
         correction = probes.correction(tape)
@@ -267,7 +267,7 @@ def test_wall_gap_replaces_the_horizontal_pose_cotangent():
         poses[1:, 0] += [-1e-4, 1e-4]
         hard.set_state(poses, np.tile(v, (3, 1)))
         sites = [(name, (0, 0, 0), .05) for name in names]
-        tape = nominal.backward_proxy(sites, box=((-.1, 0, 0), (.1, .5, .5)), finite_difference=True)
+        tape = nominal.backward_tape(sites, box=((-.1, 0, 0), (.1, .5, .5)), finite_difference=True)
         tape.step(1)
         scratch.step(1)
         hard.step(1)

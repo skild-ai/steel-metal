@@ -1045,7 +1045,7 @@ kernel void block_velocity_columns(constant Config& c [[buffer(0)]],
     int count = int(basis[w * (1 + l.slots * (N + 1))].x) / 3;
     if (!count)
         return;
-    WitnessMotion links[PROXY_JOINTS];
+    WitnessMotion links[BACKWARD_JOINTS];
     contact_motion(c, w, col, tree, poses, comWorld, xc, com, S, vel, links);
     for (int p = 0; p < count; p++) {
         BlockSite s = sites[w * l.points + p];

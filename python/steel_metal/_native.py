@@ -12,12 +12,12 @@ from .errors import raise_for_status
 ABI_VERSION = 1
 
 
-class ProxyRecordFlag(IntFlag):
+class BackwardRecordFlag(IntFlag):
     HELD_INTERVAL = 1
     DEFER_CONTACT_SOLVE = 2
 
 
-class ProxyBuffer(IntEnum):
+class BackwardBuffer(IntEnum):
     FACTORS = 0
     PROBE_JACOBIAN = 1
     PROBE_SAMPLES = 2
@@ -367,14 +367,14 @@ def _load() -> ctypes.CDLL:
         fn = getattr(lib, name)
         fn.argtypes = argtypes
         fn.restype = restype
-    if hasattr(lib, "steel_proxy_release_buffer"):
-        lib.steel_proxy_release_buffer.argtypes = [vp]
-        lib.steel_proxy_release_buffer.restype = None
-    if hasattr(lib, "steel_proxy_destroy"):
-        lib.steel_proxy_destroy.argtypes = [vp]
-        lib.steel_proxy_destroy.restype = None
+    if hasattr(lib, "steel_backward_release_buffer"):
+        lib.steel_backward_release_buffer.argtypes = [vp]
+        lib.steel_backward_release_buffer.restype = None
+    if hasattr(lib, "steel_backward_destroy"):
+        lib.steel_backward_destroy.argtypes = [vp]
+        lib.steel_backward_destroy.restype = None
     optional = {
-        "steel_proxy_create_scene": [
+        "steel_backward_create_scene": [
             vp,
             P(ctypes.c_int32),
             P(ctypes.c_float),
@@ -386,7 +386,7 @@ def _load() -> ctypes.CDLL:
             ctypes.c_int32,
             P(vp),
         ],
-        "steel_proxy_create_scene_with_barrier": [
+        "steel_backward_create_scene_with_barrier": [
             vp,
             P(ctypes.c_int32),
             P(ctypes.c_float),
@@ -399,15 +399,15 @@ def _load() -> ctypes.CDLL:
             ctypes.c_int32,
             P(vp),
         ],
-        "steel_proxy_anchor_points": [vp, ctypes.POINTER(ctypes.c_uint32)],
-        "steel_proxy_anchor_lineage": [
+        "steel_backward_anchor_points": [vp, ctypes.POINTER(ctypes.c_uint32)],
+        "steel_backward_anchor_lineage": [
             vp,
             ctypes.c_uint32,
             ctypes.POINTER(ctypes.c_uint64),
             vp,
             vp,
         ],
-        "steel_proxy_copy_anchor_derivatives": [
+        "steel_backward_copy_anchor_derivatives": [
             vp,
             ctypes.c_uint32,
             vp,
@@ -428,19 +428,19 @@ def _load() -> ctypes.CDLL:
         ],
         "steel_sim_set_contact_refresh_substeps": [vp, ctypes.c_uint32],
         "steel_fd_velocity": [vp, P(vp)],
-        "steel_proxy_finish_batch": [P(vp), ctypes.c_uint32],
-        "steel_proxy_record_steps": [
+        "steel_backward_finish_batch": [P(vp), ctypes.c_uint32],
+        "steel_backward_record_steps": [
             P(vp),
             ctypes.c_uint32,
             ctypes.c_int32,
             P(ctypes.c_double),
         ],
-        "steel_proxy_get_contact_row_capacity": [vp, P(ctypes.c_uint32)],
-        "steel_proxy_recorded_buffer": [vp, ctypes.c_uint32, P(vp)],
-        "steel_proxy_get_contact_residuals": [vp, P(ctypes.c_float), ctypes.c_uint32],
-        "steel_proxy_get_normal_impulses": [vp, P(ctypes.c_float), ctypes.c_uint64],
-        "steel_proxy_step": [vp, ctypes.c_uint32, P(ctypes.c_double)],
-        "steel_proxy_backward": [
+        "steel_backward_get_contact_row_capacity": [vp, P(ctypes.c_uint32)],
+        "steel_backward_recorded_buffer": [vp, ctypes.c_uint32, P(vp)],
+        "steel_backward_get_contact_residuals": [vp, P(ctypes.c_float), ctypes.c_uint32],
+        "steel_backward_get_normal_impulses": [vp, P(ctypes.c_float), ctypes.c_uint64],
+        "steel_backward_step": [vp, ctypes.c_uint32, P(ctypes.c_double)],
+        "steel_backward_apply": [
             vp,
             P(ctypes.c_float),
             ctypes.c_uint64,

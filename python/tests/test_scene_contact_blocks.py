@@ -30,7 +30,7 @@ def test_normal_barrier_matches_scalar_root(extra, worlds, energy):
         sim.step(1)
         expected = state(sim)
         sim.restore(start)
-        tape = sim.backward_proxy(contact_barrier_energy=energy)
+        tape = sim.backward_tape(contact_barrier_energy=energy)
         tape.step(1)
         assert_state(sim, expected)
         seed = basis(v, 2)
@@ -45,7 +45,7 @@ def test_normal_barrier_matches_scalar_root(extra, worlds, energy):
         np.testing.assert_allclose(grad["qd"][:, 2], rate, atol=3e-6)
         np.testing.assert_allclose(grad["q_tangent"][:, 2], (rate - 1) * slope, atol=.002)
         with pytest.raises(sm.UnsupportedModelError, match="positive contact barrier energy"):
-            sim.backward_proxy(contact_barrier_energy=0)
+            sim.backward_tape(contact_barrier_energy=0)
 
 
 @pytest.mark.parametrize("gap,rate,position", [
@@ -70,7 +70,7 @@ def test_regularization_respects_hard_normal_targets(gap, rate, position):
 
 
 def test_box_edge_near_misses_use_scene_geometry():
-    from steel_metal.proxy_mlx import MLXRecording
+    from steel_metal.backward_mlx import MLXRecording
 
     model = rail_foot([sm.Collider(sm.Sphere(.02), friction=.8)], ground=None)
     model.add_articulation([sm.Link(joint="fixed", shape=sm.Box((.5, .3, .1)),
@@ -158,7 +158,7 @@ def test_angular_friction_against_hard_signed_slopes(mode, rate):
 
 @pytest.mark.parametrize("steps", [2, 4])
 def test_anchor_translation_before_and_after_birth(steps):
-    from steel_metal.proxy_mlx import MLXRecording
+    from steel_metal.backward_mlx import MLXRecording
 
     q = np.tile([0, .09995], (5, 1)).astype("f")
     v = np.zeros_like(q)
@@ -179,7 +179,7 @@ def test_anchor_translation_before_and_after_birth(steps):
 
         q[:, 0] = 0
         sim.set_state(q, v)
-        tape = sim.backward_proxy()
+        tape = sim.backward_tape()
         tape.step()
         writable_coordinates(sim)[:, 0] += offsets
         tape.step(steps - 1)
@@ -194,7 +194,7 @@ def test_anchor_translation_before_and_after_birth(steps):
 
 @pytest.mark.parametrize("edit", [None, "state", "material"])
 def test_deferred_recording_prefetch_parity_and_invalidation(edit):
-    from steel_metal.proxy_mlx import MLXRecording
+    from steel_metal.backward_mlx import MLXRecording
 
     shape = sm.Box((.12, .08, .1))
     q = np.array([[0, .09995], [0, .09995]], "f")
@@ -202,7 +202,7 @@ def test_deferred_recording_prefetch_parity_and_invalidation(edit):
     seed = np.array([[1., -.3], [.6, .2]], "f")
     model = rail_foot([sm.Collider(shape, friction=1)], ground=sm.Ground(friction=0))
     with serial(model, 2, friction_anchor_beta=.2) as sim:
-        tapes = [sim.backward_proxy() for _ in range(3)]
+        tapes = [sim.backward_tape() for _ in range(3)]
         foot = sim.link_index("foot")
 
         def rollout(batch):
@@ -245,7 +245,7 @@ def test_deferred_recording_prefetch_parity_and_invalidation(edit):
 
 
 def test_impulse_seeds_and_mlx_agree_on_held_foot():
-    from steel_metal.proxy_mlx import MLXRecording
+    from steel_metal.backward_mlx import MLXRecording
 
     link = sm.Link(name="foot", joint="prismatic", axis=(0, 0, 1), mass=2,
                    shape=sm.Sphere(.1), friction=0)
@@ -280,7 +280,7 @@ def test_grouped_band_change_preserves_hard_state_and_anchor_history():
     with serial(model, 1, friction_anchor_beta=.2, contact_warmstart=True) as sim:
         sim.set_state(q, v)
         start = sim.snapshot()
-        tapes = [sim.backward_proxy(band=band) for band in bands]
+        tapes = [sim.backward_tape(band=band) for band in bands]
         for tape in tapes:
             tape.step_sequence([tape])
         expected = state(sim)
@@ -311,7 +311,7 @@ def test_damped_grazing_adjoint_is_reported_and_world_local():
         sim.step()
         hard = state(sim)
         sim.restore(start)
-        tape = sim.backward_proxy()
+        tape = sim.backward_tape()
         with sim.backward_batch() as batch:
             tape.step_sequence([tape], batch=batch)
         assert_state(sim, hard)
@@ -344,7 +344,7 @@ def test_coupled_tangents_in_sticking_and_sliding():
 
 @pytest.mark.parametrize("friction", [0, .6], ids=["frictionless", "coupled"])
 def test_batch_mixes_small_and_large_contact_systems(friction):
-    from steel_metal.proxy_mlx import MLXRecording
+    from steel_metal.backward_mlx import MLXRecording
 
     positions = np.linspace(-.18, .18, 6)
     contacts = [sm.Collider(sm.Sphere(.04), sm.Pose((x, y, 0 if x < -.1 else .02)),

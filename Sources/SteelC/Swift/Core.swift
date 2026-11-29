@@ -1181,7 +1181,7 @@ final class SteelSimulation {
 
     func step(
         _ substeps: Int, wait: Bool = true,
-        recordContacts: [(BackwardContactDetector, SteelBackwardProxy)] = [],
+        recordContacts: [(BackwardContactDetector, SteelBackwardTape)] = [],
         prefetchBackwardCandidates: BackwardContactDetector? = nil
     ) throws {
         prefetchedCandidates = nil

@@ -1,4 +1,4 @@
-// Compiled after BackwardProxy.metal with PROXY_JOINTS equal to the moving tree size.
+// Compiled after BackwardTape.metal with BACKWARD_JOINTS equal to the moving tree size.
 // Cache the differential of inverse dynamics at the contact-free acceleration.
 // A direction is either a generalized pose tangent or an incoming velocity.
 struct FreeParameters {
@@ -270,11 +270,11 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
     if (w >= c.worlds)
         return;
     const int dq = col < N ? int(col) : -1, dv = int(col) - N;
-    const int first = w * PROXY_JOINTS;
+    const int first = w * BACKWARD_JOINTS;
     device float* result = columns + id * N;
-    LinkMotion b[PROXY_JOINTS];
+    LinkMotion b[BACKWARD_JOINTS];
     const MotionDual zero = {float3(0), float3(0)};
-    for (int j = 0; j < PROXY_JOINTS; ++j) {
+    for (int j = 0; j < BACKWARD_JOINTS; ++j) {
         FreeLink t = tree[j];
         int body = w * c.bodies + t.child, d = t.dof, base = w * N + d;
         int parent = t.parent;
@@ -346,7 +346,7 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
         }
         b[j] = {theta, wBody, alpha, ac, force, moment, arm, sep, axis};
     }
-    for (int j = PROXY_JOINTS - 1; j >= 0; --j) {
+    for (int j = BACKWARD_JOINTS - 1; j >= 0; --j) {
         FreeLink t = tree[j];
         LinkMotion s = b[j];
         int d = t.dof;

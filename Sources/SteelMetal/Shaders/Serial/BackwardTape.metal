@@ -1,6 +1,6 @@
 #include <metal_stdlib>
 using namespace metal;
-constant int N = PROXY_DOFS;
+constant int N = BACKWARD_DOFS;
 
 // Local linearization in generalized tangent coordinates. N is the number of
 // moving DOFs in a replica. All snapshots belong to one held control interval.
@@ -42,7 +42,7 @@ inline void inverse_mass(device const float* L, thread float* x) {
     }
 }
 
-kernel void proxy_factors(constant Config& c [[buffer(0)]],
+kernel void backward_factors(constant Config& c [[buffer(0)]],
                           device const float* live [[buffer(1)]],
                           device const int4* block [[buffer(2)]],
                           device float* saved [[buffer(3)]],
@@ -57,7 +57,7 @@ kernel void proxy_factors(constant Config& c [[buffer(0)]],
 
 // Local PD slopes at the first state. Scalar finite-effort drives are
 // approximated with a clipped PD law. Unactuated rotational bases have no gains.
-kernel void proxy_drives(constant Config& c [[buffer(0)]],
+kernel void backward_drives(constant Config& c [[buffer(0)]],
                          device const float* params [[buffer(1)]],
                          device const float* ctrl [[buffer(2)]],
                          device const float* q [[buffer(3)]],
@@ -101,7 +101,7 @@ inline float4 terrain(float3 point, constant Config& c) {
     return float4(n, d[k]);
 }
 
-kernel void proxy_probes(constant Config& c [[buffer(0)]],
+kernel void backward_probes(constant Config& c [[buffer(0)]],
                          device const Probe* sites [[buffer(1)]],
                          device const Pose* poses [[buffer(2)]],
                          device const float4* origin [[buffer(3)]],
@@ -168,7 +168,7 @@ kernel void proxy_probes(constant Config& c [[buffer(0)]],
     samples[id].impulse = 0;
 }
 
-kernel void proxy_load(constant Config& c [[buffer(0)]],
+kernel void backward_load(constant Config& c [[buffer(0)]],
                        device const Probe* sites [[buffer(1)]],
                        device const Observed* rows [[buffer(2)]],
                        device const int* count [[buffer(3)]],
@@ -235,7 +235,7 @@ inline float4 contact_pullback(Sample s, thread const Config& c, float3 seed, fl
 }
 
 // Shared by the serial command encoder and the MLX Metal stream.
-inline void proxy_vjp(thread const Config& c,
+inline void backward_vjp(thread const Config& c,
                       device const float* factors,
                       device const float4* jac,
                       device const Sample* samples,
@@ -250,7 +250,7 @@ inline void proxy_vjp(thread const Config& c,
                       device const float4* freeGains = nullptr,
                       device const float2* contactRows = nullptr,
                       device const float* geometry = nullptr
-#if PROXY_CONTACT_FD
+#if BACKWARD_CONTACT_FD
                       ,
                       device const float* supportDifference = nullptr
 #endif
@@ -285,7 +285,7 @@ inline void proxy_vjp(thread const Config& c,
                 kick[d + axis] = freeGains[i + axis].z * seeds[total + i + axis] + rate[axis];
             }
         }
-#if PROXY_CONTACT_FD
+#if BACKWARD_CONTACT_FD
     // Contract with the post-solve velocity cotangent before any contact pullback.
     float supportSeeds[12] = {};
     if (supportDifference) {
@@ -341,7 +341,7 @@ inline void proxy_vjp(thread const Config& c,
             position[d] += dot(J[d].xyz, samples[id].normalGap.xyz) * pull.w;
         }
     }
-#if PROXY_CONTACT_FD
+#if BACKWARD_CONTACT_FD
     if (supportDifference) {
         uint count = c.probes / 2;
         for (uint mode = 0; mode < 12; ++mode) {
@@ -393,7 +393,7 @@ inline void proxy_vjp(thread const Config& c,
     }
 }
 
-kernel void proxy_backward(constant Config& c [[buffer(0)]],
+kernel void backward_backward(constant Config& c [[buffer(0)]],
                            device const float* factors [[buffer(1)]],
                            device const float4* jac [[buffer(2)]],
                            device const Sample* samples [[buffer(3)]],
@@ -403,10 +403,10 @@ kernel void proxy_backward(constant Config& c [[buffer(0)]],
                            device float* out [[buffer(7)]],
                            uint w [[thread_position_in_grid]]) {
     Config local = c;
-    proxy_vjp(local, factors, jac, samples, gains, seeds, impulseSeeds, nullptr, out, w);
+    backward_vjp(local, factors, jac, samples, gains, seeds, impulseSeeds, nullptr, out, w);
 }
 
-kernel void proxy_backward_free(constant Config& c [[buffer(0)]],
+kernel void backward_backward_free(constant Config& c [[buffer(0)]],
                                 device const float* factors [[buffer(1)]],
                                 device const float4* jac [[buffer(2)]],
                                 device const Sample* samples [[buffer(3)]],
@@ -419,10 +419,10 @@ kernel void proxy_backward_free(constant Config& c [[buffer(0)]],
                                 device const float4* active [[buffer(10)]],
                                 uint w [[thread_position_in_grid]]) {
     Config local = c;
-    proxy_vjp(local, factors, jac, samples, gains, seeds, normal, nullptr, out, w, columns, effective, active);
+    backward_vjp(local, factors, jac, samples, gains, seeds, normal, nullptr, out, w, columns, effective, active);
 }
 
-kernel void proxy_backward_rows(constant Config& c [[buffer(0)]],
+kernel void backward_backward_rows(constant Config& c [[buffer(0)]],
                                 device const float* factors [[buffer(1)]],
                                 device const float4* jac [[buffer(2)]],
                                 device const Sample* samples [[buffer(3)]],
@@ -436,10 +436,10 @@ kernel void proxy_backward_rows(constant Config& c [[buffer(0)]],
                                 device const float2* rows [[buffer(11)]],
                                 uint w [[thread_position_in_grid]]) {
     Config local = c;
-    proxy_vjp(local, factors, jac, samples, gains, seeds, normal, nullptr, out, w, columns, effective, active, rows);
+    backward_vjp(local, factors, jac, samples, gains, seeds, normal, nullptr, out, w, columns, effective, active, rows);
 }
 
-kernel void proxy_backward_geometry(constant Config& c [[buffer(0)]],
+kernel void backward_backward_geometry(constant Config& c [[buffer(0)]],
                                     device const float* factors [[buffer(1)]],
                                     device const float4* jac [[buffer(2)]],
                                     device const Sample* samples [[buffer(3)]],
@@ -454,6 +454,6 @@ kernel void proxy_backward_geometry(constant Config& c [[buffer(0)]],
                                     device const float* geometry [[buffer(12)]],
                                     uint w [[thread_position_in_grid]]) {
     Config local = c;
-    proxy_vjp(local, factors, jac, samples, gains, seeds, normal, nullptr, out, w, columns, effective, active, rows,
+    backward_vjp(local, factors, jac, samples, gains, seeds, normal, nullptr, out, w, columns, effective, active, rows,
               geometry);
 }

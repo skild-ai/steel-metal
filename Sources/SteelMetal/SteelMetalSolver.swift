@@ -339,7 +339,7 @@ public final class SteelMetalSolver {
     var contactProbePipelines: [MTLComputePipelineState] = []
     var contactProbeBatch: SteelContactProbeBatch?
     var blockKernels: SteelContactBlockKernels?
-    weak var recordingProxy: SteelBackwardProxy?
+    weak var recordingTape: SteelBackwardTape?
     var bModel: [String: MTLBuffer] = [:]
     // State + work buffers
     var bQ, bQd, bControls: MTLBuffer
@@ -2759,7 +2759,7 @@ public final class SteelMetalSolver {
                 threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
         }
         contactProbeBatch?.shareDynamics(self, enc)
-        try recordingProxy?.capture(enc, dt: dt)
+        try recordingTape?.capture(enc, dt: dt)
         try splitStage("Steel contacts")
 
         bindPositionParameters()
@@ -3395,7 +3395,7 @@ public final class SteelMetalSolver {
                 positionVelocity: bVOut,
                 finalVelocity: bVOut)
         }
-        recordingProxy?.collectLoad(enc, positionVelocity: needsVelocitySolve ? bVSnap : bVOut)
+        recordingTape?.collectLoad(enc, positionVelocity: needsVelocitySolve ? bVSnap : bVOut)
         if debugGroups { enc.popDebugGroup() }
         return enc
     }
