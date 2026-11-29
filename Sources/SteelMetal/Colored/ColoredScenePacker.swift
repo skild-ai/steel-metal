@@ -1249,8 +1249,8 @@ public enum ColoredScenePacker {
         constants["HAS_LOCAL_GRAVITY"] = hasLocalGravity ? 1 : 0
         constants["HAS_FREE_ARMATURE"] = hasFreeArmature ? 1 : 0
         constants["HAS_CURVED"] = hasConvexQueries ? 1 : 0
-        // Pairs with a hull above this many vertices share a SIMD group's support scans.
-        if usedHulls.contains(where: { hulls[$0].vertices.count / 3 > 64 }) { constants["HAS_LARGE_HULLS"] = 1 }
+        // Pairs with a hull above 256 vertices share a SIMD group's support scans.
+        if usedHulls.contains(where: { hulls[$0].vertices.count / 3 > 256 }) { constants["HAS_LARGE_HULLS"] = 1 }
         if hasMeshSDF { constants["HAS_MESH_SDF"] = 1 }
         if meshOwners.count > 1 { constants["HAS_MESH_PAIR"] = 1 }
         let family = options.constraintFamilies
