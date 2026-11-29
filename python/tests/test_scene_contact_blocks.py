@@ -1,6 +1,7 @@
 """Short signed hard-Steel checks for the default scene contact pullback."""
 
 import ctypes
+import warnings
 
 import numpy as np
 import pytest
@@ -378,6 +379,27 @@ def test_batched_contact_solves_keep_forward_states_and_anchor_gradients():
         assert np.isfinite(tapes[0].backward(seed, seed)["qd"]).all()
 
 
+def test_prefetched_contacts_are_discarded_after_a_partial_state_edit():
+    from steel_metal.proxy_mlx import MLXRecording
+
+    model = rail_foot([sm.Collider(sm.Box((0.12, 0.08, 0.1)), friction=1)])
+    q = np.array([[0, 0.09995], [0, 0.09995]], dtype="f")
+    v = np.zeros_like(q)
+    with simulator(model, len(q), friction_anchor_beta=0.2) as sim:
+        early, late = sim.backward_proxy(), sim.backward_proxy()
+        sim.set_state(q, v)
+        with sim.backward_batch() as batch:
+            early.step_sequence([early], batch=batch)
+            # The incoming query for this step was encoded before the edit.
+            sim.set_state(np.array([[0, 0.5]], dtype="f"), v[:1], worlds=[1])
+            late.step_sequence([late], batch=batch)
+        before = np.asarray(MLXRecording(early).buffers[7])[:, 0, 0]
+        after = np.asarray(MLXRecording(late).buffers[7])[:, 0, 0]
+        assert np.all(before > 0)
+        assert after[0] > 0
+        assert after[1] == 0
+
+
 def test_batch_rejects_tape_reuse_and_finishes_on_early_exit():
     from steel_metal.errors import InvalidArgumentError
 
@@ -515,8 +537,11 @@ def test_grazing_redundant_foot_keeps_neighbouring_world_and_pullback():
             tape.step_sequence([tape], batch=batch)
         for view, expected in zip((sim.joint_q, sim.joint_qd), hard):
             np.testing.assert_array_equal(view.numpy(), expected)
-        diagnostics = tape.contact_solve_diagnostics
+        with warnings.catch_warnings(record=True) as reported:
+            warnings.simplefilter("always", RuntimeWarning)
+            diagnostics = tape.contact_solve_diagnostics
         residual, damped = diagnostics["residual"][0], diagnostics["damped"][0]
+        assert any("damped contact adjoint" in str(w.message) for w in reported) == np.any(damped)
         assert np.isfinite(residual).all() and (residual[0] <= 1e-4 or damped[0])
         assert residual[1] == 0 and not damped[1]
         seed = np.zeros_like(v)

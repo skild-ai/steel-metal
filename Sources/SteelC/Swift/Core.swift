@@ -767,8 +767,17 @@ final class SteelSimulation {
     private var backwardDetector: (
         gap: Float, pipeline: SteelCollisionPipeline, publish: (MTLCommandBuffer) throws -> Void
     )?
+    private var prefetchedCandidates: (step: UInt64, batch: RigidContactMetalBatch)?
+
     func contactCandidates(gap: Float) throws -> ([RigidContactRecord], [Int32], [SteelContactPatchLeaf]) {
         guard let makeBackwardDetector else { throw Self.unsupportedColored("contact candidates") }
+        let prefetched = prefetchedCandidates
+        prefetchedCandidates = nil
+        if let detector = backwardDetector, detector.gap == gap, let prefetched, prefetched.step == substepCount {
+            let pipe = detector.pipeline
+            let contacts = try pipe.producer.readBackwardCandidates(prefetched.batch)
+            return (contacts, pipe.contactBodyOfShape, pipe.patchLeaves)
+        }
         try resident.synchronize()
         if backwardDetector?.gap != gap {
             let pipe = try makeBackwardDetector(gap)
@@ -1152,7 +1161,8 @@ final class SteelSimulation {
         bindings[id] = nil
     }
 
-    func step(_ substeps: Int, wait: Bool = true) throws {
+    func step(_ substeps: Int, wait: Bool = true, prefetchBackwardCandidates: Bool = false) throws {
+        prefetchedCandidates = nil
         if let colored {
             guard wait else { throw Self.unsupportedColored("asynchronous stepping") }
             guard (1...ColoredScenePacker.Capacity.substeps).contains(substeps) else {
@@ -1174,6 +1184,7 @@ final class SteelSimulation {
         guard substeps >= 1 else { throw SteelCError.invalid("substeps must be at least 1") }
         let views = try bound.keys.sorted().map { (try view($0), bound[$0]!) }
         var submitted = false
+        var nextCandidates: RigidContactMetalBatch?
         defer {
             if submitted {
                 time += Double(substeps) * Double(dt)
@@ -1196,7 +1207,16 @@ final class SteelSimulation {
                 }
                 blit.endEncoding()
             },
-            afterStep: { _, _, _ in submitted = true })
+            afterStep: { command, _, _ in
+                if prefetchBackwardCandidates, let detector = self.backwardDetector {
+                    nextCandidates = try detector.pipeline.producer.encodeBackwardCandidates(
+                        into: command, publish: detector.publish)
+                }
+                submitted = true
+            })
+        if let nextCandidates, try resident.lastRunFailures.isEmpty {
+            prefetchedCandidates = (substepCount + UInt64(substeps), nextCandidates)
+        }
     }
 
     /// Convert a uint8 mask (worlds or worlds + 1 entries) to a Bool mask.
@@ -1249,6 +1269,7 @@ final class SteelSimulation {
     }
 
     func invalidateAnchors(in selected: [Int]) {
+        prefetchedCandidates = nil
         var mask = Array(repeating: false, count: worlds)
         for i in selected { mask[i] = true }
         backwardAnchors.invalidate(mask)
@@ -1286,6 +1307,7 @@ final class SteelSimulation {
             controls.contents().assumingMemoryBound(to: Float.self).update(from: base, count: values.count)
         }
         try result.get()
+        prefetchedCandidates = nil
         backwardAnchors.invalidate()
         time = 0
         substepCount = 0
@@ -1303,6 +1325,7 @@ final class SteelSimulation {
         guard body >= -1, body < linksPerWorld, slot >= 0, world.map({ (0..<worlds).contains($0) }) ?? true else {
             throw SteelCError.invalid("invalid body, slot or world for contact material")
         }
+        prefetchedCandidates = nil
         if let colored {
             try colored.solver.updateShapeMaterial(body: body, slot: slot, world: world, friction: friction, restitution: restitution)
         } else {
@@ -1415,6 +1438,7 @@ final class SteelSimulation {
     }
 
     func reset(mask: [Bool], historyOnly: Bool, allWorlds: Bool = false) throws {
+        prefetchedCandidates = nil
         if let colored {
             try colored.reset(mask: mask, dt: dt, historyOnly: historyOnly, allWorlds: allWorlds)
         } else if historyOnly {

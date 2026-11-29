@@ -797,7 +797,7 @@ first_torque_gradient = steps[0]["joint_torque"] + steps[1]["joint_torque"]
 
 The list contains one result per physics substep in forward order. A new recording replaces that tape. Use distinct tapes from the same simulator for contiguous intervals. A reset, restore or unrecorded advance starts a new differentiable segment. A one-step `backward` holds the incoming anchor history fixed. For explicit collision refresh on every physics step, use `tape.step_sequence([t0, t1, ...])`.
 
-For a closed-loop rollout, `sim.backward_batch()` lets the policy read the hard state after every control while the GPU groups independent contact solves across controls. Each physics step needs its own tape. Exiting the context finishes and checks all contact derivatives before NumPy or MLX consumes them.
+For a closed-loop rollout, `sim.backward_batch()` lets the policy read the hard state after every control while the GPU groups independent contact solves across controls. Each physics step needs its own tape. The current hard step also runs the candidate query for the next tape. The reported forward GPU time includes this query when it is appended. Exiting the context finishes and checks all contact derivatives before NumPy or MLX consumes them.
 
 ```python
 tapes = [sim.backward_proxy() for _ in range(horizon)]
@@ -810,7 +810,7 @@ gradients = tapes[0].backward_sequence(tapes, pose_seed, velocity_seed)
 
 `MLXRecording(tape)` borrows the completed Metal buffers. Its `backward` returns five planes in the order pose tangent, velocity, position target, velocity target and applied joint torque. `MLXRecording.backward_sequence(records, pose_seed, velocity_seed)` carries anchor cotangents across actions on the MLX stream. Evaluate dependent MLX arrays before re-recording the underlying tapes.
 
-On a completed tape, `tape.contact_solve_diagnostics` returns two NumPy arrays of shape `(substeps, worlds)`. `residual` is the maximum scaled residual of the smooth contact solve. `damped` identifies the worlds where the bounded solver used a damped implicit derivative at its best iterate. Large damping can substantially change the derivative. Callers that use this signal for sensitivity analysis can filter marked worlds.
+On a completed tape, `tape.contact_solve_diagnostics` returns two NumPy arrays of shape `(substeps, worlds)`. `residual` is the maximum scaled residual of the smooth contact solve. `damped` identifies the worlds where the bounded solver used a damped implicit derivative at its best iterate. Reading diagnostics emits a `RuntimeWarning` when any world is marked because damping can substantially change the derivative.
 
 `MLXRecording.grouped_root(tape)` reads the recorded XYZW rotation of each free root in link order. It returns `(worlds, roots, 4)`, with the root axis omitted when there is one root.
 

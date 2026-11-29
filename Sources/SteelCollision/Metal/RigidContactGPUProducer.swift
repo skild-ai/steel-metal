@@ -1164,29 +1164,44 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
 }
 
 extension RigidContactGPUProducer {
-    /// Publish current solver motion and detect candidates in the same GPU submission.
-    package func backwardCandidates(
+    /// Use during recording to append the query to the forward command.
+    package func encodeBackwardCandidates(
+        into command: MTLCommandBuffer,
         publish: (MTLCommandBuffer) throws -> Void
-    ) throws -> [RigidContactRecord] {
-        try synchronize()
-        guard let command = queue.makeCommandBuffer() else { throw ProducerError.commandBufferUnavailable }
-        command.label = "Steel backward contact candidates"
+    ) throws -> RigidContactMetalBatch {
         try reserveRigidEncoding(into: command)
-        let batch: RigidContactMetalBatch
         do {
             try publish(command)
-            batch = try encodeRigidContacts(into: command)
+            return try encodeRigidContacts(into: command)
         } catch {
             try cancelRigidEncoding(command)
             throw error
         }
-        command.commit()
-        try synchronize()
+    }
+
+    /// Read a query only after its owner has waited for the command.
+    package func readBackwardCandidates(_ batch: RigidContactMetalBatch) throws -> [RigidContactRecord] {
+        guard let command = encodedCommand, batch.header === header else {
+            throw ProducerError.invalidEncoding("missing backward candidate submission")
+        }
         guard command.status == .completed else {
             throw ProducerError.commandFailed(command.error.map { "\($0)" } ?? "unknown")
         }
+        encodedCommand = nil
         try checkCompletedDetection()
         let pairCount = Int(batch.header.contents().assumingMemoryBound(to: UInt32.self).pointee)
         return try batch.storage.hostRecords(pairCount: pairCount)
+    }
+
+    /// The first step of a rollout has no previous forward submission.
+    package func backwardCandidates(
+        publish: (MTLCommandBuffer) throws -> Void
+    ) throws -> [RigidContactRecord] {
+        guard let command = queue.makeCommandBuffer() else { throw ProducerError.commandBufferUnavailable }
+        command.label = "Steel backward contact candidates"
+        let batch = try encodeBackwardCandidates(into: command, publish: publish)
+        command.commit()
+        command.waitUntilCompleted()
+        return try readBackwardCandidates(batch)
     }
 }

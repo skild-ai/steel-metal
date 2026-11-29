@@ -1,6 +1,7 @@
 """One reusable tangent-space VJP for a serial Metal control step."""
 
 import ctypes
+import warnings
 
 import numpy as np
 
@@ -105,13 +106,13 @@ class BackwardProxy:
             _ptr(points), len(links), int(box is not None), _ptr(terrain), band, friction,
         )
         output = int(finite_difference), ctypes.byref(self._handle)
-        if contact_barrier_energy == 1e-5:
+        create = getattr(native.lib, "steel_proxy_create_scene_with_barrier", None)
+        if create is not None:
+            native.check(create(*args, contact_barrier_energy, *output))
+        elif contact_barrier_energy == 1e-5:
             native.check(native.lib.steel_proxy_create_scene(*args, *output))
         else:
-            create = getattr(native.lib, "steel_proxy_create_scene_with_barrier", None)
-            if create is None:
-                raise UnsupportedModelError("custom contact barrier energy requires an updated SteelC library")
-            native.check(create(*args, contact_barrier_energy, *output))
+            raise UnsupportedModelError("custom contact barrier energy requires an updated SteelC library")
         self._support_links = (
             tuple(dict.fromkeys(map(int, links))) if finite_difference else ()
         )
@@ -181,7 +182,15 @@ class BackwardProxy:
         values = np.empty((len(self.substeps), self._sim.worlds), dtype=np.float32)
         for tape, row in zip(self.substeps, values):
             native.check(native.lib.steel_proxy_get_contact_residuals(tape._handle, _ptr(row), row.size))
-        return {"residual": np.abs(values), "damped": np.signbit(values)}
+        damped = np.signbit(values)
+        if np.any(damped):
+            warnings.warn(
+                "Steel used a damped contact adjoint. The marked derivatives can differ "
+                "substantially from the undamped response.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        return {"residual": np.abs(values), "damped": damped}
 
     @property
     def normal_impulses(self):

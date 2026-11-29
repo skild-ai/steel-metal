@@ -119,10 +119,14 @@ public func steelProxyStepSequence(
         }
         var elapsed = 0.0
         func record() throws {
-            for p in sequence {
-                try p.prepare(batch: flags & deferContactSolve != 0)
+            let batched = flags & deferContactSolve != 0
+            for (index, p) in sequence.enumerated() {
+                try p.prepare(batch: batched)
+                let prefetchNext = index + 1 < sequence.count
+                    ? p.band == sequence[index + 1].band
+                    : batched
                 try SteelBackwardProxy.recordSequence([p.tape], dt: p.sim.dt, everySubstep: flags & heldInterval == 0) {
-                    try p.sim.step(1)
+                    try p.sim.step(1, prefetchBackwardCandidates: prefetchNext)
                 }
                 try p.tape.finishContactBlocks(step: p.sim.substepCount)
                 elapsed += p.tape.forwardGPUTime
