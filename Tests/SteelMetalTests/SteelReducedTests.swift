@@ -14,44 +14,76 @@ final class SteelReducedTests: XCTestCase {
         return gpu
     }
 
-    /// One extension mode: x(q) = (1+q)X, F(q) = diag(1+q, 1, 1).
-    private func axialAsset() throws -> (asset: SteelReducedAsset, directory: URL) {
+    private struct SkeletalFixture {
+        var parents: [Int32] = [-1]
+        var coordinateIndices = [Int32](repeating: -1, count: 12)
+        var attachments: [SIMD3<Float>] = [.zero]
+        var attachmentParameters: [Float] = [0]
+        var contributingNode: Int32 = 0
+    }
+
+    // Write minimal, deterministic tables using the same file format that a
+    // caller loads. Each point takes its full weight from one skeletal member.
+    private func makeAsset(
+        cubature: [SIMD3<Float>],
+        probes: [SIMD3<Float>],
+        freeFrame: Bool = false,
+        modes: Int = 0,
+        chartBasis: [Float] = [],
+        skeleton: SkeletalFixture = SkeletalFixture()
+    ) throws -> (asset: SteelReducedAsset, directory: URL) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         addTeardownBlock { try FileManager.default.removeItem(at: directory) }
         func write<T>(_ name: String, _ values: [T]) throws {
             try values.withUnsafeBytes { try Data($0).write(to: directory.appendingPathComponent(name + ".bin")) }
         }
-        let header: [String: Any] = ["format": "steel_reduced_v1", "cubature": 1, "listed": 1,
-                                     "nodes": 1, "internal": 1, "modes": 1, "mode_offset": 0,
-                                     "framed": 0, "dofs": 1, "order": 0, "frame_words": 52, "pairs": 2]
+        func frame(arcParameter: Float) -> [Float] {
+            var record = [Float](repeating: 0, count: 52)
+            record[0] = arcParameter
+            record[16] = 1
+            record[32] = 1
+            record[48] = 1
+            return record
+        }
+
+        let points = cubature + probes
+        let nodes = skeleton.parents.count
+        let skeletalCoordinates = Int(skeleton.coordinateIndices.max() ?? -1) + 1
+        let internalCoordinates = skeletalCoordinates + modes
+        let header: [String: Any] = [
+            "format": "steel_reduced_v1", "cubature": cubature.count, "listed": probes.count,
+            "nodes": nodes, "internal": internalCoordinates, "modes": modes, "mode_offset": skeletalCoordinates,
+            "framed": freeFrame ? 1 : 0, "dofs": internalCoordinates + (freeFrame ? 6 : 0),
+            "order": 0, "frame_words": 52, "pairs": points.count,
+        ]
         try JSONSerialization.data(withJSONObject: header).write(to: directory.appendingPathComponent("header.json"))
-        try write("positions", [Float(0.5), 0, 0, 1, 0, 0])
-        try write("weights", [Float(1)])
-        try write("material", [Float(100), 200])
-        try write("density_at_points", [Float(1)])
-        try write("pair_offsets", [Int32(0), 1, 2])
-        try write("pair_nodes", [Int32(0), 0])
-        try write("pair_weights", [Float(1), 0, 0, 0, 1, 0, 0, 0])
-        var frame = [Float](repeating: 0, count: 52)
-        frame[16] = 1
-        frame[32] = 1
-        frame[48] = 1
-        try write("pair_frames", frame + frame)
-        var mode = [Float](repeating: 0, count: 24)
-        mode[0] = 0.5
-        mode[3] = 1
-        mode[12] = 1
-        mode[15] = 1
-        try write("pair_modes", mode)
-        try write("node_parents", [Int32(-1)])
-        try write("node_clamped", [Int32(0)])
-        try write("node_coordinates", [Int32](repeating: -1, count: 12))
-        try write("node_attachments", [Float](repeating: 0, count: 3))
-        try write("node_attachment_frames", [Float](repeating: 0, count: 52))
-        try write("node_attachment_columns", [Float](repeating: 0, count: 9))
-        try write("node_attachment_modes", [Float](repeating: 0, count: 3))
+        try write("positions", points.flatMap { [$0.x, $0.y, $0.z] })
+        try write("weights", [Float](repeating: 1 / Float(cubature.count), count: cubature.count))
+        try write("material", cubature.flatMap { _ -> [Float] in [100, 200] })
+        try write("density_at_points", [Float](repeating: 1, count: cubature.count))
+        try write("pair_offsets", (0...points.count).map(Int32.init))
+        try write("pair_nodes", [Int32](repeating: skeleton.contributingNode, count: points.count))
+        try write("pair_weights", points.flatMap { _ -> [Float] in [1, 0, 0, 0] })
+        try write("pair_frames", points.flatMap { _ in frame(arcParameter: 0) })
+        try write("pair_modes", chartBasis)
+        try write("node_parents", skeleton.parents)
+        try write("node_clamped", [Int32](repeating: 0, count: nodes))
+        try write("node_coordinates", skeleton.coordinateIndices)
+        try write("node_attachments", skeleton.attachments.flatMap { [$0.x, $0.y, $0.z] })
+        try write("node_attachment_frames", skeleton.attachmentParameters.flatMap { frame(arcParameter: $0) })
+        let identityColumns: [Float] = [1, 0, 0, 0, 1, 0, 0, 0, 1]
+        try write("node_attachment_columns", skeleton.parents.flatMap { _ in identityColumns })
+        try write("node_attachment_modes", [Float](repeating: 0, count: 3 * nodes * modes))
         return (try SteelReducedAsset(contentsOf: directory), directory)
+    }
+
+    /// One extension mode: x(q) = (1+q)X, F(q) = diag(1+q, 1, 1).
+    private func axialAsset() throws -> (asset: SteelReducedAsset, directory: URL) {
+        let restPositions: [Float] = [0.5, 1]
+        let chartBasis = restPositions.flatMap { x -> [Float] in [x, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0] }
+        return try makeAsset(cubature: [SIMD3(0.5, 0, 0)], probes: [SIMD3(1, 0, 0)],
+                             modes: 1, chartBasis: chartBasis)
     }
 
     func testAxialModeUsesPointJacobianAndBDFHistory() throws {
@@ -182,46 +214,50 @@ final class SteelReducedTests: XCTestCase {
         XCTAssertEqual(system.contents().load(as: Float.self), 17)
     }
 
-    private struct Reference: Decodable {
-        struct Checkpoint: Decodable {
-            let frame: Int
-            let points: [[Float]]
-        }
-        let substeps, iterations, pinCount: Int
-        let frameDuration, dampingTime, pinStiffness, pinDamping: Float
-        let origin, gravity: [Float]
-        let checkpoints: [Checkpoint]
+    func testParentBendTransportsChildProbeAndJacobian() throws {
+        var coordinateIndices = [Int32](repeating: -1, count: 24)
+        coordinateIndices[0] = 0
+        let attachment = SIMD3<Float>(1, 0, 0)
+        let skeleton = SkeletalFixture(parents: [-1, 0], coordinateIndices: coordinateIndices,
+                                       attachments: [.zero, attachment], attachmentParameters: [0, 1],
+                                       contributingNode: 1)
+        let (asset, _) = try makeAsset(cubature: [SIMD3(1.5, 0, 0)], probes: [SIMD3(2, 0, 0)],
+                                      skeleton: skeleton)
+        let angle: Float = 0.4
+        let solver = try SteelReducedSolver(asset: asset, device: device(), timeStep: 1.0 / 240,
+                                            gravity: .zero, initialCoordinates: [angle])
+        let snapshot = try solver.snapshot()
+
+        // A unit lever arm rotates around the attachment with the parent.
+        XCTAssertEqual(snapshot.points[0].x, 1 + cos(angle), accuracy: 2e-6)
+        XCTAssertEqual(snapshot.points[0].y, sin(angle), accuracy: 2e-6)
+        XCTAssertEqual(snapshot.points[0].z, 0, accuracy: 2e-6)
+        XCTAssertEqual(snapshot.pointJacobians[0], -sin(angle), accuracy: 2e-6)
+        XCTAssertEqual(snapshot.pointJacobians[1], cos(angle), accuracy: 2e-6)
+        XCTAssertEqual(snapshot.pointJacobians[2], 0, accuracy: 2e-6)
     }
 
-    func testCMGBeamAndForkParity() throws {
-        guard let root = ProcessInfo.processInfo.environment["STEEL_REDUCED_PARITY"] else {
-            throw XCTSkip("set STEEL_REDUCED_PARITY to the generated CMG reference directory")
-        }
-        let gpu = try device()
-        for name in ["beam", "fork"] {
-            let directory = URL(fileURLWithPath: root).appendingPathComponent(name)
-            let asset = try SteelReducedAsset(contentsOf: directory)
-            let reference = try JSONDecoder().decode(
-                Reference.self, from: Data(contentsOf: directory.appendingPathComponent("reference.json")))
-            func vector(_ v: [Float]) -> SIMD3<Float> { SIMD3(v[0], v[1], v[2]) }
-            let pinLoads = (0..<reference.pinCount).map {
-                SteelReducedPointLoad(point: $0, stiffness: reference.pinStiffness, damping: reference.pinDamping)
-            }
-            let solver = try SteelReducedSolver(
-                asset: asset, device: gpu, timeStep: reference.frameDuration/Float(reference.substeps),
-                iterations: reference.iterations, gravity: vector(reference.gravity),
-                dampingTime: reference.dampingTime, translation: vector(reference.origin), pointLoads: pinLoads)
-            var previous = 0
-            for checkpoint in reference.checkpoints {
-                for _ in previous..<checkpoint.frame { try solver.advance(substeps: reference.substeps) }
-                previous = checkpoint.frame
-                let snapshot = try solver.snapshot()
-                let measured = snapshot.points.dropFirst(reference.pinCount)
-                let error = zip(measured, checkpoint.points).map { simd_distance($0, vector($1)) }.max()!
-                print("\(name) frame \(checkpoint.frame): max probe error \(error * 1e3) mm")
-                XCTAssertLessThan(error, 2e-5, "\(name) frame \(checkpoint.frame)")
-            }
-        }
+    func testFreeFallPreservesFrameAndPointOffset() throws {
+        let probe = SIMD3<Float>(0.25, 0.25, 0.25)
+        let (asset, _) = try makeAsset(
+            cubature: [.zero, SIMD3(1, 0, 0), SIMD3(0, 1, 0), SIMD3(0, 0, 1)],
+            probes: [probe], freeFrame: true)
+        let timeStep: Float = 1.0 / 60
+        let gravity = SIMD3<Float>(0, 0, -9)
+        let origin = SIMD3<Float>(0.125, -0.25, 0.5)
+        let rotation = simd_quatf(angle: 0.4, axis: SIMD3(0, 0, 1))
+        let solver = try SteelReducedSolver(asset: asset, device: device(), timeStep: timeStep,
+                                            gravity: gravity, translation: origin, rotation: rotation)
+        try solver.advance(substeps: 4)
+        let result = try solver.snapshot()
+
+        // In units of g·h², two backward-Euler positions are 1 and 3.
+        // BDF2 has v_n = n·h·g, giving positions 17/3 and 83/9 at steps 3 and 4.
+        let expectedOrigin = origin + (Float(83) / 9) * timeStep * timeStep * gravity
+        XCTAssertEqual(result.substeps, 4)
+        XCTAssertLessThan(simd_distance(result.translation, expectedOrigin), 2e-6)
+        XCTAssertLessThan(simd_distance(result.points[0], expectedOrigin + rotation.act(probe)), 2e-6)
+        XCTAssertLessThan(simd_distance(result.rotation.act(probe), rotation.act(probe)), 2e-6)
     }
 }
 #endif

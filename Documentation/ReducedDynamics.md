@@ -24,7 +24,7 @@ Python, scene and viewer bindings belong to later changes.
 Pass a CMG checkout with a built compiler as the first argument to
 `Tools/reduced/export_cmg_asset.py`. The tool builds against that checkout's
 pack reader and header. The exporter accepts compiled skeletal assets and
-`cmg_modal_pack_v1` assets. The parity fixtures use CMG revision `6add693f`. Use `--points` with a JSON array of rest-space coordinates to
+`cmg_modal_pack_v1` assets. Use `--points` with a JSON array of rest-space coordinates to
 export probes, and `--framed` to retain the six free-frame coordinates. All exported
 table files are little-endian 32-bit words. The resulting directory is self-contained.
 
@@ -50,16 +50,9 @@ coordinate updates stay on the GPU. `snapshot()` waits on an explicit queued cop
 Probe Jacobians are laid out as three rows per point, with one column per reduced
 coordinate. A free frame appends three rotation and three translation columns.
 
-## Compare with CMG
+## Tests
 
-Run the focused tests with `swift test --filter SteelReducedTests`. To include the
-beam and three-member fork trajectories, use the compiled CMG assets and run:
-
-```sh
-python Tools/reduced/prepare_cmg_parity.py "$CMG_ROOT" "$COMPILED_BEAM" "$COMPILED_FORK" "$PARITY_DIR"
-STEEL_REDUCED_PARITY="$PARITY_DIR" swift test --filter SteelReducedTests
-```
-
-The reference generator uses the same material and support points on both sides.
-The comparisons use four substeps per 60 Hz frame and three nonlinear iterations per
-substep. They check three probe positions at frames 0, 1, 10, 35 and 90.
+Run `swift test --filter SteelReducedTests` on a compatible Metal device. The tests
+build their own assets and check analytical axial motion, skeletal attachment
+transport and free fall. They also exercise rotation repair and failed-substep
+rollback.
