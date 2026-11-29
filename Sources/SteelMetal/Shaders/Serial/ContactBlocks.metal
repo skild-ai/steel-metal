@@ -24,6 +24,168 @@ inline float3 block_rotate(float4 q, float3 x) {
 inline float3 block_point(int body, float3 x, device const Pose* poses) {
     return body < 0 ? x : poses[body].p.xyz + block_rotate(poses[body].q, x);
 }
+struct BlockContactRecord {
+    int4 key;
+    float4 a, b, normal;
+};
+struct BlockAnchor {
+    float4 localA, localB, normal;
+    int4 key;
+    ulong generation;
+    int ordinal;
+    uint retained;
+};
+struct BlockPackLayout {
+    uint points, shapes, pairs, stride;
+    float energy, gain, materialAnchor, friction;
+    ulong generation;
+};
+inline bool block_key_less(int4 a, int4 b) {
+    return a.x != b.x ? a.x < b.x : a.y != b.y ? a.y < b.y : a.w < b.w;
+}
+inline float3 block_local(int body, float3 x, device const Pose* poses) {
+    if (body < 0)
+        return x;
+    Pose p = poses[body];
+    return block_rotate(float4(-p.q.xyz, p.q.w), x - p.p.xyz);
+}
+
+// Each lane writes one compact world in stable shape/feature order. For the
+// bounded scenes on this path it is cheaper to scan pair IDs than to read the
+// stream back or create a device-wide sort and prefix sum.
+kernel void block_pack_sites(constant Config& c [[buffer(0)]],
+                             device const uint* header [[buffer(1)]],
+                             device const int* pairWorld [[buffer(2)]],
+                             device const uint* pairCounts [[buffer(3)]],
+                             device const BlockContactRecord* records [[buffer(4)]],
+                             device const uint2* shapes [[buffer(5)]],
+                             device const Pose* poses [[buffer(6)]],
+                             device const BlockAnchor* previous [[buffer(7)]],
+                             device BlockSite* sites [[buffer(8)]],
+                             device BlockAnchor* fresh [[buffer(9)]],
+                             device BlockAnchor* lineage [[buffer(10)]],
+                             device uint* invalid [[buffer(11)]],
+                             constant BlockPackLayout& l [[buffer(12)]],
+                             uint w [[thread_position_in_grid]]) {
+    if (w >= c.worlds)
+        return;
+    sites += w * l.points;
+    fresh += w * l.points;
+    previous += w * l.points;
+    lineage += w * l.points;
+    uint n = 0;
+    uint bad = uint(header[0] != header[1] || header[2] != 0 || header[0] > l.pairs);
+    for (uint p = 0; !bad && p < header[0]; ++p) {
+        if (pairWorld[p] != int(w))
+            continue;
+        uint count = pairCounts[p];
+        if (count > l.stride || n + count > l.points) {
+            bad = 1;
+            break;
+        }
+        for (uint k = 0; k < count; ++k) {
+            BlockContactRecord r = records[p * l.stride + k];
+            float norm = dot(r.normal.xyz, r.normal.xyz);
+            if (r.key.z != int(w) || any(r.key.xy < -1) || any(r.key.xy >= int(l.shapes))
+                || !all(isfinite(r.a)) || !all(isfinite(r.b)) || !all(isfinite(r.normal))
+                || r.normal.w < 0 || abs(norm - 1) >= .001f) {
+                bad = 1;
+                continue;
+            }
+            int2 bodies = int2(-1);
+            float2 radii = 0;
+            for (uint j = 0; j < 2; ++j) {
+                if (r.key[j] < 0)
+                    continue;
+                uint2 shape = shapes[r.key[j]];
+                bodies[j] = as_type<int>(shape.x);
+                radii[j] = as_type<float>(shape.y);
+            }
+            if (any(bodies < -1) || any(bodies >= int(c.bodies))) {
+                bad = 1;
+                continue;
+            }
+            BlockSite site = {};
+            site.key = r.key;
+            site.ids = int4(bodies, 0, 1);
+            site.a = r.a;
+            site.b = r.b;
+            site.normal = float4(-r.normal.xyz, l.friction * r.normal.w);
+            site.radii.xy = radii;
+            uint index = n++;
+            while (index > 0 && block_key_less(site.key, sites[index - 1].key)) {
+                sites[index] = sites[index - 1];
+                --index;
+            }
+            sites[index] = site;
+        }
+    }
+    invalid[w] = bad;
+    if (bad)
+        n = 0;
+    uint end = 0;
+    float energy = 0;
+    for (uint p = 0; p < n; ++p) {
+        device BlockSite& s = sites[p];
+        if (p == end) {
+            for (++end; end < n && all(sites[end].key.xy == s.key.xy); ++end) {}
+            energy = l.energy / float(end - p);
+        }
+        int a = s.ids.x < 0 ? -1 : int(w * c.bodies) + s.ids.x;
+        int b = s.ids.y < 0 ? -1 : int(w * c.bodies) + s.ids.y;
+        float3 normal = s.normal.xyz;
+        float3 mid = .5f * (block_point(a, s.a.xyz, poses) + block_point(b, s.b.xyz, poses)
+                           + (s.b.w - s.a.w) * normal);
+        BlockAnchor current = {float4(block_local(a, mid, poses), 0), float4(block_local(b, mid, poses), 0),
+                               float4(normal, 0), s.key, l.generation, int(w * l.points + p), 1};
+        BlockAnchor anchor = {};
+        for (uint j = 0; j < l.points; ++j) {
+            BlockAnchor candidate = previous[j];
+            if (candidate.retained && all(candidate.key == s.key))
+                anchor = candidate;
+        }
+        if (dot(anchor.normal.xyz, normal) <= .9f)
+            anchor = BlockAnchor{};
+        fresh[p] = current;
+        lineage[p] = anchor;
+        if (!anchor.retained)
+            anchor = current;
+        s.anchorA = anchor.localA;
+        s.anchorB = anchor.localB;
+        s.ids.z = int(lineage[p].retained);
+        s.settings = float4(energy, l.gain, l.materialAnchor, 0);
+    }
+    for (uint p = n; p < l.points; ++p) {
+        sites[p] = BlockSite{};
+        fresh[p] = BlockAnchor{};
+        lineage[p] = BlockAnchor{};
+    }
+}
+
+kernel void block_retain_anchors(constant Config& c [[buffer(0)]],
+                                  device const int* status [[buffer(1)]],
+                                  device const BlockAnchor* fresh [[buffer(2)]],
+                                  device BlockAnchor* lineage [[buffer(3)]],
+                                  device BlockAnchor* anchors [[buffer(4)]],
+                                  constant BlockLayout& l [[buffer(5)]],
+                                  uint id [[thread_position_in_grid]]) {
+    if (id >= c.worlds * l.points)
+        return;
+    int state = status[id];
+    BlockAnchor old = state & 1 ? lineage[id] : BlockAnchor{};
+    lineage[id] = old;
+    BlockAnchor next = {};
+    if (state & 2) {
+        next = old.retained ? old : fresh[id];
+        if ((state & 1) && !old.retained) {
+            // The hard friction patch was born before this recording.
+            next.generation = 0;
+            next.ordinal = 0;
+        }
+    }
+    anchors[id] = next;
+}
+
 inline float3 block_axis(float3 normal, int axis) {
     float3 t = normalize(cross(abs(normal.z) < .9f ? float3(0, 0, 1) : float3(1, 0, 0), normal));
     return axis == 0 ? normal : (axis == 1 ? t : cross(normal, t));
@@ -844,7 +1006,7 @@ kernel void block_support_modes(constant Config& c [[buffer(0)]],
                                 device float* output [[buffer(4)]],
                                 constant BlockLayout& l [[buffer(5)]],
                                 uint id [[thread_position_in_grid]]) {
-    uint w = id / 8, axis = id % 4, side = id % 8 / 4;
+    uint w = id / 12, axis = id % 6, side = id % 12 / 6;
     if (w >= c.worlds)
         return;
     int body = probes[side == 0 ? 0 : c.probes - 1].body;
@@ -855,7 +1017,7 @@ kernel void block_support_modes(constant Config& c [[buffer(0)]],
         float sign = float(s.ids.x == body) - float(s.ids.y == body);
         float3 dir = block_axis(s.normal.xyz, k % 3);
         device const float2* row = header + 1 + k * (N + 1);
-        float bias = axis == 0 ? (k % 3 == 0 ? -row[N].x : s.settings.y) * dir.z : dir[axis - 1];
+        float bias = axis < 3 ? (k % 3 == 0 ? -row[N].x : s.settings.y) * dir[axis] : dir[axis - 3];
         for (int d = 0; d < N; d++)
             v[d] -= sign * bias * row[d].y;
     }

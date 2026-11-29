@@ -821,7 +821,7 @@ class Sim:
         box=None,
         band=0.04,
         friction=0.8,
-        contact_barrier_energy=1e-5,
+        contact_barrier_energy=None,
         finite_difference=False,
     ):
         """Record the serial articulated and coupled Coulomb contact pullback.
@@ -829,7 +829,7 @@ class Sim:
         Scene geometry supplies the contact witnesses. Optional (link, point,
         radius) probes expose impulse losses and the two-support finite-difference
         correction. Witness storage is allocated on demand.
-        contact_barrier_energy is the positive energy in joules per shape pair.
+        contact_barrier_energy is the positive energy in joules per shape pair (default 10 µJ).
         finite_difference=True prepares the columns used by ContactProbeBatch.
         """
         from .backward_proxy import BackwardProxy

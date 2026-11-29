@@ -204,12 +204,23 @@ class MLXRecording:
         )
 
     @staticmethod
-    def support_modes(tape):
-        """Borrow the analytic contact-only velocity columns, in left/right gap, vx, vy, vz order."""
-        return mx.from_dlpack(
-            _RecordedBuffer(tape, ProxyBuffer.SUPPORT_MODES, (tape._sim.worlds, 8, tape._sim.dofs_per_world)),
+    def support_modes(tape, gap_directions=None):
+        """Return analytic velocity columns in per-support gap, vx, vy, vz order."""
+        w, n = tape._sim.worlds, tape._sim.dofs_per_world
+        has_xyz = hasattr(_native.lib, "steel_fd_configure_directions")
+        columns = mx.from_dlpack(
+            _RecordedBuffer(tape, ProxyBuffer.SUPPORT_MODES, (w, 12 if has_xyz else 8, n)),
             copy=False,
         )
+        if not has_xyz:
+            if gap_directions is not None:
+                raise UnsupportedModelError("directional support modes require an updated SteelC library")
+            return columns
+        modes = columns.reshape(w, 2, 6, n)
+        gap = modes[:, :, 2:3] if gap_directions is None else mx.sum(
+            modes[:, :, :3] * gap_directions[None, :, :, None], axis=2, keepdims=True
+        )
+        return mx.concatenate((gap, modes[:, :, 3:]), axis=2).reshape(w, 8, n)
 
     def backward(
         self,
@@ -307,13 +318,21 @@ def recorded_vjp(
     if support_fd and (
         p < 2
         or p % 2
-        or buffers[-1].shape != (w, 8, n)
+        or buffers[-1].shape not in ((w, 8, n), (w, 12, n))
         or buffers[-1].dtype != mx.float32
     ):
         raise ValueError(
-            "expected two equally sampled supports and eight float32 contact columns"
+            "expected two equally sampled supports with four or six float32 contact columns each"
         )
-    arguments.extend(device_array(a) for a in buffers[4:])
+    arguments.extend(device_array(a) for a in buffers[4:9])
+    if support_fd:
+        difference = buffers[-1]
+        if difference.shape == (w, 8, n):
+            # Four-column callers supply a vertical gap derivative.
+            modes = difference.reshape(w, 2, 4, n)
+            zeros = mx.zeros((w, 2, 2, n), dtype=mx.float32)
+            difference = mx.concatenate((zeros, modes), axis=2).reshape(w, 12, n)
+        arguments.append(device_array(difference))
     compiled = kernel(n, support_fd)
     return compiled(
         inputs=arguments,

@@ -797,7 +797,7 @@ first_torque_gradient = steps[0]["joint_torque"] + steps[1]["joint_torque"]
 
 The list contains one result per physics substep in forward order. A new recording replaces that tape. Use distinct tapes from the same simulator for contiguous intervals. A reset, restore or unrecorded advance starts a new differentiable segment. A one-step `backward` holds the incoming anchor history fixed. For explicit collision refresh on every physics step, use `tape.step_sequence([t0, t1, ...])`.
 
-For a closed-loop rollout, `sim.backward_batch()` lets the policy read the hard state after every control while the GPU groups independent contact solves across controls. Each physics step needs its own tape. The current hard step also runs the candidate query for the next tape. The reported forward GPU time includes this query when it is appended. Exiting the context finishes and checks all contact derivatives before NumPy or MLX consumes them.
+For a closed-loop rollout, `sim.backward_batch()` lets the policy read the hard state after every control while the GPU groups independent contact solves across controls. Each physics step needs its own tape. For scenes with bounded contact storage, each hard step also runs its own candidate query, packs contact sites and updates anchor history on the GPU. Larger scenes use exact-sized host packing and can prefetch the next query into the current step. The reported forward GPU time includes any candidate query encoded in that step. A supplied sequence of tapes with up to two candidate bands can share one hard-step submission on the bounded path. Exiting the context finishes and checks all contact derivatives before NumPy or MLX consumes them.
 
 ```python
 tapes = [sim.backward_proxy() for _ in range(horizon)]
@@ -810,7 +810,7 @@ gradients = tapes[0].backward_sequence(tapes, pose_seed, velocity_seed)
 
 `MLXRecording(tape)` borrows the completed Metal buffers. Its `backward` returns five planes in the order pose tangent, velocity, position target, velocity target and applied joint torque. `MLXRecording.backward_sequence(records, pose_seed, velocity_seed)` carries anchor cotangents across actions on the MLX stream. Evaluate dependent MLX arrays before re-recording the underlying tapes.
 
-On a completed tape, `tape.contact_solve_diagnostics` returns two NumPy arrays of shape `(substeps, worlds)`. `residual` is the maximum scaled residual of the smooth contact solve. `damped` identifies the worlds where the bounded solver used a damped implicit derivative at its best iterate. Reading diagnostics emits a `RuntimeWarning` when any world is marked because damping can substantially change the derivative.
+On a completed tape, `tape.contact_solve_diagnostics` returns two NumPy arrays of shape `(substeps, worlds)`. `residual` is the maximum scaled residual of the smooth contact solve. `damped` identifies the worlds where the bounded solver used a damped implicit derivative at its best iterate. The native solver logs the first damped adjoint for the simulator. Reading diagnostics also emits a `RuntimeWarning` when any world is marked because damping can substantially change the derivative.
 
 `MLXRecording.grouped_root(tape)` reads the recorded XYZW rotation of each free root in link order. It returns `(worlds, roots, 4)`, with the root axis omitted when there is one root.
 
@@ -818,7 +818,7 @@ Optional probes `(link, local_center_xyz, radius_m)` supply normal and vector im
 
 ### Finite differences for support contacts
 
-The MLX pullback can replace the analytic response to a support's vertical gap and incident world-space velocity with signed differences of the hard solver. Use a separate serial scratch simulator. Its nominal lanes and all signed lanes need the same initial states, controls, per-world model parameters, solver settings and contact history as the differentiated worlds. Keep the two simulators in step. Each scratch substep copies the nominal solver history, shares its free-motion factors, rebuilds collision candidates and solves all coupled rows for each perturbation.
+The MLX pullback can replace the analytic response to translation along a support's world-space gap direction and incident world-space velocity with signed differences of the hard solver. Use a separate serial scratch simulator. Its nominal lanes and all signed lanes need the same initial states, controls, per-world model parameters, solver settings and contact history as the differentiated worlds. Keep the two simulators in step. Each scratch substep copies the nominal solver history, shares its free-motion factors, rebuilds collision candidates and solves all coupled rows for each perturbation.
 
 For two supports, list all sites on the first link followed by an equal number on the second. This example uses one sphere on each link. `model` is a supported robot with links named `left` and `right`; `q`, `qd` and `targets` are NumPy batches. `pose_seed` and `velocity_seed` are float32 MLX arrays in the tape's tangent coordinates.
 
@@ -852,7 +852,7 @@ with sm.Sim(model, worlds, **settings) as sim, sm.Sim(
 
 For a held control, use `scratch.step(1)` and read the columns after each physics substep. Set `sim.set_contact_refresh_substeps(1)` on the nominal simulator when advancing it across multiple substeps in one call.
 
-The scratch implementation supports one moving articulation of up to 64 DOFs with stationary terrain, one or two probed links, and external collision detection each substep. One support uses eight signed lanes plus one nominal lane. Two use sixteen plus one nominal lane. The integrated MLX replacement currently uses two equally sampled supports on a horizontal plane. The default half-widths are 0.1 mm and 0.02 m/s. At a contact switch the answer is a secant across that interval and depends on the widths.
+The scratch implementation supports one moving articulation of up to 64 DOFs with stationary terrain, one or two probed links, and external collision detection each substep. One support uses eight signed lanes plus one nominal lane. Two use sixteen plus one nominal lane. The integrated MLX replacement uses two equally sampled supports. The gap direction defaults to +z on each support. Pass `gap_directions` with one world-space vector per support for walls, ramps or supports with different orientations. The default half-widths are 0.1 mm and 0.02 m/s. At a contact switch the answer is a secant across that interval and depends on the widths.
 
 For a held control, allocate one tape per physics substep on the same simulator.
 `tapes[0].step_sequence(tapes, target_pos=target)` records those steps with

@@ -3,6 +3,7 @@
 import ctypes
 
 import mlx.core as mx
+import numpy as np
 
 from . import _native
 from .errors import UnsupportedModelError
@@ -24,9 +25,10 @@ class ContactProbeBatch:
     The scratch simulator has (1 + 8 * len(supports)) * base worlds in lane-major
     order. Replicate nominal initial states and controls across the lanes. Steel
     copies nominal history into each lane before solving every physics substep.
+    Each gap direction is a world-space vector, defaulting to +z for each support.
     """
 
-    def __init__(self, sim, base, supports, *, gap=0.0001, speed=0.02):
+    def __init__(self, sim, base, supports, *, gap=0.0001, speed=0.02, gap_directions=None):
         if not hasattr(_native.lib, "steel_fd_configure"):
             raise UnsupportedModelError(
                 "contact differences require a probe-enabled SteelC build"
@@ -43,16 +45,23 @@ class ContactProbeBatch:
         self.supports = tuple(feet)
         self.base = base
         self.sim = sim
-        _native.check(
-            _native.lib.steel_fd_configure(
-                sim._handle,
-                base,
-                feet[0],
-                feet[1] if len(feet) == 2 else -1,
-                gap,
-                speed,
-            )
-        )
+        args = (sim._handle, base, feet[0], feet[1] if len(feet) == 2 else -1, gap, speed)
+        self.gap_directions = None
+        if gap_directions is None:
+            _native.check(_native.lib.steel_fd_configure(*args))
+        else:
+            configure = getattr(_native.lib, "steel_fd_configure_directions", None)
+            if configure is None:
+                raise UnsupportedModelError("custom gap directions require an updated SteelC library")
+            axes = np.asarray(gap_directions, dtype=np.float32)
+            if axes.shape != (len(feet), 3) or not np.isfinite(axes).all():
+                raise ValueError("expected one finite xyz gap direction per support")
+            norm = np.linalg.norm(axes.astype(np.float64), axis=1, keepdims=True)
+            if np.any(norm == 0):
+                raise ValueError("gap directions must be nonzero")
+            axes = np.ascontiguousarray(axes / norm, dtype=np.float32)
+            _native.check(configure(*args, axes.ctypes.data_as(ctypes.POINTER(ctypes.c_float))))
+            self.gap_directions = mx.array(axes)
         self.velocity = mx.from_dlpack(_SolvedVelocity(sim), copy=False)
         self.widths = mx.array([gap, speed, speed, speed] * len(feet))[:, None, None]
 
@@ -89,4 +98,10 @@ class ContactProbeBatch:
             )
         from .proxy_mlx import MLXRecording
 
-        return self.columns(subtract=MLXRecording.support_modes(tape))
+        difference = self.columns(subtract=MLXRecording.support_modes(tape, self.gap_directions))
+        if self.gap_directions is None:
+            return difference
+        w, _, n = difference.shape
+        per_support = difference.reshape(w, 2, 4, n)
+        gap = per_support[:, :, :1] * self.gap_directions[None, :, :, None]
+        return mx.concatenate((gap, per_support[:, :, 1:]), axis=2).reshape(w, 12, n)

@@ -764,34 +764,52 @@ final class SteelSimulation {
             shapes: Set(collider.leaves), worlds: key.world.map { Set([$0]) },
             friction: value, restitution: nil)
     }
-    private var backwardDetector: (
-        gap: Float, pipeline: SteelCollisionPipeline, publish: (MTLCommandBuffer) throws -> Void
-    )?
-    private var prefetchedCandidates: (step: UInt64, batch: RigidContactMetalBatch)?
+    struct BackwardContactDetector {
+        let gap: Float
+        let pipeline: SteelCollisionPipeline
+        let publish: (MTLCommandBuffer) throws -> Void
+        let deviceTape: (points: Int, geometry: SteelDeviceContactGeometry)?
+    }
 
-    func contactCandidates(gap: Float) throws -> ([RigidContactRecord], [Int32], [SteelContactPatchLeaf]) {
+    private var backwardDetectors: [BackwardContactDetector] = []
+    private var prefetchedCandidates: (step: UInt64, gap: Float, batch: RigidContactMetalBatch)?
+
+    func backwardContactDetector(gap: Float) throws -> BackwardContactDetector {
+        if let index = backwardDetectors.firstIndex(where: { $0.gap == gap }) {
+            let detector = backwardDetectors.remove(at: index)
+            backwardDetectors.append(detector)
+            return detector
+        }
         guard let makeBackwardDetector else { throw Self.unsupportedColored("contact candidates") }
+        let pipe = try makeBackwardDetector(gap)
+        // Global material changes precede later per-world overrides.
+        for (key, mu) in backwardFrictions where key.world == nil { try applyFriction(key, mu, to: pipe) }
+        for (key, mu) in backwardFrictions where key.world != nil { try applyFriction(key, mu, to: pipe) }
+        let publish = try resident.makeBackwardMotionPublisher(
+            target: pipe.producer.prepareRigidMotionTarget(),
+            bodyTargets: pipe.bodyTargets, worldOrigins: pipe.origins)
+        // Bound the allocated tape, including its dense contact-system workspace.
+        // Larger scenes keep the exact-sized host path.
+        let limit = min(64, 4096 / worlds)
+        let deviceTape = try pipe.producer.backwardWitnessCapacity(upTo: limit).map { points in
+            (points, try SteelDeviceContactGeometry(
+                device: device, bodies: pipe.contactBodyOfShape, leaves: pipe.patchLeaves))
+        }
+        let detector = BackwardContactDetector(gap: gap, pipeline: pipe, publish: publish, deviceTape: deviceTape)
+        if backwardDetectors.count == 2 { backwardDetectors.removeFirst() }
+        backwardDetectors.append(detector)
+        return detector
+    }
+
+    func contactCandidates(_ detector: BackwardContactDetector) throws -> [RigidContactRecord] {
         let prefetched = prefetchedCandidates
         prefetchedCandidates = nil
-        if let detector = backwardDetector, detector.gap == gap, let prefetched, prefetched.step == substepCount {
-            let pipe = detector.pipeline
-            let contacts = try pipe.producer.readBackwardCandidates(prefetched.batch)
-            return (contacts, pipe.contactBodyOfShape, pipe.patchLeaves)
+        let producer = detector.pipeline.producer
+        if let prefetched, prefetched.step == substepCount, prefetched.gap == detector.gap {
+            return try producer.readBackwardCandidates(prefetched.batch)
         }
         try resident.synchronize()
-        if backwardDetector?.gap != gap {
-            let pipe = try makeBackwardDetector(gap)
-            // Global material changes precede any later per-world overrides.
-            for (key, mu) in backwardFrictions where key.world == nil { try applyFriction(key, mu, to: pipe) }
-            for (key, mu) in backwardFrictions where key.world != nil { try applyFriction(key, mu, to: pipe) }
-            let publish = try resident.makeBackwardMotionPublisher(
-                target: pipe.producer.prepareRigidMotionTarget(),
-                bodyTargets: pipe.bodyTargets, worldOrigins: pipe.origins)
-            backwardDetector = (gap, pipe, publish)
-        }
-        let (_, pipe, publish) = backwardDetector!
-        let contacts = try pipe.producer.backwardCandidates(publish: publish)
-        return (contacts, pipe.contactBodyOfShape, pipe.patchLeaves)
+        return try producer.backwardCandidates(publish: detector.publish)
     }
     let deterministic: SteelDeterminism
     let articulatedResponse: SteelArticulatedContactResponse
@@ -1161,7 +1179,11 @@ final class SteelSimulation {
         bindings[id] = nil
     }
 
-    func step(_ substeps: Int, wait: Bool = true, prefetchBackwardCandidates: Bool = false) throws {
+    func step(
+        _ substeps: Int, wait: Bool = true,
+        recordContacts: [(BackwardContactDetector, SteelBackwardProxy)] = [],
+        prefetchBackwardCandidates: BackwardContactDetector? = nil
+    ) throws {
         prefetchedCandidates = nil
         if let colored {
             guard wait else { throw Self.unsupportedColored("asynchronous stepping") }
@@ -1184,38 +1206,67 @@ final class SteelSimulation {
         guard substeps >= 1 else { throw SteelCError.invalid("substeps must be at least 1") }
         let views = try bound.keys.sorted().map { (try view($0), bound[$0]!) }
         var submitted = false
-        var nextCandidates: RigidContactMetalBatch?
+        var captured: [ObjectIdentifier: (BackwardContactDetector, MTLCommandBuffer, RigidContactMetalBatch)] = [:]
+        var prefetch: (MTLCommandBuffer, RigidContactMetalBatch)?
         defer {
             if submitted {
                 time += Double(substeps) * Double(dt)
                 substepCount += UInt64(substeps)
             }
         }
-        try resident.run(
-            steps: substeps, dt: dt, afterStepInterval: substeps, waitUntilCompleted: wait,
-            beforeStep: { command, _, index in
-                guard index == 0, !views.isEmpty else { return }
-                guard let blit = command.makeBlitCommandEncoder() else {
-                    throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot create a blit encoder")
-                }
-                for (target, source) in views {
-                    let bytes = target.shape.reduce(4, *)
-                    guard bytes > 0 else { continue }
-                    blit.copy(
-                        from: source.buffer, sourceOffset: source.offset, to: target.buffer,
-                        destinationOffset: target.offset, size: bytes)
-                }
-                blit.endEncoding()
-            },
-            afterStep: { command, _, _ in
-                if prefetchBackwardCandidates, let detector = self.backwardDetector {
-                    nextCandidates = try detector.pipeline.producer.encodeBackwardCandidates(
-                        into: command, publish: detector.publish)
-                }
-                submitted = true
-            })
-        if let nextCandidates, try resident.lastRunFailures.isEmpty {
-            prefetchedCandidates = (substepCount + UInt64(substeps), nextCandidates)
+        do {
+            try resident.run(
+                steps: substeps, dt: dt, afterStepInterval: substeps, waitUntilCompleted: wait,
+                beforeStep: { command, _, index in
+                    if index == 0 && !views.isEmpty {
+                        guard let blit = command.makeBlitCommandEncoder() else {
+                            throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot create a blit encoder")
+                        }
+                        for (target, source) in views {
+                            let bytes = target.shape.reduce(4, *)
+                            guard bytes > 0 else { continue }
+                            blit.copy(
+                                from: source.buffer, sourceOffset: source.offset, to: target.buffer,
+                                destinationOffset: target.offset, size: bytes)
+                        }
+                        blit.endEncoding()
+                    }
+                    if recordContacts.indices.contains(index) {
+                        let (detector, tape) = recordContacts[index]
+                        let producer = detector.pipeline.producer
+                        let batch = try producer.encodeBackwardCandidates(into: command, publish: detector.publish)
+                        captured[ObjectIdentifier(producer)] = (detector, command, batch)
+                        guard let geometry = detector.deviceTape?.geometry else {
+                            throw SteelCError.invalid("missing device contact geometry")
+                        }
+                        try tape.encodeDeviceContactBlocks(into: command, candidates: batch, geometry: geometry)
+                    }
+                },
+                afterStep: { command, _, _ in
+                    if let detector = prefetchBackwardCandidates {
+                        let batch = try detector.pipeline.producer.encodeBackwardCandidates(
+                            into: command, publish: detector.publish)
+                        prefetch = (command, batch)
+                    }
+                    submitted = true
+                })
+            for (detector, _, batch) in captured.values {
+                try detector.pipeline.producer.finishBackwardCandidates(batch)
+            }
+            if let (_, batch) = prefetch, let detector = prefetchBackwardCandidates,
+                try resident.lastRunFailures.isEmpty
+            {
+                prefetchedCandidates = (substepCount + UInt64(substeps), detector.gap, batch)
+            }
+        } catch {
+            for (detector, command, _) in captured.values where command.status == .notEnqueued {
+                try? detector.pipeline.producer.cancelRigidEncoding(command)
+            }
+            if let (command, _) = prefetch, command.status == .notEnqueued, let detector = prefetchBackwardCandidates {
+                try detector.pipeline.producer.cancelRigidEncoding(command)
+            }
+            if !recordContacts.isEmpty { backwardAnchors.invalidate() }
+            throw error
         }
     }
 
@@ -1336,7 +1387,7 @@ final class SteelSimulation {
                     backwardFrictions = backwardFrictions.filter { $0.key.body != body || $0.key.slot != slot }
                 }
                 backwardFrictions[key] = friction
-                if let pipe = backwardDetector?.pipeline { try applyFriction(key, friction, to: pipe) }
+                for detector in backwardDetectors { try applyFriction(key, friction, to: detector.pipeline) }
             }
             invalidateAnchors(in: world.map { [$0] } ?? Array(0..<worlds))
         }

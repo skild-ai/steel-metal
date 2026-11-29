@@ -8,11 +8,16 @@ private final class ProxyHandle {
     let sim: SteelSimulation
     let tape: SteelBackwardProxy
     let band: Float
-    func prepare(batch: Bool = false) throws {
-        let (candidates, bodies, leaves) = try sim.contactCandidates(gap: band)
-        try tape.prepareContactBlocks(
-            candidates, shapeBodies: bodies, shapes: leaves, history: sim.backwardAnchors,
-            step: sim.substepCount, dt: sim.dt, batch: batch)
+    func prepare(_ detector: SteelSimulation.BackwardContactDetector, step: UInt64, batch: Bool = false) throws {
+        if let device = detector.deviceTape {
+            try tape.prepareDeviceContactBlocks(
+                points: device.points, history: sim.backwardAnchors, step: step, dt: sim.dt, batch: batch)
+        } else {
+            let candidates = try sim.contactCandidates(detector)
+            try tape.prepareContactBlocks(
+                candidates, shapeBodies: detector.pipeline.contactBodyOfShape, shapes: detector.pipeline.patchLeaves,
+                history: sim.backwardAnchors, step: step, dt: sim.dt, batch: batch)
+        }
     }
     let queue: MTLCommandQueue
     let seeds, impulseSeeds, result: MTLBuffer
@@ -92,8 +97,11 @@ public func steelProxyStep(
         guard substeps == 1 else {
             throw SteelCError.invalid("a native tape records one physics substep; use a sequence for held controls")
         }
-        try p.prepare()
-        try p.tape.record(substeps: Int(substeps), dt: p.sim.dt) { try p.sim.step(Int(substeps)) }
+        let detector = try p.sim.backwardContactDetector(gap: p.band)
+        try p.prepare(detector, step: p.sim.substepCount)
+        try p.tape.record(substeps: Int(substeps), dt: p.sim.dt, blockingStep: true) {
+            try p.sim.step(Int(substeps), recordContacts: detector.deviceTape == nil ? [] : [(detector, p.tape)])
+        }
         try p.tape.finishContactBlocks(step: p.sim.substepCount)
         gpuSeconds?.pointee = p.tape.forwardGPUTime
     }
@@ -120,13 +128,48 @@ public func steelProxyStepSequence(
         var elapsed = 0.0
         func record() throws {
             let batched = flags & deferContactSolve != 0
+            let refresh = flags & heldInterval == 0
+            // Cache at most the two detector variants that can be held by one command.
+            if sequence.count > 1, Set(sequence.map(\.band)).count <= 2 {
+                let detectors = try sequence.map { try first.sim.backwardContactDetector(gap: $0.band) }
+                if detectors.allSatisfy({ $0.deviceTape != nil }) {
+                    let start = first.sim.substepCount
+                    var tapes: [SteelBackwardProxy] = []
+                    do {
+                        for (i, (p, detector)) in zip(sequence, detectors).enumerated() {
+                            let step = start + UInt64(i)
+                            try p.prepare(detector, step: step, batch: batched)
+                            tapes.append(p.tape)
+                            p.sim.backwardAnchors.expectNext(step + 1)
+                        }
+                        try SteelBackwardProxy.recordSequence(tapes, dt: first.sim.dt, everySubstep: refresh,
+                                                              blockingStep: true) {
+                            try first.sim.step(sequence.count, recordContacts: Array(zip(detectors, tapes)))
+                        }
+                        for (i, tape) in tapes.enumerated() {
+                            try tape.finishContactBlocks(step: start + UInt64(i + 1))
+                        }
+                        elapsed = first.tape.forwardGPUTime
+                    } catch {
+                        if !tapes.isEmpty { first.sim.backwardAnchors.invalidate() }
+                        for tape in tapes { tape.discardRecording() }
+                        throw error
+                    }
+                    return
+                }
+            }
             for (index, p) in sequence.enumerated() {
-                try p.prepare(batch: batched)
-                let prefetchNext = index + 1 < sequence.count
-                    ? p.band == sequence[index + 1].band
-                    : batched
-                try SteelBackwardProxy.recordSequence([p.tape], dt: p.sim.dt, everySubstep: flags & heldInterval == 0) {
-                    try p.sim.step(1, prefetchBackwardCandidates: prefetchNext)
+                let detector = try p.sim.backwardContactDetector(gap: p.band)
+                try p.prepare(detector, step: p.sim.substepCount, batch: batched)
+                let next = index + 1 < sequence.count
+                    ? try p.sim.backwardContactDetector(gap: sequence[index + 1].band)
+                    : batched ? detector : nil
+                try SteelBackwardProxy.recordSequence(
+                    [p.tape], dt: p.sim.dt, everySubstep: refresh, blockingStep: true
+                ) {
+                    try p.sim.step(
+                        1, recordContacts: detector.deviceTape == nil ? [] : [(detector, p.tape)],
+                        prefetchBackwardCandidates: next?.deviceTape == nil ? next : nil)
                 }
                 try p.tape.finishContactBlocks(step: p.sim.substepCount)
                 elapsed += p.tape.forwardGPUTime
@@ -256,11 +299,23 @@ public func steelProxyReleaseBuffer(_ buffer: UnsafeMutableRawPointer?) {
 @_cdecl("steel_fd_configure")
 public func steelFDConfigure(_ sim: OpaquePointer?, _ base: UInt32, _ left: Int32, _ right: Int32,
                              _ gap: Float, _ speed: Float) -> steel_status {
+    steelFDConfigureDirections(sim, base, left, right, gap, speed, nil)
+}
+
+@_cdecl("steel_fd_configure_directions")
+public func steelFDConfigureDirections(
+    _ sim: OpaquePointer?, _ base: UInt32, _ left: Int32, _ right: Int32,
+    _ gap: Float, _ speed: Float, _ directions: UnsafePointer<Float>?
+) -> steel_status {
     steelCall {
         let machine = try unbox(sim, SteelSimulation.self)
         guard left >= 0, right >= -1 else { throw SteelCError.invalid("invalid support link") }
         let feet = right == -1 ? [Int(left)] : [Int(left), Int(right)]
-        try machine.resident.enableContactProbeBatch(base: Int(base), feet: feet, gap: gap, speed: speed)
+        let axes = directions.map { values in
+            feet.indices.map { i in SIMD3(values[3 * i], values[3 * i + 1], values[3 * i + 2]) }
+        }
+        try machine.resident.enableContactProbeBatch(
+            base: Int(base), feet: feet, gap: gap, speed: speed, directions: axes)
     }
 }
 

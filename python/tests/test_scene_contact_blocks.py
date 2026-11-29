@@ -272,6 +272,29 @@ def test_impulse_seeds_and_mlx_agree_on_held_foot():
             np.testing.assert_allclose(mlx_vjp(tape, z, n), expected, atol=1e-5, rtol=2e-5)
 
 
+def test_grouped_band_change_preserves_hard_state_and_anchor_history():
+    box = sm.Collider(sm.Box((.12, .08, .1)), friction=1)
+    model = rail_foot([box], ground=sm.Ground(friction=1))
+    q, v = np.array([[0, .0995]], "f"), np.array([[.025, -.06]], "f")
+    bands = (.015, .025, .015)
+    with serial(model, 1, friction_anchor_beta=.2, contact_warmstart=True) as sim:
+        sim.set_state(q, v)
+        start = sim.snapshot()
+        tapes = [sim.backward_proxy(band=band) for band in bands]
+        for tape in tapes:
+            tape.step_sequence([tape])
+        expected = state(sim)
+        reference = tapes[0].backward_sequence(tapes, q, v)
+        sim.restore(start)
+        with sim.backward_batch() as batch:
+            tapes[0].step_sequence(tapes, batch=batch)
+        assert_state(sim, expected)
+        actual = tapes[0].backward_sequence(tapes, q, v)
+        for left, right in zip(reference, actual, strict=True):
+            for key in left:
+                np.testing.assert_allclose(left[key], right[key], atol=1e-6, rtol=1e-4)
+
+
 def test_damped_grazing_adjoint_is_reported_and_world_local():
     witnesses = [(-.12, -.05, 0, .65), (-.11, -.05, .0003, .65), (-.10, .05, 0, 1.1),
                  (.135, -.05, .0001, 1.1), (.15, .055, .0001, .8), (.145, .05, .0005, .8),

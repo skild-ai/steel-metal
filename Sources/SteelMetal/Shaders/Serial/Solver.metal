@@ -1594,22 +1594,20 @@ struct SurfaceRotation {
     float4 angular;
 };
 inline float3 surface_velocity(SurfaceRotation motion, float3 point) {
-    float3 value = cross(motion.angular.xyz, point - motion.origin.xyz);
 #if STEEL_CONTACT_FD
-    if (motion.origin.w >= 1 && motion.origin.w <= 3)
-        value[uint(motion.origin.w) - 1] += motion.angular.w;
+    if (motion.origin.w != 0)
+        return motion.origin.xyz;
 #endif
-    return value;
+    return cross(motion.angular.xyz, point - motion.origin.xyz);
 }
 inline float3 surface_advance(SurfaceRotation motion, float3 point, float dt) {
-    float speed = length(motion.angular.xyz);
-    if (speed == 0) {
 #if STEEL_CONTACT_FD
-        if (motion.origin.w >= 1 && motion.origin.w <= 3)
-            point[uint(motion.origin.w) - 1] += dt * motion.angular.w;
+    if (motion.origin.w != 0)
+        return point + dt * motion.origin.xyz;
 #endif
+    float speed = length(motion.angular.xyz);
+    if (speed == 0)
         return point;
-    }
     float3 axis = motion.angular.xyz / speed, r = point - motion.origin.xyz;
     float s = sin(speed * dt), c = cos(speed * dt);
     return motion.origin.xyz + c * r + s * cross(axis, r) + (1 - c) * axis * dot(axis, r);
@@ -1642,6 +1640,10 @@ struct StagedPair {
 };
 
 #if STEEL_CONTACT_FD
+struct FDInput {
+    float4 translation;
+    float4 velocity;
+};
 kernel void steel_fd_broadcast(constant uint3& dims [[buffer(0)]],
                                device uint* data [[buffer(1)]],
                                uint i [[thread_position_in_grid]]) {
@@ -1650,7 +1652,7 @@ kernel void steel_fd_broadcast(constant uint3& dims [[buffer(0)]],
 }
 kernel void steel_fd_publish(constant uint& worlds [[buffer(0)]],
                              device const int* body [[buffer(1)]],
-                             device const float4* inputs [[buffer(2)]],
+                             device const FDInput* inputs [[buffer(2)]],
                              device const int* targets [[buffer(3)]],
                              device float4* positions [[buffer(4)]],
                              device float4* speeds [[buffer(5)]],
@@ -1660,8 +1662,8 @@ kernel void steel_fd_publish(constant uint& worlds [[buffer(0)]],
     int t = targets[body[w]];
     if (t < 0)
         return;
-    positions[t].z += inputs[w].x;
-    speeds[t].xyz += inputs[w].yzw;
+    positions[t].xyz += inputs[w].translation.xyz;
+    speeds[t].xyz += inputs[w].velocity.xyz;
 }
 #endif
 
@@ -1921,7 +1923,7 @@ kernel void steel_external_contacts(constant Params& P [[buffer(0)]],
 #endif
 #if STEEL_CONTACT_FD
                                     const device int* probeSupports [[buffer(18)]],
-                                    const device float4* probeInputs [[buffer(19)]],
+                                    const device FDInput* probeInputs [[buffer(19)]],
                                     constant uint& probeBase [[buffer(20)]],
                                     const device uint* stationaryProbeLinks [[buffer(21)]],
 #endif
@@ -1993,12 +1995,12 @@ kernel void steel_external_contacts(constant Params& P [[buffer(0)]],
             const bool footA = bodyA == foot && (bodyB < 0 || stationaryProbeLinks[uint(bodyB) % links]);
             const bool footB = bodyB == foot && (bodyA < 0 || stationaryProbeLinks[uint(bodyA) % links]);
             if (foot >= 0 && (footA || footB)) {
-                const float4 x = probeInputs[world];
+                const FDInput x = probeInputs[world];
                 // Detection already translated the foot. Offset the opposite local
                 // witness so nominal reconstruction and the hard gap gate are
                 // identical for probed and ordinary worlds.
                 const int floorBody = footA ? bodyB : bodyA;
-                float3 shift = float3(0, 0, x.x);
+                float3 shift = x.translation.xyz;
                 if (floorBody >= 0)
                     shift = qrot(qconj(bodyQ[floorBody].q), shift);
                 if (footA)
@@ -2006,14 +2008,10 @@ kernel void steel_external_contacts(constant Params& P [[buffer(0)]],
                 else
                     input.pointAThickness.xyz -= shift;
                 device SurfaceRotation& floor = footA ? staged[pair].motionB : staged[pair].motionA;
-                // A signed probe lane selects exactly one input. For a velocity
-                // lane this tag names its world-space axis and signed offset.
-                for (uint axis = 0; axis < 3; ++axis) {
-                    if (x[axis + 1] != 0) {
-                        floor.origin.w = float(axis + 1);
-                        floor.angular.w = -x[axis + 1];
-                    }
-                }
+                // Probe terrain is stationary. Model the support's incident
+                // velocity as the opposite translation of the stationary endpoint.
+                if (any(x.velocity.xyz != 0))
+                    floor.origin = float4(-x.velocity.xyz, 1);
             }
         }
 #endif

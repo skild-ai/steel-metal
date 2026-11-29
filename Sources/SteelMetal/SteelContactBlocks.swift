@@ -1,4 +1,5 @@
 import Metal
+import os
 import simd
 import SteelCore
 
@@ -17,9 +18,21 @@ public final class SteelContactAnchorHistory {
     public init() {}
     var generation: UInt64 = 0
     var expectedStep: UInt64?
+    var deviceAnchors: SteelDeviceContactAnchors?
+    private var reportedDamping = false
+
+    func reportDamping() {
+        guard !reportedDamping else { return }
+        reportedDamping = true
+        Logger(subsystem: "Steel", category: "ContactAdjoint").warning(
+            "Steel used a damped contact adjoint. Read the tape diagnostics for the affected worlds.")
+    }
+    package func expectNext(_ step: UInt64) { expectedStep = step }
+
     /// Invalidate all worlds, or only those explicitly selected by the mask.
     public func invalidate(_ mask: [Bool]? = nil) {
         generation += 1
+        deviceAnchors?.invalidate(mask)
         guard let mask else {
             contacts.removeAll()
             expectedStep = nil
@@ -29,6 +42,61 @@ public final class SteelContactAnchorHistory {
             let world = Int($0.key.world)
             return !mask.indices.contains(world) || !mask[world]
         }
+    }
+}
+
+/// Body-local material point pairs retained by the device recording path.
+struct SteelDeviceContactAnchor {
+    var localA, localB, normal: SIMD4<Float>
+    var key: SIMD4<Int32>
+    var generation: UInt64
+    var ordinal: Int32
+    var retained: UInt32
+}
+
+final class SteelDeviceContactAnchors {
+    let buffer: MTLBuffer
+    let points, worlds: Int
+
+    init(device: MTLDevice, points: Int, worlds: Int) throws {
+        self.points = points
+        self.worlds = worlds
+        guard let buffer = device.makeBuffer(
+            length: points * worlds * MemoryLayout<SteelDeviceContactAnchor>.stride,
+            options: .storageModeShared)
+        else { throw SteelMetalRunError.commandBufferUnavailable }
+        self.buffer = buffer
+        invalidate(nil)
+    }
+
+    func invalidate(_ mask: [Bool]?) {
+        let stride = points * MemoryLayout<SteelDeviceContactAnchor>.stride
+        if let mask {
+            for w in 0..<min(mask.count, worlds) where mask[w] {
+                memset(buffer.contents() + w * stride, 0, stride)
+            }
+        } else {
+            memset(buffer.contents(), 0, worlds * stride)
+        }
+    }
+}
+
+/// Per-collider world-local body and sphere radius. Uploaded once per detector.
+package final class SteelDeviceContactGeometry {
+    let shapes: MTLBuffer
+    let count: Int
+
+    package init(device: MTLDevice, bodies: [Int32], leaves: [SteelContactPatchLeaf]) throws {
+        count = bodies.count
+        var values = bodies.enumerated().map { i, body in
+            let radius = leaves.indices.contains(i) && leaves[i].isSphere ? leaves[i].radius : 0
+            return SIMD2(UInt32(bitPattern: body), radius.bitPattern)
+        }
+        if values.isEmpty { values.append(.zero) }
+        guard let shapes = values.withUnsafeBytes({ raw in
+            device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)
+        }) else { throw SteelMetalRunError.commandBufferUnavailable }
+        self.shapes = shapes
     }
 }
 
@@ -55,6 +123,7 @@ struct SteelContactBlockKernels {
     let witnesses, incident, responses, solve, anchorStatus: MTLComputePipelineState
     let historyKernel, modeKernel, velocityColumns: MTLComputePipelineState
     let headers, batchSolve, batchAnchors: MTLComputePipelineState
+    let packSites, retainAnchors: MTLComputePipelineState
     let overlay: MTLComputePipelineState?
 
     init(solver: SteelMetalSolver, library: MTLLibrary) throws {
@@ -73,6 +142,8 @@ struct SteelContactBlockKernels {
         responses = try pipeline("block_responses")
         solve = try pipeline("block_coulomb")
         headers = try pipeline("block_headers")
+        packSites = try pipeline("block_pack_sites")
+        retainAnchors = try pipeline("block_retain_anchors")
         batchSolve = try pipeline("block_batch_solve")
         batchAnchors = try pipeline("block_batch_anchors")
         guard solve.threadExecutionWidth == 32, batchSolve.threadExecutionWidth == 32 else {
@@ -82,6 +153,11 @@ struct SteelContactBlockKernels {
 }
 
 final class SteelContactBlocks {
+    struct DeviceTape {
+        let fresh, lineage, invalid: MTLBuffer
+        let anchors: SteelDeviceContactAnchors
+    }
+    let deviceTape: DeviceTape?
     let kernels: SteelContactBlockKernels
     let sites, basis, geometry, birth, incidentVelocity, bias, errors, status, anchorResponse: MTLBuffer
     var scratch: MTLBuffer?
@@ -91,9 +167,10 @@ final class SteelContactBlocks {
     let current: [SteelContactAnchor?]
     let layout: SteelBlockLayout
     init(
-        solver: SteelMetalSolver, library: MTLLibrary, sites values: [SteelBlockSite],
-        keys: [SteelContactAnchorKey?], current: [SteelContactAnchor?], lineage: [SteelContactAnchor?],
-        generation: UInt64, points: Int, dt: Float
+        solver: SteelMetalSolver, library: MTLLibrary, sites values: [SteelBlockSite] = [],
+        keys: [SteelContactAnchorKey?] = [], current: [SteelContactAnchor?] = [],
+        lineage: [SteelContactAnchor?] = [], generation: UInt64, points: Int, dt: Float,
+        deviceAnchors: SteelDeviceContactAnchors? = nil
     ) throws {
         let w = solver.model.worldCount, n = solver.model.dofCount / w, k = 3 * points
         self.keys = keys
@@ -121,13 +198,21 @@ final class SteelContactBlocks {
         anchorResponse = try allocate(w * points * 12 * n, 4)
         basis = try allocate(w * (1 + capacity * (n + 1)), 8)
         geometry = try allocate(w * capacity * n, 4)
-        sites = try allocate(values.count, MemoryLayout<SteelBlockSite>.stride)
+        sites = try allocate(w * points, MemoryLayout<SteelBlockSite>.stride)
         birth = try allocate(w * points * 6 * n, 4)
         incidentVelocity = try allocate(w * n, 4)
         bias = try allocate(w * k, 4)
         scratch = try allocate(k > 32 ? w * (2 * k * k + 10 * k) : 1, 4)
         errors = try allocate(w, 4)
         status = try allocate(w * points, 4)
+        if let deviceAnchors {
+            let stride = MemoryLayout<SteelDeviceContactAnchor>.stride
+            deviceTape = try DeviceTape(
+                fresh: allocate(w * points, stride), lineage: allocate(w * points, stride),
+                invalid: allocate(w, 4), anchors: deviceAnchors)
+        } else {
+            deviceTape = nil
+        }
         values.withUnsafeBytes { if let base = $0.baseAddress { memcpy(sites.contents(), base, $0.count) } }
     }
 }

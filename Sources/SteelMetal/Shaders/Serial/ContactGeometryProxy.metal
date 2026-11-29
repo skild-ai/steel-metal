@@ -236,7 +236,7 @@ kernel void contact_analytic_support_modes(constant Config& c [[buffer(0)]],
                                            device const float2* selected [[buffer(7)]],
                                            constant uint& capacity [[buffer(8)]],
                                            uint id [[thread_position_in_grid]]) {
-    uint w = id / 8, axis = id % 4, side = id % 8 / 4;
+    uint w = id / 12, axis = id % 6, side = id % 12 / 6;
     if (w >= c.worlds)
         return;
     if (extendedOnly && selected[w * (1 + capacity * (N + 1))].y < 0)
@@ -257,7 +257,7 @@ kernel void contact_analytic_support_modes(constant Config& c [[buffer(0)]],
             float sign = float(r.ids.x == body) - float(r.ids.y == body);
             direction += s[i + 2] * sign * r.direction.xyz;
         }
-        float residual = axis == 0 ? row[N].x * direction.z : -direction[axis - 1];
+        float residual = axis < 3 ? row[N].x * direction[axis] : -direction[axis - 3];
         for (int d = 0; d < N; d++)
             residual -= row[d].x * v[d];
         for (int d = 0; d < N; d++)

@@ -422,6 +422,10 @@ def _load() -> ctypes.CDLL:
             ctypes.c_float,
             ctypes.c_float,
         ],
+        "steel_fd_configure_directions": [
+            vp, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_float, ctypes.c_float, P(ctypes.c_float),
+        ],
         "steel_sim_set_contact_refresh_substeps": [vp, ctypes.c_uint32],
         "steel_fd_velocity": [vp, P(vp)],
         "steel_proxy_finish_batch": [P(vp), ctypes.c_uint32],

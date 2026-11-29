@@ -1,9 +1,14 @@
 import Metal
+import simd
 import SteelCore
 
 /// Scratch worlds only. The first B worlds follow the nominal path. Every other
 /// block of B replays the identical hard contact history with one signed input.
 final class SteelContactProbeBatch {
+    private struct Input {
+        var translation = SIMD4<Float>.zero
+        var velocity = SIMD4<Float>.zero
+    }
     let base: Int
     let sources, targets, bodies, perturbations, stationaryLinks, articulationOrder: MTLBuffer
     private let sharedDynamics: [(buffer: MTLBuffer, wordsPerWorld: Int)]
@@ -14,7 +19,7 @@ final class SteelContactProbeBatch {
 
     init(
         solver: SteelMetalSolver, ops: SteelResidentWorldOps, history: [SteelResidentSegment],
-        base: Int, feet: [Int], gap: Float, speed: Float
+        base: Int, feet: [Int], gap: Float, speed: Float, directions: [F3]?
     ) throws {
         let model = solver.model, worlds = model.worldCount
         let n = model.bodyCount / worlds
@@ -26,6 +31,9 @@ final class SteelContactProbeBatch {
             Set(feet).count == feet.count, feet.allSatisfy({ (0..<n).contains($0) }),
             worlds == base * (1 + feet.count * 8), gap.isFinite, speed.isFinite, gap > 0, speed > 0
         else { throw SteelConfigurationError.unsupported("invalid contact probe widths, supports or lane count") }
+        let axes = directions ?? Array(repeating: F3(0, 0, 1), count: feet.count)
+        guard axes.count == feet.count, axes.allSatisfy({ abs(simd_length_squared($0) - 1) < 1e-5 })
+        else { throw SteelConfigurationError.unsupported("contact probe directions must be finite unit vectors") }
         let arts = model.articulationCount / worlds
         guard arts > 0, model.articulationCount == arts * worlds,
             model.dofCount % worlds == 0, model.bodyCount % worlds == 0,
@@ -84,11 +92,17 @@ final class SteelContactProbeBatch {
                 return model.articulationDofCount[articulation] == 0 ? 1 : 0
             })
         var body = [Int32](repeating: -1, count: worlds)
-        var inputs = [SIMD4<Float>](repeating: .zero, count: worlds)
+        var inputs = [Input](repeating: Input(), count: worlds)
         for w in base..<worlds {
             let lane = w / base - 1, channel = lane / 2 % 4
             body[w] = Int32(w * n + feet[lane / 8])
-            inputs[w][channel] = (lane.isMultiple(of: 2) ? -1 : 1) * (channel == 0 ? gap : speed)
+            let sign: Float = lane.isMultiple(of: 2) ? -1 : 1
+            if channel == 0 {
+                let shift = (sign * gap) * axes[lane / 8]
+                inputs[w].translation = SIMD4(shift.x, shift.y, shift.z, 0)
+            } else {
+                inputs[w].velocity[channel - 1] = sign * speed
+            }
         }
         bodies = try buffer(body)
         perturbations = try buffer(inputs)

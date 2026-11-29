@@ -287,11 +287,11 @@ inline void proxy_vjp(thread const Config& c,
         }
 #if PROXY_CONTACT_FD
     // Contract with the post-solve velocity cotangent before any contact pullback.
-    float supportSeeds[8] = {};
+    float supportSeeds[12] = {};
     if (supportDifference) {
-        for (uint mode = 0; mode < 8; ++mode)
+        for (uint mode = 0; mode < 12; ++mode)
             for (uint d = 0; d < N; ++d)
-                supportSeeds[mode] += supportDifference[(w * 8 + mode) * N + d] * kick[d];
+                supportSeeds[mode] += supportDifference[(w * 12 + mode) * N + d] * kick[d];
     }
 #endif
     for (int d = 0; d < N; ++d)
@@ -344,13 +344,13 @@ inline void proxy_vjp(thread const Config& c,
 #if PROXY_CONTACT_FD
     if (supportDifference) {
         uint count = c.probes / 2;
-        for (uint mode = 0; mode < 8; ++mode) {
-            uint side = mode / 4, axis = mode % 4;
+        for (uint mode = 0; mode < 12; ++mode) {
+            uint side = mode / 6, axis = mode % 6;
             for (uint site = side * count; site < (side + 1) * count; ++site) {
                 device const float4* point = jac + (w * c.probes + site) * N;
                 for (int d = 0; d < N; ++d) {
-                    float contribution = (supportSeeds[mode] / float(count)) * point[d][axis == 0 ? 2 : axis - 1];
-                    if (axis == 0)
+                    float contribution = (supportSeeds[mode] / float(count)) * point[d][axis % 3];
+                    if (axis < 3)
                         position[d] += contribution;
                     else
                         kick[d] += contribution;

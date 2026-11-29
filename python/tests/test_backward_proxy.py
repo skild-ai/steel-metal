@@ -144,7 +144,7 @@ def test_grouped_two_root_snapshots_and_damped_integration():
             sim.step(1)
             hard.append(state(sim))
         sim.restore(start)
-        tapes = [sim.backward_proxy(), sim.backward_proxy()]
+        tapes = [sim.backward_proxy(band=band) for band in (.015, .025)]
         tapes[0].step_sequence(tapes)
         assert_state(sim, hard[-1])
         for tape, (pose, _) in zip(tapes, hard, strict=True):

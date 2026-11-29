@@ -700,14 +700,16 @@ public final class SteelResidentSolver {
         ops.state + ops.carried
     }
 
-    /// Configure a dedicated scratch batch for signed perturbations of ground contact.
-    public func enableContactProbeBatch(base: Int, feet: [Int], gap: Float, speed: Float) throws {
+    /// Configure a scratch batch for signed support translations and incident velocities.
+    public func enableContactProbeBatch(
+        base: Int, feet: [Int], gap: Float, speed: Float, directions: [F3]? = nil
+    ) throws {
         try checkUsable("contact probes")
         guard producer != nil, contactCadence.interval(steps: 1) == 1 else {
             throw SteelConfigurationError.unsupported("contact probes need resident external collision")
         }
         solver.contactProbeBatch = try SteelContactProbeBatch(solver: solver, ops: ops,
-            history: carriedSegments("contact probes"), base: base, feet: feet, gap: gap, speed: speed)
+            history: carriedSegments("contact probes"), base: base, feet: feet, gap: gap, speed: speed, directions: directions)
         contactCadence = .everySubstep
     }
 

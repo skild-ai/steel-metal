@@ -146,7 +146,7 @@ def test_probe_lanes_rebuild_after_edits_during_held_oblique_foot_segment(monkey
                 np.testing.assert_array_equal(a[:1].view("u4"), b.view("u4"))
 
 
-@pytest.mark.parametrize("surface", ["imported_plane", "vertical_wall"])
+@pytest.mark.parametrize("surface", ["imported_plane", "vertical_wall", "wall_gap"])
 def test_probe_columns_on_fixed_terrain(surface, tmp_path):
     if surface == "imported_plane":
         xml = tmp_path / "foot.xml"
@@ -167,8 +167,13 @@ def test_probe_columns_on_fixed_terrain(surface, tmp_path):
         q, v = np.array([[.079]], "f"), np.array([[-.7]], "f")
         channel, width, expected = 1, .02, -1.
         poses, rates = np.tile(q, (3, 1)), v + np.array([[0], [-width], [width]], "f")
+        if surface == "wall_gap":
+            channel, width, expected = 0, 1e-4, -40.
+            poses = q + np.array([[0], [-width], [width]], "f")
+            rates = np.tile(v, (3, 1))
     with simulator(model, 9, contact_probe_kernels=True) as scratch, simulator(model, 3) as hard:
-        probes = ContactProbeBatch(scratch, 1, ["sole"])
+        directions = [(1, 0, 0)] if surface == "wall_gap" else None
+        probes = ContactProbeBatch(scratch, 1, ["sole"], gap_directions=directions)
         scratch.set_state(np.tile(q, (9, 1)), np.tile(v, (9, 1)))
         hard.set_state(poses, rates)
         scratch.step(1)
@@ -179,18 +184,23 @@ def test_probe_columns_on_fixed_terrain(surface, tmp_path):
         slope = (speed[2] - speed[1]) / (2 * width)
         if channel:
             slope[0] -= 1
-        output = 0 if channel else 2
+        output = 2 if surface == "imported_plane" else 0
         np.testing.assert_allclose(slope[output], expected, atol=.015)
         np.testing.assert_allclose(np.asarray(probes.columns())[0, channel], slope, atol=.015)
 
 
-def two_support_foot():
+def two_support_foot(*, wall=False):
     names = ("left", "right")
     root = sm.Link(joint="free", mass=1, inertia=(.05,) * 3, linear_damping=0, angular_damping=0)
-    feet = [sm.Link(parent=0, name=name, joint="fixed", parent_anchor=sm.Pose((x, 0, 0)),
+    feet = [sm.Link(parent=0, name=name, joint="fixed", parent_anchor=sm.Pose((0, x, 0) if wall else (x, 0, 0)),
                     mass=.5, inertia=(.01,) * 3, friction=0, shape=sm.Sphere(.05))
             for name, x in zip(names, (-.08, .08), strict=True)]
-    return scene(root, *feet, ground=sm.Ground(friction=0), gravity=(0, 0, -9.81)), names
+    if not wall:
+        return scene(root, *feet, ground=sm.Ground(friction=0), gravity=(0, 0, -9.81)), names
+    model = scene(root, *feet, gravity=(-9.81, 0, 0))
+    model.add_articulation([sm.Link(name="wall", joint="fixed", shape=sm.Box((.1, .5, .5)),
+                                    parent_anchor=sm.Pose((-.1, 0, 0)), friction=0)])
+    return model, names
 
 
 @pytest.mark.parametrize("spin", [0, 18], ids=["load_transfer", "rotating_pose_cotangent"])
@@ -239,6 +249,33 @@ def test_two_support_fd_replaces_contact_response_once(spin):
             actual = change(pose, zero)
             assert np.max(np.abs(actual)) > 1e-4
             np.testing.assert_allclose(actual, change(zero, rate), atol=2e-6, rtol=1e-4)
+
+
+def test_wall_gap_replaces_the_horizontal_pose_cotangent():
+    model, names = two_support_foot(wall=True)
+    q = np.array([[.049, 0, 0, 0, 0, 0, 1]], "f")
+    v = np.array([[-.7, 0, 0, 0, 0, 0]], "f")
+    with (
+        simulator(model, 17, contact_probe_kernels=True) as scratch,
+        simulator(model, 1) as nominal,
+        simulator(model, 3) as hard,
+    ):
+        fd = ContactProbeBatch(scratch, 1, names, gap_directions=[(1, 0, 0)] * 2)
+        scratch.set_state(np.tile(q, (17, 1)), np.tile(v, (17, 1)))
+        nominal.set_state(q, v)
+        poses = np.tile(q, (3, 1))
+        poses[1:, 0] += [-1e-4, 1e-4]
+        hard.set_state(poses, np.tile(v, (3, 1)))
+        sites = [(name, (0, 0, 0), .05) for name in names]
+        tape = nominal.backward_proxy(sites, box=((-.1, 0, 0), (.1, .5, .5)), finite_difference=True)
+        tape.step(1)
+        scratch.step(1)
+        hard.step(1)
+        actual = mlx_vjp(tape, np.zeros_like(v), basis(v, 0), support_difference=fd.correction(tape))
+        solved = state(hard)[1]
+        slope = (solved[2, 0] - solved[1, 0]) / 2e-4
+        assert slope < -1
+        np.testing.assert_allclose(actual[0, 0, 0], slope, rtol=.004, atol=.02)
 
 
 def test_invalid_probe_configuration():

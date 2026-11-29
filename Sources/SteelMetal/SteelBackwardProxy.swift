@@ -367,13 +367,13 @@ public final class SteelBackwardProxy {
         for i in 0..<joints { map[Int(tree[i].y)] = Int32(i) }
         if supportModes {
             let count = Int(config.probes), half = count / 2
-            guard half > 0, count == 2 * half, config.halfSize.w == 0,
+            guard half > 0, count == 2 * half,
                 probes[0].body != probes[half].body,
                 (0..<count).allSatisfy({ probes[$0].body == probes[$0 < half ? 0 : half].body })
             else {
-                throw SteelConfigurationError.unsupported("support modes require two equally sampled support links in left/right order on a plane")
+                throw SteelConfigurationError.unsupported("support modes require two equally sampled support links in left/right order")
             }
-            analyticSupportModes = try (pipeline("contact_analytic_support_modes"), buffer(w * 8 * n * 4))
+            analyticSupportModes = try (pipeline("contact_analytic_support_modes"), buffer(w * 12 * n * 4))
         } else {
             analyticSupportModes = nil
         }
@@ -406,9 +406,11 @@ public final class SteelBackwardProxy {
 
     /// Run an ordinary synchronous simulator step under capture. On any failure
     /// the previous tape is invalidated. Gradients never cross failed/reset worlds.
-    package func record(substeps: Int, dt: Float, advance: () throws -> Void) throws {
+    package func record(
+        substeps: Int, dt: Float, blockingStep: Bool = false, advance: () throws -> Void
+    ) throws {
         recorded = false
-        try resident.synchronize()
+        if !blockingStep { try resident.synchronize() }
         try steelValidateTimeStep(dt)
         guard substeps > 0, freeMotion == nil || substeps == 1, (Float(substeps) * dt).isFinite,
             solver.recordingProxy == nil
@@ -421,7 +423,7 @@ public final class SteelBackwardProxy {
         solver.recordingProxy = self
         defer { solver.recordingProxy = nil }
         try advance()
-        try resident.synchronize()
+        if !blockingStep { try resident.synchronize() }
         guard encoded == substeps, resident.lastRunFailures.isEmpty else {
             throw SteelConfigurationError.unsupported("incomplete or failed proxy interval")
         }
@@ -430,14 +432,15 @@ public final class SteelBackwardProxy {
 
     /// Record successive one-step tapes in one submission, preserving a contact refresh every step.
     package static func recordSequence(
-        _ tapes: [SteelBackwardProxy], dt: Float, everySubstep: Bool = true, advance: () throws -> Void
+        _ tapes: [SteelBackwardProxy], dt: Float, everySubstep: Bool = true,
+        blockingStep: Bool = false, advance: () throws -> Void
     ) throws {
         guard let first = tapes.first, first.solver.recordingProxy == nil,
             tapes.allSatisfy({ $0.resident === first.resident }),
             Set(tapes.map(ObjectIdentifier.init)).count == tapes.count
         else { throw SteelConfigurationError.unsupported("a sequence needs distinct tapes from one serial simulator") }
         try steelValidateTimeStep(dt)
-        try first.resident.synchronize()
+        if !blockingStep { try first.resident.synchronize() }
         for tape in tapes { tape.recorded = false }
         let solver = first.solver, model = solver.model
         let roots = (0..<(model.jointCount / model.worldCount)).compactMap { joint -> UInt32? in
@@ -475,7 +478,7 @@ public final class SteelBackwardProxy {
             for tape in tapes { tape.following = nil }
         }
         try advance()
-        try first.resident.synchronize()
+        if !blockingStep { try first.resident.synchronize() }
         guard first.resident.lastRunFailures.isEmpty && tapes.allSatisfy({ $0.encoded == 1 }) else {
             throw SteelConfigurationError.unsupported("incomplete grouped proxy recording")
         }
@@ -642,7 +645,7 @@ public final class SteelBackwardProxy {
                     enc.setBytes(&extendedOnly, length: 4, index: 6)
                     enc.setBuffer(rows.basis, offset: 0, index: 7)
                     enc.setBytes(&capacity, length: 4, index: 8)
-                    bind(enc, modes.pipeline, [rows.basis, geo.sources, sites, modes.output], Int(config.worlds)*8)
+                    bind(enc, modes.pipeline, [rows.basis, geo.sources, sites, modes.output], Int(config.worlds) * 12)
                 }
                 observedRows(enc, at: 14)
                 bind(
@@ -760,12 +763,79 @@ public final class SteelBackwardProxy {
         }
     }
 
+    private struct ContactPackLayout {
+        let points, shapes, pairs, stride: UInt32
+        let energy, gain, materialAnchor, friction: Float
+        let generation: UInt64
+    }
+
+    package func prepareDeviceContactBlocks(
+        points: Int, history: SteelContactAnchorHistory, step: UInt64, dt: Float, batch: Bool
+    ) throws {
+        guard !pendingContactSolve, let library = blockLibrary else {
+            throw SteelConfigurationError.unsupported("contact geometry recording required with no pending batch")
+        }
+        recorded = false
+        if history.expectedStep != step { history.invalidate() }
+        let worlds = Int(config.worlds)
+        if history.deviceAnchors?.points != points {
+            history.deviceAnchors = try SteelDeviceContactAnchors(device: solver.device, points: points, worlds: worlds)
+        }
+        history.generation += 1
+        let b = try SteelContactBlocks(
+            solver: solver, library: library, generation: history.generation, points: points, dt: dt,
+            deviceAnchors: history.deviceAnchors)
+        blocks = b
+        blockHistory = history
+        deferContactSolve = batch && solver.device.argumentBuffersSupport == .tier2
+            && analyticSupportModes == nil && b.kernels.overlay == nil
+    }
+
+    package func encodeDeviceContactBlocks(
+        into command: MTLCommandBuffer, candidates: RigidContactMetalBatch, geometry: SteelDeviceContactGeometry
+    ) throws {
+        let storage = candidates.storage
+        guard let b = blocks, let tape = b.deviceTape, let pairWorlds = storage.pairWorlds,
+            storage.overflow == nil, let enc = command.makeComputeCommandEncoder()
+        else { throw SteelMetalRunError.invalidContactBuffers("device contact tape requires a bounded candidate stream") }
+        var layout = ContactPackLayout(
+            points: b.layout.points, shapes: UInt32(geometry.count), pairs: UInt32(storage.pairCapacity),
+            stride: UInt32(storage.contactStride), energy: barrierEnergy, gain: solver.options.frictionAnchorBeta / config.dt,
+            materialAnchor: solver.params(dt: config.dt, velocityPass: false).newtonFriction == 2 ? 1 : 0,
+            friction: solver.options.frictionEnabled ? 1 : 0, generation: b.generation)
+        enc.setBytes(&layout, length: MemoryLayout<ContactPackLayout>.stride, index: 12)
+        bind(enc, b.kernels.packSites,
+            [candidates.header, pairWorlds, storage.pairContactCounts, storage.records, geometry.shapes,
+             solver.bBodyQ, tape.anchors.buffer, b.sites, tape.fresh, tape.lineage, tape.invalid],
+            Int(config.worlds))
+        enc.endEncoding()
+    }
+
+    package func discardRecording() {
+        recorded = false
+        deferContactSolve = false
+        pendingContactSolve = false
+        blocks?.scratch = nil
+    }
+
     package func finishContactBlocks(step: UInt64) throws {
         guard let b = blocks, let history = blockHistory else { return }
         if !deferContactSolve { try checkContactResidual(b, history) }
-        let status = b.status.contents().assumingMemoryBound(to: Int32.self)
         pendingContactSolve = deferContactSolve
         if deferContactSolve { recorded = false }
+        if let tape = b.deviceTape {
+            let invalid = UnsafeBufferPointer(
+                start: tape.invalid.contents().assumingMemoryBound(to: UInt32.self), count: Int(config.worlds))
+            if invalid.contains(1) {
+                discardRecording()
+                history.invalidate()
+                throw SteelConfigurationError.unsupported("invalid or overflowing device contact candidates")
+            }
+            if !pendingContactSolve { b.scratch = nil }
+            history.expectedStep = step
+            return
+        }
+        let status = b.status.contents().assumingMemoryBound(to: Int32.self)
         history.contacts.removeAll(keepingCapacity: true)
         for (i, k) in b.keys.enumerated() {
             guard let k else { continue }
@@ -792,6 +862,7 @@ public final class SteelBackwardProxy {
             history.invalidate()
             throw SteelConfigurationError.unsupported("conditional Coulomb solve failed, residual \(Array(residual))")
         }
+        if residual.contains(where: { $0.sign == .minus }) { history.reportDamping() }
     }
 
     /// Finish independent contact linearizations from a closed-loop rollout in one GPU submission.
@@ -876,6 +947,10 @@ public final class SteelBackwardProxy {
         bind(
             enc, b.kernels.anchorStatus, [b.sites, solver.bRowCount, solver.bRowType, solver.bRowBlockMeta],
             worlds * points)
+        if let tape = b.deviceTape {
+            enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 5)
+            bind(enc, b.kernels.retainAnchors, [b.status, tape.fresh, tape.lineage, tape.anchors.buffer], worlds * points)
+        }
         enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 12)
         bind(
             enc, b.kernels.witnesses,
@@ -912,7 +987,7 @@ public final class SteelBackwardProxy {
         }
         if let modes = analyticSupportModes {
             enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 5)
-            bind(enc, b.kernels.modeKernel, [b.sites, b.basis, sites, modes.output], worlds * 8)
+            bind(enc, b.kernels.modeKernel, [b.sites, b.basis, sites, modes.output], worlds * 12)
         }
         if let overlay = b.kernels.overlay, let geo = geometry, let rows = contactRows {
             enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 9)
@@ -929,7 +1004,7 @@ public final class SteelBackwardProxy {
                 enc.setBuffer(b.basis, offset: 0, index: 7)
                 var capacity = b.layout.slots
                 enc.setBytes(&capacity, length: 4, index: 8)
-                bind(enc, modes.pipeline, [rows.basis, geo.sources, sites, modes.output], worlds * 8)
+                bind(enc, modes.pipeline, [rows.basis, geo.sources, sites, modes.output], worlds * 12)
             }
         }
     }
@@ -938,10 +1013,20 @@ public final class SteelBackwardProxy {
         _ generation: inout UInt64, _ origins: UnsafeMutableBufferPointer<UInt64>,
         _ indices: UnsafeMutableBufferPointer<Int32>
     ) throws {
-        guard recorded, let b = blocks, origins.count == b.keys.count, indices.count == origins.count else {
+        guard recorded, let b = blocks, origins.count == Int(config.worlds * b.layout.points),
+            indices.count == origins.count
+        else {
             throw SteelConfigurationError.unsupported("incorrect anchor lineage shape or missing recording")
         }
         generation = b.generation
+        if let tape = b.deviceTape {
+            let anchors = tape.lineage.contents().assumingMemoryBound(to: SteelDeviceContactAnchor.self)
+            for i in origins.indices {
+                origins[i] = anchors[i].generation
+                indices[i] = anchors[i].ordinal
+            }
+            return
+        }
         for i in origins.indices {
             origins[i] = b.lineage[i]?.generation ?? 0
             indices[i] = Int32(b.lineage[i]?.ordinal ?? 0)

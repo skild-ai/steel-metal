@@ -70,7 +70,7 @@ class BackwardProxy:
         band,
         friction,
         *,
-        contact_barrier_energy=1e-5,
+        contact_barrier_energy=None,
         finite_difference=False,
     ):
         sim._check_open()
@@ -107,10 +107,10 @@ class BackwardProxy:
         )
         output = int(finite_difference), ctypes.byref(self._handle)
         create = getattr(native.lib, "steel_proxy_create_scene_with_barrier", None)
-        if create is not None:
-            native.check(create(*args, contact_barrier_energy, *output))
-        elif contact_barrier_energy == 1e-5:
+        if contact_barrier_energy is None:
             native.check(native.lib.steel_proxy_create_scene(*args, *output))
+        elif create is not None:
+            native.check(create(*args, contact_barrier_energy, *output))
         else:
             raise UnsupportedModelError("custom contact barrier energy requires an updated SteelC library")
         self._support_links = (
