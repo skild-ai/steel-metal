@@ -875,6 +875,8 @@ inline NPCResult npcGJKWithIterationLimitLocal(thread const NPCShape& a,
     float distSq = dot(v, v);
     float3 lastDirection = out.normalAB;
     bool converged = false;
+    // Each support plane bounds the separation from below; keep the best.
+    float lowerBound = -FLT_MAX;
 
     for (int iteration = 0; iteration < iterationLimit; iteration++) {
         if (!finite_bits(distSq))
@@ -893,6 +895,7 @@ inline NPCResult npcGJKWithIterationLimitLocal(thread const NPCShape& a,
             converged = true;
             break;
         }
+        lowerBound = max(lowerBound, dot(v, support.w) * rsqrt(max(distSq, 1.0e-30f)));
         float gap = dot(v, v - support.w);
         if (gap <= 0.0f || gap * gap < epsilon * epsilon * distSq) {
             converged = true;
@@ -918,7 +921,10 @@ inline NPCResult npcGJKWithIterationLimitLocal(thread const NPCShape& a,
             float duplicateUpper = sqrt(max(distSq, 0.0f));
             float duplicateProjection = dot(v, support.w);
             bool duplicateSeparated = duplicateProjection > epsilon * duplicateUpper;
-            if (maxDistance > 0.0f && duplicateUpper <= maxDistance && duplicateSeparated) {
+            // A positive support-plane bound proves separation. Report it at
+            // the conservative upper distance: beyond the query band the
+            // caller rejects the pair, inside it the witness stays separated.
+            if (maxDistance > 0.0f && duplicateSeparated) {
                 converged = true;
                 break;
             }
@@ -978,7 +984,9 @@ inline NPCResult npcGJKWithIterationLimitLocal(thread const NPCShape& a,
         float upper = sqrt(max(upperSquared, 0.0f));
         float supportProjection = dot(previousClosest, support.w);
         bool robustlySeparated = supportProjection > epsilon * upper;
-        if (stationary && maxDistance > 0.0f && upper <= maxDistance && robustlySeparated) {
+        // As for a duplicate support, a robust support-plane bound proves
+        // separation; beyond the band the caller rejects the pair.
+        if (stationary && maxDistance > 0.0f && robustlySeparated) {
             v = closest;
             distSq = upperSquared;
             converged = true;
@@ -991,6 +999,10 @@ inline NPCResult npcGJKWithIterationLimitLocal(thread const NPCShape& a,
     // A finite last simplex is not evidence of separation. If the bounded
     // loop used its entire budget without one of the explicit convergence
     // conditions above, return invalid so callers fail the frame closed.
+    // A cycling query whose best support plane still bounds the separation
+    // robustly above zero is separated; report it at the upper distance.
+    if (!converged && maxDistance > 0.0f && lowerBound > epsilon * sqrt(max(distSq, 0.0f)))
+        converged = true;
     if (!converged) {
         // Preserve the conservative simplex-distance upper bound for the
         // caller's bounded retry; all witness fields remain invalid.
