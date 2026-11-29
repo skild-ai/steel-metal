@@ -9,6 +9,7 @@ public struct ViewerArguments {
         case help
         case list
         case demo(String)
+        case deformables(String?)
         /// A file or folder opened by the loader registered for the command (`ContentLoaders`).
         case load(String, URL)
         /// The scene folders listed in a directory's `index.json`, as cards that open in the
@@ -57,6 +58,7 @@ public struct ViewerArguments {
             usage:
               steel-viewer list
               steel-viewer demo <name> [options]
+              steel-viewer deformables [beam|sheet|solid] [--paused]     reduced dynamics specimens
             \(loaders)
               steel-viewer gallery <directory>            the scenes listed in <directory>/index.json
 
@@ -109,6 +111,15 @@ public struct ViewerArguments {
         case "demo":
             guard let target = rest.popFirst(), !target.hasPrefix("-") else { throw fail("demo needs a demo name") }
             parsed = ViewerArguments(command: .demo(target))
+        case "deformables":
+            let example = rest.first.flatMap { $0.hasPrefix("-") ? nil : $0 }
+            if let example {
+                guard ["beam", "sheet", "solid"].contains(example) else {
+                    throw fail("deformables expects beam, sheet or solid")
+                }
+                rest.removeFirst()
+            }
+            parsed = ViewerArguments(command: .deformables(example))
         case "gallery":
             guard let target = rest.popFirst(), !target.hasPrefix("-"), rest.isEmpty else {
                 throw fail("gallery requires one scene catalog directory")
@@ -123,6 +134,7 @@ public struct ViewerArguments {
         var frames: Int?, output: URL?, size: (Int, Int)?
         var demoOnly: [String] = []
         var fileOnly: [String] = []
+        var rigidOnly: [String] = []
         func value(_ flag: String) throws -> String {
             guard let next = rest.popFirst() else { throw fail("\(flag) needs a value") }
             return next
@@ -137,20 +149,26 @@ public struct ViewerArguments {
         while let flag = rest.popFirst() {
             switch flag {
             case "--backend":
+                rigidOnly.append(flag)
                 let text = try value(flag)
                 guard let backend = DemoBackend(name: text) else {
                     throw fail("unknown backend \(text); the colored step is --mode colored")
                 }
                 parsed.configuration.backend = backend
             case "--mode":
+                rigidOnly.append(flag)
                 let text = try value(flag)
                 guard let mode = SteelSolveMode(rawValue: text) else {
                     throw fail("--mode: serial or colored, got \(text)")
                 }
                 parsed.configuration.mode = mode
             case "--paused": parsed.paused = true
-            case "--no-controller": parsed.configuration.usesDefaultController = false
-            case "--worlds": parsed.configuration.worlds = try integer(flag, minimum: 1)
+            case "--no-controller":
+                rigidOnly.append(flag)
+                parsed.configuration.usesDefaultController = false
+            case "--worlds":
+                rigidOnly.append(flag)
+                parsed.configuration.worlds = try integer(flag, minimum: 1)
             case "--fixed":
                 parsed.base = .fixed
                 fileOnly.append(flag)
@@ -215,6 +233,9 @@ public struct ViewerArguments {
         }
         if case .demo = parsed.command, let flag = fileOnly.first {
             throw fail("\(flag) applies to loaded files")
+        }
+        if case .deformables = parsed.command, let flag = (demoOnly + fileOnly + rigidOnly).first {
+            throw fail("\(flag) is unavailable for the deformable specimens")
         }
         if headless, parsed.window != WindowOptions() {
             throw fail("--quit-after and --capture-gputrace apply to the window, not --headless")

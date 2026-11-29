@@ -41,7 +41,7 @@ public final class ViewerStage: GPUSimRendererSource {
             if quality.resolutionScale != oldValue.resolutionScale { resolutionDidChange?() }
         }
     }
-    public var renderScene: (any GPUSimRenderableScene)? { player.renderScene.scene }
+    public var renderScene: (any GPUSimRenderableScene)? { player.renderableScene }
 
     public func rendererWillDrawFrame() {
         beforeFrame?()

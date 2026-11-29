@@ -23,6 +23,8 @@ func listDemos() {
 func run(_ arguments: ViewerArguments) throws {
     var content: SimulationContent
     let backend = arguments.configuration.backend
+    // GPU trace documents need Metal's capture layer before the first device exists.
+    if arguments.window.gpuTrace != nil { setenv("METAL_CAPTURE_ENABLED", "1", 1) }
     switch arguments.command {
     case .help:
         print(ViewerArguments.usage)
@@ -44,6 +46,15 @@ func run(_ arguments: ViewerArguments) throws {
         return
     case .demo(let name):
         content = try SimulationContent.demo(named: name, configuration: arguments.configuration)
+    case .deformables(let example):
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            let stage = try ReducedViewer.stage(example: example, playing: !arguments.paused && arguments.headless == nil)
+            try runStage(stage, arguments: arguments, name: stage.player.status.title, backend: "Metal reduced")
+            return
+        }
+        #endif
+        throw ViewerError.rendering("deformables requires macOS 26 and a Metal 4 SDK")
     case .load(let command, _):
         guard let entry = ContentLoaders.entry(command), let request = arguments.loadRequest else {
             throw ViewerError.invalidArgument("unknown command \(command)")
@@ -51,8 +62,16 @@ func run(_ arguments: ViewerArguments) throws {
         content = try entry.content(request, mode: arguments.configuration.mode)
     }
     for note in content.notes { print("note: \(note)") }
+    let offscreen = arguments.headless != nil
+    let stage = try ViewerStage.session(content, backend: backend, playing: !offscreen && !arguments.paused,
+                                        concurrent: !offscreen)
+    try runStage(stage, arguments: arguments, name: content.name,
+                 backend: content.mode == .colored ? "colored" : "\(backend)")
+}
+
+@MainActor
+func runStage(_ stage: ViewerStage, arguments: ViewerArguments, name: String, backend: String) throws {
     if let headless = arguments.headless {
-        let stage = try ViewerStage.session(content, backend: backend, playing: false)
         // Debug: STEEL_VIEWER_CAMERA=ex,ey,ez,tx,ty,tz looks from eye e at target t (simulation
         // frame), through the scene's lens.
         if let value = ProcessInfo.processInfo.environment["STEEL_VIEWER_CAMERA"] {
@@ -70,7 +89,7 @@ func run(_ arguments: ViewerArguments) throws {
         let files = try capture.capture(frames: headless.frames, to: headless.output)
         let status = stage.player.status
         print(
-            "\(content.name) on \(content.mode == .colored ? "colored" : "\(backend)"): \(headless.frames) frames, t = \(String(format: "%.3f", status.time)) s"
+            "\(name) on \(backend): \(headless.frames) frames, t = \(String(format: "%.3f", status.time)) s"
                 + (status.millisecondsPerFrame.map { ms in
                     String(format: ", %.3f ms/frame", ms)
                         + (status.substeps.map {
@@ -89,11 +108,8 @@ func run(_ arguments: ViewerArguments) throws {
                     ProcessInfo.processInfo.environment["STEEL_VIEWER_RENDER"] ?? "defaults"))
         }
     } else {
-        // GPU trace documents need Metal's capture layer, enabled before the first device exists.
-        if arguments.window.gpuTrace != nil { setenv("METAL_CAPTURE_ENABLED", "1", 1) }
-        let stage = try ViewerStage.session(content, backend: backend, playing: !arguments.paused, concurrent: true)
         if let failure = ViewerWindow.run(
-            stage: stage, title: "\(content.name) — steel-viewer", options: arguments.window)
+            stage: stage, title: "\(name) — steel-viewer", options: arguments.window)
         {
             throw ViewerError.rendering("GPU capture: \(failure)")
         }
