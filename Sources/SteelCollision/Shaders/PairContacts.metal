@@ -1011,6 +1011,9 @@ inline void npSpherePairContacts(thread const NPPair& p, thread const CollisionP
 // ----------------------------------------------------------------------------
 // Box with box: SAT, reference-face clipping or edge-edge closest points
 // ----------------------------------------------------------------------------
+// Absolute separation by which B's face must exceed A's to become the reference.
+constant float NP_FACE_TIE = 1e-5f;
+
 inline void npBoxPairContacts(thread const NPPair& p,
                               thread const CollisionParams& P,
                               thread NPPairContacts& out) {
@@ -1020,22 +1023,27 @@ inline void npBoxPairContacts(thread const NPPair& p,
     float3 delta = B.center - A.center;
     float speculativeCap = npSpeculativeCap(p.shapeA.w, p.shapeB.w, P.collisionMargin);
 
-    NPAxisBest bestFace;
-    bestFace.valid = false;
-    bestFace.separation = -FLT_MAX;
+    NPAxisBest faceA, faceB;
+    faceA.valid = faceB.valid = false;
+    faceA.separation = faceB.separation = -FLT_MAX;
     NPAxisBest bestEdge;
     bestEdge.valid = false;
     bestEdge.separation = -FLT_MAX;
 
     bool separated = false;
     for (int i = 0; i < 3 && !separated; i++) {
-        if (!npTestAxis(A, B, delta, npAxis(A, i), 0, i, -1, p.relVel, speculativeCap, P, bestFace))
+        if (!npTestAxis(A, B, delta, npAxis(A, i), 0, i, -1, p.relVel, speculativeCap, P, faceA))
             separated = true;
     }
     for (int i = 0; i < 3 && !separated; i++) {
-        if (!npTestAxis(A, B, delta, npAxis(B, i), 1, -1, i, p.relVel, speculativeCap, P, bestFace))
+        if (!npTestAxis(A, B, delta, npAxis(B, i), 1, -1, i, p.relVel, speculativeCap, P, faceB))
             separated = true;
     }
+    // Nearly parallel faces separate by almost the same distance. Keep A's
+    // face as the reference unless B's separates clearly further, so the
+    // contact frame does not follow a small rotation of B.
+    NPAxisBest bestFace = faceB.valid && (!faceA.valid || faceB.separation > faceA.separation + NP_FACE_TIE)
+        ? faceB : faceA;
     for (int i = 0; i < 3 && !separated; i++) {
         for (int j = 0; j < 3 && !separated; j++) {
             float3 axis = cross(npAxis(A, i), npAxis(B, j));
