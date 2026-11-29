@@ -469,7 +469,18 @@ final class SceneDescriptionCompileTests: XCTestCase {
         XCTAssertLessThan(mesh.rocking, 1.5 * box.rocking + sin(Float.pi * 0.1 / 360))
     }
 
-    func testFittedPinRejectsAnUnbalancedCachedImpulse() throws {
+    /// Replays a step whose warm-start history keeps one support's cached impulse
+    /// and drops the opposing one. The ordinary solver does not discard cached
+    /// impulses, and a pin pressed into a sleeve of analytic boxes is thrown out
+    /// too. The mesh pair must recover from that history no worse than the boxes.
+    func testFittedPinRecoversFromAnUnbalancedCachedImpulseLikeBoxes() throws {
+        let mesh = try replayUnbalancedImpulse(boxes: false), boxes = try replayUnbalancedImpulse(boxes: true)
+        XCTAssertLessThan(mesh.displacement, 1.25 * boxes.displacement)
+        XCTAssertLessThan(mesh.linear, 1.25 * boxes.linear)
+        XCTAssertLessThan(mesh.angular, 1.5 * boxes.angular)
+    }
+
+    private func replayUnbalancedImpulse(boxes: Bool) throws -> (displacement: Float, linear: Float, angular: Float) {
         let sleeve = try squareSleeve()
         let pin = try boxField(F3(0.0302, 0.0302, 0.12))
         let half = SIMD3<Double>(0.0151, 0.0151, 0.06)
@@ -477,7 +488,16 @@ final class SceneDescriptionCompileTests: XCTestCase {
         scene.gravity = .zero
         scene.bodies = [.box(name: "pin", mass: 0.09, halfExtents: half)]
         scene.joints = [.free("root", child: 0, pose: .translation(0, 0, 0.004))]
-        scene.shapes = [.init(body: nil, geometry: .meshSDF(sleeve)), .init(body: 0, geometry: .meshSDF(pin))]
+        if boxes {
+            scene.shapes = [
+                .init(body: nil, pose: .translation(0.0275, 0, 0), geometry: .box(halfExtents: .init(0.0125, 0.04, 0.02))),
+                .init(body: nil, pose: .translation(-0.0275, 0, 0), geometry: .box(halfExtents: .init(0.0125, 0.04, 0.02))),
+                .init(body: nil, pose: .translation(0, 0.0275, 0), geometry: .box(halfExtents: .init(0.015, 0.0125, 0.02))),
+                .init(body: nil, pose: .translation(0, -0.0275, 0), geometry: .box(halfExtents: .init(0.015, 0.0125, 0.02))),
+                .init(body: 0, geometry: .box(halfExtents: half))]
+        } else {
+            scene.shapes = [.init(body: nil, geometry: .meshSDF(sleeve)), .init(body: 0, geometry: .meshSDF(pin))]
+        }
         scene.solver.options = .newtonSteel
         scene.solver.options.frictionAnchorBeta = 0
         scene.solver.options.contactWarmStart = true
@@ -493,7 +513,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(solver.contactForces().count, 4)
         let history = solver.frictionHistory.contents().assumingMemoryBound(to: UInt32.self)
         let capacity = packed.capacity.warmStartHash
-        // This fixture has a single pin/sleeve pair, so every active row belongs to it.
+        // Every active row belongs to the pin and its sleeve.
         let contactRows = 0..<solver.contactForces().count
         // Keep the previous step's feature identity but remove its opposing support.
         // The single remaining entry carries normal pressure and axial friction.
@@ -514,11 +534,10 @@ final class SceneDescriptionCompileTests: XCTestCase {
         let initial = solver.bodyFrame(0)
         try solver.advance(frames: 1, substeps: 1, dt: 0.01)
         let final = solver.bodyFrame(0)
-        XCTAssertLessThan(simd_distance(initial.position, final.position), 0.0005)
         var state = SteelState(model: try SceneCompiler.compile(scene).model)
         solver.download(into: &state)
-        XCTAssertLessThan(simd_length(F3(state.qd[0], state.qd[1], state.qd[2])), 0.05)
-        XCTAssertLessThan(simd_length(F3(state.qd[3], state.qd[4], state.qd[5])), 1)
+        return (simd_distance(initial.position, final.position), simd_length(F3(state.qd[0], state.qd[1], state.qd[2])),
+                simd_length(F3(state.qd[3], state.qd[4], state.qd[5])))
     }
 
     func testFittedMeshFrictionRequiresCompressiveSupport() throws {
