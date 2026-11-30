@@ -133,9 +133,6 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     private var shapeIdentities, worldOrigins, worldPairDemand, worldFailures: MTLBuffer
 
     private var encodedCommand: MTLCommandBuffer?
-    /// Torus/hull pairs are validated once the export worlds are known
-    /// (`configureRigidContactExport`), or before the first detection.
-    private var torusHullPairsChecked = false
     private var params = CollisionParamsGPU()
 
     // MARK: - Construction
@@ -384,12 +381,11 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             case .cylinder: kind = ColliderKindGPU.cylinder
             case .cone: kind = ColliderKindGPU.cone
             case .ellipsoid: kind = ColliderKindGPU.ellipsoid
-            case .torus: kind = ColliderKindGPU.torus
             case .capsule: kind = ColliderKindGPU.capsule
             }
         }
         let centeredRound = collider.usesWorldSpaceRoundAnchor && collider.localPosition == .zero
-            && (kind == ColliderKindGPU.sphere || kind == ColliderKindGPU.torus)
+            && kind == ColliderKindGPU.sphere
         return kind | (centeredRound ? ColliderKindGPU.worldRoundAnchor : 0)
     }
 
@@ -455,8 +451,6 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         guard overflow.rows <= overflowRowCapacity, overflow.maxContacts <= contactSlotsPerPair else {
             throw ProducerError.invalidEncoding("export layout requires more extra mesh contact rows than the producer allocated")
         }
-        try scene.validateTorusHullPairs(policy: configured)
-        torusHullPairsChecked = true
         func array<T>(_ values: [T], _ label: String) throws -> MTLBuffer {
             let length = max(16, values.count * MemoryLayout<T>.stride)
             BufferLedger.record("producer \(label)", bytes: length)
@@ -918,10 +912,6 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     private static let pairThreadgroup = 64
 
     private func encodeDetection(into command: MTLCommandBuffer) throws {
-        if !torusHullPairsChecked {
-            try scene.validateTorusHullPairs(policy: policy)
-            torusHullPairsChecked = true
-        }
         var P = params
         P.dt = timeStep
         P.cellSize = cellSize
@@ -1239,7 +1229,6 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         switch collider.shape {
         case .sphere: return collider.size.x / 2
         case .cylinder, .cone, .ellipsoid: return collider.shape.curvedBoundingRadius(size: collider.size)
-        case .torus: return collider.size.x + collider.size.y
         case .capsule: return collider.size.x / 2 + collider.size.y
         case .box: return length(collider.size * 0.5)
         }
@@ -1259,7 +1248,7 @@ extension RigidContactGPUProducer {
         guard let pairs = precomputedPairs(limitDensity: false) else { return nil }
         let kinds = shapeType.contents().assumingMemoryBound(to: UInt32.self)
         let boundedKinds: Set<UInt32> = [
-            ColliderKindGPU.box, ColliderKindGPU.sphere, ColliderKindGPU.torus, ColliderKindGPU.capsule,
+            ColliderKindGPU.box, ColliderKindGPU.sphere, ColliderKindGPU.capsule,
             ColliderKindGPU.cylinder, ColliderKindGPU.cone, ColliderKindGPU.ellipsoid,
             ColliderKindGPU.hull, ColliderKindGPU.plane,
         ]
@@ -1276,7 +1265,7 @@ extension RigidContactGPUProducer {
                 case ColliderKindGPU.plane: witnesses = 0
                 case ColliderKindGPU.sphere, ColliderKindGPU.ellipsoid: witnesses = 1
                 case ColliderKindGPU.capsule: witnesses = 2
-                case ColliderKindGPU.cylinder, ColliderKindGPU.cone, ColliderKindGPU.torus: witnesses = 4
+                case ColliderKindGPU.cylinder, ColliderKindGPU.cone: witnesses = 4
                 default: witnesses = collisionMaxContacts
                 }
             } else {

@@ -13,7 +13,7 @@ import SteelCore
 /// contact count and points (`exactPairs`).
 final class ProducerParityTests: XCTestCase {
     enum Kind: String, CaseIterable {
-        case box, sphere, capsule, torus, hull
+        case box, sphere, capsule, hull
     }
 
     /// Half extent along z of each test shape (all axes along z).
@@ -21,7 +21,6 @@ final class ProducerParityTests: XCTestCase {
         switch kind {
         case .box, .sphere, .hull: return 0.2
         case .capsule: return 0.2 + 0.12
-        case .torus: return 0.07
         }
     }
 
@@ -44,10 +43,6 @@ final class ProducerParityTests: XCTestCase {
             return scene.addBody(
                 size: F3(0.4, 0.12, 0.12), density: density, friction: 0.5,
                 position: position, rotation: rotation, shape: .capsule)
-        case .torus:
-            return scene.addBody(
-                size: F3(0.3, 0.07, 0.07), density: density, friction: 0.5,
-                position: position, rotation: rotation, shape: .torus)
         case .hull:
             let body = scene.addBody(
                 size: F3(repeating: 0.4), density: density, friction: 0.5,
@@ -60,20 +55,13 @@ final class ProducerParityTests: XCTestCase {
         }
     }
 
-    /// Torus pairs are left out: torus removed, as in Newton (the Metal narrow phase gives them
-    /// no contacts).
-    static func supported(_ a: Kind, _ b: Kind) -> Bool {
-        a != .torus && b != .torus
-    }
-
     /// A above B along z with `gap` between their z extents (negative =
-    /// overlap). A torus partner is offset so the other shape meets its ring.
+    /// overlap).
     static func pairScene(_ a: Kind, _ b: Kind, gap: Float, staticB: Bool = false) -> PhysicsScene {
         var scene = PhysicsScene(name: "\(a)-\(b)")
         scene.settings.collisionMargin = 0.01
-        let offset: Float = (a == .torus) != (b == .torus) ? 0.3 : 0
         addShape(b, to: &scene, at: .zero, dynamic: !staticB)
-        addShape(a, to: &scene, at: F3(offset, 0, halfHeight(a) + halfHeight(b) + gap), dynamic: true)
+        addShape(a, to: &scene, at: F3(0, 0, halfHeight(a) + halfHeight(b) + gap), dynamic: true)
         return scene
     }
 
@@ -81,7 +69,7 @@ final class ProducerParityTests: XCTestCase {
         try CollisionTestSupport.requireMetal()
         var failures: [String] = []
         for a in Kind.allCases {
-            for b in Kind.allCases where Self.supported(a, b) {
+            for b in Kind.allCases {
                 let scene = Self.pairScene(a, b, gap: -0.01)
                 let cpu = CollisionTestSupport.world(try CollisionTestSupport.cpuContacts(scene), scene: scene)
                 let gpu = CollisionTestSupport.world(try CollisionTestSupport.gpuContacts(scene), scene: scene)
@@ -91,10 +79,7 @@ final class ProducerParityTests: XCTestCase {
                 }
                 let normalAgreement = dot(c.normal, g.normal)
                 if normalAgreement < 0.99 { failures.append("\(a)-\(b): normals \(c.normal) vs \(g.normal)") }
-                // The CPU torus-capsule routine samples the spine without the
-                // Metal kernel's projection refinement, so its depth is coarse.
-                let coarse = Set([a, b]) == [.torus, .capsule]
-                if !coarse && abs(c.depth - g.depth) > 2e-3 {
+                if abs(c.depth - g.depth) > 2e-3 {
                     failures.append("\(a)-\(b): depth \(c.depth) vs \(g.depth)")
                 }
                 // The overlap is 1 cm along z.
@@ -215,7 +200,7 @@ final class ProducerParityTests: XCTestCase {
     func testSeparatedPairsProduceNoContacts() throws {
         try CollisionTestSupport.requireMetal()
         for a in Kind.allCases {
-            for b in Kind.allCases where Self.supported(a, b) {
+            for b in Kind.allCases {
                 // Beyond the margin and every speculative cap (0.25 m).
                 let scene = Self.pairScene(a, b, gap: 0.3)
                 XCTAssertEqual(try CollisionTestSupport.cpuContacts(scene).count, 0, "\(a)-\(b) cpu")
@@ -227,7 +212,7 @@ final class ProducerParityTests: XCTestCase {
     func testStaticPartnersExportWorldWitnesses() throws {
         try CollisionTestSupport.requireMetal()
         for a in Kind.allCases {
-            for b in Kind.allCases where Self.supported(a, b) {
+            for b in Kind.allCases {
                 let scene = Self.pairScene(a, b, gap: -0.01, staticB: true)
                 let cpu = CollisionTestSupport.world(try CollisionTestSupport.cpuContacts(scene), scene: scene)
                 let gpu = CollisionTestSupport.world(try CollisionTestSupport.gpuContacts(scene), scene: scene)

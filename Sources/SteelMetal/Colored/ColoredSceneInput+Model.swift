@@ -339,10 +339,6 @@ extension ColoredSceneInput {
         }
     }
 
-    /// Capsules a torus is made of: the colored step collides convex shapes, and a ring of
-    /// capsules along the torus's spine has its tube.
-    private static let torusSegments = 16
-
     /// The authored scene's colliders, each on the model body its scene body compiled to, on a
     /// body turning at a prescribed rate, or fixed in the world. A body may carry several, at
     /// their own poses.
@@ -414,20 +410,6 @@ extension ColoredSceneInput {
                     ]
                 case .cylinder, .cone, .ellipsoid:
                     parts = [curved(body: body, pose: Self.pose(frame), kind: collider.shape, size: size, friction: friction)]
-                case .torus:
-                    // The spine is a circle of radius size.x in the collider's XY plane; a segment
-                    // spans the chord between two of its points.
-                    let count = Self.torusSegments, half = Float.pi / Float(count)
-                    for segment in 0..<count {
-                        let angle = (2 * Float(segment) + 1) * half
-                        let outward = F3(cos(angle), sin(angle), 0), along = F3(-sin(angle), cos(angle), 0)
-                        let turned = Transform(
-                            position: outward * Float(size.x) * cos(half), rotation: Quat(from: F3(0, 0, 1), to: along))
-                        parts.append(
-                            capsule(
-                                body: body, pose: Self.pose(frame * turned), radius: size.y,
-                                halfHeight: size.x * Double(sin(half)), friction: friction))
-                    }
                 }
             }
             let angular = model.contactShapeAngularFriction.indices.contains(index)

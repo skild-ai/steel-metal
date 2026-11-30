@@ -11,7 +11,7 @@ struct CollisionProxy {
     var positionLin: F3
     var positionAng: Quat
     /// Full box extents; sphere: x = diameter; capsule: x = cylinder length,
-    /// y = radius; torus: x = major radius, y = minor radius.
+    /// y = radius.
     var size: F3
     var shape: BodyShape
     /// Linear and angular velocity. For an owner body, the body-origin
@@ -49,9 +49,6 @@ public enum CollisionSceneError: Error, Equatable, Sendable, CustomStringConvert
     case invalidAssetReference(collider: Int, asset: Int)
     case conflictingAssetSources(collider: Int)
     case invalidAssetGeometry(asset: String, reason: String)
-    /// Tori are non-convex and have no support map; a torus may not meet a
-    /// convex hull (the same restriction as avbd-metal).
-    case unsupportedTorusHull(colliderA: Int, colliderB: Int)
 
     public var description: String {
         switch self {
@@ -65,8 +62,6 @@ public enum CollisionSceneError: Error, Equatable, Sendable, CustomStringConvert
             return "collider \(collider) supplies multiple collision geometry sources"
         case let .invalidAssetGeometry(asset, reason):
             return "convex asset \(asset) is invalid: \(reason)"
-        case let .unsupportedTorusHull(colliderA, colliderB):
-            return "convex hull collision does not support torus pair \(colliderA)/\(colliderB)"
         }
     }
 }
@@ -149,11 +144,6 @@ struct CPUCollider {
             case .cylinder, .cone, .ellipsoid:
                 localBoundsHalf = collider.shape.curvedBoundsHalf(size: collider.size)
                 boundingRadius = collider.shape.curvedBoundingRadius(size: collider.size)
-            case .torus:
-                localBoundsHalf = F3(
-                    collider.size.x + collider.size.y,
-                    collider.size.x + collider.size.y, collider.size.y)
-                boundingRadius = collider.size.x + collider.size.y
             case .capsule:
                 localBoundsHalf = F3(
                     collider.size.y, collider.size.y,
@@ -186,8 +176,7 @@ struct CPUCollider {
 
 extension PhysicsScene {
     /// Validate the collision description of this scene: collider owners
-    /// and convex-asset references. The unsupported torus/hull pair depends
-    /// on the export worlds and is checked by `validateTorusHullPairs`.
+    /// and convex-asset references.
     func validateCollisionGeometry() throws {
         for (index, collider) in colliders.enumerated() {
             if collider.shape.isCurvedConvex, !collider.shape.validCurvedSize(collider.size) {
@@ -213,31 +202,6 @@ extension PhysicsScene {
                 guard convexAssets.indices.contains(asset) else {
                     throw CollisionSceneError.invalidAssetReference(collider: index, asset: asset)
                 }
-            }
-        }
-    }
-
-    /// Reject a hull and a torus that can meet under `policy` (filters,
-    /// groups and export worlds): a torus has no support map. Producers run
-    /// this when the export worlds are configured, or before their first
-    /// detection, so batched worlds that replicate both shapes are accepted.
-    func validateTorusHullPairs(policy: CollisionPairPolicy) throws {
-        let hulls = colliders.indices.filter {
-            colliders[$0].collisionEnabled
-                && (colliders[$0].convexAssetID != nil || !colliders[$0].convexHullVertices.isEmpty || colliders[$0].shape.isCurvedConvex)
-        }
-        let tori = colliders.indices.filter {
-            colliders[$0].collisionEnabled && colliders[$0].shape == .torus
-                && colliders[$0].convexAssetID == nil && colliders[$0].convexHullVertices.isEmpty
-        }
-        for hull in hulls {
-            for torus in tori
-            where canPotentiallyCollide(colliderA: hull, colliderB: torus)
-                && policy.pairAllowed(
-                    colliderA: hull, colliderB: torus,
-                    bodyA: colliders[hull].body, bodyB: colliders[torus].body)
-            {
-                throw CollisionSceneError.unsupportedTorusHull(colliderA: hull, colliderB: torus)
             }
         }
     }

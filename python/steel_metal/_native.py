@@ -249,7 +249,7 @@ class Source(ctypes.Structure):
 
 JOINT = {"prismatic": 0, "revolute": 1, "fixed": 2, "free": 3, "ball": 4, "d6": 5}
 SOLVE_MODE = {"serial": 0, "colored": 1}
-SHAPE = {"plane": 9, "none": 0, "sphere": 1, "box": 2, "capsule": 3, "torus": 4, "convex_hull": 5, "cylinder": 6, "cone": 7, "ellipsoid": 8}
+SHAPE = {"plane": 9, "none": 0, "sphere": 1, "box": 2, "capsule": 3, "convex_hull": 5, "cylinder": 6, "cone": 7, "ellipsoid": 8}
 JOINT_NAMES = {code: name for name, code in JOINT.items()}
 CONTACTS = {"auto": 0, "built-in": 1, "pipeline": 2}
 CONTACT_NAMES = {code: name for name, code in CONTACTS.items()} | {3: "colored"}

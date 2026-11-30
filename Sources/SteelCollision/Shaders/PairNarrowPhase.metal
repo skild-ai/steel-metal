@@ -132,11 +132,6 @@ kernel void np_collide_pairs(
         if (stA == SHAPE_MESH_SDF || stB == SHAPE_MESH_SDF) {
             continue;
         }
-        // Newton has no torus, nor does this narrow phase: a torus pair has no contacts.
-        if (stA == SHAPE_TORUS || stB == SHAPE_TORUS) {
-            if (lane == 0u) manifoldOfPair[gid] = MANIFOLD_NONE;
-            continue;
-        }
         const NPPair p = npLoadPair(pair, stA, stB, posLin, posAng, velLin, velAng, colliderOwner, shape,
                                     colliderLocalPosition, colliderLocalRotation);
         const NPPairMargins margins = npPairMargins(p, P, colliderLocalPosition, colliderFriction, velAng);

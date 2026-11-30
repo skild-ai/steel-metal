@@ -75,8 +75,6 @@ extension CPUNarrowPhase {
         let mesh = meshA ? a : b, other = meshA ? b : a
         let meshPose = meshA ? poseA : poseB, otherPose = meshA ? poseB : poseA
         guard let field = mesh.meshSDF else { return }
-        // A torus has no exact support map and no mesh contacts.
-        if !other.isInfinitePlane && other.meshSDF == nil && !other.hasConvexHull && other.shape == .torus { return }
         var reduction = MeshReduction(center: meshPose.position, orientation: meshPose.orientation, size: field.size)
 
         if other.isInfinitePlane {

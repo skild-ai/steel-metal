@@ -328,7 +328,7 @@ final class SteelModelBuilder {
             else {
                 throw SteelCError.invalid(
                     "link \(index): shape_type \(link.shape_type) is not a centered convex primitive; "
-                        + "add tori and hulls with steel_model_add_shape")
+                        + "add hulls with steel_model_add_shape")
             }
             let mat = try SteelShapeMaterialFields.validate(
                 gap: link.gap, surfaceMargin: link.surface_margin, adhesion: link.adhesion,
@@ -389,11 +389,6 @@ final class SteelModelBuilder {
             try positive(1)
             guard size.y >= 0, size.y.isFinite else {
                 throw SteelCError.invalid("\(what): capsule half length is negative")
-            }
-        case steel_shape_type(STEEL_SHAPE_TORUS):
-            try positive(2)
-            guard size.y < size.x else {
-                throw SteelCError.invalid("\(what): torus minor radius must be below the major radius")
             }
         case steel_shape_type(STEEL_SHAPE_CONVEX_HULL):
             guard (4...SceneCollider.maximumRawHullVertices).contains(vertices.count) else {
@@ -551,7 +546,7 @@ final class SteelModelBuilder {
             count[shape.link] += 1
             if count[shape.link] > 1 { return "link \(shape.link) has several shapes" }
             if shape.builtIn == nil {
-                let kind = ["none", "sphere", "box", "capsule", "torus", "convex hull",
+                let kind = ["none", "sphere", "box", "capsule", "unused", "convex hull",
                             "cylinder", "cone", "ellipsoid", "plane"][Int(shape.type)]
                 if shape.group != 0 { return "shape \(index) has collision group \(shape.group)" }
                 if shape.pose != .identity { return "shape \(index) (\(kind)) is not centred on its link" }

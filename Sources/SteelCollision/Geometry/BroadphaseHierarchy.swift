@@ -54,7 +54,6 @@ struct RigidBroadphaseHierarchy {
             switch collider.shape {
             case .sphere: return collider.size.x * 0.5
             case .cylinder, .cone, .ellipsoid: return collider.shape.curvedBoundingRadius(size: collider.size)
-            case .torus: return collider.size.x + collider.size.y
             case .capsule: return collider.size.x * 0.5 + collider.size.y
             case .box: return simd_length(collider.size * 0.5)
             }

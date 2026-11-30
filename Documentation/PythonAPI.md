@@ -28,7 +28,7 @@ Steel does not perform geometric contact matching. `contact_matching`, `contact_
 ## Status
 
 You build a model of revolute, prismatic, ball, fixed and free-root links with names and
-collision shapes (spheres, boxes, capsules, tori and convex hulls, several per link with local
+collision shapes (spheres, boxes, capsules and convex hulls, several per link with local
 poses, per-shape material and collision group, shape-pair filters) and an optional ground plane,
 create a batched sim with a Newton solve configuration, and step it on Metal. Joints and links are
 addressed by name (`sim.joint("elbow").target_pos[:] = 0.3`). Joint positions and velocities and the link poses are the
@@ -66,7 +66,7 @@ for t in range(1000):
 | `Pose(position=(x,y,z), rotation=(x,y,z,w))` | A rigid transform. |
 | `Link(joint, parent, parent_anchor, child_anchor, axis, mass, inertia, com, gravity_scale, armature, stiffness, damping, passive_stiffness, passive_damping, effort_limit, limits, velocity_limit, shape=None, friction=0.8, restitution=0.0)` | One body and the joint that attaches it to `parent` (a link index, or -1 for the world). `joint` is `revolute`, `prismatic`, `ball`, `fixed`, or `free` (roots only). `stiffness` and `damping` are the implicit PD drive gains. `shape` is its collision shape. |
 | `Sphere(radius)`, `Box(half_extents)`, `Capsule(radius, half_length)` | Collision shapes; a capsule runs along local z and `half_length` excludes the caps. As `Link.shape` they are centred on the body frame. A link never collides with its parent. |
-| `Torus(major_radius, minor_radius)`, `ConvexHull(vertices)` | A torus about local z; the convex hull of four or more points. Collision pipeline only. A torus never pairs with a hull (no support map): filter such pairs. |
+| `ConvexHull(vertices)` | The convex hull of four or more points. Collision pipeline only. |
 | `Collider(shape, pose=Pose(), friction=None, restitution=None, group=0)` | A shape placed by `pose` in the link's body frame. Material defaults to the link's. `group` 0 collides with everything; nonzero groups collide only with the same group. |
 | `Link(..., name="", joint_name="", colliders=())` | Names of the body and of its joint (unique when set), and more collision shapes. A link's shapes are `shape` (if any) then `colliders`, in that order. |
 | `Model.filter((link, k), (link, k))` | Two shapes never collide; `link` is a name or model-wide index, `k` indexes that link's shapes. `Model.links`, `link_index(name)`, `link_count`, `dof_count`. |
@@ -606,8 +606,7 @@ world. A world that needs more contact pairs than `max_contact_pairs_per_world` 
 alone (`CapacityError` under `"raise"`); the other worlds are bitwise unaffected (tested).
 
 Cylinders, cones, ellipsoids and per-shape contact gaps are supported.
-For arbitrary solids use convex hulls or compound convex shapes. The serial producer rejects
-a torus paired with a convex hull.
+For arbitrary solids use convex hulls or compound convex shapes.
 
 ## Loading robot descriptions
 

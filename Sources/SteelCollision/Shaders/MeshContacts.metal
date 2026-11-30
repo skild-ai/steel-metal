@@ -554,8 +554,7 @@ struct MeshPairQuery {
 };
 
 // The contacts of a pair with at least one mesh, written to `out.rows` (lane zero
-// owns the count after the final barrier). A torus has no exact support map and
-// no mesh contacts.
+// owns the count after the final barrier).
 inline void meshPairContacts(thread const MeshSDFPair& pair, float reach, float precision,
                              thread const MeshQueryData& data, uint lane, uint width,
                              thread MeshContactOutput& out, threadgroup atomic_uint* bins) {
@@ -570,7 +569,6 @@ inline void meshPairContacts(thread const MeshSDFPair& pair, float reach, float 
     query.meshB = pair.b.kind == SHAPE_MESH_SDF;
     query.planeSide = pair.a.kind == SHAPE_PLANE ? 0u : pair.b.kind == SHAPE_PLANE ? 1u : 2u;
     if (!query.meshA && !query.meshB) return;
-    if (pair.a.kind == SHAPE_TORUS || pair.b.kind == SHAPE_TORUS) return;
     MeshReduction reduction(bins, query.mesh(), lane, width);
     query.gather(reduction, lane, width);
     for (uint tile = 0; tile < meshReductionTiles; ++tile) {

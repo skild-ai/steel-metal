@@ -42,8 +42,7 @@ Dispatch order of one detection (`RigidContactGPUProducer.encodeDetection`):
 3. for scenes with compound bodies: `bp_count_hierarchy_pairs`, scan, `bp_emit_hierarchy_pairs`
    (indirect), `bp_finalize_hierarchy_pairs`;
 4. the indirect narrow-phase passes: `np_collide_pairs` (one 32-thread threadgroup per pair) takes
-   every pair but those containing a mesh SDF (`np_collide_mesh_sdf`); a torus pair (Newton has
-   no torus) gets no contacts;
+   every pair but those containing a mesh SDF (`np_collide_mesh_sdf`);
 5. `rigid_contact_export_header`, `rigid_contact_export` (indirect).
 
 Provenance: everything here comes from avbd-metal's `Sources/PhysicsAVBD/Shaders`

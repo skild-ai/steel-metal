@@ -74,7 +74,7 @@ public enum SteelSceneCompiler {
     /// Features the v1 Steel backend can honor.
     public static let supportedFeatures: SceneFeatures = [
         .rigidBodies, .hingeJoints, .sphericalJoints, .weldJoints,
-        .restitution, .capsules, .tori, .convexHulls,
+        .restitution, .capsules, .convexHulls,
         .customStaticGeometry, .kinematicSurfaces, .meshSDF,
     ]
 
@@ -661,21 +661,6 @@ public enum SteelSceneCompiler {
             case .cylinder, .cone, .ellipsoid:
                 let moments = body.shape.curvedMassProperties(size: SIMD3<Double>(body.size))
                 return (Float(moments.volume) * body.density, F3(moments.inertia) * body.density)
-            case .torus:
-                let major = body.size.x
-                let minor = body.size.y
-                let m = max(
-                    2 * .pi * .pi * major * minor * minor
-                        * body.density, 1e-6)
-                let diameter =
-                    m
-                    * (major * major / 2
-                        + 5 * minor * minor / 8)
-                let axis =
-                    m
-                    * (major * major
-                        + 3 * minor * minor / 4)
-                return (m, F3(diameter, diameter, axis))
             default:
                 let m = max(body.density * body.size.x * body.size.y * body.size.z, 1e-6)
                 let h = body.size / 2
@@ -696,7 +681,7 @@ public enum SteelSceneCompiler {
                     radius: size.y,
                     halfLength: size.x / 2)
             case .box: return .box(size / 2)
-            case .torus, .cylinder, .cone, .ellipsoid: return .none
+            case .cylinder, .cone, .ellipsoid: return .none
             }
         }
         func steelBody(_ i: Int) -> SteelBody {
@@ -957,7 +942,7 @@ public enum SteelSceneCompiler {
                     radius: size.y,
                     halfLength: size.x / 2)
             case .box: return .box(size / 2)
-            case .torus, .cylinder, .cone, .ellipsoid: return .none
+            case .cylinder, .cone, .ellipsoid: return .none
             }
         }
 
