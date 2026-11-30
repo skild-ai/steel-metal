@@ -19,10 +19,7 @@ standalone; later files use what earlier files declare.
 | `PolyhedralSeparation.metal` | Complete polyhedral SAT witness (certified fallback), enlarged-portal support gap, query statistics | none |
 | `RoundShapes.metal` | Segment closest point, torus frame and spine projection | none |
 | `PairContacts.metal` | One contact routine per pair family: hull, capsule, torus, sphere, box | none |
-| `MeshSDF.metal` | Mesh SDF sampling, analytic distance queries, per-point witnesses | Shared narrow-phase functions |
-| `MeshSDFTranslation.metal` | First contact between translating triangle surfaces and their finite bearing footprints | Shared narrow-phase functions |
-| `MeshSDFMotion.metal` | Current and swept contact selection for mesh pairs | Shared narrow-phase functions |
-| `MeshNarrowPhaseWork.metal` | Optional tiled caches for the mesh query | none |
+| `MeshContacts.metal` | Mesh pairs after Newton: mesh vertices on a plane, feature-edge deepest points in the other mesh's field, the triangle midphase and the hand-off for triangle-vs-convex contacts, Newton's contact-reduction slots | Shared narrow-phase functions |
 | `NarrowPhaseQuery.metal` | Ordinary geometry dispatch shared by both GPU producers | none |
 | `NarrowPhase.metal` | Serial buffer adapter and manifold writing | `np_collide_analytic`, `np_collide_convex`, `np_collide_mesh_sdf` |
 | `ContactExport.metal` | Manifolds to the SteelCore contact ABI, batch header, per-world demand | `rigid_contact_export`, `rigid_contact_export_header` |

@@ -189,14 +189,10 @@ inline void npCollidePass(device const float4* posLin,
 #if NP_ENABLE_MESH_SDF
     MeshContactOutput mesh{meshRows, 0u, float3(0)};
     if (SDF_PASS) {
-        const MeshSDFPair query{
-            NPCShape{p.ia, p.stA, p.centerA, p.qA, p.shapeA},
-            NPCShape{p.ib, p.stB, p.centerB, p.qB, p.shapeB},
-            p.stA == SHAPE_HULL ? colliderHullRange[p.ia] : uint2(0),
-            p.stB == SHAPE_HULL ? colliderHullRange[p.ib] : uint2(0)};
-        const MeshSDFMotion motion{{P.dt * p.vA, P.dt * p.vB}, {P.dt * p.omegaA, P.dt * p.omegaB}};
-        meshPairContactsForStep(query, motion, margins, baseGap, pairParams.collisionMargin, convexHullVertices,
-                                fields, distances, samples, lane, width, mesh, edgeBins);
+        const MeshSDFPair query{NPCShape{p.ia, p.stA, p.centerA, p.qA, p.shapeA},
+                                NPCShape{p.ib, p.stB, p.centerB, p.qB, p.shapeB}, p.ia, p.ib};
+        const MeshQueryData data{fields, distances, samples, colliderHullRange, convexHullVertices};
+        meshPairContacts(query, pairParams.collisionMargin, margins, data, lane, width, mesh, edgeBins);
         if (lane != 0u) return;
     } else
 #endif
@@ -355,7 +351,7 @@ kernel void np_collide_mesh_sdf(
         uint gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
         uint width [[threads_per_simdgroup]], uint simdGroup [[simdgroup_index_in_threadgroup]]) {
     // The 64-thread dispatch owns two independent 32-lane pair queries.
-    threadgroup atomic_uint edgeBins[2][meshEdgeSlots];
+    threadgroup atomic_uint edgeBins[2][meshReductionSlots];
     threadgroup MeshContactRow meshRows[2][MESH_MANIFOLD_CAPACITY];
     npCollidePass<false, true>(posLin, posAng, velLin, velAng, pairs, counters, manifolds, P, colliderOwner,
                                 shapeType, shape, colliderLocalPosition, colliderLocalRotation, colliderFriction,

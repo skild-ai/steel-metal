@@ -6,15 +6,12 @@ import SteelCore
 // float4/uint4-granular so the layouts match exactly; RigidContactGPUProducer
 // checks the strides when it compiles the library.
 
-/// Inline ordinary rows and the mesh query's scratch capacity.
+/// Inline ordinary rows and the mesh query's capacity.
 let collisionConvexMaxContacts = 8
 let collisionSurfacePatchContacts = 16
-let collisionMeshEdgeNormalBins = 20
-let collisionMeshDirectionSlots = 7
-let collisionMeshSpatialSlots = 100
-// Reserve the ordinary patch plus the directional and material-cell winners.
-let collisionMaxContacts = collisionSurfacePatchContacts
-    + collisionMeshEdgeNormalBins * collisionMeshDirectionSlots + collisionMeshSpatialSlots
+/// A mesh pair keeps the winners of Newton's reduction slots (MeshContacts.metal): twenty
+/// normal bins with six spatial extremes and a deepest contact each, and a hundred voxel cells.
+let collisionMaxContacts = 20 * (6 + 1) + 100
 
 /// `CollisionParams` in 00_collision_types.metal.
 struct CollisionParamsGPU {

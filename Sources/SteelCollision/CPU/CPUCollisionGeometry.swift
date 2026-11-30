@@ -84,7 +84,8 @@ struct CPUCollider {
     var convexHullVertices: [F3]
     var convexAssetID: Int?
     let meshSDF: MeshSDF?
-    var sdfSamples: [F3] = []
+    /// The feature edges of a mesh collider (mesh-mesh contacts).
+    let meshEdges: [MeshFeatureEdge]
     var usesWorldSpaceRoundAnchor: Bool
     var localBoundsCenter: F3
     var localBoundsHalf: F3
@@ -115,6 +116,7 @@ struct CPUCollider {
         convexHullVertices = collider.convexHullVertices
         convexAssetID = collider.convexAssetID
         meshSDF = collider.meshSDF
+        meshEdges = collider.meshSDF.map(MeshSDFUpload.featureEdges) ?? []
         usesWorldSpaceRoundAnchor = collider.usesWorldSpaceRoundAnchor
 
         if let convexAssetID = collider.convexAssetID {

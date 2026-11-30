@@ -3,14 +3,7 @@ import Foundation
 import Metal
 
 private func meshContactLayoutDefines(capacity: Int) -> String {
-    """
-    #define MESH_MANIFOLD_CAPACITY \(capacity)
-    #define MESH_SURFACE_PATCH_CAPACITY \(collisionSurfacePatchContacts)
-    #define MESH_EDGE_NORMAL_BINS \(collisionMeshEdgeNormalBins)
-    #define MESH_DIRECTION_SLOTS \(collisionMeshDirectionSlots)
-    #define MESH_SPATIAL_SLOTS \(collisionMeshSpatialSlots)
-
-    """
+    "#define MESH_MANIFOLD_CAPACITY \(capacity)\n"
 }
 
 /// Compiles the collision kernels (Shaders/*.metal, concatenated in filename
@@ -132,7 +125,7 @@ final class CollisionShaderLibrary {
     }
 
     static let bundleName = "steel-metal_SteelCollision.bundle"
-    static let meshSourceFiles: Set<String> = ["MeshSDF.metal", "MeshSDFTranslation.metal", "MeshSDFMotion.metal", "MeshNarrowPhaseWork.metal"]
+    static let meshSourceFiles: Set<String> = ["MeshContacts.metal"]
     /// The packed-scene narrow phase is compiled by its consumers, after their packed layout.
     static let packedSourceFiles: Set<String> = ["PackedNarrowPhase.metal"]
 
@@ -148,10 +141,7 @@ final class CollisionShaderLibrary {
         "PolyhedralSeparation.metal",
         "RoundShapes.metal",
         "PairContacts.metal",
-        "MeshSDF.metal",
-        "MeshSDFTranslation.metal",
-        "MeshSDFMotion.metal",
-        "MeshNarrowPhaseWork.metal",
+        "MeshContacts.metal",
         "NarrowPhaseQuery.metal",
         "NarrowPhase.metal",
         "ContactExport.metal",
@@ -232,10 +222,11 @@ package func packedNarrowPhaseMetalSource() throws -> String {
     return try String(contentsOf: url, encoding: .utf8)
 }
 
-/// Shared SDF pair geometry and the layout of the immutable asset buffers.
+/// The mesh pair query (MeshContacts.metal) with the support maps it uses,
+/// and the layout of the immutable asset buffers.
 package func meshSDFQueryMetalSource() throws -> String {
     let files = try CollisionShaderLibrary.sourceURLs().filter {
-        ["CollisionTypes.metal", "MeshSDF.metal", "MeshSDFTranslation.metal", "MeshSDFMotion.metal", "MeshNarrowPhaseWork.metal"].contains($0.lastPathComponent)
+        ["CollisionTypes.metal", "SupportMapping.metal", "MeshContacts.metal"].contains($0.lastPathComponent)
     }
     let source = try files.map { try String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")
     return meshContactLayoutDefines(capacity: collisionMaxContacts) + source + "\nstatic_assert(sizeof(MeshSDFCollider) == \(MemoryLayout<MeshSDFColliderGPU>.stride), \"MeshSDFCollider layout\");\n"

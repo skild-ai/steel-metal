@@ -99,13 +99,9 @@ public final class RigidContactCPUProducer {
         exported.reserveCapacity(scene.colliders.count * 4)
         contacts.reserveCapacity(8)
 
-        let hasSDF = scene.colliders.contains { $0.meshSDF != nil && $0.collisionEnabled }
         for (shapeIndex, collider) in scene.colliders.enumerated()
         where collider.collisionEnabled && policy.participates(shapeIndex) {
-            var geometry = CPUCollider(index: shapeIndex, collider: collider, assets: scene.convexAssets)
-            if hasSDF && geometry.meshSDF == nil && !geometry.hasConvexHull && !geometry.isInfinitePlane {
-                geometry.sdfSamples = sdfPrimitiveSamples(collider.shape, size: collider.size)
-            }
+            let geometry = CPUCollider(index: shapeIndex, collider: collider, assets: scene.convexAssets)
             proxies.append(Proxy(shapeIndex: shapeIndex, collider: collider, geometry: geometry))
         }
     }

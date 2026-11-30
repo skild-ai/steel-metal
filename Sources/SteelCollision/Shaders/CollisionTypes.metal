@@ -30,13 +30,6 @@ using namespace metal;
 #define MESH_MANIFOLD_CAPACITY MAX_CONTACTS
 #endif
 
-// Space reserved for the ordinary surface patch, including swept impacts.
-#if defined(MESH_SURFACE_PATCH_CAPACITY) && MESH_MANIFOLD_CAPACITY >= MESH_SURFACE_PATCH_CAPACITY
-#define MESH_PATCH_CAPACITY MESH_SURFACE_PATCH_CAPACITY
-#else
-#define MESH_PATCH_CAPACITY MESH_MANIFOLD_CAPACITY
-#endif
-
 // World-space witness pairs shared by the narrow phases.
 struct NPContact {
     float3 xA;
@@ -57,7 +50,6 @@ template <int Capacity> struct NPContactPatch {
     NPContact contacts[Capacity];
 };
 using NPPairContacts = NPContactPatch<MAX_CONTACTS>;
-using MeshSurfacePatch = NPContactPatch<MESH_PATCH_CAPACITY>;
 
 
 // Anchor flags in ContactManifold.header.w.
