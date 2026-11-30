@@ -90,7 +90,7 @@ struct PairGeometryUpload {
                         size.x, size.y, size.z)
                     hull = boxHull(kind.curvedBoundsHalf(size: size))
                 case .torus:
-                    // Tori keep the serial analytic routine (TorusContacts.metal).
+                    // Newton has no torus: the pair kernel gives its pairs no contacts.
                     record.geometry.x = 0
                     hull = boxHull(F3(size.x + size.y, size.x + size.y, size.y))
                 }

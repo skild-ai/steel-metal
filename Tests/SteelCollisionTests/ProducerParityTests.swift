@@ -60,8 +60,10 @@ final class ProducerParityTests: XCTestCase {
         }
     }
 
+    /// Torus pairs are left out: torus removed, as in Newton (the Metal narrow phase gives them
+    /// no contacts).
     static func supported(_ a: Kind, _ b: Kind) -> Bool {
-        !((a == .torus && b == .hull) || (a == .hull && b == .torus))
+        a != .torus && b != .torus
     }
 
     /// A above B along z with `gap` between their z extents (negative =

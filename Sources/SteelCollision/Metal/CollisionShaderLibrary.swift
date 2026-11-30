@@ -16,7 +16,7 @@ private func meshContactLayoutDefines(capacity: Int) -> String {
 /// Compiles the collision kernels (Shaders/*.metal, concatenated in the order
 /// below; see Shaders/README.md) and caches one pipeline set per device and
 /// configuration, so producers built for many scenes share them. Two
-/// libraries: the broad phase, mesh SDF and torus kernels and the export; and
+/// libraries: the broad phase, the mesh SDF kernel and the export; and
 /// the shared pair narrow phase, compiled with the colored step's
 /// support-mapping switches so both solvers compute the same contacts.
 final class CollisionShaderLibrary {
@@ -26,7 +26,7 @@ final class CollisionShaderLibrary {
         "scan_blocks", "scan_block_sums", "scan_add_offsets", "scan_prepare_pairs",
         "bp_count", "bp_scatter", "bp_rank_cells", "bp_count_pairs", "bp_emit_pairs",
         "bp_finalize_pairs", "bp_count_hierarchy_pairs", "bp_emit_hierarchy_pairs",
-        "bp_finalize_hierarchy_pairs", "np_collide_torus",
+        "bp_finalize_hierarchy_pairs",
         "rigid_contact_export", "rigid_contact_export_header", "rigid_contact_flag_pairs",
     ]
     static let pairKernel = "np_collide_pairs"
@@ -143,7 +143,6 @@ final class CollisionShaderLibrary {
         "BroadPhaseHierarchy.metal",
         "SupportMapping.metal",
         "ManifoldWriter.metal",
-        "TorusContacts.metal",
         "MeshSDF.metal",
         "MeshSDFTranslation.metal",
         "MeshSDFMotion.metal",

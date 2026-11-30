@@ -2,10 +2,9 @@
 using namespace metal;
 
 // ============================================================================
-// Narrow-phase kernels of the pairs the shared pair narrow phase does not take
-// (PairNarrowPhase.metal takes every other pair): mesh SDF pairs, one SIMD
-// group per pair, and tori, one thread per pair. Each writes the
-// ContactManifold of its pairs and skips the rest of the pair stream.
+// Mesh SDF pairs, one SIMD group per pair: the pairs the shared pair narrow
+// phase (PairNarrowPhase.metal) does not take. Writes the ContactManifold of
+// its pairs and skips the rest of the pair stream.
 // ============================================================================
 
 #if !NP_ENABLE_MESH_SDF
@@ -45,9 +44,8 @@ inline void npCollidePass(device const float4* posLin,
     const uint2 pair = pairs[gid];
     const uint stA = shapeType[pair.x] & SHAPE_KIND_MASK, stB = shapeType[pair.y] & SHAPE_KIND_MASK;
     const bool sdfPair = stA == SHAPE_MESH_SDF || stB == SHAPE_MESH_SDF;
-    const bool torusPair = stA == SHAPE_TORUS || stB == SHAPE_TORUS;
-    // Reject the other kernels' pairs before loading poses.
-    if (SDF_PASS != sdfPair || (!SDF_PASS && !torusPair))
+    // Reject the other kernel's pairs before loading poses.
+    if (!sdfPair)
         return;
 
     const NPPair p = npLoadPair(pair, stA, stB, posLin, posAng, velLin, velAng, colliderOwner, shape,
@@ -68,13 +66,8 @@ inline void npCollidePass(device const float4* posLin,
         meshPairContactsForStep(query, motion, margins.margins, margins.baseGap, margins.params.collisionMargin,
                                 convexHullVertices, fields, distances, samples, lane, width, mesh, edgeBins);
         if (lane != 0u) return;
-    } else
-#endif
-    if (p.stA == SHAPE_PLANE || p.stB == SHAPE_PLANE) {
-        npTorusPlaneContacts(p, margins.params.collisionMargin, primitive);
-    } else {
-        npTorusPairContacts(p, margins.params, primitive);
     }
+#endif
 #if NP_ENABLE_MESH_SDF
     NPManifoldView found{SDF_PASS ? nullptr : primitive.contacts, meshRows,
                          SDF_PASS ? int(mesh.count) : primitive.count, SDF_PASS ? mesh.normalBA : primitive.normalBA};
@@ -84,24 +77,6 @@ inline void npCollidePass(device const float4* posLin,
     npKeepWithinGaps(found, p, margins, P, colliderFriction, velAng);
     npPublishManifold(found, p, roundA, roundB, gid, SDF_PASS, counters, manifolds, manifoldOfPair, manifoldCapacity,
                       colliderFriction, P, overflow);
-}
-
-// Torus pairs: one thread per pair.
-kernel void np_collide_torus(
-    device const float4* posLin [[buffer(0)]], device const float4* posAng [[buffer(1)]],
-    device const float4* velLin [[buffer(2)]], device const float4* velAng [[buffer(3)]],
-    device const uint2* pairs [[buffer(4)]], device atomic_uint* counters [[buffer(5)]],
-    device ContactManifold* manifolds [[buffer(6)]], constant CollisionParams& P [[buffer(7)]],
-    device const uint* colliderOwner [[buffer(8)]], device const uint* shapeType [[buffer(9)]],
-    device const float4* shape [[buffer(10)]], device const float4* colliderLocalPosition [[buffer(11)]],
-    device const float4* colliderLocalRotation [[buffer(12)]],
-    device const float4* colliderFriction [[buffer(13)]], device const uint2* colliderHullRange [[buffer(14)]],
-    device const float4* convexHullVertices [[buffer(15)]],
-    device uint* manifoldOfPair [[buffer(22)]], constant uint& manifoldCapacity [[buffer(23)]],
-    uint gid [[thread_position_in_grid]]) {
-    npCollidePass<false>(posLin, posAng, velLin, velAng, pairs, counters, manifolds, P, colliderOwner, shapeType, shape,
-                         colliderLocalPosition, colliderLocalRotation, colliderFriction, colliderHullRange,
-                         convexHullVertices, manifoldOfPair, manifoldCapacity, gid);
 }
 
 #if NP_ENABLE_MESH_SDF

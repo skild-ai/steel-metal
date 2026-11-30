@@ -66,7 +66,6 @@ final class MeshSDFTests: XCTestCase {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let primitives = try CollisionShaderLibrary.shared(device: device)
         XCTAssertNotNil(primitives.pipelines[CollisionShaderLibrary.pairKernel])
-        XCTAssertNotNil(primitives.pipelines["np_collide_torus"])
         XCTAssertNil(primitives.pipelines["np_collide_mesh_sdf"])
     }
 

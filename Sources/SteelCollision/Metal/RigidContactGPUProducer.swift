@@ -77,8 +77,6 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     /// Whether any pair with a cooked hull can collide; otherwise the convex
     /// narrow-phase kernel is never dispatched.
     public private(set) var hasPotentialHullPair: Bool
-    /// Whether any enabled collider is a torus, so the torus kernel runs.
-    private let hasTorus: Bool
     /// Speculative look-ahead of the query, seconds: contacts are kept when
     /// the gap closes within this time at the published velocities (capped).
     public var timeStep: Float
@@ -190,10 +188,6 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         timeStep = scene.settings.dt
 
         hasPotentialHullPair = Self.potentialHullPair(in: scene, convex: convex, enabled: enabled, policy: policy)
-        hasTorus = enabled.contains {
-            scene.colliders[$0].shape == .torus && convex.colliderAssetIDs[$0] == UInt32.max
-                && scene.colliders[$0].meshSDF == nil && !scene.colliders[$0].isInfinitePlane
-        }
         // Small scenes are cheap; a saturated pair list would silently drop a
         // scheduling-dependent subset of pairs, so overflow fails instead.
         pairCapacity = max(4096, enabled.count * maxPairsPerBody)
@@ -1086,8 +1080,8 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             e.setBuffer(self.manifoldOfPair, offset: 0, index: 22)
             e.setBytes(&contactCapacity, length: 4, index: 23)
         }
-        // Every pair but mesh SDF pairs and tori: the shared pair narrow phase, one 32-thread
-        // threadgroup per pair.
+        // Every pair but mesh SDF pairs: the shared pair narrow phase, one 32-thread threadgroup
+        // per pair.
         encoder.setComputePipelineState(library.pipeline(CollisionShaderLibrary.pairKernel))
         bindNarrowPhase(encoder)
         encoder.setBuffers(
@@ -1099,12 +1093,6 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         encoder.dispatchThreadgroups(
             indirectBuffer: dispatchArgs, indirectBufferOffset: 24,
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-        if hasTorus {
-            dispatchIndirect(encoder, "np_collide_torus") { e in
-                bindNarrowPhase(e)
-                e.setBuffers([self.hullRange, self.hullVertices], offsets: [0, 0], range: 14..<16)
-            }
-        }
         if !meshSDFBuffers.isEmpty {
             dispatchIndirect(encoder, "np_collide_mesh_sdf", argumentsOffset: 12) { e in
                 bindNarrowPhase(e)

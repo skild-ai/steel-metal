@@ -2,8 +2,8 @@
 using namespace metal;
 
 // ============================================================================
-// The serial producer's pair narrow phase: every pair but mesh SDF pairs and
-// tori (NarrowPhase.metal) runs the shared narrow phase of
+// The serial producer's pair narrow phase: every pair but mesh SDF pairs
+// (NarrowPhase.metal) runs the shared narrow phase of
 // PackedNarrowPhase.metal, the one the colored step runs, on the producer's
 // buffers. One threadgroup of 32 threads takes one pair at a time; lane 0
 // collects the pair's contacts and writes its ContactManifold.
@@ -129,7 +129,12 @@ kernel void np_collide_pairs(
     for (uint gid = group; gid < pairCount; gid += max(groups, 1u)) {
         const uint2 pair = pairs[gid];
         const uint stA = shapeType[pair.x] & SHAPE_KIND_MASK, stB = shapeType[pair.y] & SHAPE_KIND_MASK;
-        if (stA == SHAPE_MESH_SDF || stB == SHAPE_MESH_SDF || stA == SHAPE_TORUS || stB == SHAPE_TORUS) {
+        if (stA == SHAPE_MESH_SDF || stB == SHAPE_MESH_SDF) {
+            continue;
+        }
+        // Newton has no torus, nor does this narrow phase: a torus pair has no contacts.
+        if (stA == SHAPE_TORUS || stB == SHAPE_TORUS) {
+            if (lane == 0u) manifoldOfPair[gid] = MANIFOLD_NONE;
             continue;
         }
         const NPPair p = npLoadPair(pair, stA, stB, posLin, posAng, velLin, velAng, colliderOwner, shape,
