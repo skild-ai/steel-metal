@@ -106,36 +106,28 @@ final class CollisionShaderLibrary {
         } else {
             options.fastMathEnabled = true
         }
-        let library: MTLLibrary
+        // The scalar library and the cooperative one compile at once, then every kernel's pipeline.
+        let scalarSource = (cooperativeConvex ? "#define NPC_SKIP_LARGE 1\n" : "") + source
+        let cooperativeSource = "#define NPC_SIMD 1\n#define NPC_COOPERATIVE_PASS 1\n" + source
+        let libraries: [MTLLibrary]
         do {
-            // With a cooperative pass the scalar convex kernel leaves large pairs to it.
-            library = try device.makeLibrary(
-                source: (cooperativeConvex ? "#define NPC_SKIP_LARGE 1\n" : "") + source, options: options)
+            libraries = try concurrentMap(cooperativeConvex ? 2 : 1) {
+                try device.makeLibrary(source: $0 == 0 ? scalarSource : cooperativeSource, options: options)
+            }
         } catch {
             throw RigidContactGPUProducer.ProducerError.shaderCompile("\(error)")
         }
+        let kernels = (meshSDF ? Self.kernelNames.union(["np_collide_mesh_sdf"]) : Self.kernelNames).sorted()
+        let jobs = kernels.map { (library: libraries[0], name: $0) }
+            + (cooperativeConvex ? [(library: libraries[1], name: "np_collide_convex_wide")] : [])
+        let built = try concurrentMap(jobs.count) { index -> MTLComputePipelineState in
+            guard let function = jobs[index].library.makeFunction(name: jobs[index].name) else {
+                throw RigidContactGPUProducer.ProducerError.kernelMissing(jobs[index].name)
+            }
+            return try device.makeLabeledPipeline(function)
+        }
         var pipelines: [String: MTLComputePipelineState] = [:]
-        let kernels = meshSDF ? Self.kernelNames.union(["np_collide_mesh_sdf"]) : Self.kernelNames
-        for name in kernels {
-            guard let function = library.makeFunction(name: name) else {
-                throw RigidContactGPUProducer.ProducerError.kernelMissing(name)
-            }
-            pipelines[name] = try device.makeLabeledPipeline(function)
-        }
-        if cooperativeConvex {
-            // The same convex query compiled for one SIMD group per pair.
-            let cooperative: MTLLibrary
-            do {
-                cooperative = try device.makeLibrary(
-                    source: "#define NPC_SIMD 1\n#define NPC_COOPERATIVE_PASS 1\n" + source, options: options)
-            } catch {
-                throw RigidContactGPUProducer.ProducerError.shaderCompile("\(error)")
-            }
-            guard let function = cooperative.makeFunction(name: "np_collide_convex_wide") else {
-                throw RigidContactGPUProducer.ProducerError.kernelMissing("np_collide_convex_wide")
-            }
-            pipelines["np_collide_convex_wide"] = try device.makeLabeledPipeline(function)
-        }
+        for (job, pipeline) in zip(jobs, built) { pipelines[job.name] = pipeline }
         self.pipelines = pipelines
     }
 

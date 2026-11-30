@@ -29,6 +29,8 @@ final class GalleryThumbnails: ObservableObject {
     private let viewer: URL
     private var queue: [SceneIndex.Entry] = []
     private var running: Process?
+    /// Set when a scene is opened while an image renders: that render is stopped and redone later.
+    private var interrupted = false
     private var paused = true
 
     /// `viewer` is the `steel-viewer` executable that renders the images.
@@ -61,8 +63,15 @@ final class GalleryThumbnails: ObservableObject {
         renderNext()
     }
 
-    /// Starts no new image; the one rendering finishes.
-    func pause() { paused = true }
+    /// Stops rendering: the image in progress is abandoned and queued again, so an opening scene
+    /// never waits behind a second viewer compiling another scene's shaders.
+    func pause() {
+        paused = true
+        if let running, running.isRunning {
+            interrupted = true
+            running.terminate()
+        }
+    }
 
     /// Ends the rendering process, when the window closes.
     func stop() {
@@ -109,7 +118,13 @@ final class GalleryThumbnails: ObservableObject {
         Task {
             let failure = await Self.run(process, errors: errors)
             running = nil
-            images[entry.name] = failure.map(Thumbnail.failed) ?? store(partial, for: entry)
+            if interrupted {
+                interrupted = false
+                try? FileManager.default.removeItem(at: partial)
+                queue.insert(entry, at: 0)
+            } else {
+                images[entry.name] = failure.map(Thumbnail.failed) ?? store(partial, for: entry)
+            }
             renderNext()
         }
     }

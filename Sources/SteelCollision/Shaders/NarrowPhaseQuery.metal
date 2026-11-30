@@ -21,13 +21,15 @@ inline NPBox npOrientedBox(float3 center, float4 rotation, float3 size) {
             q_rotate(rotation, float3(0, 0, 1))};
 }
 
-template <bool CONVEX>
+// HULL_ONLY: the caller passes only plane or support-mapped pairs (the serial convex kernels),
+// so the analytic branches are not compiled into it.
+template <bool CONVEX, bool HULL_ONLY = false>
 inline bool npQueryOrdinaryPair(thread const NPPair& p, thread const CollisionParams& params,
                                 thread const NPCollisionHullTables& hulls, device atomic_uint* stats,
                                 device atomic_uint* poison, thread NPPairContacts& out) {
     if (p.stA == SHAPE_PLANE || p.stB == SHAPE_PLANE) {
         npPlanePairContacts(p, params.collisionMargin, hulls.ranges, hulls.vertices, out);
-    } else if (CONVEX && npUsesConvexQuery(p.stA, p.stB)) {
+    } else if (HULL_ONLY || (CONVEX && npUsesConvexQuery(p.stA, p.stB))) {
         return npHullPairContacts(p, params, stats, hulls.ranges, hulls.vertices, hulls.assets,
                                  hulls.hulls, hulls.faces, hulls.corners, hulls.edges, poison, out);
     } else if (p.stA == SHAPE_TORUS || p.stB == SHAPE_TORUS) {

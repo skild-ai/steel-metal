@@ -412,7 +412,7 @@ inline NPCResult npcFlatFaceWitness(thread const NPCShape& shape,
 // until the hull has moved the nearer axial escape distance. If both ends
 // are at least that far inside the rim, no shorter translation can remove
 // the segment from the cylinder, including a translation across the side.
-inline NPCResult npcCylinderPenetrationWitness(thread const NPCShape& a,
+NPC_COLD NPCResult npcCylinderPenetrationWitness(thread const NPCShape& a,
                                                thread const NPCShape& b,
                                                device const uint2* ranges,
                                                device const float4* vertices) {
@@ -449,7 +449,7 @@ inline NPCResult npcCylinderPenetrationWitness(thread const NPCShape& a,
 }
 
 // Certify separation in either feature order and return points in the caller's A/B order.
-inline NPCResult npcEitherFlatFaceWitness(thread const NPCShape& a, thread const NPCShape& b,
+NPC_COLD NPCResult npcEitherFlatFaceWitness(thread const NPCShape& a, thread const NPCShape& b,
                                             device const uint2* ranges, device const float4* vertices) {
     NPCResult face = npcFlatFaceWitness(a, b, ranges, vertices);
     if (face.valid) return face;
@@ -663,7 +663,7 @@ inline bool npcCorrectedMPRInAFrameIsConsistent(thread const NPCResult& result) 
            && length(tangentResidual) <= tolerance;
 }
 
-inline NPCResult npcMPRWithEnlarge(thread const NPCShape& a,
+NPC_COLD NPCResult npcMPRWithEnlarge(thread const NPCShape& a,
                                    thread const NPCShape& b,
                                    device const uint2* colliderHullRange,
                                    device const float4* convexHullVertices,

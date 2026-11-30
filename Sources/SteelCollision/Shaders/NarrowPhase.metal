@@ -204,7 +204,7 @@ inline void npCollidePass(device const float4* posLin,
         const NPCollisionHullTables hulls{colliderHullRange, convexHullVertices, colliderConvexAssetID,
                                          convexHulls, convexFaces, convexFaceVertexIndices, convexEdges};
         // In a cooperative pass every lane evaluates the query; lane 0 alone records statistics.
-        npQueryOrdinaryPair<CONVEX_PASS>(p, pairParams, hulls, COOP && lane != 0u ? nullptr : counters,
+        npQueryOrdinaryPair<CONVEX_PASS, CONVEX_PASS && !SDF_PASS>(p, pairParams, hulls, COOP && lane != 0u ? nullptr : counters,
                                          COOP && lane != 0u ? nullptr : convexQueryPoison, primitive);
         if (p.stA == SHAPE_BOX && p.stB == SHAPE_BOX) roundA = roundB = false;
     }

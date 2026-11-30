@@ -611,7 +611,7 @@ inline float npcPolyFaceWidth(thread const NPCShape& shape, NPCPolyFace face,
     return 0.5f * fabs(area) / max(max(span.x, span.y), 1e-8f);
 }
 
-inline int npcBuildPolyhedralManifold(thread const NPCShape& a,
+NPC_COLD int npcBuildPolyhedralManifold(thread const NPCShape& a,
                                       thread const NPCShape& b,
                                       float3 normalAtoB,
                                       float detectDistance,

@@ -182,7 +182,7 @@ inline bool npcSATAxisSerial(thread const NPCShape& a, thread const NPCShape& b,
 // normal and both shapes' frame axes as an additional rejection bound.
 // Keep the MPR witnesses intact: projecting support vertices to a common
 // tangent midpoint does not generally put either point on its hull surface.
-inline float npcEnlargedSupportGap(thread const NPCShape& a,
+NPC_COLD float npcEnlargedSupportGap(thread const NPCShape& a,
                                    thread const NPCShape& b,
                                    device const uint2* ranges,
                                    device const float4* vertices,
@@ -208,7 +208,7 @@ inline float npcEnlargedSupportGap(thread const NPCShape& a,
     return bestGap;
 }
 
-inline NPCResult npcPolySATWitness(thread const NPCShape& a,
+NPC_COLD NPCResult npcPolySATWitness(thread const NPCShape& a,
                                    thread const NPCShape& b,
                                    float maxDistance,
                                    device const uint2* ranges,
@@ -450,7 +450,7 @@ inline NPCResult npcCoreInsideWitness(thread const NPCShape& p,
     return out;
 }
 
-inline NPCResult npcSmoothPolyWitness(thread const NPCShape& a,
+NPC_COLD NPCResult npcSmoothPolyWitness(thread const NPCShape& a,
                                       thread const NPCShape& b,
                                       device const uint2* ranges,
                                       device const float4* vertices,

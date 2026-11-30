@@ -1,6 +1,7 @@
 import Foundation
 import Metal
 import SteelCore
+import SteelCollision
 import simd
 
 /// The parameter block of one substep, as the kernels declare it (`StepParams` in Common.metal).
@@ -430,8 +431,13 @@ public final class ColoredSolver {
             ),
         ]
         let stages = ColoredStage.stages(constants: scene.constants)
-        for (stage, uses, groups, threads) in collision.stages + solvePlan where stages.compiled.contains(stage) {
-            let pipeline = try Self.makePipeline(stage, threads: threads, shaders: shaders, device: device)
+        // Every stage compiles at once: each library and pipeline builds in its own compiler process.
+        let plan = (collision.stages + solvePlan).filter { stages.compiled.contains($0.0) }
+        let built = try concurrentMap(plan.count) {
+            try Self.makePipeline(plan[$0].0, threads: plan[$0].3, shaders: shaders, device: device)
+        }
+        for (index, (stage, uses, groups, threads)) in plan.enumerated() {
+            let pipeline = built[index]
             if stage.usesMeshSDF, pipeline.threadExecutionWidth != 32 {
                 throw ColoredSolverError.scene("mesh SDF collision requires a 32-lane SIMD group")
             }

@@ -244,6 +244,8 @@ struct NPCResult {
 #define NPC_GJK_ITERATIONS 30
 // A convex pair with a hull above this many vertices runs as one SIMD group.
 #define NPC_COOPERATIVE_VERTICES 32u
+// Rare recovery paths: compiled once and called, so the convex kernels stay small to build.
+#define NPC_COLD __attribute__((noinline))
 // Per-thread polygon clipping workspace; the host raises it for hulls with
 // faces of more than 16 vertices (ConvexHullGPU.clipWorkspaceVertices).
 #ifndef NPC_MAX_FACE_VERTICES
