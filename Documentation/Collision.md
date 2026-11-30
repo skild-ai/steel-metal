@@ -62,7 +62,7 @@ SteelCollision
   Metal/                        RigidContactGPUProducer, CollisionShaderLibrary, CollisionGPUTypes
   Shaders/                      12 files in assembly order, see Shaders/README.md
    ^
-SteelMetal (solver)   SteelDemos (shared solver setup for imported scenes)
+SteelMetal (solver and backend selection for imported scenes)
 ```
 
 One Metal detection (`RigidContactGPUProducer.encodeDetection`) is: clear; grid count, scan,

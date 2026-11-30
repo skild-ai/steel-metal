@@ -16,7 +16,7 @@ final class ColoredSessionTests: XCTestCase {
     /// The solve mode is a reload choice: a scene folder loads again in the other mode,
     /// start from the beginning there, and run.
     func testTheSolveModeChangesOnReload() throws {
-        let folder = try content(Fixtures.golden("bounce"))
+        let folder = try content(Fixtures.sceneIO("ragdoll"))
         var choices = folder.choices
         XCTAssertEqual(choices.mode, .colored)
         choices.mode = .serial
@@ -107,10 +107,10 @@ final class ColoredSessionTests: XCTestCase {
     }
 
     func testContentRunsInTheModeItWasLoadedFor() throws {
-        let model = try Fixtures.folder(Fixtures.golden("bounce"))
+        let model = try Fixtures.folder(Fixtures.sceneIO("ragdoll"))
         XCTAssertEqual(model.mode, .serial)
         XCTAssertTrue(model.runs(on: .cpu) && model.runs(on: .metal))
-        let colored = try content(Fixtures.golden("bounce"))
+        let colored = try content(Fixtures.sceneIO("ragdoll"))
         XCTAssertEqual(colored.mode, .colored)
         XCTAssertFalse(colored.runs(on: .cpu))
         XCTAssertThrowsError(try SimulationSession(content: colored, backend: .cpu)) {

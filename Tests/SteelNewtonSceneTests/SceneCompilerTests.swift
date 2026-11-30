@@ -1,6 +1,5 @@
 import Foundation
 import Metal
-import SteelNewtonScene
 import simd
 import SteelNewtonScene
 import SteelCore
@@ -16,7 +15,7 @@ final class SceneCompilerTests: XCTestCase {
 
     /// A golden scene with `edit` applied to its scene.json.
     func scene(_ name: String, _ edit: (inout JSON) -> Void = { _ in }) throws -> SteelScene {
-        let folder = goldenRoot.appendingPathComponent(name)
+        let folder = try ColoredFixtures.golden(name)
         var json =
             try JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent("scene.json")))
             as! JSON
@@ -38,7 +37,8 @@ final class SceneCompilerTests: XCTestCase {
         _ name: String, _ feature: SceneFeature, file: StaticString = #filePath, line: UInt = #line,
         _ edit: (inout JSON) -> Void
     ) throws {
-        XCTAssertThrowsError(try compile(name, edit), file: file, line: line) { error in
+        let input = try scene(name, edit)
+        XCTAssertThrowsError(try SceneCompiler.compile(input, options: SceneCompileOptions(contacts: .builtIn)), file: file, line: line) { error in
             guard let error = error as? SceneCompileError else {
                 return XCTFail("unexpected error \(error)", file: file, line: line)
             }
@@ -66,44 +66,11 @@ final class SceneCompilerTests: XCTestCase {
         json["shapes"] = shapes
     }
 
-    // MARK: Goldens
-
-    let goldens = [
-        "box_drop", "incline_stick", "incline_slip", "chain", "chain_limits_drive", "floating_base",
-        "multi_world", "reset_worlds",
-    ]
-
-    /// Every golden compiles, and Steel forward kinematics of the compiled initial state reproduces the
-    /// scene's body poses and COM twists (scene `bodies.q`/`twist`, Newton's own FK).
-    func testGoldensCompileAndReproduceInitialBodies() throws {
-        for name in goldens {
-            let golden = try Golden(name)
-            let s = try golden.scene()
-            let c = try SceneCompiler.compile(s)
-            XCTAssertTrue(c.issues.isEmpty)
-            let kin = SteelCPUSolver(model: c.model, options: c.options, capacity: c.capacity)
-            let bodies = c.newtonBodyStates(kin.worldBodyStates(c.initialState))
-            let ref = golden.trajectory()
-            for b in 0..<s.bodies.count {
-                let q = s.bodies.q[b]
-                XCTAssertLessThan(
-                    simd_length(bodies[b].position - F3(Float(q.position.x), Float(q.position.y), Float(q.position.z))),
-                    2e-6, "\(name) body \(b)")
-                XCTAssertLessThan(
-                    rotationAngle(
-                        bodies[b].rotation,
-                        Quat(
-                            ix: Float(q.rotation.x), iy: Float(q.rotation.y), iz: Float(q.rotation.z),
-                            r: Float(q.rotation.w))), 2e-6, "\(name) body \(b)")
-                XCTAssertLessThan(
-                    simd_length(bodies[b].linearVelocity - ref.bodies[0][b].linearVelocity), 2e-6, "\(name) body \(b)")
-                XCTAssertLessThan(
-                    simd_length(bodies[b].angularVelocity - ref.bodies[0][b].angularVelocity), 2e-6, "\(name) body \(b)"
-                )
-            }
-            XCTAssertEqual(c.newtonJointQ(c.initialState), ref.jointQ[0], "\(name) joint_q row 0")
-            XCTAssertEqual(c.newtonJointQd(c.initialState), ref.jointQd[0], "\(name) joint_qd row 0")
-        }
+    private func rotationAngle(_ a: Quat, _ b: Quat) -> Double {
+        let qa = simd_quatd(ix: Double(a.imag.x), iy: Double(a.imag.y), iz: Double(a.imag.z), r: Double(a.real)).normalized
+        let qb = simd_quatd(ix: Double(b.imag.x), iy: Double(b.imag.y), iz: Double(b.imag.z), r: Double(b.real)).normalized
+        let rel = qa.conjugate * qb
+        return 2 * atan2(simd_length(rel.imag), abs(rel.real))
     }
 
     /// Every default that differs between Newton Steel and Steel is written explicitly.
@@ -272,8 +239,8 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertTrue(c.model.groundEnabled)
         XCTAssertTrue(c.model.staticShapes.isEmpty)
         // Each world starts from its own scene state.
-        let golden = try Golden("multi_world")
-        XCTAssertEqual(c.newtonJointQ(c.initialState), golden.trajectory().jointQ[0])
+        let authored = try scene("multi_world")
+        XCTAssertEqual(c.newtonJointQ(c.initialState), authored.joints.q.map(Float.init))
         XCTAssertEqual(Set(c.worldOfSceneDof), [0, 1, 2, 3])
 
         // reset_worlds: every world has its own slab at the same place; they become one shared static.

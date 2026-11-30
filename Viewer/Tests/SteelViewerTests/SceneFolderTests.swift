@@ -117,7 +117,7 @@ final class SceneFolderTests: XCTestCase {
     @MainActor
     func testSceneFolderRenders() throws {
         try Fixtures.assertRenderChanges(
-            try Fixtures.folder(Fixtures.golden("floating_base")), frames: 20)
+            try Fixtures.folder(Fixtures.sceneIO("ragdoll")), frames: 20)
     }
 
     func testSceneFolderPlaysItsBakedTargetsPerSubstep() throws {

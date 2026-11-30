@@ -1,8 +1,8 @@
 import Foundation
 import Metal
 
-// Masked solver-history reset, Newton's `SolverSteel.reset(state, world_mask)`
-// (Conformance/RESET.md section 3). The caller writes the state of the selected
+// Masked solver-history reset, Newton's `SolverSteel.reset(state, world_mask)`.
+// The caller writes the state of the selected
 // worlds (q, qd, controls) as before; this clears the history those worlds
 // carry from step to step, and nothing of the other worlds:
 // contact and closure warm-start impulses, friction-patch anchors (Steel's and

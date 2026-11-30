@@ -620,7 +620,7 @@ public final class SteelResidentSolver {
     /// Newton's `SolverSteel.reset(state, world_mask)`: clear the solver
     /// history of the selected worlds (warm starts, friction anchors, staged
     /// contacts, row impulses, closure fracture, integrator step
-    /// control) and leave every state alone (Conformance/RESET.md).
+    /// control) and leave every state alone.
     public func resetHistory(worldMask: [Bool]) throws {
         try checkUsable("history reset")
         let worlds = try worlds(fromMask: worldMask)

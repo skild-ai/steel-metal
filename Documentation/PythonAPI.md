@@ -170,7 +170,7 @@ too. An unknown name raises `KeyError` listing the known ones.
 
 ### Reset and state control
 
-These follow Newton's reset contract (Conformance/RESET.md). None of them advances physics; all
+These follow Newton's reset contract. None of them advances physics; all
 of them leave the other worlds bitwise untouched and refresh the body poses.
 
 | Call | What it does |

@@ -58,7 +58,7 @@ and keeps Steel's built-in narrow phase when it represents the geometry exactly 
 capsules, one per body at its origin, static shapes, the z = 0 ground); otherwise the scene goes to
 SteelCollision's producer and `CompiledScene.contacts` holds a `RigidContactBinding`: the
 collision scene, the solver-body to collision-body map, the per-world export identities and the
-filter. The viewer passes this binding to the solver through `DemoContacts(binding:)`. `.builtIn` and
+filter. The viewer passes this binding to the solver directly. `.builtIn` and
 `.producer` force one path.
 
 On the producer path:
@@ -222,9 +222,10 @@ adapter that depends on the main targets, never the reverse:
 | --- | --- |
 | `Sources/SteelSceneIO/` | the folder reader (now also decoding the conformance exporter's `worlds`, `joints.qd`, `shapes[].box`, `bodies.linear_damping`) |
 | `Sources/SteelNewtonScene/` | `NewtonSceneConversion` (type codes, sentinels, solver-option names via `SolverOptionsMapping.swift`, visuals), `SceneCompiler.compile(SteelScene)` and the `newtonJointQ`-style names, `BakedTargetPlayback` |
-| `Tests/SteelSceneIOTests/`, `Tests/SteelNewtonSceneTests/` | reader tests, golden replays, Newton compiler tests, baked targets, the external scene corpus |
-| `Conformance/` | goldens, tolerances, exporter scripts |
+| `Tests/SteelSceneIOTests/`, `Tests/SteelNewtonSceneTests/` | reader tests, Newton compiler tests, baked targets, the external scene corpus |
 | `Viewer/Sources/SteelViewer/NewtonSceneFolderLoader.swift` | Loads scene folders for the viewer and gallery. |
+
+Tests that use reference scenes exported by Newton read them from the directory set in `STEEL_GOLDEN_ROOT`.
 
 The conversion keeps indices (body, joint and shape `i` stay `i`) and Newton's coordinate and dof
 layout, so `CompiledScene`'s maps read as Newton `joint_q`, `joint_qd`, `body_q`. The adapter maps finite-effort drives, joint friction, contact dimensions and torsional
@@ -242,7 +243,7 @@ The [current qualification](NewtonFeatureParity.md#accuracy-and-workload-qualifi
 swift test -c release -Xswiftc -enable-testing --filter SceneCorpusCoverageTests`
 (`STEEL_COVERAGE_OUT=<file>` writes the table). Each scene is loaded, compiled strictly (first
 unsupported feature) and leniently (approximations), and stepped 120 frames from the lenient
-compilation on the CPU oracle and on Metal serial (`CompiledSceneRunner`, no controller: drives
+compilation on the CPU oracle and on Metal serial (`CompiledScene.run(frames:on:)`, no controller: drives
 hold their initial targets). Release build, Apple M-series, 2026-11-13.
 
 | Scene | Loads | Strict compile (first unsupported feature) | Contacts | Lenient compile (approximations) | CPU, 120 frames | Metal serial, 120 frames |

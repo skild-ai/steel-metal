@@ -3,13 +3,17 @@ import XCTest
 @testable import SteelSceneIO
 
 /// The conformance exporter's extra keys (`worlds`, `joints.qd`, `shapes[].box`,
-/// `bodies.linear_damping`), read in place from Conformance/golden/multi_world.
+/// `bodies.linear_damping`).
 final class ExporterKeysTests: XCTestCase {
-    static let multiWorld = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-        .deletingLastPathComponent().appendingPathComponent("Conformance/golden/multi_world")
+    func multiWorld() throws -> URL {
+        guard let root = ProcessInfo.processInfo.environment["STEEL_GOLDEN_ROOT"] else {
+            throw XCTSkip("Set STEEL_GOLDEN_ROOT to the exported Newton fixtures for this test.")
+        }
+        return URL(fileURLWithPath: root).appendingPathComponent("multi_world")
+    }
 
     func testDecodesTheExtraKeys() throws {
-        let scene = try SteelScene.load(from: Self.multiWorld)
+        let scene = try SteelScene.load(from: multiWorld())
         let worlds = try XCTUnwrap(scene.document.worlds)
         XCTAssertEqual(worlds.count, 4)
         XCTAssertEqual(worlds.body.count, scene.bodies.count)
@@ -20,13 +24,13 @@ final class ExporterKeysTests: XCTestCase {
     }
 
     func testRejectsInconsistentExtraKeys() throws {
-        let data = try Data(contentsOf: Self.multiWorld.appendingPathComponent("scene.json"))
-        let bin = try Data(contentsOf: Self.multiWorld.appendingPathComponent("scene.bin"))
+        let data = try Data(contentsOf: multiWorld().appendingPathComponent("scene.json"))
+        let bin = try Data(contentsOf: multiWorld().appendingPathComponent("scene.bin"))
         func load(_ edit: (inout [String: Any]) -> Void) throws {
             var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
             edit(&json)
             _ = try SteelScene.load(
-                json: JSONSerialization.data(withJSONObject: json), bin: bin, folder: Self.multiWorld)
+                json: JSONSerialization.data(withJSONObject: json), bin: bin, folder: multiWorld())
         }
         XCTAssertThrowsError(
             try load { json in

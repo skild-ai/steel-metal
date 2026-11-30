@@ -138,7 +138,7 @@ Viewer/
 ```
 
 - **`SimulationSession`** is the testable core: content (model, initial state, options, capacity,
-  frame timing, control period, controller, visuals) + a `DemoSolver` backend + a clock. `step`
+  frame timing, control period, controller, visuals) + a `SteelBackend` + a clock. `step`
   advances whole frames, running the controller every `controlSubsteps` substeps; on a row-capacity
   overflow it rebuilds the solver with more rows from the pre-step state and retries, like the compiled scene runner.
 - **`VisualScene`** says what to draw, in solver body order and body frames, without the renderer.

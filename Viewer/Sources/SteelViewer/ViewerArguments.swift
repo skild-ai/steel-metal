@@ -1,5 +1,4 @@
 import Foundation
-import SteelDemos
 import SteelMetal
 import SteelViewerRender
 
@@ -25,7 +24,7 @@ public struct ViewerArguments {
 
     public var command: Command
     public var mode: SteelSolveMode = .serial
-    public var backend: DemoBackend = .metal
+    public var backend: SteelBackend = .metal
     public var worlds = 1
     public var runsController = true
     public var paused = false
@@ -46,7 +45,7 @@ public struct ViewerArguments {
     }
 
     public static var usage: String {
-        let backends = DemoBackend.all.map(\.description).joined(separator: ", ")
+        let backends = SteelBackend.allCases.map(\.description).joined(separator: ", ")
         let loaders = ContentLoaders.entries.map {
             "  steel-viewer \($0.command) <path> [options]".padding(toLength: 46, withPad: " ", startingAt: 0)
                 + $0.summary
@@ -121,7 +120,7 @@ public struct ViewerArguments {
             switch flag {
             case "--backend":
                 let text = try value(flag)
-                guard let backend = DemoBackend(name: text) else {
+                guard let backend = SteelBackend(name: text) else {
                     throw fail("unknown backend \(text); the colored step is --mode colored")
                 }
                 parsed.backend = backend

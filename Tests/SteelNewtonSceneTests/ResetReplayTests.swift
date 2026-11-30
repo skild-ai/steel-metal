@@ -6,7 +6,7 @@ import SteelScene
 import SteelSceneIO
 import XCTest
 
-/// Reset correctness by bitwise replay on the Metal side (Conformance/RESET.md, "Verified on CPU"):
+/// Reset correctness by bitwise replay on Metal:
 /// a golden comparison cannot see a missing history reset (Newton's leak is 1e-6 m, below the
 /// trajectory tolerances), so the reset_worlds scene is stepped twice on Metal:
 ///
@@ -98,7 +98,7 @@ final class ResetReplayTests: XCTestCase {
     }
 
     func testMaskedResetReplaysSelectedWorldsAndPreservesOtherWorlds() throws {
-        let compiled = try SceneCompiler.compile(Golden("reset_worlds").scene())
+        let compiled = try SceneCompiler.compile(SteelScene.load(from: ColoredFixtures.golden("reset_worlds")))
         XCTAssertEqual(compiled.worldCount, 4)
         let baseline = try run(compiled, restore: nil)
         let repeated = try run(compiled, restore: nil)

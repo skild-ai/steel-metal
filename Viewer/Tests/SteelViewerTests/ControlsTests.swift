@@ -1,4 +1,3 @@
-import SteelDemos
 import SteelMetal
 import Metal
 import MetalSimRenderer
@@ -62,7 +61,7 @@ final class ArgumentsTests: XCTestCase {
         }
         XCTAssertEqual(try ViewerArguments.parse([]).command, .help)
         XCTAssertThrowsError(try ViewerArguments.parse(["list"]))
-        XCTAssertTrue(ViewerArguments.usage.contains("cpu, metal"), "backends come from DemoBackend")
+        XCTAssertTrue(ViewerArguments.usage.contains("cpu, metal"), "backends come from SteelBackend")
     }
 
     func testParsesTheGalleryCommand() throws {

@@ -11,14 +11,19 @@ enum ColoredFixtures {
     static func scene(_ name: String) -> URL {
         repository.appendingPathComponent("Tests/SteelSceneIOTests/Fixtures/\(name)")
     }
-    static func golden(_ name: String) -> URL { repository.appendingPathComponent("Conformance/golden/\(name)") }
+    static func golden(_ name: String) throws -> URL {
+        guard let root = ProcessInfo.processInfo.environment["STEEL_GOLDEN_ROOT"] else {
+            throw XCTSkip("Set STEEL_GOLDEN_ROOT to the exported Newton fixtures for this test.")
+        }
+        return URL(fileURLWithPath: root).appendingPathComponent(name)
+    }
 }
 
 final class ColoredShaderTests: XCTestCase {
     func testEveryStageCompilesToAPipelineForScenesWithAndWithoutArticulations() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         for folder in [
-            ColoredFixtures.scene("ragdoll"), ColoredFixtures.scene("kinematic"), ColoredFixtures.golden("box_drop"),
+            ColoredFixtures.scene("ragdoll"), ColoredFixtures.scene("kinematic"),
         ] {
             // As a small scene, as one too large for threadgroup memory, and as one of thousands of bodies.
             var constants = try ColoredScenePacker.pack(sceneFolder: folder).constants

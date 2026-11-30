@@ -15,10 +15,10 @@ public enum RigidBroadPhase: Sendable {
 /// shape and its own world, so the producers' world filter keeps the copies apart. Static
 /// colliders that nothing in the template refers to are shared by every world (one ground for all). The solver's
 /// `contactBodyOfShape` maps template collider indices to its replica-local bodies.
-///
-/// Both the demos (`SteelDemos.DemoContacts`) and compiled scene folders (`SteelScene`) use it, so
-/// there is one way to wire a producer to the solver.
 public struct RigidContactBinding {
+    /// Default candidate pair budget per collider for compiled scenes.
+    public static let defaultMaxPairsPerBody = 48
+
     /// The collision scene of every world.
     public let scene: PhysicsScene
     /// Collision-scene body of every solver body, all worlds, world-major.
@@ -124,7 +124,7 @@ public struct RigidContactBinding {
 
     /// The Metal producer, configured with the export identities.
     public func makeGPUProducer(
-        maxPairsPerBody: Int, maxContactPairsPerBody: Int = 12, device: MTLDevice? = nil, broadPhase: RigidBroadPhase = .automatic
+        maxPairsPerBody: Int = Self.defaultMaxPairsPerBody, maxContactPairsPerBody: Int = 12, device: MTLDevice? = nil, broadPhase: RigidBroadPhase = .automatic
     ) throws -> RigidContactGPUProducer {
         let producer = try RigidContactGPUProducer(
             scene: scene, device: device, maxPairsPerBody: maxPairsPerBody,

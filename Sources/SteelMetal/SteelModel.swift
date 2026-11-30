@@ -475,6 +475,26 @@ public struct SteelCapacity: Sendable, Equatable {
         } ?? maxRowsPerWorld
         self.maxContactPairsPerWorld = contactPairs
     }
+
+    /// The capacity to retry with after a step demanded `demanded` rows: at least that, and at
+    /// least half again the current one.
+    public func grown(toFit demanded: Int) -> SteelCapacity {
+        let current = maxRowsPerWorld
+        let rows = max(demanded, current + current / 2)
+        // Keep the default coupled budget, but preserve independently sized contact storage.
+        let pairs = maxContactPairsPerWorld == current ? rows : maxContactPairsPerWorld
+        return SteelCapacity(maxRowsPerWorld: rows, maxContactPairsPerWorld: pairs)
+    }
+
+    /// The row demand behind a row-capacity error from either backend, or nil for any other error.
+    public static func rowOverflowDemand(_ error: Error) -> Int? {
+        switch error {
+        case SteelStepError.rowCapacityExceeded(let usage), SteelMetalRunError.rowCapacityExceeded(let usage):
+            return usage.map(\.demanded).max() ?? 0
+        default:
+            return nil
+        }
+    }
 }
 
 /// Last-step row occupancy for one world. `demanded > emitted` means whole

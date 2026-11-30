@@ -2,8 +2,7 @@
 
 > **Superseded in part.** This is the import-time analysis of how Newton's scene format maps onto
 > Steel. The compiler now works on the native `SceneDescription` (Documentation/Assets.md); scene
-> folders reach it through the Newton adapter (`SteelNewtonScene`, Documentation/Conformance.md,
-> "The compiler"). Rows below marked "solver gap" for convex hulls, meshes, cylinders, several or
+> folders reach it through the Newton adapter (`SteelNewtonScene`). Rows below marked "solver gap" for convex hulls, meshes, cylinders, several or
 > offset shapes per body and non-z = 0 planes are now handled by SteelCollision's producer; the
 > remaining gaps and their scene counts are the coverage table in Assets.md.
 

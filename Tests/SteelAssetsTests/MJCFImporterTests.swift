@@ -2,7 +2,6 @@ import Foundation
 import simd
 import SteelAssets
 import SteelCore
-import SteelDemos
 import SteelMetal
 import SteelScene
 import XCTest
@@ -173,9 +172,9 @@ final class MJCFImporterTests: XCTestCase {
 
         let c = try SceneCompiler.compile(d, options: SceneCompileOptions(lenient: true))
         XCTAssertEqual(c.contactSource, .producer)
-        let out = try CompiledSceneRunner(compiled: c, backend: .cpu).run(frames: 60)
+        let out = try c.run(frames: 60, on: .cpu)
         XCTAssertTrue(out.finite)
-        let metal = try CompiledSceneRunner(compiled: c, backend: .metal).run(frames: 60)
+        let metal = try c.run(frames: 60, on: .metal)
         XCTAssertTrue(metal.finite)
     }
 

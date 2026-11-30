@@ -1,4 +1,3 @@
-import SteelDemos
 import SteelMetal
 import ImageIO
 import MetalSimRenderer
@@ -14,7 +13,7 @@ import XCTest
 final class HeadlessRenderTests: XCTestCase {
     static let width = 480, height = 300
 
-    func capture(_ content: SimulationContent, backend: DemoBackend = .metal) throws -> HeadlessCapture {
+    func capture(_ content: SimulationContent, backend: SteelBackend = .metal) throws -> HeadlessCapture {
         HeadlessCapture(
             stage: try ViewerStage.session(content, backend: backend, playing: false),
             width: Self.width, height: Self.height)
@@ -45,7 +44,7 @@ final class HeadlessRenderTests: XCTestCase {
     }
 
     func testImportedSceneRendersAndMoves() throws {
-        try assertChanges(Fixtures.folder(Fixtures.golden("bounce")), frames: 30)
+        try assertChanges(Fixtures.folder(Fixtures.sceneIO("ragdoll")), frames: 30)
     }
 
     func testCaptureWritesFiles() throws {
