@@ -145,15 +145,6 @@ inline bool sampleSDFPrimitive(float3 p, uint type, float3 size, thread float& d
         gradient = separation > 0.0f ? radial / separation : float3(1, 0, 0);
         return true;
     }
-    if (type == SHAPE_TORUS) {
-        float radial = length(p.xy);
-        float2 axis = radial > 0.0f ? p.xy / radial : float2(1, 0);
-        float3 delta = p - float3(size.x * axis, 0);
-        float separation = length(delta);
-        distance = separation - size.y;
-        gradient = separation > 0.0f ? delta / separation : float3(axis, 0);
-        return true;
-    }
     return false;
 }
 

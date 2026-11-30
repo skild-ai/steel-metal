@@ -16,7 +16,7 @@ using namespace metal;
 // ---------------------------------------------------------------------------
 
 // The shared pair narrow phase (PackedNarrowPhase.metal) queries curved
-// shapes through these maps. Torus is non-convex and never reaches them.
+// shapes through these maps.
 #ifndef NPC_SIMD
 #define NPC_SIMD 0
 #endif

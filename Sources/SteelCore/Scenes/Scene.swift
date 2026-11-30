@@ -6,7 +6,6 @@ import simd
 public enum BodyShape: Hashable, Sendable {
     case box
     case sphere  // size.x = diameter (size.y/z ignored)
-    case torus  // size.x = major (spine) radius, size.y = minor (tube) radius
     case capsule  // size.x = cylinder length (along local z), size.y = radius
     case cylinder  // end radius, half-height along local Z, barrel radius (zero for flat sides)
     case cone  // base radius, half-height along local Z; apex at +half-height
@@ -1041,7 +1040,7 @@ public struct PhysicsScene {
                     // anchors. A static capsule never rotates, so both forms are
                     // identical and the world offset keeps existing rail scenes
                     // on their exact float trajectory.
-                    usesWorldSpaceRoundAnchor: shape == .sphere || shape == .torus
+                    usesWorldSpaceRoundAnchor: shape == .sphere
                         || (shape == .capsule && !bodies[body].isDynamic)))
         }
         return body
@@ -1309,23 +1308,6 @@ public struct PhysicsScene {
             rotation: rotation, velocity: velocity, shape: .capsule)
     }
 
-    @discardableResult
-    public mutating func addTorus(
-        major: Float, minor: Float, density: Float,
-        friction: Float,
-        torsionalFriction: Float = 0, position: F3,
-        rotation: Quat = Quat(real: 1, imag: .zero),
-        velocity: F3 = .zero,
-        restitution: Float = 0
-    ) -> Int {
-        addBody(
-            size: F3(major, minor, 0), density: density, friction: friction,
-            torsionalFriction: torsionalFriction,
-            restitution: restitution,
-            position: position, rotation: rotation, velocity: velocity,
-            shape: .torus)
-    }
-
     public mutating func addJoint(_ j: SceneJoint) { joints.append(j) }
     public mutating func addSpinner(_ sp: SceneSpinner) { spinners.append(sp) }
     public mutating func addCollisionExclusion(bodyA: Int, bodyB: Int) {
@@ -1398,7 +1380,7 @@ public struct SceneFeatures: OptionSet, Sendable {
     public static let weldJoints = SceneFeatures(rawValue: 1 << 3)
     public static let convexHulls = SceneFeatures(rawValue: 1 << 4)
     public static let capsules = SceneFeatures(rawValue: 1 << 5)
-    public static let tori = SceneFeatures(rawValue: 1 << 6)
+    // 1 << 6 was the torus feature; left unused so the other bits keep their values.
     /// Static geometry other than the z = 0 ground plane.
     public static let customStaticGeometry = SceneFeatures(rawValue: 1 << 7)
     public static let particles = SceneFeatures(rawValue: 1 << 8)
@@ -1428,7 +1410,6 @@ extension PhysicsScene {
                 if body.torsionalFriction > 0 { f.insert(.torsionalFriction) }
                 switch body.shape {
                 case .capsule: f.insert(.capsules)
-                case .torus: f.insert(.tori)
                 default: break
                 }
             } else {

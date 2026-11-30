@@ -64,7 +64,7 @@ struct BroadphaseItemGPU {
 enum ColliderKindGPU {
     static let box: UInt32 = 0
     static let sphere: UInt32 = 1
-    static let torus: UInt32 = 2
+    // 2 is unused (it was the torus); the other kinds keep their values, shared with CollisionTypes.metal.
     static let capsule: UInt32 = 3
     static let cylinder: UInt32 = 6, cone: UInt32 = 7, ellipsoid: UInt32 = 8
     static let hull: UInt32 = 4

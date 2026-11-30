@@ -145,13 +145,6 @@ extension CPUNarrowPhase {
             let radial = p - F3(0, 0, max(-half, min(half, p.z)))
             let distance = length(radial)
             return (distance - collider.contactCoreRadius, distance > 0 ? radial / distance : F3(1, 0, 0))
-        case .torus:
-            let radial = F3(p.x, p.y, 0)
-            let distance = length(radial)
-            let axis = distance > 0 ? radial / distance : F3(1, 0, 0)
-            let difference = p - size.x * axis
-            let separation = length(difference)
-            return (separation - size.y, separation > 0 ? difference / separation : axis)
         case .cylinder, .cone, .ellipsoid:
             return nil
         }

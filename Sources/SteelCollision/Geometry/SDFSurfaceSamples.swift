@@ -20,15 +20,6 @@ func sdfPrimitiveSamples(_ shape: BodyShape, size: F3) -> [F3] {
             }
         }
         return points
-    case .torus:
-        return (0..<24).flatMap { ring in
-            let a = Float(ring) * (.pi / 12)
-            return (0..<12).map { arc in
-                let b = Float(arc) * (.pi / 6)
-                let radius = size.x + size.y * cosf(b)
-                return F3(radius * cosf(a), radius * sinf(a), size.y * sinf(b))
-            }
-        }
     case .cylinder, .cone, .ellipsoid:
         var points = [shape.curvedSupport(direction: F3(0, 0, 1), size: size),
                       shape.curvedSupport(direction: F3(0, 0, -1), size: size)]

@@ -60,18 +60,15 @@ def test_pipeline_matches_the_built_in_resting_height():
     np.testing.assert_allclose(heights["pipeline"], heights["built-in"], atol=5e-3)
 
 
-def test_torus_and_hull_rest_on_the_ground():
+def test_hull_rests_on_the_ground():
     cube = [(x, y, z) for x in (-0.1, 0.1) for y in (-0.1, 0.1) for z in (-0.06, 0.06)] + [(0.0, 0.0, 0.0)]
     model = sm.Model(ground=sm.Ground())
-    model.add_articulation([free_body(sm.Torus(0.15, 0.04), height=0.3, name="ring")])
     model.add_articulation([sm.Link(joint="free", name="crate", joint_name="crate",
                                     parent_anchor=sm.Pose((1.0, 0.0, 0.3)), mass=1.0, inertia=(0.01,) * 3,
                                     shape=sm.ConvexHull(cube))])
-    model.filter(("ring", 0), ("crate", 0))  # a torus has no support map: never pair it with a hull
     with sm.Sim(model, worlds=2, dt=DT, substeps=SUBSTEPS) as sim:
         q = settle(sim, 240)
         assert np.isfinite(q).all()
-        np.testing.assert_allclose(sim.joint("ring").q[:, 2], 0.04, atol=6e-3)   # lying on its minor radius
         np.testing.assert_allclose(sim.joint("crate").q[:, 2], 0.06, atol=6e-3)  # half height of the hull
 
 

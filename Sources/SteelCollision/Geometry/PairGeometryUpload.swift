@@ -89,10 +89,6 @@ struct PairGeometryUpload {
                         kind == .cylinder ? Geometry.cylinder : kind == .cone ? Geometry.cone : Geometry.ellipsoid,
                         size.x, size.y, size.z)
                     hull = boxHull(kind.curvedBoundsHalf(size: size))
-                case .torus:
-                    // Newton has no torus: the pair kernel gives its pairs no contacts.
-                    record.geometry.x = 0
-                    hull = boxHull(F3(size.x + size.y, size.x + size.y, size.y))
                 }
             }
             shapes += [record.geometry, record.primitive]

@@ -136,7 +136,6 @@ final class SharedNarrowPhaseCrossCheckTests: XCTestCase {
                     shape = input.capsule(body: body, pose: pose, radius: size.y, halfHeight: size.x / 2, friction: 0.5)
                 case .cylinder, .cone, .ellipsoid:
                     shape = input.curved(body: body, pose: pose, kind: collider.shape, size: size, friction: 0.5)
-                case .torus: throw XCTSkip("the colored step has no torus")
                 }
             }
             shape.gap = Double(Self.gap)

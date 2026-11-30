@@ -54,7 +54,7 @@ SteelCollision
   CollisionFiltering.swift      RigidContactShapeIdentity, RigidCollisionFilter, CollisionPairPolicy,
                                 ContactExportLayout (shared by both producers)
   CPU/                          RigidContactCPUProducer (sweep-and-prune), AnalyticNarrowPhase
-                                (box/sphere/capsule/torus), ConvexNarrowPhase (MPR/GJK, sampled
+                                (box/sphere/capsule), ConvexNarrowPhase (MPR/GJK, sampled
                                 manifold), CPUCollisionGeometry
   Geometry/                     ConvexGPUUpload (hull dedup, recentring, polygon faces and edges),
                                 ConvexHullTopology (inline point clouds to triangles),
@@ -79,8 +79,7 @@ contact history and matches contacts by feature id.
 
 ## 3. Shapes and pairs
 
-Shapes: box, sphere, capsule (`size.x` cylinder length along local z, `size.y` radius), torus
-(`size.x` major, `size.y` minor radius, axis z), convex hull (inline vertices on a collider, or a
+Shapes: box, sphere, capsule (`size.x` cylinder length along local z, `size.y` radius), convex hull (inline vertices on a collider, or a
 cooked `ConvexHullAsset`). Raw convex shapes use 32-bit support indices and imported source-face topology. The encoded asset format accepts up to 256 vertices and 64 per face. Compound bodies
 (several colliders per body, including CoACD `ConvexCompoundAsset` parts through
 `addConvexCompound`) and offset/rotated colliders are supported on both producers. An infinite plane uses the collider’s local origin and +Z outward normal. Hull, compound and offset colliders that share a
@@ -92,12 +91,8 @@ body and a collision domain go through the broad-phase hierarchy.
 | sphere-sphere, sphere-box | closed form | same | yes | |
 | capsule-sphere, capsule-capsule | segment closest points | same | yes | |
 | capsule-box | 3 seeds of alternating projection, coherent face fan | same | yes | |
-| torus-sphere | closed form | same | yes | |
-| torus-box, torus-torus | 8 spine seeds, projection | 32 spine samples, refined, coherent patch | yes | different sampling; same normal and deepest depth |
-| torus-capsule | 32 spine samples, no refinement | 32 samples, refined | yes | CPU depth is coarse (ProducerParityTests tolerates it) |
 | hull-hull, hull-box | MPR/GJK, sampled manifold (<= 5) | oriented-bounds rejection, MPR, GJK, recovery ladder, polyhedral clipping (<= 8), edge enrichment | yes | |
 | hull-sphere, hull-capsule | MPR/GJK, sampled manifold | MPR/GJK, recovery ladder with certified smooth witness | yes | |
-| hull-torus | rejected | rejected | - | a torus has no support map (as in avbd-metal). Checked against the filters and export worlds when `configureRigidContactExport` runs (or before the first detection), so batched worlds may hold a hull and a torus that never meet |
 
 Cylinders, cones, ellipsoids and bounded rectangular planes use the convex support-map path.
 Heightfields require a separately authored approximation.
@@ -129,7 +124,7 @@ friction model, `contactFrictionGapMax` sets the separation at which friction ca
 Setting it to the sum of the shapes' contact gaps preserves tangential free flight while a
 speculative normal constraint limits the approach speed.
 
-Boxes, spheres, capsules and tori have analytic distance queries. Convex hulls and other
+Boxes, spheres and capsules have analytic distance queries. Convex hulls and other
 curved primitives supply surface samples to the mesh field. Each retained witness carries
 its own normal and stable feature so a concave pair can push in opposing directions.
 
@@ -158,7 +153,7 @@ What travels with each contact:
 | Shape local transform | yes | Witnesses are relative to the owning body, so offsets and rotations are already applied |
 | Friction (static and dynamic) | yes | Per collider, combined by `SimSettings.frictionCombineMode` |
 | Restitution | yes | Per collider, combined by `restitutionCombineMode` |
-| Feature id | yes | Stable within a pair: box face/clip vertex and edge ids, capsule seed, torus spine sample, a 24-bit hash of the hull feature pair |
+| Feature id | yes | Stable within a pair: box face/clip vertex and edge ids, capsule seed, a 24-bit hash of the hull feature pair |
 | World | yes | From the export identities |
 | Per-shape contact gap | used during detection | The two collider gaps add. A search gap preserves physical separation. Each collider’s separate surface margin offsets its force witness along the normal. Serial pipeline and native colored support live signed values for both distances. |
 | Torsional / rolling friction | no | Not in the ABI |
@@ -286,7 +281,7 @@ streams are additionally sorted by `(world, shapeA, shapeB, feature)`.
 | Hashed/global partition and cell size without double-counted reach (avbd `main` `e23331e`) | ported |
 | Exact-cell filter instead of a per-thread visited-bucket list, `NP_MAX_POLY 8` (avbd `main` `aa9dc4f`) | ported |
 | Velocity-dependent face/edge preference, CPU and GPU (avbd `main` `aa9dc4f`, `fadc9a8`) | ported (the CPU proxies now carry velocities, so CPU and Metal choose alike) |
-| Coplanar-seam SAT tie break, coherent capsule-box and torus-box patches (`8a4e4fb`, `dcf4ecc`) | ported (these exist on the import branch only, not on avbd `main`) |
+| Coplanar-seam SAT tie break, coherent capsule-box patches (`8a4e4fb`, `dcf4ecc`) | ported (these exist on the import branch only, not on avbd `main`) |
 | Clip workspace sized from the largest hull face (32/64/128 for faces through 64 vertices, twice the face width for larger raw polygons) | ported (one translation unit, see section 10) |
 | Compact contacts, avbd `main` only (`2fa6a39`, -11% GPU time, -60% contact storage) | partly: the producer's manifold is 320 bytes instead of 688 (no solver state). The exported ABI is still 8 fixed slots of 64 + 8 bytes per pair; the ABI change it would need is in section 11 |
 | Contact-motion prediction from AVBD joint penalties (`predict_joint_contact_motion`) | not carried: it bounds motion from AVBD's own joint multipliers; the producer reads the published velocities instead |
@@ -318,7 +313,7 @@ streams are additionally sorted by `(world, shapeA, shapeB, feature)`.
 
 Done (workstream M):
 
-1. **C/Python API collision.** `steel_model_add_shape` (sphere, box, capsule, torus, convex
+1. **C/Python API collision.** `steel_model_add_shape` (sphere, box, capsule, convex
    hull; local pose; friction, restitution, collision group) and `steel_model_filter_shape_pair`;
    `steel_sim_desc.contacts` picks the built-in narrow phase or the pipeline (automatically when
    the model needs it). `Sources/SteelC/Swift/Collision.swift` builds one `PhysicsScene` holding
@@ -378,10 +373,9 @@ cap. See [the feature comparison](NewtonFeatureParity.md).
 
 `SteelCollisionTests` (no solver dependency):
 
-- `ProducerStatelessnessTests`: identical bytes for identical poses whatever came before; torus
-  and hull validation by export worlds.
+- `ProducerStatelessnessTests`: identical bytes for identical poses whatever came before.
 
-- `ProducerParityTests`: CPU and Metal on all 24 supported ordered shape pairs (normal, deepest
+- `ProducerParityTests`: CPU and Metal on all 16 ordered pairs of box, sphere, capsule and hull (normal, deepest
   depth, exact witnesses where the algorithms match), separated pairs, static partners, compound
   offset colliders, materials.
 - `AnalyticContactTests`: sphere-plane depth and normal, box face/edge/vertex/edge-edge, capsule

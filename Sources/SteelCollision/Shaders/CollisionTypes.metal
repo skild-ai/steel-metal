@@ -12,7 +12,7 @@ using namespace metal;
 #define SHAPE_KIND_MASK 0xFu
 #define SHAPE_BOX 0u
 #define SHAPE_SPHERE 1u
-#define SHAPE_TORUS 2u
+// 2 is unused (it was the torus); the other kinds keep their values (shared with Swift).
 #define SHAPE_PLANE 5u
 #define SHAPE_CAPSULE 3u
 #define SHAPE_HULL 4u

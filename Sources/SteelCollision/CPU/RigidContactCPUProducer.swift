@@ -78,8 +78,6 @@ public final class RigidContactCPUProducer {
     /// Contacts each world demanded in the last `detect`, before any capacity
     /// clipping (index = world of the export layout).
     public private(set) var lastWorldContactDemand: [Int] = []
-    /// Torus/hull pairs are validated once the export worlds are known.
-    private var torusHullPairsChecked = false
 
     public init(scene: PhysicsScene, filter: RigidCollisionFilter = RigidCollisionFilter()) throws {
         try scene.validateCollisionGeometry()
@@ -153,10 +151,8 @@ public final class RigidContactCPUProducer {
         let layout = try ContactExportLayout(identities: shapes, worldOrigins: worldOrigins, scene: scene)
         var policy = self.policy
         policy.worlds = layout.identities.map(\.world)
-        try scene.validateTorusHullPairs(policy: policy)
         self.layout = layout
         self.policy = policy
-        torusHullPairsChecked = true
     }
 
     /// Produce current contacts and bound the next refresh using pair
@@ -226,10 +222,6 @@ public final class RigidContactCPUProducer {
         margin: Float? = nil, predictionHorizon: Float? = nil
     ) throws -> RigidContactStream {
         guard capacity >= 0 else { throw ProducerError.invalidCapacity(capacity) }
-        if !torusHullPairsChecked {
-            try scene.validateTorusHullPairs(policy: policy)
-            torusHullPairsChecked = true
-        }
         let contactMargin = margin ?? scene.settings.collisionMargin
         guard contactMargin.isFinite, contactMargin >= 0 else {
             throw ProducerError.invalidMargin(contactMargin)

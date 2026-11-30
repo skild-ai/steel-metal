@@ -49,7 +49,6 @@ public enum ConvexNarrowPhase {
         case convexHull
         case rectangularPlane
         case cylinder, cone, ellipsoid
-        case torus
     }
 
     public enum Algorithm: String, Equatable, Sendable {
@@ -78,7 +77,6 @@ public enum ConvexNarrowPhase {
     }
 
     public enum Failure: Error, Equatable, Sendable {
-        case unsupportedShape(operand: Operand, kind: ShapeKind)
         case nonFiniteParameter(operand: Operand?, parameter: Parameter)
         case nonPositiveParameter(operand: Operand, parameter: Parameter)
         case negativeParameter(operand: Operand, parameter: Parameter)
@@ -118,10 +116,6 @@ public enum ConvexNarrowPhase {
         case ellipsoid(radii: F3)
         case convexHull(vertices: [F3])
 
-        /// Present only so unsupported torus use fails explicitly rather than silently
-        /// falling through to an origin support point.
-        case torus(majorRadius: Float, minorRadius: Float)
-
         public var kind: ShapeKind {
             switch self {
             case .box: .box
@@ -132,7 +126,6 @@ public enum ConvexNarrowPhase {
             case .cone: .cone
             case .ellipsoid: .ellipsoid
             case .convexHull: .convexHull
-            case .torus: .torus
             }
         }
     }
@@ -455,9 +448,6 @@ private extension ConvexNarrowPhase {
 
     static func validate(_ shape: Shape, operand: Operand) throws -> ValidatedShape {
         switch shape {
-        case .torus:
-            throw Failure.unsupportedShape(operand: operand, kind: .torus)
-
         case .rectangularPlane(let half):
             guard half.x.isFinite && half.y.isFinite else {
                 throw Failure.nonFiniteParameter(operand: operand, parameter: .halfExtents)
