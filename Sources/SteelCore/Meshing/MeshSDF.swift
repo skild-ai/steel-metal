@@ -2,12 +2,11 @@ import Dispatch
 import simd
 
 /// Cooked collision data shared by every instance of a triangle mesh. The grid
-/// and surface samples use metres relative to the source mesh's AABB centre.
+/// and vertices use metres relative to the source mesh's AABB centre.
 public final class MeshSDF: Sendable, Equatable {
     public enum CookingError: Swift.Error {
         case invalidSettings
         case gridTooLarge
-        case surfaceTooLarge
         case invalidDistance
     }
 
@@ -18,8 +17,6 @@ public final class MeshSDF: Sendable, Equatable {
     public let dimensions: SIMD3<Int>
     /// Dense, X-major grid. Distances are negative inside the mesh.
     public let distances: [Float]
-    /// Deterministic local-space surface witnesses. Indices are contact features.
-    public let surface: [F3]
     /// Indices of vertices referenced by non-degenerate triangles, in source order.
     public let supportVertexIndices: [Int]
     public let vertices: [F3]
@@ -113,53 +110,16 @@ public final class MeshSDF: Sendable, Equatable {
         }
         guard distances.allSatisfy(\.isFinite) else { throw CookingError.invalidDistance }
 
-        // Sample triangle interiors as well as vertices. A large planar face
-        // must detect a small feature meeting it away from its vertices.
-        let spacing = max(2 * voxel, size.max() / 48)
-        let cellSize = spacing * 0.5
-        var seen: Set<SIMD4<Int32>> = []
-        var surface: [F3] = []
-        func sampleKey(_ p: F3, face: Int32) -> SIMD4<Int32> {
-            let bin = (p / cellSize).rounded(.toNearestOrEven)
-            return SIMD4(Int32(bin.x), Int32(bin.y), Int32(bin.z), face)
-        }
-        func faceBin(_ tri: SIMD3<Int32>) -> Int32 {
-            let a = vertices[Int(tri.x)], b = vertices[Int(tri.y)], c = vertices[Int(tri.z)]
-            let normal = simd_cross(b - a, c - a), magnitude = simd_abs(normal)
-            let axis = magnitude.x >= max(magnitude.y, magnitude.z) ? 0 : (magnitude.y >= magnitude.z ? 1 : 2)
-            return Int32(2 * axis + (normal[axis] < 0 ? 1 : 0))
-        }
-        let faces = field.triangles.map(faceBin)
         var used: Set<Int32> = []
-        for (tri, face) in zip(field.triangles, faces) {
-            for index in [tri.x, tri.y, tri.z] {
-                let point = vertices[Int(index)]
-                seen.insert(sampleKey(point, face: face))
-                if used.insert(index).inserted { surface.append(point) }
-            }
+        for tri in field.triangles {
+            for index in [tri.x, tri.y, tri.z] { used.insert(index) }
         }
-        // Opposing sides can share a spatial cell without sharing a material surface.
-        for (tri, face) in zip(field.triangles, faces) {
-            let a = vertices[Int(tri.x)], b = vertices[Int(tri.y)], c = vertices[Int(tri.z)]
-            let longest = max(simd_length(b - a), simd_length(c - b), simd_length(a - c))
-            let steps = Int(ceilf(longest / spacing))
-            if steps > 1 {
-                for i in 0...steps {
-                    for j in 0...(steps - i) {
-                        let point = a + (Float(i) / Float(steps)) * (b - a) + (Float(j) / Float(steps)) * (c - a)
-                        if seen.insert(sampleKey(point, face: face)).inserted { surface.append(point) }
-                    }
-                }
-            }
-        }
-        guard surface.count < 1 << 29 else { throw CookingError.surfaceTooLarge }
         self.center = center
         self.size = size
         self.voxelSize = voxel
         self.dimensions = dims
         self.origin = origin
         self.distances = distances
-        self.surface = surface
         self.supportVertexIndices = used.map(Int.init).sorted()
         self.vertices = field.vertices
         self.triangles = field.triangles.map { SIMD3<UInt32>(truncatingIfNeeded: $0) }
@@ -181,7 +141,6 @@ public final class MeshSDF: Sendable, Equatable {
         voxelSize = source.voxelSize * scale
         dimensions = source.dimensions
         distances = source.distances.map { $0 * scale }
-        surface = source.surface.map { $0 * scale }
         supportVertexIndices = source.supportVertexIndices
         vertices = source.vertices.map { $0 * scale }
         triangles = source.triangles

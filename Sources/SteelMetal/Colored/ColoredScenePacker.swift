@@ -786,19 +786,7 @@ public enum ColoredScenePacker {
             sceneFloats.set([shape.stiffness, shape.damping, Double(reductionGroup[i]), shape.adhesion], at: o + 20)
             let scale = geometryScale(shape)
             sceneFloats.set([Double(shape.geometry.rawValue)] + scale, at: o + 24)
-            if hasMeshSDF {
-                let size = F3(Float(scale[0]), Float(scale[1]), Float(scale[2]))
-                switch shape.geometry {
-                case .box: try meshSDF.append(field: nil, primitive: .box, size: 2 * size)
-                case .sphere: try meshSDF.append(field: nil, primitive: .sphere, size: F3(repeating: 2 * size.x))
-                case .capsule: try meshSDF.append(field: nil, primitive: .capsule, size: F3(2 * size.y, size.x, size.x))
-                case .cylinder: try meshSDF.append(field: nil, primitive: .cylinder, size: size)
-                case .cone: try meshSDF.append(field: nil, primitive: .cone, size: size)
-                case .ellipsoid: try meshSDF.append(field: nil, primitive: .ellipsoid, size: size)
-                case .plane, .mesh, .convexHull, .meshSDF:
-                    try meshSDF.append(field: shape.meshSDF, primitive: nil, size: size)
-                }
-            }
+            if hasMeshSDF { try meshSDF.append(field: shape.meshSDF) }
         }
         // Hull geometry.
         var vertexCursor = 0, faceCursor = 0, faceVertexCursor = 0, edgeCursor = 0
@@ -1270,7 +1258,6 @@ public enum ColoredScenePacker {
         constants["HAS_FREE_ARMATURE"] = hasFreeArmature ? 1 : 0
         constants["HAS_CURVED"] = hasCurved ? 1 : 0
         if hasMeshSDF { constants["HAS_MESH_SDF"] = 1 }
-        if meshOwners.count > 1 { constants["HAS_MESH_PAIR"] = 1 }
         let family = options.constraintFamilies
         let familyStart = curvedQueryStatus + (hasCurved ? 1 : 0)
         let flagsOffset = familyStart + maxContacts + dofCount + loopJoints.count + mimics.count + bodyClosures.count

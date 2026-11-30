@@ -280,13 +280,13 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         pairFaceVertices = try array(pairGeometry.faceVertices, "pair hull face loops")
         pairEdges = try array(pairGeometry.edges, "pair hull edge list")
         if meshEnabled {
-            let sdf = try MeshSDFUpload(scene: scene, convex: convex)
+            let sdf = try MeshSDFUpload(scene: scene)
             let grids = try buffer(sdf.distances.byteCount, "mesh SDF distance grids")
             sdf.distances.copy(to: .init(start: grids.contents(), count: grids.length))
             meshSDFBuffers = [
                 try array(sdf.colliders, "mesh SDF collider headers"),
                 grids,
-                try array(sdf.samples, "mesh SDF surface samples"),
+                try array(sdf.samples, "mesh SDF vertices, edges and triangles"),
             ]
         } else {
             meshSDFBuffers = []

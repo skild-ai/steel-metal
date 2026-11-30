@@ -331,22 +331,6 @@ public final class ColoredSolver {
         bodyTable = try constant("SF_BODY")
         var shaderConstants = scene.constants
         if sequencesSolve && batchWorlds > 1 { shaderConstants["WIDE_BATCHED"] = 1 }
-        let meshWork: [MTLBuffer]
-        if !meshSDFBuffers.isEmpty {
-            // Bound the cache across batched worlds. Pairs that do not fit use the same direct query.
-            let witnessBytes = 32
-            let budget = min(16 << 20, (64 << 20) / batchWorlds)
-            let capacity = scene.constants["HAS_MESH_PAIR"] == 1 ? budget / witnessBytes : 0
-            shaderConstants["MESH_WORK_CAPACITY"] = Double(capacity)
-            shaderConstants["MESH_WORK_TILES"] = 16
-            meshWork = try [
-                makeBuffer(capacity == 0 ? 0 : scene.capacity.pairs * 16, "mesh SDF pair offsets"),
-                makeBuffer(capacity == 0 ? 0 : (scene.capacity.pairs + 1) * 4, "mesh SDF jobs"),
-                makeBuffer(capacity * witnessBytes, "mesh SDF witnesses"),
-            ]
-        } else {
-            meshWork = []
-        }
         let shaders = ColoredShaders(constants: shaderConstants)
         func size(_ width: Int, _ height: Int = 1) -> MTLSize { MTLSize(width: width, height: height, depth: 1) }
         let shapes = try constant("NS")
@@ -444,7 +428,7 @@ public final class ColoredSolver {
             var bindings = uses.map { (index: $0.0, buffer: buffers[$0.1]!) }
             bindings += collision.bindings(for: stage, motion: motion, grid: grid)
             if stage.usesMeshSDF {
-                bindings += (meshSDFBuffers + meshWork).enumerated().map { (index: 21 + $0.offset, buffer: $0.element) }
+                bindings += meshSDFBuffers.enumerated().map { (index: 21 + $0.offset, buffer: $0.element) }
             }
             if stage == .solve || stage == .solveWide {
                 bindings += [

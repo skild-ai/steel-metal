@@ -104,24 +104,29 @@ Heightfields require a separately authored approximation.
 
 ### Triangle mesh distance fields
 
-`MeshSDF(mesh:resolution:padding:)` cooks a local-space distance grid and stable surface samples
-from an indexed triangle mesh. Use `SceneCollider(body:meshSDF:friction:…)` to attach the cooked
+`MeshSDF(mesh:resolution:padding:)` cooks a local-space distance grid, kept with the mesh's vertices
+and triangles, from an indexed triangle mesh. Use `SceneCollider(body:meshSDF:friction:…)` to attach the cooked
 mesh at the authored local pose. Reuse the same asset for repeated shapes. Replicated worlds
-share the immutable grid and surface buffers. `SceneDescription.Geometry.meshSDF` works with
+share the immutable grid and mesh buffers. `SceneDescription.Geometry.meshSDF` works with
 both Metal solver modes. The shape pose refers to the original mesh origin.
 
-The serial and colored Metal collision stages call the same SteelCollision mesh SDF query before
-constraint preparation. A SIMD group evaluates one broad-phase pair, skipping blocks of surface
-samples outside the query domain. Each lane keeps a bounded set of contact clusters. The group
-merges only those candidates, so dense overlaps do not serialize every hit. For two meshes it
-samples both surfaces. For opposing walls in a fitted mesh pair, it retains candidates at
-the boundary of each contact patch and selects material edges by direction, depth and
-moment arm. Each point keeps its measured separation. A constant-section shaft that spans a
-socket supplies its own lateral distance field, so the socket lip cannot block axial motion.
-Plane contacts use exact support over the original mesh vertices. For a four-corner footprint,
-the GPU can also emit its center when that point lies on a source triangle. This preserves an
-opening between disconnected supports. Both Metal exporters read the same per-pair contact list,
-including each point's measured separation, normal and material witnesses.
+The serial and colored Metal collision stages call the same SteelCollision mesh query
+(`MeshContacts.metal`, after Newton's mesh collision) before constraint preparation. A SIMD group
+evaluates one broad-phase pair. A mesh and a plane collide through every mesh vertex within reach.
+Two meshes collide through their feature edges (coplanar diagonals dropped; an edge longer than
+four voxels is split, at most 32 pieces): each edge's deepest point in the other mesh's field is found with Newton's bounded
+Brent search plus an endpoint check, and each mesh vertex belongs to one edge. A mesh and a convex
+shape find their nearby triangles through the mesh's triangle hierarchy; the per-triangle contacts
+are a hand-off to the unified convex narrow phase (`meshTriangleConvexContacts`) and are empty
+until it is filled in. A torus has no mesh contacts. The candidates of a pair are reduced by
+Newton's contact-reduction slots (twenty icosahedron normal bins with six spatial extremes and a
+deepest contact each, and a hundred voxel cells), and each kept point carries its measured
+separation, normal and material witnesses.
+
+Mesh contacts are speculative: there is no swept or time-of-impact query. Every candidate within
+the pair's reach (the contact gap plus the distance the pair can close before the next
+detection) is kept with its own gap, as for ordinary pairs. A pair that passes close to an edge
+within one step can therefore receive a speculative impulse.
 
 For a body that can reach a surface from outside its authored contact gap in one step,
 `speculativeContactGapMax` sets the maximum prediction distance in meters. With the Newton
@@ -129,13 +134,9 @@ friction model, `contactFrictionGapMax` sets the separation at which friction ca
 Setting it to the sum of the shapes' contact gaps preserves tangential free flight while a
 speculative normal constraint limits the approach speed.
 
-Boxes, spheres, capsules and tori have analytic distance queries. Convex hulls and other
-curved primitives supply surface samples to the mesh field. Each retained witness carries
-its own normal and stable feature so a concave pair can push in opposing directions.
-
 Resolution controls the longest unpadded grid axis. Choose a voxel size finer than the clearance
-you need to resolve and enough padding for the contact search distance. Trilinear sampling and
-finite surface sampling approximate contact at sharp features. Closed oriented meshes use the closest-feature
+you need to resolve and enough padding for the contact search distance. Trilinear sampling
+approximates contact at sharp features. Closed oriented meshes use the closest-feature
 pseudonormal to determine the sign at grid nodes. Open or nonmanifold surfaces use generalized
 winding number, where the meaning of the interior depends on the mesh.
 

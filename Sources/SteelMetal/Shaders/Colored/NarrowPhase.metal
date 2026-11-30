@@ -1,6 +1,6 @@
 // The colored narrow phase. Ordinary pairs: one threadgroup of 32 threads per candidate pair runs
 // the shared packed narrow phase (SteelCollision/Shaders/PackedNarrowPhase.metal). Mesh SDF pairs:
-// the mesh passes below, through SteelCollision's mesh queries.
+// one SIMD group per pair runs SteelCollision's mesh query (MeshContacts.metal), below.
 #if MESH_SDF_PASS
 // Reads colored solver buffers and exports raw contacts from SteelCollision.
 constant uint geometry_plane = 1u;
@@ -26,8 +26,6 @@ struct ColoredNarrowPhase {
     device const uint2* pairs;
     device atomic_uint* counters;
     device float4* raw;
-    bool accepts_pick;
-    device const float* articulation;
 
     float4 shape_field(uint shape, uint k) const { return scene_f[SF_SHAPE + shape * 7u + k]; }
     uint2 pair_shapes(uint pair) const { return pairs[pair]; }
@@ -43,7 +41,6 @@ struct ColoredNarrowPhase {
 
     float3 hull_centre(uint hull) const { return scene_f[SF_HAABB + hull * 2u].xyz; }
     float3 hull_half(uint hull) const { return scene_f[SF_HAABB + hull * 2u + 1u].xyz; }
-    device const float4* sdf_hull_vertices() const { return scene_f + SF_VERTS; }
     // The velocity of the point of a body that is at world position p.
     float3 point_velocity(int body, float3 p) const {
         if (body < 0) {
@@ -189,34 +186,12 @@ struct ColoredNarrowPhase {
                         poses[P_SHAPE + shape * 2u + 1u], float4(size, reach)};
     }
 
-    uint2 sdf_hull_range(uint shape, uint kind) const {
-        if (kind != SHAPE_HULL) return uint2(0);
-        const uint hull = uint(shape_field(shape, 0u).y);
-        return uint2(scene_u[SU_HULL + 4u * hull], scene_u[SU_HULL + 4u * hull + 1u]);
+    // The support-map index of a hull shape: its range in the packed hull table.
+    uint hull_index(uint shape) const { return 2u * uint(shape_field(shape, 0u).y); }
+    MeshQueryData query_data(device const MeshSDFCollider* fields, device const float* distances,
+                             device const float4* samples) const {
+        return {fields, distances, samples, reinterpret_cast<device const uint2*>(scene_u + SU_HULL), scene_f + SF_VERTS};
     }
-
-    MeshSDFMotion sdf_motion(thread const MeshSDFPair& query, uint sa, uint sb) const {
-        MeshSDFMotion motion = {};
-        const float interval = detection_interval(sa, sb);
-        if (query.a.kind == SHAPE_MESH_SDF && query.b.kind == SHAPE_MESH_SDF) {
-            const Bodies bodies{scene_f};
-            for (uint j = 0; j < 2; ++j) {
-                const int body = int(shape_field(j ? sb : sa, 0u).x);
-                const float3 center = j ? query.b.center : query.a.center;
-                if (body >= 0 && bodies.kind(body) == body_free) {
-                    const Twist v = free_body_velocity(uint(body), twists, poses, bodies, params, articulation, accepts_pick);
-                    motion.spin[j] = interval * v.angular;
-                    motion.shift[j] = interval * v.linear + cross(motion.spin[j], center - poses[P_BODY + 2u * uint(body)].xyz);
-                } else {
-                    motion.shift[j] = interval * point_velocity(body, center);
-                    motion.spin[j] = body < 0 ? float3(0) : interval * twists[2u * uint(body) + 1u].xyz;
-                }
-            }
-        }
-        return motion;
-    }
-
-
 };
 
 kernel void narrow_phase(device const float4* scene_f [[buffer(0)]],
@@ -229,17 +204,10 @@ kernel void narrow_phase(device const float4* scene_f [[buffer(0)]],
                          constant StepParams& params [[buffer(15)]],
                          uint3 group [[threadgroup_position_in_grid]],
                          uint lane [[thread_index_in_threadgroup]],
-#if MESH_WORK_PASS
-                         uint3 groups [[threadgroups_per_grid]],
-#endif
                          uint width [[threads_per_simdgroup]],
-                         device const float* art [[buffer(10)]],
                          device const MeshSDFCollider* fields [[buffer(21)]],
                          device const float* distances [[buffer(22)]],
                          device const float4* samples [[buffer(23)]],
-                         device uint4* meshOffsets [[buffer(24)]],
-                         device uint* meshJobs [[buffer(25)]],
-                         device MeshSDFCachedWitness* meshScratch [[buffer(26)]],
                          constant ulong* planeStrides [[buffer(20)]]) {
     const ColoredNarrowPhase adapter{
         batch_const_plane(scene_f, planeStrides[0], group.z),
@@ -248,35 +216,30 @@ kernel void narrow_phase(device const float4* scene_f [[buffer(0)]],
         batch_const_plane(twists, planeStrides[3], group.z), params,
         batch_const_plane(pairs, planeStrides[5], group.z),
         batch_plane(counters, planeStrides[4], group.z),
-        batch_plane(raw, planeStrides[6], group.z), group.z == 0u
-        , batch_const_plane(art, planeStrides[10], group.z)
+        batch_plane(raw, planeStrides[6], group.z)
     };
     const uint pairCount = min(load(&adapter.counters[0]), uint(MAXP));
-    threadgroup atomic_uint edgeBins[meshEdgeSlots];
-    meshOffsets = batch_plane(meshOffsets, planeStrides[24], group.z);
-    meshJobs = batch_plane(meshJobs, planeStrides[25], group.z);
-    meshScratch = batch_plane(meshScratch, planeStrides[26], group.z);
-    const MeshNarrowPhaseWork<ColoredNarrowPhase, MESH_WORK_CAPACITY, MESH_WORK_TILES> work{adapter};
-#if MESH_WORK_PASS
-    work.run<MESH_WORK_PASS>(pairCount, group.x, groups.x, lane, width, meshOffsets, meshJobs,
-                             meshScratch, edgeBins, fields, distances, samples);
-#else
+    threadgroup atomic_uint bins[meshReductionSlots];
     threadgroup MeshContactRow rows[MESH_MANIFOLD_CAPACITY];
+    const MeshQueryData data = adapter.query_data(fields, distances, samples);
     for (uint pair = group.x; pair < pairCount; pair += params.narrow_groups) {
+        const uint2 shapes = adapter.pair_shapes(pair);
+        if (!adapter.is_mesh(shapes.x) && !adapter.is_mesh(shapes.y)) continue;
+        // The lower geometry kind is shape A.
+        const bool swap = adapter.order_key(shapes.x) > adapter.order_key(shapes.y);
+        const uint sa = swap ? shapes.y : shapes.x, sb = swap ? shapes.x : shapes.y;
+        const MeshSDFPair query{adapter.shape_at(sa), adapter.shape_at(sb), adapter.hull_index(sa), adapter.hull_index(sb)};
         MeshContactOutput found{rows, 0u, float3(0)};
-        uint2 shapes;
-        if (work.query_pair(pair, lane, width, fields, distances, samples, edgeBins,
-                            meshOffsets, meshScratch, shapes, found)) {
-            const uint seed = hash(shapes.x * 7919u + shapes.y * 104729u);
-            for (uint i = lane; i < found.count; i += width) {
-                const MeshContactRow row = rows[i];
-                const float3 a = row.pointA, b = row.pointB, normal = row.normal;
-                adapter.emit(shapes.x, shapes.y, .5f * (a + b), normal, dot(normal, b - a), hash(seed ^ row.feature));
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+        const float margin = adapter.surface_margin(sa, sb);
+        meshPairContacts(query, adapter.candidate_threshold(sa, sb), margin, data, lane, width, found, bins);
+        const uint seed = hash(sa * 7919u + sb * 104729u);
+        for (uint i = lane; i < found.count; i += width) {
+            const MeshContactRow row = rows[i];
+            const float3 a = row.pointA, b = row.pointB, normal = row.normal;
+            adapter.emit(sa, sb, .5f * (a + b), normal, dot(normal, b - a), hash(seed ^ row.feature));
         }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
-#endif
 }
 #else
 constant uint geometry_mesh_sdf = 11u;

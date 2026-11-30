@@ -3,14 +3,7 @@ import Foundation
 import Metal
 
 private func meshContactLayoutDefines(capacity: Int) -> String {
-    """
-    #define MESH_MANIFOLD_CAPACITY \(capacity)
-    #define MESH_SURFACE_PATCH_CAPACITY \(collisionSurfacePatchContacts)
-    #define MESH_EDGE_NORMAL_BINS \(collisionMeshEdgeNormalBins)
-    #define MESH_DIRECTION_SLOTS \(collisionMeshDirectionSlots)
-    #define MESH_SPATIAL_SLOTS \(collisionMeshSpatialSlots)
-
-    """
+    "#define MESH_MANIFOLD_CAPACITY \(capacity)\n"
 }
 
 /// Compiles the collision kernels (Shaders/*.metal, concatenated in the order
@@ -68,9 +61,10 @@ final class CollisionShaderLibrary {
         func text(_ files: [URL]) throws -> String {
             try files.map { url in
                 // One include at the top is enough; each file keeps its own so it reads standalone.
-                try String(contentsOf: url, encoding: .utf8)
-                    .replacingOccurrences(of: "#include <metal_stdlib>", with: "")
-                    .replacingOccurrences(of: "using namespace metal;", with: "") + "\n"
+                (url.lastPathComponent == "MeshContacts.metal" ? meshReductionNormalsMetal : "")
+                    + (try String(contentsOf: url, encoding: .utf8)
+                        .replacingOccurrences(of: "#include <metal_stdlib>", with: "")
+                        .replacingOccurrences(of: "using namespace metal;", with: "")) + "\n"
             }.joined()
         }
         // A shader bundle out of step with these Swift mirrors fails here,
@@ -84,7 +78,9 @@ final class CollisionShaderLibrary {
             """
         let base = prefix + (try text(urls.filter {
             (meshSDF || !Self.meshSourceFiles.contains($0.lastPathComponent))
-                && !Self.pairSourceFiles.contains($0.lastPathComponent) && $0.lastPathComponent != "SupportMapping.metal"
+                && !Self.pairSourceFiles.contains($0.lastPathComponent)
+                // The mesh contacts use the support maps; otherwise they live in the pair library only.
+                && (meshSDF || $0.lastPathComponent != "SupportMapping.metal")
         })) + layout + """
             static_assert(sizeof(BroadphaseItem) == \(MemoryLayout<BroadphaseItemGPU>.stride), "BroadphaseItem layout");
             static_assert(sizeof(ColliderBVHNodeGPU) == \(MemoryLayout<ColliderBVHNodeGPU>.stride), "BVH node layout");
@@ -126,7 +122,7 @@ final class CollisionShaderLibrary {
     }
 
     static let bundleName = "steel-metal_SteelCollision.bundle"
-    static let meshSourceFiles: Set<String> = ["MeshSDF.metal", "MeshSDFTranslation.metal", "MeshSDFMotion.metal", "MeshNarrowPhaseWork.metal"]
+    static let meshSourceFiles: Set<String> = ["MeshContacts.metal"]
     /// The pair narrow phase's own sources: its library, and the colored step's packed narrow phase.
     static let pairSourceFiles: Set<String> = ["PackedNarrowPhaseSupport.metal", "PackedNarrowPhase.metal", "PairNarrowPhase.metal"]
     /// The pair library, in order.
@@ -143,10 +139,7 @@ final class CollisionShaderLibrary {
         "BroadPhaseHierarchy.metal",
         "SupportMapping.metal",
         "ManifoldWriter.metal",
-        "MeshSDF.metal",
-        "MeshSDFTranslation.metal",
-        "MeshSDFMotion.metal",
-        "MeshNarrowPhaseWork.metal",
+        "MeshContacts.metal",
         "NarrowPhase.metal",
         "ContactExport.metal",
         "PackedNarrowPhaseSupport.metal",
@@ -228,12 +221,17 @@ package func packedNarrowPhaseMetalSource() throws -> String {
     return try String(contentsOf: url, encoding: .utf8)
 }
 
-/// Shared SDF pair geometry and the layout of the immutable asset buffers.
+/// The mesh pair query (MeshContacts.metal) with the support maps it uses,
+/// and the layout of the immutable asset buffers.
 package func meshSDFQueryMetalSource() throws -> String {
     let files = try CollisionShaderLibrary.sourceURLs().filter {
-        ["CollisionTypes.metal", "MeshSDF.metal", "MeshSDFTranslation.metal", "MeshSDFMotion.metal", "MeshNarrowPhaseWork.metal"].contains($0.lastPathComponent)
+        ["CollisionTypes.metal", "SupportMapping.metal", "MeshContacts.metal"].contains($0.lastPathComponent)
     }
-    let source = try files.map { try String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")
+    let source = try files.map { url in
+        let text = try String(contentsOf: url, encoding: .utf8)
+        guard url.lastPathComponent == "MeshContacts.metal" else { return text }
+        return meshReductionNormalsMetal + text
+    }.joined(separator: "\n")
     return meshContactLayoutDefines(capacity: collisionMaxContacts) + source + "\nstatic_assert(sizeof(MeshSDFCollider) == \(MemoryLayout<MeshSDFColliderGPU>.stride), \"MeshSDFCollider layout\");\n"
 }
 
