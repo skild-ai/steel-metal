@@ -38,8 +38,7 @@ contacts, schedules, warm starts, the colored step's buffer table and kernel con
 each solver, which allocates it when it is made; none of it is public.
 
 `DemoSolver.make` picks the solver for a mode and a backend, and nothing that steps one depends
-on which it got: the headless runner, the benchmark and the viewer's one `SimulationSession` drive
-any of them the same way. Content says where its solver comes from: a compiled model, which every
+on which it got. The compiled scene runner and the viewer's `SimulationSession` use this interface. Content says where its solver comes from: a compiled model, which every
 solver takes (the colored step packs it, `ColoredSceneInput(model:)`), or a scene packed for the
 colored step from its own source (a scene folder, a scene description), which may have no model.
 
@@ -330,7 +329,7 @@ solve 185 ms, friction patch rows 32 ms, the broad phase's pairs 25 ms, the conv
 
 ### Hand workloads and corrections (2026-11-15, late)
 
-`Tools/scenes/cup_unpacking_wuji.py --pieces 24 --name wuji_objects` (one arm and Wuji hand, the
+the external `wuji_objects` scene (one arm and Wuji hand, the
 mug and 24 pieces, 53 bodies) and `--pieces 24 --hands 2 --name wuji_objects_two` (a second arm
 and hand across the box, 81 bodies). All three solvers run both through the whole 901 frames.
 Whole task at 16 worlds, wall time a frame, the machine shared with another project's jobs:
@@ -361,7 +360,7 @@ Corrections to the section above:
 Reference: `Tools/reference/mujoco_g1.py`, MuJoCo 3.3.7 on this M5's CPU, the m1mic-mlx workload
 (Unitree G1, 29 dofs, 5 ms steps) standing on a floor with two boxes, 1,024 worlds: 6,900 physics
 steps a second on one thread, 41,600 on ten. The same scene for steel-metal is
-`Tools/scenes/g1_boxes.py` (exported through Newton): serial immediate, capacities sized, 37,000
+the `g1_boxes` scene (exported through Newton): serial immediate, capacities sized, 37,000
 steps a second at 1,024 and 4,096 worlds. Parity with a CPU, not the orders of magnitude wanted.
 
 Where it goes (G1, 1,024 worlds): the row solve 56%, rows' responses 13%, friction patch rows 13%,
@@ -410,7 +409,7 @@ Open, found by these runs:
   the mug at the same wrong place, 0.106 m off). The first world is treated differently by
   something in the contact path. Immediate still places the mug in every world; propagation only
   in the first.
-- **`cup_unpacking_wuji`** (`Tools/scenes/cup_unpacking_wuji.py`: the same task with a 20-joint
+- **`cup_unpacking_wuji`** (the same task with a 20-joint
   Wuji hand on the arm, 304 bodies, 26 robot dofs) is not yet a fair task. On colored the hand
   digs the mug out, lifts it 0.32 m and carries it, then drops it 7 cm off the mark. On serial
   immediate the mug is not lifted. Serial propagation stops at frame 225: the contact producer

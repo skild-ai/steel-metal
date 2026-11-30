@@ -1,10 +1,25 @@
 import XCTest
 import Metal
 import SteelCore
-import SteelDemos
 @testable import SteelMetal
 
 final class SteelCompilerJointSemanticsTests: XCTestCase {
+    /// Ball joints on a fixed support exercise compilation of a 39-DOF tree and smaller tree budgets.
+    static func anchoredChain(links: Int = 13) -> PhysicsScene {
+        var scene = PhysicsScene(name: "anchored ball joints")
+        let origin = F3(1, 0, 2)
+        var parent = scene.addBody(size: F3(repeating: 0.2), density: 0, friction: 0.5, position: origin)
+        let half = F3(0.15, 0, 0)
+        for i in 0..<links {
+            let body = scene.addBody(size: F3(0.3, 0.08, 0.08), density: 1, friction: 0.5,
+                                     position: origin + Float(2 * i + 1) * half)
+            scene.addJoint(SceneJoint(bodyA: parent, bodyB: body, rA: i == 0 ? .zero : half,
+                                      rB: -half, armature: 0.02, passiveDamping: 0.0001))
+            parent = body
+        }
+        return scene
+    }
+
     private func chain() -> PhysicsScene {
         var scene = PhysicsScene(name: "compiler-joint-semantics")
         for i in 0..<3 {
@@ -183,19 +198,8 @@ final class SteelCompilerJointSemanticsTests: XCTestCase {
         XCTAssertThrowsError(try SteelSceneCompiler.compile(from: scene))
     }
 
-    func testRobotDropPreservesBothAuthoredWristsOnMetal() throws {
-        let compiled = try SteelSceneCompiler.compile(from: Demos.robotDrop(), budget: .metal)
-        for hand in [9, 15] {
-            let body = try XCTUnwrap(compiled.bodyMap.steelBodyOfSceneBody[hand])
-            let joint = try XCTUnwrap(compiled.model.jointChild.firstIndex(of: Int32(body)))
-            XCTAssertEqual(compiled.model.jointType[joint], SteelJointType.ball.rawValue)
-            let ds = Int(compiled.model.jointQdStart[joint])
-            XCTAssertEqual(Array(compiled.model.armature[ds..<ds + 3]), [0.02, 0.02, 0.02])
-        }
-    }
-
-    func testMetalKeepsTheWreckingChainIntact() throws {
-        let compiled = try SteelSceneCompiler.compile(from: Demos.wreckingball(), budget: .metal)
+    func testMetalKeepsA39DOFChainIntact() throws {
+        let compiled = try SteelSceneCompiler.compile(from: SteelCompilerJointSemanticsTests.anchoredChain(), budget: .metal)
         XCTAssertEqual(compiled.model.articulationDofCount.max(), 39)
         XCTAssertTrue(compiled.model.closureBodyA.isEmpty)
     }

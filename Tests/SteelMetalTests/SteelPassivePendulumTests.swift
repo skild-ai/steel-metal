@@ -3,13 +3,32 @@ import Metal
 import simd
 import SteelCore
 @testable import SteelMetal
-import SteelDemos
 import SteelCollision
 
 /// Long contact/dynamics qualification for a passive, anchored, heavy-payload
 /// tree. A universal joint-speed cap is not physical: light links can rotate
 /// quickly while the total mechanical energy remains bounded.
 final class SteelPassivePendulumTests: XCTestCase {
+    /// A planar heavy-tip chain initially horizontal, with one coordinate per hinge.
+    static func pendulum(links: Int = 20, massRatio: Float = 100) -> PhysicsScene {
+        var scene = PhysicsScene(name: "planar hinge chain")
+        var parent = -1
+        var pivot = F3(0, 0, Float(links) * 0.5 + 2)
+        for link in 0...links {
+            let tip = link == links
+            let size = tip ? F3(repeating: 1) : F3(0.5, 0.1, 0.1)
+            let half = F3(size.x / 2, 0, 0)
+            let body = scene.addBody(size: size, density: tip ? massRatio * 0.005 : 1,
+                                     friction: 0.5, position: pivot + half)
+            scene.addJoint(SceneJoint(bodyA: parent, bodyB: body,
+                                      rA: parent < 0 ? pivot : F3(0.25, 0, 0), rB: -half,
+                                      stiffnessAng: .infinity, hingeAxis: F3(0, 1, 0)))
+            parent = body
+            pivot += 2 * half
+        }
+        return scene
+    }
+
     private typealias D3 = SIMD3<Double>
     private struct Box {
         let center: D3
@@ -95,7 +114,7 @@ final class SteelPassivePendulumTests: XCTestCase {
 
     private func checkCPUProductionPendulum(scale: Int) throws {
         let duration = 60.0
-        let scene = try XCTUnwrap(Demos.make("pendulum", scale: scale, params: [:]))
+        let scene = SteelPassivePendulumTests.pendulum(links: 20 * scale)
         let compiled = try SteelSceneCompiler.compile(
             from: scene, gravity: F3(0, 0, scene.settings.gravity), budget: .cpu)
         var options = SteelOptions()
@@ -166,7 +185,7 @@ final class SteelPassivePendulumTests: XCTestCase {
         guard let output = ProcessInfo.processInfo.environment["STEEL_PASSIVE_PENDULUM_OUTPUT"] else {
             throw XCTSkip("opt-in twenty-second passive-articulation scene gate")
         }
-        let scene = Demos.pendulum(links: 20, massRatio: 100)
+        let scene = SteelPassivePendulumTests.pendulum(links: 20, massRatio: 100)
         let compiled = try SteelSceneCompiler.compile(from: scene, gravity: F3(0, 0, -10))
         let model = compiled.model
         var options = SteelOptions()

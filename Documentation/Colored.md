@@ -239,7 +239,7 @@ block's spectrum, which prepare stores with the row.
   articulations. The one-threadgroup solve holds about 7,800 joint DOFs in threadgroup memory.
   The packer sequences larger solves across threadgroups.
 - **Content.** Scene folders, and whatever imports to a scene description (URDF, MJCF, USD), in
-  one world. The colored demo path packs the compiled solver model and reports unsupported model features. From a description the step takes initial joint velocities of
+  one world. The model-based path packs the compiled solver model and reports unsupported model features. From a description the step takes initial joint velocities of
   free roots only, and no cable joints.
 - **Color order.** Newton input is colored in contact order: `propagation_color_order` is accepted
   only at `contact`, and `longest_first` and `rotating` are refused. Input that is not from Newton

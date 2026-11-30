@@ -1,7 +1,6 @@
 import XCTest
 import simd
 import SteelCore
-import SteelDemos
 @testable import SteelMetal
 import SteelCollision
 
@@ -425,7 +424,15 @@ final class SteelReleaseReadinessTests: XCTestCase {
     }
 
     func testLoadedServosRespectEffortAndSettleByLoad() throws {
-        let scene = Demos.actuatorLoad()
+        var scene = PhysicsScene(name: "torque-limited joints")
+        for (index, effort) in [Float(5), 40, 100].enumerated() {
+            let pivot = F3(0, Float(index), 2)
+            let body = scene.addBody(size: F3(0.12, 0.12, 1), density: 1000, friction: 0,
+                                     position: pivot - F3(0, 0, 0.5))
+            scene.addJoint(SceneJoint(bodyA: -1, bodyB: body, rA: pivot, rB: F3(0, 0, 0.5),
+                                      stiffnessAng: .infinity, hingeAxis: F3(0, 1, 0), motorTarget: .pi / 3,
+                                      motorTorque: effort, motorStiffness: 200, motorDamping: 20))
+        }
         let compiled = try SteelSceneCompiler.compile(from: scene)
         let cpu = SteelCPUSolver(model: compiled.model)
         var state = compiled.initialState
@@ -453,7 +460,7 @@ final class SteelReleaseReadinessTests: XCTestCase {
 
     func testExternalOnlyStorageIsBoundedAndMatchesCompatibleContacts() throws {
         var scene = PhysicsScene(name: "external-capacity")
-        Demos.addGround(&scene)
+        _ = scene.addBody(size: F3(200, 200, 2), density: 0, friction: 0.7, position: F3(0, 0, -1))
         for index in 0..<128 {
             _ = scene.addBody(
                 size: F3(repeating: 0.2), density: 1000,

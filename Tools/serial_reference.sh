@@ -1,5 +1,5 @@
 #!/bin/sh
-# State hashes of the serial solvers on a fixed list of scene folders and demos, kept outside the
+# State hashes of the serial solvers on a fixed list of external scene folders, kept outside the
 # repository, so that a change meant to keep results can be checked against the commit before it:
 #   Tools/serial_reference.sh record <scenes dir>
 #   Tools/serial_reference.sh check <scenes dir>
@@ -24,10 +24,6 @@ for scene in cup_unpacking plate_rack dominoes toy_piano jenga; do
         run "$scene-$response-4" "$SCENES/$scene" --no-sleep --response $response --worlds 4
     done
     run "$scene-sleeping" "$SCENES/$scene"
-done
-for demo in pyramid armsweep chainmail fracture boxpile; do
-    run "demo-$demo" "$demo"
-    run "demo-$demo-4" "$demo" --worlds 4
 done
 if [ "$MODE" = record ]; then
     cp "$NOW" "$REFERENCE/serial.hashes"

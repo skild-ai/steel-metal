@@ -4,7 +4,7 @@ import SteelMetal
 import SteelScene
 
 /// Steps a compiled scene (`SteelScene.CompiledScene`) headless through `DemoSolver`, the stepping
-/// code the viewer and `steel-demo` share: producer contacts when the scene has a binding, the row
+/// code shared with the viewer: producer contacts when the scene has a binding, the row
 /// capacity grown on overflow as the viewer's session does. No controller runs; the drives hold
 /// their initial targets.
 public struct CompiledSceneRunner {

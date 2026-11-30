@@ -1,7 +1,6 @@
 import XCTest
 import simd
 import SteelCore
-import SteelDemos
 @testable import SteelMetal
 import SteelCollision
 
@@ -224,11 +223,14 @@ final class SteelKinematicRotationTests: XCTestCase {
         XCTAssertLessThan(length(F3(anchor[1].x, anchor[1].y, anchor[1].z) - expected), 1e-6)
     }
 
-    func testCompilerPreservesTreadmillMotionAndRejectsMovingJointAnchor() throws {
-        var scene = Demos.treadmill()
+    func testCompilerPreservesPrescribedMotionAndRejectsMovingJointAnchor() throws {
+        var scene = PhysicsScene(name: "rotating joint anchor")
+        let bar = scene.addBody(size: F3(1, 0.1, 0.1), density: 0, friction: 0.5, position: .zero)
+        scene.addSpinner(SceneSpinner(body: bar, axis: F3(0, 1, 0), omega: 1.2))
+        _ = scene.addBody(size: F3(repeating: 0.1), density: 1, friction: 0.5, position: F3(0, 0, 1))
         XCTAssertTrue(SteelSceneCompiler.supports(scene))
         let compiled = try SteelSceneCompiler.compile(from: scene)
-        XCTAssertEqual(compiled.model.kinematicRotations.count, 8)
+        XCTAssertEqual(compiled.model.kinematicRotations.count, 1)
         for motion in compiled.model.kinematicRotations {
             XCTAssertEqual(motion.angularVelocity, F3(0, 1.2, 0))
         }
@@ -290,166 +292,5 @@ final class SteelKinematicRotationTests: XCTestCase {
         XCTAssertEqual(solver.state.coordinates.contents().assumingMemoryBound(to: Float.self)[1], position)
     }
 
-    func testTreadmillTransport() throws {
-        let env = ProcessInfo.processInfo.environment
-        guard let output = env["STEEL_TREADMILL_TRANSPORT_OUTPUT"] else {
-            throw XCTSkip("opt-in driven conveyor qualification")
-        }
-        try checkTreadmillTransport(options: SteelOptions(), output: output)
-    }
 
-    func testNewtonTreadmillTransport() throws {
-        let output = ProcessInfo.processInfo.environment["STEEL_NEWTON_TREADMILL_OUTPUT"]
-        try checkTreadmillTransport(options: .newtonSteel, output: output)
-    }
-
-    private func checkTreadmillTransport(options: SteelOptions, output: String?) throws {
-        let env = ProcessInfo.processInfo.environment
-        var results: [[String: Any]] = []
-        let steps = max(720, env["STEEL_TREADMILL_STEPS"].flatMap(Int.init) ?? 720)
-        let boxes = max(0, env["STEEL_TREADMILL_BOXES"].flatMap(Int.init) ?? 8)
-
-        let forceDt: Float = 1 / 240
-        let speeds: [Float] = env["STEEL_TREADMILL_SPEED"].flatMap(Float.init).map { [$0] } ?? [0, 1.2, -1.2]
-        do {
-            for speed in speeds {
-                var scene = Demos.treadmill(boxes: boxes)
-                for i in scene.spinners.indices { scene.spinners[i].omega = speed }
-                let compiled = try SteelSceneCompiler.compile(
-                    from: scene,
-                    gravity: F3(0, 0, scene.settings.gravity))
-                let m = compiled.model
-                let bodyMap = compiled.bodyMap.steelBodyOfSceneBody
-                let authoredPins = try scene.joints.map { joint in
-                    (a: try XCTUnwrap(bodyMap[joint.bodyA]), b: try XCTUnwrap(bodyMap[joint.bodyB]),
-                     atA: joint.rA, atB: joint.rB)
-                }
-                let planks = Set(scene.joints.flatMap { [$0.bodyA, $0.bodyB] })
-                    .compactMap { compiled.bodyMap.steelBodyOfSceneBody[$0] }.sorted()
-                let capacity = SteelCapacity(maxRowsPerWorld: compiled.recommendedRowsPerWorld)
-                var options = options
-                options.iterations = 2
-                options.velocityIterations = 1
-                if let value = env["STEEL_TREADMILL_CLOSURE_GAMMA"] {
-                    options.closureCompliance = try XCTUnwrap(Float(value))
-                }
-                let gpu = try SteelMetalSolver(model: m, options: options, capacity: capacity)
-
-                let reader = SteelCPUSolver(model: m, options: options, capacity: capacity)
-                let collision = try RigidContactGPUProducer(scene: scene, maxPairsPerBody: 48)
-                var state = compiled.initialState
-                gpu.upload(state)
-                var circulation: Double = 0, samples = 0
-                var peakGap: Float = 0, peakSpeed: Float = 0
-                var fullPeakGap: Float = 0, maxAuthoredPinGap: Float = 0
-                var peakStep = 0, peakLinearizedGap: Float = 0
-                var peakPreviousGap: Float = 0, peakRecoveryError: Float = 0
-                for step in 0..<steps {
-                    var previous = state
-                    do {
-                        previous = state
-                        collision.setDrivenBodyStates(
-                            reader.bodyPoseStream(
-                                state,
-                                sceneBodyOfSteelBody: compiled.bodyMap.sceneBodyOfSteelBody
-                            ).records)
-                        let contacts = try collision.detectRigidContactsMetal()
-                        try gpu.run(steps: 1, dt: forceDt, metalContacts: contacts)
-                        gpu.download(into: &state)
-                    } catch {
-                        results.append([
-                            "speed": speed,
-                            "step": step, "time": state.time, "failure": String(describing: error),
-
-                            "fullPeakClosureGap": fullPeakGap, "peakCOMSpeed": peakSpeed,
-                        ])
-                        if let output {
-                            try JSONSerialization.data(withJSONObject: results, options: [.prettyPrinted, .sortedKeys])
-                                .write(to: URL(fileURLWithPath: output))
-                        }
-                        throw error
-                    }
-                    let bodies = reader.worldBodyStates(state)
-                    for pin in authoredPins {
-                        let gap = length(bodies[pin.a].pose.point(pin.atA) - bodies[pin.b].pose.point(pin.atB))
-                        maxAuthoredPinGap = max(maxAuthoredPinGap, gap)
-                    }
-                    for b in bodies { peakSpeed = max(peakSpeed, length(b.linearVelocity)) }
-                    for c in m.closureBodyA.indices {
-                        let a = Int(m.closureBodyA[c]), b = Int(m.closureBodyB[c])
-                        let pA = a < 0 ? m.closureRA[c] : bodies[a].pose.point(m.closureRA[c])
-                        let gap = length(pA - bodies[b].pose.point(m.closureRB[c]))
-                        if gap > fullPeakGap {
-                            fullPeakGap = gap
-                            peakStep = step
-                            // Separate the frozen constraint-stage prediction
-                            // from the actual nonlinear configuration update.
-                            var frozen = previous
-                            frozen.qd = Array(
-                                UnsafeBufferPointer(
-                                    start:
-                                        gpu.bVSnap.contents().assumingMemoryBound(to: Float.self), count: m.dofCount))
-                            let before = reader.worldBodyStates(frozen)
-                            let xA = a < 0 ? m.closureRA[c] : before[a].pose.point(m.closureRA[c])
-                            let xB = before[b].pose.point(m.closureRB[c])
-                            let vA =
-                                a < 0
-                                ? F3.zero
-                                : before[a].linearVelocity
-                                    + cross(before[a].angularVelocity, before[a].pose.rotation.act(m.closureRA[c]))
-                            let vB =
-                                before[b].linearVelocity
-                                + cross(before[b].angularVelocity, before[b].pose.rotation.act(m.closureRB[c]))
-                            let oldGap = xA - xB, predicted = oldGap + (vA - vB) / 240
-                            peakPreviousGap = length(oldGap)
-                            peakLinearizedGap = length(predicted)
-                            peakRecoveryError = length(predicted - (1 - options.beta) * oldGap)
-                        }
-                    }
-                    if step >= steps - 240 {
-                        circulation +=
-                            Double(
-                                planks.reduce(Float(0)) {
-                                    $0 + dot(bodies[$1].linearVelocity, bodies[$1].pose.rotation.act(F3(1, 0, 0)))
-                                }) / Double(planks.count)
-                        samples += 1
-                        for c in m.closureBodyA.indices {
-                            let a = Int(m.closureBodyA[c]), b = Int(m.closureBodyB[c])
-                            let pA = a < 0 ? m.closureRA[c] : bodies[a].pose.point(m.closureRA[c])
-                            peakGap = max(peakGap, length(pA - bodies[b].pose.point(m.closureRB[c])))
-                        }
-                    }
-                }
-                circulation /= Double(samples)
-                XCTAssertEqual(state.time, Double(steps) * Double(Float(1) / 240), accuracy: 1e-9)
-                results.append([
-                    "speed": speed,
-                    "steps": steps, "boxes": boxes, "time": state.time,
-
-                    "closureGamma": options.closureCompliance,
-                    "circulation": circulation, "peakClosureGap": peakGap,
-                    "maxAuthoredPinGap": maxAuthoredPinGap, "authoredPins": authoredPins.count,
-                    "fullPeakClosureGap": fullPeakGap, "peakCOMSpeed": peakSpeed,
-                    "peakStep": peakStep,
-                    "peakLinearizedClosureGap": peakLinearizedGap,
-                    "peakPreviousClosureGap": peakPreviousGap,
-                    "peakRecoveryError": peakRecoveryError,
-                ])
-                if let output {
-                    try JSONSerialization.data(withJSONObject: results, options: [.prettyPrinted, .sortedKeys])
-                        .write(to: URL(fileURLWithPath: output))
-                }
-                XCTAssertLessThan(maxAuthoredPinGap, 0.02, "authored hinge endpoints, speed=\(speed)")
-                XCTAssertLessThan(peakGap, 0.02, "speed=\(speed)")
-                XCTAssertLessThan(fullPeakGap, 0.02, "full trajectory speed=\(speed)")
-                if speed != 0 {
-                    XCTAssertGreaterThan(
-                        circulation * Double(speed.sign == .minus ? -1 : 1), 0.1,
-                        "roller speed=\(speed)")
-                } else {
-                    XCTAssertLessThan(abs(circulation), 0.1, "unpowered belt should not self-drive")
-                }
-            }
-        }
-    }
 }

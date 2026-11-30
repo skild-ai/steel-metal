@@ -149,20 +149,6 @@ struct SettingsPanel: View {
                 ) {
                     Text("Worlds: \(model.choices.worlds)")
                 }
-                if let source = model.choices.contacts {
-                    Picker(
-                        "Contacts",
-                        selection: Binding(
-                            get: { source },
-                            set: { value in
-                                var choices = model.choices
-                                choices.contacts = value
-                                model.reload(choices: choices, drawsCollision: model.drawsCollision)
-                            })
-                    ) {
-                        ForEach(DemoContactSource.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }
-                }
             }
             if model.content.collisionVisuals != nil {
                 Toggle(

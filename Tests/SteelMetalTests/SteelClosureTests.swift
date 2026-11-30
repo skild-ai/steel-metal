@@ -2,7 +2,6 @@ import XCTest
 import Metal
 import simd
 import SteelCore
-import SteelDemos
 @testable import SteelMetal
 import SteelCollision
 
@@ -373,8 +372,19 @@ final class SteelClosureTests: XCTestCase {
             "weld loop deformed: |b0-b2| = \(d02)")
     }
 
-    func testFractureDemoCompilesFiniteJointsAsClosures() throws {
-        let scene = Demos.fractureWall(width: 3, height: 2)
+    private func breakablePair() -> PhysicsScene {
+        var scene = PhysicsScene(name: "breakable weld under impact")
+        let a = scene.addBody(size: F3(repeating: 0.5), density: 1, friction: 0, position: F3(-0.25, 0, 1))
+        let b = scene.addBody(size: F3(repeating: 0.5), density: 1, friction: 0, position: F3(0.25, 0, 1))
+        scene.addJoint(SceneJoint(bodyA: a, bodyB: b, rA: F3(0.25, 0, 0), rB: F3(-0.25, 0, 0),
+                                  stiffnessLin: .infinity, stiffnessAng: .infinity, fracture: 1))
+        _ = scene.addBody(size: F3(repeating: 0.4), density: 4, friction: 0, position: F3(0.25, -1, 1),
+                          velocity: F3(0, 10, 0))
+        return scene
+    }
+
+    func testCompilerMapsFiniteJointsAsClosures() throws {
+        let scene = breakablePair()
         let finiteJoints = scene.joints.filter {
             SteelSceneCompiler.isConstraining($0) && $0.fracture.isFinite
         }.count
@@ -386,8 +396,8 @@ final class SteelClosureTests: XCTestCase {
             finiteJoints)
     }
 
-    func testFractureWallImpactBreaksClosuresOnCPUAndMetal() throws {
-        let scene = Demos.fractureWall(width: 3, height: 2)
+    func testImpactBreaksClosuresOnCPUAndMetal() throws {
+        let scene = breakablePair()
         let compiled = try SteelSceneCompiler.compile(
             from: scene, gravity: F3(0, 0, scene.settings.gravity),
             budget: .metal)
@@ -424,7 +434,7 @@ final class SteelClosureTests: XCTestCase {
         XCTAssertTrue(cpuState.qd.allSatisfy(\.isFinite))
         XCTAssertGreaterThan(
             cpu.brokenClosureCount, 0,
-            "the projectile did not fracture the CPU wall")
+            "the projectile did not fracture the CPU weld")
 
         guard MTLCreateSystemDefaultDevice() != nil else { return }
         let reader = SteelCPUSolver(
@@ -442,7 +452,7 @@ final class SteelClosureTests: XCTestCase {
         XCTAssertTrue(metalState.qd.allSatisfy(\.isFinite))
         XCTAssertGreaterThan(
             metal.brokenClosureCount, 0,
-            "the projectile did not fracture the Metal wall")
+            "the projectile did not fracture the Metal weld")
     }
 
     func testRowCapacityDropsOnlyCompleteClosures() throws {

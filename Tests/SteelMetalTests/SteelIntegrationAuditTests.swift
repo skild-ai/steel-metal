@@ -1,7 +1,6 @@
 import XCTest
 import simd
 import SteelCore
-import SteelDemos
 @testable import SteelMetal
 
 /// Contact-free diagnostics. Failed rates are recorded, never made to pass
@@ -79,8 +78,8 @@ final class SteelIntegrationAuditTests: XCTestCase {
 
     /// Preserve all authored chain bodies, inertias, anchors and armatures.
     /// Other building bodies cannot affect this experiment with contacts off.
-    func wreckingChain() throws -> SteelCompiledScene {
-        let source = Demos.wreckingball()
+    func isolatedChain() throws -> SteelCompiledScene {
+        let source = SteelCompilerJointSemanticsTests.anchoredChain()
         var remaining = Set(source.bodies.indices.filter { source.bodies[$0].isDynamic })
         let edges = source.joints.filter { SteelSceneCompiler.isConstraining($0) }
         var largest: [Int] = []
@@ -99,7 +98,7 @@ final class SteelIntegrationAuditTests: XCTestCase {
             if component.count > largest.count { largest = component.sorted() }
         }
         let map = Dictionary(uniqueKeysWithValues: largest.enumerated().map { ($0.element, $0.offset) })
-        var scene = PhysicsScene(name: "wreckingball-contact-free-chain")
+        var scene = PhysicsScene(name: "contact-free chain")
         scene.settings = source.settings
         scene.bodies = largest.map { source.bodies[$0] }
         scene.colliders = source.colliders.compactMap { collider in
@@ -135,9 +134,9 @@ final class SteelIntegrationAuditTests: XCTestCase {
         return result
     }
 
-    func testExtractedWreckingChainRetainsItsStaticAnchor() throws {
-        let extracted = try wreckingChain()
-        let source = Demos.wreckingball()
+    func testExtractedChainRetainsItsStaticAnchor() throws {
+        let extracted = try isolatedChain()
+        let source = SteelCompilerJointSemanticsTests.anchoredChain()
         let fullModel = try SteelSceneCompiler.model(
             from: source, worlds: 1,
             gravity: F3(0, 0, source.settings.gravity), budget: .cpu)
@@ -175,7 +174,7 @@ final class SteelIntegrationAuditTests: XCTestCase {
             throw XCTSkip("Set STEEL_INTEGRATION_AUDIT_OUTPUT for the timestep study")
         }
         try skipUnlessPerformanceReady()
-        let wreck = try wreckingChain()
+        let wreck = try isolatedChain()
         let deep = SteelModel(
             articulations: [SteelSpinEdgeTests.ballChain(links: 12)],
             worlds: 1, gravity: .zero)
@@ -184,7 +183,7 @@ final class SteelIntegrationAuditTests: XCTestCase {
         for j in 1..<12 { spinning.qd[3 * j + j % 2] = 0.24 }
         var records: [[String: Any]] = []
         for (name, authored, initial, duration) in [
-            ("wreckingball-chain", wreck.model, wreck.initialState, 10),
+            ("anchored-chain", wreck.model, wreck.initialState, 10),
             ("deep-spin-12", deep, spinning, 1),
         ] {
             var model = authored

@@ -56,14 +56,5 @@ frame coordinates. The asset supports up to 384 coordinates, 48 tree nodes and
 
 List the visual mesh's rest vertices as material probes in mesh order. The
 resident solver publishes positions in world-major, then body-slot order.
-The viewer uses the same `SessionPlayer` as rigid scenes and updates normals
-from the resident position buffer.
-
-```sh
-swift run -c release --package-path Viewer steel-viewer deformables
-```
-
-Pass `beam`, `sheet` or `solid` after `deformables` to show one specimen.
-The command also supports `--paused` and the regular headless capture options.
 
 Run `swift test --filter SteelReducedTests` on a compatible Metal device.

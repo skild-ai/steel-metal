@@ -2,7 +2,6 @@ import XCTest
 import simd
 import Metal
 import SteelCore
-import SteelDemos
 @testable import SteelMetal
 
 /// Deep-chain explicit-integration regressions. For these fixtures, increasing
@@ -101,7 +100,7 @@ final class SteelSpinEdgeTests: XCTestCase {
     }
 
     func testAuthoredPendulumAtAppRate() throws {
-        let scene = try XCTUnwrap(Demos.make("pendulum", scale: 1, params: [:]))
+        let scene = SteelPassivePendulumTests.pendulum()
         let compiled = try SteelSceneCompiler.compile(
             from: scene, worlds: 1, gravity: F3(0, 0, scene.settings.gravity),
             budget: .cpu)
@@ -130,7 +129,7 @@ final class SteelSpinEdgeTests: XCTestCase {
     }
 
     func testAuthoredPendulumFitsOneExactMetalTree() throws {
-        let scene = try XCTUnwrap(Demos.make("pendulum", scale: 1, params: [:]))
+        let scene = SteelPassivePendulumTests.pendulum()
         XCTAssertTrue(
             scene.joints.allSatisfy {
                 $0.hingeAxis != nil && $0.stiffnessAng == .infinity
@@ -150,7 +149,7 @@ final class SteelSpinEdgeTests: XCTestCase {
 
     func testAuthoredPendulumMetalTopologyStaysFinite() throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
-        let scene = try XCTUnwrap(Demos.make("pendulum", scale: 1, params: [:]))
+        let scene = SteelPassivePendulumTests.pendulum()
         let compiled = try SteelSceneCompiler.compile(
             from: scene, worlds: 1, gravity: F3(0, 0, scene.settings.gravity),
             budget: .metal)

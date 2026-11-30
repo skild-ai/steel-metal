@@ -1,8 +1,8 @@
+import SteelDemos
 import Foundation
 import Metal
 import simd
 import SteelCore
-import SteelDemos
 import SteelMetal
 import XCTest
 @testable import SteelViewer
@@ -37,7 +37,7 @@ final class ConcurrentPlayerTests: XCTestCase {
     }
 
     func testSingleStepIsExactlyOneFrameAndAPausedSceneDoesNotDrift() throws {
-        let content = try SimulationContent.demo(named: "pyramid", configuration: Fixtures.configuration())
+        let content = Fixtures.probe()
         let player = try player(content, backend: .metal)
         player.stepOnce()
         try wait(player) { $0.frame == 1 }
@@ -78,7 +78,7 @@ final class ConcurrentPlayerTests: XCTestCase {
     }
 
     func testSettingsApplyBetweenFramesAndBadOnesAreRefused() throws {
-        let content = try SimulationContent.demo(named: "pyramid", configuration: Fixtures.configuration())
+        let content = Fixtures.probe()
         let player = try player(content, backend: .metal)
         var settings = player.snapshot.settings
         settings.substeps = 4
@@ -109,7 +109,7 @@ final class ConcurrentPlayerTests: XCTestCase {
     }
 
     func testSolverPublishedPosesMatchKinematicsOnEveryBackend() throws {
-        let content = try SimulationContent.demo(named: "robotdrop", configuration: Fixtures.configuration(worlds: 2))
+        let content = try Fixtures.folder(Fixtures.golden("floating_base"), worlds: 2)
         for backend in DemoBackend.all {
             let session = try SimulationSession(content: content, backend: backend)
             try session.step(frames: 5)
@@ -123,7 +123,7 @@ final class ConcurrentPlayerTests: XCTestCase {
     }
 
     func testSettingsPanelReloadsWithOtherWorldsAndKeepsSolverSettings() throws {
-        let content = try SimulationContent.demo(named: "pyramid", configuration: Fixtures.configuration())
+        let content = try Fixtures.folder(Fixtures.golden("bounce"))
         let stage = try ViewerStage.session(content, backend: .metal, playing: false, concurrent: true)
         XCTAssertNotNil(stage.settingsPanel, "the window's session has a settings panel")
         let player = try XCTUnwrap(stage.player as? ConcurrentSessionPlayer)

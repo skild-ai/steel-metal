@@ -1,24 +1,24 @@
+import SteelDemos
+import SteelMetal
 import Metal
 import MetalSimRenderer
 import simd
-import SteelDemos
 import XCTest
 @testable import SteelViewer
 @testable import SteelViewerRender
 
 /// Command line, HUD text, camera gestures and the external player.
 final class ArgumentsTests: XCTestCase {
-    func testParsesDemoOptions() throws {
+    func testParsesSceneOptions() throws {
         let parsed = try ViewerArguments.parse([
-            "demo", "robotdrop", "--backend", "metal", "--worlds", "16",
-            "--paused", "--no-controller", "--param", "slack=1.1",
+            "scene", "/tmp/scene", "--backend", "metal", "--worlds", "16",
+            "--paused", "--no-controller",
         ])
-        XCTAssertEqual(parsed.command, .demo("robotdrop"))
-        XCTAssertEqual(parsed.configuration.backend, .metal)
-        XCTAssertEqual(parsed.configuration.worlds, 16)
-        XCTAssertEqual(parsed.configuration.params, ["slack": 1.1])
+        XCTAssertEqual(parsed.command, .load("scene", URL(fileURLWithPath: "/tmp/scene")))
+        XCTAssertEqual(parsed.backend, .metal)
+        XCTAssertEqual(parsed.worlds, 16)
         XCTAssertTrue(parsed.paused)
-        XCTAssertFalse(parsed.configuration.usesDefaultController)
+        XCTAssertFalse(parsed.runsController)
         XCTAssertNil(parsed.headless)
     }
 
@@ -33,35 +33,35 @@ final class ArgumentsTests: XCTestCase {
             ViewerArguments.Headless(
                 frames: 30, output: URL(fileURLWithPath: "/tmp/a.png"),
                 width: 640, height: 480))
-        XCTAssertEqual(parsed.configuration.backend, .cpu)
+        XCTAssertEqual(parsed.backend, .cpu)
     }
 
     func testRejectsBadCommandLines() throws {
         for arguments in [
-            ["demo"], ["demo", "x", "--worlds", "0"], ["demo", "x", "--backend", "gpu"],
-            ["urdf", "/tmp/s", "--scale", "2"], ["demo", "x", "--fixed"], ["demo", "x", "--headless"],
-            ["demo", "x", "--frames", "3"], ["bogus"], ["demo", "x", "--size", "10x10"],
+            ["demo"], ["demo", "pyramid"], ["deformables"], ["scene", "/tmp/x", "--worlds", "0"], ["scene", "/tmp/x", "--backend", "gpu"],
+            ["urdf", "/tmp/s", "--scale", "2"], ["scene", "/tmp/x", "--headless"],
+            ["scene", "/tmp/x", "--frames", "3"], ["bogus"], ["scene", "/tmp/x", "--size", "10x10"],
         ] {
             XCTAssertThrowsError(try ViewerArguments.parse(arguments), "\(arguments)") { error in
                 guard case .invalidArgument = error as? ViewerError else { return XCTFail("\(arguments): \(error)") }
             }
         }
         let window = try ViewerArguments.parse([
-            "demo", "pyramid", "--quit-after", "8", "--capture-gputrace", "/tmp/f.gputrace",
+            "scene", "/tmp/x", "--quit-after", "8", "--capture-gputrace", "/tmp/f.gputrace",
             "--capture-frames", "2",
         ]).window
         XCTAssertEqual(window.quitAfter, 8)
         XCTAssertEqual(window.gpuTrace?.path, "/tmp/f.gputrace")
         XCTAssertEqual(window.captureFrames, 2)
         for bad in [
-            ["demo", "pyramid", "--capture-gputrace", "/tmp/f.trace"],
-            ["demo", "pyramid", "--quit-after", "0"],
-            ["demo", "pyramid", "--headless", "--output", "/tmp/x.png", "--quit-after", "1"],
+            ["scene", "/tmp/x", "--capture-gputrace", "/tmp/f.trace"],
+            ["scene", "/tmp/x", "--quit-after", "0"],
+            ["scene", "/tmp/x", "--headless", "--output", "/tmp/x.png", "--quit-after", "1"],
         ] {
             XCTAssertThrowsError(try ViewerArguments.parse(bad), "\(bad)")
         }
         XCTAssertEqual(try ViewerArguments.parse([]).command, .help)
-        XCTAssertEqual(try ViewerArguments.parse(["list"]).command, .list)
+        XCTAssertThrowsError(try ViewerArguments.parse(["list"]))
         XCTAssertTrue(ViewerArguments.usage.contains("cpu, metal"), "backends come from DemoBackend")
     }
 

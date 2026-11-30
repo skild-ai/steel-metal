@@ -1,36 +1,23 @@
 import Foundation
-import SteelDemos
 import SteelMetal
 import SteelViewer
 
-// steel-viewer: run steel-metal demos and scene folders with rendering. See Documentation/Viewer.md.
+// steel-viewer: open external scenes and scene galleries with rendering. See Documentation/Viewer.md.
 
 func fail(_ message: String, status: Int32 = 2) -> Never {
     FileHandle.standardError.write(Data(("steel-viewer: " + message + "\n").utf8))
     exit(status)
 }
 
-func listDemos() {
-    let width = DemoCatalog.names.map(\.count).max() ?? 10
-    for entry in DemoCatalog.entries {
-        let support = DemoContactSupport.classify(entry.makeScene())
-        let note = support == .builtIn ? "" : "  [contacts: \(support.label)]"
-        print("\(entry.name.padding(toLength: width, withPad: " ", startingAt: 0))  \(entry.summary)\(note)")
-    }
-}
-
 @MainActor
 func run(_ arguments: ViewerArguments) throws {
-    var content: SimulationContent
-    let backend = arguments.configuration.backend
+    let content: SimulationContent
+    let backend = arguments.backend
     // GPU trace documents need Metal's capture layer before the first device exists.
     if arguments.window.gpuTrace != nil { setenv("METAL_CAPTURE_ENABLED", "1", 1) }
     switch arguments.command {
     case .help:
         print(ViewerArguments.usage)
-        return
-    case .list:
-        listDemos()
         return
     case .gallery(let directory):
         guard let viewer = Bundle.main.executableURL else {
@@ -44,22 +31,11 @@ func run(_ arguments: ViewerArguments) throws {
         }
         gallery.stop()
         return
-    case .demo(let name):
-        content = try SimulationContent.demo(named: name, configuration: arguments.configuration)
-    case .deformables(let example):
-        #if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
-            let stage = try ReducedViewer.stage(example: example, playing: !arguments.paused && arguments.headless == nil)
-            try runStage(stage, arguments: arguments, name: stage.player.status.title, backend: "Metal reduced")
-            return
-        }
-        #endif
-        throw ViewerError.rendering("deformables requires macOS 26 and a Metal 4 SDK")
     case .load(let command, _):
         guard let entry = ContentLoaders.entry(command), let request = arguments.loadRequest else {
             throw ViewerError.invalidArgument("unknown command \(command)")
         }
-        content = try entry.content(request, mode: arguments.configuration.mode)
+        content = try entry.content(request, mode: arguments.mode)
     }
     for note in content.notes { print("note: \(note)") }
     let offscreen = arguments.headless != nil

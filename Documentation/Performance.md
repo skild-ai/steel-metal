@@ -11,8 +11,7 @@ Measure single-world latency in wall milliseconds per frame, including every req
 | Tool | What it does |
 | --- | --- |
 | `swift build -c release --product steel-bench` | builds `.build/release/steel-bench` |
-| `steel-bench <scene folder or demo> [--frames N --warmup W --repeats R]` | wall and GPU ms per frame through the same solver construction as the viewer; prints the contact source, the detection cadence, rows and a state hash |
-| `steel-bench <demo> --mode colored ...` | the same for a demo on the colored step, packed from its compiled model (`--profile`, `--pipelined`, `--capture-gputrace`, `--contacts-every-substep` and `--cadence substep` time the serial solvers and are refused) |
+| `steel-bench <scene folder> [--frames N --warmup W --repeats R]` | wall and GPU ms per frame through the same solver construction as the viewer; prints the contact source, the detection cadence, rows and a state hash |
 | `steel-bench --mode colored <scene folder>...` | a scene folder on the colored step with its exact geometry: paced frames, keep-warm, `--profile N` per stage (Documentation/Colored.md) |
 | `--cadence substep` | one advance per substep with a download after each (the viewer's baked-target cadence) |
 | `--pipelined`, `--idle <ms>` | non-blocking submission throughput; a sleep before each frame (GPU clock-down effect) |
