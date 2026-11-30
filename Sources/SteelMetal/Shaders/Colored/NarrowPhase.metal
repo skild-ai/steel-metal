@@ -341,6 +341,8 @@ struct ColoredPackedScene {
                + shape_field(sa, 1u).w + shape_field(sb, 1u).w;
     }
 
+    // The seed of a pair's contact keys.
+    uint key_seed(uint sa, uint sb) const { return sa * 7919u + sb * 104729u; }
     // Support-mapped queries read the hull headers as (first vertex, count) ranges.
     uint query_collider(uint shape) const { return 2u * hull_of(shape); }
     device const uint2* query_ranges() const { return reinterpret_cast<device const uint2*>(scene_u + SU_HULL); }

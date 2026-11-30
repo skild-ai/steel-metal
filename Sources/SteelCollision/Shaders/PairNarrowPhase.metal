@@ -34,7 +34,9 @@ struct SerialPairScene {
     uint2 pair;
     float3 center[2];
     float4 orientation[2];
-    float margin;
+    float3 velocity[2];  // at the colliders' centres
+    float margin;        // the pair's contact margin (NPPairMargins)
+    float speculative;   // the most an approach may add to it within the step
     // Its contacts: witnesses on the pair's first and second collider, normals from first to second.
     NPContact contacts[MAX_CONTACTS];
     float3 normals[MAX_CONTACTS];
@@ -62,8 +64,17 @@ struct SerialPairScene {
     float4 rotation(uint shape) const { return orientation[shape == pair.x ? 0 : 1]; }
     bool fixed(uint shape) const { return posLin[colliderOwner[shape]].w == 0.0f; }
     float3 gravity(uint) const { return float3(P.gravityX, P.gravityY, P.gravityZ); }
-    float threshold(uint, uint) const { return margin; }
+    // The contact margin, widened by how far the pair can close within the step (capped): the
+    // query looks that far, and `emit` keeps what each contact's own approach reaches.
+    float threshold(uint, uint) const {
+        return margin + min(length(velocity[0] - velocity[1]) * P.dt, speculative);
+    }
 
+    // The seed of a pair's contact keys (the solver's feature ids): the shapes' places in the pair,
+    // so a replica's contacts keep their features in every world.
+    uint key_seed(uint sa, uint sb) const {
+        return (sa == pair.x ? 0u : 1u) * 7919u + (sb == pair.x ? 0u : 1u) * 104729u;
+    }
     // Support-mapped queries read the hull headers as (first vertex, count) ranges.
     uint query_collider(uint shape) const { return 2u * hull_of(shape); }
     device const uint2* query_ranges() const { return reinterpret_cast<device const uint2*>(hulls); }
@@ -79,8 +90,11 @@ struct SerialPairScene {
     // and the signed distance. Kept as the witnesses on the pair's two colliders.
     void emit(uint sa, uint sb, float3 p, float3 n, float phi, uint key) {
         if (count >= MAX_CONTACTS) return;
-        const float3 a = p - (0.5f * phi) * n, b = p + (0.5f * phi) * n;
         const bool flip = sa != pair.x;
+        // A contact beyond the margin is kept while the pair approaches along its normal.
+        const float approach = max(0.0f, dot(flip ? -n : n, velocity[0] - velocity[1]));
+        if (phi > margin + min(approach * P.dt, speculative)) return;
+        const float3 a = p - (0.5f * phi) * n, b = p + (0.5f * phi) * n;
         contacts[count] = NPContact{flip ? b : a, flip ? a : b, key};
         normals[count] = flip ? -n : n;
         count++;
@@ -121,10 +135,19 @@ kernel void np_collide_pairs(
         const NPPair p = npLoadPair(pair, stA, stB, posLin, posAng, velLin, velAng, colliderOwner, shape,
                                     colliderLocalPosition, colliderLocalRotation);
         const NPPairMargins margins = npPairMargins(p, P, colliderLocalPosition, colliderFriction, velAng);
+#if NPC_PREDICT
+        // The predictive margin already covers the step's approach.
+        const float speculative = 0.0f;
+#else
+        // The reach the serial producer has always granted an approaching pair.
+        const float speculative =
+            min(0.25f, max(4.0f * margins.params.collisionMargin, 3.0f * min(abs(p.shapeA.w), abs(p.shapeB.w))));
+#endif
         PackedNarrowPhase<SerialPairScene> narrow{
             SerialPairScene{records, colliderHulls, hulls, hullBounds, hullEdges, vertices, planes, faces,
                             faceVertices, edges, colliderLocalPosition, posLin, colliderOwner, P, pairs, pair,
-                            {p.centerA, p.centerB}, {p.qA, p.qB}, margins.params.collisionMargin, {}, {}, 0},
+                            {p.centerA, p.centerB}, {p.qA, p.qB}, {p.vA, p.vB}, margins.params.collisionMargin,
+                            speculative, {}, {}, 0},
             simd_width == lanes, lane_value, lane_index, shared_best, shared_edge, shared_flag, shared_segment,
             ManifoldJob{}};
         narrow.collide(gid, lane);

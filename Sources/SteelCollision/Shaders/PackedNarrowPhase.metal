@@ -1,24 +1,32 @@
-// The packed-scene narrow phase, shared by solvers that keep their shapes, hulls and poses in
-// packed scene tables (the colored step today): the contacts of every candidate pair, exactly as
-// main's colored narrow phase computes them. The consumer provides the packed layout (SF_*, SU_*,
-// P_* constants, StepParams, Bodies, world_gravity, the quaternion helpers of Common.metal) and the
-// kernel that walks its pairs; everything about a pair's geometry lives here.
+// The narrow phase of every ordinary pair (planes, boxes, spheres, capsules, cylinders, cones,
+// ellipsoids, hulls), shared by every solver: the colored step (ColoredPackedScene in
+// SteelMetal/Shaders/Colored/NarrowPhase.metal) and the serial producer (SerialPairScene in
+// PairNarrowPhase.metal). It computes main's colored contacts exactly, and follows Newton's
+// collision pipeline, so contacts match Newton's.
 //
-// The narrow phase: the contacts of every candidate pair. A threadgroup of 32 threads (one SIMD
-// group) works on one pair at a time: the lanes share the scans over faces, edges and vertices, and
-// lane 0 writes the contacts. A contact kept here is a candidate for the frame (ContactRefresh.metal).
-// The routines follow Newton's collision pipeline, so contacts match Newton's.
+// A threadgroup of 32 threads (one SIMD group) works on one pair at a time: the lanes share the
+// scans over faces, edges and vertices, and lane 0 emits the contacts.
 //
-// Hulls live in the static tables: a hull record in scene_u is (first vertex, vertex count, first
-// face, face count); faces are planes in scene_f plus a vertex loop in scene_u; edges carry their
-// two vertices and two faces.
-// A contact written to `raw` is five float4:
-//   0: point (midway between the surfaces), signed distance
-//   1: normal from body a to body b, friction coefficient
-//   2: packed body pair, shape a, shape b, feature
-//   3: restitution, torsional friction, rolling friction, torsion radius
-//   4: compliance stiffness, compliance damping, reduction group of a, of b
-// and one float4 at MAXC * 5 holding the two shapes' own friction coefficients.
+// `PackedNarrowPhase<Scene>` reads and writes only through its `Scene`:
+//   hull tables     hull_vertex, vertex_count, first_face, face_count, face_plane, loop_start,
+//                   loop_count, loop_vertex, edge_count, edge (v0 < v1, two faces), hull_centre,
+//                   hull_half. A hull is (first vertex, count, first face, count); faces are planes
+//                   (n, d) with a vertex loop; every hull id a scene returns must be valid.
+//   shapes          pair_shapes(pair), geometry_record (Newton type, scale), primitive (kind 0 hull,
+//                   1 sphere, 2 capsule, 4 plane; radius; half height), hull_of, gap, position,
+//                   rotation, fixed, gravity, threshold(sa, sb) (the detection margin, including
+//                   the shapes' surface margins), key_seed(sa, sb) (seed of the contact keys)
+//   curved queries  query_collider, query_ranges, query_vertices (hull ranges as SupportMapping
+//                   reads them) and query_failed (no certified witness: report it, or answer)
+//   output          emit(sa, sb, point midway between the surfaces, normal sa to sb, signed
+//                   distance, key)
+// The consumer also provides rotate, rotate_inverse, multiply, conjugate, rotation_matrix and hash
+// (Common.metal, or PackedNarrowPhaseSupport.metal) and, with HAS_CURVED, SupportMapping.metal.
+//
+// Mesh triangles enter the same way (the hand-off point for a mesh midphase): a scene that names a
+// triangle as a shape of Newton type convex, with a hull of its three vertices, two opposed faces
+// (the triangle's front and back) and its three edges, runs triangle-against-convex through the
+// hull paths here like any other hull pair.
 
 constant uint lanes = 32u;
 
@@ -784,7 +792,7 @@ struct PackedNarrowPhase {
     void primitive_pair(uint sa, uint sb, float3 pa, float4 qa, float3 pb, float4 qb, float threshold) {
         const float4 A = scene.geometry_record(sa), B = scene.geometry_record(sb);
         const float3 ua = rotate(qa, float3(0, 0, A.z)), ub = rotate(qb, float3(0, 0, B.z));
-        const uint base = hash(sa * 7919u + sb * 104729u);
+        const uint base = hash(scene.key_seed(sa, sb));
         SphereContact c[2] = {};
         uint count = 1u;
         if (uint(A.x) == geometry_sphere) {
@@ -855,7 +863,7 @@ struct PackedNarrowPhase {
         const float3 n = rotate(pq, float3(0, 0, 1));
         const uint sa = flip ? other : plane, sb = flip ? plane : other;
         const float3 nab = flip ? -n : n;
-        const uint base = hash(sa * 7919u + sb * 104729u);
+        const uint base = hash(scene.key_seed(sa, sb));
         const float4 g = scene.geometry_record(other);
         const uint type = uint(g.x);
         float d[4] = {1e30f, 1e30f, 1e30f, 1e30f};
@@ -1098,7 +1106,7 @@ struct PackedNarrowPhase {
         }
         const float3 nw = rotate(wq, plane.xyz);
         const uint sa = flip ? segment_shape : hull_shape, sb = flip ? hull_shape : segment_shape;
-        const uint base = hash(sa * 7919u + sb * 104729u);
+        const uint base = hash(scene.key_seed(sa, sb));
         for (uint i = 0; i < n; i++) {
             const float3 x = e0 + (e1 - e0) * ts[i];
             const float sd = dot(plane.xyz, x) - plane.w;
@@ -1337,7 +1345,7 @@ struct PackedNarrowPhase {
                 roll_normal = normalize(cross(axis, an));
             }
         }
-        const uint base = hash(j.shape_a * 7919u + j.shape_b * 104729u);
+        const uint base = hash(scene.key_seed(j.shape_a, j.shape_b));
         for (uint i = 0; i < m.count; i++) {
             float3 p = j.position + rotate(j.orientation, m.point[i]) + nw * (0.5f * ra) - nw * (0.5f * rb);
             const float d = m.depth[i] - ra - rb;
@@ -1438,7 +1446,7 @@ struct PackedNarrowPhase {
         // Compare depths on the scale of the contact margin, independent of hull size.
         const float depth_scale =
             max(manifold_epsilon, 0.1f * (scene.gap(sa) + scene.gap(sb)));
-        const uint key = hash(sa * 7919u + sb * 104729u + face * 149u);
+        const uint key = hash(scene.key_seed(sa, sb) + face * 149u);
         uint selected[4];
         float3 projections[4];
         for (uint count = 0; count < 4u; count++) {
@@ -1706,7 +1714,7 @@ struct PackedNarrowPhase {
                         const uint sa2 = flip ? primitive_shape : hull_shape, sb2 = flip ? hull_shape : primitive_shape;
                         const float3 nw = rotate(wq, n);
                         const uint key =
-                            hash(hash(sa2 * 7919u + sb2 * 104729u) ^ (q.face * 131u + q.kind * 17u + 0x9e37u));
+                            hash(hash(scene.key_seed(sa2, sb2)) ^ (q.face * 131u + q.kind * 17u + 0x9e37u));
                         emit(sa2, sb2, wp + rotate(wq, q.on_hull + n * (0.5f * phi)), flip ? -nw : nw, phi, key);
                     }
                 }

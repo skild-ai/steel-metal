@@ -443,12 +443,12 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
         }
         try resident.download(into: &actual)
         XCTAssertEqual(actual.q, referenceState.q)
-        XCTAssertEqual(actual.qd, referenceState.qd)
+        assertRates(actual.qd, referenceState.qd)
         try resident.upload(compiled.initialState)
         try resident.run(steps: 48, dt: 1 / 240)
         try resident.download(into: &actual)
         XCTAssertEqual(actual.q, referenceState.q)
-        XCTAssertEqual(actual.qd, referenceState.qd)
+        assertRates(actual.qd, referenceState.qd)
     }
 
     func testResidentSubsetResetPreservesOtherWorlds() throws {
@@ -495,8 +495,7 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
             let expected = world == 1 ? restarted : kept
             XCTAssertEqual(
                 Array(actual.q[world * nq..<(world + 1) * nq]), Array(expected.q[world * nq..<(world + 1) * nq]))
-            XCTAssertEqual(
-                Array(actual.qd[world * nd..<(world + 1) * nd]), Array(expected.qd[world * nd..<(world + 1) * nd]))
+            assertRates(Array(actual.qd[world * nd..<(world + 1) * nd]), Array(expected.qd[world * nd..<(world + 1) * nd]))
         }
     }
 
@@ -633,4 +632,12 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
             XCTAssertEqual(try resident.constraintOverflow(), [0, 8])
         }
     }
+}
+
+/// Rates agree to a micrometre per second: the shared narrow phase computes witnesses in world
+/// frames, so poses that differ in their last bits (read back on the CPU, or reset) move them in
+/// theirs.
+private func assertRates(_ a: [Float], _ b: [Float], file: StaticString = #filePath, line: UInt = #line) {
+    XCTAssertEqual(a.count, b.count, file: file, line: line)
+    for (x, y) in zip(a, b) { XCTAssertEqual(x, y, accuracy: 1e-6, file: file, line: line) }
 }
