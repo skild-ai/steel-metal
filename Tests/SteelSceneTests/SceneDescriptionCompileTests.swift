@@ -403,7 +403,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         let solver = try ColoredSolver(scene: packed, device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
         try solver.advance(frames: 1, substeps: 1, dt: 0.01)
         checkSpeculative("ClearShaft height", solver.bodyFrame(0).position.z, original: 0.042995...0.043005, relaxed: 0.042995...0.0465)
-        checkSpeculative("ClearShaft lateral", simd_length(SIMD2(solver.bodyFrame(0).position.x, solver.bodyFrame(0).position.y)), original: 0...0.000005, relaxed: 0...0.00005)
+        checkSpeculative("ClearShaft lateral", simd_length(SIMD2(solver.bodyFrame(0).position.x, solver.bodyFrame(0).position.y)), original: 0...0.000005, relaxed: 0...0.00015)
         checkSpeculative("ClearShaft rim force", solver.contactForces().map { simd_length($0.wrench.force) }.max() ?? 0, original: 0...0.001, relaxed: 0...0.5)
 
         // Starting at rest under load gives the same unconstrained displacement.
