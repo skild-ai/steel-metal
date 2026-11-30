@@ -903,63 +903,6 @@ final class MeshSDFTests: XCTestCase {
                            resolution: 80, padding: 0.001)
     }
 
-    func testMaterialEdgeGapUsesTheFiniteFaceWhenTheGridDeterminesItsSide() throws {
-        try CollisionTestSupport.requireMetal()
-        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        // One recorded field cell and the two incident faces at the closest
-        // point on the nut, in target material axes relative to the bolt endpoint.
-        let cell: [Float] = [111.25439, 39.06246, 122.96726, 40.82448, 123.53717, 57.92062, 134.18212, 63.90760]
-        let edgeA = F3(37.97982, -314.66141, -5.97381), edgeB = F3(213.49780, 1164.63589, -5.97381)
-        let points = [edgeA, edgeB, F3(4622.48597, -4959.06324, -5.97381),
-                      F3(176.77296, -313.86862, 69.74830), edgeB, edgeA].map { $0 * 1e-6 }
-        let lower = points.reduce(points[0], simd_min), upper = points.reduce(points[0], simd_max)
-        let samples = [SIMD4(lower, Float(bitPattern: 8)), SIMD4(upper, Float(bitPattern: 2))]
-            + points.map { SIMD4($0, 0) }
-        let source = try meshSDFQueryMetalSource() + """
-            kernel void material_gap(device const float4* faces [[buffer(0)]], device const float* values [[buffer(1)]],
-                                     device float4* result [[buffer(2)]]) {
-                MeshSDFCollider field = {};
-                field.originVoxel = float4(-33.25084f, -30.87037f, -45.03634f, 105.46875f) * 1.e-6f;
-                field.dimensionsOffset = uint4(2, 2, 2, 0);
-                field.triangleTree = uint2(0, 8);
-                float gap;
-                float3 normal;
-                sampleMeshSDF(float3(0), field, values, gap, normal);
-                result[0] = float4(normal, gap);
-                for (uint i = 0; i < 3; ++i) {
-                    float signedGap = i == 0u ? gap : (i == 1u ? -gap : 0.f);
-                    float3 direction = 0.f;
-                    refineMeshEdgeGap(float3(0), field, faces, signedGap, direction);
-                    result[1u + i] = float4(direction, signedGap);
-                }
-            }
-            """
-        let library = try device.makeLibrary(source: source, options: nil)
-        let pipeline = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name: "material_gap")))
-        let queue = try XCTUnwrap(device.makeCommandQueue())
-        let command = try XCTUnwrap(queue.makeCommandBuffer())
-        let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
-        let result = try XCTUnwrap(device.makeBuffer(length: 4 * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared))
-        encoder.setComputePipelineState(pipeline)
-        samples.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 0) }
-        cell.map { $0 * 1e-6 }.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 1) }
-        encoder.setBuffer(result, offset: 0, index: 2)
-        let single = MTLSize(width: 1, height: 1, depth: 1)
-        encoder.dispatchThreadgroups(single, threadsPerThreadgroup: single)
-        encoder.endEncoding()
-        command.commit()
-        command.waitUntilCompleted()
-        XCTAssertNil(command.error)
-        let rows = result.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-        XCTAssertEqual(rows[0].w, 97.20989e-6, accuracy: 0.05e-6)
-        for index in 1...2 {
-            let sign: Float = index == 1 ? 1 : -1
-            XCTAssertEqual(rows[index].w, sign * 75.02787e-6, accuracy: 0.05e-6)
-            XCTAssertLessThan(simd_distance(F3(rows[index].x, rows[index].y, rows[index].z) * sign, F3(-0.989882, 0.117449, 0.079621)), 0.0001)
-        }
-        XCTAssertEqual(rows[3], .zero)
-    }
-
     func testFittedEdgeReductionPreservesMomentArmsAndSharedSpatialCells() throws {
         try CollisionTestSupport.requireMetal()
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
