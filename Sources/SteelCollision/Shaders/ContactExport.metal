@@ -9,7 +9,7 @@ using namespace metal;
 // ============================================================================
 
 // Header failure bits (header[2]); any nonzero value fails the batch closed.
-#define EXPORT_FAILURE_GEOMETRY 1u       // a support-mapped query had no certified witness
+#define EXPORT_FAILURE_GEOMETRY 1u       // reserved: no support-mapped query fails any more
 #define EXPORT_FAILURE_CROSS_WORLD 2u    // a pair joined two different worlds
 #define EXPORT_FAILURE_WORLD_CAPACITY 4u // a world demanded more than worldPairCapacity pairs
 #define EXPORT_FAILURE_CONTACT_ROWS 16u
@@ -157,9 +157,7 @@ kernel void rigid_contact_export_header(device const atomic_uint* counters [[buf
         return;
     header[0] = min(pairsWithContacts[0], contactPairCapacity);
     header[1] = pairsWithContacts[0];
-    uint failure = atomic_load_explicit(&counters[CTR_CONVEX_QUERY_FAILURE], memory_order_relaxed) > 0
-                       ? EXPORT_FAILURE_GEOMETRY
-                       : 0u;
+    uint failure = 0u;
     if (atomic_load_explicit(&counters[CTR_PAIR_CANDIDATES], memory_order_relaxed)
         > atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed))
         failure |= EXPORT_FAILURE_CANDIDATES;

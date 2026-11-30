@@ -30,13 +30,6 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         case pairCapacity(required: Int, capacity: Int)
         /// More pairs have contacts than the stream holds (`maxContactPairsPerBody`).
         case contactPairCapacity(required: Int, capacity: Int)
-        /// A support-mapped query found no certified witness.
-        /// `shapes`: each collider's centre and kind, rotation, and dimensions with its support
-        /// radius, twelve floats apiece, as the query had them. `stage` 1: no fallback of the
-        /// recovery chain found a witness (`distances`: the failed GJK's distance and its valid and
-        /// overlap bits); 2: a pair kept on its support gap alone found no surface witness
-        /// (`distances`: the query's distance, the support gap, the last witness's distance).
-        case convexQueryFailure(colliderA: Int, colliderB: Int, shapes: [Float], stage: Int, distances: [Float])
         case crossWorldPair(Int)
         /// A world demanded more pairs than `worldPairCapacity`.
         case worldPairCapacity(world: Int, demand: Int, capacity: Int)
@@ -56,9 +49,6 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
                 return "\(required) candidate pairs exceed the capacity \(capacity) (maxPairsPerBody)"
             case let .contactPairCapacity(required, capacity):
                 return "\(required) pairs with contacts exceed the capacity \(capacity) (maxContactPairsPerBody)"
-            case let .convexQueryFailure(a, b, shapes, stage, distances):
-                return "convex query for colliders \(a)/\(b) found no certified witness "
-                    + "(stage \(stage), distances \(distances), shapes \(shapes))"
             case .crossWorldPair(let pair): return "contact pair \(pair) joins two worlds"
             case let .worldPairCapacity(world, demand, capacity):
                 return "world \(world) demanded \(demand) contact pairs, capacity \(capacity)"
@@ -107,7 +97,10 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     // Colliders.
     private let colliderOwner, shapeType, shapeBuffer, colliderLocalPosition, colliderLocalRotation: MTLBuffer
     private let colliderFriction, colliderRestitution: MTLBuffer
-    private let hullRange, hullVertices, hullAssetID, hullHeaders, hullFaces, hullFaceIndices, hullEdges: MTLBuffer
+    private let hullRange, hullVertices: MTLBuffer
+    // The pair narrow phase's shapes and hulls (PairGeometryUpload).
+    private let pairRecords, pairColliderHulls, pairHulls, pairHullBounds, pairHullEdges, pairVertices, pairPlanes,
+        pairFaces, pairFaceVertices, pairEdges: MTLBuffer
     private let meshSDFBuffers: [MTLBuffer]
     // Broad phase.
     private var fixedPairHeader: MTLBuffer?
@@ -134,7 +127,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     private var scanBlockSums: MTLBuffer
     private let scanTotal, scanMetadata: MTLBuffer
     // Narrow phase and export.
-    private let counters, dispatchArgs, manifolds, manifoldOfPair, largePairs, poison: MTLBuffer
+    private let counters, dispatchArgs, manifolds, manifoldOfPair: MTLBuffer
     private let manifoldOverflow, pairExtraStarts: MTLBuffer
     private let records, materials, pairContactCounts, pairShapes, pairFeatures, pairWorlds, header: MTLBuffer
     private var shapeIdentities, worldOrigins, worldPairDemand, worldFailures: MTLBuffer
@@ -209,11 +202,11 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             throw ProducerError.invalidEncoding("contact row arena exceeds Metal indexing")
         }
         library = try CollisionShaderLibrary.shared(
-            device: device,
-            clipWorkspaceVertices: ConvexHullGPU.clipWorkspaceVertices(
-                largestSourceFace: convex.largestFaceVertexCount), wideEdgeIndices: convex.needsWideEdgeIndices,
-            contactSlots: contactSlotsPerPair, predictive: scene.settings.speculativeContactGapMax != nil,
-            meshSDF: meshEnabled, cooperativeConvex: Self.hasCooperativeHull(convex))
+            device: device, contactSlots: contactSlotsPerPair, predictive: scene.settings.speculativeContactGapMax != nil,
+            meshSDF: meshEnabled)
+        if library.pipeline(CollisionShaderLibrary.pairKernel).threadExecutionWidth != 32 {
+            throw ProducerError.invalidEncoding("the pair narrow phase requires a 32-lane SIMD group")
+        }
         if meshEnabled,
             library.pipeline("np_collide_mesh_sdf").threadExecutionWidth != 32 {
             throw ProducerError.invalidEncoding("mesh SDF collision requires a 32-lane SIMD group")
@@ -275,11 +268,17 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         colliderRestitution = try array(scene.colliders.map(\.restitution), "colliderRestitution")
         hullRange = try array(convex.colliderRanges, "colliderHullRange")
         hullVertices = try array(convex.vertices, "convexHullVertices")
-        hullAssetID = try array(convex.colliderAssetIDs, "colliderConvexAssetID")
-        hullHeaders = try array(convex.hulls, "convexHulls")
-        hullFaces = try array(convex.faces, "convexFaces")
-        hullFaceIndices = try array(convex.faceVertexIndices, "convexFaceVertexIndices")
-        hullEdges = try array(convex.edges, "convexEdges")
+        let pairGeometry = PairGeometryUpload(scene: scene, convex: convex)
+        pairRecords = try array(pairGeometry.shapes, "pair shape records")
+        pairColliderHulls = try array(pairGeometry.colliderHulls, "pair collider hulls")
+        pairHulls = try array(pairGeometry.hulls, "pair hulls")
+        pairHullBounds = try array(pairGeometry.hullBounds, "pair hull bounds")
+        pairHullEdges = try array(pairGeometry.hullEdges, "pair hull edges")
+        pairVertices = try array(pairGeometry.vertices, "pair hull vertices")
+        pairPlanes = try array(pairGeometry.facePlanes, "pair hull face planes")
+        pairFaces = try array(pairGeometry.faces, "pair hull faces")
+        pairFaceVertices = try array(pairGeometry.faceVertices, "pair hull face loops")
+        pairEdges = try array(pairGeometry.edges, "pair hull edge list")
         if meshEnabled {
             let sdf = try MeshSDFUpload(scene: scene, convex: convex)
             let grids = try buffer(sdf.distances.byteCount, "mesh SDF distance grids")
@@ -323,15 +322,12 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         scanMetadata = try buffer(8 * 4, "active pair scan metadata")
 
         counters = try buffer(CollisionCounters.total * 4, "counters")
-        dispatchArgs = try buffer(6 * 4, "dispatchArgs")
+        dispatchArgs = try buffer(9 * 4, "dispatchArgs")
         // A manifold for each pair with contacts, and each candidate's place among them.
         manifolds = try buffer(contactPairCapacity * collisionManifoldStride(contactSlots: collisionConvexMaxContacts), "manifolds")
         manifoldOverflow = try buffer(overflowRowCapacity * 32, "extra manifold rows")
         pairExtraStarts = try buffer(overflowRowCapacity > 0 ? contactPairCapacity * 4 : 0, "extra contact row starts")
         manifoldOfPair = try buffer(pairCapacity * 4, "manifoldOfPair")
-        largePairs = try buffer(Self.hasCooperativeHull(convex) ? pairCapacity * 4 : 4, "large convex pairs")
-        // Word 0: sticky failure flag; words 2-27: first failing pair.
-        poison = try buffer(32 * 4, "convexQueryPoison")
 
         let slots = contactPairCapacity * collisionConvexMaxContacts + overflowRowCapacity
         records = try buffer(slots * MemoryLayout<RigidContactRecord>.stride, "rigidContactRecords")
@@ -359,6 +355,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         params.newtonGroups = policy.newtonGroups ? 1 : 0
         params.numExcludedBodyPairs = UInt32(policy.excludedBodyPairs.count)
         params.numExcludedShapePairs = UInt32(policy.excludedShapePairs.count)
+        params.gravityZ = scene.settings.gravity
         uploadBroadphase()
     }
 
@@ -438,13 +435,6 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
                      maxContactsPerPair: contactSlotsPerPair)
     }
 
-    /// A hull above NPC_COOPERATIVE_VERTICES (32) sends its convex pairs to the SIMD-group pass.
-    static let cooperativeGroups = 1024
-
-    static func hasCooperativeHull(_ convex: ConvexGPUUpload) -> Bool {
-        convex.colliderRanges.contains { $0.y > 32 }
-    }
-
     // MARK: - Configuration
 
     /// Map producer colliders to the solver's replica-local shapes and
@@ -495,7 +485,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
                 if let base = bytes.baseAddress { pairs.contents().copyMemory(from: base, byteCount: bytes.count) }
             }
             let n = UInt32(schedule.count)
-            fixedPairHeader = try array([n, n, (n + 63) / 64, 1, 1, (n + 1) / 2, 1, 1], "precomputed pair dispatch")
+            fixedPairHeader = try array([n, n, (n + 63) / 64, 1, 1, (n + 1) / 2, 1, 1, n, 1, 1], "precomputed pair dispatch")
         }
     }
 
@@ -805,25 +795,6 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         RigidContactBatchFailure(rawValue: header.contents().assumingMemoryBound(to: UInt32.self)[2])
     }
 
-    /// Hull-query statistics of the last completed detection.
-    public var lastConvexQueryStatistics: ConvexQueryStatistics {
-        let c = counters.contents().assumingMemoryBound(to: UInt32.self)
-        var s = ConvexQueryStatistics()
-        s.mprAccepted = Int(c[CollisionCounters.convexMPRAccepted])
-        s.gjkSeparated = Int(c[CollisionCounters.convexGJKSeparated])
-        s.boundsSeparated = Int(c[CollisionCounters.convexBoundsSeparated])
-        s.recoveredSwapped = Int(c[CollisionCounters.convexRecoveredSwapped])
-        s.recoveredEnlarged = Int(c[CollisionCounters.convexRecoveredEnlarged])
-        s.recoveredFace = Int(c[CollisionCounters.convexRecoveredFace])
-        s.recoveredSAT = Int(c[CollisionCounters.convexRecoveredSAT])
-        s.satQueries = Int(c[CollisionCounters.convexSATQueries])
-        s.satEdgeAxesTested = Int(c[CollisionCounters.convexSATEdgeAxesTested])
-        s.satEdgePairsPruned = Int(c[CollisionCounters.convexSATEdgePairsPruned])
-        s.edgePairTests = Int(c[CollisionCounters.convexEdgePairTests])
-        s.failures = Int(c[CollisionCounters.convexQueryFailures])
-        return s
-    }
-
     public func rigidContactFailure() -> Error? {
         do {
             try checkCompletedDetection()
@@ -844,14 +815,6 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         let failure = lastBatchFailure
         if failure.contains(.contactRows) {
             throw ProducerError.invalidEncoding("mesh contacts exceeded the extra row arena")
-        }
-        if failure.contains(.geometry) {
-            let words = poison.contents().assumingMemoryBound(to: UInt32.self)
-            let shapes = UnsafeBufferPointer(
-                start: poison.contents().advanced(by: 16).assumingMemoryBound(to: Float.self), count: 24)
-            throw ProducerError.convexQueryFailure(
-                colliderA: Int(words[2]), colliderB: Int(words[3]), shapes: Array(shapes), stage: Int(words[28]),
-                distances: (29...31).map { Float(bitPattern: words[$0]) })
         }
         if failure.contains(.crossWorld) {
             let worlds = pairWorlds.contents().assumingMemoryBound(to: Int32.self)
@@ -912,10 +875,8 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         guard cap.isFinite && cap >= 0 else { throw ProducerError.invalidEncoding("invalid speculative contact gap") }
         guard params.predictiveMax != cap else { return }
         try synchronize()
-        library = try CollisionShaderLibrary.shared(device: device,
-            clipWorkspaceVertices: ConvexHullGPU.clipWorkspaceVertices(largestSourceFace: convex.largestFaceVertexCount),
-            wideEdgeIndices: convex.needsWideEdgeIndices, contactSlots: contactSlotsPerPair, predictive: true,
-            meshSDF: !meshSDFBuffers.isEmpty, cooperativeConvex: Self.hasCooperativeHull(convex))
+        library = try CollisionShaderLibrary.shared(device: device, contactSlots: contactSlotsPerPair, predictive: true,
+                                                    meshSDF: !meshSDFBuffers.isEmpty)
         params.predictiveMax = cap
         uploadBroadphase()
     }
@@ -951,7 +912,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     // MARK: - Encoding
 
     private static let scanThreadgroup = 256
-    /// Elements per scan block: 256 threads x 4 grains (10_scan.metal).
+    /// Elements per scan block: 256 threads x 4 grains (Scan.metal).
     private static let scanBlock = 1024
     /// Threads per group of the per-pair kernels (indirect dispatch args).
     private static let pairThreadgroup = 64
@@ -977,7 +938,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         clear.fill(buffer: worldFailures, range: 0..<worldFailures.length, value: 0)
         if let fixedPairHeader {
             clear.copy(from: fixedPairHeader, sourceOffset: 0, to: counters, destinationOffset: 0, size: 8)
-            clear.copy(from: fixedPairHeader, sourceOffset: 8, to: dispatchArgs, destinationOffset: 0, size: 24)
+            clear.copy(from: fixedPairHeader, sourceOffset: 8, to: dispatchArgs, destinationOffset: 0, size: 36)
         }
         clear.endEncoding()
 
@@ -1114,27 +1075,28 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             e.setBuffers(
                 [
                     self.colliderOwner, self.shapeType, self.shapeBuffer, self.colliderLocalPosition,
-                    self.colliderLocalRotation, self.colliderFriction, self.hullRange, self.hullVertices,
-                    self.hullAssetID, self.hullHeaders, self.hullFaces, self.hullFaceIndices,
-                    self.hullEdges, self.poison, self.manifoldOfPair,
-                ], offsets: Array(repeating: 0, count: 15), range: 8..<23)
+                    self.colliderLocalRotation, self.colliderFriction,
+                ], offsets: Array(repeating: 0, count: 6), range: 8..<14)
+            e.setBuffer(self.manifoldOfPair, offset: 0, index: 22)
             e.setBytes(&contactCapacity, length: 4, index: 23)
-            e.setBuffer(self.largePairs, offset: 0, index: 28)
         }
-        dispatchIndirect(encoder, "np_collide_analytic", bindNarrowPhase)
-        if hasPotentialHullPair {
-            dispatchIndirect(encoder, "np_collide_convex", bindNarrowPhase)
-        }
-        if Self.hasCooperativeHull(convex) {
-            // The queued large-hull pairs (convex, or a plane under the hull): one SIMD group each,
-            // striding over the queue.
-            dispatch(encoder, "np_collide_convex_wide", min(pairCapacity, Self.cooperativeGroups) * 32,
-                     bindNarrowPhase)
-        }
-
+        // Every pair but mesh SDF pairs: the shared pair narrow phase, one 32-thread threadgroup
+        // per pair.
+        encoder.setComputePipelineState(library.pipeline(CollisionShaderLibrary.pairKernel))
+        bindNarrowPhase(encoder)
+        encoder.setBuffers(
+            [
+                pairRecords, pairColliderHulls, pairHulls, pairHullBounds, pairHullEdges, pairVertices, pairPlanes,
+                pairFaces,
+            ], offsets: Array(repeating: 0, count: 8), range: 14..<22)
+        encoder.setBuffers([pairFaceVertices, pairEdges], offsets: [0, 0], range: 24..<26)
+        encoder.dispatchThreadgroups(
+            indirectBuffer: dispatchArgs, indirectBufferOffset: 24,
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         if !meshSDFBuffers.isEmpty {
             dispatchIndirect(encoder, "np_collide_mesh_sdf", argumentsOffset: 12) { e in
                 bindNarrowPhase(e)
+                e.setBuffers([self.hullRange, self.hullVertices], offsets: [0, 0], range: 14..<16)
                 e.setBuffers(self.meshSDFBuffers.map { Optional($0) }, offsets: [0, 0, 0], range: 24..<27)
                 e.setBuffer(self.manifoldOverflow, offset: 0, index: 27)
             }

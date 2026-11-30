@@ -219,4 +219,8 @@ kernel void bp_finalize_hierarchy_pairs(device const uint* pairCounts [[buffer(0
     dispatchArgs[3] = (n + 1u) / 2u;
     dispatchArgs[4] = 1;
     dispatchArgs[5] = 1;
+    // The pair narrow phase uses one 32-thread threadgroup per pair.
+    dispatchArgs[6] = n;
+    dispatchArgs[7] = 1;
+    dispatchArgs[8] = 1;
 }

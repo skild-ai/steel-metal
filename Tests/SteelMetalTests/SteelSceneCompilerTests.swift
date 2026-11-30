@@ -1497,9 +1497,11 @@ final class SteelSceneCompilerTests: XCTestCase {
         _ = scene.addBody(
             size: F3(20, 20, 2), density: 0,
             friction: 0.8, position: F3(0, 0, -1))
+        // 0.1 mm into the ground: an exactly touching sphere sits on the solver's gap-sign
+        // boundary, where the CPU producer's exact zero and the GPU's 7 nm part the two steps.
         _ = scene.addBody(
             size: F3(0.2, 0, 0), density: 500,
-            friction: 0.6, position: F3(0, 0, 0.1),
+            friction: 0.6, position: F3(0, 0, 0.0999),
             shape: .sphere)
         let compiled = try SteelSceneCompiler.compile(from: scene)
 

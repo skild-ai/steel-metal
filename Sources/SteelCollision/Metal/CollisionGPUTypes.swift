@@ -1,8 +1,8 @@
 import simd
 import SteelCore
 
-// Swift mirrors of the Metal struct layouts in Shaders/00_collision_types.metal,
-// 20_broadphase_grid.metal and 21_broadphase_hierarchy.metal. All structs are
+// Swift mirrors of the Metal struct layouts in Shaders/CollisionTypes.metal,
+// BroadPhaseGrid.metal and BroadPhaseHierarchy.metal. All structs are
 // float4/uint4-granular so the layouts match exactly; RigidContactGPUProducer
 // checks the strides when it compiles the library.
 
@@ -16,7 +16,7 @@ let collisionMeshSpatialSlots = 100
 let collisionMaxContacts = collisionSurfacePatchContacts
     + collisionMeshEdgeNormalBins * collisionMeshDirectionSlots + collisionMeshSpatialSlots
 
-/// `CollisionParams` in 00_collision_types.metal.
+/// `CollisionParams` in CollisionTypes.metal.
 struct CollisionParamsGPU {
     var dt: Float = 1.0 / 60.0
     var predictiveMax: Float = -1
@@ -39,9 +39,11 @@ struct CollisionParamsGPU {
     /// buffer instead of the batch header (failure isolation).
     var worldFailureMode: UInt32 = 0
     var contactOverflowRows: UInt32 = 0
+    /// Scene gravity: the pair narrow phase rests a hull on a fixed support face it presses on.
+    var gravityX: Float = 0, gravityY: Float = 0, gravityZ: Float = 0
 }
 
-/// `BroadphaseItem` in 20_broadphase_grid.metal: a collider, or a
+/// `BroadphaseItem` in BroadPhaseGrid.metal: a collider, or a
 /// hierarchy proxy (a bounded subtree of one compound body's colliders).
 struct BroadphaseItemGPU {
     static let supportMapped: UInt32 = 1
@@ -138,34 +140,22 @@ func collisionManifoldStride(contactSlots: Int) -> Int {
     (4 + 2 * contactSlots) * MemoryLayout<SIMD4<Float>>.stride
 }
 
-/// Counter slots (`CTR_*` in 00_collision_types.metal).
+/// Counter slots (`CTR_*` in CollisionTypes.metal).
 enum CollisionCounters {
     static let pairs = 0
     static let pairCandidates = 1
-    static let convexQueryFailures = 2
-    static let convexEdgePairTests = 3
-    static let convexMPRAccepted = 4
-    static let convexGJKSeparated = 5
-    static let convexRecoveredSwapped = 6
-    static let convexRecoveredEnlarged = 7
-    static let convexRecoveredFace = 8
-    static let convexRecoveredSAT = 9
-    static let convexSATQueries = 10
-    static let convexSATEdgeAxesTested = 11
-    static let convexSATEdgePairsPruned = 12
-    static let convexBoundsSeparated = 13
-    static let manifolds = 14
-    static let overflowRows = 15
-    static let largePairs = 16
-    static let total = 17
+    static let manifolds = 2
+    static let overflowRows = 3
+    static let total = 4
 }
 
 /// Failure bits of a batch header (`EXPORT_FAILURE_*` in
-/// 50_contact_export.metal). Any nonzero value fails the batch closed.
+/// ContactExport.metal). Any nonzero value fails the batch closed.
 public struct RigidContactBatchFailure: OptionSet, Sendable {
     public let rawValue: UInt32
     public init(rawValue: UInt32) { self.rawValue = rawValue }
-    /// A support-mapped query found no certified witness.
+    /// A support-mapped query found no certified witness. The shared pair narrow phase answers
+    /// every pair (as Newton does), so the producer no longer raises it; the bit stays reserved.
     public static let geometry = RigidContactBatchFailure(rawValue: 1)
     /// A pair joined two different worlds.
     public static let crossWorld = RigidContactBatchFailure(rawValue: 2)
@@ -175,27 +165,4 @@ public struct RigidContactBatchFailure: OptionSet, Sendable {
     public static let candidates = RigidContactBatchFailure(rawValue: 8)
     /// The producer exceeded its extra contact-row arena.
     public static let contactRows = RigidContactBatchFailure(rawValue: 16)
-}
-
-/// How the support-mapped (hull) pairs of the last detection resolved. Every
-/// hull pair increments exactly one resolution counter or `failures`.
-public struct ConvexQueryStatistics: Equatable, Sendable {
-    public var mprAccepted = 0
-    public var gjkSeparated = 0
-    public var boundsSeparated = 0
-    public var recoveredSwapped = 0
-    public var recoveredEnlarged = 0
-    public var recoveredFace = 0
-    public var recoveredSAT = 0
-    public var satQueries = 0
-    public var satEdgeAxesTested = 0
-    public var satEdgePairsPruned = 0
-    public var edgePairTests = 0
-    public var failures = 0
-
-    public init() {}
-
-    public var recovered: Int {
-        recoveredSwapped + recoveredEnlarged + recoveredFace + recoveredSAT
-    }
 }
