@@ -2114,6 +2114,36 @@ struct Solve {
         return abs(links.art[A_DENSE + (i - contact_rows) * DPS + 21u]) <= 0.5f;
     }
 
+    // The mouse spring on a free body: a damped point spring, applied as the impulse that gives
+    // the grab point exactly the spring's velocity change. Using the point's effective mass keeps
+    // light bodies grabbed far from their centre stable.
+    Twist pull(uint body, float3 v, float3 w) const {
+        const Bodies table = bodies();
+        const float3 c = poses[P_BODY + body * 2u].xyz;
+        const float4 q = poses[P_BODY + body * 2u + 1u];
+        const float3x3 R = rotation_matrix(q);
+        float3x3 inverse_inertia = R * table.inverse_inertia(int(body)) * transpose(R);
+        float3x3 inverse_mass = float3x3(table.inverse_mass(int(body)));
+#if HAS_FREE_ARMATURE
+        const FreeRotor rotor = free_rotor(table, int(body));
+        if (rotor.active) {
+            inverse_mass = rotor_inverse_mass(table, int(body), rotor);
+            inverse_inertia = rotor_inverse_inertia(table, int(body), R, rotor);
+        }
+#endif
+        const float3 r = rotate(q, params.pick_local.xyz);
+        const float wn = 2.0f * 3.14159265f * 5.0f;
+        float3 dv = (wn * wn * (params.pick_target.xyz - (c + r)) - 2.0f * wn * (v + cross(w, r))) * params.dt;
+        const float limit = 60.0f * params.dt; // at most about 6 g of pull
+        if (length(dv) > limit) {
+            dv *= limit / length(dv);
+        }
+        const float3x3 S = skew(r);
+        const float3x3 K = inverse_mass - S * inverse_inertia * S;
+        const float3 j = inverse(K) * dv;
+        return Twist{v + inverse_mass * j, w + inverse_inertia * cross(r, j)};
+    }
+
     // What prepare decided, for the threadgroup: units and colors, the shared bodies, the first
     // batch, and where each color's rows start.
     void load_schedule(uint worker) {
@@ -2160,9 +2190,57 @@ struct Solve {
                 body_response[b * 3u + 1u] = float4(response[1], 0);
                 body_response[b * 3u + 2u] = float4(response[2], 0);
             }
-            const Twist velocity = free_body_velocity(b, twists, poses, table, params, links.art);
-            body_twist[b * 2u] = float4(velocity.linear, 0);
-            body_twist[b * 2u + 1u] = float4(velocity.angular, 0);
+            // Kinematic bodies keep their prescribed twist; gravity skips them, bodies with gravity
+            // disabled and sleeping bodies.
+            const uint flags = table.flags(int(b));
+#if HAS_FREE_ARMATURE
+            const FreeRotor rotor = free_rotor(table, int(b));
+#endif
+            float3 v = twists[b * 2u].xyz
+                       + ((links.node_solve_asleep(int(b)) || flags != 0u) ? float3(0) : world_gravity(params, poses, scene_f, int(b)) * params.dt);
+            float3 w = twists[b * 2u + 1u].xyz;
+            // Applied wrench: force and torque at the centre of mass, world frame.
+            const uint wrench = A_BF + b * 8u;
+#if HAS_FREE_ARMATURE
+            if (rotor.active) {
+                const uint li = (NB + b) * 3u, ai = b * 3u;
+                const float3x3 L(body_response[li].xyz, body_response[li + 1u].xyz, body_response[li + 2u].xyz);
+                const float3x3 A(body_response[ai].xyz, body_response[ai + 1u].xyz, body_response[ai + 2u].xyz);
+                const float3x3 R = rotation_matrix(poses[P_BODY + b * 2u + 1u]);
+                const float3 oldV = twists[b * 2u].xyz;
+                const float3 grav = flags == 0u && !links.node_solve_asleep(int(b)) ? world_gravity(params, poses, scene_f, int(b)) : float3(0);
+                const float3 transport = cross(w, oldV);
+                const float3 F = links.load3(wrench) + table.mass(int(b)) * (grav - transport);
+                const float3 torque = links.load3(wrench + 4u);
+                v = oldV + params.dt * (L * F + transport);
+                w += params.dt * (A * torque);
+            } else
+#endif
+            if ((flags & 1u) == 0u
+                && (any(links.load3(wrench) != float3(0)) || any(links.load3(wrench + 4u) != float3(0)))) {
+                const float3x3 R = rotation_matrix(poses[P_BODY + b * 2u + 1u]);
+                v += links.load3(wrench) * table.inverse_mass(int(b)) * params.dt;
+                w += R * (table.inverse_inertia(int(b)) * (transpose(R) * links.load3(wrench + 4u))) * params.dt;
+            }
+            const float3x3 I = table.inertia(int(b));
+            const bool isotropic =
+                I[0][0] == I[1][1] && I[1][1] == I[2][2] && I[0][1] == 0 && I[0][2] == 0 && I[1][2] == 0;
+            if ((flags & 1u) == 0u && !isotropic && any(w != float3(0))) {
+                const float3x3 R = rotation_matrix(poses[P_BODY + b * 2u + 1u]);
+                float3x3 effective = I;
+#if HAS_FREE_ARMATURE
+                if (rotor.active)
+                    effective += rotated_diagonal(transpose(R) * rotor.axes, rotor.angular);
+#endif
+                w = R * steel_gyroscopic_velocity(I, effective, transpose(R) * w, params.dt);
+            }
+            if (params.pick_target.w > 0.5f && uint(params.pick_local.w) == b) {
+                const Twist pulled = pull(b, v, w);
+                v = pulled.linear;
+                w = pulled.angular;
+            }
+            body_twist[b * 2u] = float4(v, 0);
+            body_twist[b * 2u + 1u] = float4(w, 0);
         }
     }
     // Every `stride`-th slot from `first`: the slot table, which gives a sweep one load per row.

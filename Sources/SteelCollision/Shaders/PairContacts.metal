@@ -183,11 +183,13 @@ inline int npConvexSideOrCapAgainstFace(thread const NPCShape& incident, thread 
                                        float3 towardIncident, float detect, bool incidentIsA,
                                        device const uint* assets, device const ConvexHullGPU* hulls,
                                        device const ConvexFaceGPU* faces, device const uint* corners,
-                                       device const float4* vertices, thread NPCManifoldContact* out) {
+                                       device const float4* vertices, thread NPCManifoldContact* out,
+                                       thread float3& faceNormal) {
     float alignment;
     const NPCPolyFace face = npcBestPolyFace(reference, towardIncident, assets, hulls, faces, alignment);
     if (!face.valid || alignment < 0.99939f) return 0;
     const float3 n = face.normal;
+    faceNormal = n;
     float3 a, b;
     const bool segment = npSideSegment(incident, -n, a, b);
     const float3 localN = q_rotate(q_conj(incident.rotation), -n);
@@ -399,7 +401,9 @@ inline int npPolyhedronOnCap(thread const NPCShape& cylinder, thread const NPCSh
 // lane-strided over the faces when a SIMD group shares the pair.
 inline float npPolyFaceSeparation(thread const NPCShape& faces, thread const NPCShape& other,
                                   device const uint* assets, device const ConvexHullGPU* hulls,
-                                  device const ConvexFaceGPU* convexFaces, device const float4* vertices) {
+                                  device const ConvexFaceGPU* convexFaces, device const float4* vertices,
+                                  thread float3& normal) {
+    normal = float3(0);
     uint otherCount = 8u, otherStart = 0u;
     if (other.kind == SHAPE_HULL) {
         const uint asset = assets[other.collider];
@@ -410,6 +414,7 @@ inline float npPolyFaceSeparation(thread const NPCShape& faces, thread const NPC
     const float4 inverse = q_conj(other.rotation);
     const uint faceCount = npcPolyFaceCount(faces, assets, hulls);
     float best = -FLT_MAX;
+    uint bestFace = UINT_MAX;
     for (uint f = npcLane(); f < faceCount; f += npcLanes()) {
         const NPCPolyFace face = npcPolyFace(faces, f, assets, hulls, convexFaces);
         if (!face.valid) continue;
@@ -420,9 +425,17 @@ inline float npPolyFaceSeparation(thread const NPCShape& faces, thread const NPC
                 : 0.5f * other.dimensions.xyz * float3((v & 1u) ? 1.f : -1.f, (v & 2u) ? 1.f : -1.f, (v & 4u) ? 1.f : -1.f);
             least = min(least, dot(local, corner));
         }
-        best = max(best, least + dot(face.normal, other.center) - face.distance);
+        const float separation = least + dot(face.normal, other.center) - face.distance;
+        if (separation > best) {
+            best = separation;
+            bestFace = f;
+        }
     }
-    return npcMax(best);
+    // The largest separation, then the lowest face, across the SIMD group.
+    const float top = npcMax(best);
+    const uint winner = npcMinU(bestFace != UINT_MAX && best == top ? bestFace : UINT_MAX);
+    if (winner != UINT_MAX) normal = npcPolyFace(faces, winner, assets, hulls, convexFaces).normal;
+    return top;
 }
 
 inline bool npHullPairContacts(thread const NPPair& p,
@@ -494,14 +507,18 @@ inline bool npHullPairContacts(thread const NPPair& p,
     }
 
     // Polyhedra: main's face separating axes, both ways, before any support-map query.
+    float faceSepA = -FLT_MAX, faceSepB = -FLT_MAX;
+    float3 faceNormalA = float3(0), faceNormalB = float3(0);
     if ((p.stA == SHAPE_BOX || p.stA == SHAPE_HULL) && (p.stB == SHAPE_BOX || p.stB == SHAPE_HULL)
         && (p.stA == SHAPE_HULL || p.stB == SHAPE_HULL)) {
         const float padding = P.collisionMargin
             + min(length(p.vA - p.vB) * P.dt, npSpeculativeCap(p.shapeA.w, p.shapeB.w, P.collisionMargin));
         const float error = 2.0e-6f * (1.0f + length(p.centerA) + length(p.centerB) + p.shapeA.w + p.shapeB.w);
-        const float separation = max(
-            npPolyFaceSeparation(convexA, convexB, colliderConvexAssetID, convexHulls, convexFaces, convexHullVertices),
-            npPolyFaceSeparation(convexB, convexA, colliderConvexAssetID, convexHulls, convexFaces, convexHullVertices));
+        faceSepA = npPolyFaceSeparation(convexA, convexB, colliderConvexAssetID, convexHulls, convexFaces,
+                                        convexHullVertices, faceNormalA);
+        faceSepB = npPolyFaceSeparation(convexB, convexA, colliderConvexAssetID, convexHulls, convexFaces,
+                                        convexHullVertices, faceNormalB);
+        const float separation = max(faceSepA, faceSepB);
         if (separation > padding + error) {
             if (counters) atomic_fetch_add_explicit(&counters[CTR_CONVEX_BOUNDS_SEPARATED], 1u, memory_order_relaxed);
             return true;
@@ -690,15 +707,19 @@ inline bool npHullPairContacts(thread const NPPair& p,
     bool polyA = p.stA == SHAPE_BOX || p.stA == SHAPE_HULL;
     bool polyB = p.stB == SHAPE_BOX || p.stB == SHAPE_HULL;
     if (polyA && polyB) {
-        // Main's colored manifold: Newton's generic builder from the witnesses and normal.
-        contactCount = npSupportManifold(convexA, convexB, result.pointA, result.pointB, normalAtoB, detect,
-                                         colliderHullRange, convexHullVertices, convexContacts);
+        contactCount = npcBuildPolyhedralManifold(
+            convexA, convexB, normalAtoB, detect, colliderHullRange, convexHullVertices, colliderConvexAssetID,
+            convexHulls, convexFaces, convexFaceVertexIndices, convexEdges, convexContacts, convexEdgePairTests);
     } else if (polyA != polyB) {
         const bool incidentIsA = polyB;
         const NPCShape incident = incidentIsA ? convexA : convexB, reference = incidentIsA ? convexB : convexA;
+        float3 faceNormal = float3(0);
         contactCount = npConvexSideOrCapAgainstFace(incident, reference, incidentIsA ? normal : -normal,
             detect, incidentIsA, colliderConvexAssetID, convexHulls, convexFaces, convexFaceVertexIndices,
-            convexHullVertices, convexContacts);
+            convexHullVertices, convexContacts, faceNormal);
+        // The contacts lie on the reference face; so does their normal, as main's segment-on-face
+        // contacts do. A support-map normal off the face by a degree pushes along it.
+        if (contactCount > 0) normal = incidentIsA ? faceNormal : -faceNormal;
         if (contactCount == 0) {
             float3 capNormal;
             contactCount = npPolyhedronOnCap(incident, reference, incidentIsA ? -normal : normal, detect,

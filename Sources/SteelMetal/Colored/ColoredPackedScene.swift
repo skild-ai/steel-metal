@@ -94,7 +94,6 @@ public struct ColoredPackedScene: Sendable {
     var constants: [String: Double]
     var buffers: [ColoredBuffer: Contents]
     var meshSDFBuffers: [MeshSDFBuffer] = []
-    var pairHullBuffers: [Contents] = []
     public var framesPerSecond: Double
     public var gravity: SIMD3<Float>
     public var substeps: Int

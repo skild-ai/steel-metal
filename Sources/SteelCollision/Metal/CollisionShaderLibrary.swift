@@ -72,7 +72,9 @@ final class CollisionShaderLibrary {
             source += "#define NPC_MAX_FACE_VERTICES \(clipWorkspaceVertices)\n"
         }
         if meshSDF { source += "#define NP_ENABLE_MESH_SDF 1\n" }
-        for url in try Self.sourceURLs() where meshSDF || !Self.meshSourceFiles.contains(url.lastPathComponent) {
+        for url in try Self.sourceURLs()
+        where (meshSDF || !Self.meshSourceFiles.contains(url.lastPathComponent))
+            && !Self.packedSourceFiles.contains(url.lastPathComponent) {
             var text = try String(contentsOf: url, encoding: .utf8)
             // One include at the top is enough; each file keeps its own so it
             // reads standalone.
@@ -139,6 +141,8 @@ final class CollisionShaderLibrary {
 
     static let bundleName = "steel-metal_SteelCollision.bundle"
     static let meshSourceFiles: Set<String> = ["MeshSDF.metal", "MeshSDFTranslation.metal", "MeshSDFMotion.metal", "MeshNarrowPhaseWork.metal"]
+    /// The packed-scene narrow phase is compiled by its consumers, after their packed layout.
+    static let packedSourceFiles: Set<String> = ["PackedNarrowPhase.metal"]
 
     /// Explicit compilation order of the collision shader sources.
     static let orderedSourceFiles = [
@@ -149,7 +153,6 @@ final class CollisionShaderLibrary {
         "BoxFeatures.metal",
         "SupportMapping.metal",
         "PolyhedralManifold.metal",
-        "SupportManifold.metal",
         "PolyhedralSeparation.metal",
         "RoundShapes.metal",
         "PairContacts.metal",
@@ -160,6 +163,7 @@ final class CollisionShaderLibrary {
         "NarrowPhaseQuery.metal",
         "NarrowPhase.metal",
         "ContactExport.metal",
+        "PackedNarrowPhase.metal",
     ]
 
     /// The collision shader sources. SwiftPM's generated `Bundle.module`
@@ -228,6 +232,14 @@ package func convexQueryMetalSource() throws -> String {
     return try files.map { try String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")
 }
 
+/// The packed-scene narrow phase: every pair's geometry, for solvers that keep shapes, hulls and
+/// poses in packed scene tables and provide the layout and the pair kernel themselves.
+package func packedNarrowPhaseMetalSource() throws -> String {
+    guard let url = try CollisionShaderLibrary.sourceURLs().first(where: { $0.lastPathComponent == "PackedNarrowPhase.metal" })
+    else { throw CocoaError(.fileNoSuchFile) }
+    return try String(contentsOf: url, encoding: .utf8)
+}
+
 /// Shared SDF pair geometry and the layout of the immutable asset buffers.
 package func meshSDFQueryMetalSource() throws -> String {
     let files = try CollisionShaderLibrary.sourceURLs().filter {
@@ -241,7 +253,7 @@ package func meshSDFQueryMetalSource() throws -> String {
 /// the serial producer's broad phase, allocator or export kernel.
 package func ordinaryNarrowPhaseMetalSource() throws -> String {
     let names: Set<String> = ["CollisionTypes.metal", "BoxFeatures.metal", "SupportMapping.metal",
-        "PolyhedralManifold.metal", "SupportManifold.metal", "PolyhedralSeparation.metal", "RoundShapes.metal", "PairContacts.metal",
+        "PolyhedralManifold.metal", "PolyhedralSeparation.metal", "RoundShapes.metal", "PairContacts.metal",
         "NarrowPhaseQuery.metal"]
     return try CollisionShaderLibrary.sourceURLs().filter { names.contains($0.lastPathComponent) }
         .map { try String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")

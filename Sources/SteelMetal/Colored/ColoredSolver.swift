@@ -226,8 +226,6 @@ public final class ColoredSolver {
     /// The model tables last uploaded. Live edits write the uploaded tables in place and persist
     /// through any reset that loads the same tables.
     let meshSDFBuffers: [MTLBuffer]
-    let pairHullBuffers: [MTLBuffer]
-    var uploadedPairHulls: [ColoredPackedScene.Contents] = []
     var uploadedMeshSDF: [ColoredPackedScene.MeshSDFBuffer] = []
     var uploadedModel: (floats: ColoredPackedScene.Contents?, words: ColoredPackedScene.Contents?)?
     let bodyTable: Int
@@ -295,9 +293,6 @@ public final class ColoredSolver {
         }
         meshSDFBuffers = try zip(scene.meshSDFBuffers, ["SDF shape headers", "SDF distance grids", "SDF samples"])
             .map { try makeBuffer($0.0.size, $0.1, shared: true) }
-        pairHullBuffers = try scene.pairHullBuffers.enumerated().map {
-            try makeBuffer($0.element.size, "convex pair table \($0.offset)", shared: true)
-        }
         func constant(_ name: String) throws -> Int {
             guard let value = scene.constants[name] else {
                 throw ColoredSolverError.scene("the packed scene has no constant \(name)")
@@ -444,8 +439,6 @@ public final class ColoredSolver {
             bindings += collision.bindings(for: stage, motion: motion, grid: grid)
             if stage.usesMeshSDF {
                 bindings += (meshSDFBuffers + meshWork).enumerated().map { (index: 21 + $0.offset, buffer: $0.element) }
-            } else if stage == .narrowPhase || stage == .buildManifolds || stage == .buildManifoldsWide {
-                bindings += pairHullBuffers.enumerated().map { (index: 21 + $0.offset, buffer: $0.element) }
             }
             if stage == .solve || stage == .solveWide {
                 bindings += [
@@ -1205,22 +1198,12 @@ public final class ColoredSolver {
     private func encodeWhole(_ dispatch: Dispatch, parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder) {
         encoder.setComputePipelineState(dispatch.pipeline)
         var groups = dispatch.groups
-        if dispatch.stage == .narrowPhase {
-            let width = dispatch.threads.width
-            groups = MTLSize(width: (narrowGroups + width - 1) / width, height: 1, depth: 1)
-        } else if dispatch.stage == .meshSDFContacts {
+        // A threadgroup per candidate pair (the ordinary narrow phase and the mesh contacts pass).
+        if dispatch.stage == .narrowPhase || dispatch.stage == .meshSDFContacts {
             groups = MTLSize(width: narrowGroups, height: 1, depth: 1)
         }
-        if [.reductionKeys, .reductionWinners].contains(dispatch.stage) {
+        if [.buildManifolds, .reductionKeys, .reductionWinners].contains(dispatch.stage) {
             groups = MTLSize(width: updateGroups, height: 1, depth: 1)
-        }
-        if dispatch.stage == .buildManifolds {
-            // One thread per queued pair: each runs a complete convex query.
-            let width = dispatch.threads.width
-            groups = MTLSize(width: (narrowGroups + width - 1) / width, height: 1, depth: 1)
-        } else if dispatch.stage == .buildManifoldsWide {
-            // One SIMD group per queued pair with a large hull; the others skip it.
-            groups = MTLSize(width: min(narrowGroups, 4096), height: 1, depth: 1)
         }
         if dispatch.stage == .contactUpdate {
             // The kernel strides over the candidates by the threads it is dispatched with.

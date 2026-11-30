@@ -83,16 +83,13 @@ final class ColoredOrderedScheduleTests: XCTestCase {
                 observed.append(ranges(solver.contactFamilyDrops()) + " / " + solver.constraintOverflow().map(String.init).joined(separator: ","))
             }
         }
-        // Colored and serial modes share the narrow phase, which reduces a clipped box face to its
-        // four spanning witnesses. That changes the contact order these indices refer to; the
-        // budget kernels themselves are unchanged.
         let expected: [String] = [
-            "20-22,24-332 / 5,0",
-            "33-171,174-228,230-324,326-336 / 5,0",
-            "21-33,36-39,41-106,108-229,231-486 / 5,0",
-            "20-332 / 5,0",
-            "34-171,174-228,230-324,326-336 / 5,0",
-            "21-41,43,45-206,208-248,250-278,280-343,346-397,399-477 / 5,0",
+            "20-21,23-291 / 5,0",
+            "27-28,31-36,41-42,45-63,65-171,173-271,273-316 / 5,0",
+            "23-315 / 5,0",
+            "20-291 / 5,0",
+            "32-173,176-318 / 5,0",
+            "20-326 / 5,0",
         ]
         XCTAssertEqual(observed, expected)
         // Contacts were dropped, and both the joint rows (1) and the contacts (4) overflowed.

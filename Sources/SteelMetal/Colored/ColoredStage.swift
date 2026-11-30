@@ -22,8 +22,6 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     case meshSDFGatherEnd
     case meshSDFContacts
     case buildManifolds
-    /// Pairs with a large hull, one SIMD group a pair: the support scans are split across its lanes.
-    case buildManifoldsWide
     case contactSortBlocks
     case contactSortMerge
     case reductionKeys
@@ -69,14 +67,14 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         switch self {
         case .shapePoses: return ["Shapes.metal"]
         case .gridCount, .gridOffsets, .gridFill, .broadPhase: return ["BroadPhase.metal"]
-        case .narrowPhase, .buildManifolds, .buildManifoldsWide: return ["NarrowPhase.metal"]
+        case .narrowPhase, .buildManifolds: return ["NarrowPhase.metal"]
         case .meshSDFJobs, .meshSDFGather, .meshSDFProjectEnd, .meshSDFGatherEnd, .meshSDFContacts: return ["Articulation.metal", "FreeMotion.metal", "NarrowPhase.metal"]
         case .reductionKeys, .reductionWinners: return ["ReductionRuns.metal"]
         case .contactSortBlocks, .contactSortMerge: return ["ContactSort.metal"]
         case .contactRefresh, .contactRefreshWide, .contactUpdate: return ["ContactRefresh.metal"]
         case .contactReduce, .contactReduceWide: return ["Articulation.metal", "Prepare.metal"]
         case .prepare, .prepareWide: return ["Articulation.metal", "Prepare.metal"]
-        case .solve, .solveWide: return ["Articulation.metal", "FreeMotion.metal", "Solve.metal"]
+        case .solve, .solveWide: return ["Articulation.metal", "Solve.metal"]
         }
     }
 
@@ -85,7 +83,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
     public var detectsContacts: Bool {
         switch self {
         case .shapePoses, .gridCount, .gridOffsets, .gridFill, .broadPhase, .narrowPhase, .meshSDFJobs, .meshSDFGather, .meshSDFProjectEnd, .meshSDFGatherEnd, .meshSDFContacts, .contactSortBlocks,
-            .buildManifolds, .buildManifoldsWide, .contactSortMerge, .reductionKeys, .reductionWinners, .contactReduce, .contactReduceWide:
+            .buildManifolds, .contactSortMerge, .reductionKeys, .reductionWinners, .contactReduce, .contactReduceWide:
             return true
         case .contactRefresh, .contactRefreshWide, .contactUpdate, .prepare, .prepareWide, .solve, .solveWide:
             return false
@@ -113,7 +111,6 @@ public enum ColoredStage: String, CaseIterable, Sendable {
             case .meshSDFJobs, .meshSDFGather, .meshSDFProjectEnd, .meshSDFGatherEnd: return constants["HAS_MESH_PAIR"] == 1
             case .meshSDFContacts: return constants["HAS_MESH_SDF"] == 1
             case .buildManifolds: return constants["PACK_MANIFOLDS"] == 1
-            case .buildManifoldsWide: return constants["PACK_MANIFOLDS"] == 1 && constants["HAS_LARGE_HULLS"] == 1
             case .reductionKeys, .reductionWinners: return constants["REDUCE_RUNS"] == 1
             default: return true
             }
@@ -130,7 +127,7 @@ public enum ColoredStage: String, CaseIterable, Sendable {
         case .gridOffsets: return "grid_offsets"
         case .gridFill: return "grid_fill"
         case .broadPhase: return "broad_phase"
-        case .narrowPhase, .meshSDFJobs, .meshSDFGather, .meshSDFProjectEnd, .meshSDFGatherEnd, .meshSDFContacts, .buildManifolds, .buildManifoldsWide: return "narrow_phase"
+        case .narrowPhase, .meshSDFJobs, .meshSDFGather, .meshSDFProjectEnd, .meshSDFGatherEnd, .meshSDFContacts, .buildManifolds: return "narrow_phase"
         case .reductionKeys: return "key_contact_runs"
         case .reductionWinners: return "certify_contact_runs"
         case .contactSortBlocks: return "contact_sort_blocks"
@@ -246,19 +243,23 @@ public struct ColoredShaders {
             headers += ["Shared/SleepPolicy", "Shared/ContactReduction", "Shared/SupportPolygon"]
         }
         if stage.sourceFiles.contains("ReductionRuns.metal") { headers.append("Shared/ContactReduction") }
-        if stage.sourceFiles.contains("Solve.metal") { headers.append("Shared/ContactCone") }
+        if stage.sourceFiles.contains("Solve.metal") { headers += ["Shared/ContactCone", "Shared/GyroscopicVelocity"] }
         if stage.sourceFiles.contains("FreeMotion.metal") { headers.append("Shared/GyroscopicVelocity") }
         var files = ["Common.metal"]
         if stage.sourceFiles.contains("Prepare.metal") || stage.sourceFiles.contains("ReductionRuns.metal") {
             files.append("ReductionKey.metal")
         }
         var source = try headers.map(SteelShaderResources.source)
+        let ordinary = stage == .narrowPhase || stage == .buildManifolds
         if stage.usesMeshSDF {
             source.append(try meshSDFQueryMetalSource())
-        } else if stage == .narrowPhase || stage == .buildManifolds || stage == .buildManifoldsWide {
-            source.append(try ordinaryNarrowPhaseMetalSource())
+        } else if ordinary && constants["HAS_CURVED"] == 1 {
+            source.append(try convexQueryMetalSource())
         }
-        source += try (files + stage.sourceFiles).map(Self.read)
+        source += try files.map(Self.read)
+        // Ordinary pairs: the shared packed narrow phase, between the packed layout and the kernel.
+        if ordinary { source.append(try packedNarrowPhaseMetalSource()) }
+        source += try stage.sourceFiles.map(Self.read)
         return source.joined(separator: "\n")
     }
 
@@ -283,9 +284,9 @@ public struct ColoredShaders {
             if constants["MESH_WORK_TILES"] == nil { options.preprocessorMacros?["MESH_WORK_TILES"] = "16u" as NSString }
         }
         options.preprocessorMacros?["MESH_WORK_PASS"] = "\(stage.meshWorkPass)" as NSString
-        options.preprocessorMacros?["BUILD_MANIFOLDS"] = (stage == .buildManifolds || stage == .buildManifoldsWide ? "1u" : "0u") as NSString
-        options.preprocessorMacros?["WIDE_MANIFOLDS"] = (stage == .buildManifoldsWide ? "1u" : "0u") as NSString
-        options.preprocessorMacros?["NPC_SIMD"] = (stage == .buildManifoldsWide ? "1" : "0") as NSString
+        options.preprocessorMacros?["BUILD_MANIFOLDS"] = (stage == .buildManifolds ? "1u" : "0u") as NSString
+        // The packed narrow phase keeps the historical colored GJK contract (SupportMapping.metal).
+        if !stage.usesMeshSDF { options.preprocessorMacros?["NPC_GJK_PROVEN_SEPARATION"] = "0" as NSString }
         let library: MTLLibrary
         do {
             library = try device.makeLibrary(source: source(of: stage), options: options)

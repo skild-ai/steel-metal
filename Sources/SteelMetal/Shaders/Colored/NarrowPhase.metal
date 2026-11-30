@@ -1,3 +1,7 @@
+// The colored narrow phase. Ordinary pairs: one threadgroup of 32 threads per candidate pair runs
+// the shared packed narrow phase (SteelCollision/Shaders/PackedNarrowPhase.metal). Mesh SDF pairs:
+// the mesh passes below, through SteelCollision's mesh queries.
+#if MESH_SDF_PASS
 // Reads colored solver buffers and exports raw contacts from SteelCollision.
 constant uint geometry_plane = 1u;
 constant uint geometry_sphere = 3u;
@@ -7,14 +11,6 @@ constant uint geometry_cylinder = 6u;
 constant uint geometry_box = 7u;
 constant uint geometry_cone = 9u;
 constant uint geometry_mesh_sdf = 11u;
-// Marks a queued manifold job whose hull is large enough for the SIMD-group pass.
-constant uint LARGE_HULL_JOB = 0x80000000u;
-#ifndef HAS_LARGE_HULLS
-#define HAS_LARGE_HULLS 0
-#endif
-#ifndef WIDE_MANIFOLDS
-#define WIDE_MANIFOLDS 0
-#endif
 
 // Adaptive detection only runs again if a body leaves its predicted path.
 inline float mesh_detection_interval(float dt, float frameDt, float detectionSlack, uint substep) {
@@ -31,9 +27,7 @@ struct ColoredNarrowPhase {
     device atomic_uint* counters;
     device float4* raw;
     bool accepts_pick;
-#if MESH_SDF_PASS
     device const float* articulation;
-#endif
 
     float4 shape_field(uint shape, uint k) const { return scene_f[SF_SHAPE + shape * 7u + k]; }
     uint2 pair_shapes(uint pair) const { return pairs[pair]; }
@@ -195,11 +189,10 @@ struct ColoredNarrowPhase {
                         poses[P_SHAPE + shape * 2u + 1u], float4(size, reach)};
     }
 
-#if MESH_SDF_PASS
     uint2 sdf_hull_range(uint shape, uint kind) const {
         if (kind != SHAPE_HULL) return uint2(0);
         const uint hull = uint(shape_field(shape, 0u).y);
-        return uint2(scene_u[SU_HULL + 2u * hull], scene_u[SU_HULL + 2u * hull + 1u]);
+        return uint2(scene_u[SU_HULL + 4u * hull], scene_u[SU_HULL + 4u * hull + 1u]);
     }
 
     MeshSDFMotion sdf_motion(thread const MeshSDFPair& query, uint sa, uint sb) const {
@@ -223,60 +216,7 @@ struct ColoredNarrowPhase {
         return motion;
     }
 
-#endif
 
-#if !MESH_SDF_PASS
-    NPCShape ordinary_shape(uint shape, device const float4* hullCenters) const {
-        NPCShape result = shape_at(shape);
-        if (result.kind == SHAPE_HULL) {
-            const uint hull = uint(shape_field(shape, 0u).y);
-            const float4 center = hullCenters[shape];
-            result.center += q_rotate(result.rotation, center.xyz);
-            result.dimensions = float4(2.f * hull_half(hull), center.w);
-        }
-        return result;
-    }
-
-    void collide_ordinary(uint2 shapes, device const float4* hullCenters,
-                          thread const NPCollisionHullTables& hulls, bool writes = true) const {
-        const NPCShape a = ordinary_shape(shapes.x, hullCenters), b = ordinary_shape(shapes.y, hullCenters);
-        const int ba = int(shape_field(shapes.x, 0u).x), bb = int(shape_field(shapes.y, 0u).x);
-        NPPair pair = {};
-        pair.ia = a.collider; pair.ib = b.collider;
-        pair.stA = a.kind; pair.stB = b.kind;
-        pair.centerA = a.center; pair.centerB = b.center;
-        pair.qA = a.rotation; pair.qB = b.rotation;
-        pair.shapeA = a.dimensions; pair.shapeB = b.dimensions;
-        pair.vA = point_velocity(ba, a.center);
-        pair.vB = point_velocity(bb, b.center);
-        pair.relVel = pair.vB - pair.vA;
-        pair.omegaA = ba < 0 ? float3(0) : twists[2u * uint(ba) + 1u].xyz;
-        pair.omegaB = bb < 0 ? float3(0) : twists[2u * uint(bb) + 1u].xyz;
-        pair.A = npOrientedBox(a.center, a.rotation, a.dimensions.xyz);
-        pair.B = npOrientedBox(b.center, b.rotation, b.dimensions.xyz);
-        // The packed broad phase supplies an upper bound over this detection interval.
-        // Per-witness reach and surface offsets are applied by the raw contact adapter.
-        CollisionParams query = {};
-        query.collisionMargin = candidate_threshold(shapes.x, shapes.y);
-        query.queryMargin = query.collisionMargin;
-        NPPairContacts found = {};
-        if (!npQueryOrdinaryPair<HAS_CURVED != 0>(pair, query, hulls, nullptr, nullptr, found)) {
-#if HAS_CURVED
-            store(&counters[CURVED_QUERY_STATUS], 1u);
-#endif
-            return;
-        }
-        if (!writes) return;
-        const uint seed = hash(shapes.x * 7919u + shapes.y * 104729u);
-        const float3 normal = -found.normalBA;
-        for (int i = 0; i < found.count; ++i) {
-            const NPContact row = found.contacts[i];
-            emit(shapes.x, shapes.y, .5f * (row.xA + row.xB), normal,
-                 dot(normal, row.xB - row.xA), hash(seed ^ row.feature));
-        }
-    }
-
-#endif
 };
 
 kernel void narrow_phase(device const float4* scene_f [[buffer(0)]],
@@ -289,16 +229,9 @@ kernel void narrow_phase(device const float4* scene_f [[buffer(0)]],
                          constant StepParams& params [[buffer(15)]],
                          uint3 group [[threadgroup_position_in_grid]],
                          uint lane [[thread_index_in_threadgroup]],
-#if !MESH_SDF_PASS || MESH_WORK_PASS
+#if MESH_WORK_PASS
                          uint3 groups [[threadgroups_per_grid]],
 #endif
-#if PACK_MANIFOLDS && !MESH_SDF_PASS
-                         device uint2* jobs [[buffer(19)]],
-#endif
-#if !MESH_SDF_PASS
-                         uint3 threads [[threads_per_threadgroup]],
-#endif
-#if MESH_SDF_PASS
                          uint width [[threads_per_simdgroup]],
                          device const float* art [[buffer(10)]],
                          device const MeshSDFCollider* fields [[buffer(21)]],
@@ -307,16 +240,6 @@ kernel void narrow_phase(device const float4* scene_f [[buffer(0)]],
                          device uint4* meshOffsets [[buffer(24)]],
                          device uint* meshJobs [[buffer(25)]],
                          device MeshSDFCachedWitness* meshScratch [[buffer(26)]],
-#elif NP_HAS_HULLS
-                         device const float4* hullCenters [[buffer(21)]],
-                         device const uint2* hullRanges [[buffer(22)]],
-                         device const float4* hullVertices [[buffer(23)]],
-                         device const uint* hullAssets [[buffer(24)]],
-                         device const ConvexHullGPU* hullHeaders [[buffer(25)]],
-                         device const ConvexFaceGPU* hullFaces [[buffer(26)]],
-                         device const uint* hullCorners [[buffer(27)]],
-                         device const ConvexEdgeGPU* hullEdges [[buffer(28)]],
-#endif
                          constant ulong* planeStrides [[buffer(20)]]) {
     const ColoredNarrowPhase adapter{
         batch_const_plane(scene_f, planeStrides[0], group.z),
@@ -326,12 +249,9 @@ kernel void narrow_phase(device const float4* scene_f [[buffer(0)]],
         batch_const_plane(pairs, planeStrides[5], group.z),
         batch_plane(counters, planeStrides[4], group.z),
         batch_plane(raw, planeStrides[6], group.z), group.z == 0u
-#if MESH_SDF_PASS
         , batch_const_plane(art, planeStrides[10], group.z)
-#endif
     };
     const uint pairCount = min(load(&adapter.counters[0]), uint(MAXP));
-#if MESH_SDF_PASS
     threadgroup atomic_uint edgeBins[meshEdgeSlots];
     meshOffsets = batch_plane(meshOffsets, planeStrides[24], group.z);
     meshJobs = batch_plane(meshJobs, planeStrides[25], group.z);
@@ -357,62 +277,82 @@ kernel void narrow_phase(device const float4* scene_f [[buffer(0)]],
         }
     }
 #endif
+}
 #else
-#if NP_HAS_HULLS
-    const NPCollisionHullTables hulls{hullRanges, hullVertices, hullAssets, hullHeaders, hullFaces, hullCorners, hullEdges};
-#else
-    device const float4* hullCenters = nullptr;
-    const NPCollisionHullTables hulls = {};
-#endif
+constant uint geometry_mesh_sdf = 11u;
+
+// One threadgroup of 32 threads per candidate pair.
+kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
+                         const device uint* scene_u [[buffer(1)]],
+                         const device float4* poses [[buffer(2)]],
+                         const device float4* twists [[buffer(3)]],
+                         device atomic_uint* counters [[buffer(4)]],
+                         const device uint2* pairs [[buffer(5)]],
+                         device float4* raw [[buffer(6)]],
+                         constant StepParams& params [[buffer(15)]],
+                         uint3 group [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_threadgroup]],
+                         uint simd_width [[threads_per_simdgroup]],
 #if PACK_MANIFOLDS
-    jobs = batch_plane(jobs, planeStrides[19], group.z);
-    constexpr uint capacity = MAXC * 6u * sizeof(float4) / sizeof(uint2);
-#if BUILD_MANIFOLDS
-    const uint count = min(load(&adapter.counters[15]), capacity);
-#if WIDE_MANIFOLDS
-    // One SIMD group per large-hull job. Every lane runs the same query; the
-    // support scans split across lanes and lane 0 writes the contacts.
-    for (uint i = group.x; i < count; i += groups.x) {
-        const uint2 job = jobs[i];
-        if ((job.x & LARGE_HULL_JOB) == 0u) continue;
-        adapter.collide_ordinary(uint2(job.x & ~LARGE_HULL_JOB, job.y), hullCenters, hulls, lane == 0u);
-    }
-#else
-    for (uint i = group.x * threads.x + lane; i < count; i += groups.x * threads.x) {
-        const uint2 job = jobs[i];
-        if (job.x & LARGE_HULL_JOB) continue;
-        adapter.collide_ordinary(job, hullCenters, hulls);
-    }
+                         device ManifoldJob* jobs [[buffer(19)]],
+                         uint3 groups [[threadgroups_per_grid]],
+                         uint3 threads [[threads_per_threadgroup]],
 #endif
+                         constant ulong* planeStrides [[buffer(20)]]) {
+    // Select this world before any reads, writes, or stage-object construction.
+    scene_f = batch_const_plane(scene_f, planeStrides[0], group.z);
+    scene_u = batch_const_plane(scene_u, planeStrides[1], group.z);
+    poses = batch_const_plane(poses, planeStrides[2], group.z);
+    twists = batch_const_plane(twists, planeStrides[3], group.z);
+    counters = batch_plane(counters, planeStrides[4], group.z);
+    pairs = batch_const_plane(pairs, planeStrides[5], group.z);
+    raw = batch_plane(raw, planeStrides[6], group.z);
+    threadgroup float lane_value[32];
+    threadgroup uint lane_index[32];
+    threadgroup float2 shared_best;
+    threadgroup EdgeQuery shared_edge;
+    threadgroup uint shared_flag;
+    threadgroup SegmentQuery shared_segment;
+    PackedNarrowPhase narrow{scene_f,    scene_u,    poses,       twists,      params,      pairs,          counters,     raw,
+                       simd_width == lanes, lane_value, lane_index, shared_best, shared_edge, shared_flag,
+                       shared_segment, ManifoldJob{}};
+#if PACK_MANIFOLDS
+    // Sorting writes the new canonical contact list after all jobs have finished. When the
+    // queue fills, the pair's original lane finishes its own patch immediately.
+    jobs = batch_plane(jobs, planeStrides[19], group.z);
+    constexpr uint capacity = MAXC * 6u * sizeof(float4) / sizeof(ManifoldJob);
+#if BUILD_MANIFOLDS
+    const uint count = min(load(&counters[15]), capacity);
+    for (uint i = group.x * threads.x + lane; i < count; i += groups.x * threads.x) {
+        narrow.job = jobs[i];
+        narrow.run_manifold();
+    }
     return;
 #endif
 #endif
-    for (uint pair = group.x * threads.x + lane; pair < pairCount; pair += groups.x * threads.x) {
-        uint2 shapes = adapter.pair_shapes(pair);
-        if (adapter.is_mesh(shapes.x) || adapter.is_mesh(shapes.y)) continue;
-        if (adapter.order_key(shapes.x) > adapter.order_key(shapes.y)) shapes = shapes.yx;
+    // The host dispatches a number of threadgroups it chooses, without knowing how many pairs the
+    // broad phase found (reading that back would make the frame wait for the CPU). Each
+    // threadgroup takes every narrow_groups-th pair, so every pair is examined whatever that
+    // number is; it is fastest when there is a threadgroup per pair.
+    const uint pair_count = min(load(&counters[0]), uint(MAXP));
+    for (uint pair = group.x; pair < pair_count; pair += params.narrow_groups) {
+        // Mesh SDF pairs belong to the mesh passes.
+        const uint2 shapes = pairs[pair];
+        if (narrow.geometry_type(shapes.x) == geometry_mesh_sdf || narrow.geometry_type(shapes.y) == geometry_mesh_sdf) {
+            continue;
+        }
+        narrow.job = ManifoldJob{};
+        narrow.collide(pair, lane);
+        if (narrow.job.pending) {
 #if PACK_MANIFOLDS
-        const uint kindA = adapter.shape_at(shapes.x).kind, kindB = adapter.shape_at(shapes.y).kind;
-        bool largePlanePair = false;
-#if HAS_LARGE_HULLS && NP_HAS_HULLS
-        // A plane under a large hull scans every vertex: one SIMD group per pair, as other large hulls.
-        largePlanePair = (kindA == SHAPE_PLANE && kindB == SHAPE_HULL && hulls.ranges[shapes.y].y > NPC_COOPERATIVE_VERTICES)
-                         || (kindB == SHAPE_PLANE && kindA == SHAPE_HULL && hulls.ranges[shapes.x].y > NPC_COOPERATIVE_VERTICES);
-#endif
-        if (largePlanePair || (kindA != SHAPE_PLANE && kindB != SHAPE_PLANE && ((kindA == SHAPE_BOX && kindB == SHAPE_BOX) || npUsesConvexQuery(kindA, kindB)))) {
-            const uint slot = fetch_add(&adapter.counters[15], 1u);
+            const uint slot = fetch_add(&counters[15], 1u);
             if (slot < capacity) {
-                bool large = false;
-#if HAS_LARGE_HULLS && NP_HAS_HULLS
-                large = (kindA == SHAPE_HULL && hulls.ranges[shapes.x].y > NPC_COOPERATIVE_VERTICES)
-                        || (kindB == SHAPE_HULL && hulls.ranges[shapes.y].y > NPC_COOPERATIVE_VERTICES);
-#endif
-                jobs[slot] = uint2(shapes.x | (large ? LARGE_HULL_JOB : 0u), shapes.y);
+                jobs[slot] = narrow.job;
                 continue;
             }
+#endif
+            narrow.run_manifold();
         }
-#endif
-        adapter.collide_ordinary(shapes, hullCenters, hulls);
     }
-#endif
 }
+#endif

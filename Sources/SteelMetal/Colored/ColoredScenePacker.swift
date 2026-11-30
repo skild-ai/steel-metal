@@ -438,8 +438,26 @@ public enum ColoredScenePacker {
         guard input.replicas >= 1, shapeCount % input.replicas == 0, input.bodies.count % input.replicas == 0 else {
             throw ColoredSceneError.unsupported("\(input.replicas) copies that are not alike")
         }
-        let hullVertexCounts = hulls.map(\.vertexCount)
-        let vertexTotal = hullVertexCounts.reduce(0, +)
+        let hullVertexCounts = hulls.map(\.vertexCount), hullFaceCounts = hulls.map(\.faceCount)
+        let vertexTotal = hullVertexCounts.reduce(0, +), faceTotal = hullFaceCounts.reduce(0, +)
+        let faceVertexTotal = hulls.reduce(0) { $0 + $1.faceVertices.count }
+        // Unique hull edges (v0 < v1) with their two faces, for the Gauss-map edge test.
+        var hullEdges: [[[UInt32]]] = []
+        for (h, hull) in hulls.enumerated() {
+            let faceStart = hull.faceStart, faceVertices = hull.faceVertices
+            var facesOfEdge: [UInt32: [UInt32]] = [:], edges: [(UInt32, UInt32, UInt32)] = []
+            for f in 0..<hullFaceCounts[h] {
+                let n = Int(faceStart[f + 1] - faceStart[f])
+                for i in 0..<n {
+                    let a = faceVertices[Int(faceStart[f]) + i], b = faceVertices[Int(faceStart[f]) + (i + 1) % n]
+                    let key = min(a, b) * 65536 + max(a, b)
+                    facesOfEdge[key, default: []].append(UInt32(f))
+                    if a < b { edges.append((a, b, key)) }
+                }
+            }
+            hullEdges.append(edges.map { [$0.0, $0.1, facesOfEdge[$0.2]!.first!, facesOfEdge[$0.2]!.last!] })
+        }
+        let edgeTotal = hullEdges.reduce(0) { $0 + $1.count }
         let targetFrames = Double(input.bakedTargets?.frames ?? 0), drivenDofs = Double(input.bakedTargets?.driven ?? 0)
 
         // Static float tables, in float4 records.
@@ -473,6 +491,7 @@ public enum ColoredScenePacker {
         let hullBoundsTable = reserve("SF_HAABB", hullCount * 2, in: &floatOffsets)
         var hullDiagonals = [Double](repeating: 0, count: hullCount)
         let vertexTable = reserve("SF_VERTS", vertexTotal, in: &floatOffsets)
+        let planeTable = reserve("SF_FPLANE", faceTotal, in: &floatOffsets)
         let linkTable = reserve("SF_LINK", max(linkCount, 1) * 6, in: &floatOffsets)
         let dofTable = reserve("SF_DOF", max(dofCount, 1) * 5, in: &floatOffsets)
         let pathTable = reserve("SF_PATH", Int((targetFrames * drivenDofs / 4).rounded(.up)), in: &floatOffsets)
@@ -513,7 +532,11 @@ public enum ColoredScenePacker {
         // Static word tables.
         var wordOffsets: [(String, Int)] = []
         cursor = 0
-        let hullWords = reserve("SU_HULL", hullCount * 2, in: &wordOffsets)
+        let hullWords = reserve("SU_HULL", hullCount * 4, in: &wordOffsets)
+        let faceWords = reserve("SU_FACE", faceTotal * 2, in: &wordOffsets)
+        let faceVertexWords = reserve("SU_FV", faceVertexTotal, in: &wordOffsets)
+        let hullEdgeWords = reserve("SU_HEDGE", hullCount * 2, in: &wordOffsets)
+        let edgeWords = reserve("SU_EDGE", edgeTotal * 4, in: &wordOffsets)
         let articulationWords = reserve("SU_ART", max(articulationCount, 1) * 4, in: &wordOffsets)
         let constrainedWords = reserve("SU_ACON", max(articulationCount, 1), in: &wordOffsets)
         // A bit per ordered shape pair that must not collide.
@@ -778,9 +801,17 @@ public enum ColoredScenePacker {
             }
         }
         // Hull geometry.
-        var vertexCursor = 0
+        var vertexCursor = 0, faceCursor = 0, faceVertexCursor = 0, edgeCursor = 0
         for (h, hull) in hulls.enumerated() {
-            let vertices = hull.vertices
+            sceneWords[hullEdgeWords + h * 2] = UInt32(edgeCursor)
+            sceneWords[hullEdgeWords + h * 2 + 1] = UInt32(hullEdges[h].count)
+            for (k, edge) in hullEdges[h].enumerated() {
+                sceneWords.replaceSubrange(
+                    edgeWords + (edgeCursor + k) * 4..<edgeWords + (edgeCursor + k) * 4 + 4, with: edge)
+            }
+            edgeCursor += hullEdges[h].count
+            let vertices = hull.vertices, planes = hull.facePlanes
+            let faceStart = hull.faceStart, faceVertices = hull.faceVertices
             var low = [1e30, 1e30, 1e30], high = [-1e30, -1e30, -1e30]
             defer {
                 let extent: [Double] = [high[0] - low[0], high[1] - low[1], high[2] - low[2]]
@@ -800,9 +831,22 @@ public enum ColoredScenePacker {
                     (low[0] + high[0]) / 2, (low[1] + high[1]) / 2, (low[2] + high[2]) / 2, 0,
                     (high[0] - low[0]) / 2, (high[1] - low[1]) / 2, (high[2] - low[2]) / 2, 0,
                 ], at: (hullBoundsTable + h * 2) * 4)
-            sceneWords[hullWords + h * 2] = UInt32(vertexCursor)
-            sceneWords[hullWords + h * 2 + 1] = UInt32(hullVertexCounts[h])
+            sceneWords.replaceSubrange(
+                hullWords + h * 4..<hullWords + h * 4 + 4,
+                with: [
+                    UInt32(vertexCursor), UInt32(hullVertexCounts[h]), UInt32(faceCursor), UInt32(hullFaceCounts[h]),
+                ])
+            for f in 0..<hullFaceCounts[h] {
+                sceneFloats.set(Array(planes[f * 4..<f * 4 + 4]), at: (planeTable + faceCursor + f) * 4)
+                sceneWords[faceWords + (faceCursor + f) * 2] = UInt32(faceVertexCursor) + faceStart[f]
+                sceneWords[faceWords + (faceCursor + f) * 2 + 1] = faceStart[f + 1] - faceStart[f]
+            }
+            sceneWords.replaceSubrange(
+                faceVertexWords + faceVertexCursor..<faceVertexWords + faceVertexCursor + faceVertices.count,
+                with: faceVertices)
             vertexCursor += hullVertexCounts[h]
+            faceCursor += hullFaceCounts[h]
+            faceVertexCursor += faceVertices.count
         }
 
         // Newton's patch scale is the enclosure about the authored body origin. The
@@ -1219,42 +1263,16 @@ public enum ColoredScenePacker {
         // too. `wide_solve` in the scene's solver block chooses for the scene.
         let jointRatesFit = max(dofCount, 1) * 4 + (palette + 2) * 4 + 256 * 4 + 64 <= Capacity.threadgroupBytes
         let wide = sequenced ?? options.sequenced ?? (bodyCount >= Capacity.wideSolveBodies || !jointRatesFit)
-        let usedHulls = Set(shapes.compactMap { shape in
-            shape.geometry == .convexHull || shape.geometry == .mesh ? shape.hull : nil
-        }).sorted()
-        let hasConvexQueries = !usedHulls.isEmpty || shapes.contains {
-            $0.geometry == .cylinder || $0.geometry == .cone || $0.geometry == .ellipsoid
-        }
-        let pairHulls: GPUConvexPairTables?
-        if usedHulls.isEmpty {
-            pairHulls = nil
-        } else {
-            let hullMapping = Dictionary(uniqueKeysWithValues: usedHulls.enumerated().map { ($0.element, $0.offset) })
-            pairHulls = try GPUConvexPairTables(hulls: usedHulls.map { index in
-                let hull = hulls[index]
-                let vertices = stride(from: 0, to: hull.vertices.count, by: 3).map {
-                    F3(hull.vertices[$0], hull.vertices[$0 + 1], hull.vertices[$0 + 2])
-                }
-                let planes = stride(from: 0, to: hull.facePlanes.count, by: 4).map {
-                    SIMD4(hull.facePlanes[$0], hull.facePlanes[$0 + 1], hull.facePlanes[$0 + 2], hull.facePlanes[$0 + 3])
-                }
-                return (vertices, ConvexFaceLoops(planes: planes, starts: hull.faceStart, indices: hull.faceVertices))
-            }, hullOfShape: shapes.map { shape in
-                guard shape.geometry == .convexHull || shape.geometry == .mesh, let hull = shape.hull else { return nil }
-                return hullMapping[hull]
-            })
-        }
+        let hasCurved = shapes.contains { $0.curvedScale != nil }
         let curvedQueryStatus = 16 + (checksGlobal ? globalWorlds + 1 : 0)
         constants["MASS_INTERVAL"] = Double(options.massMatrixInterval)
         constants["HAS_LOCAL_GRAVITY"] = hasLocalGravity ? 1 : 0
         constants["HAS_FREE_ARMATURE"] = hasFreeArmature ? 1 : 0
-        constants["HAS_CURVED"] = hasConvexQueries ? 1 : 0
-        // Pairs with a hull above 32 vertices (NPC_COOPERATIVE_VERTICES) run as one SIMD group.
-        if usedHulls.contains(where: { hulls[$0].vertices.count / 3 > 32 }) { constants["HAS_LARGE_HULLS"] = 1 }
+        constants["HAS_CURVED"] = hasCurved ? 1 : 0
         if hasMeshSDF { constants["HAS_MESH_SDF"] = 1 }
         if meshOwners.count > 1 { constants["HAS_MESH_PAIR"] = 1 }
         let family = options.constraintFamilies
-        let familyStart = curvedQueryStatus + (hasConvexQueries ? 1 : 0)
+        let familyStart = curvedQueryStatus + (hasCurved ? 1 : 0)
         let flagsOffset = familyStart + maxContacts + dofCount + loopJoints.count + mimics.count + bodyClosures.count
         constants["FAMILY_STATUS"] = family != nil ? Double(familyStart) : 0
         constants["FAMILY_WORLDS"] = Double(logical)
@@ -1265,11 +1283,6 @@ public enum ColoredScenePacker {
         constants["FAMILY_F"] = Double(family?.freeBody ?? 0)
         constants["FAMILY_P"] = Double(family?.effectivePropagation ?? 0)
         constants["CURVED_QUERY_STATUS"] = Double(curvedQueryStatus)
-        if let pairHulls {
-            constants["NP_HAS_HULLS"] = 1
-            constants["NPC_MAX_FACE_VERTICES"] = Double(pairHulls.largestFace)
-            if pairHulls.usesWideEdges { constants["NPC_WIDE_EDGE_INDICES"] = 1 }
-        }
         constants["BIG"] = scratchOnDevice || wide ? 1 : 0
         constants["WIDE"] = wide ? 1 : 0
         // A batch of patches can occupy a SIMD group only if enough pairs can exist.
@@ -1333,12 +1346,6 @@ public enum ColoredScenePacker {
                 .grids(meshSDF.distances),
                 .bytes(contents(meshSDF.samples.count * MemoryLayout<SIMD4<Float>>.stride, meshSDF.samples)),
             ]
-        }
-        if let pairHulls {
-            packed.pairHullBuffers = pairHulls.buffers.map { bytes in
-                let size = max(16, (bytes.count + 15) / 16 * 16)
-                return .init(size: size, initial: bytes)
-            }
         }
         packed.unsolvableGlobalArticulations = unsolvableGlobalArticulations.sorted()
         packed.mimicLayout = mimicLayout

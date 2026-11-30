@@ -22,6 +22,12 @@ using namespace metal;
 #ifndef NPC_SIMD
 #define NPC_SIMD 0
 #endif
+// GJK accepts a separation its best support plane proves, even when the iteration stalls or
+// leaves the query band (the serial producer's contract). Packed consumers that must match the
+// historical colored narrow phase exactly compile with it off.
+#ifndef NPC_GJK_PROVEN_SEPARATION
+#define NPC_GJK_PROVEN_SEPARATION 1
+#endif
 
 // Cooperative convex queries. With NPC_SIMD a whole SIMD group evaluates one
 // pair: scalar state is identical on every lane, and per-vertex, per-face and
@@ -113,10 +119,12 @@ inline NPCShapePoint npcShapeSupportImpl(thread const NPCShape& s,
                 best = i;
             }
         }
+#if NPC_SIMD
         if (lanes) {
             const float top = npcMax(bestDot);
             best = npcMinU(bestDot == top ? best : UINT_MAX);
         }
+#endif
         result.point = s.center + q_rotate(s.rotation, convexHullVertices[range.x + best].xyz);
         result.feature = (4u << 28) | (best & 0x0FFFFFFFu);
         return result;
@@ -979,7 +987,7 @@ inline NPCResult npcGJKWithIterationLimitLocal(thread const NPCShape& a,
             // A positive support-plane bound proves separation. Report it at
             // the conservative upper distance: beyond the query band the
             // caller rejects the pair, inside it the witness stays separated.
-            if (maxDistance > 0.0f && duplicateSeparated) {
+            if (maxDistance > 0.0f && (NPC_GJK_PROVEN_SEPARATION || duplicateUpper <= maxDistance) && duplicateSeparated) {
                 converged = true;
                 break;
             }
@@ -1041,7 +1049,7 @@ inline NPCResult npcGJKWithIterationLimitLocal(thread const NPCShape& a,
         bool robustlySeparated = supportProjection > epsilon * upper;
         // As for a duplicate support, a robust support-plane bound proves
         // separation; beyond the band the caller rejects the pair.
-        if (stationary && maxDistance > 0.0f && robustlySeparated) {
+        if (stationary && maxDistance > 0.0f && (NPC_GJK_PROVEN_SEPARATION || upper <= maxDistance) && robustlySeparated) {
             v = closest;
             distSq = upperSquared;
             converged = true;
@@ -1056,7 +1064,7 @@ inline NPCResult npcGJKWithIterationLimitLocal(thread const NPCShape& a,
     // conditions above, return invalid so callers fail the frame closed.
     // A cycling query whose best support plane still bounds the separation
     // robustly above zero is separated; report it at the upper distance.
-    if (!converged && maxDistance > 0.0f && lowerBound > epsilon * sqrt(max(distSq, 0.0f)))
+    if (NPC_GJK_PROVEN_SEPARATION && !converged && maxDistance > 0.0f && lowerBound > epsilon * sqrt(max(distSq, 0.0f)))
         converged = true;
     if (!converged) {
         // Preserve the conservative simplex-distance upper bound for the

@@ -608,32 +608,3 @@ enum ConvexGPUUploadBuilder {
     }
 }
 
-/// Immutable convex tables for the shared Metal pair query. Pose adapters add
-/// each hull's support-centre offset before calling the query.
-package struct GPUConvexPairTables {
-    package let buffers: [Data]
-    package let largestFace: Int
-    package let usesWideEdges: Bool
-
-    package init(hulls source: [(vertices: [F3], faces: ConvexFaceLoops)], hullOfShape: [Int?]) throws {
-        var scene = PhysicsScene(name: "convex query tables")
-        let owner = scene.addBody(size: F3(repeating: 1), density: 0, friction: 0, position: .zero, collisionEnabled: false)
-        scene.colliders = source.map { hull in
-            var collider = SceneCollider(body: owner, size: F3(repeating: 1), friction: 0, convexHullVertices: hull.vertices)
-            collider.convexFaceLoops = hull.faces
-            return collider
-        }
-        let table = try ConvexGPUUploadBuilder.makeConvexGPUUpload(scene: scene)
-        let centres = hullOfShape.map { id -> SIMD4<Float> in
-            guard let id else { return .zero }
-            return SIMD4(table.colliderLocalPositions[id], table.colliderRadii[id])
-        }
-        let ranges = hullOfShape.map { $0.map { table.colliderRanges[$0] } ?? .zero }
-        let assets = hullOfShape.map { $0.map { table.colliderAssetIDs[$0] } ?? UInt32.max }
-        func bytes<T>(_ values: [T]) -> Data { values.withUnsafeBytes { Data($0) } }
-        buffers = [bytes(centres), bytes(ranges), bytes(table.vertices), bytes(assets), bytes(table.hulls),
-                   bytes(table.faces), bytes(table.faceVertexIndices), bytes(table.edges)]
-        largestFace = ConvexHullGPU.clipWorkspaceVertices(largestSourceFace: table.largestFaceVertexCount)
-        usesWideEdges = table.needsWideEdgeIndices
-    }
-}
