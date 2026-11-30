@@ -2,7 +2,6 @@ import Foundation
 import simd
 import SteelAssets
 import SteelCore
-import SteelDemos
 import SteelMetal
 import SteelScene
 import XCTest
@@ -112,7 +111,7 @@ final class URDFImporterTests: XCTestCase {
         }
         XCTAssertEqual(asset.scene.joints[0].kind, .free)
         let c = try SceneCompiler.compile(asset.scene, options: SceneCompileOptions(lenient: true))
-        let out = try CompiledSceneRunner(compiled: c, backend: .cpu).run(frames: 120)
+        let out = try c.run(frames: 120, on: .cpu)
         XCTAssertTrue(out.finite)
         XCTAssertEqual(out.state.q[2], 0, accuracy: 0.02)  // the base box rests on the ground
     }

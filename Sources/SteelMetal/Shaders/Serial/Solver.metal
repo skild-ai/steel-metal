@@ -114,7 +114,6 @@ inline bool steel_curvature_row(int type) {
     return type == ROW_CONTACT || type == ROW_FRICTION || type == ROW_JOINT_LIMIT || type == ROW_PATCH_MOMENT
            || type == ROW_PATCH_TIPPING || steel_closure_row(type);
 }
-constant constexpr uint CONTACT_HARD_TARGET = 1u << 0;
 constant constexpr uint CONTACT_INVALID_HISTORY = 1u << 1;
 constant constexpr uint CONTACT_TIMED_TARGET = 1u << 2;
 constant constexpr uint CONTACT_STARTED_SLIDING = 1u << 3;
@@ -1595,9 +1594,17 @@ struct SurfaceRotation {
     float4 angular;
 };
 inline float3 surface_velocity(SurfaceRotation motion, float3 point) {
+#if STEEL_CONTACT_FD
+    if (motion.origin.w != 0)
+        return motion.origin.xyz;
+#endif
     return cross(motion.angular.xyz, point - motion.origin.xyz);
 }
 inline float3 surface_advance(SurfaceRotation motion, float3 point, float dt) {
+#if STEEL_CONTACT_FD
+    if (motion.origin.w != 0)
+        return point + dt * motion.origin.xyz;
+#endif
     float speed = length(motion.angular.xyz);
     if (speed == 0)
         return point;
@@ -1632,22 +1639,37 @@ struct StagedPair {
 #endif
 };
 
-struct FrictionAnchorRecord {
-    float4 anchorA;  // xyz: anchor on body a (local); w: combined mu
-    float4 anchorB;  // xyz: anchor on body b (local)
-    float4 surfaceA; // support witnesses of the anchor's contact (local)
-    float4 surfaceB;
-    float4 normal;       // frame normal, body-a local
-    float4 displacement; // carried tangential displacement, body-a local
-    int4 meta;           // valid, owner (region seed position), first friction row, unused
+#if STEEL_CONTACT_FD
+struct FDInput {
+    float4 translation;
+    float4 velocity;
 };
-struct FrictionPatchPair {
-    XForm poseA; // frame bodies' poses at the build (Newton previous_q)
-    XForm poseB;
-    uint4 meta;   // build step, world, canonical flip, number of supporting witnesses
-    float4 extra; // body radius, frozen witness mask and its step (the last two are uint bit patterns)
-    FrictionAnchorRecord records[SLOTS_PER_PAIR];
-};
+kernel void steel_fd_broadcast(constant uint3& dims [[buffer(0)]],
+                               device uint* data [[buffer(1)]],
+                               uint i [[thread_position_in_grid]]) {
+    if (i < (dims.y - dims.x) * dims.z)
+        data[dims.x * dims.z + i] = data[i % (dims.x * dims.z)];
+}
+kernel void steel_fd_publish(constant uint& worlds [[buffer(0)]],
+                             device const int* body [[buffer(1)]],
+                             device const FDInput* inputs [[buffer(2)]],
+                             device const int* targets [[buffer(3)]],
+                             device float4* positions [[buffer(4)]],
+                             device float4* speeds [[buffer(5)]],
+                             uint w [[thread_position_in_grid]]) {
+    if (w >= worlds || body[w] < 0)
+        return;
+    int t = targets[body[w]];
+    if (t < 0)
+        return;
+    positions[t].xyz += inputs[w].translation.xyz;
+    speeds[t].xyz += inputs[w].velocity.xyz;
+}
+#endif
+
+using FrictionAnchorRecord = steel_patch::FrictionAnchorRecord;
+using FrictionPatchPair = steel_patch::SteelFrictionPatch<XForm>;
+static_assert(SLOTS_PER_PAIR == steel_patch::slots && WARM_ROWS_PER_PAIR == steel_patch::warmRows, "patch layout");
 
 // One owner per world builds sleep islands from the current staged contacts.
 inline uint steel_sleep_root(device uint4* state, uint art) {
@@ -1899,6 +1921,12 @@ kernel void steel_external_contacts(constant Params& P [[buffer(0)]],
                                     const device float2* shapeAngular [[buffer(16)]],
                                     constant uint2& angularLayout [[buffer(17)]],
 #endif
+#if STEEL_CONTACT_FD
+                                    const device int* probeSupports [[buffer(18)]],
+                                    const device FDInput* probeInputs [[buffer(19)]],
+                                    constant uint& probeBase [[buffer(20)]],
+                                    const device uint* stationaryProbeLinks [[buffer(21)]],
+#endif
                                     uint pair [[thread_position_in_grid]]) {
     if (pair >= P.pairCount)
         return;
@@ -1929,7 +1957,11 @@ kernel void steel_external_contacts(constant Params& P [[buffer(0)]],
 #endif
     for (int k = 0; k < count; k++) {
         int index = sourcePair * SLOTS_PER_PAIR + k;
+#if STEEL_CONTACT_FD
+        RigidContactRecordGPU input = records[index];
+#else
         const device RigidContactRecordGPU& input = records[index];
+#endif
         float3 rawNormal = input.normalFriction.xyz;
         float normalSquared = dot(rawNormal, rawNormal);
         float2 material = materials[index];
@@ -1954,6 +1986,34 @@ kernel void steel_external_contacts(constant Params& P [[buffer(0)]],
 #endif
 #if STEEL_OBSERVE
         steel_observed_features(P, observationMeta)[pair * SLOTS_PER_PAIR + k] = input.metadata;
+#endif
+#if STEEL_CONTACT_FD
+        const uint world = uint(input.metadata.z);
+        if (world >= probeBase && world < P.worldCount) {
+            const int foot = probeSupports[world];
+            const uint links = P.bodyCount / P.worldCount;
+            const bool footA = bodyA == foot && (bodyB < 0 || stationaryProbeLinks[uint(bodyB) % links]);
+            const bool footB = bodyB == foot && (bodyA < 0 || stationaryProbeLinks[uint(bodyA) % links]);
+            if (foot >= 0 && (footA || footB)) {
+                const FDInput x = probeInputs[world];
+                // Detection already translated the foot. Offset the opposite local
+                // witness so nominal reconstruction and the hard gap gate are
+                // identical for probed and ordinary worlds.
+                const int floorBody = footA ? bodyB : bodyA;
+                float3 shift = x.translation.xyz;
+                if (floorBody >= 0)
+                    shift = qrot(qconj(bodyQ[floorBody].q), shift);
+                if (footA)
+                    input.pointBThickness.xyz -= shift;
+                else
+                    input.pointAThickness.xyz -= shift;
+                device SurfaceRotation& floor = footA ? staged[pair].motionB : staged[pair].motionA;
+                // Probe terrain is stationary. Model the support's incident
+                // velocity as the opposite translation of the stationary endpoint.
+                if (any(x.velocity.xyz != 0))
+                    floor.origin = float4(-x.velocity.xyz, 1);
+            }
+        }
 #endif
         float3 normal = rawNormal * rsqrt(normalSquared);
         float3 pointA = bodyA >= 0 ? xpoint(bodyQ[bodyA], input.pointAThickness.xyz) : input.pointAThickness.xyz;

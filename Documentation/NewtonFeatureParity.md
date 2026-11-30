@@ -107,13 +107,13 @@ The reference is Newton Steel `8e248b6` on Warp CPU. CUDA-specific behavior stil
 | Driven four-bar, body position over 720 substeps | 0.0325 mm | 0.000137 mm |
 | Damped hinge, joint angle over 1,200 substeps | 5.96 × 10⁻⁸ rad | 5.96 × 10⁻⁸ rad |
 
-Four strict one-step chain checks exceed the original joint-speed tolerance of 0.00001 rad/s. Three opt-in native-preset checks also exceed their limits for reverse conveyor closure, separating impact position and sliding speed under load. [Conformance results](Conformance.md)
+Four strict one-step chain checks exceed the original joint-speed tolerance of 0.00001 rad/s. Three opt-in native-preset checks also exceed their limits for reverse conveyor closure, separating impact position and sliding speed under load. [Original comparison results][cresults]
 
 - **Manipulation.** A moving grasp held its payload for three seconds. The cup and drawer fixtures check lift and placement. The pushing-arm control checks that the box moves when the arm is driven and stays at rest when parked.
 - **Articulations and contacts.** Tests cover a 300-DOF chain, a bridge with 70 closures, a reversing conveyor and a settling 201-body pile. The ten-cube tower held for 600 steps on 30 of 40 CPU seeds and four of five serial Metal seeds.
-- **Scene import.** The stock corpus at `066488d` loaded all 46 scenes and compiled 37 in strict serial mode. The independent WebGPU packing checks cover all 46. [Import coverage](Assets.md) · [Packing checks](Colored.md)
+- **Scene import.** The stock corpus at `066488d` loaded all 46 scenes and compiled 37 in strict serial mode. [Import coverage](Assets.md)
 
-To reproduce, run the [Swift conformance tests](Conformance.md#running) and [Python tests](../python/README.md). The [functional workloads](../Conformance/functional_workloads.py) accept `--feature on` and `--feature off` for matched runs. See the [benchmark commands](Performance.md#benchmarking) for release timing.
+The [original comparison report][cresults] records the reproduction commands for those measurements. See the [Python tests](../python/README.md) and [benchmark commands](Performance.md#benchmarking) for the current suite.
 
 ## Scope and verification
 
@@ -133,9 +133,9 @@ Pinned Newton CPU checks cover frame refresh, inertia, sleep and wake, drive eff
 [passthrough]: ../Tests/SteelSceneTests/SceneDescriptionCompileTests.swift
 [masked]: ../Tests/SteelNewtonSceneTests/ColoredClosureSleepTests.swift
 [mjtests]: ../Tests/SteelAssetsTests/MJCFImporterTests.swift
-[cresults]: Conformance.md
-[fourbar]: ../Conformance/golden/driven_four_bar/golden.json
-[nexport]: ../Conformance/scene_export.py
+[cresults]: https://github.com/skild-ai/steel-metal/blob/6849a2db6fdbab7010ba07270a203ce0a7fce0c9/Documentation/Conformance.md
+[fourbar]: https://github.com/skild-ai/steel-metal/blob/6849a2db6fdbab7010ba07270a203ce0a7fce0c9/Conformance/golden/driven_four_bar/golden.json
+[nexport]: https://github.com/skild-ai/steel-metal/blob/6849a2db6fdbab7010ba07270a203ce0a7fce0c9/Conformance/scene_export.py
 [nmass]: https://github.com/skild-ai/newton/blob/8e248b653e8f5ca92eb6c2109cb8614181c9757f/newton/tests/steel/test_mass_matrix.py
 [nart]: https://github.com/skild-ai/newton/blob/8e248b653e8f5ca92eb6c2109cb8614181c9757f/newton/tests/steel/test_articulation.py
 [massreuse]: ../Tests/SteelMetalTests/SteelColoredMassIntervalTests.swift
@@ -156,7 +156,7 @@ Pinned Newton CPU checks cover frame refresh, inertia, sleep and wake, drive eff
 [nsleep]: https://github.com/skild-ai/newton/blob/8e248b653e8f5ca92eb6c2109cb8614181c9757f/newton/tests/steel/test_sleeping.py
 [ncap]: https://github.com/skild-ai/newton/blob/8e248b653e8f5ca92eb6c2109cb8614181c9757f/newton/tests/steel/test_capacity.py
 [ndet]: https://github.com/skild-ai/newton/blob/8e248b653e8f5ca92eb6c2109cb8614181c9757f/newton/tests/steel/test_determinism.py
-[fixtures]: ../Conformance/README.md
+[fixtures]: https://github.com/skild-ai/steel-metal/blob/6849a2db6fdbab7010ba07270a203ce0a7fce0c9/Conformance/README.md
 [modes]: Modes.md
 [friction]: Friction.md
 [collision]: Collision.md
@@ -200,7 +200,7 @@ Pinned Newton CPU checks cover frame refresh, inertia, sleep and wake, drive eff
 [pytests]: ../python/tests/test_solver_parity.py
 [sc]: ../Tests/SteelMetalTests/SteelSerialConstraintParityTests.swift
 [cc]: ../Tests/SteelMetalTests/SteelColoredConstraintParityTests.swift
-[replay]: ../Tests/SteelNewtonSceneTests/GoldenReplayTests.swift
+[replay]: https://github.com/skild-ai/steel-metal/blob/6849a2db6fdbab7010ba07270a203ce0a7fce0c9/Tests/SteelNewtonSceneTests/GoldenReplayTests.swift
 [resettest]: ../Tests/SteelNewtonSceneTests/ResetReplayTests.swift
 [pycollision]: ../python/tests/test_collision_pipeline.py
 [producer]: ../Tests/SteelCollisionTests/ProducerParityTests.swift

@@ -1,7 +1,6 @@
 import XCTest
 import Metal
 import SteelCore
-import SteelDemos
 @testable import SteelMetal
 import SteelCollision
 
@@ -357,7 +356,7 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
     }
 
     func testArticulatedMotionMatchesCPUWithWorldOffsetsAndSparseMapping() throws {
-        let compiled = try SteelSceneCompiler.compile(from: Demos.robotDrop(), worlds: 3, budget: .metal)
+        let compiled = try SteelSceneCompiler.compile(from: SteelPassivePendulumTests.pendulum(links: 3), worlds: 3, budget: .metal)
         let gpu = try SteelMetalSolver(model: compiled.model, contactStorage: .externalOnly)
         var state = compiled.initialState
         for i in state.qd.indices { state.qd[i] = Float(i % 11 - 5) * 0.1 }

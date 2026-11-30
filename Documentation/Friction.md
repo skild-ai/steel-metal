@@ -172,8 +172,7 @@ Other numerical differences include the following.
 
 ## Goldens
 
-The friction goldens added by this work (Conformance/README.md lists all scenes); tolerances derived
-by `Conformance/tolerance_study.py` like the others, replayed by `GoldenReplayTests`:
+The original Newton friction comparisons recorded these results.
 
 | Golden | Exercises | CPU | Metal serial |
 | --- | --- | --- | --- |
@@ -190,4 +189,4 @@ evidence is the analytic tests and the table's line references to Newton's kerne
 ## Remaining gaps
 
 - `floating_base_propagation` still leaves tolerance at its first contact under the propagation
-  response (Documentation/Conformance.md).
+  response.

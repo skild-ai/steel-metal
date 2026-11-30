@@ -1,7 +1,6 @@
 import Foundation
 import Metal
 import simd
-import SteelDemos
 import SteelNewtonScene
 import SteelMetal
 import SteelScene
@@ -86,7 +85,7 @@ final class SceneCorpusCoverageTests: XCTestCase {
         XCTAssertTrue(initial.indices.contains(tracked))
         guard initial.indices.contains(tracked) else { return }
         for steps in [1, compiled.substeps] {
-            let producer = try binding.makeGPUProducer(maxPairsPerBody: DemoContacts.producerPairsPerBody)
+            let producer = try binding.makeGPUProducer()
             let solver = try SteelResidentSolver(
                 model: compiled.model, initialState: compiled.initialState, producer: producer,
                 bodyTargets: binding.bodyTargets, worldOrigins: binding.worldOrigins,
@@ -267,11 +266,11 @@ final class SceneCorpusCoverageTests: XCTestCase {
         return row
     }
 
-    func step(_ compiled: CompiledScene, _ backend: DemoBackend) -> String {
+    func step(_ compiled: CompiledScene, _ backend: SteelBackend) -> String {
         let clock = ContinuousClock()
         let start = clock.now
         do {
-            let outcome = try CompiledSceneRunner(compiled: compiled, backend: backend).run(frames: Self.frames)
+            let outcome = try compiled.run(frames: Self.frames, on: backend)
             let seconds = (clock.now - start).components
             let wall = Double(seconds.seconds) + Double(seconds.attoseconds) * 1e-18
             guard outcome.finite else { return "non-finite at frame \(outcome.frames)" }

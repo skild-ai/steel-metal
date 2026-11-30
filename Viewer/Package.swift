@@ -20,8 +20,6 @@ let package = Package(
     products: [
         .library(name: "SteelViewer", targets: ["SteelViewer"]),
         .executable(name: "steel-viewer", targets: ["steel-viewer"]),
-        // C ABI for the Python viewer hook (python/steel_metal/viewer.py): libSteelViewerC.dylib.
-        .library(name: "SteelViewerC", type: .dynamic, targets: ["SteelViewerC"]),
     ],
     dependencies: [
         .package(name: "steel-metal", path: steelMetalPath),
@@ -29,37 +27,34 @@ let package = Package(
     ],
     targets: [
         // Drawing and the window, with no solver: visuals, the pose scene, players, camera, UI,
-        // headless capture. The Python hook links only this, next to Python's own libSteelC.
+        // headless capture.
         .target(
             name: "SteelViewerRender",
             dependencies: [
                 .product(name: "SteelCore", package: "steel-metal"),
                 .product(name: "MetalSimRenderer", package: "MetalSimRenderer"),
             ]),
-        // Simulation sessions for demos and scene folders, and what steel-viewer needs on top.
+        // Simulation sessions for imported scenes, and what steel-viewer needs on top.
         .target(
             name: "SteelViewer",
             dependencies: [
                 "SteelViewerRender",
+                .product(name: "MetalSimRenderer", package: "MetalSimRenderer"),
                 .product(name: "SteelCore", package: "steel-metal"),
                 .product(name: "SteelMetal", package: "steel-metal"),
                 .product(name: "SteelScene", package: "steel-metal"),
                 .product(name: "SteelAssets", package: "steel-metal"),
                 .product(name: "SteelControl", package: "steel-metal"),
-                .product(name: "SteelDemos", package: "steel-metal"),
+                .product(name: "SteelCollision", package: "steel-metal"),
                 .product(name: "SteelSceneIO", package: "steel-metal"),
                 .product(name: "SteelNewtonScene", package: "steel-metal"),
             ]),
         .executableTarget(name: "steel-viewer", dependencies: ["SteelViewer"]),
-        // CSteelViewer holds the public header (steel_viewer.h); SteelViewerC implements it.
-        .target(name: "CSteelViewer", path: "Sources/SteelViewerC/CSteelViewer"),
-        .target(
-            name: "SteelViewerC", dependencies: ["CSteelViewer", "SteelViewerRender"],
-            path: "Sources/SteelViewerC/Swift"),
         .testTarget(
             name: "SteelViewerTests",
             dependencies: [
                 "SteelViewer", "SteelViewerRender",
+                .product(name: "SteelMetal", package: "steel-metal"),
                 .product(name: "SteelAssets", package: "steel-metal"),
                 .product(name: "SteelScene", package: "steel-metal"),
                 .product(name: "SteelControl", package: "steel-metal"),

@@ -72,7 +72,9 @@ def test_errors_name_the_element(tmp_path):
     assert error.value.element == "robot/link[@name='a']/collision[0]/geometry/mesh"
 
     unknown = tmp_path / "unknown.urdf"
-    unknown.write_text("<robot name='x'><link name='a'/><link name='b'/>"
+    # Give both links valid volume so validation reaches the unknown joint type.
+    volume = "<collision><geometry><box size='1 1 1'/></geometry></collision>"
+    unknown.write_text(f"<robot name='x'><link name='a'>{volume}</link><link name='b'>{volume}</link>"
                        "<joint name='spin' type='screw'><parent link='a'/><child link='b'/></joint></robot>")
     with pytest.raises(sm.AssetError, match="screw") as error:
         sm.load(unknown)
@@ -171,32 +173,6 @@ def _rpy_quaternion(roll, pitch, yaw):
                               np.cos(yaw / 2), np.sin(yaw / 2))
     return (sr * cp * cy - cr * sp * sy, cr * sp * cy + sr * cp * sy, cr * cp * sy - sr * sp * cy,
             cr * cp * cy + sr * sp * sy)
-
-
-MULTI_WORLD = REPO / "Conformance" / "golden" / "multi_world"
-
-
-def test_multi_world_scene_folder_loads_one_world_to_replicate():
-    with pytest.raises(sm.InvalidArgumentError, match="world="):
-        sm.load(MULTI_WORLD)
-    with pytest.raises(sm.InvalidArgumentError, match="local world"):
-        sm.load(MULTI_WORLD, world=4)
-    import json
-    scene = json.loads((MULTI_WORLD / "scene.json").read_text())
-    owner = np.asarray(scene["worlds"]["body"])
-    authored = np.asarray(scene["bodies"]["q"], dtype=np.float32).reshape(len(owner), 7)[owner == 1]
-    with sm.Sim(sm.load(MULTI_WORLD, world=1), 3) as sim:
-        assert sim.worlds == 3
-        assert sim.links_per_world == len(authored)
-        def check():
-            for w in range(3):
-                np.testing.assert_allclose(sim.body_position.numpy()[w, :, :3], authored[:, :3], atol=1e-6)
-                np.testing.assert_allclose(sim.body_rotation.numpy()[w], authored[:, 3:], atol=1e-6)
-        check()
-        sim.step(5)
-        assert not np.allclose(sim.body_position.numpy()[0, :, :3], authored[:, :3])
-        sim.reset()
-        check()
 
 
 UNCONVERTED_EQUALITY_MJCF = """<mujoco><worldbody><body name="arm"><joint name="hinge" type="hinge"/>

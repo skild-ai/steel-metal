@@ -3,8 +3,7 @@
 `SteelControl` is the seam between the simulator and whatever decides the controls: a scripted
 trajectory, a PD set-point, and later inverse kinematics, sampling-based model-predictive control
 (MPC) or a neural policy. It is simulation-only (it depends on `SteelMetal`, `SteelScene` and
-`SteelSceneIO`, never on a renderer), so the headless runner (`steel-demo`), the viewer
-(`steel-viewer`) and tests all drive controllers the same way.
+`SteelSceneIO`, never on a renderer), so the viewer, benchmark and tests drive controllers the same way.
 
 ## The protocol
 
@@ -46,27 +45,9 @@ they hold (a trajectory, a network, a rollout simulator), which belongs in their
 observations (body poses, contact forces) would be added as fields of `ControlState`, which is
 source-compatible for every existing controller.
 
-## Built-in controllers
+## Scene playback
 
-| Controller | Does | Construction |
-| --- | --- | --- |
-| `SetPointController` | Constant PD set-points: holds the position (and velocity) targets of chosen dofs in every world. | `init(dofs:positions:velocities:)` |
-| `KeyframeController` | Keyframed joint targets, the same in every world, sampled at each control step's midpoint. `.step`, `.linear` or `.smooth` (cubic ease) between keyframes, optional looping; velocity targets follow the trajectory's slope. | `init(dofs:keyframes:interpolation:loops:)` with `JointKeyframe(time:positions:)` |
-| `BakedTargetPlayback` | Plays a scene folder's baked targets (`SceneTargets`) exactly as Documentation/SceneFormat.md specifies: 60 Hz rows, linear interpolation at `midpoint * 60 - 0.5`, or the floor row when held. Run it with a control period of one substep to match sim.js. sim.js's integral correction is not reproduced (it is a quirk of the port, not Newton). | `init(targets:dofs:)`, or `init(scene:compiled:)` which maps column `k` to the k-th dof of the simulated articulations |
-| `ClosureController` | Any control law as a closure, with an optional `prepare` closure. | `init(prepare:control:)` |
-
-## Demos
-
-`DemoCatalogEntry.makeDefaultController(scene:compiled:)` gives the demos that are meant to be
-actuated their controller; passive demos return nil. `steel-demo run` and `steel-viewer demo` run it
-once per frame (`--no-controller` turns it off).
-
-- avbd-metal scripted only one demo from its app (`meshgrasp`, through `MeshGraspShowcase.commands(at:)`),
-  and it was not ported (convex-hull payloads). No ported demo lost a script.
-- `actuatorload`: a `SetPointController` holding the authored servo targets. It reproduces the
-  authored run bit for bit (tested) while making the actuation replaceable.
-- `armsweep` (new in steel-metal): a three-joint servo arm whose `KeyframeController` sweeps it
-  through a row of block towers. Without the controller the arm holds still (tested).
+The viewer implements the controller protocol for baked targets and scene controls.
 
 ## What planners need from the simulator
 

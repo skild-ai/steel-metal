@@ -93,11 +93,26 @@ public func steelSimCreate(
     _ model: OpaquePointer?, _ desc: UnsafePointer<steel_sim_desc>?,
     _ out: UnsafeMutablePointer<OpaquePointer?>?
 ) -> steel_status {
+    createSim(model, desc, out, contactProbeKernels: false)
+}
+
+@_cdecl("steel_fd_sim_create")
+public func steelFDCreate(
+    _ model: OpaquePointer?, _ desc: UnsafePointer<steel_sim_desc>?,
+    _ out: UnsafeMutablePointer<OpaquePointer?>?
+) -> steel_status {
+    createSim(model, desc, out, contactProbeKernels: true)
+}
+
+private func createSim(
+    _ model: OpaquePointer?, _ desc: UnsafePointer<steel_sim_desc>?,
+    _ out: UnsafeMutablePointer<OpaquePointer?>?, contactProbeKernels: Bool
+) -> steel_status {
     steelCall {
         let builder = try unbox(model, SteelModelBuilder.self)
         guard let desc, let out else { throw SteelCError.invalid("desc or out is null") }
         out.pointee = nil
-        out.pointee = box(try SteelSimulation(builder: builder, desc: desc.pointee))
+        out.pointee = box(try SteelSimulation(builder: builder, desc: desc.pointee, contactProbeKernels: contactProbeKernels))
     }
 }
 
@@ -269,6 +284,7 @@ public func steelSimRestore(
         let held = try unbox(snapshot, SteelSnapshot.self)
         let selected = worlds == nil ? nil : try simulation.indices(worlds, count)
         try simulation.resident.restore(held.snapshot, worlds: selected)
+        simulation.invalidateAnchors(in: selected ?? Array(0..<simulation.worlds))
     }
 }
 
@@ -513,6 +529,13 @@ public func steelModelGetLinkInfo(
         let builder = try unbox(model, SteelModelBuilder.self)
         guard let out else { throw SteelCError.invalid("out is null") }
         out.pointee = try builder.linkInfo(Int(link))
+    }
+}
+
+@_cdecl("steel_sim_set_contact_refresh_substeps")
+public func steelSimSetContactRefreshSubsteps(_ sim: OpaquePointer?, _ substeps: UInt32) -> steel_status {
+    steelCall {
+        try unbox(sim, SteelSimulation.self).setContactRefreshSubsteps(Int(substeps))
     }
 }
 

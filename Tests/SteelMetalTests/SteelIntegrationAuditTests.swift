@@ -1,7 +1,6 @@
 import XCTest
 import simd
 import SteelCore
-import SteelDemos
 @testable import SteelMetal
 
 /// Contact-free diagnostics. Failed rates are recorded, never made to pass
@@ -79,8 +78,8 @@ final class SteelIntegrationAuditTests: XCTestCase {
 
     /// Preserve all authored chain bodies, inertias, anchors and armatures.
     /// Other building bodies cannot affect this experiment with contacts off.
-    func wreckingChain() throws -> SteelCompiledScene {
-        let source = Demos.wreckingball()
+    func isolatedChain() throws -> SteelCompiledScene {
+        let source = SteelCompilerJointSemanticsTests.anchoredChain()
         var remaining = Set(source.bodies.indices.filter { source.bodies[$0].isDynamic })
         let edges = source.joints.filter { SteelSceneCompiler.isConstraining($0) }
         var largest: [Int] = []
@@ -99,7 +98,7 @@ final class SteelIntegrationAuditTests: XCTestCase {
             if component.count > largest.count { largest = component.sorted() }
         }
         let map = Dictionary(uniqueKeysWithValues: largest.enumerated().map { ($0.element, $0.offset) })
-        var scene = PhysicsScene(name: "wreckingball-contact-free-chain")
+        var scene = PhysicsScene(name: "contact-free chain")
         scene.settings = source.settings
         scene.bodies = largest.map { source.bodies[$0] }
         scene.colliders = source.colliders.compactMap { collider in
@@ -135,9 +134,9 @@ final class SteelIntegrationAuditTests: XCTestCase {
         return result
     }
 
-    func testExtractedWreckingChainRetainsItsStaticAnchor() throws {
-        let extracted = try wreckingChain()
-        let source = Demos.wreckingball()
+    func testExtractedChainRetainsItsStaticAnchor() throws {
+        let extracted = try isolatedChain()
+        let source = SteelCompilerJointSemanticsTests.anchoredChain()
         let fullModel = try SteelSceneCompiler.model(
             from: source, worlds: 1,
             gravity: F3(0, 0, source.settings.gravity), budget: .cpu)
@@ -168,104 +167,5 @@ final class SteelIntegrationAuditTests: XCTestCase {
         for (local, global) in reference.velocities.enumerated() {
             XCTAssertEqual(full.vHat[global], chain.vHat[local], accuracy: 1e-5)
         }
-    }
-
-    func testExportContactFreeTimestepAudit() throws {
-        guard let output = ProcessInfo.processInfo.environment["STEEL_INTEGRATION_AUDIT_OUTPUT"] else {
-            throw XCTSkip("Set STEEL_INTEGRATION_AUDIT_OUTPUT for the timestep study")
-        }
-        try skipUnlessPerformanceReady()
-        let wreck = try wreckingChain()
-        let deep = SteelModel(
-            articulations: [SteelSpinEdgeTests.ballChain(links: 12)],
-            worlds: 1, gravity: .zero)
-        var spinning = SteelState(model: deep)
-        spinning.qd[0] = 12
-        for j in 1..<12 { spinning.qd[3 * j + j % 2] = 0.24 }
-        var records: [[String: Any]] = []
-        for (name, authored, initial, duration) in [
-            ("wreckingball-chain", wreck.model, wreck.initialState, 10),
-            ("deep-spin-12", deep, spinning, 1),
-        ] {
-            var model = authored
-            model.groundEnabled = false
-            model.authoredLinearDamping = 0
-            model.authoredAngularDamping = 0
-            model.targetKe = model.targetKe.map { _ in 0 }
-            model.targetKd = model.targetKd.map { _ in 0 }
-            XCTAssertTrue(model.velocityLimit.allSatisfy { !$0.isFinite })
-            for rate in [60, 240, 480, 960, 1920, 3840] {
-                var options = SteelOptions()
-                options.iterations = 0
-                options.velocityIterations = 0
-                options.angularDamping = 0
-                let cpu = SteelCPUSolver(
-                    model: model, options: options,
-                    capacity: SteelCapacity(maxRowsPerWorld: 8), contactStorage: .externalOnly)
-                var state = initial
-                state.appliedTau = state.appliedTau.map { _ in 0 }
-                let first = measure(cpu, state)
-                var last = first
-                var minimum = first.energy, maximum = first.energy
-                var failure: String?, completed = 0
-                var peakSpeed: Float = 0
-                let start = Date()
-                let dt = Float(1) / Float(rate)
-                for step in 0..<(duration * rate) {
-                    do { try cpu.step(&state, contacts: RigidContactStream(capacity: 0), dt: dt) } catch {
-                        failure = String(describing: error)
-                        break
-                    }
-                    guard state.q.allSatisfy(\.isFinite), state.qd.allSatisfy(\.isFinite) else {
-                        failure = "nonfinite state"
-                        break
-                    }
-                    let value = measure(cpu, state)
-                    guard value.energy.isFinite else {
-                        failure = "nonfinite measured energy"
-                        break
-                    }
-                    completed = step + 1
-                    last = value
-                    minimum = min(minimum, value.energy)
-                    maximum = max(maximum, value.energy)
-                    peakSpeed = max(peakSpeed, state.qd.map(abs).max() ?? 0)
-                    if value.energy > 1000 * max(first.kinetic + abs(first.potential), 1) {
-                        failure = "energy divergence (>1000x initial energy scale); experiment stopped without clipping"
-                        break
-                    }
-                }
-                let scale = max(first.kinetic + abs(first.potential), 1)
-                records.append([
-                    "fixture": name, "rate": rate, "dt": dt,
-                    "duration": duration, "completedSteps": completed, "failed": failure != nil,
-                    "failure": failure ?? "", "seconds": Date().timeIntervalSince(start),
-                    "bodyCount": model.bodyCount, "dofCount": model.dofCount,
-                    "armature": model.armature, "externalNonconservativeWork": 0,
-                    "initialKinetic": first.kinetic, "initialPotential": first.potential,
-                    "finalEnergy": last.energy, "minimumEnergy": minimum, "maximumEnergy": maximum,
-                    "relativeEnergyChange": (last.energy - first.energy) / scale,
-                    "peakGeneralizedSpeed": peakSpeed,
-                    "initialBodyMomentum": [first.momentum.x, first.momentum.y, first.momentum.z],
-                    "finalBodyMomentum": [last.momentum.x, last.momentum.y, last.momentum.z],
-                    "initialBodyAngularMomentum": [
-                        first.angularMomentum.x, first.angularMomentum.y, first.angularMomentum.z,
-                    ],
-                    "finalBodyAngularMomentum": [
-                        last.angularMomentum.x, last.angularMomentum.y, last.angularMomentum.z,
-                    ],
-                    "momentumConserved": false,
-                    "momentumNote": "anchored; support reaction and rotor momentum are not measured",
-                    "finalBodyPositions": last.positions, "finalBodyRotations": last.rotations,
-                ])
-                print(
-                    "integration audit \(name) 1/\(rate): \(completed) steps, dE/scale=\((last.energy-first.energy)/scale), failure=\(failure ?? "none")"
-                )
-            }
-        }
-        try JSONSerialization.data(
-            withJSONObject: ["schema": 1, "records": records],
-            options: [.prettyPrinted, .sortedKeys]
-        ).write(to: URL(fileURLWithPath: output))
     }
 }

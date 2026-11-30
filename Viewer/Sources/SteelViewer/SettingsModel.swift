@@ -1,6 +1,5 @@
 import Combine
 import Foundation
-import SteelDemos
 import SteelMetal
 import SteelViewerRender
 

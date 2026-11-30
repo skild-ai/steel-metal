@@ -2,7 +2,6 @@ import Metal
 import simd
 import SteelControl
 import SteelCore
-import SteelDemos
 import SteelMetal
 import SteelViewerRender
 
@@ -49,7 +48,7 @@ public final class SimulationSession {
     /// The session's own copy of the body poses, for `bodyPoses()`.
     private let poseCopy: SteelPoseTarget
 
-    public init(content: SimulationContent, backend: DemoBackend) throws {
+    public init(content: SimulationContent, backend: SteelBackend) throws {
         self.content = content
         layout = content.layout
         state = content.initialState
@@ -86,6 +85,7 @@ public final class SimulationSession {
     public var controller: Controller? { content.controller }
     /// Seconds per solver substep under the current settings.
     public var solverDt: Float { content.frameDt / Float(settings.substeps) }
+    public var reducedPointPositions: SteelReducedPointBuffer? { solver.reducedPointPositions }
 
     /// Advances `frames` frames. Throws `ViewerError.simulation` on a solver error; the session then
     /// refuses to step until `reset()`.
@@ -240,16 +240,15 @@ public final class SimulationSession {
             } catch {
                 throw stop("frame \(frame): \(error)")
             }
-            try FrameProfile.measure(.step) { try advance(substeps: count, dt: solverDt) }
+            try advance(substeps: count, dt: solverDt)
             if let gpu = solver.lastGPUTime { gpuSeconds = (gpuSeconds ?? 0) + gpu }
             done += count
             // The state comes back to the host after every advance: the controller and the spring
             // read it, and row-capacity regrowth restarts from it. It is a copy of q and qd from
             // shared memory (measured at 0.01 ms per frame).
-            FrameProfile.measure(.download) { solver.download(into: &state) }
+            solver.download(into: &state)
         }
         frame += 1
-        FrameProfile.shared?.simulated(seconds: Double(content.frameDt))
         let wall = clock.now - start
         statistics.record(
             wallSeconds: Double(wall.components.seconds) + Double(wall.components.attoseconds) * 1e-18,
@@ -286,10 +285,10 @@ public final class SimulationSession {
                 try solver.advance(frames: 1, substeps: substeps, dt: dt)
                 return
             } catch {
-                guard let demanded = DemoSolver.rowOverflowDemand(error) else {
+                guard let demanded = SteelCapacity.rowOverflowDemand(error) else {
                     throw stop("frame \(frame): \(error)")
                 }
-                capacity = DemoSetup.grown(capacity, demanded: demanded)
+                capacity = capacity.grown(toFit: demanded)
                 solver = try content.makeSolver(settings: settings, state: state, capacity: capacity)
                 statistics.rowCapacityRegrowths += 1
             }

@@ -30,7 +30,7 @@ final class GPUTraceCapture {
     func frameWillDraw() -> Bool {
         switch state {
         case .waiting:
-            guard FrameProfile.seconds(.now - start) >= delay else { return false }
+            guard (ContinuousClock.now - start) / .seconds(1) >= delay else { return false }
             let manager = MTLCaptureManager.shared()
             guard manager.supportsDestination(.gpuTraceDocument) else {
                 failure = "this process cannot write GPU trace documents; run it with METAL_CAPTURE_ENABLED=1"

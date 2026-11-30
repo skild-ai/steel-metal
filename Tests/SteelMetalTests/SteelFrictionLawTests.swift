@@ -2,7 +2,6 @@ import XCTest
 import simd
 import SteelCore
 @testable import SteelMetal
-import SteelDemos
 import SteelCollision
 import Darwin
 
@@ -679,7 +678,17 @@ final class SteelFrictionLawTests: XCTestCase {
     }
 
     func testNativeInclineDistinguishesRestFromIncomingSlip() throws {
-        let scene = Demos.stickSlip()
+        var scene = PhysicsScene(name: "static and kinetic incline")
+        scene.settings.rigidLinearDamping = 0
+        scene.settings.rigidAngularDamping = 0
+        let rotation = Quat(angle: atan(Float(0.5)), axis: F3(0, 1, 0)), origin = F3(0, 0, 3)
+        _ = scene.addBody(size: F3(12, 4, 0.2), density: 0, friction: 0.75, dynamicFriction: 0.25,
+                          position: origin, rotation: rotation)
+        for (i, speed) in [Float(0), 0.002, 0.15].enumerated() {
+            _ = scene.addBody(size: F3(0.3, 0.2, 0.05), density: 100, friction: 0.75, dynamicFriction: 0.25,
+                              position: origin + rotation.act(F3(-3, Float(i) - 1, 0.125 - 0.000005)),
+                              rotation: rotation, velocity: rotation.act(F3(speed, 0, 0)))
+        }
         let compiled = try SteelSceneCompiler.compile(
             from: scene,
             gravity: F3(0, 0, scene.settings.gravity), budget: .cpu)
@@ -711,7 +720,7 @@ final class SteelFrictionLawTests: XCTestCase {
                     for pad in 0..<3 {
                         XCTAssertTrue(
                             contacts.records.prefix(contacts.count).contains {
-                                $0.shapeA == pad + 2 || $0.shapeB == pad + 2
+                                $0.shapeA == pad + 1 || $0.shapeB == pad + 1
                             }, "fixture needs initial support for pad \(pad)")
                     }
                 }
@@ -726,7 +735,7 @@ final class SteelFrictionLawTests: XCTestCase {
                 state,
                 sceneBodyOfSteelBody: compiled.bodyMap.sceneBodyOfSteelBody)
             for pad in 0..<3 {
-                let body = pad + 2
+                let body = pad + 1
                 let pose = try XCTUnwrap(poses.records.first { $0.body == body })
                 let initialSpeed = dot(scene.bodies[body].velocity, down)
                 let expectedSpeed = pad == 0 ? 0 : initialSpeed + acceleration

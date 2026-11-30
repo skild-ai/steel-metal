@@ -1,5 +1,7 @@
 import Foundation
 import Metal
+import SteelCollision
+import SteelCore
 
 /// Where a solver writes body poses for a consumer such as a renderer: two shared-storage buffers
 /// of `float4` values, world-major, `posesPerWorld` entries per world of which the first
@@ -58,6 +60,8 @@ public protocol SteelSolving: AnyObject {
     func upload(_ state: SteelState) throws
     /// Writes every body's pose after the last `advance` into `target`.
     func publishPoses(into target: SteelPoseTarget) throws
+    /// Resident reduced material positions, when the scene contains deformables.
+    var reducedPointPositions: SteelReducedPointBuffer? { get }
 
     /// Takes a pull, or nil to let go, and says whether the solver applies it itself. When it
     /// does not, the driver applies the pull as joint forces through `uploadControls`.
@@ -77,3 +81,347 @@ public protocol SteelSolving: AnyObject {
     /// Where contacts come from, in words.
     var contactPath: String { get }
 }
+
+extension SteelSolving {
+    public var reducedPointPositions: SteelReducedPointBuffer? { nil }
+}
+
+/// Backend used to run a loaded scene.
+public enum SteelBackend: String, Hashable, Sendable, CaseIterable, CustomStringConvertible {
+    /// `SteelCPUSolver`, the inspectable reference implementation.
+    case cpu
+    /// `SteelMetalSolver` (or the resident loop with a contact producer).
+    case metal
+
+    public var description: String { rawValue }
+
+    /// Accepts `cpu` and `metal`, in any case.
+    public init?(name: String) {
+        self.init(rawValue: name.lowercased())
+    }
+
+    /// Builds the solver and uploads `state`, with cleared solver history.
+    /// Throws `SteelMetalModelError` when the model exceeds a Metal kernel limit for the requested
+    /// schedule, and other errors for Metal setup failures or an invalid state.
+    ///
+    /// - Parameters:
+    ///   - contacts: when given, the scene collides by SteelCollision's colliders
+    ///     in the binding: the serial solvers take their contacts from its producer
+    ///     instead of the built-in narrow phase, and the colored step collides those colliders
+    ///     itself.
+    ///   - articulatedContactResponse: Newton's `articulated_contact_response` for the serial
+    ///     solvers (default `.immediate`); `.propagation` throws `SteelConfigurationError` for
+    ///     models it does not support.
+    ///   - frameDuration, substeps: the frame the colored step is packed for; every `advance` may
+    ///     ask for another.
+    public func makeSolver(
+        model: SteelModel, state: SteelState, options: SteelOptions, capacity: SteelCapacity,
+        mode: SteelSolveMode = .serial, contacts: RigidContactBinding? = nil,
+        articulatedContactResponse: SteelArticulatedContactResponse = .immediate,
+        frameDuration: Float = 1.0 / 60, substeps: Int = 4, name: String = "scene",
+        reducedBodies: [SteelReducedBody] = []
+    ) throws -> any SteelSolving {
+        if !reducedBodies.isEmpty {
+            guard mode == .serial, self == .metal else {
+                throw SteelConfigurationError.unsupported("reduced bodies require the resident serial Metal solver")
+            }
+            return try ResidentStepper(
+                model: model, state: state, options: options, capacity: capacity, contacts: contacts,
+                response: articulatedContactResponse, reducedBodies: reducedBodies)
+        }
+        switch mode {
+        case .colored:
+            guard self == .metal, let device = MTLCreateSystemDefaultDevice() else {
+                throw SteelConfigurationError.unsupported("the colored step runs on Metal, not on the \(self) backend")
+            }
+            let input = try ColoredSceneInput(
+                name: name, model: model, state: state, options: options, frameDuration: Double(frameDuration),
+                substeps: substeps, colliders: contacts.map { ($0.scene, $0.bodyTargets) })
+            let colored = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device)
+            colored.time = state.time
+            try colored.uploadControls(state)
+            return colored
+        case .serial:
+            if self == .metal, let contacts {
+                return try ResidentStepper(
+                    model: model, state: state, options: options, capacity: capacity, contacts: contacts,
+                    response: articulatedContactResponse)
+            }
+            switch self {
+            case .cpu:
+                let feed = try contacts.map {
+                    try CPUContactFeed($0, model: model, options: options, capacity: capacity)
+                }
+                return try CPUStepper(
+                    model: model, state: state, options: options, capacity: capacity, contacts: feed,
+                    response: articulatedContactResponse)
+            case .metal:
+                return try MetalStepper(
+                    model: model, state: state, options: options, capacity: capacity,
+                    response: articulatedContactResponse)
+            }
+        }
+    }
+}
+
+/// `SteelCPUSolver`, with the state it steps and, when contacts come from SteelCollision's
+/// producer, the feed that hands them over before every step.
+private final class CPUStepper: SteelSolving {
+    private let solver: SteelCPUSolver
+    private let model: SteelModel
+    private var state: SteelState
+    private let contacts: CPUContactFeed?
+    private(set) var peakRowDemand = 0
+
+    init(
+        model: SteelModel, state: SteelState, options: SteelOptions, capacity: SteelCapacity,
+        contacts: CPUContactFeed?,
+        response: SteelArticulatedContactResponse
+    ) throws {
+        solver = try SteelCPUSolver(
+            model: model, options: options,
+            configuration: SteelSolverConfiguration(articulatedContactResponse: response), capacity: capacity)
+        self.model = model
+        self.state = state
+        self.contacts = contacts
+    }
+
+    var worldCount: Int { model.worldCount }
+    var bodiesPerWorld: Int { model.bodyCount / max(model.worldCount, 1) }
+
+    func advance(frames: Int, substeps: Int, dt: Float) throws {
+        peakRowDemand = 0
+        for _ in 0..<frames * substeps {
+            if let contacts {
+                try solver.step(&state, contacts: try contacts.hostContacts(state), dt: dt)
+            } else {
+                try solver.stepChecked(&state, dt: dt)
+            }
+            peakRowDemand = max(peakRowDemand, solver.rowCapacityUsage.map(\.demanded).max() ?? 0)
+        }
+    }
+
+    func download(into target: inout SteelState) {
+        target.time = state.time
+        target.q = state.q
+        target.qd = state.qd
+    }
+
+    func uploadControls(_ controls: SteelState) {
+        state.targetPos = controls.targetPos
+        state.targetVel = controls.targetVel
+        state.appliedTau = controls.appliedTau
+        state.bodyWrenches = controls.bodyWrenches
+    }
+
+    func upload(_ replacement: SteelState) {
+        solver.resetHistory()
+        state = replacement
+    }
+
+    func publishPoses(into target: SteelPoseTarget) {
+        let poses = solver.worldPoses(state)
+        let positions = target.positions.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        let rotations = target.rotations.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        for world in 0..<worldCount {
+            for body in 0..<bodiesPerWorld {
+                let pose = poses[world * bodiesPerWorld + body]
+                positions[world * target.posesPerWorld + body] = SIMD4(pose.position, 0)
+                rotations[world * target.posesPerWorld + body] = pose.rotation.vector
+            }
+        }
+    }
+
+    func setPull(_ pull: SteelPull?) -> Bool { false }
+    /// Gravity is part of the model.
+    func setGravity(_ gravity: SIMD3<Float>) -> Bool { false }
+    func setOptions(_ options: SteelOptions) -> Bool {
+        solver.options = options
+        return true
+    }
+
+    var lastGPUTime: Double? { nil }
+    var brokenClosureCount: Int { solver.brokenClosureCount }
+    var contactPath: String {
+        contacts == nil ? "built-in contacts" : "producer contacts fed from the host every substep"
+    }
+}
+
+/// Adapts the serial Metal solver and its shared pose buffers.
+private final class MetalStepper: SteelSolving {
+    private let solver: SteelMetalSolver
+    private let model: SteelModel
+    /// Publishes the solver's body poses on the GPU, created on first use.
+    private var posePublisher: (publisher: SteelBodyPosePublisher, positions: MTLBuffer, rotations: MTLBuffer)?
+    private(set) var peakRowDemand = 0
+
+    init(
+        model: SteelModel, state: SteelState, options: SteelOptions, capacity: SteelCapacity,
+        response: SteelArticulatedContactResponse
+    ) throws {
+        solver = try SteelMetalSolver(
+            model: model, options: options, capacity: capacity, articulatedContactResponse: response)
+        try solver.uploadChecked(state, resetSolverHistory: true)
+        self.model = model
+    }
+
+    var worldCount: Int { model.worldCount }
+    var bodiesPerWorld: Int { model.bodyCount / max(model.worldCount, 1) }
+
+    func advance(frames: Int, substeps: Int, dt: Float) throws {
+        try solver.run(steps: frames * substeps, dt: dt)
+        peakRowDemand = solver.rowCapacityUsage.map(\.demanded).max() ?? 0
+    }
+
+    func download(into state: inout SteelState) { solver.download(into: &state) }
+    func uploadControls(_ state: SteelState) { solver.uploadControls(state) }
+    func upload(_ state: SteelState) throws { try solver.uploadChecked(state, resetSolverHistory: true) }
+
+    func publishPoses(into target: SteelPoseTarget) throws {
+        if posePublisher == nil {
+            let bytes = max(model.bodyCount * 16, 16)
+            guard let device = MTLCreateSystemDefaultDevice(),
+                let positions = device.makeBuffer(length: bytes, options: .storageModeShared),
+                let rotations = device.makeBuffer(length: bytes, options: .storageModeShared)
+            else {
+                throw SteelMetalRunError.scratchAllocationFailed(name: "published body poses", bytes: bytes)
+            }
+            posePublisher = (
+                try SteelBodyPosePublisher(solver: solver, positions: positions, rotations: rotations), positions,
+                rotations
+            )
+        }
+        try posePublisher!.publisher.publish()
+        target.copy(
+            positions: posePublisher!.positions, rotations: posePublisher!.rotations, worlds: worldCount,
+            bodies: bodiesPerWorld)
+    }
+
+    func setPull(_ pull: SteelPull?) -> Bool { false }
+    /// Gravity is part of the model.
+    func setGravity(_ gravity: SIMD3<Float>) -> Bool { false }
+    func setOptions(_ options: SteelOptions) -> Bool {
+        solver.options = options
+        return true
+    }
+
+    var lastGPUTime: Double? { solver.lastGPUTime }
+    var brokenClosureCount: Int { solver.brokenClosureCount }
+    var contactPath: String { "built-in contacts" }
+}
+
+/// `SteelResidentSolver`: Metal with SteelCollision's producer inside its loop, so no state comes
+/// back to the host between steps.
+private final class ResidentStepper: SteelSolving {
+    private let solver: SteelResidentSolver
+    private let model: SteelModel
+    /// The resident state has no time of its own.
+    private var time: Double
+    private(set) var peakRowDemand = 0
+
+    init(
+        model: SteelModel, state: SteelState, options: SteelOptions, capacity: SteelCapacity, contacts: RigidContactBinding?,
+        response: SteelArticulatedContactResponse, reducedBodies: [SteelReducedBody] = []
+    ) throws {
+        if let contacts {
+            solver = try SteelResidentSolver(
+                model: model, initialState: state, producer: try contacts.makeGPUProducer(),
+                bodyTargets: contacts.bodyTargets, worldOrigins: contacts.worldOrigins, options: options,
+                capacity: capacity, articulatedContactResponse: response, reducedBodies: reducedBodies)
+        } else {
+            solver = try SteelResidentSolver(
+                model: model, initialState: state, options: options, capacity: capacity,
+                configuration: SteelSolverConfiguration(articulatedContactResponse: response),
+                reducedBodies: reducedBodies)
+        }
+        self.model = model
+        time = state.time
+    }
+
+    var worldCount: Int { model.worldCount }
+    var bodiesPerWorld: Int { model.bodyCount / max(model.worldCount, 1) }
+
+    func advance(frames: Int, substeps: Int, dt: Float) throws {
+        peakRowDemand = 0
+        defer { peakRowDemand = solver.lastRunRowDemand.max() ?? 0 }
+        try solver.run(steps: frames * substeps, dt: dt)
+        time += Double(frames * substeps) * Double(dt)
+    }
+
+    func download(into state: inout SteelState) {
+        // Every run is blocking, so the shared state buffers are complete.
+        let buffers = solver.state
+        state.q = Array(
+            UnsafeBufferPointer(
+                start: buffers.coordinates.contents().assumingMemoryBound(to: Float.self), count: model.coordCount))
+        state.qd = Array(
+            UnsafeBufferPointer(
+                start: buffers.velocities.contents().assumingMemoryBound(to: Float.self), count: model.dofCount))
+        state.time = time
+    }
+
+    func uploadControls(_ state: SteelState) throws {
+        try solver.uploadControls(state)
+    }
+
+    func upload(_ state: SteelState) throws {
+        try solver.upload(state)
+        time = state.time
+    }
+
+    func publishPoses(into target: SteelPoseTarget) {
+        let state = solver.state
+        target.copy(
+            positions: state.bodyPositions, rotations: state.bodyRotations, worlds: worldCount, bodies: bodiesPerWorld)
+    }
+
+    func setPull(_ pull: SteelPull?) -> Bool { false }
+    var reducedPointPositions: SteelReducedPointBuffer? { solver.reducedPointPositions }
+    /// Gravity is part of the model.
+    func setGravity(_ gravity: SIMD3<Float>) -> Bool { false }
+    /// The resident loop fixes its options when it is created.
+    func setOptions(_ options: SteelOptions) -> Bool { false }
+
+    var lastGPUTime: Double? { solver.lastGPUTime }
+    var brokenClosureCount: Int { solver.brokenClosureCount }
+    var contactPath: String {
+        solver.usesExternalContacts ? "producer contacts in the resident loop" : "built-in contacts in the resident loop"
+    }
+}
+
+private extension SteelPoseTarget {
+    /// Copies world-major `float4` poses with `bodies` per world into this target's layout.
+    func copy(positions: MTLBuffer, rotations: MTLBuffer, worlds: Int, bodies: Int) {
+        let bytes = bodies * 16
+        for world in 0..<worlds {
+            let source = world * bodies * 16, destination = world * posesPerWorld * 16
+            (self.positions.contents() + destination).copyMemory(from: positions.contents() + source, byteCount: bytes)
+            (self.rotations.contents() + destination).copyMemory(from: rotations.contents() + source, byteCount: bytes)
+        }
+    }
+}
+
+/// Supplies fresh producer contacts from the current host state.
+private final class CPUContactFeed {
+    private let contacts: RigidContactBinding
+    private let kinematics: SteelCPUSolver
+    private let cpu: RigidContactCPUProducer
+    private let contactCapacity: Int
+
+    init(_ contacts: RigidContactBinding, model: SteelModel, options: SteelOptions, capacity: SteelCapacity) throws {
+        self.contacts = contacts
+        kinematics = SteelCPUSolver(
+            model: model, options: options,
+            capacity: SteelCapacity(maxRowsPerWorld: 64), contactStorage: .externalOnly)
+        contactCapacity = capacity.maxContactPairsPerWorld * collisionContactsPerPair * model.worldCount
+        cpu = try contacts.makeCPUProducer()
+    }
+
+    func hostContacts(_ state: SteelState) throws -> RigidContactStream {
+        let poses = kinematics.bodyPoseStream(state, sceneBodyOfSteelBody: contacts.bodyTargets)
+        return try cpu.detect(poses: poses, capacity: contactCapacity)
+    }
+}
+
+/// Contact slots per pair in the CPU stream (one manifold's worth).
+private let collisionContactsPerPair = 8

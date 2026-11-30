@@ -7,6 +7,20 @@ import SteelCollision
 import SteelCore
 import SteelMetal
 
+/// Value snapshot used by both collision producers if the author later edits the builder.
+struct SteelCollisionGeometry {
+    let links: [SteelLinkRecord]
+    let shapes: [SteelShapeRecord]
+    let filters: [(Int, Int)]
+    let ground: (enabled: Bool, friction: Float, restitution: Float)
+    let groundContactGap: Float?
+    let groundSurfaceMargin: Float
+    init(_ builder: SteelModelBuilder) {
+        links = builder.links; shapes = builder.shapes; filters = builder.filters; ground = builder.ground
+        groundContactGap = builder.groundContactGap; groundSurfaceMargin = builder.groundSurfaceMargin
+    }
+}
+
 /// The producer and the solver-side maps of one sim's collision scene.
 struct SteelCollisionPipeline {
     let producer: RigidContactGPUProducer
@@ -14,9 +28,15 @@ struct SteelCollisionPipeline {
     let bodyTargets: [Int]
     /// Collider (shape id) -> Steel body of its world, -1 for the ground.
     let contactBodyOfShape: [Int32]
+    let origins: [F3]
+    let sources: [Int]
     let patchLeaves: [SteelContactPatchLeaf]
 
-    init(producer: RigidContactGPUProducer, bodyTargets: [Int], contactBodyOfShape: [Int32], patchLeaves: [SteelContactPatchLeaf]) {
+    init(
+        producer: RigidContactGPUProducer, bodyTargets: [Int], contactBodyOfShape: [Int32],
+        patchLeaves: [SteelContactPatchLeaf], origins: [F3], sources: [Int]
+    ) {
+        self.origins = origins; self.sources = sources
         self.patchLeaves = patchLeaves
         self.producer = producer
         self.bodyTargets = bodyTargets
@@ -26,7 +46,11 @@ struct SteelCollisionPipeline {
     /// One scene holds every world: per world one body per link with its
     /// shapes (shape id = model-wide shape index, world = w), a link never
     /// colliding with its parent; the ground is shared by all worlds.
-    init(builder: SteelModelBuilder, worlds: Int, dt: Float, margin: Float, linkFriction: [Float]?, device: MTLDevice) throws {
+    init(
+        builder: SteelCollisionGeometry, worlds: Int, dt: Float, margin: Float, linkFriction: [Float]?,
+        device: MTLDevice, minimumGap: Float = 0
+    ) throws {
+        origins = Array(repeating: .zero, count: worlds); sources = []
         let links = builder.links, shapes = builder.shapes
         let perWorld = links.count
         var scene = PhysicsScene(name: "steel-c")
@@ -103,6 +127,7 @@ struct SteelCollisionPipeline {
                 excludedShapePairs.append(SIMD2(Int32(base + pair.0), Int32(base + pair.1)))
             }
         }
+        if minimumGap > 0 { scene.expandContactQuery(to: minimumGap) }
         let filter = RigidCollisionFilter(excludedShapePairs: excludedShapePairs)
         do {
             producer = try RigidContactGPUProducer(scene: scene, device: device, maxPairsPerBody: 32, filter: filter)
@@ -120,5 +145,17 @@ struct SteelCollisionPipeline {
             guard identity.world <= 0 else { return nil }
             return SteelContactPatchLeaf(scene.colliders[i], in: scene, owner: contactBodies[Int(identity.shape)])
         }
+    }
+}
+
+extension PhysicsScene {
+    /// Enlarge only candidate generation. Thickness and physical witness surfaces
+    /// stay identical to those in the hard solver.
+    mutating func expandContactQuery(to distance: Float) {
+        for i in colliders.indices {
+            let authored = colliders[i].contactGap ?? settings.collisionMargin / 2
+            colliders[i].contactGap = max(authored, distance / 2)
+        }
+        settings.collisionMargin = max(settings.collisionMargin, distance)
     }
 }

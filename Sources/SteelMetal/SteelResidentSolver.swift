@@ -146,6 +146,22 @@ public final class SteelResidentSolver {
     /// Milliseconds per labeled stage of that substep; "other" is the
     /// command's remaining GPU time (collision and command overhead).
     public private(set) var lastStageTimings: [String: Double]?
+    // Host-visible substep tapes can split one held action into separate
+    // submissions. Share the nominal producer stream and its detection clock.
+    private final class RecordedInterval {
+        let length: Int
+        var index = 0
+        var contacts = SteelStepContacts.primitives
+        init(_ length: Int) { self.length = length }
+    }
+    private var recordedInterval: RecordedInterval?
+    package func withRecordedInterval(length: Int, _ body: () throws -> Void) rethrows {
+        precondition(recordedInterval == nil)
+        recordedInterval = RecordedInterval(length)
+        defer { recordedInterval = nil }
+        try body()
+    }
+
     /// How often a run with an external producer regenerates contacts.
     /// Default: once per run (one frame step), at most every
     /// `SteelContactCadence.defaultMaxSubsteps` substeps.
@@ -163,7 +179,8 @@ public final class SteelResidentSolver {
         model: SteelModel, initialState: SteelState,
         options: SteelOptions = SteelOptions(), capacity: SteelCapacity = SteelCapacity(),
         configuration: SteelSolverConfiguration = .newtonDefault,
-        failurePolicy: SteelResidentFailurePolicy = .strict, device: MTLDevice? = nil
+        failurePolicy: SteelResidentFailurePolicy = .strict, device: MTLDevice? = nil,
+        reducedBodies: [SteelReducedBody] = []
     ) throws {
         guard let device = device ?? MTLCreateSystemDefaultDevice() else {
             throw SteelMetalRunError.executionFailed(status: 0, message: "no Metal device")
@@ -172,7 +189,7 @@ public final class SteelResidentSolver {
             model: model, initialState: initialState, producer: nil, bodyTargets: nil,
             worldOrigins: nil, options: options, capacity: capacity, device: device,
             articulatedContactResponse: configuration.articulatedContactResponse,
-            failurePolicy: failurePolicy)
+            failurePolicy: failurePolicy, reducedBodies: reducedBodies)
     }
 
     /// External contact producer.
@@ -181,14 +198,14 @@ public final class SteelResidentSolver {
         producer: RigidContactMetalProducer, bodyTargets: [Int], worldOrigins: [F3],
         options: SteelOptions = SteelOptions(), capacity: SteelCapacity = SteelCapacity(),
         configuration: SteelSolverConfiguration,
-        failurePolicy: SteelResidentFailurePolicy = .strict
+        failurePolicy: SteelResidentFailurePolicy = .strict, reducedBodies: [SteelReducedBody] = []
     ) throws {
         try self.init(
             model: model, initialState: initialState, producer: producer,
             bodyTargets: bodyTargets, worldOrigins: worldOrigins, options: options,
             capacity: capacity, device: producer.device,
             articulatedContactResponse: configuration.articulatedContactResponse,
-            failurePolicy: failurePolicy)
+            failurePolicy: failurePolicy, reducedBodies: reducedBodies)
     }
 
     /// External contact producer, with the contact response spelled out.
@@ -197,13 +214,14 @@ public final class SteelResidentSolver {
         producer: RigidContactMetalProducer, bodyTargets: [Int], worldOrigins: [F3],
         options: SteelOptions = SteelOptions(), capacity: SteelCapacity = SteelCapacity(),
         articulatedContactResponse: SteelArticulatedContactResponse = .immediate,
-        failurePolicy: SteelResidentFailurePolicy = .strict
+        failurePolicy: SteelResidentFailurePolicy = .strict, reducedBodies: [SteelReducedBody] = []
     ) throws {
         try self.init(
             model: model, initialState: initialState, producer: producer,
             bodyTargets: bodyTargets, worldOrigins: worldOrigins, options: options,
             capacity: capacity, device: producer.device,
-            articulatedContactResponse: articulatedContactResponse, failurePolicy: failurePolicy)
+            articulatedContactResponse: articulatedContactResponse, failurePolicy: failurePolicy,
+            reducedBodies: reducedBodies)
     }
 
     private init(
@@ -211,7 +229,7 @@ public final class SteelResidentSolver {
         bodyTargets: [Int]?, worldOrigins: [F3]?, options: SteelOptions, capacity: SteelCapacity,
         device: MTLDevice,
         articulatedContactResponse: SteelArticulatedContactResponse,
-        failurePolicy: SteelResidentFailurePolicy
+        failurePolicy: SteelResidentFailurePolicy, reducedBodies: [SteelReducedBody]
     ) throws {
         guard model.kinematicRotations.isEmpty || producer != nil else {
             throw SteelInputError.kinematicContactsRequireExternalStream
@@ -231,6 +249,20 @@ public final class SteelResidentSolver {
             model: model, options: options, capacity: capacity, device: device,
             contactStorage: producer == nil ? .compatible : .externalOnly,
             articulatedContactResponse: articulatedContactResponse)
+        if !reducedBodies.isEmpty {
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, iOS 26.0, *) {
+                let gravities = model.worldGravities.isEmpty
+                    ? Array(repeating: model.gravity, count: model.worldCount) : model.worldGravities
+                solver.reducedStage = try ReducedStage(
+                    device: device, worlds: model.worldCount, bodies: reducedBodies, gravities: gravities)
+            } else {
+                throw SteelReducedError.unavailable("reduced dynamics requires Metal 4")
+            }
+            #else
+            throw SteelReducedError.unavailable("reduced dynamics requires the Metal 4 SDK")
+            #endif
+        }
         try solver.validateSolveSchedule()
         try solver.uploadChecked(initialState, resetSolverHistory: true)
         func zeros(_ bytes: Int, _ name: String) throws -> MTLBuffer {
@@ -358,6 +390,27 @@ public final class SteelResidentSolver {
     public func setWorldGravity(_ vectors: [SIMD3<Float>]) throws {
         try checkUsable("gravity update")
         try solver.setWorldGravity(vectors)
+        if let stage = solver.reducedStage {
+            ReducedStage.writeGravity((0..<model.worldCount).map(solver.gravityState.worldGravity), into: stage.gravity)
+        }
+    }
+
+    /// Ready-to-draw material positions in world-major order. Observe the same
+    /// queue/event ownership rules as the resident rigid pose buffers.
+    public var reducedPointPositions: SteelReducedPointBuffer? { solver.reducedStage?.points }
+
+    /// Explicit synchronized readback of one reduced body's current material map and derivatives.
+    public func reducedSnapshot(body: Int, world: Int = 0) throws -> SteelReducedSnapshot {
+        try checkUsable("reduced snapshot")
+        try checkWorlds([world], "reduced snapshot")
+        guard let stage = solver.reducedStage, stage.batches.indices.contains(body) else {
+            throw SteelReducedError.invalidInput("invalid reduced body slot")
+        }
+        let batch = stage.batches[body]
+        guard !batch.hasFailed(world: world) else { throw SteelReducedError.failedSubstep }
+        let destination = try batch.makeReadback()
+        try submit { command in try batch.encodeReadback(world: world, to: destination, into: command) }
+        return batch.snapshot(world: world, from: destination)
     }
 
     /// True when an external contact producer supplies the contacts.
@@ -504,10 +557,17 @@ public final class SteelResidentSolver {
     }
 
     private func afterWrite(restored worlds: [Int]) {
-        for w in worlds { failed[w] = false }
+        for w in worlds { failed[w] = solver.reducedStage?.failed(world: w) ?? false }
         // Every step refreshes the factor at the default interval; a longer
         // interval refreshes all worlds at the next step (Newton's rule).
         if options.massMatrixInterval > 1 { solver.invalidateMassMatrix() }
+    }
+
+    private func encodeReducedReset(_ mask: MTLBuffer, into encoder: MTLComputeCommandEncoder) {
+        guard let stage = solver.reducedStage else { return }
+        ops.encodeClear(stage.resetSegments, mask: mask, worlds: model.worldCount,
+                        stamp: solver.stepCounter, consumeMask: false, into: encoder)
+        stage.encodeInitialize(encoder, mask: mask)
     }
 
     private func clearAllHistory() throws {
@@ -517,6 +577,7 @@ public final class SteelResidentSolver {
             ops.encodeClear(
                 ops.history, mask: mask, worlds: model.worldCount, stamp: solver.stepCounter,
                 consumeMask: false, into: encoder)
+            encodeReducedReset(mask, into: encoder)
             encodePoses(into: encoder)
             encoder.endEncoding()
         }
@@ -542,6 +603,7 @@ public final class SteelResidentSolver {
             ops.encodeClear(
                 ops.templates + ops.history, mask: mask, worlds: model.worldCount,
                 stamp: solver.stepCounter, consumeMask: false, into: encoder)
+            encodeReducedReset(mask, into: encoder)
             encodePoses(into: encoder)
             encoder.endEncoding()
         }
@@ -558,7 +620,7 @@ public final class SteelResidentSolver {
     /// Newton's `SolverSteel.reset(state, world_mask)`: clear the solver
     /// history of the selected worlds (warm starts, friction anchors, staged
     /// contacts, row impulses, closure fracture, integrator step
-    /// control) and leave every state alone (Conformance/RESET.md).
+    /// control) and leave every state alone.
     public func resetHistory(worldMask: [Bool]) throws {
         try checkUsable("history reset")
         let worlds = try worlds(fromMask: worldMask)
@@ -681,7 +743,27 @@ public final class SteelResidentSolver {
     // MARK: - Branching and snapshots
 
     private func carriedSegments(_ what: String) throws -> [SteelResidentSegment] {
-        ops.state + ops.carried
+        ops.state + ops.carried + (solver.reducedStage?.carriedSegments ?? [])
+    }
+
+    /// Configure a scratch batch for signed support translations and incident velocities.
+    public func enableContactProbeBatch(
+        base: Int, feet: [Int], gap: Float, speed: Float, directions: [F3]? = nil
+    ) throws {
+        try checkUsable("contact probes")
+        guard producer != nil, contactCadence.interval(steps: 1) == 1 else {
+            throw SteelConfigurationError.unsupported("contact probes need resident external collision")
+        }
+        solver.contactProbeBatch = try SteelContactProbeBatch(solver: solver, ops: ops,
+            history: carriedSegments("contact probes"), base: base, feet: feet, gap: gap, speed: speed, directions: directions)
+        contactCadence = .everySubstep
+    }
+
+    public func contactProbeVelocityBuffer() throws -> MTLBuffer {
+        guard solver.contactProbeBatch != nil else {
+            throw SteelConfigurationError.unsupported("contact probe batch is disabled")
+        }
+        return solver.bVOut
     }
 
     /// Copy the complete state of `source` (q, qd and all solver history) to
@@ -785,6 +867,21 @@ public final class SteelResidentSolver {
 
     // MARK: - Runs
 
+    package func makeBackwardMotionPublisher(
+        target: RigidBodyMetalMotionTarget, bodyTargets: [Int], worldOrigins: [F3]
+    ) throws -> (MTLCommandBuffer) throws -> Void {
+        let publication = try SteelDeviceMotionPublication(
+            solver: solver, bodyTargets: bodyTargets, worldOrigins: worldOrigins,
+            positions: target.positions, rotations: target.rotations,
+            linear: target.linearVelocities, angular: target.angularVelocities,
+            prescribedMotion: model.kinematicRotations)
+        return { command in
+            let encoder = try self.computeEncoder(command)
+            publication.encode(into: encoder, time: self.solver.simulationTime)
+            encoder.endEncoding()
+        }
+    }
+
     /// Encode a GPU observation of the current state, with fresh body poses and
     /// no physics advance. The callback is read-only and must not retain the
     /// state buffers, submit the command or reenter this owner. Output buffers
@@ -858,6 +955,7 @@ public final class SteelResidentSolver {
         guard steps >= 0 else { throw SteelInputError.stepCount(steps) }
         if failurePolicy == .strict, failed.contains(true) { throw SteelResidentError.failedWorlds(failedWorlds) }
         guard steps > 0 else { return }
+        try solver.reducedStage?.validate(dt: dt)
         if let mask = resetMask {
             guard mask.device.registryID == device.registryID, mask.length >= model.worldCount * 4 else {
                 throw SteelMetalRunError.invalidContactBuffers("reset mask device or capacity mismatch")
@@ -899,6 +997,7 @@ public final class SteelResidentSolver {
             return encoder
         }
         func encodeMaskReset(_ mask: MTLBuffer, into encoder: MTLComputeCommandEncoder) {
+            encodeReducedReset(mask, into: encoder)
             ops.encodeClear(
                 ops.templates + ops.history, mask: mask, worlds: model.worldCount,
                 stamp: solver.stepCounter, consumeMask: true, into: encoder)
@@ -926,19 +1025,28 @@ public final class SteelResidentSolver {
             // can move a world inside the run, so it collides every substep.
             let canReuse = resetMask == nil && producer != nil && solver.model.kinematicRotations.isEmpty
                 && !options.sleepEnabled
-            let interval = canReuse ? contactCadence.interval(steps: steps) : 1
+            // A signed gap perturbation can introduce a contact on any substep.
+            let interval =
+                canReuse && solver.contactProbeBatch == nil
+                ? contactCadence.interval(steps: recordedInterval?.length ?? steps) : 1
             if interval > 1 { try solver.prepareContactReuse() }
             producer?.setRigidContactTimeStep(dt * Float(interval))
             var published = false
-            var stepContacts = SteelStepContacts.primitives
+            var stepContacts = recordedInterval?.contacts ?? SteelStepContacts.primitives
             for step in 0..<steps {
                 if let resetMask {
                     let resets = try computeEncoder(command)
                     encodeMaskReset(resetMask, into: resets)
                     resets.endEncoding()
                 }
+                if let probe = solver.contactProbeBatch {
+                    let copy = try computeEncoder(command)
+                    ops.encodeCopy(probe.historyTable, buffers: probe.historyBuffers, rows: model.worldCount - probe.base,
+                        sourceWorlds: probe.sources, targetWorlds: probe.targets, delta: 0, into: copy)
+                    copy.endEncoding()
+                }
                 try beforeStep?(command, state, step)
-                let collides = producer != nil && step % interval == 0
+                let collides = producer != nil && (step + (recordedInterval?.index ?? 0)) % interval == 0
                 if SteelGPUDebugLabels.enabled {
                     command.pushDebugGroup(
                         "substep \(step + 1)/\(steps)\(collides ? " · collision" : " · reused contacts")")
@@ -993,6 +1101,8 @@ public final class SteelResidentSolver {
                     }
                 }
             }
+            recordedInterval?.contacts = stepContacts
+            recordedInterval?.index += steps
             if !published {
                 let poses = try computeEncoder(command)
                 encodePoses(into: poses)
@@ -1044,19 +1154,22 @@ public final class SteelResidentSolver {
             let demanded = Int(status[w * 4]), emitted = Int(status[w * 4 + 1])
             let nonFinite = status[w * 4 + 2] != 0
             let contactBits = contacts?[w].bits ?? 0
-            guard demanded > emitted || nonFinite || contactBits != 0 else { return nil }
+            let reducedFailed = solver.reducedStage?.failed(world: w) ?? false
+            guard demanded > emitted || nonFinite || contactBits != 0 || reducedFailed else { return nil }
             return SteelResidentWorldFailure(
                 world: w, rowsDemanded: demanded, rowsEmitted: emitted, nonFinite: nonFinite,
                 contactPairsDemanded: contacts?[w].demand ?? 0,
                 contactPairCapacityExceeded: contactBits & SteelResidentContactGuard.pairCapacityBit != 0,
-                producerFailure: contactBits & SteelResidentContactGuard.producerFailureBit != 0)
+                producerFailure: contactBits & SteelResidentContactGuard.producerFailureBit != 0,
+                reducedSubstepFailed: reducedFailed)
         }
         for failure in lastRunFailures where failure.rowCapacityExceeded || failure.contactsIncomplete {
             if stickyLegacyCapacity.isEmpty { stickyLegacyCapacity = .init(repeating: 0, count: model.worldCount + 1) }
             stickyLegacyCapacity[failure.world] |= 8
         }
         let deferCapacityErrors = solver.capacity.constraintFamilies != nil && solver.articulatedTorsionK == nil
-        let failures = deferCapacityErrors ? lastRunFailures.filter(\.nonFinite) : lastRunFailures
+        let failures = deferCapacityErrors
+            ? lastRunFailures.filter { $0.nonFinite || $0.reducedSubstepFailed } : lastRunFailures
         guard !failures.isEmpty else { return }
         let worlds = failures.map(\.world)
         switch failurePolicy {
@@ -1074,7 +1187,10 @@ public final class SteelResidentSolver {
             if !deferCapacityErrors && !contactFailures.isEmpty {
                 throw SteelResidentError.contactsIncomplete(contactFailures)
             }
-            throw SteelMetalRunError.nonFiniteState(worlds: worlds)
+            if failures.contains(where: \.nonFinite) {
+                throw SteelMetalRunError.nonFiniteState(worlds: worlds)
+            }
+            throw SteelResidentError.reducedSubstepFailed(worlds: worlds)
         case .isolate:
             for w in worlds { failed[w] = true }
         case .autoReset:
@@ -1121,6 +1237,10 @@ public final class SteelResidentSolver {
     /// every world, makes q/qd every world's reset template, and clears all
     /// history, failures and the step counter. Never imports a host adapter's
     /// identity table into the resident domain.
+    ///
+    /// Reduced bodies return to their configured initial states. Use
+    /// `writeState` for rigid state updates within selected worlds or
+    /// `restore` to recover a saved rigid and reduced state.
     public func upload(_ state: SteelState) throws {
         guard !running else { throw SteelResidentError.reentrant("host upload during resident run") }
         // Recovery: wait for queued runs and drop their outcome.

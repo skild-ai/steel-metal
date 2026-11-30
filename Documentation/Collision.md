@@ -62,7 +62,7 @@ SteelCollision
   Metal/                        RigidContactGPUProducer, CollisionShaderLibrary, CollisionGPUTypes
   Shaders/                      12 files in assembly order, see Shaders/README.md
    ^
-SteelMetal (consumer, unchanged)   SteelDemos (wires the producers into the demo runner)
+SteelMetal (solver and backend selection for imported scenes)
 ```
 
 One Metal detection (`RigidContactGPUProducer.encodeDetection`) is: clear; grid count, scan,
@@ -170,7 +170,7 @@ the largest possible pair and the narrow phase checks the actual pair at its wit
 ## 5. Capacities and overflow
 
 - **Pairs.** `pairCapacity = max(4096, enabledColliders x maxPairsPerBody)` (default 16 per
-  collider; the demo runner uses 48). The broad phase counts demand before clipping. Host APIs
+  collider; the viewer uses 48). The broad phase counts demand before clipping. Host APIs
   throw `pairCapacity(required:capacity:)`; on the resident path the header carries
   `demanded > kept` and the solver's preparation rejects the batch (fail closed, never a silent
   subset).
@@ -231,7 +231,7 @@ high-water mark, and the warm starts and anchors indexed by identity) is copied 
 (`SteelResidentWorldOps.carried`).
 
 Shared statics: a scene replicated in place may share static geometry between worlds (world -1)
-and disable the other copies; a disabled collider may repeat an identity. The demo runner does
+and disable the other copies; a disabled collider may repeat an identity. RigidContactBinding does
 this for statics no joint, spring or exclusion refers to, which keeps the broad phase from
 testing one ground per world against every world.
 

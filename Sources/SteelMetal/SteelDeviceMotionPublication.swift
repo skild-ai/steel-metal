@@ -43,7 +43,10 @@ final class SteelDeviceMotionPublication {
         self.angular = angular
         func buffer<T>(_ values: [T]) throws -> MTLBuffer {
             let result = values.withUnsafeBytes { bytes in
-                bytes.baseAddress.flatMap {
+                if bytes.isEmpty {
+                    return solver.device.makeBuffer(length: 16, options: .storageModeShared)
+                }
+                return bytes.baseAddress.flatMap {
                     solver.device.makeBuffer(bytes: $0, length: bytes.count, options: .storageModeShared)
                 }
             }
@@ -85,10 +88,20 @@ final class SteelDeviceMotionPublication {
         encoder.setBuffer(localPoses?.positions ?? positions, offset: 0, index: 18)
         encoder.setBuffer(localPoses?.rotations ?? rotations, offset: 0, index: 19)
         encoder.setComputePipelineState(solver.publishMotion)
-        encoder.dispatchThreads(
-            MTLSize(width: solver.model.articulationCount, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(
-                width: min(64, solver.publishMotion.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
+        if solver.model.articulationCount > 0 {
+            encoder.dispatchThreads(
+                MTLSize(width: solver.model.articulationCount, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(
+                    width: min(64, solver.publishMotion.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
+        }
+        if let probe = solver.contactProbeBatch {
+            var worlds = UInt32(solver.model.worldCount)
+            encoder.setBytes(&worlds, length: 4, index: 0)
+            for (i, b) in [probe.bodies, probe.perturbations, targets, positions, linear].enumerated() {
+                encoder.setBuffer(b, offset: 0, index: i + 1)
+            }
+            solver.dispatch(encoder, probe.publish, threads: Int(worlds))
+        }
         if let prescribedRotations, let pipeline = solver.publishPrescribedMotion {
             var seconds = Float(time)
             encoder.setBytes(&seconds, length: MemoryLayout<Float>.stride, index: 0)

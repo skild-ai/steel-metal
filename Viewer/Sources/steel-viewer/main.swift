@@ -1,34 +1,23 @@
 import Foundation
-import SteelDemos
 import SteelMetal
 import SteelViewer
 
-// steel-viewer: run steel-metal demos and scene folders with rendering. See Documentation/Viewer.md.
+// steel-viewer: open external scenes and scene galleries with rendering. See Documentation/Viewer.md.
 
 func fail(_ message: String, status: Int32 = 2) -> Never {
     FileHandle.standardError.write(Data(("steel-viewer: " + message + "\n").utf8))
     exit(status)
 }
 
-func listDemos() {
-    let width = DemoCatalog.names.map(\.count).max() ?? 10
-    for entry in DemoCatalog.entries {
-        let support = DemoContactSupport.classify(entry.makeScene())
-        let note = support == .builtIn ? "" : "  [contacts: \(support.label)]"
-        print("\(entry.name.padding(toLength: width, withPad: " ", startingAt: 0))  \(entry.summary)\(note)")
-    }
-}
-
 @MainActor
 func run(_ arguments: ViewerArguments) throws {
-    var content: SimulationContent
-    let backend = arguments.configuration.backend
+    let content: SimulationContent
+    let backend = arguments.backend
+    // GPU trace documents need Metal's capture layer before the first device exists.
+    if arguments.window.gpuTrace != nil { setenv("METAL_CAPTURE_ENABLED", "1", 1) }
     switch arguments.command {
     case .help:
         print(ViewerArguments.usage)
-        return
-    case .list:
-        listDemos()
         return
     case .gallery(let directory):
         guard let viewer = Bundle.main.executableURL else {
@@ -42,17 +31,23 @@ func run(_ arguments: ViewerArguments) throws {
         }
         gallery.stop()
         return
-    case .demo(let name):
-        content = try SimulationContent.demo(named: name, configuration: arguments.configuration)
     case .load(let command, _):
         guard let entry = ContentLoaders.entry(command), let request = arguments.loadRequest else {
             throw ViewerError.invalidArgument("unknown command \(command)")
         }
-        content = try entry.content(request, mode: arguments.configuration.mode)
+        content = try entry.content(request, mode: arguments.mode)
     }
     for note in content.notes { print("note: \(note)") }
+    let offscreen = arguments.headless != nil
+    let stage = try ViewerStage.session(content, backend: backend, playing: !offscreen && !arguments.paused,
+                                        concurrent: !offscreen)
+    try runStage(stage, arguments: arguments, name: content.name,
+                 backend: content.mode == .colored ? "colored" : "\(backend)")
+}
+
+@MainActor
+func runStage(_ stage: ViewerStage, arguments: ViewerArguments, name: String, backend: String) throws {
     if let headless = arguments.headless {
-        let stage = try ViewerStage.session(content, backend: backend, playing: false)
         // Debug: STEEL_VIEWER_CAMERA=ex,ey,ez,tx,ty,tz looks from eye e at target t (simulation
         // frame), through the scene's lens.
         if let value = ProcessInfo.processInfo.environment["STEEL_VIEWER_CAMERA"] {
@@ -70,7 +65,7 @@ func run(_ arguments: ViewerArguments) throws {
         let files = try capture.capture(frames: headless.frames, to: headless.output)
         let status = stage.player.status
         print(
-            "\(content.name) on \(content.mode == .colored ? "colored" : "\(backend)"): \(headless.frames) frames, t = \(String(format: "%.3f", status.time)) s"
+            "\(name) on \(backend): \(headless.frames) frames, t = \(String(format: "%.3f", status.time)) s"
                 + (status.millisecondsPerFrame.map { ms in
                     String(format: ", %.3f ms/frame", ms)
                         + (status.substeps.map {
@@ -78,22 +73,9 @@ func run(_ arguments: ViewerArguments) throws {
                         } ?? "")
                 } ?? ""))
         print(files.count == 1 ? "wrote \(files[0].path)" : "wrote \(files.count) images to \(headless.output.path)")
-        if let value = ProcessInfo.processInfo.environment["STEEL_VIEWER_BENCH"], let frames = Int(value), frames > 0 {
-            stage.quality = RenderQuality.fromEnvironment()
-            let ms = try RenderBenchmark.millisecondsPerFrame(
-                stage: stage, width: headless.width, height: headless.height,
-                frames: frames)
-            print(
-                String(
-                    format: "render benchmark: %.3f ms/frame at %dx%d (%@)", ms, headless.width, headless.height,
-                    ProcessInfo.processInfo.environment["STEEL_VIEWER_RENDER"] ?? "defaults"))
-        }
     } else {
-        // GPU trace documents need Metal's capture layer, enabled before the first device exists.
-        if arguments.window.gpuTrace != nil { setenv("METAL_CAPTURE_ENABLED", "1", 1) }
-        let stage = try ViewerStage.session(content, backend: backend, playing: !arguments.paused, concurrent: true)
         if let failure = ViewerWindow.run(
-            stage: stage, title: "\(content.name) — steel-viewer", options: arguments.window)
+            stage: stage, title: "\(name) — steel-viewer", options: arguments.window)
         {
             throw ViewerError.rendering("GPU capture: \(failure)")
         }

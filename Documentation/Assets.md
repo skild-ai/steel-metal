@@ -58,8 +58,7 @@ and keeps Steel's built-in narrow phase when it represents the geometry exactly 
 capsules, one per body at its origin, static shapes, the z = 0 ground); otherwise the scene goes to
 SteelCollision's producer and `CompiledScene.contacts` holds a `RigidContactBinding`: the
 collision scene, the solver-body to collision-body map, the per-world export identities and the
-filter. The demos use the same binding (`DemoContacts(binding:)`), so there is one way to wire a
-producer to the solver; `DemoSolver` and the viewer's session take it as is. `.builtIn` and
+filter. The viewer passes this binding to the solver directly. `.builtIn` and
 `.producer` force one path.
 
 On the producer path:
@@ -80,38 +79,6 @@ On the producer path:
 | excluded shape pairs | `excludedShapePairs` per collider, replicated per world | exact (Newton's parent/child filters arrive as exclusions) |
 | torsional / rolling friction | per solver body (`SteelModel.bodyAngularFriction`); the static side of a contact counts as the ground's (Documentation/Friction.md) | exact for one value per body |
 | friction / restitution combine | the solver options' `frictionCombine` / `restitutionCombine` (average, min, multiply, max) | exact |
-
-### Historical importer limitations
-
-The tables below record the original asset survey. For current coverage of joints, contacts and solver options, see the [Newton feature comparison](NewtonFeatureParity.md).
-
-Strict mode throws `SceneCompileError.unsupported` naming a `SceneFeature` and the element; lenient
-mode applies the approximation in brackets and lists it in `CompiledScene.issues`; features marked
-"always" throw in both. These are solver (or ABI) gaps, ranked by the coverage below.
-
-| `SceneFeature` | Rejected |
-| --- | --- |
-| `jointType` | D6 with more than one dof (always), cable (always), distance (always) |
-| `freeJoint` | a free joint below its tree root |
-| `articulationTopology` | a body that is the child of two tree joints or of none, joints forming a cycle (always) |
-| `loopJoint` | closures other than ball/fixed (always); drives, limits, anisotropic armature/damping on closures |
-| `multiDofDrive`, `multiDofLimit` | drives or finite limits on ball/free dofs |
-| `mimic` | mimic joints |
-| `jointFriction` | joint friction on a free or fixed joint, or non-finite / negative (always) |
-| `passiveSpring`, `passiveDamping` | spring with a nonzero rest coordinate, anisotropic ball material, spring or damping on free/fixed joints |
-| `driveEffortLimit` | a non-positive drive bound (always) |
-| `kinematicBody` | kinematic bodies (lenient: simulated as dynamic) |
-| `linearDamping` | nonzero linear damping |
-| `angularDamping` | free bodies with different angular damping (lenient: the largest) |
-| `speedCap` | finite per-body speed caps |
-| `depenetrationCap` | per-body depenetration caps that differ |
-| `shapeType`, `multipleShapes`, `shapeOffset`, `plane`, `collisionFilter` | built-in contacts only: geometry the built-in narrow phase cannot hold (lenient: dropped or a static box); `.automatic` moves such scenes to the producer |
-| `contactGap` | different gaps (lenient: twice the largest) |
-| `contactMaterial` | non-finite or negative torsional/rolling friction; shapes of one body (or static shapes, on the producer path) with different torsional/rolling friction, which the solver holds per body (lenient: the larger); restitution outside [0, 1] |
-| `hullSize` | hulls above `maxHullVertices` (lenient: reduced from inside) |
-| `worlds` | worlds with different structure or filters, world-specific static geometry that differs (always) |
-| `solverOption` | (Newton adapter) a Steel option without an Steel counterpart at a non-default value |
-| `malformed` | a description that fails `validate()` (always) |
 
 ## URDF
 
@@ -228,9 +195,10 @@ adapter that depends on the main targets, never the reverse:
 | --- | --- |
 | `Sources/SteelSceneIO/` | the folder reader (now also decoding the conformance exporter's `worlds`, `joints.qd`, `shapes[].box`, `bodies.linear_damping`) |
 | `Sources/SteelNewtonScene/` | `NewtonSceneConversion` (type codes, sentinels, solver-option names via `SolverOptionsMapping.swift`, visuals), `SceneCompiler.compile(SteelScene)` and the `newtonJointQ`-style names, `BakedTargetPlayback` |
-| `Tests/SteelSceneIOTests/`, `Tests/SteelNewtonSceneTests/` | reader tests, golden replays, Newton compiler tests, baked targets, the external scene corpus |
-| `Conformance/` | goldens, tolerances, exporter scripts |
+| `Tests/SteelSceneIOTests/`, `Tests/SteelNewtonSceneTests/` | reader tests, Newton compiler tests, baked targets, the external scene corpus |
 | `Viewer/Sources/SteelViewer/NewtonSceneFolderLoader.swift` | Loads scene folders for the viewer and gallery. |
+
+Tests that use reference scenes exported by Newton read them from the directory set in `STEEL_GOLDEN_ROOT`.
 
 The conversion keeps indices (body, joint and shape `i` stay `i`) and Newton's coordinate and dof
 layout, so `CompiledScene`'s maps read as Newton `joint_q`, `joint_qd`, `body_q`. The adapter maps finite-effort drives, joint friction, contact dimensions and torsional
@@ -240,99 +208,15 @@ the available routes and their restrictions. [Newton feature comparison](NewtonF
 Several world-rooted trees inside one Newton
 articulation (linkages) compile as separate trees.
 
-### Historical coverage of 42 exported scenes
+### External scene coverage
 
-The [current qualification](NewtonFeatureParity.md#accuracy-and-workload-qualification) covers the expanded scene set, strict import and both native stepping paths. The table below records the November 13 baseline.
+Run the corpus checks against a separate steel-webgpu checkout:
 
-`SteelNewtonSceneTests/SceneCorpusCoverageTests` (opt-in): `STEEL_WEBGPU_SCENES=<steel-webgpu>/assets/scenes
-swift test -c release -Xswiftc -enable-testing --filter SceneCorpusCoverageTests`
-(`STEEL_COVERAGE_OUT=<file>` writes the table). Each scene is loaded, compiled strictly (first
-unsupported feature) and leniently (approximations), and stepped 120 frames from the lenient
-compilation on the CPU oracle and on Metal serial (`CompiledSceneRunner`, no controller: drives
-hold their initial targets). Release build, Apple M-series, 2026-11-13.
+```sh
+STEEL_WEBGPU_SCENES=/path/to/steel-webgpu/assets/scenes swift test -c release --filter SceneCorpusCoverageTests
+```
 
-| Scene | Loads | Strict compile (first unsupported feature) | Contacts | Lenient compile (approximations) | CPU, 120 frames | Metal serial, 120 frames |
-| --- | --- | --- | --- | --- | --- | --- |
-| `air_hockey` | yes | `driveEffortLimit` (joints[1].effort) | producer | `driveEffortLimit` x6 | ok (0.0 s) | ok (0.5 s) |
-| `balance_board` | yes | `solverOption` (solver.contact_warmstart) | producer | `contactGap`, `driveEffortLimit` x9, `hullSize` x8, `mimic`, `solverOption` | ok (0.0 s) | ok (0.9 s) |
-| `beer_pong` | yes | `driveEffortLimit` (joints[2].effort) | producer | `contactGap`, `driveEffortLimit` x9, `mimic` | ok (0.0 s) | ok (0.6 s) |
-| `body_limits` | yes | `speedCap` (bodies[1] (body_1).maxLinearSpeed) | built-in | `angularDamping`, `speedCap` x2 | ok (0.0 s) | ok (0.4 s) |
-| `bolt_sweep` | yes | `solverOption` (solver.contact_warmstart) | producer | `contactGap`, `driveEffortLimit` x6, `solverOption` x3 | ok (1.3 s) | ok (9.6 s) |
-| `bounce` | yes | yes | built-in | exact | ok (0.0 s) | ok (0.2 s) |
-| `box_turn` | yes | `driveEffortLimit` (joints[1].effort) | producer | `contactGap`, `driveEffortLimit` x16, `mimic` x2 | ok (0.0 s) | ok (0.7 s) |
-| `brick_pour` | yes | `driveEffortLimit` (joints[1].effort) | producer | `contactGap`, `driveEffortLimit` x6, `hullSize` x90 | ok (1.1 s) | ok (14.3 s) |
-| `card_house` | yes | yes | built-in | exact | ok (0.3 s) | ok (2.9 s) |
-| `cereal` | yes | `solverOption` (solver.contact_warmstart) | producer | `contactGap`, `driveEffortLimit` x8, `mimic`, `solverOption` x2 | ok (13.9 s) | ok (51.9 s) |
-| `compliance` | yes | `solverOption` (solver.contact_compliance) | built-in | `solverOption` | ok (0.0 s) | ok (0.3 s) |
-| `cup_unpacking` | yes | `solverOption` (solver.contact_warmstart) | producer | `contactGap`, `contactMaterial` x8, `driveEffortLimit` x8, `hullSize`, `solverOption` | ok (1.7 s) | ok (10.5 s) |
-| `d6` | yes | `jointType` (joints[0] (joint_1).kind) | - | no: `jointType` (joints[0] (joint_1).kind) | - | - |
-| `dominoes` | yes | yes | built-in | exact | ok (25.0 s) | ok (53.7 s) |
-| `drawer_fork` | yes | `solverOption` (solver.contact_warmstart) | producer | `contactGap`, `driveEffortLimit` x9, `hullSize` x2, `mimic`, `solverOption` x3 | ok (0.2 s) | ok (2.3 s) |
-| `drives` | yes | yes | producer | exact | ok (0.0 s) | ok (0.3 s) |
-| `dumbbells` | yes | `solverOption` (solver.enable_torsional_rolling_friction) | producer | `solverOption` x2 | ok (0.0 s) | ok (0.5 s) |
-| `hand_stairs` | yes | `solverOption` (solver.contact_warmstart) | producer | `driveEffortLimit` x20, `hullSize` x21, `solverOption` | ok (0.0 s) | ok (1.3 s) |
-| `incline` | yes | yes | built-in | exact | ok (0.1 s) | ok (0.7 s) |
-| `jenga` | yes | `solverOption` (solver.contact_warmstart) | producer | `driveEffortLimit` x9, `mimic`, `solverOption` | ok (0.2 s) | ok (1.6 s) |
-| `kinematic` | yes | `kinematicBody` (bodies[0] (body_0).kinematic) | built-in | `kinematicBody` | ok (0.1 s) | ok (1.3 s) |
-| `lava_fall` | yes | `solverOption` (solver.friction_anchor_beta) | producer | `contactGap`, `solverOption` | ok (5.9 s) | ok (78.5 s) |
-| `linkages` | yes | `mimic` (joints[1] (joint_2).mimic) | - | no: `loopJoint` (joints[6] (joint_7)) | - | - |
-| `load_friction` | yes | `jointFriction` (solver.enable_joint_friction) | producer | `jointFriction` | ok (0.0 s) | ok (0.8 s) |
-| `overlap` | yes | yes | built-in | exact | ok (0.4 s) | ok (6.7 s) |
-| `pelican_bicycle` | yes | `solverOption` (solver.friction_anchor_beta) | producer | `contactGap`, `driveEffortLimit` x9, `solverOption` | ok (0.1 s) | ok (3.8 s) |
-| `plate_rack` | yes | `driveEffortLimit` (joints[2].effort) | producer | `contactGap`, `contactMaterial` x8, `driveEffortLimit` x9, `hullSize` x3 | ok (0.2 s) | ok (2.8 s) |
-| `ragdoll` | yes | `jointType` (joints[1] (joint_2).kind) | - | no: `jointType` (joints[1] (joint_2).kind) | - | - |
-| `ratio_stack` | yes | `solverOption` (solver.nesterov_momentum) | built-in | `solverOption` | ok (0.1 s) | ok (1.2 s) |
-| `rods` | yes | `solverOption` (solver.friction_mode) | built-in | `solverOption` | ok (0.0 s) | ok (1.2 s) |
-| `sleeping` | yes | yes | built-in | exact | ok (0.4 s) | ok (5.0 s) |
-| `spin_roll` | yes | `contactMaterial` (shapes[3].condim) | built-in | `contactMaterial` x2 | ok (0.0 s) | ok (0.9 s) |
-| `spinning_top` | yes | `driveEffortLimit` (joints[1].effort) | producer | `contactGap`, `driveEffortLimit` x9, `hullSize`, `mimic` | ok (0.0 s) | ok (1.3 s) |
-| `toaster` | yes | `solverOption` (solver.contact_warmstart) | producer | `contactGap`, `contactMaterial` x8, `driveEffortLimit` x8, `hullSize` x38, `mimic`, `passiveSpring` x2, `solverOption` | ok (0.1 s) | ok (2.7 s) |
-| `torsion` | yes | `driveEffortLimit` (joints[1].effort) | producer | `contactMaterial` x2, `driveEffortLimit` x4 | ok (0.0 s) | ok (1.6 s) |
-| `toy_piano` | yes | `solverOption` (solver.contact_warmstart) | producer | `driveEffortLimit` x26, `hullSize` x21, `passiveSpring` x20, `solverOption` | fails: convex query failed for colliders 27 and 54: didNotConverge(stage: SteelCollision.ConvexNarrowPhase.Stage.gjk) | ok (2.9 s) |
-| `toy_train` | yes | `driveEffortLimit` (joints[1].effort) | producer | `contactGap`, `driveEffortLimit` x6, `hullSize` x8 | ok (0.0 s) | ok (1.9 s) |
-| `toy_well` | yes | `solverOption` (solver.contact_warmstart) | producer | `contactGap`, `driveEffortLimit` x8, `solverOption` x2 | ok (0.0 s) | fails: articulation 1 joint count 47 exceeds the Metal kernel cap (32) |
-| `trebuchet` | yes | `solverOption` (solver.nesterov_momentum) | producer | `solverOption` | ok (1.4 s) | ok (5.5 s) |
-| `vel_limit` | yes | yes | producer | exact | ok (0.0 s) | ok (0.9 s) |
-| `viaduct_kit` | yes | `driveEffortLimit` (joints[1].effort) | producer | `contactGap`, `driveEffortLimit` x9, `hullSize`, `mimic` | ok (0.1 s) | ok (1.4 s) |
-| `wrecking_ball` | yes | `solverOption` (solver.nesterov_momentum) | producer | `contactGap`, `driveEffortLimit` x8, `hullSize` x7, `jointFriction` x2, `solverOption` | ok (0.4 s) | ok (8.5 s) |
-
-42 scenes: 42 load, 8 compile strictly, 39 compile leniently, 38 step on the CPU, 38 step on Metal.
-
-First strict rejection, by feature: `solverOption` 18, `driveEffortLimit` 9, `jointType` 2, `contactMaterial` 1, `jointFriction` 1, `kinematicBody` 1, `mimic` 1, `speedCap` 1
-
-Scenes approximated or rejected per feature (lenient): `driveEffortLimit` 21, `solverOption` 18, `contactGap` 17, `hullSize` 12, `mimic` 9, `contactMaterial` 5, `jointFriction` 2, `jointType` 2, `passiveSpring` 2, `angularDamping` 1, `kinematicBody` 1, `loopJoint` 1, `speedCap` 1
-
-Reading it: "Contacts" says where the lenient compilation takes contacts from; 28 of the 39
-compiled scenes need the producer. The two step failures are not compiler gaps: toy_piano's CPU
-run stops at a convex query the CPU narrow phase does not converge on (Metal runs it), and
-toy_well has a 47-joint articulation above the Metal kernel cap of 32 (the CPU runs it). No scene
-went non-finite.
-
-Solver and ABI gaps ranked by the scenes they touch (lenient column; a scene can count under
-several):
-
-| Gap | Feature | Scenes | Owner |
-| --- | --- | --- | --- |
-| Steel's augmented drive with a finite effort limit (clamps only the explicit part) | `driveEffortLimit` | 21 | solver |
-| Steel algorithm switches (`contact_warmstart`, `nesterov_momentum`, `friction_anchor_beta`, `friction_mode`, `contact_compliance`, `enable_torsional_rolling_friction`) | `solverOption` | 18 | solver |
-| Per-shape contact gap | `contactGap` | 17 | collision + ABI |
-| Hulls above 64 vertices on the CPU narrow phase (Metal takes 256) | `hullSize` | 12 | collision |
-| Mimic joints | `mimic` | 9 (blocks linkages strictly) | solver |
-| Torsional / rolling friction (`condim >= 4`, torsion radius) | `contactMaterial` | 5 | solver + ABI |
-| D6 joints with several dofs | `jointType` | 2 (d6, ragdoll: not compiled) | solver |
-| Joint Coulomb friction | `jointFriction` | 2 | solver |
-| Springs with a nonzero rest coordinate | `passiveSpring` | 2 | solver |
-| Revolute loop closures | `loopJoint` | 1 (linkages: not compiled) | solver |
-| Kinematic bodies with a prescribed twist | `kinematicBody` | 1 | solver |
-| Per-body speed caps; per-free-body angular damping | `speedCap`, `angularDamping` | 1 each | solver |
-| More than 32 joints per articulation on Metal | (runtime) | 1 (toy_well) | solver |
-| CPU convex query convergence | (runtime) | 1 (toy_piano) | collision |
-
-Before this work 6 scenes compiled strictly (bounce, card_house, dominoes, incline, overlap,
-sleeping); now 8 (drives and vel_limit, whose shapes sit off their body origins, join). In
-lenient mode the old compiler dropped every cylinder, mesh, convex mesh, extra and offset shape
-and replaced offset ground planes by boxes: the 28 producer scenes ran without most of their
-collision geometry.
+Set `STEEL_COVERAGE_SCENES` to a comma-separated list to limit the run, or `STEEL_COVERAGE_OUT` to write the report.
 
 ## How visuals reach the viewer
 
@@ -357,28 +241,3 @@ swift run -c release steel-viewer mjcf ../Tests/SteelAssetsTests/Fixtures/hopper
 swift run -c release steel-viewer usd ../Tests/SteelAssetsTests/Fixtures/pendulum_and_cube.usda
 swift run -c release steel-viewer scene <steel-webgpu>/assets/scenes/box_turn --worlds 2 --headless --frames 120 --output box_turn.png
 ```
-
-## Historical component requests from the November 13 survey
-
-- **Solver (SteelMetal)**, ranked by the scenes they block (coverage above): Steel's augmented drive
-  with a finite effort limit (clamp only the explicit part; 21 scenes); the Steel algorithm switches
-  `contact_warmstart`, `nesterov_momentum`, `friction_anchor_beta`, `friction_mode`,
-  `contact_compliance`, `enable_torsional_rolling_friction` (18); mimic joints (9); torsional and
-  rolling friction in the contact ABI (5); joint Coulomb friction (2); multi-dof D6 joints (2:
-  d6, ragdoll); revolute loop closures (1: linkages); kinematic bodies with a prescribed twist (1);
-  per-body speed caps (1); per-body linear damping; nonzero spring rest coordinates (2: toaster,
-  toy_piano). The Metal kernel cap of 32 joints per articulation stops toy_well (47 joints) on
-  Metal. Massless intermediate bodies (MJCF multi-joint chains) rely on composite inertia; a
-  check that Steel handles a zero-mass link with zero inertia in every path would help.
-- **Collision (SteelCollision)**: the CPU convex narrow phase accepts at most 64 hull vertices
-  (`ConvexNarrowPhase.maximumHullVertices`) against 256 on Metal, which is why the default hull
-  budget is 64; and it fails GJK on toy_piano (colliders 28 and 54, `didNotConverge(stage: gjk)`)
-  where Metal succeeds. Per-shape gaps (Collision.md §11 item 3) would remove `contactGap` from 17
-  scenes. Friction and restitution combine modes other than average are supported by the
-  producer, but `SolverOptionsMapping` (friction owner) still rejects them.
-- **C/Python** (done in the integration): `steel_model_load` imports URDF, MJCF and USDA into a
-  `SceneDescription` that each `steel_sim_create` compiles with `SceneCompiler` (the model handle
-  keeps the description, not a link list), so libSteelC, the viewer and Swift scripts share one
-  compile path; `sm.load` returns it with `import_report`. A C description covering everything
-  `SceneDescription` holds (loop closures, D6, per-shape gaps) would let Python build any scene;
-  a Python USD importer on `usd-core` could then fill it.

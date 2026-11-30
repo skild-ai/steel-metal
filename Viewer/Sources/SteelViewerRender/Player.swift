@@ -1,9 +1,11 @@
-/// Something that advances a simulation between drawn frames and keeps a `RenderScene`'s poses
-/// current: a `SimulationSession` paced in real time (`SessionPlayer`), or an external loop such as
-/// Python (`ExternalPlayer`). The window and the headless renderer only talk to this.
+import MetalSimRenderer
+
+/// Advances playback between drawn frames and keeps the render poses current.
+/// The window and headless renderer use the same interface.
 @MainActor
 public protocol Player: AnyObject {
     var renderScene: RenderScene { get }
+    var renderableScene: any GPUSimRenderableScene { get }
     var isPlaying: Bool { get set }
     /// Simulated seconds per wall-clock second while playing (1 = real time).
     var speed: Double { get set }
@@ -34,6 +36,7 @@ public protocol Player: AnyObject {
 }
 
 extension Player {
+    public var renderableScene: any GPUSimRenderableScene { renderScene.scene }
     /// Players without a mouse spring pull nothing.
     public func canPull(at ray: PointerRay) -> Bool { false }
     public func grab(_ ray: PointerRay) -> Bool { false }

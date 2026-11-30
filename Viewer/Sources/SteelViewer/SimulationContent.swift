@@ -1,7 +1,7 @@
+import SteelCollision
 import Metal
 import SteelControl
 import SteelCore
-import SteelDemos
 import SteelMetal
 import SteelViewerRender
 
@@ -17,7 +17,7 @@ public struct SimulationContent {
         case scene(ColoredSceneInput)
     }
 
-    /// The demo name or scene folder name.
+    /// Name of the loaded scene.
     public var name: String
     public var source: Source
     /// The solve mode the content was loaded for.
@@ -41,12 +41,13 @@ public struct SimulationContent {
     /// What was approximated or left out when the scene was loaded, for the user to see.
     public var notes: [String]
     /// SteelCollision's contact producer setup, when contacts come from it rather than the
-    /// solver's built-in narrow phase (`DemoSetup.contacts(for:)`).
-    public var contacts: DemoContacts?
+    /// solver's built-in narrow phase.
+    public var contacts: RigidContactBinding?
+    public var reducedBodies: [SteelReducedBody] = []
     /// The collision shapes, drawn instead of `visuals` when asked (scene descriptions; nil when the
-    /// visuals already are the collision shapes, as for demos).
+    /// visuals already are the collision shapes).
     public var collisionVisuals: VisualScene?
-    /// Builds this content again with other choices (solve mode, world count, contact source),
+    /// Builds this content again with other choices (solve mode, world count),
     /// which resets the simulation; nil when the source cannot.
     public var reload: ((ContentChoices) throws -> SimulationContent)?
     /// Of a packed scene: which bodies a pull may act on, from the scene's own policy.
@@ -59,7 +60,7 @@ public struct SimulationContent {
         name: String, model: SteelModel, initialState: SteelState, options: SteelOptions,
         capacity: SteelCapacity, frameDt: Float, substeps: Int, controlSubsteps: Int,
         controller: Controller?, visuals: VisualScene, draggable: DragPolicy = .all, notes: [String],
-        contacts: DemoContacts? = nil, mode: SteelSolveMode = .serial
+        contacts: RigidContactBinding? = nil, mode: SteelSolveMode = .serial
     ) {
         self.name = name
         source = .model(model)
@@ -144,7 +145,9 @@ public struct SimulationContent {
         }
     }
     /// The backends the content runs on: the colored step runs on Metal.
-    public func runs(on backend: DemoBackend) -> Bool { mode == .serial || backend == .metal }
+    public func runs(on backend: SteelBackend) -> Bool {
+        backend == .metal || (mode == .serial && reducedBodies.isEmpty)
+    }
 
     /// Makes the solver for `settings`. One from a model starts from `state`; a packed scene's
     /// colored step starts over from the scene's own initial state (`restartsOnRebuild`).
@@ -156,11 +159,11 @@ public struct SimulationContent {
         do {
             switch source {
             case .model(let model):
-                return try DemoSolver.make(
+                return try settings.backend.makeSolver(
                     model: settings.model(model), state: state, options: settings.options(loaded: options),
-                    capacity: capacity, mode: mode, backend: settings.backend, contacts: contacts,
+                    capacity: capacity, mode: mode, contacts: contacts,
                     articulatedContactResponse: settings.articulatedContactResponse, frameDuration: frameDt,
-                    substeps: settings.substeps, name: name)
+                    substeps: settings.substeps, name: name, reducedBodies: reducedBodies)
             case .scene(let scene):
                 guard settings.backend == .metal, let device = MTLCreateSystemDefaultDevice() else {
                     throw ViewerError.invalidArgument("the colored step runs on Metal, not on \(settings.backend)")
@@ -183,16 +186,13 @@ public struct SimulationContent {
     }
     /// Whether a new solver starts the scene over rather than from the state it is given.
     public var restartsOnRebuild: Bool {
+        if !reducedBodies.isEmpty { return true }
         if case .scene = source { return true }
         return false
     }
 
     /// What a reload may change.
-    public var choices: ContentChoices { ContentChoices(mode: mode, worlds: worlds, contacts: contactSource) }
-    /// The demo contact source the content was built with (nil: not a demo).
-    public var contactSource: DemoContactSource?
-    /// Whether the content can be built again with other choices (solve mode, world count, contact
-    /// source).
+    public var choices: ContentChoices { ContentChoices(mode: mode, worlds: worlds) }
     public var canReload: Bool { reload != nil }
     public func reloaded(_ choices: ContentChoices) throws -> SimulationContent {
         guard let reload else { throw ViewerError.invalidArgument("\(name) cannot be rebuilt with other choices") }
@@ -210,13 +210,9 @@ public struct ContentChoices: Equatable, Sendable {
     /// step takes a scene folder's exact geometry, the serial solvers a compiled model).
     public var mode: SteelSolveMode
     public var worlds: Int
-    /// Demos only: where contacts come from (nil for other content).
-    public var contacts: DemoContactSource?
-
-    public init(mode: SteelSolveMode = .serial, worlds: Int, contacts: DemoContactSource? = nil) {
+    public init(mode: SteelSolveMode = .serial, worlds: Int) {
         self.mode = mode
         self.worlds = worlds
-        self.contacts = contacts
     }
 
     public static let worldRange = 1...1024

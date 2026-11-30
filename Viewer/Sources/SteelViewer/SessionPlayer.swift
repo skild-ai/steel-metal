@@ -1,4 +1,5 @@
 import simd
+import MetalSimRenderer
 import SteelCore
 import SteelViewerRender
 
@@ -53,8 +54,8 @@ public final class SessionPlayer: Player {
         guard frames > 0, error == nil else { return }
         do {
             try session.step(frames: frames)
-            shownPoses = FrameProfile.measure(.kinematics) { session.bodyPoses() }
-            try FrameProfile.measure(.poses) { try renderScene.update(poses: shownPoses) }
+            shownPoses = session.bodyPoses()
+            try renderScene.update(poses: shownPoses)
         } catch {
             self.error = "\(error)"
             isPlaying = false

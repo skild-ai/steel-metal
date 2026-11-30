@@ -1,7 +1,6 @@
 import Foundation
 import MetalSimRenderer
 import simd
-import SteelDemos
 import SteelViewer
 import SteelViewerRender
 import XCTest
@@ -14,17 +13,11 @@ final class ColoredSessionTests: XCTestCase {
         return try entry.content(ContentLoadRequest(url: folder), mode: .colored)
     }
 
-    /// The solve mode is a reload choice: a demo and a scene folder load again in the other mode,
+    /// The solve mode is a reload choice: a scene folder loads again in the other mode,
     /// start from the beginning there, and run.
     func testTheSolveModeChangesOnReload() throws {
-        let demo = try SimulationContent.demo(named: "pyramid", configuration: Fixtures.configuration())
-        XCTAssertEqual(demo.choices.mode, .serial)
-        var choices = demo.choices
-        choices.mode = .colored
-        let coloredDemo = try demo.reloaded(choices)
-        XCTAssertEqual(coloredDemo.mode, .colored)
-        let folder = try content(Fixtures.golden("bounce"))
-        choices = folder.choices
+        let folder = try content(Fixtures.sceneIO("ragdoll"))
+        var choices = folder.choices
         XCTAssertEqual(choices.mode, .colored)
         choices.mode = .serial
         let serialFolder = try folder.reloaded(choices)
@@ -32,8 +25,9 @@ final class ColoredSessionTests: XCTestCase {
         XCTAssertNotNil(serialFolder.model)
         // Back again, from the reloaded content.
         choices.mode = .colored
-        XCTAssertEqual(try serialFolder.reloaded(choices).mode, .colored)
-        for content in [coloredDemo, serialFolder] {
+        let coloredFolder = try serialFolder.reloaded(choices)
+        XCTAssertEqual(coloredFolder.mode, .colored)
+        for content in [coloredFolder, serialFolder] {
             let session = try SimulationSession(content: content, backend: .metal)
             XCTAssertEqual(session.settings.mode, content.mode, content.name)
             try session.step(frames: 20)
@@ -113,10 +107,10 @@ final class ColoredSessionTests: XCTestCase {
     }
 
     func testContentRunsInTheModeItWasLoadedFor() throws {
-        let model = try Fixtures.folder(Fixtures.golden("bounce"))
+        let model = try Fixtures.folder(Fixtures.sceneIO("ragdoll"))
         XCTAssertEqual(model.mode, .serial)
         XCTAssertTrue(model.runs(on: .cpu) && model.runs(on: .metal))
-        let colored = try content(Fixtures.golden("bounce"))
+        let colored = try content(Fixtures.sceneIO("ragdoll"))
         XCTAssertEqual(colored.mode, .colored)
         XCTAssertFalse(colored.runs(on: .cpu))
         XCTAssertThrowsError(try SimulationSession(content: colored, backend: .cpu)) {

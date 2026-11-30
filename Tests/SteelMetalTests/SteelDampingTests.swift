@@ -2,7 +2,6 @@ import XCTest
 import Metal
 import simd
 import SteelCore
-import SteelDemos
 @testable import SteelMetal
 
 final class SteelDampingTests: XCTestCase {
@@ -301,7 +300,7 @@ final class SteelDampingTests: XCTestCase {
     }
 
     func testScalarKineticKickUsesDampedMassResponse() throws {
-        let compiled = try SteelSceneCompiler.compile(from: Demos.pendulum(links: 2, massRatio: 1), budget: .cpu)
+        let compiled = try SteelSceneCompiler.compile(from: SteelPassivePendulumTests.pendulum(links: 2, massRatio: 1), budget: .cpu)
         var model = compiled.model
         model.gravity = .zero
         model.authoredLinearDamping = 30
@@ -333,9 +332,30 @@ final class SteelDampingTests: XCTestCase {
         }
     }
 
-    func testDragPayloadDemoStartsWithStationaryCOM() throws {
+    private func spinningPairs(_ count: Int) -> PhysicsScene {
+        var scene = PhysicsScene(name: "spinning mass pairs")
+        scene.settings.rigidLinearDamping = 0
+        scene.settings.rigidAngularDamping = 3
+        let span: Float = 0.6, omega: Float = 0.4
+        let center = 10 * span / 10.01
+        for i in 0..<count {
+            let a = scene.addBody(size: F3(1, 0.04, 0.04), density: 0.01 / 0.0016, friction: 0,
+                                  position: F3(-center, Float(i), 2), velocity: F3(0, -omega * center, 0),
+                                  collisionEnabled: false)
+            let b = scene.addBody(size: F3(repeating: 0.2), density: 10 / 0.008, friction: 0,
+                                  position: F3(span - center, Float(i), 2), velocity: F3(0, omega * (span - center), 0),
+                                  collisionEnabled: false)
+            scene.bodies[a].angularVelocity = F3(0, 0, omega)
+            scene.bodies[b].angularVelocity = F3(0, 0, omega)
+            scene.addJoint(SceneJoint(bodyA: a, bodyB: b, rA: F3(0.5, 0, 0), rB: F3(-0.1, 0, 0),
+                                      stiffnessAng: .infinity, hingeAxis: F3(0, 0, 1)))
+        }
+        return scene
+    }
+
+    func testSpinningPairStartsWithStationaryCOM() throws {
         for scale in [1, 4] {
-            let scene = try XCTUnwrap(Demos.make("dragpayload", scale: scale))
+            let scene = spinningPairs(scale)
             let compiled = try SteelSceneCompiler.compile(from: scene, gravity: .zero)
             let model = compiled.model
             XCTAssertEqual(model.articulationCount, scale)
@@ -355,10 +375,10 @@ final class SteelDampingTests: XCTestCase {
         }
     }
 
-    func testDragPayloadDemoRetainsCOMWhileSpinDecays() throws {
+    func testSpinningPairRetainsCOMWhileSpinDecays() throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
 
-        let compiled = try SteelSceneCompiler.compile(from: Demos.dragPayload(scale: 2), gravity: .zero)
+        let compiled = try SteelSceneCompiler.compile(from: spinningPairs(2), gravity: .zero)
         let model = compiled.model
         let reader = SteelCPUSolver(model: model)
         func centers(_ state: SteelState) -> [F3] {

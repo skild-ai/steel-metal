@@ -1,19 +1,16 @@
+import SteelCollision
 import Foundation
 import Metal
 import simd
 import SteelControl
 import SteelCore
-import SteelDemos
 import SteelMetal
 import SteelNewtonScene
 import SteelScene
 import SteelSceneIO
 
-// steel-bench: per-step and per-frame timing of one scene through `DemoSolver`, the stepping code
-// the viewer and steel-demo share. See Documentation/Performance.md.
-
 let usage = """
-    usage: steel-bench <demo name | Newton scene folder> [options]
+    usage: steel-bench <Newton scene folder> [options]
            steel-bench --mode colored <scene folder>... [options]   (its options: run it without a folder)
       --mode <m>         serial (default): the solver for batches of worlds;
                          colored: the colored step, one world on Metal; a scene folder gets
@@ -70,24 +67,15 @@ func fail(_ message: String) -> Never {
 }
 
 var arguments = Array(CommandLine.arguments.dropFirst())
-// The solve mode. Scene folders in the colored mode go to ColoredBench.swift, which packs the
-// folder's exact geometry and paces frames like a viewer; everything else is timed below, a demo
-// in the colored mode through the colored step packed from its compiled model.
-var mode = SteelSolveMode.serial
 if let flag = arguments.firstIndex(of: "--mode") {
     guard flag + 1 < arguments.count, let chosen = SteelSolveMode(rawValue: arguments[flag + 1]) else {
         fail("--mode: serial or colored")
     }
-    mode = chosen
     arguments.removeSubrange(flag...flag + 1)
-    let folder = arguments.first.map {
-        FileManager.default.fileExists(atPath: URL(fileURLWithPath: $0).appendingPathComponent("scene.json").path)
-    }
-    if mode == .colored, folder != false { runColoredBench(arguments) }
+    if chosen == .colored { runColoredBench(arguments) }
 }
 guard let target = arguments.first, !target.hasPrefix("-") else { fail(usage) }
 arguments.removeFirst()
-let backend = DemoBackend.metal
 var frames = 120, warmup = 30, repeats = 3, worlds = 1
 var profileFrames = 0
 var idleMilliseconds = 0, pipelined = false
@@ -98,7 +86,7 @@ var capturePath: String?, captureStep = 60, everySubstep = false, iterationOverr
 var perSubstep = false, profile = false, json = false, noSleep = false
 var response = SteelArticulatedContactResponse.immediate
 var runsTask = false
-var pairsPerBody = DemoContacts.producerPairsPerBody, touchingPairsPerBody = 12
+var pairsPerBody = RigidContactBinding.defaultMaxPairsPerBody, touchingPairsPerBody = 12
 var rowsPerWorld: Int?, contactPairsPerWorld: Int?
 var showsMemory = false
 var showsRows = false
@@ -191,14 +179,14 @@ while !arguments.isEmpty {
     }
 }
 
-/// What the bench steps: the solver inputs of a compiled demo or scene folder.
+/// What the bench steps: the solver inputs of a compiled scene folder.
 struct Workload {
     var name: String
     var model: SteelModel
     var state: SteelState
     var options: SteelOptions
     var capacity: SteelCapacity
-    var contacts: DemoContacts?
+    var contacts: RigidContactBinding?
     var substeps: Int
     var dt: Float
     /// Runs once a frame: a scene folder's baked joint targets.
@@ -211,52 +199,38 @@ struct Workload {
 
 func load() throws -> Workload {
     let url = URL(fileURLWithPath: target)
-    if FileManager.default.fileExists(atPath: url.appendingPathComponent("scene.json").path) {
-        // The viewer's Newton folder path (NewtonSceneFolderLoader + SimulationContent.description).
-        let scene = try SteelScene.load(from: url)
-        let (description, _) = try NewtonSceneConversion.description(of: scene, lenient: true)
-        let replicated = worlds > 1 ? try description.replicated(worlds: worlds) : description
-        let compiled = try SceneCompiler.compile(
-            replicated, options: SceneCompileOptions(lenient: true, contacts: contactSource, maxHullVertices: hullVertexBudget))
-        var workload = Workload(
-            name: url.lastPathComponent, model: compiled.model, state: compiled.initialState,
-            options: compiled.options, capacity: compiled.capacity,
-            contacts: compiled.contacts.map(DemoContacts.init(binding:)),
-            substeps: compiled.substeps, dt: Float(compiled.dt))
-        if !scene.targets.isEmpty {
-            workload.controller = try BakedTargetPlayback(scene: scene, compiled: compiled)
-            workload.pathFrames = scene.targets.frames
-        }
-        if case .number(let body)? = scene.document.info?["tracked_body"],
-            let joint = scene.joints.child.firstIndex(of: Int(body))
-        {
-            var target = placement
-            if target == nil, case .array(let values)? = scene.document.info?["placement_target"], values.count == 3 {
-                let numbers = values.map { value -> Float in
-                    if case .number(let number) = value { return Float(number) }
-                    return .nan
-                }
-                target = SIMD3(numbers[0], numbers[1], numbers[2])
-            }
-            if let target {
-                workload.task = (compiled.steelCoordOfSceneCoord[scene.joints.qStart[joint]], target)
-            }
-        }
-        for issue in compiled.issues { FileHandle.standardError.write(Data("note: \(issue)\n".utf8)) }
-        return workload
+    // The viewer's Newton folder path (NewtonSceneFolderLoader + SimulationContent.description).
+    let scene = try SteelScene.load(from: url)
+    let (description, _) = try NewtonSceneConversion.description(of: scene, lenient: true)
+    let replicated = worlds > 1 ? try description.replicated(worlds: worlds) : description
+    let compiled = try SceneCompiler.compile(
+        replicated, options: SceneCompileOptions(lenient: true, contacts: contactSource, maxHullVertices: hullVertexBudget))
+    var workload = Workload(
+        name: url.lastPathComponent, model: compiled.model, state: compiled.initialState,
+        options: compiled.options, capacity: compiled.capacity,
+        contacts: compiled.contacts,
+        substeps: compiled.substeps, dt: Float(compiled.dt))
+    if !scene.targets.isEmpty {
+        workload.controller = try BakedTargetPlayback(scene: scene, compiled: compiled)
+        workload.pathFrames = scene.targets.frames
     }
-    guard let entry = DemoCatalog.entry(named: target) else { fail("no demo or scene folder named \(target)") }
-    var configuration = DemoRunConfiguration()
-    configuration.mode = mode
-    configuration.backend = backend
-    configuration.worlds = worlds
-    let setup = try DemoSetup(entry: entry, configuration: configuration)
-    let compiled = try setup.compile()
-    let options = configuration.options()
-    return Workload(
-        name: entry.name, model: compiled.model, state: compiled.initialState, options: options,
-        capacity: setup.initialCapacity(for: compiled), contacts: try setup.contacts(for: compiled),
-        substeps: configuration.substeps, dt: setup.solverDt)
+    if case .number(let body)? = scene.document.info?["tracked_body"],
+        let joint = scene.joints.child.firstIndex(of: Int(body))
+    {
+        var target = placement
+        if target == nil, case .array(let values)? = scene.document.info?["placement_target"], values.count == 3 {
+            let numbers = values.map { value -> Float in
+                if case .number(let number) = value { return Float(number) }
+                return .nan
+            }
+            target = SIMD3(numbers[0], numbers[1], numbers[2])
+        }
+        if let target {
+            workload.task = (compiled.steelCoordOfSceneCoord[scene.joints.qStart[joint]], target)
+        }
+    }
+    for issue in compiled.issues { FileHandle.standardError.write(Data("note: \(issue)\n".utf8)) }
+    return workload
 }
 
 func median(_ values: [Double]) -> Double {
@@ -301,32 +275,21 @@ if let reduction { options.contactReductionPolicy = reduction }
 if noPatchWrenches { options.patchWrenchContacts = false }
 let reportedIterations = "\(options.iterations)+\(options.velocityIterations)"
 
-/// The solver a frame steps: the one `DemoSolver` makes (exactly what the viewer runs), or the
-/// resident loop and the Metal solver built the way `DemoSolver` builds them, which expose the
-/// profiling hooks.
 enum Stepper {
     case resident(SteelResidentSolver)
     case metal(SteelMetalSolver)
-    case demo(any SteelSolving)
 }
 
 func makeSolver() throws -> Stepper {
-    if mode == .colored {
-        return .demo(
-            try DemoSolver.make(
-                model: workload.model, state: hostState, options: options, capacity: capacity, mode: .colored,
-                backend: backend, contacts: workload.contacts, frameDuration: workload.dt * Float(workload.substeps),
-                substeps: workload.substeps, name: workload.name))
-    }
     if let contacts = workload.contacts {
-        let producer = try contacts.binding.makeGPUProducer(
+        let producer = try contacts.makeGPUProducer(
             maxPairsPerBody: pairsPerBody, maxContactPairsPerBody: touchingPairsPerBody)
         if let count = producer.precomputedPairCount {
             print("broad phase precomputed \(count) topology-allowed collider pairs")
         }
         let resident = try SteelResidentSolver(
             model: workload.model, initialState: hostState, producer: producer,
-            bodyTargets: contacts.binding.bodyTargets, worldOrigins: contacts.binding.worldOrigins, options: options,
+            bodyTargets: contacts.bodyTargets, worldOrigins: contacts.worldOrigins, options: options,
             capacity: capacity, articulatedContactResponse: response)
         if everySubstep { resident.contactCadence = .everySubstep }
         return .resident(resident)
@@ -336,15 +299,6 @@ func makeSolver() throws -> Stepper {
     if everySubstep { solver.contactCadence = .everySubstep }
     try solver.uploadChecked(hostState, resetSolverHistory: true)
     return .metal(solver)
-}
-// These time the serial solvers' own dispatches and cadences.
-if mode == .colored {
-    for (set, option) in [
-        (capturePath != nil, "--capture-gputrace"), (pipelined, "--pipelined"), (profile, "--profile"),
-        (everySubstep, "--contacts-every-substep"), (perSubstep, "--cadence substep"),
-    ] where set {
-        fail("\(option) times the serial solvers; for the colored step's stages use --mode colored on a scene folder")
-    }
 }
 let solver: Stepper
 do { solver = try autoreleasepool { try makeSolver() } } catch { fail("solver: \(error)") }
@@ -357,9 +311,6 @@ func advance(_ steps: Int) throws -> Double {
     case .metal(let m):
         try m.run(steps: steps, dt: workload.dt)
         return m.lastGPUTime
-    case .demo(let d):
-        try d.advance(frames: 1, substeps: steps, dt: workload.dt)
-        return d.lastGPUTime ?? .nan
     }
 }
 
@@ -367,7 +318,6 @@ func download() throws {
     switch solver {
     case .resident(let r): try r.download(into: &hostState)
     case .metal(let m): m.download(into: &hostState)
-    case .demo(let d): d.download(into: &hostState)
     }
 }
 
@@ -387,7 +337,6 @@ func frame() throws -> (Double, Double) {
         switch solver {
         case .resident(let r): try r.uploadControls(hostState)
         case .metal(let m): m.uploadControls(hostState)
-        case .demo(let d): try d.uploadControls(hostState)
         }
     }
     if perSubstep {
@@ -412,7 +361,6 @@ if let capturePath {
     switch solver {
     case .resident(let r): queue = r.commandQueue
     case .metal(let m): queue = m.queue
-    case .demo: fail("--capture-gputrace: not available on the host contact feed")
     }
     let url = URL(fileURLWithPath: capturePath)
     try? FileManager.default.removeItem(at: url)
@@ -442,7 +390,6 @@ if let capturePath {
             pairs = "\(r.lastRunContactPairDemand.max() ?? 0)"
         case .metal(let m):
             rows = m.rowCapacityUsage.map(\.demanded).max() ?? 0
-        case .demo: break
         }
         print(
             "step stats  substeps \(workload.substeps), iterations \(options.iterations)+\(options.velocityIterations), "
@@ -533,12 +480,11 @@ let path: String
 switch solver {
 case .resident: path = "resident producer"
 case .metal: path = "built-in contacts"
-case .demo(let d): path = d.contactPath
 }
 let wallFrame = median(wall) * 1e3, gpuFrame = median(gpu) * 1e3
 if json {
     var record: [String: Any] = [
-        "scene": workload.name, "mode": mode.rawValue, "response": "\(response)", "backend": backend.description,
+        "scene": workload.name, "mode": "serial", "response": "\(response)", "backend": "metal",
         "worlds": worlds,
         "cadence": perSubstep ? "substep" : "frame", "substeps": workload.substeps,
         "massMatrixInterval": options.massMatrixInterval, "iterations": reportedIterations, "path": path, "frames": wall.count,
@@ -561,19 +507,18 @@ if json {
     print(String(decoding: data, as: UTF8.self))
 } else {
     print(
-        "scene       \(workload.name)  mode \(mode.rawValue)\(mode == .serial ? " (\(response))" : "")  backend \(backend)  worlds \(worlds)  path \(path)"
+        "scene       \(workload.name)  mode serial (\(response))  backend metal  worlds \(worlds)  path \(path)"
     )
     let cadence: String
-    if case .resident(let r) = solver {
+    switch solver {
+    case .resident(let r):
         cadence = options.sleepEnabled || !workload.model.kinematicRotations.isEmpty
             ? "every substep" : "\(r.contactCadence)"
-    } else if case .metal(let m) = solver {
+    case .metal(let m):
         cadence = options.sleepEnabled ? "every substep" : "\(m.contactCadence)"
-    } else {
-        cadence = mode == .colored ? "once per frame" : "every substep (host feed)"
     }
     print(
-        "contacts    \(mode == .colored ? (workload.contacts == nil ? "the model's shapes" : "the scene's colliders") + ", collided by the colored step" : workload.contacts == nil ? "built-in narrow phase" : "SteelCollision producer") "
+        "contacts    \(workload.contacts == nil ? "built-in narrow phase" : "SteelCollision producer") "
             + "(requested: \(contactSource.rawValue); the automatic rule takes the producer above 64 shaped bodies "
             + "or for geometry the built-in phase cannot hold), detection cadence \(cadence)")
     print(
@@ -609,7 +554,6 @@ if json {
         switch solver {
         case .resident(let r): print("layout      \(r.worldLayout)")
         case .metal(let m): print("layout      \(m.worldLayout)")
-        case .demo: break
         }
         print(
             "capacity    a world holds \(capacity.maxRowsPerWorld) rows and \(capacity.maxContactPairsPerWorld) contact pairs; "
@@ -620,7 +564,6 @@ if json {
         switch solver {
         case .resident(let r): snapshot = r.debugSnapshot()
         case .metal(let m): snapshot = m.debugSnapshot()
-        case .demo: snapshot = nil
         }
         if let snapshot {
             let names = [0: "contact", 2: "friction", 3: "joint limit", 4: "velocity limit", 5: "bilateral",
@@ -652,7 +595,6 @@ if json {
         switch solver {
         case .resident(let r): print("resident    the row solve had at most \(r.residentSolveGroupPeak) SIMD groups executing at once")
         case .metal(let m): print("resident    the row solve had at most \(m.residentSolveGroupPeak) SIMD groups executing at once")
-        case .demo: break
         }
     }
     let fastest = hostState.qd.map { $0.magnitude }.max() ?? 0
@@ -699,8 +641,6 @@ if profile {
                 m.profileDispatchesNextRun = true
                 try m.run(steps: workload.substeps, dt: workload.dt)
                 frames.append(m.lastDispatchProfile)
-            case .demo:
-                fail("--profile: not available on the host contact feed")
             }
         }
     } catch { fail("profile: \(error)") }

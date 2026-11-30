@@ -1,0 +1,347 @@
+"""Evaluate a recorded serial pullback on MLX's own Metal stream."""
+
+import ctypes
+from functools import lru_cache
+from pathlib import Path
+
+import mlx.core as mx
+
+from . import _dlpack, _native
+from ._native import BackwardBuffer
+from .errors import UnsupportedModelError
+
+
+class _RecordedBuffer:
+    def __init__(self, tape, index, shape):
+        self.shape = shape
+        self.ptr = ctypes.c_void_p()
+        _native.check(
+            _native.lib.steel_backward_recorded_buffer(
+                tape._handle, index, ctypes.byref(self.ptr)
+            )
+        )
+
+    def __dlpack_device__(self):
+        return _dlpack.KDL_METAL, 0
+
+    def __dlpack__(self, *, stream=None, max_version=None, **kwargs):
+        return _dlpack.export_capsule(
+            data=self.ptr.value,
+            device=self.__dlpack_device__(),
+            shape=self.shape,
+            owner=self,
+            versioned=max_version is not None and max_version[0] >= 1,
+            read_only=True,
+        )
+
+    def __del__(self):
+        if self.ptr:
+            _native.lib.steel_backward_release_buffer(self.ptr)
+
+
+@lru_cache(maxsize=32)
+def kernel(n, support_fd):
+    shader = (
+        Path(_native.shader_directory()) / "Serial/BackwardTape.metal"
+    ).read_text()
+    inputs = [
+        "mass",
+        "jac",
+        "samples",
+        "gains",
+        "seeds",
+        "normal",
+        "vectors",
+        "params",
+        "columns",
+        "effective",
+        "active",
+        "rows",
+        "geometry",
+    ]
+    if support_fd:
+        inputs.append("supportDifference")
+    return mx.fast.metal_kernel(
+        name=f"steel_scene_vjp_{n}" + ("_fd" if support_fd else ""),
+        input_names=inputs,
+        output_names=["out"],
+        header=f"#define BACKWARD_DOFS {n}\n#define BACKWARD_CONTACT_FD {int(support_fd)}\n"
+        + shader,
+        source=f"""
+        Config c = {{}};
+        c.worlds = uint(params[4]);
+        c.probes = uint(params[5]);
+        c.maxRows = (rows_shape[1] - 1) / (N + 1);
+        c.duration = params[0]; c.dt = params[1]; c.band = params[2]; c.friction = params[3];
+        backward_vjp(c, mass, (device const float4*)jac, (device const Sample*)samples,
+                  (device const float2*)gains, seeds, normal, vectors, out, thread_position_in_grid.x,
+                  columns, effective, (device const float4*)active, (device const float2*)rows, geometry
+                  {", supportDifference" if support_fd else ""});
+        """,
+    )
+
+
+class MLXRecording:
+    """Views of one completed interval. Evaluate all dependent MLX work before recording over the tape."""
+
+    def __init__(self, tape, *, _single=False):
+        if not hasattr(_native.lib, "steel_backward_recorded_buffer"):
+            raise UnsupportedModelError(
+                "MLX recordings require an updated serial SteelC library"
+            )
+        if tape._interval <= 0:
+            raise ValueError("expected a recorded interval")
+        steps = tape.substeps
+        tape = steps[0]
+        self.w, self.n, self.p = tape._sim.worlds, tape._sim.dofs_per_world, tape._count
+        w, n, p = self.w, self.n, self.p
+        shapes = [(w, n, n), (w, p, n, 4), (w, p, 16), (w, n, 2)]
+        shapes.extend([(w, 2 * n, n), (w, n, n), (w, n, 4)])
+        indices = [
+            BackwardBuffer.FACTORS, BackwardBuffer.PROBE_JACOBIAN, BackwardBuffer.PROBE_SAMPLES,
+            BackwardBuffer.DRIVE_GAINS, BackwardBuffer.FREE_COLUMNS, BackwardBuffer.EFFECTIVE_MASS,
+            BackwardBuffer.ACTIVE_DRIVES,
+        ]
+        capacity = ctypes.c_uint32()
+        _native.check(
+            _native.lib.steel_backward_get_contact_row_capacity(
+                tape._handle, ctypes.byref(capacity)
+            )
+        )
+        indices.extend([BackwardBuffer.CONTACT_BASIS, BackwardBuffer.CONTACT_GEOMETRY])
+        shapes.extend([(w, capacity.value * (n + 1) + 1, 2), (w, capacity.value, n)])
+        self.buffers = [
+            mx.zeros(shape)
+            if 0 in shape
+            else mx.from_dlpack(_RecordedBuffer(tape, i, shape), copy=False)
+            for i, shape in zip(indices, shapes, strict=True)
+        ]
+        self.anchor_layout = tape._anchor_layout()
+        p_anchor = self.anchor_layout[1].shape[1]
+        self.anchor_buffers = [
+            mx.from_dlpack(_RecordedBuffer(tape, i, shape), copy=False)
+            for i, shape in [
+                (BackwardBuffer.ANCHOR_BIRTH, (w, p_anchor, 6, n)),
+                (BackwardBuffer.ANCHOR_RESPONSE, (w, p_anchor, 6, 2, n)),
+            ]
+        ]
+        self._has_support_modes = tape.support_modes
+        self._following = (
+            [] if _single else [MLXRecording(t, _single=True) for t in steps[1:]]
+        )
+        self._sim = tape._sim
+        dt = tape._sim.dt
+        self.params = mx.array([dt, dt, tape._band, tape._friction, w, p])
+
+    @staticmethod
+    def backward_sequence(
+        recordings,
+        pose_seed,
+        velocity_seed,
+        *,
+        support_differences=None,
+        normal_seed=None,
+        impulse_seed=None,
+    ):
+        """Per-physics-step MLX VJPs, including cotangents through anchor creation.
+
+        A shared normal_seed and impulse_seed are applied at each substep, as
+        for a loss on impulses summed over the sequence.
+        """
+        from .backward_tape import _AnchorAdjoint
+
+        records = [step for r in recordings for step in (r, *r._following)]
+        if not records or any(r._sim is not records[0]._sim for r in records):
+            raise ValueError("expected scene contact recordings")
+        differences = (
+            [None] * len(records)
+            if support_differences is None
+            else list(support_differences)
+        )
+        pairs = list(zip(records, differences, strict=True))
+        history = _AnchorAdjoint([r.anchor_layout for r in records], mx)
+        result = []
+        for r, diff in reversed(pairs):
+            g = r._step_vjp(
+                pose_seed,
+                velocity_seed,
+                mx.zeros((r.w, r.p)) if normal_seed is None else normal_seed,
+                mx.zeros((r.w, r.p, 3)) if impulse_seed is None else impulse_seed,
+                support_difference=diff,
+            )
+            q = history.apply(
+                r.anchor_layout,
+                pose_seed,
+                velocity_seed,
+                g[0],
+                lambda: r.anchor_buffers[0],
+                lambda: r.anchor_buffers[1],
+            )
+            result.append(mx.concatenate([q[None], g[1:]], axis=0))
+            pose_seed, velocity_seed = q, g[1]
+        return result[::-1]
+
+    @property
+    def contact(self):
+        """Per-probe normal impulse, total world impulse xyz, and final substep impulse magnitude."""
+        sample = self.buffers[2]
+        normal, impulse, last = sample[..., 8], sample[..., 12:15], sample[..., 15]
+        for r in self._following:
+            dn, di, last = r.contact
+            normal, impulse = normal + dn, impulse + di
+        return normal, impulse, last
+
+    @staticmethod
+    def grouped_root(tape):
+        """Borrow the free-root XYZW quaternions in link order at the end of a grouped step.
+
+        Shape is (worlds, roots, 4), with the root axis omitted for one root.
+        """
+        roots = sum(link.joint == "free" and link.parent < 0 for link in tape._sim.links)
+        if not roots:
+            raise ValueError("the simulation has no free roots")
+        if roots > 1 and not hasattr(_native.lib, "steel_backward_create_scene_with_barrier"):
+            raise UnsupportedModelError("multi-root snapshots require an updated SteelC library")
+        shape = (tape._sim.worlds, 4) if roots == 1 else (tape._sim.worlds, roots, 4)
+        return mx.from_dlpack(
+            _RecordedBuffer(tape, BackwardBuffer.ROOT_QUATERNIONS, shape), copy=False
+        )
+
+    @staticmethod
+    def support_modes(tape, gap_directions=None):
+        """Return analytic velocity columns in per-support gap, vx, vy, vz order."""
+        w, n = tape._sim.worlds, tape._sim.dofs_per_world
+        has_xyz = hasattr(_native.lib, "steel_fd_configure_directions")
+        columns = mx.from_dlpack(
+            _RecordedBuffer(tape, BackwardBuffer.SUPPORT_MODES, (w, 12 if has_xyz else 8, n)),
+            copy=False,
+        )
+        if not has_xyz:
+            if gap_directions is not None:
+                raise UnsupportedModelError("directional support modes require an updated SteelC library")
+            return columns
+        modes = columns.reshape(w, 2, 6, n)
+        gap = modes[:, :, 2:3] if gap_directions is None else mx.sum(
+            modes[:, :, :3] * gap_directions[None, :, :, None], axis=2, keepdims=True
+        )
+        return mx.concatenate((gap, modes[:, :, 3:]), axis=2).reshape(w, 8, n)
+
+    def backward(
+        self,
+        pose_seed,
+        velocity_seed,
+        normal_seed,
+        impulse_seed,
+        *,
+        support_difference=None,
+    ):
+        if self._following:
+            if support_difference is not None:
+                raise ValueError(
+                    "use one FD correction per physics substep with backward_sequence"
+                )
+            grads = self.backward_sequence(
+                [self],
+                pose_seed,
+                velocity_seed,
+                normal_seed=normal_seed,
+                impulse_seed=impulse_seed,
+            )
+            return mx.concatenate([grads[0][:2], sum(g[2:] for g in grads)])
+        return self._step_vjp(
+            pose_seed,
+            velocity_seed,
+            normal_seed,
+            impulse_seed,
+            support_difference=support_difference,
+        )
+
+    def _step_vjp(
+        self,
+        pose_seed,
+        velocity_seed,
+        normal_seed,
+        impulse_seed,
+        *,
+        support_difference=None,
+    ):
+        if support_difference is not None and not self._has_support_modes:
+            raise ValueError(
+                "support_difference requires a recording with finite_difference=True"
+            )
+        return recorded_vjp(
+            self.buffers
+            if support_difference is None
+            else [*self.buffers, support_difference],
+            self.params,
+            pose_seed,
+            velocity_seed,
+            normal_seed,
+            impulse_seed,
+        )
+
+
+def recorded_vjp(
+    buffers,
+    params,
+    pose_seed,
+    velocity_seed,
+    normal_seed,
+    impulse_seed,
+):
+    """Apply the scene VJP, optionally replacing the two support responses with signed differences."""
+    w, p, n, _ = buffers[1].shape
+    seeds = mx.stack((pose_seed, velocity_seed))
+    if (
+        seeds.shape != (2, w, n)
+        or normal_seed.shape != (w, p)
+        or impulse_seed.shape != (w, p, 3)
+    ):
+        raise ValueError("invalid MLX tape cotangent shapes")
+    inputs = [seeds, normal_seed, impulse_seed]
+    if any(x.dtype != mx.float32 for x in inputs):
+        raise ValueError("MLX tape cotangents must be float32")
+
+    # MLX declares inputs shorter than eight elements in Metal's constant address space.
+    # The shared native kernel takes device pointers, including for single-world recordings.
+    def device_array(a):
+        if a.size == 0:
+            return mx.zeros(8, dtype=a.dtype)
+        if a.size < 8:
+            # Repeat complete worlds so row-capacity metadata stays valid.
+            return mx.concatenate([a] * ((8 + a.size - 1) // a.size), axis=0)
+        return a
+
+    arrays = [device_array(a) for a in [*buffers[:4], *inputs]]
+    arguments = [*arrays, params]
+    if len(buffers) not in (9, 10):
+        raise ValueError(
+            "expected a scene recording with optional finite-difference columns"
+        )
+    support_fd = len(buffers) == 10
+    if support_fd and (
+        p < 2
+        or p % 2
+        or buffers[-1].shape not in ((w, 8, n), (w, 12, n))
+        or buffers[-1].dtype != mx.float32
+    ):
+        raise ValueError(
+            "expected two equally sampled supports with four or six float32 contact columns each"
+        )
+    arguments.extend(device_array(a) for a in buffers[4:9])
+    if support_fd:
+        difference = buffers[-1]
+        if difference.shape == (w, 8, n):
+            # Four-column callers supply a vertical gap derivative.
+            modes = difference.reshape(w, 2, 4, n)
+            zeros = mx.zeros((w, 2, 2, n), dtype=mx.float32)
+            difference = mx.concatenate((zeros, modes), axis=2).reshape(w, 12, n)
+        arguments.append(device_array(difference))
+    compiled = kernel(n, support_fd)
+    return compiled(
+        inputs=arguments,
+        output_shapes=[(5, w, n)],
+        output_dtypes=[mx.float32],
+        grid=(w, 1, 1),
+        threadgroup=(32, 1, 1),
+    )[0]

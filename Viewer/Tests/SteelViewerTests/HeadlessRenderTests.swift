@@ -1,8 +1,8 @@
+import SteelMetal
 import ImageIO
 import MetalSimRenderer
 import simd
 import SteelCore
-import SteelDemos
 import XCTest
 @testable import SteelViewer
 @testable import SteelViewerRender
@@ -13,7 +13,7 @@ import XCTest
 final class HeadlessRenderTests: XCTestCase {
     static let width = 480, height = 300
 
-    func capture(_ content: SimulationContent, backend: DemoBackend = .metal) throws -> HeadlessCapture {
+    func capture(_ content: SimulationContent, backend: SteelBackend = .metal) throws -> HeadlessCapture {
         HeadlessCapture(
             stage: try ViewerStage.session(content, backend: backend, playing: false),
             width: Self.width, height: Self.height)
@@ -43,14 +43,8 @@ final class HeadlessRenderTests: XCTestCase {
         XCTAssertGreaterThan(changed, 200, "frame \(frames) looks like frame 0", file: file, line: line)
     }
 
-    func testPyramidRenders() throws {
-        try assertChanges(
-            try SimulationContent.demo(named: "pyramid", configuration: Fixtures.configuration()), frames: 45)
-    }
-
-    func testRobotDropRenders() throws {
-        try assertChanges(
-            try SimulationContent.demo(named: "robotdrop", configuration: Fixtures.configuration()), frames: 30)
+    func testImportedSceneRendersAndMoves() throws {
+        try assertChanges(Fixtures.folder(Fixtures.sceneIO("ragdoll")), frames: 30)
     }
 
     func testCaptureWritesFiles() throws {

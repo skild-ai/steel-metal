@@ -1,5 +1,4 @@
 import Foundation
-import SteelDemos
 import SteelMetal
 import SteelViewerRender
 
@@ -7,8 +6,6 @@ import SteelViewerRender
 public struct ViewerArguments {
     public enum Command: Equatable {
         case help
-        case list
-        case demo(String)
         /// A file or folder opened by the loader registered for the command (`ContentLoaders`).
         case load(String, URL)
         /// The scene folders listed in a directory's `index.json`, as cards that open in the
@@ -26,9 +23,10 @@ public struct ViewerArguments {
     }
 
     public var command: Command
-    /// Backend, worlds, scale, timing, iterations, tunables and the default controller. Scene
-    /// folders use only the backend (their timing and solver settings are the scene's).
-    public var configuration = DemoRunConfiguration()
+    public var mode: SteelSolveMode = .serial
+    public var backend: SteelBackend = .metal
+    public var worlds = 1
+    public var runsController = true
     public var paused = false
     public var headless: Headless?
     /// Window diagnostics: `--quit-after`, `--capture-gputrace`, `--capture-frames`.
@@ -40,14 +38,14 @@ public struct ViewerArguments {
     public var loadRequest: ContentLoadRequest? {
         guard case .load(_, let url) = command else { return nil }
         var request = ContentLoadRequest(url: url)
-        request.worlds = configuration.worlds
+        request.worlds = worlds
         request.base = base
-        request.runsController = configuration.usesDefaultController
+        request.runsController = runsController
         return request
     }
 
     public static var usage: String {
-        let backends = DemoBackend.all.map(\.description).joined(separator: ", ")
+        let backends = SteelBackend.allCases.map(\.description).joined(separator: ", ")
         let loaders = ContentLoaders.entries.map {
             "  steel-viewer \($0.command) <path> [options]".padding(toLength: 46, withPad: " ", startingAt: 0)
                 + $0.summary
@@ -55,8 +53,6 @@ public struct ViewerArguments {
         .joined(separator: "\n")
         return """
             usage:
-              steel-viewer list
-              steel-viewer demo <name> [options]
             \(loaders)
               steel-viewer gallery <directory>            the scenes listed in <directory>/index.json
 
@@ -65,18 +61,10 @@ public struct ViewerArguments {
                                   as fast as a frame can go, for files and scene folders (on Metal)
               --backend <b>       \(backends) (default metal)
               --paused            open paused (space plays, right arrow steps one frame)
-              --no-controller     do not run the default controller (demos) or the baked
-                                  target playback (scene folders)
+              --no-controller     disable baked target playback for scene folders
               --worlds <n>        batched copies, drawn on a grid (default 1)
             file options:
               --fixed, --floating weld the root to the world, or put it on a free joint
-            demo options:
-              --scale <n>         size picker: 1 (original), 2, 4, 8, 16 (default 1)
-              --dt <s>            frame length in seconds (default: the demo's)
-              --substeps <n>      solver steps per frame (default 4)
-              --iterations <n>    position iterations (default 6)
-              --velocity-iterations <n>   velocity iterations (default 1)
-              --param key=value   demo tunable (repeatable)
             headless rendering (no window):
               --headless          render offscreen instead of opening a window
               --frames <n>        frames to simulate (default 120)
@@ -105,10 +93,6 @@ public struct ViewerArguments {
         var parsed: ViewerArguments
         switch command {
         case "help", "--help", "-h": return ViewerArguments(command: .help)
-        case "list": parsed = ViewerArguments(command: .list)
-        case "demo":
-            guard let target = rest.popFirst(), !target.hasPrefix("-") else { throw fail("demo needs a demo name") }
-            parsed = ViewerArguments(command: .demo(target))
         case "gallery":
             guard let target = rest.popFirst(), !target.hasPrefix("-"), rest.isEmpty else {
                 throw fail("gallery requires one scene catalog directory")
@@ -121,8 +105,6 @@ public struct ViewerArguments {
         }
         var headless = false
         var frames: Int?, output: URL?, size: (Int, Int)?
-        var demoOnly: [String] = []
-        var fileOnly: [String] = []
         func value(_ flag: String) throws -> String {
             guard let next = rest.popFirst() else { throw fail("\(flag) needs a value") }
             return next
@@ -138,52 +120,25 @@ public struct ViewerArguments {
             switch flag {
             case "--backend":
                 let text = try value(flag)
-                guard let backend = DemoBackend(name: text) else {
+                guard let backend = SteelBackend(name: text) else {
                     throw fail("unknown backend \(text); the colored step is --mode colored")
                 }
-                parsed.configuration.backend = backend
+                parsed.backend = backend
             case "--mode":
                 let text = try value(flag)
                 guard let mode = SteelSolveMode(rawValue: text) else {
                     throw fail("--mode: serial or colored, got \(text)")
                 }
-                parsed.configuration.mode = mode
+                parsed.mode = mode
             case "--paused": parsed.paused = true
-            case "--no-controller": parsed.configuration.usesDefaultController = false
-            case "--worlds": parsed.configuration.worlds = try integer(flag, minimum: 1)
+            case "--no-controller":
+                parsed.runsController = false
+            case "--worlds":
+                parsed.worlds = try integer(flag, minimum: 1)
             case "--fixed":
                 parsed.base = .fixed
-                fileOnly.append(flag)
             case "--floating":
                 parsed.base = .floating
-                fileOnly.append(flag)
-            case "--scale":
-                parsed.configuration.scale = try integer(flag, minimum: 1)
-                demoOnly.append(flag)
-            case "--substeps":
-                parsed.configuration.substeps = try integer(flag, minimum: 1)
-                demoOnly.append(flag)
-            case "--iterations":
-                parsed.configuration.iterations = try integer(flag, minimum: 1)
-                demoOnly.append(flag)
-            case "--velocity-iterations":
-                parsed.configuration.velocityIterations = try integer(flag, minimum: 0)
-                demoOnly.append(flag)
-            case "--dt":
-                let text = try value(flag)
-                guard let dt = Float(text), dt.isFinite, dt > 0 else {
-                    throw fail("--dt expects positive seconds, got \(text)")
-                }
-                parsed.configuration.frameDt = dt
-                demoOnly.append(flag)
-            case "--param":
-                let text = try value(flag)
-                let parts = text.split(separator: "=", maxSplits: 1)
-                guard parts.count == 2, let number = Float(parts[1]) else {
-                    throw fail("--param expects key=value, got \(text)")
-                }
-                parsed.configuration.params[String(parts[0])] = number
-                demoOnly.append(flag)
             case "--quit-after":
                 let text = try value(flag)
                 guard let seconds = Double(text), seconds > 0 else {
@@ -209,12 +164,6 @@ public struct ViewerArguments {
                 size = (parts[0], parts[1])
             default: throw fail("unknown option \(flag)")
             }
-        }
-        if case .load = parsed.command, let flag = demoOnly.first {
-            throw fail("\(flag) applies to demos; a loaded file uses its own timing and settings")
-        }
-        if case .demo = parsed.command, let flag = fileOnly.first {
-            throw fail("\(flag) applies to loaded files")
         }
         if headless, parsed.window != WindowOptions() {
             throw fail("--quit-after and --capture-gputrace apply to the window, not --headless")

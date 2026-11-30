@@ -1,14 +1,68 @@
 """Keyframe and feedback controllers through the public simulation API."""
+import math
 from dataclasses import replace
 
 import numpy as np
 import pytest
 
 import steel_metal as sm
+from steel_metal import Box, Capsule, Collider, Ground, Link, Model, Pose
+
+
+def quadruped(*, stiffness: float = 80.0, damping: float = 2.0, height: float = 0.47,
+              ground: Ground = Ground(friction=1.0)) -> Model:
+    """A four-legged articulation on a ground plane: a box torso on a free
+    joint and four legs of a hip and a knee (revolute about y, PD-driven
+    toward the drive targets; 0 is straight down), with capsule links.
+
+    Joint coordinates: torso pose (7) then hip, knee per leg in the order
+    front-left, front-right, rear-left, rear-right (8); DOFs: 6 + 8."""
+    torso = Link(joint="free", parent_anchor=Pose((0.0, 0.0, height)), mass=6.0,
+                 inertia=(0.03, 0.13, 0.15), shape=Box((0.25, 0.12, 0.05)))
+    links = [torso]
+    segment = 0.2
+    rod = (segment * segment / 12.0)
+    for x, y in ((0.2, 0.12), (0.2, -0.12), (-0.2, 0.12), (-0.2, -0.12)):
+        hip = len(links)
+        for index, mass in ((0, 0.5), (1, 0.3)):
+            links.append(Link(
+                joint="revolute", parent=0 if index == 0 else hip,
+                parent_anchor=Pose((x, y, -0.05)) if index == 0 else Pose((0.0, 0.0, -0.5 * segment)),
+                child_anchor=Pose((0.0, 0.0, 0.5 * segment)), axis=(0.0, 1.0, 0.0), mass=mass,
+                inertia=(mass * rod, mass * rod, 1e-4), stiffness=stiffness, damping=damping,
+                limits=(-2.5, 2.5), shape=Capsule(0.025, 0.5 * segment - 0.025), friction=1.0))
+    return Model(ground=ground).add_articulation(links)
+
+
+def pushing_arm(*, stiffness: float = 300.0, damping: float = 30.0, box_position: tuple[float, float] = (0.55, 0.25),
+                ground: Ground = Ground(friction=0.6)) -> Model:
+    """A two-joint arm sweeping in the horizontal plane above a ground, and a
+    box on the ground within its reach.
+
+    Joints (named): ``shoulder`` and ``elbow``, revolute about z and PD-driven,
+    then ``box``, the box's free joint. Links (named): ``upper_arm`` (0.4 m),
+    ``forearm`` (0.35 m, with a paddle at its tip) and ``box`` (0.16 m cube).
+    The arm's capsules are posed colliders, so the sim runs on the collision
+    pipeline. At q = 0 the arm points along +x."""
+    lie_along_x = Pose(rotation=(0.0, math.sin(math.pi / 4), 0.0, math.cos(math.pi / 4)))
+    upper = Link(joint="revolute", name="upper_arm", joint_name="shoulder", parent_anchor=Pose((0.0, 0.0, 0.08)),
+                 axis=(0.0, 0.0, 1.0), mass=1.0, inertia=(1e-3, 0.0135, 0.0135), com=(0.2, 0.0, 0.0),
+                 stiffness=stiffness, damping=damping, friction=0.5,
+                 colliders=[Collider(Capsule(0.03, 0.17), Pose((0.2, 0.0, 0.0), lie_along_x.rotation))])
+    fore = Link(joint="revolute", name="forearm", joint_name="elbow", parent=0, parent_anchor=Pose((0.4, 0.0, 0.0)),
+                axis=(0.0, 0.0, 1.0), mass=0.8, inertia=(1e-3, 0.009, 0.009), com=(0.18, 0.0, 0.0),
+                stiffness=stiffness, damping=damping, friction=0.5,
+                colliders=[Collider(Capsule(0.03, 0.12), Pose((0.15, 0.0, 0.0), lie_along_x.rotation)),
+                           Collider(Box((0.02, 0.08, 0.05)), Pose((0.33, 0.0, 0.0)))])
+    half = 0.08
+    box = Link(joint="free", name="box", joint_name="box",
+               parent_anchor=Pose((box_position[0], box_position[1], half)), mass=0.5,
+               inertia=(0.5 * (2 * half) ** 2 / 6,) * 3, shape=Box((half, half, half)), friction=0.6)
+    return Model(ground=ground).add_articulation([upper, fore]).add_articulation([box])
 
 
 def test_arm_pushes_the_box_by_keyframes():
-    sim = sm.Sim(sm.pushing_arm(), worlds=2, dt=1 / 240, substeps=4)
+    sim = sm.Sim(pushing_arm(), worlds=2, dt=1 / 240, substeps=4)
     q = sim.joint_q.numpy().copy()
     q[:, sim.coord_slice("shoulder")] = 1.3
     sim.set_state(q)
@@ -29,7 +83,7 @@ def test_arm_pushes_the_box_by_keyframes():
 def test_controllers_drive_the_quadruped(kind):
     legs = ["front_left", "front_right", "rear_left", "rear_right"]
     joints = [f"{leg}_{part}" for leg in legs for part in ("hip", "knee")]
-    model = sm.quadruped()
+    model = quadruped()
     model.articulations[0] = [replace(link, joint_name=name)
                               for link, name in zip(model.articulations[0], ["root", *joints], strict=True)]
     sim = sm.Sim(model, worlds=8, dt=1 / 240, substeps=4, on_failure="isolate")

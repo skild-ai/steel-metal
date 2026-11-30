@@ -1,7 +1,7 @@
+import SteelMetal
 import Metal
 import simd
 import SteelCore
-import SteelDemos
 import XCTest
 @testable import SteelViewer
 @testable import SteelViewerRender
@@ -105,7 +105,7 @@ final class MouseSpringTests: XCTestCase {
     }
 
     func testSpringHoldsAndReleasesOnEveryBackend() throws {
-        for backend in DemoBackend.all {
+        for backend in SteelBackend.allCases {
             let session = try SimulationSession(content: Fixtures.probe(), backend: backend)
             let target = F3(0.3, -0.2, 1.3)
             try session.grab(MouseSpring(body: 0, localAnchor: .zero, target: target))

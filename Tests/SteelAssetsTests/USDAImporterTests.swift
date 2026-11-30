@@ -1,7 +1,6 @@
 import Foundation
 import simd
 import SteelAssets
-import SteelDemos
 import SteelScene
 import XCTest
 
@@ -147,7 +146,7 @@ final class USDAImporterTests: XCTestCase {
 
         let c = try SceneCompiler.compile(d, options: SceneCompileOptions(lenient: true))
         XCTAssertEqual(c.dof(ofJoint: "hinge"), 0)
-        let out = try CompiledSceneRunner(compiled: c, backend: .cpu).run(frames: 120)
+        let out = try c.run(frames: 120, on: .cpu)
         XCTAssertTrue(out.finite)
         // The drive pulls the link towards 30 degrees against gravity; the box lands on the plane.
         XCTAssertGreaterThan(out.state.q[0], 0.05)

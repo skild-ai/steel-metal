@@ -1,7 +1,6 @@
 import XCTest
 import simd
 import SteelCore
-import SteelDemos
 @testable import SteelMetal
 
 final class SteelFreeRotationTests: XCTestCase {
@@ -322,7 +321,16 @@ final class SteelFreeRotationTests: XCTestCase {
     }
 
     func testGyroFlightSceneKeepsStationaryCentersAndEnergy() throws {
-        let scene = Demos.gyroFlight()
+        var scene = PhysicsScene(name: "free anisotropic bodies")
+        scene.settings.dt = 1.0 / 240
+        scene.settings.gravity = 0
+        scene.settings.rigidAngularDamping = 0
+        scene.settings.rigidLinearDamping = 0
+        for (index, speed) in [Float(20), 100, 300].enumerated() {
+            let body = scene.addBody(size: F3(0.49, 0.095, 0.055), density: 400, friction: 0,
+                                     position: F3(Float(index), 0, 2))
+            scene.bodies[body].angularVelocity = F3(speed, speed / 5, speed / 2)
+        }
         let compiled = try SteelSceneCompiler.compile(
             from: scene, worlds: 2,
             gravity: F3(0, 0, scene.settings.gravity))

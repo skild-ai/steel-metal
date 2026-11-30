@@ -1,4 +1,3 @@
-import SteelDemos
 import SteelMetal
 import SteelViewerRender
 import SwiftUI
@@ -64,7 +63,7 @@ struct SettingsPanel: View {
                     get: { model.settings.backend },
                     set: { backend in model.change { $0.backend = backend } })
             ) {
-                ForEach(DemoBackend.all.filter { model.content.runs(on: $0) }, id: \.self) {
+                ForEach(SteelBackend.allCases.filter { model.content.runs(on: $0) }, id: \.self) {
                     Text(Self.backendLabel($0)).tag($0)
                 }
             }
@@ -149,20 +148,6 @@ struct SettingsPanel: View {
                 ) {
                     Text("Worlds: \(model.choices.worlds)")
                 }
-                if let source = model.choices.contacts {
-                    Picker(
-                        "Contacts",
-                        selection: Binding(
-                            get: { source },
-                            set: { value in
-                                var choices = model.choices
-                                choices.contacts = value
-                                model.reload(choices: choices, drawsCollision: model.drawsCollision)
-                            })
-                    ) {
-                        ForEach(DemoContactSource.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }
-                }
             }
             if model.content.collisionVisuals != nil {
                 Toggle(
@@ -204,7 +189,7 @@ struct SettingsPanel: View {
         }
     }
 
-    static func backendLabel(_ backend: DemoBackend) -> String {
+    static func backendLabel(_ backend: SteelBackend) -> String {
         switch backend {
         case .cpu: return "CPU"
         case .metal: return "Metal"

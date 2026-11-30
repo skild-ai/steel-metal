@@ -264,7 +264,7 @@ class Sim:
                  speculative_contact_gap_max: Optional[float] = None,
                  body_pair_reduction: Optional[bool] = None, body_pair_cell_size: Optional[float] = None,
                  deterministic: Optional[str] = None, update_mass_matrix_interval: Optional[int] = None,
-                 contact_regularization: Optional[float] = None, observables=()):
+                 contact_regularization: Optional[float] = None, observables=(), contact_probe_kernels: bool = False):
         if contact_response is None:
             contact_response = "scene" if preset == "scene" else "auto"
         for name, value, table in (("contact_response", contact_response, native.CONTACT_RESPONSE),
@@ -378,7 +378,10 @@ class Sim:
         model_handle = model._build()
         try:
             handle = ctypes.c_void_p()
-            native.check(native.lib.steel_sim_create(model_handle, ctypes.byref(desc), ctypes.byref(handle)))
+            if contact_probe_kernels and not hasattr(native.lib, "steel_fd_sim_create"):
+                raise UnsupportedModelError("contact probes require an updated serial SteelC library")
+            create = native.lib.steel_fd_sim_create if contact_probe_kernels else native.lib.steel_sim_create
+            native.check(create(model_handle, ctypes.byref(desc), ctypes.byref(handle)))
         finally:
             model._release(model_handle)
         self._handle = handle
@@ -761,6 +764,16 @@ class Sim:
                     raise InvalidArgumentError(f"{name}: {error}") from None
         return keep
 
+    def set_contact_refresh_substeps(self, substeps: int) -> None:
+        """Set the serial collision producer's maximum substeps between refreshes."""
+        self._check_open()
+        if not isinstance(substeps, (int, np.integer)) or not 1 <= substeps <= 0xffffffff:
+            raise InvalidArgumentError("contact refresh substeps must be a positive uint32")
+        configure = getattr(native.lib, "steel_sim_set_contact_refresh_substeps", None)
+        if configure is None:
+            raise UnsupportedModelError("contact refresh settings require an updated SteelC library")
+        native.check(configure(self._handle, int(substeps)))
+
     def step(self, substeps: Optional[int] = None, *, wait: bool = True, **inputs) -> None:
         """Advance every world by `substeps` (default: the Sim's) solver
         substeps of dt with controls held constant, in one GPU submission.
@@ -791,6 +804,56 @@ class Sim:
             native.check(native.lib.steel_sim_step_async(self._handle, n))
             self._pending.extend(keep)
         del keep
+
+    def backward_batch(self):
+        """Group contact solves across controls. Pass this context to each tape's step_sequence."""
+        from .backward_tape import BackwardBatch
+        self._check_open()
+        if not hasattr(native.lib, "steel_backward_finish_batch"):
+            raise UnsupportedModelError("batched backward recording requires an updated SteelC library")
+        return BackwardBatch(self)
+
+    def backward_tape(
+        self,
+        probes=(),
+        *,
+        plane_height=0.0,
+        box=None,
+        band=0.04,
+        friction=0.8,
+        contact_barrier_energy=None,
+        finite_difference=False,
+    ):
+        """Record the serial articulated and coupled Coulomb contact pullback.
+
+        Scene geometry supplies the contact witnesses. Optional (link, point,
+        radius) probes expose impulse losses and the two-support finite-difference
+        correction. Witness storage is allocated on demand.
+        contact_barrier_energy is the positive energy in joules per shape pair (default 10 µJ).
+        finite_difference=True prepares the columns used by ContactProbeBatch.
+        """
+        from .backward_tape import BackwardTape
+
+        return BackwardTape(
+            self,
+            probes,
+            plane_height,
+            box,
+            band,
+            friction,
+            contact_barrier_energy=contact_barrier_energy,
+            finite_difference=finite_difference,
+        )
+
+    @property
+    def serial_gpu_seconds(self) -> float:
+        """GPU command duration for the last serial step, including pose publication."""
+        self._check_open()
+        elapsed = ctypes.c_double()
+        native.check(
+            native.lib.steel_sim_serial_gpu_time(self._handle, ctypes.byref(elapsed))
+        )
+        return elapsed.value
 
     def synchronize(self) -> None:
         """Wait for steps submitted with ``wait=False`` and raise their

@@ -48,7 +48,7 @@ URDF, MJCF and USDA files load with `sm.load` (see
 import numpy as np, mlx.core as mx
 import steel_metal as sm
 
-model = sm.quadruped()                             # or sm.Model(ground=sm.Ground()).add_articulation([...])
+model = sm.load("robot.urdf")
 sim = sm.Sim(model, worlds=4096, dt=1/240, substeps=4, on_failure="reset")
 
 q, qd = sim.joint_q.mlx(), sim.joint_qd.mlx()      # MLX arrays over the solver's own memory
@@ -74,8 +74,6 @@ for t in range(1000):
 | `Model(articulations, gravity, ground=None)` / `Model.add_articulation(links)` | What one world contains. A sim replicates it into every world. Links are listed parents first. |
 | `pendulum_chain(links, length, mass, stiffness=0, damping=0, axis)` | An N-link chain hanging from the origin; starts horizontal (q = 0) and swings under gravity. No collision. |
 | `free_box(half_extents=(0.1,)*3, mass=1, height=0.5, friction=0.8, ground=Ground())` | A box on a free joint above a ground plane. q: position, quaternion (7); qd: linear, angular (6). |
-| `quadruped(stiffness=80, damping=2, height=0.47, ground=Ground(friction=1))` | A box torso on a free joint with four PD-driven legs (hip and knee about y, capsule links) on a ground plane. 15 coordinates, 14 DOFs. |
-| `pushing_arm(stiffness=300, damping=30, box_position=(0.55, 0.25))` | Named joints `shoulder`, `elbow` (revolute about z, driven) and `box` (free); links `upper_arm`, `forearm` (capsules and a paddle as posed colliders) and `box`. Runs on the collision pipeline. |
 
 Every model is checked before it reaches the solver: topology, finiteness, quaternions, axes,
 limits, shape sizes, friction and restitution. A bad model raises `InvalidArgumentError` and
@@ -170,7 +168,7 @@ too. An unknown name raises `KeyError` listing the known ones.
 
 ### Reset and state control
 
-These follow Newton's reset contract (Conformance/RESET.md). None of them advances physics; all
+These follow Newton's reset contract. None of them advances physics; all
 of them leave the other worlds bitwise untouched and refresh the body poses.
 
 | Call | What it does |
@@ -701,8 +699,7 @@ workstream: the per-articulation `J^T` walk is the open piece.
 - **Simulator-side observation, reward and termination.** Those belong to the experiment, in
   MLX; see the task hook design above for the GPU-resident form.
 - **Selecting a subset of worlds to step, CPU fallback, a gym adapter.** Out of scope.
-  Rendering is the optional `steel_metal.viewer` module, built from `Viewer/`
-  (Documentation/Viewer.md).
+  The [standalone viewer](Viewer.md) opens scene files and external catalogs.
 
 ## C ABI
 
@@ -760,3 +757,103 @@ the dylib and both bundles into a folder (by default `steel_metal/_lib`, as a wh
 them); the package loads `$STEEL_METAL_LIB`, then that staged copy, then the SwiftPM build.
 `tests/test_relocation.py` stages into a temporary directory and checks that a sim there compiles
 from the staged bundle.
+
+## Serial backward tape
+
+`sim.backward_tape()` records a hard serial Steel step and differentiates the outgoing pose tangent and velocity with respect to the incoming state, drive targets and applied torque. A separate collision query finds nearby witnesses from the scene’s shapes and collision filters. Ordinary frictional witnesses contribute one normal impulse and two tangential impulses. Their response couples every participating body through the drive-effective generalized mass, including bodies in different articulations. Actual rolling or torsion rows use Steel’s extended constraint derivative so their normal and friction budgets stay coupled.
+
+```python
+import numpy as np
+import steel_metal as sm
+
+settings = dict(dt=0.02, substeps=1, iterations=8, preset="newton", solve_mode="serial",
+                contacts="pipeline", contact_warmstart=True, nesterov=True)
+with sm.Sim(sm.free_box(), worlds=8, **settings) as sim:
+    tape = sim.backward_tape()
+    tape.step(1)
+    seed = np.zeros((sim.worlds, sim.dofs_per_world), dtype=np.float32)
+    seed[:, 2] = 1
+    result = tape.backward(np.zeros_like(seed), seed)
+    target_gradient = result["target_pos"]
+```
+
+Each world has its own candidate count and friction history. The default query band is 0.04 m. Set `contact_barrier_energy` in joules per shape pair to adjust the smoothing for a scene's mass and velocity scales. The default is 10 µJ, shared equally among the pair's witnesses. A candidate can therefore have a gradient on either side of the hard detector boundary. The finite width also leaves a small tangential velocity response on deeply sticking contacts. Forward positions, velocities and impulses always come from the configured hard solver.
+
+### Backpropagation across contact history
+
+`tape.step(n)` records the same collision refresh schedule as a held `sim.step(n)`. Its `backward` sums control gradients over the interval and carries cotangents through the creation of an anchor. For separately recorded actions, use the sequence pullback. It treats anchors established before the first recorded step as fixed initial history.
+
+```python
+early, late = sim.backward_tape(), sim.backward_tape()
+early.step(2, joint_torque=first_torque)
+late.step(2, joint_torque=second_torque)
+steps = early.backward_sequence([early, late], pose_seed, velocity_seed)
+initial_pose_gradient = steps[0]["q_tangent"]
+first_torque_gradient = steps[0]["joint_torque"] + steps[1]["joint_torque"]
+```
+
+The list contains one result per physics substep in forward order. A new recording replaces that tape. Use distinct tapes from the same simulator for contiguous intervals. A reset, restore or unrecorded advance starts a new differentiable segment. A one-step `backward` holds the incoming anchor history fixed. For explicit collision refresh on every physics step, use `tape.step_sequence([t0, t1, ...])`.
+
+For a closed-loop rollout, `sim.backward_batch()` lets the policy read the hard state after every control while the GPU groups independent contact solves across controls. Each physics step needs its own tape. For scenes with bounded contact storage, each hard step also runs its own candidate query, packs contact sites and updates anchor history on the GPU. Larger scenes use exact-sized host packing and can prefetch the next query into the current step. The reported forward GPU time includes any candidate query encoded in that step. A supplied sequence of tapes with up to two candidate bands can share one hard-step submission on the bounded path. Normal exit finishes and checks all contact derivatives before NumPy or MLX consumes them. If the body raises, the context discards the tapes and preserves the exception. Recorded forward steps still advance the simulator.
+
+```python
+tapes = [sim.backward_tape() for _ in range(horizon)]
+with sim.backward_batch() as batch:
+    for tape in tapes:
+        target = policy(sim.joint_q, sim.joint_qd)
+        tape.step_sequence([tape], batch=batch, target_pos=target)
+gradients = tapes[0].backward_sequence(tapes, pose_seed, velocity_seed)
+```
+
+`MLXRecording(tape)` borrows the completed Metal buffers. Its `backward` returns five planes in the order pose tangent, velocity, position target, velocity target and applied joint torque. `MLXRecording.backward_sequence(records, pose_seed, velocity_seed)` carries anchor cotangents across actions on the MLX stream. Evaluate dependent MLX arrays before re-recording the underlying tapes.
+
+On a completed tape, `tape.contact_solve_diagnostics` returns two NumPy arrays of shape `(substeps, worlds)`. `residual` is the maximum scaled residual of the smooth contact solve. `damped` identifies the worlds where the bounded solver used a damped implicit derivative at its best iterate. The native solver logs the first damped adjoint for the simulator. Reading diagnostics also emits a `RuntimeWarning` when any world is marked because damping can substantially change the derivative.
+
+`MLXRecording.grouped_root(tape)` reads the recorded XYZW rotation of each free root in link order. It returns `(worlds, roots, 4)`, with the root axis omitted when there is one root.
+
+Optional probes `(link, local_center_xyz, radius_m)` supply normal and vector impulse readouts. For these readouts, a site uses a local spherical approximation against a plane or an axis-aligned box. Probes are unnecessary for state gradients. Their `friction`, `plane_height` and `box` arguments apply to the impulse readout. The scene contact derivative uses the shapes’ combined friction. Request `observables="contact_f"` to retrieve hard contact forces separately.
+
+### Finite differences for support contacts
+
+The MLX pullback can replace the analytic response to translation along a support's world-space gap direction and incident world-space velocity with signed differences of the hard solver. Use a separate serial scratch simulator. Its nominal lanes and all signed lanes need the same initial states, controls, per-world model parameters, solver settings and contact history as the differentiated worlds. Keep the two simulators in step. Each scratch substep copies the nominal solver history, shares its free-motion factors, rebuilds collision candidates and solves all coupled rows for each perturbation.
+
+For two supports, list all sites on the first link followed by an equal number on the second. This example uses one sphere on each link. `model` is a supported robot with links named `left` and `right`; `q`, `qd` and `targets` are NumPy batches. `pose_seed` and `velocity_seed` are float32 MLX arrays in the tape's tangent coordinates.
+
+```python
+import mlx.core as mx
+import numpy as np
+import steel_metal as sm
+from steel_metal.contact_fd import ContactProbeBatch
+from steel_metal.backward_mlx import MLXRecording
+
+worlds = len(q)
+sites = [("left", (0, 0, 0), 0.05), ("right", (0, 0, 0), 0.05)]
+settings = dict(dt=0.02, substeps=1, iterations=8, preset="newton", solve_mode="serial",
+                contacts="pipeline", observables="contact_f", contact_warmstart=True, nesterov=True)
+with sm.Sim(model, worlds, **settings) as sim, sm.Sim(
+    model, worlds * 17, contact_probe_kernels=True, **settings
+) as scratch:
+    fd = ContactProbeBatch(scratch, worlds, ["left", "right"], gap=0.0001, speed=0.02)
+    sim.set_state(q, qd)
+    scratch.set_state(np.tile(q, (fd.lanes, 1)), np.tile(qd, (fd.lanes, 1)))
+    tape = sim.backward_tape(sites, finite_difference=True)
+    tape.step(1, target_pos=targets)
+    scratch.step(1, target_pos=np.tile(targets, (fd.lanes, 1)))
+    record = MLXRecording(tape)
+    result = record.backward(pose_seed, velocity_seed, mx.zeros((worlds, 2)),
+                             mx.zeros((worlds, 2, 3)), support_difference=fd.correction(tape))
+    mx.eval(result)
+```
+
+`fd.columns()` returns the raw derivative of solved generalized velocity, shaped `(worlds, 4 * supports, dofs)`. Each support contributes gap, then incident x, y and z velocity. `fd.correction(tape)` subtracts the matching analytic contact columns before insertion in the VJP. Other motion, geometry and contact directions retain their analytic treatment. Losses on the reported contact impulses also use the analytic impulse proxy.
+
+For a held control, use `scratch.step(1)` and read the columns after each physics substep. Set `sim.set_contact_refresh_substeps(1)` on the nominal simulator when advancing it across multiple substeps in one call.
+
+The scratch implementation supports one moving articulation of up to 64 DOFs with stationary terrain, one or two probed links, and external collision detection each substep. One support uses eight signed lanes plus one nominal lane. Two use sixteen plus one nominal lane. The integrated MLX replacement uses two equally sampled supports. The gap direction defaults to +z on each support. Pass `gap_directions` with one world-space vector per support for walls, ramps or supports with different orientations. The default half-widths are 0.1 mm and 0.02 m/s. At a contact switch the answer is a secant across that interval and depends on the widths.
+
+For a held control, allocate one tape per physics substep on the same simulator.
+`tapes[0].step_sequence(tapes, target_pos=target)` records those steps with
+collision refresh at each substep. Consume the tapes in
+reverse order and sum the target cotangents for the held control.
+
+The [support matrix and regression tests](SerialBackwardValidation.md) cover the supported derivatives and the limits of the approximation.

@@ -463,9 +463,6 @@ public enum JointMotorMode: Sendable, Equatable {
 }
 
 public struct SceneJoint {
-    /// Elastic rod constitutive law. Mutually exclusive with hinge/motor,
-    /// prismatic, fracture, and adaptive joint stiffness parameters.
-    public var cable: CableJointMaterial? = nil
     public var bodyA: Int  // -1 = world
     public var bodyB: Int
     public var rA: F3
@@ -922,7 +919,6 @@ public struct PhysicsScene {
     /// digest-preimage equality still closes the collision boundary.
     private var convexAssetIndexByDigest: [String: Int] = [:]
     public var joints: [SceneJoint] = []
-    public internal(set) var cables: [SceneCable] = []
     /// Optional coarse SE(3) solver blocks for stiff deformable assemblies.
     /// This accelerates their shared motion; every vertex retains its ordinary
     /// deformation DOFs. Groups must be disjoint and contain complete elastic

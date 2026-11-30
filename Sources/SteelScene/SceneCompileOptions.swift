@@ -5,7 +5,7 @@ public enum SceneContactSource: String, Sendable, CaseIterable, Equatable {
     /// SteelCollision's contact producer.
     case automatic
     /// Steel's built-in narrow phase; geometry it cannot hold is rejected (strict) or approximated
-    /// (lenient), see Documentation/Conformance.md.
+    /// (lenient), see Documentation/Assets.md.
     case builtIn = "built-in"
     /// SteelCollision's producer (`CompiledScene.contacts`): convex hulls, several offset shapes per
     /// body, planes anywhere, Newton's group, world and shape-pair filtering.

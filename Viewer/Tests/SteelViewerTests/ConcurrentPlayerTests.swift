@@ -2,7 +2,6 @@ import Foundation
 import Metal
 import simd
 import SteelCore
-import SteelDemos
 import SteelMetal
 import XCTest
 @testable import SteelViewer
@@ -12,7 +11,7 @@ import XCTest
 @MainActor
 final class ConcurrentPlayerTests: XCTestCase {
     private func player(
-        _ content: SimulationContent, backend: DemoBackend, playing: Bool = false
+        _ content: SimulationContent, backend: SteelBackend, playing: Bool = false
     ) throws -> ConcurrentSessionPlayer {
         let stage = try ViewerStage.session(content, backend: backend, playing: playing, concurrent: true)
         let player = try XCTUnwrap(stage.player as? ConcurrentSessionPlayer)
@@ -37,7 +36,7 @@ final class ConcurrentPlayerTests: XCTestCase {
     }
 
     func testSingleStepIsExactlyOneFrameAndAPausedSceneDoesNotDrift() throws {
-        let content = try SimulationContent.demo(named: "pyramid", configuration: Fixtures.configuration())
+        let content = Fixtures.probe()
         let player = try player(content, backend: .metal)
         player.stepOnce()
         try wait(player) { $0.frame == 1 }
@@ -67,7 +66,7 @@ final class ConcurrentPlayerTests: XCTestCase {
         let start = ContinuousClock.now
         player.isPlaying = true
         usleep(600_000)
-        let elapsed = FrameProfile.seconds(ContinuousClock.now - start)
+        let elapsed = (ContinuousClock.now - start) / .seconds(1)
         XCTAssertEqual(player.snapshot.time, elapsed, accuracy: 0.15, "one simulated second per second")
         player.isPlaying = false
         try wait(player) { !$0.isPlaying }
@@ -78,7 +77,7 @@ final class ConcurrentPlayerTests: XCTestCase {
     }
 
     func testSettingsApplyBetweenFramesAndBadOnesAreRefused() throws {
-        let content = try SimulationContent.demo(named: "pyramid", configuration: Fixtures.configuration())
+        let content = Fixtures.probe()
         let player = try player(content, backend: .metal)
         var settings = player.snapshot.settings
         settings.substeps = 4
@@ -109,8 +108,8 @@ final class ConcurrentPlayerTests: XCTestCase {
     }
 
     func testSolverPublishedPosesMatchKinematicsOnEveryBackend() throws {
-        let content = try SimulationContent.demo(named: "robotdrop", configuration: Fixtures.configuration(worlds: 2))
-        for backend in DemoBackend.all {
+        let content = try Fixtures.folder(Fixtures.sceneIO("ragdoll"), worlds: 2)
+        for backend in SteelBackend.allCases {
             let session = try SimulationSession(content: content, backend: backend)
             try session.step(frames: 5)
             let scene = try RenderScene(
@@ -123,7 +122,7 @@ final class ConcurrentPlayerTests: XCTestCase {
     }
 
     func testSettingsPanelReloadsWithOtherWorldsAndKeepsSolverSettings() throws {
-        let content = try SimulationContent.demo(named: "pyramid", configuration: Fixtures.configuration())
+        let content = try Fixtures.folder(Fixtures.sceneIO("ragdoll"))
         let stage = try ViewerStage.session(content, backend: .metal, playing: false, concurrent: true)
         XCTAssertNotNil(stage.settingsPanel, "the window's session has a settings panel")
         let player = try XCTUnwrap(stage.player as? ConcurrentSessionPlayer)

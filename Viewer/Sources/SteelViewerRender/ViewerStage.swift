@@ -41,7 +41,7 @@ public final class ViewerStage: GPUSimRendererSource {
             if quality.resolutionScale != oldValue.resolutionScale { resolutionDidChange?() }
         }
     }
-    public var renderScene: (any GPUSimRenderableScene)? { player.renderScene.scene }
+    public var renderScene: (any GPUSimRenderableScene)? { player.renderableScene }
 
     public func rendererWillDrawFrame() {
         beforeFrame?()
@@ -49,11 +49,7 @@ public final class ViewerStage: GPUSimRendererSource {
         let elapsed = lastDraw.map { now - $0 } ?? .zero
         lastDraw = now
         player.advance(wallSeconds: Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) * 1e-18)
-        lastAdvanceSeconds = FrameProfile.seconds(ContinuousClock.now - now)
-        if let profile = FrameProfile.shared {
-            profile.add(.advance, seconds: lastAdvanceSeconds)
-            if profile.frameDrawn() { onProfileComplete?() }
-        }
+        lastAdvanceSeconds = (ContinuousClock.now - now) / .seconds(1)
     }
 
     /// Main-thread seconds the last `rendererWillDrawFrame` spent in the player.
@@ -64,15 +60,9 @@ public final class ViewerStage: GPUSimRendererSource {
     /// Records a drawn frame whose draw call spent `rendererSeconds` in the renderer itself.
     func didDraw(rendererSeconds: Double) {
         let gpu = renderer.lastFrameGPUMilliseconds / 1000
-        if let profile = FrameProfile.shared {
-            profile.add(.render, seconds: rendererSeconds)
-            profile.add(.renderGPU, seconds: gpu)
-        }
         let sample = (rendererSeconds + gpu) * 1000
         renderMilliseconds = renderMilliseconds.map { $0 + (sample - $0) * 0.1 } ?? sample
     }
-    /// Called once when a `FrameProfile` measurement is complete (the window closes itself).
-    public var onProfileComplete: (() -> Void)?
     /// Called first thing before every drawn frame (window diagnostics such as GPU capture).
     public var beforeFrame: (() -> Void)?
 

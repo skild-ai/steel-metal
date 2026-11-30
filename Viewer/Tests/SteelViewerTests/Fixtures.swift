@@ -1,6 +1,7 @@
 import Foundation
+import XCTest
+import SteelControl
 import SteelCore
-import SteelDemos
 import SteelMetal
 @testable import SteelViewer
 @testable import SteelViewerRender
@@ -10,18 +11,14 @@ enum Fixtures {
     /// The steel-metal repository (this package's parent folder).
     static let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    static func golden(_ name: String) -> URL { repository.appendingPathComponent("Conformance/golden/\(name)") }
+    static func golden(_ name: String) throws -> URL {
+        guard let root = ProcessInfo.processInfo.environment["STEEL_GOLDEN_ROOT"] else {
+            throw XCTSkip("Set STEEL_GOLDEN_ROOT to the exported Newton fixtures for this test.")
+        }
+        return URL(fileURLWithPath: root).appendingPathComponent(name)
+    }
     static func sceneIO(_ name: String) -> URL {
         repository.appendingPathComponent("Tests/SteelSceneIOTests/Fixtures/\(name)")
-    }
-
-    /// A short, fast demo configuration: two substeps per frame on the given backend.
-    static func configuration(_ backend: DemoBackend = .metal, worlds: Int = 1) -> DemoRunConfiguration {
-        var config = DemoRunConfiguration()
-        config.backend = backend
-        config.substeps = 2
-        config.worlds = worlds
-        return config
     }
 
     /// One free body (a red sphere of radius 0.1) released at `start` under gravity, nothing else.
@@ -39,5 +36,28 @@ enum Fixtures {
             name: "probe", model: model, initialState: SteelState(model: model), options: SteelOptions(),
             capacity: SteelCapacity(), frameDt: 1.0 / 60, substeps: 2, controlSubsteps: 2,
             controller: nil, visuals: visuals, notes: [])
+    }
+}
+
+/// Drives an imported arm along a two-second ramp, or exercises preparation for an invalid DOF.
+final class TestRampController: Controller {
+    let dof: Int
+    let target: Float
+
+    init(dof: Int, target: Float) {
+        self.dof = dof
+        self.target = target
+    }
+
+    func prepare(for layout: ControlLayout) throws {
+        try layout.validate(dofs: [dof], for: "test ramp")
+    }
+
+    func control(_ time: ControlTime, state: ControlState, commands: ControlCommands) {
+        let elapsed = min(time.midpoint, 2)
+        for world in 0..<commands.layout.worlds {
+            commands.setTargetPosition(target * Float(elapsed / 2), world: world, dof: dof)
+            commands.setTargetVelocity(elapsed < 2 ? target / 2 : 0, world: world, dof: dof)
+        }
     }
 }

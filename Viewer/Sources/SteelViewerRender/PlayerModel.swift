@@ -8,7 +8,6 @@ public final class PlayerModel: ObservableObject {
     public let stage: ViewerStage
     @Published public private(set) var status: PlayerStatus
     /// Called when an external player finishes, to close the window.
-    var onFinished: (() -> Void)?
     private var timer: Timer?
 
     public static let refreshInterval: TimeInterval = 0.2
@@ -53,6 +52,5 @@ public final class PlayerModel: ObservableObject {
         current.renderMilliseconds = stage.renderMilliseconds
         current.renderPath = stage.quality.summary
         if current != status { status = current }
-        if (player as? ExternalPlayer)?.isFinished == true { onFinished?() }
     }
 }

@@ -2,7 +2,6 @@ import XCTest
 import Metal
 import simd
 import SteelCore
-import SteelDemos
 @testable import SteelMetal
 
 final class SteelInputValidationTests: XCTestCase {
@@ -126,15 +125,26 @@ final class SteelInputValidationTests: XCTestCase {
         XCTAssertEqual(after.qd, expected.qd)
     }
 
-    func testDemoCatalogAuthorsUnitBodyRotations() throws {
-        for name in Demos.all {
-            let scene = try XCTUnwrap(Demos.make(name, scale: 1, params: [:]))
-            for (index, body) in scene.bodies.enumerated() {
-                let q = body.rotation.vector
-                XCTAssertEqual(
-                    simd_length_squared(q), 1, accuracy: 1e-5,
-                    "\(name) body \(index): nonunit authored rotation")
-            }
+    func testRowGrowthPreservesIndependentContactCapacity() {
+        for pairs in [24, 128] {
+            let initial = SteelCapacity(maxRowsPerWorld: 64, maxContactPairsPerWorld: pairs)
+            let grown = initial.grown(toFit: 65)
+            XCTAssertEqual(grown, SteelCapacity(maxRowsPerWorld: 96, maxContactPairsPerWorld: pairs))
+            XCTAssertEqual(
+                grown.grown(toFit: 200),
+                SteelCapacity(maxRowsPerWorld: 200, maxContactPairsPerWorld: pairs))
         }
+        let coupled = SteelCapacity(maxRowsPerWorld: 64).grown(toFit: 65)
+        XCTAssertEqual(coupled, SteelCapacity(maxRowsPerWorld: 96))
+        XCTAssertEqual(coupled.grown(toFit: 200), SteelCapacity(maxRowsPerWorld: 200))
+    }
+
+    func testBackendNamesRoundTrip() {
+        XCTAssertEqual(SteelBackend.allCases, [.cpu, .metal])
+        XCTAssertNil(SteelBackend(name: "colored"), "colored is a solve mode, not a backend")
+        for backend in SteelBackend.allCases {
+            XCTAssertEqual(SteelBackend(name: backend.description), backend)
+        }
+        XCTAssertNil(SteelBackend(name: "metal-nonsense"))
     }
 }
