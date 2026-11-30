@@ -95,7 +95,7 @@ final class ColoredSolverTests: XCTestCase {
     func testBothFormsOfTheStepAgree() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         for folder in [
-            ColoredFixtures.scene("ragdoll"), ColoredFixtures.scene("linkages"), ColoredFixtures.golden("box_drop"),
+            ColoredFixtures.scene("ragdoll"), ColoredFixtures.scene("linkages"), ColoredFixtures.scene("kinematic"),
         ] {
             let input = try ColoredSceneInput(newtonScene: SteelScene.load(from: folder))
             let one = try ColoredSolver(
@@ -116,7 +116,7 @@ final class ColoredSolverTests: XCTestCase {
     /// scene: after half a second every body is in the same place to a millimetre.
     func testADescriptionAndItsFolderStepAlike() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        for folder in [ColoredFixtures.golden("box_drop"), ColoredFixtures.scene("ragdoll")] {
+        for folder in [try ColoredFixtures.golden("box_drop"), ColoredFixtures.scene("ragdoll")] {
             let scene = try SteelScene.load(from: folder)
             let direct = try ColoredSolver(
                 scene: try ColoredScenePacker.pack(ColoredSceneInput(newtonScene: scene)), device: device,

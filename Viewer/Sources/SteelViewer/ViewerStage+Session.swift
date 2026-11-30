@@ -1,5 +1,5 @@
+import SteelMetal
 import Metal
-import SteelDemos
 import SteelViewerRender
 
 extension ViewerStage {
@@ -7,7 +7,7 @@ extension ViewerStage {
     /// `SessionPlayer` stepping on the main thread (headless capture, tests), or, `concurrent`, with
     /// a `ConcurrentSessionPlayer` stepping on a thread of its own (the window).
     public static func session(
-        _ content: SimulationContent, backend: DemoBackend, playing: Bool,
+        _ content: SimulationContent, backend: SteelBackend, playing: Bool,
         concurrent: Bool = false
     ) throws -> ViewerStage {
         try session(

@@ -165,3 +165,47 @@ public struct CompiledScene {
         return Transform(position: pose.position, rotation: (pose.rotation * r.inverse).normalized)
     }
 }
+
+extension CompiledScene {
+    public struct Outcome {
+        /// Frames simulated (the frame that went non-finite, when `finite` is false).
+        public var frames: Int
+        public var finite: Bool
+        /// Largest |qd| entry at the end.
+        public var peakSpeed: Float
+        public var state: SteelState
+    }
+
+    /// Simulates `frames` frames of `substeps` solver steps.
+    public func run(frames: Int, on backend: SteelBackend) throws -> Outcome {
+        var capacity = self.capacity
+        var state = initialState
+        func makeSolver() throws -> any SteelSolving {
+            try backend.makeSolver(
+                model: model, state: state, options: options, capacity: capacity,
+                contacts: contacts, articulatedContactResponse: articulatedContactResponse)
+        }
+        var solver = try makeSolver()
+        for frame in 0..<frames {
+            var attempts = 0
+            while true {
+                do {
+                    try solver.advance(frames: 1, substeps: substeps, dt: Float(dt))
+                    break
+                } catch {
+                    guard let demanded = SteelCapacity.rowOverflowDemand(error), attempts < 6 else { throw error }
+                    attempts += 1
+                    capacity = capacity.grown(toFit: demanded)
+                    solver = try makeSolver()
+                }
+            }
+            solver.download(into: &state)
+            let finite = state.q.allSatisfy(\.isFinite) && state.qd.allSatisfy(\.isFinite)
+            if !finite {
+                return Outcome(frames: frame + 1, finite: false, peakSpeed: .nan, state: state)
+            }
+        }
+        let peak = state.qd.map(abs).max() ?? 0
+        return Outcome(frames: frames, finite: true, peakSpeed: peak, state: state)
+    }
+}

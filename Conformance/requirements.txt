@@ -1,4 +1,0 @@
-newton @ git+https://github.com/skild-ai/newton@a7a32688f162d7fc6b2933b9beccca0d9321d5ab
-numpy==2.5.4
-scipy==1.18.1
-warp-lang==1.19.0

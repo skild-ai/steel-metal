@@ -1,4 +1,3 @@
-import SteelDemos
 import Foundation
 import Metal
 import simd
@@ -12,7 +11,7 @@ import XCTest
 @MainActor
 final class ConcurrentPlayerTests: XCTestCase {
     private func player(
-        _ content: SimulationContent, backend: DemoBackend, playing: Bool = false
+        _ content: SimulationContent, backend: SteelBackend, playing: Bool = false
     ) throws -> ConcurrentSessionPlayer {
         let stage = try ViewerStage.session(content, backend: backend, playing: playing, concurrent: true)
         let player = try XCTUnwrap(stage.player as? ConcurrentSessionPlayer)
@@ -109,8 +108,8 @@ final class ConcurrentPlayerTests: XCTestCase {
     }
 
     func testSolverPublishedPosesMatchKinematicsOnEveryBackend() throws {
-        let content = try Fixtures.folder(Fixtures.golden("floating_base"), worlds: 2)
-        for backend in DemoBackend.all {
+        let content = try Fixtures.folder(Fixtures.sceneIO("ragdoll"), worlds: 2)
+        for backend in SteelBackend.allCases {
             let session = try SimulationSession(content: content, backend: backend)
             try session.step(frames: 5)
             let scene = try RenderScene(
@@ -123,7 +122,7 @@ final class ConcurrentPlayerTests: XCTestCase {
     }
 
     func testSettingsPanelReloadsWithOtherWorldsAndKeepsSolverSettings() throws {
-        let content = try Fixtures.folder(Fixtures.golden("bounce"))
+        let content = try Fixtures.folder(Fixtures.sceneIO("ragdoll"))
         let stage = try ViewerStage.session(content, backend: .metal, playing: false, concurrent: true)
         XCTAssertNotNil(stage.settingsPanel, "the window's session has a settings panel")
         let player = try XCTUnwrap(stage.player as? ConcurrentSessionPlayer)

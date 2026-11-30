@@ -1,6 +1,5 @@
 import Foundation
 import SteelControl
-import SteelDemos
 import SteelAssets
 import SteelScene
 import SteelViewerRender
@@ -34,7 +33,7 @@ extension SimulationContent {
                 controlSubsteps: control == nil ? compiled.substeps : (controlSubsteps ?? compiled.substeps),
                 controller: control,
                 visuals: VisualScene(description: replicated, compiled: compiled, textures: textures),
-                draggable: draggable, notes: notes, contacts: compiled.contacts.map(DemoContacts.init(binding:)))
+                draggable: draggable, notes: notes, contacts: compiled.contacts)
             content.collisionVisuals = VisualScene(description: replicated, compiled: compiled, collisionOnly: true)
             return content
         } catch let error as ViewerError {

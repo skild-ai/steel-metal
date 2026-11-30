@@ -1,9 +1,9 @@
+import SteelCollision
 import Foundation
 import Metal
 import simd
 import SteelControl
 import SteelCore
-import SteelDemos
 import SteelMetal
 import SteelNewtonScene
 import SteelScene
@@ -86,7 +86,7 @@ var capturePath: String?, captureStep = 60, everySubstep = false, iterationOverr
 var perSubstep = false, profile = false, json = false, noSleep = false
 var response = SteelArticulatedContactResponse.immediate
 var runsTask = false
-var pairsPerBody = DemoContacts.producerPairsPerBody, touchingPairsPerBody = 12
+var pairsPerBody = RigidContactBinding.defaultMaxPairsPerBody, touchingPairsPerBody = 12
 var rowsPerWorld: Int?, contactPairsPerWorld: Int?
 var showsMemory = false
 var showsRows = false
@@ -186,7 +186,7 @@ struct Workload {
     var state: SteelState
     var options: SteelOptions
     var capacity: SteelCapacity
-    var contacts: DemoContacts?
+    var contacts: RigidContactBinding?
     var substeps: Int
     var dt: Float
     /// Runs once a frame: a scene folder's baked joint targets.
@@ -208,7 +208,7 @@ func load() throws -> Workload {
     var workload = Workload(
         name: url.lastPathComponent, model: compiled.model, state: compiled.initialState,
         options: compiled.options, capacity: compiled.capacity,
-        contacts: compiled.contacts.map(DemoContacts.init(binding:)),
+        contacts: compiled.contacts,
         substeps: compiled.substeps, dt: Float(compiled.dt))
     if !scene.targets.isEmpty {
         workload.controller = try BakedTargetPlayback(scene: scene, compiled: compiled)
@@ -282,14 +282,14 @@ enum Stepper {
 
 func makeSolver() throws -> Stepper {
     if let contacts = workload.contacts {
-        let producer = try contacts.binding.makeGPUProducer(
+        let producer = try contacts.makeGPUProducer(
             maxPairsPerBody: pairsPerBody, maxContactPairsPerBody: touchingPairsPerBody)
         if let count = producer.precomputedPairCount {
             print("broad phase precomputed \(count) topology-allowed collider pairs")
         }
         let resident = try SteelResidentSolver(
             model: workload.model, initialState: hostState, producer: producer,
-            bodyTargets: contacts.binding.bodyTargets, worldOrigins: contacts.binding.worldOrigins, options: options,
+            bodyTargets: contacts.bodyTargets, worldOrigins: contacts.worldOrigins, options: options,
             capacity: capacity, articulatedContactResponse: response)
         if everySubstep { resident.contactCadence = .everySubstep }
         return .resident(resident)

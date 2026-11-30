@@ -53,8 +53,7 @@ public struct SceneDocument: Codable, Sendable {
     public var jointTypeNames: [String: Int]?
     /// Newton's geometry type names to codes at export time; checked against `SceneGeoType`.
     public var geoTypeNames: [String: Int]?
-    /// Newton's world of every body and joint, written by the conformance exporter
-    /// (Conformance/scene_export.py) for multi-world models. Absent: one world, everything in it.
+    /// Newton’s world assignments for multi-world models. When absent, all entities belong to one world.
     public var worlds: SceneWorlds?
 
     enum CodingKeys: String, CodingKey {

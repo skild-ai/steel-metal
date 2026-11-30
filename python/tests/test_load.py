@@ -1,5 +1,6 @@
 """Loading URDF, MJCF and USDA files through libSteelC's native importers."""
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -175,19 +176,20 @@ def _rpy_quaternion(roll, pitch, yaw):
             cr * cp * cy + sr * sp * sy)
 
 
-MULTI_WORLD = REPO / "Conformance" / "golden" / "multi_world"
-
-
 def test_multi_world_scene_folder_loads_one_world_to_replicate():
+    root = os.getenv("STEEL_GOLDEN_ROOT")
+    if not root:
+        pytest.skip("Set STEEL_GOLDEN_ROOT to the exported Newton fixtures for this test.")
+    folder = Path(root) / "multi_world"
     with pytest.raises(sm.InvalidArgumentError, match="world="):
-        sm.load(MULTI_WORLD)
+        sm.load(folder)
     with pytest.raises(sm.InvalidArgumentError, match="local world"):
-        sm.load(MULTI_WORLD, world=4)
+        sm.load(folder, world=4)
     import json
-    scene = json.loads((MULTI_WORLD / "scene.json").read_text())
+    scene = json.loads((folder / "scene.json").read_text())
     owner = np.asarray(scene["worlds"]["body"])
     authored = np.asarray(scene["bodies"]["q"], dtype=np.float32).reshape(len(owner), 7)[owner == 1]
-    with sm.Sim(sm.load(MULTI_WORLD, world=1), 3) as sim:
+    with sm.Sim(sm.load(folder, world=1), 3) as sim:
         assert sim.worlds == 3
         assert sim.links_per_world == len(authored)
         def check():

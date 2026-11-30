@@ -1,4 +1,5 @@
 import Foundation
+import XCTest
 import SteelCore
 import SteelMetal
 @testable import SteelViewer
@@ -9,7 +10,12 @@ enum Fixtures {
     /// The steel-metal repository (this package's parent folder).
     static let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    static func golden(_ name: String) -> URL { repository.appendingPathComponent("Conformance/golden/\(name)") }
+    static func golden(_ name: String) throws -> URL {
+        guard let root = ProcessInfo.processInfo.environment["STEEL_GOLDEN_ROOT"] else {
+            throw XCTSkip("Set STEEL_GOLDEN_ROOT to the exported Newton fixtures for this test.")
+        }
+        return URL(fileURLWithPath: root).appendingPathComponent(name)
+    }
     static func sceneIO(_ name: String) -> URL {
         repository.appendingPathComponent("Tests/SteelSceneIOTests/Fixtures/\(name)")
     }

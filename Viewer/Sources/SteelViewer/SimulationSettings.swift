@@ -1,5 +1,4 @@
 import SteelCore
-import SteelDemos
 import SteelMetal
 
 /// The solver settings a running session can change: what the settings panel edits and
@@ -23,7 +22,7 @@ public struct SimulationSettings: Equatable, Sendable {
     public var velocityIterations: Int
     /// Serial sweeps on `backend`, or the colored step, which runs on Metal.
     public var mode: SteelSolveMode
-    public var backend: DemoBackend
+    public var backend: SteelBackend
     public var articulatedContactResponse: SteelArticulatedContactResponse
     public var preset: Preset
     /// Multiplies the model's gravity (0 turns it off).
@@ -32,7 +31,7 @@ public struct SimulationSettings: Equatable, Sendable {
     public var contactRegularization: Float
 
     /// The content's own settings, in the mode it was loaded for, on `backend`.
-    public init(content: SimulationContent, backend: DemoBackend) {
+    public init(content: SimulationContent, backend: SteelBackend) {
         substeps = content.substeps
         iterations = content.options.iterations
         velocityIterations = content.options.velocityIterations
@@ -45,7 +44,7 @@ public struct SimulationSettings: Equatable, Sendable {
     }
 
     public init(
-        substeps: Int, iterations: Int, velocityIterations: Int, mode: SteelSolveMode = .serial, backend: DemoBackend,
+        substeps: Int, iterations: Int, velocityIterations: Int, mode: SteelSolveMode = .serial, backend: SteelBackend,
         articulatedContactResponse: SteelArticulatedContactResponse, preset: Preset = .loaded, gravityScale: Float = 1,
         contactRegularization: Float = 0
     ) {

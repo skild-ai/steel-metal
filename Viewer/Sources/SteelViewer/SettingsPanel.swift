@@ -1,4 +1,3 @@
-import SteelDemos
 import SteelMetal
 import SteelViewerRender
 import SwiftUI
@@ -64,7 +63,7 @@ struct SettingsPanel: View {
                     get: { model.settings.backend },
                     set: { backend in model.change { $0.backend = backend } })
             ) {
-                ForEach(DemoBackend.all.filter { model.content.runs(on: $0) }, id: \.self) {
+                ForEach(SteelBackend.allCases.filter { model.content.runs(on: $0) }, id: \.self) {
                     Text(Self.backendLabel($0)).tag($0)
                 }
             }
@@ -190,7 +189,7 @@ struct SettingsPanel: View {
         }
     }
 
-    static func backendLabel(_ backend: DemoBackend) -> String {
+    static func backendLabel(_ backend: SteelBackend) -> String {
         switch backend {
         case .cpu: return "CPU"
         case .metal: return "Metal"

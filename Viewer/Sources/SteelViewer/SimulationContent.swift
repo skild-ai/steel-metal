@@ -1,7 +1,7 @@
+import SteelCollision
 import Metal
 import SteelControl
 import SteelCore
-import SteelDemos
 import SteelMetal
 import SteelViewerRender
 
@@ -42,7 +42,7 @@ public struct SimulationContent {
     public var notes: [String]
     /// SteelCollision's contact producer setup, when contacts come from it rather than the
     /// solver's built-in narrow phase.
-    public var contacts: DemoContacts?
+    public var contacts: RigidContactBinding?
     public var reducedBodies: [SteelReducedBody] = []
     /// The collision shapes, drawn instead of `visuals` when asked (scene descriptions; nil when the
     /// visuals already are the collision shapes).
@@ -60,7 +60,7 @@ public struct SimulationContent {
         name: String, model: SteelModel, initialState: SteelState, options: SteelOptions,
         capacity: SteelCapacity, frameDt: Float, substeps: Int, controlSubsteps: Int,
         controller: Controller?, visuals: VisualScene, draggable: DragPolicy = .all, notes: [String],
-        contacts: DemoContacts? = nil, mode: SteelSolveMode = .serial
+        contacts: RigidContactBinding? = nil, mode: SteelSolveMode = .serial
     ) {
         self.name = name
         source = .model(model)
@@ -145,7 +145,7 @@ public struct SimulationContent {
         }
     }
     /// The backends the content runs on: the colored step runs on Metal.
-    public func runs(on backend: DemoBackend) -> Bool {
+    public func runs(on backend: SteelBackend) -> Bool {
         backend == .metal || (mode == .serial && reducedBodies.isEmpty)
     }
 
@@ -159,9 +159,9 @@ public struct SimulationContent {
         do {
             switch source {
             case .model(let model):
-                return try DemoSolver.make(
+                return try settings.backend.makeSolver(
                     model: settings.model(model), state: state, options: settings.options(loaded: options),
-                    capacity: capacity, mode: mode, backend: settings.backend, contacts: contacts,
+                    capacity: capacity, mode: mode, contacts: contacts,
                     articulatedContactResponse: settings.articulatedContactResponse, frameDuration: frameDt,
                     substeps: settings.substeps, name: name, reducedBodies: reducedBodies)
             case .scene(let scene):

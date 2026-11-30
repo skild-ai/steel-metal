@@ -124,4 +124,27 @@ final class SteelInputValidationTests: XCTestCase {
         XCTAssertEqual(after.q, expected.q)
         XCTAssertEqual(after.qd, expected.qd)
     }
+
+    func testRowGrowthPreservesIndependentContactCapacity() {
+        for pairs in [24, 128] {
+            let initial = SteelCapacity(maxRowsPerWorld: 64, maxContactPairsPerWorld: pairs)
+            let grown = initial.grown(toFit: 65)
+            XCTAssertEqual(grown, SteelCapacity(maxRowsPerWorld: 96, maxContactPairsPerWorld: pairs))
+            XCTAssertEqual(
+                grown.grown(toFit: 200),
+                SteelCapacity(maxRowsPerWorld: 200, maxContactPairsPerWorld: pairs))
+        }
+        let coupled = SteelCapacity(maxRowsPerWorld: 64).grown(toFit: 65)
+        XCTAssertEqual(coupled, SteelCapacity(maxRowsPerWorld: 96))
+        XCTAssertEqual(coupled.grown(toFit: 200), SteelCapacity(maxRowsPerWorld: 200))
+    }
+
+    func testBackendNamesRoundTrip() {
+        XCTAssertEqual(SteelBackend.allCases, [.cpu, .metal])
+        XCTAssertNil(SteelBackend(name: "colored"), "colored is a solve mode, not a backend")
+        for backend in SteelBackend.allCases {
+            XCTAssertEqual(SteelBackend(name: backend.description), backend)
+        }
+        XCTAssertNil(SteelBackend(name: "metal-nonsense"))
+    }
 }

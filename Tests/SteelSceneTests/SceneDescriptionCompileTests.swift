@@ -1,7 +1,6 @@
 import simd
 import Metal
 import SteelCore
-import SteelDemos
 import SteelMetal
 import SteelScene
 import XCTest
@@ -191,10 +190,10 @@ final class SceneDescriptionCompileTests: XCTestCase {
         var scene = droppedBox([.init(body: 0, geometry: .box(halfExtents: SIMD3(repeating: 0.1)))])
         scene.solver.articulatedContactResponse = .propagation
         var compiled = try SceneCompiler.compile(scene)
-        XCTAssertTrue(try CompiledSceneRunner(compiled: compiled, backend: .cpu).run(frames: 1).finite)
+        XCTAssertTrue(try compiled.run(frames: 1, on: .cpu).finite)
 
         compiled.options.nesterovMomentum = true
-        XCTAssertThrowsError(try CompiledSceneRunner(compiled: compiled, backend: .cpu).run(frames: 1)) { error in
+        XCTAssertThrowsError(try compiled.run(frames: 1, on: .cpu)) { error in
             XCTAssertTrue(error is SteelConfigurationError, String(describing: error))
         }
     }
@@ -224,8 +223,8 @@ final class SceneDescriptionCompileTests: XCTestCase {
         let collider = try XCTUnwrap(exact.contacts?.scene.colliders.last)
         XCTAssertEqual(collider.convexHullVertices.count, 2 * sides)
         XCTAssertEqual(hull.faceStart.indices.dropLast().map { hull.face($0).count }.max(), sides)
-        for backend in [DemoBackend.cpu, .metal] {
-            let result = try CompiledSceneRunner(compiled: exact, backend: backend).run(frames: 36)
+        for backend in [SteelBackend.cpu, .metal] {
+            let result = try exact.run(frames: 36, on: backend)
             XCTAssertTrue(result.finite)
             XCTAssertEqual(result.state.q[2], 0.05, accuracy: 0.008, "\(backend)")
         }
@@ -252,8 +251,8 @@ final class SceneDescriptionCompileTests: XCTestCase {
         XCTAssertEqual(c.contactSource, .producer)
         XCTAssertFalse(c.model.groundEnabled)
         XCTAssertEqual(c.model.contactBodyOfShape, [-1, 0, 0])  // ground (static), then the two spheres
-        for backend in [DemoBackend.cpu, .metal] {
-            let out = try CompiledSceneRunner(compiled: c, backend: backend).run(frames: 90)
+        for backend in [SteelBackend.cpu, .metal] {
+            let out = try c.run(frames: 90, on: backend)
             XCTAssertTrue(out.finite)
             let z = out.state.q[2]  // free joint position z of the body origin
             XCTAssertEqual(z, 0.05, accuracy: 0.01, "\(backend)")
@@ -283,7 +282,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         XCTAssertTrue(collider.convexHullVertices.isEmpty)
         XCTAssertEqual(collider.shape, .cylinder)
         XCTAssertEqual(collider.size, F3(0.1, 0.1, 0))
-        let out = try CompiledSceneRunner(compiled: c, backend: .cpu).run(frames: 90)
+        let out = try c.run(frames: 90, on: .cpu)
         XCTAssertEqual(out.state.q[2], 0.1, accuracy: 0.01)
     }
 
@@ -326,7 +325,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         let c = try SceneCompiler.compile(r)
         XCTAssertEqual(c.worldCount, 3)
         XCTAssertEqual(c.contacts?.worldCount, 3)
-        let out = try CompiledSceneRunner(compiled: c, backend: .metal).run(frames: 60)
+        let out = try c.run(frames: 60, on: .metal)
         let dofs = c.model.dofCount / 3
         // Identical worlds stay identical.
         for w in 1..<3 { XCTAssertEqual(Array(out.state.qd[w * dofs..<(w + 1) * dofs]), Array(out.state.qd[0..<dofs])) }

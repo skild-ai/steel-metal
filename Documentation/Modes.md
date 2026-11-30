@@ -22,7 +22,7 @@ The colored solver groups contacts that can be solved in parallel. Select it in 
 `--mode colored`. [Colored solver](Colored.md)
 
 References below are `file:line` at the commits of this change. Newton sources are `skild-ai/newton`
-commit `a7a32688`, `newton/_src/solvers/steel/` (installed in `Conformance/.venv`):
+commit `a7a32688`, `newton/_src/solvers/steel/`:
 `solver_steel.py` is abbreviated `ss`, `kernels.py` `k`, `cpu_fallback.py` `cf`.
 
 ## One interface for every solver
@@ -37,7 +37,7 @@ model's: a `SteelState` and the body order of the solver's bodies. Everything el
 contacts, schedules, warm starts, the colored step's buffer table and kernel constants) belongs to
 each solver, which allocates it when it is made; none of it is public.
 
-`DemoSolver.make` picks the solver for a mode and a backend, and nothing that steps one depends
+`SteelBackend.makeSolver` picks the solver for a mode and a backend, and nothing that steps one depends
 on which it got. The compiled scene runner and the viewer's `SimulationSession` use this interface. Content says where its solver comes from: a compiled model, which every
 solver takes (the colored step packs it, `ColoredSceneInput(model:)`), or a scene packed for the
 colored step from its own source (a scene folder, a scene description), which may have no model.
@@ -114,8 +114,7 @@ conformance work (golden replay) can close them one by one. None of them is chan
 ## Newton-compatible options: `SteelOptions.newtonSteel`
 
 The table above is steel-metal's default behaviour, which stays unchanged. `SteelOptions.newtonSteel`
-selects Newton's equations for the differences diagnosed by the golden replays
-(Documentation/Conformance.md, D1-D4); `SceneCompiler` starts every Steel scene from it.
+selects Newton's equations for the differences diagnosed by the [original Newton comparisons](https://github.com/skild-ai/steel-metal/blob/6849a2db6fdbab7010ba07270a203ce0a7fce0c9/Documentation/Conformance.md) (D1–D4); `SceneCompiler` starts every Steel scene from it.
 
 | Field | Default | `.newtonSteel` | Closes |
 | --- | --- | --- | --- |
@@ -128,8 +127,8 @@ selects Newton's equations for the differences diagnosed by the golden replays
 | free-root damping and rotation update (with `integrator`) | implicit drag in the solve, exponential map | explicit `w *= max(1 - d dt, 0)` after the pose update, `normalize(r + 0.5 w r dt)` | D5 |
 | gains | `beta 0.1`, regularization `0.01`, speculative `1.5`, velocity-limit fraction `0.9`, patch wrenches on, depenetration cap 1 m/s | `0.2`, `0`, `1`, `0`, point rows, unbounded | |
 
-Golden replay with the preset (both backends), after ws/friction: every free-running golden passes
-(Documentation/Conformance.md). `floating_base_propagation` asks for `solve_mode="colored"` and is
+Golden replay with the preset (both backends), after ws/friction: every free-running golden passed.
+`floating_base_propagation` asks for `solve_mode="colored"` and is
 an unsupported-configuration check, not a replay. The paragraph below is the state
 after ws/parity: `chain`, `chain_limits_drive`, `incline_stick`,
 `incline_slip` and `reset_worlds` pass (before: only `incline_slip`). Still out of tolerance:

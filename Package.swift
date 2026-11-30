@@ -11,7 +11,6 @@ let package = Package(
         .library(name: "SteelSceneIO", targets: ["SteelSceneIO"]),
         // C ABI for the Python package (python/steel_metal): libSteelC.dylib.
         .library(name: "SteelC", type: .dynamic, targets: ["SteelC"]),
-        .library(name: "SteelDemos", targets: ["SteelDemos"]),
         .executable(name: "steel-bench", targets: ["steel-bench"]),
         .library(name: "SteelScene", targets: ["SteelScene"]),
         .library(name: "SteelCollision", targets: ["SteelCollision"]),
@@ -27,16 +26,12 @@ let package = Package(
         .target(name: "SteelMetal", dependencies: ["SteelCore", "SteelCollision"], resources: [.copy("Shaders")]),
         // Reads the scene folders (scene.json + scene.bin) that Newton exports for steel-webgpu.
         .target(name: "SteelSceneIO"),
-        // Shared stepping support for imported scenes.
-        .target(
-            name: "SteelDemos",
-            dependencies: ["SteelCore", "SteelMetal", "SteelControl", "SteelCollision", "SteelScene"]),
         // Per-step and per-frame timing of Newton scene folders, on either solve mode
         // (Documentation/Performance.md).
         .executableTarget(
             name: "steel-bench",
             dependencies: [
-                "SteelCore", "SteelMetal", "SteelDemos", "SteelScene",
+                "SteelCore", "SteelMetal", "SteelCollision", "SteelScene",
                 "SteelSceneIO", "SteelNewtonScene", "SteelControl",
             ],
             path: "Tools/steel-bench"),
@@ -46,12 +41,11 @@ let package = Package(
         .target(name: "SteelAssets", dependencies: ["SteelScene", "SteelCore"]),
         .testTarget(
             name: "SteelAssetsTests",
-            dependencies: ["SteelAssets", "SteelScene", "SteelCore", "SteelMetal", "SteelDemos"],
+            dependencies: ["SteelAssets", "SteelScene", "SteelCore", "SteelMetal"],
             resources: [.copy("Fixtures")]),
         // Newton interop, separable from the rest (Documentation/Assets.md, "Newton scene folders"):
         // SteelSceneIO reads the folders, SteelNewtonScene converts them to a SceneDescription and
-        // plays their baked targets; SteelNewtonSceneTests holds the golden replays and the
-        // 42-scene coverage. Nothing outside these depends on them.
+        // plays their baked targets. SteelNewtonSceneTests exercises the external scene corpus.
         .target(
             name: "SteelNewtonScene",
             dependencies: ["SteelSceneIO", "SteelScene", "SteelControl", "SteelMetal", "SteelCore"]),
@@ -59,12 +53,11 @@ let package = Package(
             name: "SteelNewtonSceneTests",
             dependencies: [
                 "SteelNewtonScene", "SteelSceneIO", "SteelScene", "SteelCore",
-                "SteelMetal", "SteelControl", "SteelDemos",
+                "SteelMetal", "SteelControl",
             ]),
         .testTarget(name: "SteelCoreTests", dependencies: ["SteelCore"], exclude: ["Fixtures"]),
         .testTarget(
-            name: "SteelMetalTests", dependencies: ["SteelCore", "SteelMetal", "SteelDemos", "SteelCollision"]),
-        .testTarget(name: "SteelDemosTests", dependencies: ["SteelCore", "SteelMetal", "SteelDemos"]),
+            name: "SteelMetalTests", dependencies: ["SteelCore", "SteelMetal", "SteelCollision"]),
         .testTarget(name: "SteelSceneIOTests", dependencies: ["SteelSceneIO"], resources: [.copy("Fixtures")]),
         // The C ABI: CSteel holds the public header (steel.h), SteelC implements it in Swift.
         .target(name: "CSteel", path: "Sources/SteelC/CSteel"),
@@ -75,7 +68,7 @@ let package = Package(
         // Compiler tests on native descriptions.
         .testTarget(
             name: "SteelSceneTests",
-            dependencies: ["SteelScene", "SteelCore", "SteelMetal", "SteelCollision", "SteelDemos"]),
+            dependencies: ["SteelScene", "SteelCore", "SteelMetal", "SteelCollision"]),
         // Broad and narrow phase producing the solver's contact stream on the CPU and on Metal
         // (Documentation/Collision.md). Depends on SteelCore's contact ABI only, not on the solver.
         .target(name: "SteelCollision", dependencies: ["SteelCore"], resources: [.copy("Shaders")]),

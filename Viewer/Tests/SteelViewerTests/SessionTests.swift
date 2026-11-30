@@ -1,4 +1,3 @@
-import SteelDemos
 import SteelControl
 import SteelCore
 import SteelMetal
@@ -27,7 +26,7 @@ final class SessionTests: XCTestCase {
 
     func testBackendsAgreeOnFreeFall() throws {
         var heights: [Float] = []
-        for backend in DemoBackend.all {
+        for backend in SteelBackend.allCases {
             let session = try SimulationSession(content: Fixtures.probe(), backend: backend)
             try session.step(frames: 30)
             heights.append(session.bodyPoses()[0].position.z)
@@ -37,7 +36,7 @@ final class SessionTests: XCTestCase {
     }
 
     func testBatchedWorldsHaveOnePosePerBodyAndWorld() throws {
-        let content = try Fixtures.folder(Fixtures.golden("floating_base"), worlds: 3)
+        let content = try Fixtures.folder(Fixtures.sceneIO("ragdoll"), worlds: 3)
         let session = try SimulationSession(content: content, backend: .metal)
         try session.step()
         let poses = session.bodyPoses()
