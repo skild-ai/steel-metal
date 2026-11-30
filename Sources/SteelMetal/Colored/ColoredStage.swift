@@ -286,7 +286,11 @@ public struct ColoredShaders {
         options.preprocessorMacros?["MESH_WORK_PASS"] = "\(stage.meshWorkPass)" as NSString
         options.preprocessorMacros?["BUILD_MANIFOLDS"] = (stage == .buildManifolds ? "1u" : "0u") as NSString
         // The packed narrow phase keeps the historical colored GJK contract (SupportMapping.metal).
-        if !stage.usesMeshSDF { options.preprocessorMacros?["NPC_GJK_PROVEN_SEPARATION"] = "0" as NSString }
+        if !stage.usesMeshSDF {
+            options.preprocessorMacros?["NPC_GJK_PROVEN_SEPARATION"] = "0" as NSString
+            // Inlined as before: a called recovery routine rounds differently under fast math.
+            options.preprocessorMacros?["NPC_COLD"] = "inline" as NSString
+        }
         let library: MTLLibrary
         do {
             library = try device.makeLibrary(source: source(of: stage), options: options)

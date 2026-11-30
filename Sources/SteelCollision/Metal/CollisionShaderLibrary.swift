@@ -241,12 +241,3 @@ package func meshSDFQueryMetalSource() throws -> String {
     return meshContactLayoutDefines(capacity: collisionMaxContacts) + source + "\nstatic_assert(sizeof(MeshSDFCollider) == \(MemoryLayout<MeshSDFColliderGPU>.stride), \"MeshSDFCollider layout\");\n"
 }
 
-/// The ordinary narrow phase can read a consumer's body state without linking
-/// the serial producer's broad phase, allocator or export kernel.
-package func ordinaryNarrowPhaseMetalSource() throws -> String {
-    let names: Set<String> = ["CollisionTypes.metal", "BoxFeatures.metal", "SupportMapping.metal",
-        "PolyhedralManifold.metal", "PolyhedralSeparation.metal", "RoundShapes.metal", "PairContacts.metal",
-        "NarrowPhaseQuery.metal"]
-    return try CollisionShaderLibrary.sourceURLs().filter { names.contains($0.lastPathComponent) }
-        .map { try String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")
-}
