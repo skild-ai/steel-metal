@@ -83,9 +83,9 @@ inline uint curved_kind(uint t) {
 }
 
 // NPC hull ranges are uint2. Each four-word colored hull header begins with (first vertex, count).
-inline NPCShape query_shape(Geometry g, float3 position, float4 rotation) {
+inline NPCShape query_shape(Geometry g, uint collider, float3 position, float4 rotation) {
     NPCShape s;
-    s.collider = 2u * g.hull;
+    s.collider = collider;
     s.center = position;
     s.rotation = rotation;
     s.kind = is_curved(g.type) ? curved_kind(g.type) : SHAPE_HULL;
@@ -530,16 +530,12 @@ static inline bool is_discrete(uint type) {
     return type == geometry_box || type == geometry_convex || type == geometry_plane;
 }
 
-// The narrow phase of one pair, as seen by one of its 32 lanes.
+// The narrow phase of one pair, as seen by one of its 32 lanes. `Scene` is the solver's view of its
+// own buffers (see the file header): the shared code reads geometry and poses and writes contacts
+// only through it.
+template <typename Scene>
 struct PackedNarrowPhase {
-    const device float4* scene_f;
-    const device uint* scene_u;
-    const device float4* poses;
-    const device float4* twists;
-    constant StepParams& params;
-    const device uint2* pairs;
-    device atomic_uint* counters;
-    device float4* raw;
+    Scene scene;
     bool one_simd;
     // Shared by the pair's lanes.
     threadgroup float* lane_value;
@@ -552,37 +548,34 @@ struct PackedNarrowPhase {
     ManifoldJob job;
 
     // Hull tables.
-    float3 hull_vertex(uint hull, uint i) const { return scene_f[SF_VERTS + scene_u[SU_HULL + hull * 4u] + i].xyz; }
-    uint vertex_count(uint hull) const { return scene_u[SU_HULL + hull * 4u + 1u]; }
-    uint first_face(uint hull) const { return scene_u[SU_HULL + hull * 4u + 2u]; }
-    uint face_count(uint hull) const { return scene_u[SU_HULL + hull * 4u + 3u]; }
-    float4 face_plane(uint face) const { return scene_f[SF_FPLANE + face]; }
-    uint loop_start(uint face) const { return scene_u[SU_FACE + face * 2u]; }
-    uint loop_count(uint face) const { return scene_u[SU_FACE + face * 2u + 1u]; }
-    uint loop_vertex(uint k) const { return scene_u[SU_FV + k]; }
-    uint edge_count(uint hull) const { return scene_u[SU_HEDGE + hull * 2u + 1u]; }
+    float3 hull_vertex(uint hull, uint i) const { return scene.hull_vertex(hull, i); }
+    uint vertex_count(uint hull) const { return scene.vertex_count(hull); }
+    uint first_face(uint hull) const { return scene.first_face(hull); }
+    uint face_count(uint hull) const { return scene.face_count(hull); }
+    float4 face_plane(uint face) const { return scene.face_plane(face); }
+    uint loop_start(uint face) const { return scene.loop_start(face); }
+    uint loop_count(uint face) const { return scene.loop_count(face); }
+    uint loop_vertex(uint k) const { return scene.loop_vertex(k); }
+    uint edge_count(uint hull) const { return scene.edge_count(hull); }
     // Edge k of a hull: vertices v0 < v1 and its two faces.
-    uint4 edge(uint hull, uint k) const {
-        const uint o = SU_EDGE + (scene_u[SU_HEDGE + hull * 2u] + k) * 4u;
-        return uint4(scene_u[o], scene_u[o + 1u], scene_u[o + 2u], scene_u[o + 3u]);
-    }
-    float3 hull_centre(uint hull) const { return scene_f[SF_HAABB + hull * 2u].xyz; }
-    float3 hull_half(uint hull) const { return scene_f[SF_HAABB + hull * 2u + 1u].xyz; }
+    uint4 edge(uint hull, uint k) const { return scene.edge(hull, k); }
+    float3 hull_centre(uint hull) const { return scene.hull_centre(hull); }
+    float3 hull_half(uint hull) const { return scene.hull_half(hull); }
 
     // Shape records.
-    float4 shape_field(uint shape, uint k) const { return scene_f[SF_SHAPE + shape * 7u + k]; }
     // Kind (0 hull, 1 sphere, 2 capsule, 4 plane), radius, half height.
-    float4 primitive(uint shape) const { return shape_field(shape, 3u); }
-    uint geometry_type(uint shape) const { return uint(shape_field(shape, 6u).x); }
+    float4 primitive(uint shape) const { return scene.primitive(shape); }
+    uint geometry_type(uint shape) const { return uint(scene.geometry_record(shape).x); }
     // Newton type and scale; spheres and capsules use Newton's 1e-4 Minkowski core.
     Geometry geometry(uint shape) const {
-        const float4 g = shape_field(shape, 6u);
-        Geometry r{uint(g.x), g.yzw, uint(shape_field(shape, 0u).y)};
+        const float4 g = scene.geometry_record(shape);
+        Geometry r{uint(g.x), g.yzw, scene.hull_of(shape)};
         if (r.type == geometry_sphere || r.type == geometry_capsule) {
             r.scale.x = 1e-4f;
         }
         return r;
     }
+    void emit(uint sa, uint sb, float3 p, float3 n, float phi, uint key) { scene.emit(sa, sb, p, n, phi, key); }
 
     // The largest, over this lane's faces of A, of the least distance of B's vertices to the face.
     // B is given in A's frame by (rotation, translation).
@@ -667,110 +660,6 @@ struct PackedNarrowPhase {
             }
         }
         return best;
-    }
-
-    // The velocity of the point of a body that is at world position p.
-    float3 point_velocity(int body, float3 p) const {
-        if (body < 0) {
-            return float3(0);
-        }
-        return twists[uint(body) * 2u].xyz
-               + cross(twists[uint(body) * 2u + 1u].xyz, p - poses[P_BODY + uint(body) * 2u].xyz);
-    }
-
-    // Append one contact of shapes a and b: point p, normal n from a to b, distance phi.
-    void emit(uint sa, uint sb, float3 p, float3 n, float phi, uint key) {
-        const int ba = int(shape_field(sa, 0u).x);
-        const int bb = int(shape_field(sb, 0u).x);
-        const Bodies bodies{scene_f};
-        const float ma_surface = shape_field(sa, 1u).w, mb_surface = shape_field(sb, 1u).w;
-        phi -= ma_surface + mb_surface;
-        p += (0.5f * (ma_surface - mb_surface)) * n;
-        // A candidate (ContactRefresh.metal): within the shapes' gaps, or closing fast enough at
-        // the contact point to get there before the next detection. Half a frame of free fall
-        // covers a pair that starts closing from rest.
-        const float gap = min(shape_field(sa, 0u).w + shape_field(sb, 0u).w, params.contact_gap);
-        const float closing = dot(n, point_velocity(ba, p) - point_velocity(bb, p));
-#if HAS_PREDICT_CONTACTS
-        const float candidateGap = min(params.contact_gap, max(gap, min(F_PREDICT_CAP, max(0.0f,closing)*params.frame_dt)));
-        if (phi > candidateGap) return;
-        const float impact = phi > gap ? max(0.0f, params.frame_dt-phi/closing) : -1.0f;
-#else
-        const float reach = max(closing, 0.0f) * params.frame_dt
-                            + 0.5f * max(length(world_gravity(params, poses, scene_f, ba)), length(world_gravity(params, poses, scene_f, bb))) * params.frame_dt * params.frame_dt;
-        if (phi > gap + reach) {
-            return;
-        }
-        const float candidateGap = gap, impact = 0;
-#endif
-#if GLOBAL_CONTACT_WORLDS
-        const uint domain_a = scene_u[SU_CONTACT_WORLD + sa], domain_b = scene_u[SU_CONTACT_WORLD + sb];
-        const uint low = min(domain_a >> 1, domain_b >> 1), high = max(domain_a >> 1, domain_b >> 1);
-        const bool responds = (domain_a != 0u && !bodies.is_fixed(ba)) || (domain_b != 0u && !bodies.is_fixed(bb));
-        if (low == 1u && high > 2u && responds) {
-            if (phi <= params.contact_gap) {
-                store(&counters[16u + high - 2u], 1u);
-                store(&counters[16u + GLOBAL_CONTACT_WORLDS], 1u);
-            }
-            return;
-        }
-#endif
-        // Pair materials by Steel's friction_combine (mu, torsional, rolling) and restitution_combine.
-        const float4 ma = shape_field(sa, 4u), mb = shape_field(sb, 4u);
-        const float mu = steel_combine(shape_field(sa, 0u).z, shape_field(sb, 0u).z, FRICTION_COMBINE);
-        // Angular coefficients: articulated contacts combine them when the scene enables torsional
-        // and rolling friction; free-body contacts take the larger of the shapes' condim >= 4 (spin)
-        // and 6 (rolling) values.
-        const bool articulated = (ba >= 0 && bodies.kind(ba) >= 2u) || (bb >= 0 && bodies.kind(bb) >= 2u);
-        float torsional = 0, rolling = 0;
-        if (articulated) {
-            if (ANG_ART == 1u) {
-                torsional = steel_combine(ma.y, mb.y, FRICTION_COMBINE);
-                rolling = steel_combine(ma.z, mb.z, FRICTION_COMBINE);
-            }
-        } else {
-            torsional = max(ma.w >= 4.0f ? ma.y : 0.0f, mb.w >= 4.0f ? mb.y : 0.0f);
-            rolling = max(ma.w >= 6.0f ? ma.z : 0.0f, mb.w >= 6.0f ? mb.z : 0.0f);
-            if (F_FR_MUT >= 0.0f) {
-                torsional = F_FR_MUT;
-            }
-            if (F_FR_MUR >= 0.0f) {
-                rolling = F_FR_MUR;
-            }
-        }
-        // Contact torsion radius (articulated contacts only): the larger of the two shapes'.
-        const float torsion_radius = articulated ? max(shape_field(sa, 3u).w, shape_field(sb, 3u).w) : 0.0f;
-        const float3 material =
-            float3(steel_combine(clamp(ma.x, 0.0f, 1.0f), clamp(mb.x, 0.0f, 1.0f), RESTITUTION_COMBINE), torsional, rolling);
-        int a = ba, b = bb;
-        float3 normal = n;
-        float2 shape_mu = float2(shape_field(sa, 0u).z, shape_field(sb, 0u).z);
-        if (a > b) {
-            a = bb;
-            b = ba;
-            normal = -n;
-            shape_mu = shape_mu.yx;
-        }
-        const uint k = fetch_add(&counters[1], 1u);
-        if (k >= MAXC) {
-            return;
-        }
-        raw[MAXC * 5u + k] = float4(shape_mu, candidateGap, impact);
-        raw[k * 5u] = float4(p, phi);
-        raw[k * 5u + 1u] = float4(normal, mu);
-        raw[k * 5u + 2u] = as_type<float4>(ManifoldContactIDs::make(a, b, sa, sb, key).words);
-        raw[k * 5u + 3u] = float4(material, torsion_radius);
-        // Contact compliance: the shapes' stiffnesses in series, dampings summed.
-        const float ka = shape_field(sa, 5u).x, kb = shape_field(sb, 5u).x;
-        const float kc = (ka > 0 && kb > 0) ? ka * kb / (ka + kb) : 0.0f;
-        // Reduction groups of the two shapes (body-pair contact reduction).
-        float ga = shape_field(sa, 5u).z, gb = shape_field(sb, 5u).z;
-        if (ba > bb) {
-            const float t = ga;
-            ga = gb;
-            gb = t;
-        }
-        raw[k * 5u + 4u] = float4(kc, shape_field(sa, 5u).y + shape_field(sb, 5u).y, ga, gb);
     }
 
     // Hull support point along d (hull frame), computed across the SIMD group.
@@ -893,7 +782,7 @@ struct PackedNarrowPhase {
 
     // Sphere and capsule pairs (sphere first). A shared capsule contact line can support both ends.
     void primitive_pair(uint sa, uint sb, float3 pa, float4 qa, float3 pb, float4 qb, float threshold) {
-        const float4 A = shape_field(sa, 6u), B = shape_field(sb, 6u);
+        const float4 A = scene.geometry_record(sa), B = scene.geometry_record(sb);
         const float3 ua = rotate(qa, float3(0, 0, A.z)), ub = rotate(qb, float3(0, 0, B.z));
         const uint base = hash(sa * 7919u + sb * 104729u);
         SphereContact c[2] = {};
@@ -919,7 +808,7 @@ struct PackedNarrowPhase {
                     const float3 b1 = pb + ub * clamp((hi - offset) / dot(ub, axis), -1.0f, 1.0f);
                     const SphereContact c0 = sphere_sphere(a0, A.y, b0, B.y);
                     const SphereContact c1 = sphere_sphere(a1, A.y, b1, B.y);
-                    const float gap = shape_field(sa, 0u).w + shape_field(sb, 0u).w;
+                    const float gap = scene.gap(sa) + scene.gap(sb);
                     if (max(c0.point.w, c1.point.w) <= min(gap, threshold) && dot(c0.normal, c1.normal) >= 0.995f) {
                         emit(sa, sb, c0.point.xyz, c0.normal, c0.point.w, hash(base ^ 13u));
                         emit(sa, sb, c1.point.xyz, c1.normal, c1.point.w, hash(base ^ 990u));
@@ -967,7 +856,7 @@ struct PackedNarrowPhase {
         const uint sa = flip ? other : plane, sb = flip ? plane : other;
         const float3 nab = flip ? -n : n;
         const uint base = hash(sa * 7919u + sb * 104729u);
-        const float4 g = shape_field(other, 6u);
+        const float4 g = scene.geometry_record(other);
         const uint type = uint(g.x);
         float d[4] = {1e30f, 1e30f, 1e30f, 1e30f};
         float3 x[4] = {};
@@ -1429,9 +1318,9 @@ struct PackedNarrowPhase {
         constexpr bool core = true;
 #endif
         const float ra =
-            core && (j.a.type == geometry_sphere || j.a.type == geometry_capsule) ? shape_field(j.shape_a, 6u).y : 0.0f;
+            core && (j.a.type == geometry_sphere || j.a.type == geometry_capsule) ? scene.geometry_record(j.shape_a).y : 0.0f;
         const float rb =
-            core && (j.b.type == geometry_sphere || j.b.type == geometry_capsule) ? shape_field(j.shape_b, 6u).y : 0.0f;
+            core && (j.b.type == geometry_sphere || j.b.type == geometry_capsule) ? scene.geometry_record(j.shape_b).y : 0.0f;
         const bool axial_a = j.a.type == geometry_cylinder || j.a.type == geometry_cone;
         const bool axial_b = j.b.type == geometry_cylinder || j.b.type == geometry_cone;
         bool roll = false;
@@ -1548,7 +1437,7 @@ struct PackedNarrowPhase {
         }
         // Compare depths on the scale of the contact margin, independent of hull size.
         const float depth_scale =
-            max(manifold_epsilon, 0.1f * (shape_field(sa, 0u).w + shape_field(sb, 0u).w));
+            max(manifold_epsilon, 0.1f * (scene.gap(sa) + scene.gap(sb)));
         const uint key = hash(sa * 7919u + sb * 104729u + face * 149u);
         uint selected[4];
         float3 projections[4];
@@ -1611,7 +1500,7 @@ struct PackedNarrowPhase {
     // normal in the hull frame, the manifold in the capsule's frame.
     void capsule_hull(
         uint c, uint h, float3 pc, float4 qc, float3 wp, float4 wq, float3 wc, float3 wh, float3 nh, float threshold) {
-        if (dot(wh - wc, nh) - shape_field(c, 6u).y > threshold) {
+        if (dot(wh - wc, nh) - scene.geometry_record(c).y > threshold) {
             return;
         }
         const float4 rq = multiply(conjugate(qc), wq);
@@ -1694,27 +1583,19 @@ struct PackedNarrowPhase {
     }
 
     void collide(uint pair, uint lane) {
-        const uint2 shapes = pairs[pair];
+        const uint2 shapes = scene.pair_shapes(pair);
         // Newton's pair order: shape A has the lower geometry type.
         const bool swap = geometry_type(shapes.x) > geometry_type(shapes.y);
         const uint sa = swap ? shapes.y : shapes.x, sb = swap ? shapes.x : shapes.y;
-        const uint ha = uint(shape_field(sa, 0u).y);
-        const uint hb = uint(shape_field(sb, 0u).y);
-        const float3 pa = poses[P_SHAPE + sa * 2u].xyz;
-        const float4 qa = poses[P_SHAPE + sa * 2u + 1u];
-        const float3 pb = poses[P_SHAPE + sb * 2u].xyz;
-        const float4 qb = poses[P_SHAPE + sb * 2u + 1u];
-        // The detection margin: the shapes' gaps, plus the most the pair can close before the next
-        // detection (each shape's reach, the bodies' relative travel, half a frame of free fall).
-        // This bounds which pairs are examined; `emit` then keeps the contacts that can close.
-        const int body_a = int(shape_field(sa, 0u).x), body_b = int(shape_field(sb, 0u).x);
-        const float3 va = body_a >= 0 ? twists[uint(body_a) * 2u].xyz : float3(0);
-        const float3 vb = body_b >= 0 ? twists[uint(body_b) * 2u].xyz : float3(0);
-        const float closing =
-            poses[P_SHAPE + sa * 2u].w + poses[P_SHAPE + sb * 2u].w
-            + (length(vb - va) + 0.5f * max(length(world_gravity(params, poses, scene_f, body_a)), length(world_gravity(params, poses, scene_f, body_b))) * params.frame_dt) * params.frame_dt;
-        const float threshold = min(shape_field(sa, 0u).w + shape_field(sb, 0u).w + closing, params.contact_gap)
-                                + shape_field(sa, 1u).w + shape_field(sb, 1u).w;
+        const uint ha = scene.hull_of(sa);
+        const uint hb = scene.hull_of(sb);
+        const float3 pa = scene.position(sa);
+        const float4 qa = scene.rotation(sa);
+        const float3 pb = scene.position(sb);
+        const float4 qb = scene.rotation(sb);
+        // The detection margin: how far apart the surfaces may be and still give contacts. It
+        // bounds which pairs are examined; `emit` then keeps the contacts the solver wants.
+        const float threshold = scene.threshold(sa, sb);
         const float4 rBA = multiply(conjugate(qa), qb);
         const float3 tBA = rotate_inverse(qa, pb - pa);
         const float4 rAB = conjugate(rBA);
@@ -1735,11 +1616,12 @@ struct PackedNarrowPhase {
         if (agree(lane, is_curved(geometry_type(sa)) || is_curved(geometry_type(sb)))) {
             if (lane == 0u) {
                 Geometry a = geometry(sa), b = geometry(sb);
-                a.scale = shape_field(sa, 6u).yzw;
-                b.scale = shape_field(sb, 6u).yzw;
-                NPCShape shapeA = query_shape(a, float3(0), float4(0, 0, 0, 1)), shapeB = query_shape(b, tBA, rBA);
-                device const uint2* ranges = reinterpret_cast<device const uint2*>(scene_u + SU_HULL);
-                device const float4* vertices = scene_f + SF_VERTS;
+                a.scale = scene.geometry_record(sa).yzw;
+                b.scale = scene.geometry_record(sb).yzw;
+                NPCShape shapeA = query_shape(a, scene.query_collider(sa), float3(0), float4(0, 0, 0, 1)),
+                         shapeB = query_shape(b, scene.query_collider(sb), tBA, rBA);
+                device const uint2* ranges = scene.query_ranges();
+                device const float4* vertices = scene.query_vertices();
                 NPCResult w;
                 const bool analytic = (shapeA.kind == SHAPE_SPHERE || shapeB.kind == SHAPE_SPHERE)
                     && npcRoundCylinderWitness(shapeA, shapeB, ranges, vertices, w);
@@ -1752,9 +1634,10 @@ struct PackedNarrowPhase {
                             float3 tmp = w.pointA; w.pointA = w.pointB; w.pointB = tmp; w.normalAB = -w.normalAB;
                         } else {
                             w = npcMPRWithEnlarge(shapeA, shapeB, ranges, vertices, max(0.001f, min(0.05f, threshold)));
+                            // No certified witness: the scene reports it, or answers as Newton would.
                             if (!npcCorrectedMPRIsConsistent(w) &&
-                                !npcRoundCylinderWitness(shapeA, shapeB, ranges, vertices, w)) {
-                                store(&counters[CURVED_QUERY_STATUS], 1u);
+                                !npcRoundCylinderWitness(shapeA, shapeB, ranges, vertices, w) &&
+                                !scene.query_failed(shapeA, shapeB, ranges, vertices, w)) {
                                 return;
                             }
                         }
@@ -1849,16 +1732,15 @@ struct PackedNarrowPhase {
         if (agree(lane, fb.separation > threshold)) {
             return;
         }
-        const Bodies bodies{scene_f};
-        const bool flip_support = geometry_type(sa) == geometry_convex && bodies.is_fixed(body_b);
-        if (geometry_type(sb) == geometry_convex && bodies.is_fixed(flip_support ? body_b : body_a)) {
+        const bool flip_support = geometry_type(sa) == geometry_convex && scene.fixed(sb);
+        if (geometry_type(sb) == geometry_convex && scene.fixed(flip_support ? sb : sa)) {
             const uint support = flip_support ? hb : ha;
             const uint hull = flip_support ? ha : hb;
             const FaceQuery f = flip_support ? fb : fa;
             const uint face_index = first_face(support) + f.face;
             const float4 face = face_plane(face_index);
             const float3 normal = rotate(flip_support ? qb : qa, face.xyz);
-            const float3 supportedGravity = world_gravity(params, poses, scene_f, flip_support ? body_a : body_b);
+            const float3 supportedGravity = scene.gravity(flip_support ? sa : sb);
             const bool use_plane = lane == 0u && dot(normal, supportedGravity) < -0.98f * length(supportedGravity)
                                    && f.separation >= (flip_support ? fa : fb).separation - sat_tie
                                    && hull_over_face(support, face_index, hull, flip_support ? rAB : rBA,
