@@ -5,7 +5,7 @@ metal-sim-renderer (a separate repository, library `MetalSimRenderer`). The root
 simulation-only: nothing in it imports the renderer.
 
 ```bash
-swift run -c release --package-path Viewer steel-viewer demo robotdrop
+swift run -c release --package-path Viewer steel-viewer gallery ../steel-webgpu/assets/scenes
 ```
 
 The renderer is found as a sibling checkout (`../../metal-sim-renderer` from `Viewer/`). This
@@ -17,9 +17,6 @@ folder named `viewer` would collide with this package's name).
 ## steel-viewer
 
 ```bash
-steel-viewer list                       # the demo catalogue
-steel-viewer demo <name> [options]      # a demo from SteelDemos, with its default controller
-steel-viewer deformables [example]     # bending beam, twisting sheet and compressing solid
 steel-viewer urdf <file> [options]      # a URDF robot (SteelAssets)
 steel-viewer mjcf <file> [options]      # a MuJoCo MJCF model
 steel-viewer usd <file.usda> [options]  # the UsdPhysics subset of a USDA layer
@@ -29,18 +26,14 @@ steel-viewer gallery <directory>        # scenes listed in the supplied index.js
 
 `SteelViewer` provides the URDF, MJCF, USDA and Newton scene-folder loaders. [Scene import](Assets.md)
 
-`steel-viewer deformables` shows three contactless reduced-dynamics specimens. Pass
-`beam`, `sheet` or `solid` to view one. [Reduced dynamics](ReducedDynamics.md)
-
 | Option | Meaning |
 | --- | --- |
-| `--mode <m>` | `serial` (default) or `colored`. `colored` is the colored step (Documentation/Colored.md): one world, on Metal, for files and scene folders (`steel-viewer scene <folder> --mode colored`, `steel-viewer urdf <file> --mode colored`) and for demos supported by the colored model packer |
+| `--mode <m>` | `serial` (default) or `colored`. `colored` is the colored step (Documentation/Colored.md): one world, on Metal, for files and scene folders (`steel-viewer scene <folder> --mode colored`, `steel-viewer urdf <file> --mode colored`) |
 | `--backend <b>` | `cpu` or `metal`; default `metal`. What runs the serial solver. It packs the folder itself, so the limits of the model-based solvers do not apply there |
 | `--paused` | Open paused |
-| `--no-controller` | Do not run the demo's default controller, or a scene's baked-target playback |
-| `--worlds <n>` | Batched copies in one model, drawn on a grid (presentation offsets only): demos through `SteelSceneCompiler`, files through `SceneDescription.replicated(worlds:)` |
+| `--no-controller` | Disable the scene folder's baked-target playback |
+| `--worlds <n>` | Batched copies in one model, drawn on a grid (presentation offsets only): through `SceneDescription.replicated(worlds:)` |
 | `--fixed`, `--floating` | Files: weld the root to the world or put it on a free joint (URDF: fixed by default; MJCF: as authored) |
-| `--scale`, `--dt`, `--substeps`, `--iterations`, `--velocity-iterations`, `--param key=value` | Demos: as in `steel-demo` |
 | `--headless --frames <n> --output <path> [--size WxH]` | No window: simulate `n` frames, write the last one to `path.png`, or every frame (`frame_0000.png` is the initial state) to a directory |
 | `--quit-after <s>` | Close the window after `s` seconds (for `xctrace record --launch`) |
 | `--capture-gputrace <path.gputrace> [--capture-frames <n>]` | After 3 s, capture the next `n` drawn frames (default 1) of the window, renderer and simulation command buffers alike, into a GPU trace document for Xcode (see Diagnostics) |
@@ -123,7 +116,7 @@ between two frames (`SimulationSession.apply`); it is testable without a window.
 | --- | --- |
 | Substeps per frame (multiples of the control period), iterations, velocity iterations | from the next frame |
 | Backend (CPU, Metal), articulated contact response (immediate, propagation), options preset (as loaded, Newton `SolverSteel`), gravity scale | rebuild the solver from the current state: positions and velocities kept, warm starts cleared |
-| Worlds, demo contact source (automatic, built-in, producer), collision shapes instead of visuals | rebuild the scene: the simulation starts over |
+| Worlds, collision shapes instead of visuals | rebuild the scene: the simulation starts over |
 | Resolution (50, 75, 100% of the backing pixels), edge antialiasing (off: 4x MSAA), ground, GTAO, contact shadows | the next drawn frame |
 
 Refused changes (for example propagation with loop closures) are shown in red and leave the
@@ -136,8 +129,8 @@ Viewer/
   SteelViewerRender   drawing, no solver: VisualScene, RenderScene (-> GPUSimPoseScene), Player,
                       ExternalPlayer, ViewerStage (GPUSimRendererSource), OrbitCamera, the window
                       (AppKit + SwiftUI), HeadlessCapture
-  SteelViewer         SimulationSession, SimulationContent (demos, scene descriptions, imported
-                      assets), ContentLoaders, the mapping of PhysicsScene and SceneDescription to
+  SteelViewer         SimulationSession, SimulationContent (scene descriptions, imported
+                      assets), ContentLoaders, the mapping of SceneDescription to
                       VisualScene, SessionPlayer, ViewerArguments, the scene gallery (SceneIndex,
                       SceneGallery, SceneGalleryView, GalleryThumbnails); re-exports SteelViewerRender
   steel-viewer        the command line (thin)
@@ -147,14 +140,9 @@ Viewer/
 - **`SimulationSession`** is the testable core: content (model, initial state, options, capacity,
   frame timing, control period, controller, visuals) + a `DemoSolver` backend + a clock. `step`
   advances whole frames, running the controller every `controlSubsteps` substeps; on a row-capacity
-  overflow it rebuilds the solver with more rows from the pre-step state and retries, like the
-  headless runner. It never draws. Demos are compiled through `DemoSetup` and stepped through
-  `DemoSolver`, the same types `DemoRunner` uses.
+  overflow it rebuilds the solver with more rows from the pre-step state and retries, like the compiled scene runner.
 - **`VisualScene`** says what to draw, in solver body order and body frames, without the renderer.
-  From a `PhysicsScene`: every rendered collider (static ones in the world), rigid meshes, a body's
-  own shape when it has neither; the demos' ground slab becomes the renderer's ground plane;
-  convex-hull colliders are drawn as their analytic shape. From a `SceneDescription` (imported
-  files and scene folders alike): its visuals (meshes, shapes, colors), and for bodies without
+  From an imported `SceneDescription`: its visuals (meshes, shapes, colors), and for bodies without
   visuals their visible collision shapes in their colors; bodies with neither as their inertia box;
   the first upward-facing static plane as the ground at its height, other planes as 2.4 m tiles;
   textured visuals with their images; the description's camera as the view.
@@ -189,7 +177,7 @@ Python hook keeps `ExternalPlayer` on the main thread.
 In the window, the session writes poses straight into the ring's shared buffers: the resident
 solver's own pose buffers (fresh after every run), `SteelBodyPosePublisher` for the Metal solver
 (one small command after the frame), or forward kinematics on the CPU backend
-(`DemoSolver.publishPoses(into:)`). There is no state download for the poses and no CPU forward
+(`SteelSolving.publishPoses(into:)`). There is no state download for the poses and no CPU forward
 kinematics on Metal. The host still copies `q`/`qd` (about 0.01 ms) once per frame, because
 row-capacity regrowth restarts from the state before the failing frame; controllers and the mouse
 spring read the same host state. Headless capture and tests draw poses from forward kinematics of
@@ -231,7 +219,7 @@ off by default and can be switched on in the settings panel. The view draws at M
 - `STEEL_VIEWER_RENDER=ao=1,contact=1,aa=0,scale=0.5,ground=0` overrides the render quality at
   start.
 - Metal System Trace of the live window:
-  `xcrun xctrace record --template 'Metal System Trace' --launch -- steel-viewer demo robotdrop --quit-after 8`.
+  `xcrun xctrace record --template 'Metal System Trace' --launch -- steel-viewer scene ../steel-webgpu/assets/scenes/dominoes --quit-after 8`.
   It shows every command buffer and encoder with its GPU interval; GPU performance counters are
   not available on this machine (the template reports the counter profile as unsupported).
 - `--capture-gputrace frame.gputrace` writes one steady-state frame (renderer and simulation
@@ -265,7 +253,7 @@ app did. That costs one command buffer per substep while a body is held. steel-w
 applies the pull as an impulse sized by the grab point's effective mass inside the solve; a GPU
 version needs the solver change listed below. Which bodies may be dragged follows the scene
 format's `mouse_drag` (`false`: none; absent or `true`: free bodies and articulations without
-drives; `"all"`: everything); demos allow every dynamic body. The Python hook has no mouse spring.
+drives; `"all"`: everything). The Python hook has no mouse spring.
 
 ## The Python hook
 
@@ -325,12 +313,11 @@ Errors: an exception in the step callback stops the loop, closes the window and 
 `swift test --package-path Viewer` runs the headless viewer tests on a Mac with Metal.
 Set `STEEL_MECHANISM_SCENES` to an external catalog of the exported Skild mechanism scenes to include the five trajectory checks.
 Sessions step, reset, run
-controllers and baked targets, reject bad content; demo and scene-folder mappings have the expected
+controllers and baked targets, reject bad content; scene-folder mappings have the expected
 shapes, anchors and grid; picking (meshes and tori exactly, unpullable bodies skipped), the pull
 (drag plane facing the camera, wheel depth) and the mouse spring (holds against gravity and lets go
 on every backend; drag policies); on the colored step, a pull through the pointer moves the body
-and the captured image carries the drag line and dot; scene folders open with the WebGPU camera; headless renders of `pyramid`, `robotdrop` and the `floating_base` scene
-folder are not blank and change between frame 0 and a later frame; URDF and MJCF loaders replicate
+and the captured image carries the drag line and dot; scene folders open with the WebGPU camera; headless renders of the `bounce` and `floating_base` scene folders are not blank and change between frame 0 and a later frame; URDF and MJCF loaders replicate
 worlds, draw visuals and mesh feet and step; the scripted arm moves the box; a red probe sphere's pixels are
 centred within 2.5 px of where the camera projects the solver's pose; the command line, HUD text,
 camera gestures as OrbitControls makes them (rates, limits, button and modifier mapping, wheel and

@@ -1,8 +1,9 @@
+import SteelDemos
+import SteelMetal
 import ImageIO
 import MetalSimRenderer
 import simd
 import SteelCore
-import SteelDemos
 import XCTest
 @testable import SteelViewer
 @testable import SteelViewerRender
@@ -43,14 +44,8 @@ final class HeadlessRenderTests: XCTestCase {
         XCTAssertGreaterThan(changed, 200, "frame \(frames) looks like frame 0", file: file, line: line)
     }
 
-    func testPyramidRenders() throws {
-        try assertChanges(
-            try SimulationContent.demo(named: "pyramid", configuration: Fixtures.configuration()), frames: 45)
-    }
-
-    func testRobotDropRenders() throws {
-        try assertChanges(
-            try SimulationContent.demo(named: "robotdrop", configuration: Fixtures.configuration()), frames: 30)
+    func testImportedSceneRendersAndMoves() throws {
+        try assertChanges(Fixtures.folder(Fixtures.golden("bounce")), frames: 30)
     }
 
     func testCaptureWritesFiles() throws {

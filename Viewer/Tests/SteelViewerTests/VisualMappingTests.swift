@@ -1,36 +1,13 @@
 import Metal
 import simd
 import SteelCore
-import SteelDemos
 import SteelScene
 import XCTest
 @testable import SteelViewer
 @testable import SteelViewerRender
 
-/// Demo scenes and scene folders mapped to visuals and to the renderer's pose scene.
+/// Imported scenes mapped to visuals and to the renderer's pose scene.
 final class VisualMappingTests: XCTestCase {
-    func testPyramidDrawsEveryCubeAndReplacesTheGroundSlab() throws {
-        let content = try SimulationContent.demo(named: "pyramid", configuration: Fixtures.configuration())
-        let visuals = content.visuals
-        XCTAssertEqual(visuals.bodiesPerWorld, 36)
-        XCTAssertEqual(visuals.shapes.count, 36, "one cube per body; the ground slab is the renderer's plane")
-        XCTAssertTrue((0..<36).allSatisfy { visuals.shapeCount(attachedTo: $0) == 1 })
-        XCTAssertTrue(visuals.showsGround)
-        XCTAssertNil(visuals.camera, "pyramid authors no camera: the view is fitted to its bounds")
-        let arm = try SimulationContent.demo(named: "armsweep", configuration: Fixtures.configuration())
-        XCTAssertEqual(arm.visuals.camera, VisualCamera(target: SIMD3(0, 0, 0.6), distance: 5.5))
-    }
-
-    func testDemoCollidersMapToShapes() throws {
-        let scene = Demos.robotDrop()
-        let content = try SimulationContent.demo(named: "robotdrop", configuration: Fixtures.configuration())
-        let rendered = scene.colliders.filter { $0.isRendered && !VisualScene.isGroundSlab(scene.bodies[$0.body]) }
-        XCTAssertEqual(content.visuals.shapes.count, rendered.count)
-        let staticShapes = content.visuals.shapes.filter { $0.attachment == .world }.count
-        let staticColliders = rendered.filter { !scene.bodies[$0.body].isDynamic }.count
-        XCTAssertEqual(staticShapes, staticColliders)
-    }
-
     /// box_turn's box: thin label plates as visuals, and the box itself a collision shape marked
     /// visible. Both must be drawn (drawing only the plates made the box look see-through), while
     /// a shape the importer hid under visuals stays hidden.

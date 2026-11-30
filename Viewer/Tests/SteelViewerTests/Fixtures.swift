@@ -1,6 +1,5 @@
 import Foundation
 import SteelCore
-import SteelDemos
 import SteelMetal
 @testable import SteelViewer
 @testable import SteelViewerRender
@@ -13,15 +12,6 @@ enum Fixtures {
     static func golden(_ name: String) -> URL { repository.appendingPathComponent("Conformance/golden/\(name)") }
     static func sceneIO(_ name: String) -> URL {
         repository.appendingPathComponent("Tests/SteelSceneIOTests/Fixtures/\(name)")
-    }
-
-    /// A short, fast demo configuration: two substeps per frame on the given backend.
-    static func configuration(_ backend: DemoBackend = .metal, worlds: Int = 1) -> DemoRunConfiguration {
-        var config = DemoRunConfiguration()
-        config.backend = backend
-        config.substeps = 2
-        config.worlds = worlds
-        return config
     }
 
     /// One free body (a red sphere of radius 0.1) released at `start` under gravity, nothing else.

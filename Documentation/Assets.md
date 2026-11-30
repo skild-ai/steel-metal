@@ -58,8 +58,7 @@ and keeps Steel's built-in narrow phase when it represents the geometry exactly 
 capsules, one per body at its origin, static shapes, the z = 0 ground); otherwise the scene goes to
 SteelCollision's producer and `CompiledScene.contacts` holds a `RigidContactBinding`: the
 collision scene, the solver-body to collision-body map, the per-world export identities and the
-filter. The demos use the same binding (`DemoContacts(binding:)`), so there is one way to wire a
-producer to the solver; `DemoSolver` and the viewer's session take it as is. `.builtIn` and
+filter. The viewer passes this binding to the solver through `DemoContacts(binding:)`. `.builtIn` and
 `.producer` force one path.
 
 On the producer path:

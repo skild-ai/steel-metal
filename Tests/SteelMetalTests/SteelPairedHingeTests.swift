@@ -1,7 +1,6 @@
 import XCTest
 import simd
 import SteelCore
-import SteelDemos
 @testable import SteelMetal
 
 final class SteelPairedHingeTests: XCTestCase {
@@ -91,77 +90,5 @@ final class SteelPairedHingeTests: XCTestCase {
         XCTAssertEqual(compiled.model.closureArmature.reduce(0, +), 0.5)
     }
 
-    private func assertInitialWitnesses(_ scene: PhysicsScene, label: String) throws {
-        var peak: Float = 0, worst = -1
-        for (i, joint) in scene.joints.enumerated() where joint.stiffnessLin > 0 {
-            let b = scene.bodies[joint.bodyB]
-            let a =
-                joint.bodyA < 0
-                ? joint.rA
-                : scene.bodies[joint.bodyA].position
-                    + scene.bodies[joint.bodyA].rotation.act(joint.rA)
-            let gap = length(a - b.position - b.rotation.act(joint.rB))
-            if gap > peak {
-                peak = gap
-                worst = i
-            }
-        }
-        print("JOINT_INITIAL \(label) joint=\(worst) gap=\(peak)")
-        XCTAssertLessThan(peak, 1e-4, "authored \(label)")
-        let c = try SteelSceneCompiler.compile(from: scene)
-        let poses = SteelCPUSolver(
-            model: c.model,
-            capacity: SteelCapacity(maxRowsPerWorld: 8), contactStorage: .externalOnly
-        )
-        .worldPoses(c.initialState)
-        var compiledGap: Float = 0
-        for k in c.model.closureBodyA.indices {
-            let a = Int(c.model.closureBodyA[k]), b = Int(c.model.closureBodyB[k])
-            let pA = a < 0 ? c.model.closureRA[k] : poses[a].point(c.model.closureRA[k])
-            compiledGap = max(compiledGap, length(pA - poses[b].point(c.model.closureRB[k])))
-        }
-        print("JOINT_COMPILED \(label) gap=\(compiledGap)")
-        XCTAssertLessThan(compiledGap, 5e-4, "compiled \(label)")
-    }
 
-    func testTreadmillStartsWithCoincidentHingeWitnesses() throws {
-        let scene = Demos.treadmill()
-        for joint in scene.joints {
-            let a = scene.bodies[joint.bodyA], b = scene.bodies[joint.bodyB]
-            XCTAssertLessThan(
-                length(
-                    a.position + a.rotation.act(joint.rA)
-                        - b.position - b.rotation.act(joint.rB)), 2e-6)
-        }
-        let c = try SteelSceneCompiler.compile(from: scene)
-        let poses = SteelCPUSolver(model: c.model).worldPoses(c.initialState)
-        for k in c.model.closureBodyA.indices {
-            let a = Int(c.model.closureBodyA[k]), b = Int(c.model.closureBodyB[k])
-            XCTAssertLessThan(
-                length(
-                    poses[a].point(c.model.closureRA[k])
-                        - poses[b].point(c.model.closureRB[k])), 2e-5)
-        }
-    }
-
-    func testBridgeStartsWithCoincidentJointWitnesses() throws {
-        for scale in [1, 4] {
-            try assertInitialWitnesses(
-                Demos.bridge(planks: 14 * scale, drops: 4 * scale), label: "bridge scale=\(scale)")
-        }
-    }
-
-    func testGaudiStartsWithCoincidentJointWitnesses() throws {
-        try assertInitialWitnesses(Demos.gaudiFunicular(), label: "gaudifunicular")
-    }
-
-    func testTreadmillUsesTreeHingesAndPreservesClosingPoints() throws {
-        let c = try SteelSceneCompiler.compile(from: Demos.treadmill())
-        XCTAssertEqual(c.model.jointType.filter { $0 == SteelJointType.revolute.rawValue }.count, 25)
-        XCTAssertEqual(c.model.closureBodyA.count, 2)
-        XCTAssertEqual(c.model.closureArmature, [0, 0])
-        print(
-            "PAIRED_HINGE treadmill dofs=\(c.model.dofCount), articulations=\(c.model.articulationCount), closures=\(c.model.closureBodyA.count)"
-        )
-    }
 }

@@ -3,27 +3,7 @@ import SteelCollision
 import SteelCore
 import SteelMetal
 
-/// Where a run takes its contacts from.
-public enum DemoContactSource: String, Hashable, Sendable, CaseIterable {
-    /// The producer when the built-in narrow phase does not cover the scene
-    /// exactly (`DemoContactSupport.classify` is not `.builtIn`).
-    case automatic
-    /// Steel's built-in analytic narrow phase.
-    case builtIn = "built-in"
-    /// SteelCollision's producers: `RigidContactCPUProducer` for the CPU
-    /// backend, `RigidContactGPUProducer` for Metal, fresh every substep.
-    case producer
-
-    public func usesProducer(_ support: DemoContactSupport) -> Bool {
-        switch self {
-        case .automatic: return support != .builtIn
-        case .builtIn: return false
-        case .producer: return true
-        }
-    }
-}
-
-/// The collision scene of a compiled demo or scene folder bound to the solver's body layout
+/// The collision scene of a compiled scene bound to the solver's body layout
 /// (`RigidContactBinding`), from which `DemoSolver` builds the producer of its backend.
 /// Several worlds replicate the scene in place; the producers' world filter keeps the copies apart.
 public struct DemoContacts {
@@ -37,19 +17,6 @@ public struct DemoContacts {
     /// folder (`SteelScene.CompiledScene.contacts`).
     public init(binding: RigidContactBinding) {
         self.binding = binding
-    }
-
-    /// - Parameters:
-    ///   - scene: the authored single-world scene the model was compiled from.
-    public init(scene authored: PhysicsScene, compiled: SteelCompiledScene) throws {
-        let worlds = compiled.model.worldCount
-        if worlds > 1, !compiled.model.kinematicRotations.isEmpty {
-            throw DemoRunError.invalidConfiguration(
-                "prescribed rotating surfaces run with the contact producer in one world only")
-        }
-        binding = try RigidContactBinding(
-            template: authored, bodyOfSolverBody: compiled.bodyMap.sceneBodyOfSteelBody,
-            worlds: worlds)
     }
 
     /// Collision-scene body of every Steel body, all worlds, world-major.

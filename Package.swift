@@ -1,8 +1,7 @@
 // swift-tools-version: 5.10
 import PackageDescription
 
-// steel-metal: the Steel rigid-body solver on Metal. Simulation only: no renderer, no learning code;
-// the demo scenes in SteelDemos are headless.
+// steel-metal: the Steel rigid-body solver on Metal. Simulation only: no renderer, no learning code.
 let package = Package(
     name: "steel-metal",
     platforms: [.macOS(.v14), .iOS(.v17)],
@@ -13,7 +12,6 @@ let package = Package(
         // C ABI for the Python package (python/steel_metal): libSteelC.dylib.
         .library(name: "SteelC", type: .dynamic, targets: ["SteelC"]),
         .library(name: "SteelDemos", targets: ["SteelDemos"]),
-        .executable(name: "steel-demo", targets: ["steel-demo"]),
         .executable(name: "steel-bench", targets: ["steel-bench"]),
         .library(name: "SteelScene", targets: ["SteelScene"]),
         .library(name: "SteelCollision", targets: ["SteelCollision"]),
@@ -29,13 +27,11 @@ let package = Package(
         .target(name: "SteelMetal", dependencies: ["SteelCore", "SteelCollision"], resources: [.copy("Shaders")]),
         // Reads the scene folders (scene.json + scene.bin) that Newton exports for steel-webgpu.
         .target(name: "SteelSceneIO"),
-        // Headless demo scenes ported from avbd-metal's GPUSimDemos (rigid subset).
+        // Shared stepping support for imported scenes.
         .target(
             name: "SteelDemos",
             dependencies: ["SteelCore", "SteelMetal", "SteelControl", "SteelCollision", "SteelScene"]),
-        .executableTarget(
-            name: "steel-demo", dependencies: ["SteelCore", "SteelMetal", "SteelDemos"], path: "Tools/steel-demo"),
-        // Per-step and per-frame timing of demos and Newton scene folders, on either solve mode
+        // Per-step and per-frame timing of Newton scene folders, on either solve mode
         // (Documentation/Performance.md).
         .executableTarget(
             name: "steel-bench",

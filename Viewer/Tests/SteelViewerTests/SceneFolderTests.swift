@@ -2,7 +2,6 @@ import Foundation
 import Metal
 import MetalSimRenderer
 import SteelCore
-import SteelDemos
 import SteelMetal
 @testable import SteelViewer
 import SteelNewtonScene
@@ -10,12 +9,13 @@ import SteelNewtonScene
 import XCTest
 
 extension Fixtures {
-    static func folder(_ url: URL) throws -> SimulationContent {
-        try NewtonSceneFolderLoader.load(ContentLoadRequest(url: url))
+    static func folder(_ url: URL, worlds: Int = 1) throws -> SimulationContent {
+        var request = ContentLoadRequest(url: url)
+        request.worlds = worlds
+        return try XCTUnwrap(ContentLoaders.entry("scene")).content(request, mode: .serial)
     }
 
-    /// A headless render of `content` is not blank and changes after `frames` frames (as
-    /// SteelViewerTests' HeadlessRenderTests checks demos).
+    /// A headless render of `content` is not blank and changes after `frames` frames.
     @MainActor
     static func assertRenderChanges(_ content: SimulationContent, frames: Int) throws {
         let capture = HeadlessCapture(
@@ -91,14 +91,13 @@ final class SceneFolderTests: XCTestCase {
         XCTAssertEqual(scene.scene.primitiveCount, 1, "the collider the scene marks visible")
         XCTAssertEqual(scene.scene.bodiesPerWorld, folder.visuals.bodiesPerWorld + 1)
 
-        let demo = try SimulationContent.demo(named: "pyramid", configuration: Fixtures.configuration(worlds: 4))
-        let demoSession = try SimulationSession(content: demo, backend: .metal)
-        let grid = try RenderScene(device: device, visuals: demo.visuals, worlds: 4, poses: demoSession.bodyPoses())
+        let replicated = try Fixtures.folder(Fixtures.golden("bounce"), worlds: 4)
+        let gridSession = try SimulationSession(content: replicated, backend: .metal)
+        let grid = try RenderScene(device: device, visuals: replicated.visuals, worlds: 4, poses: gridSession.bodyPoses())
         XCTAssertNil(grid.anchorBody)
-        XCTAssertEqual(grid.scene.primitiveCount, 36)
+        XCTAssertEqual(grid.scene.primitiveCount, 1)
         XCTAssertEqual(grid.scene.worldCount, 4)
         XCTAssertEqual(Set(grid.scene.worldOffsets).count, 4, "worlds are laid out apart")
-        XCTAssertGreaterThan(grid.camera.distance, demo.visuals.camera?.distance ?? 0)
     }
 
     func testDragPolicyFollowsTheScene() throws {
@@ -108,10 +107,10 @@ final class SceneFolderTests: XCTestCase {
         let session = try SimulationSession(content: folder, backend: .cpu)
         XCTAssertFalse(session.canGrab(body: 0))
         XCTAssertThrowsError(try session.grab(MouseSpring(body: 0, localAnchor: .zero, target: .zero)))
-        // actuatorload's arms are driven: only .all may pull them.
-        let demo = try SimulationContent.demo(named: "actuatorload", configuration: Fixtures.configuration())
-        XCTAssertTrue(try XCTUnwrap(demo.model).isDraggable(0, policy: .all))
-        XCTAssertFalse(try XCTUnwrap(demo.model).isDraggable(0, policy: .undriven))
+        // An actuated joint can be pulled only when the policy permits driven bodies.
+        let driven = try Fixtures.folder(Fixtures.sceneIO("synthetic_driven"))
+        XCTAssertTrue(try XCTUnwrap(driven.model).isDraggable(0, policy: .all))
+        XCTAssertFalse(try XCTUnwrap(driven.model).isDraggable(0, policy: .undriven))
         XCTAssertEqual(NewtonSceneFolderLoader.dragPolicy(nil), .undriven)
     }
 

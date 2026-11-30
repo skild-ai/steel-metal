@@ -1,7 +1,6 @@
 import XCTest
 import simd
 import SteelCore
-import SteelDemos
 @testable import SteelMetal
 
 /// Stack stress gates from the patch-wrench handoff
@@ -18,7 +17,7 @@ final class SteelStackStress: XCTestCase {
 
     func tower(h: Int, jitter: Float, seed: UInt64) -> PhysicsScene {
         var s = PhysicsScene(name: "tower")
-        Demos.addGround(&s, friction: 0.7)
+        _ = s.addBody(size: F3(200, 200, 2), density: 0, friction: 0.7, position: F3(0, 0, -1))
         var rng = SplitMix64(seed: seed)
         for k in 0..<h {
             let dx = jitter > 0 ? (rng.nextFloat() - 0.5) * 2 * jitter : 0
@@ -175,7 +174,7 @@ final class SteelStackStress: XCTestCase {
             var sagLine = ""
             for factor in [Float(1), 10, 50] {
                 var s2 = PhysicsScene(name: "sag")
-                Demos.addGround(&s2, friction: 0.7)
+                _ = s2.addBody(size: F3(200, 200, 2), density: 0, friction: 0.7, position: F3(0, 0, -1))
                 _ = s2.addBody(
                     size: F3(repeating: Self.cube), density: 1,
                     friction: 0.7, position: F3(0, 0, Self.cube / 2))
@@ -197,53 +196,6 @@ final class SteelStackStress: XCTestCase {
         }
     }
 
-    func testAppRateScenes() throws {
-        // Release canaries at the intended app rates. WreckingBall's root
-        // now names its static jib parent, preserving the joint kinematics
-        // and excluding the connected pair. The original x4/x8 gates remain
-        // unchanged. Legacy world-only authoring is retained in the snapshot
-        // diagnostic; high-speed integration still needs broader qualification.
-        // Bridge's rotor-bearing loop is explicitly unsupported until that
-        // inertia can be represented. The compiler catalog checks rejection;
-        // running the old armature-dropping model was not a valid canary.
-        for (name, substeps) in [
-            ("wreckingball", 4),
-            ("wreckingball", 8), ("jenga", 1),
-        ] {
-            guard let scene = Demos.make(name, scale: 1, params: [:]) else { continue }
-            let model = try SteelSceneCompiler.model(
-                from: scene, worlds: 1,
-                gravity: F3(0, 0, scene.settings.gravity), budget: .cpu)
-            var o = SteelOptions()
-            let capacity = SteelCapacity(
-                maxRowsPerWorld: max(64, model.bodyCount * 60))
-            o.iterations = 16
-            o.velocityIterations = 4
-            let cpu = SteelCPUSolver(
-                model: model, options: o,
-                capacity: capacity)
-            var st = SteelState(model: model)
-            let dt = 1.0 / 60 / Float(substeps)
-            for _ in 0..<(600 * substeps) { cpu.step(&st, dt: dt) }
-            // NaN-safe max: Swift's max() silently skips NaN operands.
-            let finite =
-                st.q.allSatisfy { $0.isFinite }
-                && st.qd.allSatisfy { $0.isFinite }
-            let maxV = st.qd.reduce(Float(0)) {
-                $1.isFinite ? max($0, abs($1)) : .infinity
-            }
-            XCTAssertTrue(finite, "\(name) non-finite at app rate")
-            XCTAssertLessThan(
-                maxV, 100,
-                "\(name) explodes at app rate: max|qd|=\(maxV)")
-            print(
-                String(
-                    format: "app-rate %-13s x%d sub  max|qd|=%7.2f  finite=%@",
-                    (name as NSString).utf8String!, substeps, maxV,
-                    finite ? "YES" : "NO"))
-        }
-    }
-
     func testLoadSag() throws {
         try skipUnlessHeavy()
         // One cube on the ground, then a heavy slab of increasing mass on
@@ -253,7 +205,7 @@ final class SteelStackStress: XCTestCase {
         let g = Self.golden
         for factor in [Float(1), 10, 50] {
             var s = PhysicsScene(name: "sag")
-            Demos.addGround(&s, friction: 0.7)
+            _ = s.addBody(size: F3(200, 200, 2), density: 0, friction: 0.7, position: F3(0, 0, -1))
             _ = s.addBody(
                 size: F3(repeating: Self.cube), density: 1,
                 friction: 0.7,

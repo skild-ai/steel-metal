@@ -17,7 +17,7 @@ public struct SimulationContent {
         case scene(ColoredSceneInput)
     }
 
-    /// The demo name or scene folder name.
+    /// Name of the loaded scene.
     public var name: String
     public var source: Source
     /// The solve mode the content was loaded for.
@@ -41,13 +41,13 @@ public struct SimulationContent {
     /// What was approximated or left out when the scene was loaded, for the user to see.
     public var notes: [String]
     /// SteelCollision's contact producer setup, when contacts come from it rather than the
-    /// solver's built-in narrow phase (`DemoSetup.contacts(for:)`).
+    /// solver's built-in narrow phase.
     public var contacts: DemoContacts?
     public var reducedBodies: [SteelReducedBody] = []
     /// The collision shapes, drawn instead of `visuals` when asked (scene descriptions; nil when the
-    /// visuals already are the collision shapes, as for demos).
+    /// visuals already are the collision shapes).
     public var collisionVisuals: VisualScene?
-    /// Builds this content again with other choices (solve mode, world count, contact source),
+    /// Builds this content again with other choices (solve mode, world count),
     /// which resets the simulation; nil when the source cannot.
     public var reload: ((ContentChoices) throws -> SimulationContent)?
     /// Of a packed scene: which bodies a pull may act on, from the scene's own policy.
@@ -192,11 +192,7 @@ public struct SimulationContent {
     }
 
     /// What a reload may change.
-    public var choices: ContentChoices { ContentChoices(mode: mode, worlds: worlds, contacts: contactSource) }
-    /// The demo contact source the content was built with (nil: not a demo).
-    public var contactSource: DemoContactSource?
-    /// Whether the content can be built again with other choices (solve mode, world count, contact
-    /// source).
+    public var choices: ContentChoices { ContentChoices(mode: mode, worlds: worlds) }
     public var canReload: Bool { reload != nil }
     public func reloaded(_ choices: ContentChoices) throws -> SimulationContent {
         guard let reload else { throw ViewerError.invalidArgument("\(name) cannot be rebuilt with other choices") }
@@ -214,13 +210,9 @@ public struct ContentChoices: Equatable, Sendable {
     /// step takes a scene folder's exact geometry, the serial solvers a compiled model).
     public var mode: SteelSolveMode
     public var worlds: Int
-    /// Demos only: where contacts come from (nil for other content).
-    public var contacts: DemoContactSource?
-
-    public init(mode: SteelSolveMode = .serial, worlds: Int, contacts: DemoContactSource? = nil) {
+    public init(mode: SteelSolveMode = .serial, worlds: Int) {
         self.mode = mode
         self.worlds = worlds
-        self.contacts = contacts
     }
 
     public static let worldRange = 1...1024

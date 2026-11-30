@@ -1,6 +1,6 @@
+import SteelDemos
 import SteelControl
 import SteelCore
-import SteelDemos
 import SteelMetal
 import XCTest
 @testable import SteelViewer
@@ -9,16 +9,16 @@ import XCTest
 /// The simulation session, headless: stepping, reset, controllers, errors.
 final class SessionTests: XCTestCase {
     func testStepsFramesAndResets() throws {
-        let content = try SimulationContent.demo(named: "pyramid", configuration: Fixtures.configuration())
+        let content = Fixtures.probe()
         let session = try SimulationSession(content: content, backend: .metal)
         let start = session.bodyPoses()
-        XCTAssertEqual(start.count, 36)
+        XCTAssertEqual(start.count, 1)
         try session.step(frames: 3)
         XCTAssertEqual(session.frame, 3)
         XCTAssertEqual(session.time, 3 * Double(content.frameDt), accuracy: 1e-6)
         XCTAssertEqual(session.statistics.frames, 3)
         XCTAssertTrue(session.statistics.millisecondsPerStep.isFinite)
-        XCTAssertNotEqual(session.bodyPoses().map(\.position), start.map(\.position), "the pyramid settles")
+        XCTAssertNotEqual(session.bodyPoses().map(\.position), start.map(\.position), "the body falls")
         try session.reset()
         XCTAssertEqual(session.frame, 0)
         XCTAssertEqual(session.time, 0)
@@ -37,7 +37,7 @@ final class SessionTests: XCTestCase {
     }
 
     func testBatchedWorldsHaveOnePosePerBodyAndWorld() throws {
-        let content = try SimulationContent.demo(named: "robotdrop", configuration: Fixtures.configuration(worlds: 3))
+        let content = try Fixtures.folder(Fixtures.golden("floating_base"), worlds: 3)
         let session = try SimulationSession(content: content, backend: .metal)
         try session.step()
         let poses = session.bodyPoses()
@@ -45,30 +45,6 @@ final class SessionTests: XCTestCase {
         // Batched copies stay identical.
         let perWorld = session.bodiesPerWorld
         XCTAssertEqual(poses[0..<perWorld].map(\.position), poses[perWorld..<2 * perWorld].map(\.position))
-    }
-
-    func testDefaultControllerDrivesTheDemo() throws {
-        let content = try SimulationContent.demo(named: "armsweep", configuration: Fixtures.configuration())
-        XCTAssertTrue(content.controller is KeyframeController)
-        let session = try SimulationSession(content: content, backend: .metal)
-        try session.step(frames: 60)
-        let controller = try XCTUnwrap(content.controller as? KeyframeController)
-        XCTAssertNotEqual(session.state.targetPos[controller.dofs[0]], 0, "the turret target has moved")
-        var config = Fixtures.configuration()
-        config.usesDefaultController = false
-        XCTAssertNil(try SimulationContent.demo(named: "armsweep", configuration: config).controller)
-    }
-
-    func testLoadErrorsAreReported() {
-        XCTAssertThrowsError(try SimulationContent.demo(named: "nonsense", configuration: Fixtures.configuration())) {
-            XCTAssertEqual($0 as? ViewerError, .load("unknown demo \"nonsense\"; run `steel-viewer list`"))
-        }
-        // Moving surfaces need the contact producer; on built-in contacts the demo cannot run.
-        var builtIn = Fixtures.configuration()
-        builtIn.contacts = .builtIn
-        XCTAssertThrowsError(try SimulationContent.demo(named: "treadmill", configuration: builtIn))
-        XCTAssertNotNil(
-            try SimulationContent.demo(named: "treadmill", configuration: Fixtures.configuration()).contacts)
     }
 
     func testControllerThatCannotDriveTheModelIsRejected() throws {

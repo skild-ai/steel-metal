@@ -15,7 +15,7 @@ public enum DemoSolver {
     ///
     /// - Parameters:
     ///   - contacts: when given, the scene collides by SteelCollision's colliders
-    ///     (`DemoSetup.contacts(for:)`): the serial solvers take their contacts from its producer
+    ///     in the binding: the serial solvers take their contacts from its producer
     ///     instead of the built-in narrow phase, and the colored step collides those colliders
     ///     itself.
     ///   - articulatedContactResponse: Newton's `articulated_contact_response` for the serial
@@ -32,7 +32,7 @@ public enum DemoSolver {
     ) throws -> any SteelSolving {
         if !reducedBodies.isEmpty {
             guard mode == .serial, backend == .metal else {
-                throw DemoRunError.invalidConfiguration("reduced bodies require the resident serial Metal solver")
+                throw SteelConfigurationError.unsupported("reduced bodies require the resident serial Metal solver")
             }
             return try ResidentStepper(
                 model: model, state: state, options: options, capacity: capacity, contacts: contacts,
@@ -41,7 +41,7 @@ public enum DemoSolver {
         switch mode {
         case .colored:
             guard backend == .metal, let device = MTLCreateSystemDefaultDevice() else {
-                throw DemoRunError.invalidConfiguration("the colored step runs on Metal, not on the \(backend) backend")
+                throw SteelConfigurationError.unsupported("the colored step runs on Metal, not on the \(backend) backend")
             }
             let input = try ColoredSceneInput(
                 name: name, model: model, state: state, options: options, frameDuration: Double(frameDuration),

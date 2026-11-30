@@ -2,7 +2,6 @@ import XCTest
 import Metal
 import simd
 import SteelCore
-import SteelDemos
 @testable import SteelMetal
 
 final class SteelContactPreparationTests: XCTestCase {
@@ -21,7 +20,13 @@ final class SteelContactPreparationTests: XCTestCase {
                         URL(fileURLWithPath: input))) as? [String: Any])
         let frames = try XCTUnwrap(capture["metadataFrames"] as? [[String: Any]])
         XCTAssertFalse(frames.isEmpty)
-        let scene = Demos.pyramid(base: try XCTUnwrap(capture["base"] as? Int))
+        // Pair preparation needs the captured shape indices and body count, without running dynamics.
+        let base = try XCTUnwrap(capture["base"] as? Int)
+        var scene = PhysicsScene(name: "captured pair layout")
+        _ = scene.addBody(size: F3(200, 200, 2), density: 0, friction: 0, position: F3(0, 0, -1))
+        for body in 0..<(base * (base + 1) / 2) {
+            _ = scene.addBody(size: F3(repeating: 0.95), density: 1, friction: 0, position: F3(Float(body), 0, 1))
+        }
         let compiled = try SteelSceneCompiler.compile(
             from: scene,
             gravity: F3(0, 0, scene.settings.gravity), budget: .metal)

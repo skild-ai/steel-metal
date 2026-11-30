@@ -1,7 +1,6 @@
 import XCTest
 import simd
 import SteelCore
-import SteelDemos
 @testable import SteelMetal
 import SteelCollision
 
@@ -1224,41 +1223,6 @@ final class SteelSceneCompilerTests: XCTestCase {
         XCTAssertEqual(metalState.qd[2], cpuState.qd[2], accuracy: 1e-5)
     }
 
-    func testRigidDemoSupportCatalog() throws {
-        let deformable: SceneFeatures = [
-            .particles, .cloth, .softBodies,
-            .springs,
-        ]
-        // These graphs author rotor inertia on unavoidable loop edges.
-        let rotorLoops: Set<String> = ["gaudifunicular", "bridge", "tensegrity"]
-        for name in Demos.all {
-            let scene = try XCTUnwrap(Demos.make(name, scale: 1), name)
-            guard scene.requiredFeatures.intersection(deformable).isEmpty
-            else { continue }
-            let report = SteelSceneCompiler.supportReport(for: scene)
-            if !scene.spinners.isEmpty {
-                XCTAssertTrue(report.supported, report.summary)
-                let compiled = try SteelSceneCompiler.compile(from: scene)
-                XCTAssertEqual(compiled.model.kinematicRotations.count, scene.spinners.count)
-                continue
-            }
-            if rotorLoops.contains(name) {
-                for budget in [SteelSceneCompiler.TreeBudget.metal, .cpu] {
-                    let compiled = try SteelSceneCompiler.compile(from: scene, budget: budget)
-                    XCTAssertTrue(compiled.model.closureArmature.contains { $0 > 0 }, name)
-                    let source = try SteelSceneCompiler.compilation(from: scene, budget: budget)
-                    XCTAssertEqual(compiled.model.closureArmature, source.closures.map(\.armature))
-                }
-            }
-            if !report.supported {
-                print("Steel rigid catalog: \(name): \(report.summary)")
-            }
-            XCTAssertTrue(
-                report.supported,
-                "rigid demo \(name): \(report.summary)")
-        }
-    }
-
     func testCPUContactRefreshUsesPairMotionClearanceAndFilters() throws {
         var scene = PhysicsScene(name: "contact-refresh")
         _ = scene.addBody(size: F3(repeating: 1), density: 1, friction: 0.5, position: .zero)
@@ -1484,9 +1448,6 @@ final class SteelSceneCompilerTests: XCTestCase {
             major: major, minor: minor, density: density,
             friction: 0.5, position: F3(0, 0, minor))
         XCTAssertTrue(SteelSceneCompiler.supports(scene))
-        XCTAssertTrue(
-            SteelSceneCompiler.supports(
-                Demos.chainmail(rings: 3, drops: 0)))
 
         let compiled = try SteelSceneCompiler.compile(from: scene)
         let mass = 2 * Float.pi * Float.pi * major * minor * minor * density
@@ -1528,38 +1489,6 @@ final class SteelSceneCompilerTests: XCTestCase {
                 cpuState.qd[i], metalState.qd[i],
                 accuracy: 2e-5, "qd[\(i)]")
         }
-    }
-
-    func testChainmailStartsOnSteelCPUAndMetal() throws {
-        let scene = try XCTUnwrap(Demos.make("chainmail", scale: 1))
-        let compiled = try SteelSceneCompiler.compile(
-            from: scene, budget: .metal)
-        let capacity = SteelCapacity(
-            maxRowsPerWorld: compiled.recommendedRowsPerWorld)
-        let cpu = SteelCPUSolver(model: compiled.model, capacity: capacity)
-        let producer = try RigidContactCPUProducer(scene: scene)
-        let poses = cpu.bodyPoseStream(
-            compiled.initialState,
-            sceneBodyOfSteelBody: compiled.bodyMap.sceneBodyOfSteelBody)
-        let contacts = try producer.detect(
-            poses: poses,
-            capacity: capacity.maxContactPairsPerWorld * 8)
-        XCTAssertGreaterThan(contacts.count, 0)
-
-        var cpuState = compiled.initialState
-        try cpu.step(&cpuState, contacts: contacts, dt: scene.settings.dt)
-        XCTAssertTrue(cpuState.q.allSatisfy(\.isFinite))
-        XCTAssertTrue(cpuState.qd.allSatisfy(\.isFinite))
-
-        guard let device = MTLCreateSystemDefaultDevice() else { return }
-        let metal = try SteelMetalSolver(
-            model: compiled.model, capacity: capacity, device: device)
-        var metalState = compiled.initialState
-        metal.upload(metalState)
-        try metal.run(steps: 1, dt: scene.settings.dt, contacts: contacts)
-        metal.download(into: &metalState)
-        XCTAssertTrue(metalState.q.allSatisfy(\.isFinite))
-        XCTAssertTrue(metalState.qd.allSatisfy(\.isFinite))
     }
 
     func testDeviceContactStreamMatchesCPUStreamWithoutBulkCopy() throws {
