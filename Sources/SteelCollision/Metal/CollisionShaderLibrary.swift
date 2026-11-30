@@ -149,6 +149,7 @@ final class CollisionShaderLibrary {
         "BoxFeatures.metal",
         "SupportMapping.metal",
         "PolyhedralManifold.metal",
+        "SupportManifold.metal",
         "PolyhedralSeparation.metal",
         "RoundShapes.metal",
         "PairContacts.metal",
@@ -240,7 +241,7 @@ package func meshSDFQueryMetalSource() throws -> String {
 /// the serial producer's broad phase, allocator or export kernel.
 package func ordinaryNarrowPhaseMetalSource() throws -> String {
     let names: Set<String> = ["CollisionTypes.metal", "BoxFeatures.metal", "SupportMapping.metal",
-        "PolyhedralManifold.metal", "PolyhedralSeparation.metal", "RoundShapes.metal", "PairContacts.metal",
+        "PolyhedralManifold.metal", "SupportManifold.metal", "PolyhedralSeparation.metal", "RoundShapes.metal", "PairContacts.metal",
         "NarrowPhaseQuery.metal"]
     return try CollisionShaderLibrary.sourceURLs().filter { names.contains($0.lastPathComponent) }
         .map { try String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")

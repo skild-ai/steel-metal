@@ -69,7 +69,8 @@ inline void npHullPlanePatch(uint2 hull, device const float4* vertices, float3 l
         float bestScore = -FLT_MAX;
         float bestGap = 0.f;
         float3 bestProjection = float3(0);
-        for (uint i = 0; i < hull.y; ++i) {
+        // Lane-strided under NPC_SIMD; the best score wins, then the lowest vertex.
+        for (uint i = npcLane(); i < hull.y; i += npcLanes()) {
             const float3 localPoint = vertices[hull.x + i].xyz;
             const float height = dot(localNormal, localPoint);
             const float gap = centerGap + height;
@@ -92,7 +93,15 @@ inline void npHullPlanePatch(uint2 hull, device const float4* vertices, float3 l
                 bestProjection = projected;
             }
         }
-        if (best == UINT_MAX || (slot > 0 && bestScore <= 1e-12f)) break;
+        const float top = npcMax(best == UINT_MAX ? -FLT_MAX : bestScore);
+        best = npcMinU(best != UINT_MAX && bestScore == top ? best : UINT_MAX);
+        if (best == UINT_MAX || (slot > 0 && top <= 1e-12f)) break;
+        {
+            const float3 localPoint = vertices[hull.x + best].xyz;
+            const float height = dot(localNormal, localPoint);
+            bestGap = centerGap + height;
+            bestProjection = localPoint - height * localNormal;
+        }
         if (slot == 0) deepest = bestGap;
         projections[slot] = bestProjection;
         const float3 point = center + q_rotate(rotation, vertices[hull.x + best].xyz);
@@ -385,6 +394,37 @@ inline int npPolyhedronOnCap(thread const NPCShape& cylinder, thread const NPCSh
     return count;
 }
 
+// Main's face query: the largest, over the faces of `faces`, of the least distance of the other
+// shape's vertices outside it. A lower bound on the separation of two polyhedra (box or hull),
+// lane-strided over the faces when a SIMD group shares the pair.
+inline float npPolyFaceSeparation(thread const NPCShape& faces, thread const NPCShape& other,
+                                  device const uint* assets, device const ConvexHullGPU* hulls,
+                                  device const ConvexFaceGPU* convexFaces, device const float4* vertices) {
+    uint otherCount = 8u, otherStart = 0u;
+    if (other.kind == SHAPE_HULL) {
+        const uint asset = assets[other.collider];
+        if (asset == 0xFFFFFFFFu) return -FLT_MAX;
+        otherStart = hulls[asset].verticesFaces.x;
+        otherCount = hulls[asset].verticesFaces.y;
+    }
+    const float4 inverse = q_conj(other.rotation);
+    const uint faceCount = npcPolyFaceCount(faces, assets, hulls);
+    float best = -FLT_MAX;
+    for (uint f = npcLane(); f < faceCount; f += npcLanes()) {
+        const NPCPolyFace face = npcPolyFace(faces, f, assets, hulls, convexFaces);
+        if (!face.valid) continue;
+        const float3 local = q_rotate(inverse, face.normal);
+        float least = FLT_MAX;
+        for (uint v = 0u; v < otherCount; v++) {
+            const float3 corner = other.kind == SHAPE_HULL ? vertices[otherStart + v].xyz
+                : 0.5f * other.dimensions.xyz * float3((v & 1u) ? 1.f : -1.f, (v & 2u) ? 1.f : -1.f, (v & 4u) ? 1.f : -1.f);
+            least = min(least, dot(local, corner));
+        }
+        best = max(best, least + dot(face.normal, other.center) - face.distance);
+    }
+    return npcMax(best);
+}
+
 inline bool npHullPairContacts(thread const NPPair& p,
                                thread const CollisionParams& P,
                                device atomic_uint* counters,
@@ -447,6 +487,52 @@ inline bool npHullPairContacts(thread const NPPair& p,
             // Rounding allowance of the bound, relative to the coordinates.
             float error = 2.0e-6f * (1.0f + length(p.centerA) + length(p.centerB) + ra + rb);
             if (fabs(dot(delta, n)) > ra + rb + padding + error) {
+                if (counters) atomic_fetch_add_explicit(&counters[CTR_CONVEX_BOUNDS_SEPARATED], 1u, memory_order_relaxed);
+                return true;
+            }
+        }
+    }
+
+    // Polyhedra: main's face separating axes, both ways, before any support-map query.
+    if ((p.stA == SHAPE_BOX || p.stA == SHAPE_HULL) && (p.stB == SHAPE_BOX || p.stB == SHAPE_HULL)
+        && (p.stA == SHAPE_HULL || p.stB == SHAPE_HULL)) {
+        const float padding = P.collisionMargin
+            + min(length(p.vA - p.vB) * P.dt, npSpeculativeCap(p.shapeA.w, p.shapeB.w, P.collisionMargin));
+        const float error = 2.0e-6f * (1.0f + length(p.centerA) + length(p.centerB) + p.shapeA.w + p.shapeB.w);
+        const float separation = max(
+            npPolyFaceSeparation(convexA, convexB, colliderConvexAssetID, convexHulls, convexFaces, convexHullVertices),
+            npPolyFaceSeparation(convexB, convexA, colliderConvexAssetID, convexHulls, convexFaces, convexHullVertices));
+        if (separation > padding + error) {
+            if (counters) atomic_fetch_add_explicit(&counters[CTR_CONVEX_BOUNDS_SEPARATED], 1u, memory_order_relaxed);
+            return true;
+        }
+    }
+
+    // A sphere or capsule against a hull: each face plane bounds the separation from below. This
+    // rejects the many nearby, separated pairs before the support-map query, lane-strided when a
+    // SIMD group shares the pair.
+    if ((p.stA == SHAPE_HULL && (p.stB == SHAPE_SPHERE || p.stB == SHAPE_CAPSULE))
+        || (p.stB == SHAPE_HULL && (p.stA == SHAPE_SPHERE || p.stA == SHAPE_CAPSULE))) {
+        const bool hullIsA = p.stA == SHAPE_HULL;
+        const NPCShape hullShape = hullIsA ? convexA : convexB, round = hullIsA ? convexB : convexA;
+        const uint asset = colliderConvexAssetID[hullShape.collider];
+        if (asset != 0xFFFFFFFFu) {
+            const ConvexHullGPU hull = convexHulls[asset];
+            const float4 inverse = q_conj(hullShape.rotation);
+            const float halfLength = round.kind == SHAPE_CAPSULE ? 0.5f * round.dimensions.x : 0.0f;
+            const float radius = round.kind == SHAPE_CAPSULE ? round.dimensions.y : 0.5f * round.dimensions.x;
+            const float3 middle = q_rotate(inverse, round.center - hullShape.center);
+            const float3 axis = q_rotate(inverse, q_rotate(round.rotation, float3(0, 0, halfLength)));
+            float separation = -FLT_MAX;
+            for (uint f = npcLane(); f < hull.verticesFaces.w; f += npcLanes()) {
+                const float4 plane = convexFaces[hull.verticesFaces.z + f].plane;
+                separation = max(separation, dot(plane.xyz, middle) - fabs(dot(plane.xyz, axis)) - plane.w);
+            }
+            separation = npcMax(separation) - radius;
+            const float padding = P.collisionMargin
+                + min(length(p.vA - p.vB) * P.dt, npSpeculativeCap(p.shapeA.w, p.shapeB.w, P.collisionMargin));
+            const float error = 2.0e-6f * (1.0f + length(p.centerA) + length(p.centerB) + p.shapeA.w + p.shapeB.w);
+            if (separation > padding + error) {
                 if (counters) atomic_fetch_add_explicit(&counters[CTR_CONVEX_BOUNDS_SEPARATED], 1u, memory_order_relaxed);
                 return true;
             }
@@ -604,9 +690,9 @@ inline bool npHullPairContacts(thread const NPPair& p,
     bool polyA = p.stA == SHAPE_BOX || p.stA == SHAPE_HULL;
     bool polyB = p.stB == SHAPE_BOX || p.stB == SHAPE_HULL;
     if (polyA && polyB) {
-        contactCount = npcBuildPolyhedralManifold(
-            convexA, convexB, normalAtoB, detect, colliderHullRange, convexHullVertices, colliderConvexAssetID,
-            convexHulls, convexFaces, convexFaceVertexIndices, convexEdges, convexContacts, convexEdgePairTests);
+        // Main's colored manifold: Newton's generic builder from the witnesses and normal.
+        contactCount = npSupportManifold(convexA, convexB, result.pointA, result.pointB, normalAtoB, detect,
+                                         colliderHullRange, convexHullVertices, convexContacts);
     } else if (polyA != polyB) {
         const bool incidentIsA = polyB;
         const NPCShape incident = incidentIsA ? convexA : convexB, reference = incidentIsA ? convexB : convexA;

@@ -1124,11 +1124,12 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         dispatchIndirect(encoder, "np_collide_analytic", bindNarrowPhase)
         if hasPotentialHullPair {
             dispatchIndirect(encoder, "np_collide_convex", bindNarrowPhase)
-            if Self.hasCooperativeHull(convex) {
-                // One SIMD group per queued pair, striding over the queue.
-                dispatch(encoder, "np_collide_convex_wide", min(pairCapacity, Self.cooperativeGroups) * 32,
-                         bindNarrowPhase)
-            }
+        }
+        if Self.hasCooperativeHull(convex) {
+            // The queued large-hull pairs (convex, or a plane under the hull): one SIMD group each,
+            // striding over the queue.
+            dispatch(encoder, "np_collide_convex_wide", min(pairCapacity, Self.cooperativeGroups) * 32,
+                     bindNarrowPhase)
         }
 
         if !meshSDFBuffers.isEmpty {

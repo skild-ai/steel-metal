@@ -315,62 +315,78 @@ inline bool npcAddManifoldContact(thread NPCManifoldContact* contacts,
     return true;
 }
 
+// Keeps four witnesses spanning the patch: the deepest, the farthest from it in the contact
+// plane, the largest triangle with those two, and the largest on the far side of their edge.
+// Ties go to the smaller feature pair, so the choice does not depend on clipping order. One pass
+// per witness; the caller's contact patch holds four.
+inline bool npcFeatureBefore(uint2 key, uint2 old) { return key.x < old.x || (key.x == old.x && key.y < old.y); }
+
 inline int npcReduceManifold(thread const NPCManifoldContact* candidates,
                              int candidateCount,
                              float3 normalBToA,
                              thread NPCManifoldContact* reduced) {
-    if (candidateCount <= MAX_CONTACTS) {
+    if (candidateCount <= 4) {
         for (int index = 0; index < candidateCount; index++)
             reduced[index] = candidates[index];
         return candidateCount;
     }
-
-    bool selected[NPC_MAX_FACE_VERTICES];
-    for (int index = 0; index < NPC_MAX_FACE_VERTICES; index++)
-        selected[index] = false;
-    int first = 0;
+    int keep[4] = {0, -1, -1, -1};
     float deepest = FLT_MAX;
     for (int index = 0; index < candidateCount; index++) {
-        float separation = dot(normalBToA, candidates[index].pointA - candidates[index].pointB);
-        uint2 key = candidates[index].features;
-        uint2 old = candidates[first].features;
+        const float separation = dot(normalBToA, candidates[index].pointA - candidates[index].pointB);
         if (separation < deepest - 1.0e-7f
-            || (fabs(separation - deepest) <= 1.0e-7f && (key.x < old.x || (key.x == old.x && key.y < old.y)))) {
-            first = index;
-            deepest = separation;
+            || (fabs(separation - deepest) <= 1.0e-7f
+                && npcFeatureBefore(candidates[index].features, candidates[keep[0]].features))) {
+            keep[0] = index;
+            deepest = min(deepest, separation);
         }
     }
-    reduced[0] = candidates[first];
-    selected[first] = true;
-    int outputCount = 1;
-    while (outputCount < MAX_CONTACTS) {
-        int best = -1;
-        float bestSpread = -1.0f;
-        for (int candidate = 0; candidate < candidateCount; candidate++) {
-            if (selected[candidate])
-                continue;
-            float3 midpoint = (candidates[candidate].pointA + candidates[candidate].pointB) * 0.5f;
-            float minimumSpread = FLT_MAX;
-            for (int chosen = 0; chosen < outputCount; chosen++) {
-                float3 other = (reduced[chosen].pointA + reduced[chosen].pointB) * 0.5f;
-                float3 delta = midpoint - other;
-                delta -= normalBToA * dot(normalBToA, delta);
-                minimumSpread = min(minimumSpread, dot(delta, delta));
-            }
-            uint2 key = candidates[candidate].features;
-            uint2 old = best >= 0 ? candidates[best].features : uint2(0xFFFFFFFFu);
-            if (best < 0 || minimumSpread > bestSpread + 1.0e-10f
-                || (fabs(minimumSpread - bestSpread) <= 1.0e-10f
-                    && (key.x < old.x || (key.x == old.x && key.y < old.y)))) {
-                best = candidate;
-                bestSpread = minimumSpread;
+    const float3 origin = 0.5f * (candidates[keep[0]].pointA + candidates[keep[0]].pointB);
+    float far = 0.0f;
+    for (int index = 0; index < candidateCount; index++) {
+        float3 delta = 0.5f * (candidates[index].pointA + candidates[index].pointB) - origin;
+        delta -= normalBToA * dot(normalBToA, delta);
+        const float spread = dot(delta, delta);
+        if (spread > far + 1.0e-10f
+            || (keep[1] >= 0 && fabs(spread - far) <= 1.0e-10f
+                && npcFeatureBefore(candidates[index].features, candidates[keep[1]].features))) {
+            keep[1] = index;
+            far = max(far, spread);
+        }
+    }
+    if (keep[1] >= 0) {
+        const float3 edge = 0.5f * (candidates[keep[1]].pointA + candidates[keep[1]].pointB) - origin;
+        float best = 0.0f;
+        for (int index = 0; index < candidateCount; index++) {
+            const float area =
+                dot(cross(edge, 0.5f * (candidates[index].pointA + candidates[index].pointB) - origin), normalBToA);
+            if (fabs(area) > fabs(best) + 1.0e-12f
+                || (keep[2] >= 0 && fabs(fabs(area) - fabs(best)) <= 1.0e-12f
+                    && npcFeatureBefore(candidates[index].features, candidates[keep[2]].features))) {
+                keep[2] = index;
+                best = area;
             }
         }
-        if (best < 0)
-            break;
-        reduced[outputCount++] = candidates[best];
-        selected[best] = true;
+        if (keep[2] >= 0) {
+            float opposite = 0.0f;
+            for (int index = 0; index < candidateCount; index++) {
+                const float area =
+                    dot(cross(edge, 0.5f * (candidates[index].pointA + candidates[index].pointB) - origin), normalBToA);
+                if (area * best >= 0.0f)
+                    continue;
+                if (fabs(area) > fabs(opposite) + 1.0e-12f
+                    || (keep[3] >= 0 && fabs(fabs(area) - fabs(opposite)) <= 1.0e-12f
+                        && npcFeatureBefore(candidates[index].features, candidates[keep[3]].features))) {
+                    keep[3] = index;
+                    opposite = area;
+                }
+            }
+        }
     }
+    int outputCount = 0;
+    for (int k = 0; k < 4; k++)
+        if (keep[k] >= 0)
+            reduced[outputCount++] = candidates[keep[k]];
     return outputCount;
 }
 

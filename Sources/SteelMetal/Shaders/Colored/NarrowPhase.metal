@@ -393,7 +393,13 @@ kernel void narrow_phase(device const float4* scene_f [[buffer(0)]],
         if (adapter.order_key(shapes.x) > adapter.order_key(shapes.y)) shapes = shapes.yx;
 #if PACK_MANIFOLDS
         const uint kindA = adapter.shape_at(shapes.x).kind, kindB = adapter.shape_at(shapes.y).kind;
-        if (kindA != SHAPE_PLANE && kindB != SHAPE_PLANE && ((kindA == SHAPE_BOX && kindB == SHAPE_BOX) || npUsesConvexQuery(kindA, kindB))) {
+        bool largePlanePair = false;
+#if HAS_LARGE_HULLS && NP_HAS_HULLS
+        // A plane under a large hull scans every vertex: one SIMD group per pair, as other large hulls.
+        largePlanePair = (kindA == SHAPE_PLANE && kindB == SHAPE_HULL && hulls.ranges[shapes.y].y > NPC_COOPERATIVE_VERTICES)
+                         || (kindB == SHAPE_PLANE && kindA == SHAPE_HULL && hulls.ranges[shapes.x].y > NPC_COOPERATIVE_VERTICES);
+#endif
+        if (largePlanePair || (kindA != SHAPE_PLANE && kindB != SHAPE_PLANE && ((kindA == SHAPE_BOX && kindB == SHAPE_BOX) || npUsesConvexQuery(kindA, kindB)))) {
             const uint slot = fetch_add(&adapter.counters[15], 1u);
             if (slot < capacity) {
                 bool large = false;

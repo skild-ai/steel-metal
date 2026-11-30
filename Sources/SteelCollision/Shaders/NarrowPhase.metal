@@ -140,10 +140,12 @@ inline void npCollidePass(device const float4* posLin,
     const bool sdfPair = p.stA == SHAPE_MESH_SDF || p.stB == SHAPE_MESH_SDF;
     const bool hullPair = npUsesConvexQuery(p.stA, p.stB);
     // Reject the other pass's pairs before loading poses.
-    if (SDF_PASS != sdfPair || (!SDF_PASS && CONVEX_PASS != hullPair))
+    if (SDF_PASS != sdfPair || (!SDF_PASS && !COOP && CONVEX_PASS != hullPair))
         return;
-    // Large convex pairs belong to the cooperative pass when the scene has one.
-    if (CONVEX_PASS && !SDF_PASS && !COOP && NPC_SKIP_LARGE && npLargeConvexPair(p, colliderHullRange)) {
+    // Large convex pairs, and a plane under a large hull, belong to the cooperative pass when the
+    // scene has one.
+    const bool planePair = p.stA == SHAPE_PLANE || p.stB == SHAPE_PLANE;
+    if (!SDF_PASS && !COOP && NPC_SKIP_LARGE && (CONVEX_PASS || planePair) && npLargeConvexPair(p, colliderHullRange)) {
         largePairs[atomic_fetch_add_explicit(&counters[CTR_LARGE_PAIRS], 1u, memory_order_relaxed)] = gid;
         return;
     }
