@@ -19,7 +19,6 @@ Measure single-world latency in wall milliseconds per frame, including every req
 | `--profile N` | per-dispatch GPU time (median of N instrumented frames) through `SteelDispatchProfiler`: one encoder per dispatch with stage-boundary timestamps; pipelines are labelled with their kernel names |
 | `METAL_CAPTURE_ENABLED=1 steel-bench ... --capture-gputrace x.gputrace --capture-step F` | exactly one frame step in an `MTLCaptureScope`, with labelled command buffer, encoders and debug groups (substep > stage > sweep) |
 | `xcrun xctrace record --template 'Metal System Trace' --all-processes ...` + `Tools/trace_frames.py <trace> steel-bench` | per command buffer: GPU span, busy/idle, gap between frames, host encoding, driver time, GPU performance state (`--launch` does not record the process's GPU work; `--all-processes` does) |
-| `Tools/all_scenes.py <steel-bench> <scenes dir> out.jsonl` | every steel-webgpu scene folder |
 
 For a stock colored folder, each release binary must load its own Metal resources. This
 example runs the complete cup placement task in both checkouts. A failed placement invalidates
@@ -37,4 +36,3 @@ Tools/gpu_lock.sh python3 Tools/ab_bench.py --colored-folder --rounds 4 --discar
 
 - [Colored solver and contact cadence](Colored.md)
 - [64-world cup task on Metal](ColoredThroughput.md)
-- [4,096-world articulated robot benchmark](Throughput.md)

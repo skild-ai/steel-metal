@@ -13,8 +13,6 @@ public enum ViewerWindow {
         let model = PlayerModel(stage: stage)
         let (window, closer) = makeWindow(title: title)
         window.contentView = NSHostingView(rootView: ViewerView(model: model))
-        model.onFinished = { [weak window] in window?.close() }
-        stage.onProfileComplete = { [weak window] in window?.close() }
         if let seconds = options.quitAfter {
             Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak window] _ in
                 MainActor.assumeIsolated { window?.close() }
@@ -33,10 +31,6 @@ public enum ViewerWindow {
         }
         show(window)
         stage.player.stop()
-        if let profile = FrameProfile.shared {
-            print(profile.report())
-            if let error = stage.player.status.error { print("profile: the simulation stopped: \(error)") }
-        }
         withExtendedLifetime((closer, model)) {}
         stage.beforeFrame = nil
         guard let capture else { return nil }

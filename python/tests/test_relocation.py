@@ -21,7 +21,7 @@ for _ in range(30):
     sim.step()
 assert np.isfinite(sim.joint_q.numpy()).all()
 print(float(sim.joint_q.numpy()[0, 2]))
-arm = sm.Sim(sm.pushing_arm(), worlds=1)  # the collision pipeline compiles its own shaders
+arm = sm.Sim(sm.free_box(), worlds=1, contacts="pipeline")  # the collision pipeline compiles its own shaders
 arm.step()
 assert arm.contact_pipeline == "pipeline"
 with sm.Sim(sm.free_box(), worlds=1, preset="newton") as recorded:

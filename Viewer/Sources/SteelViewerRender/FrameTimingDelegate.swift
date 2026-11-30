@@ -1,7 +1,7 @@
 import MetalKit
 
 /// The view's delegate: forwards to the renderer and times each draw call on the main thread for
-/// the HUD (and `FrameProfile` when profiling).
+/// the HUD.
 @MainActor
 final class FrameTimingDelegate: NSObject, MTKViewDelegate {
     private let stage: ViewerStage
@@ -17,12 +17,10 @@ final class FrameTimingDelegate: NSObject, MTKViewDelegate {
     func draw(in view: MTKView) {
         // Acquiring the drawable can block until the display returns one; time it apart from the
         // renderer's own work (the view hands the same drawable to the renderer).
-        let acquire = ContinuousClock.now
         _ = view.currentDrawable
         let begin = ContinuousClock.now
-        FrameProfile.shared?.add(.drawableWait, seconds: FrameProfile.seconds(begin - acquire))
         stage.renderer.draw(in: view)
-        let total = FrameProfile.seconds(ContinuousClock.now - begin)
+        let total = (ContinuousClock.now - begin) / .seconds(1)
         // The player's callback runs inside the draw call; the renderer's own share is the rest.
         stage.didDraw(rendererSeconds: max(total - stage.lastAdvanceSeconds, 0))
         (view as? OrbitMTKView)?.showPullMarks()

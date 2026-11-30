@@ -32,9 +32,6 @@ uv pip install --python python/.venv/bin/python -e python mlx numpy pytest
 # 3. Run the tests
 cd python && .venv/bin/python -m pytest -q
 
-# Optional: the viewer hook (steel_metal.viewer), built from the Viewer package
-swift build -c release --package-path Viewer --product SteelViewerC
-
 # 4. Run the coupling benchmark
 .venv/bin/python bench.py
 .venv/bin/python bench.py --links 16 --worlds 1024 16384 65536 --rounds 5
@@ -79,8 +76,6 @@ the library with its shaders into the package (`python stage_native.py`, or `--o
 - `tests/test_mpc.py`: random shooting over branched worlds swings a pendulum upright.
 - `tests/test_randomization.py`: per-world masses, frictions and gains; seeded and reproducible.
 - `tests/test_relocation.py`: a staged copy runs from a temporary directory with its own shaders.
-- `tests/test_viewer.py`: the viewer hook (skipped unless `libSteelViewerC.dylib` is built),
-  including the collision shapes as visuals.
 - `tests/test_collision_pipeline.py`: the collision pipeline (automatic selection, built-in
   rejection naming the shape, resting heights of boxes, tori and hulls, filters, groups, posed
   colliders, per-world contact pair capacity, branch and snapshot replay, per-world friction).

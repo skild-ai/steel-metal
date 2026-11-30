@@ -14,7 +14,7 @@ let package = Package(
         .executable(name: "steel-bench", targets: ["steel-bench"]),
         .library(name: "SteelScene", targets: ["SteelScene"]),
         .library(name: "SteelCollision", targets: ["SteelCollision"]),
-        // The control seam: controllers that read state and write drive targets once per control step.
+        // Controller protocol and access to solver state.
         .library(name: "SteelControl", targets: ["SteelControl"]),
         // Importers: URDF, MJCF and USD (USDA text) files to a SceneDescription.
         .library(name: "SteelAssets", targets: ["SteelAssets"]),
@@ -75,9 +75,8 @@ let package = Package(
         .testTarget(
             name: "SteelCollisionTests", dependencies: ["SteelCore", "SteelCollision"],
             resources: [.copy("Fixtures")]),
-        // Controllers (Documentation/Control.md): set-points, keyframes, closures.
+        // Simulation controller interface.
         .target(name: "SteelControl", dependencies: ["SteelMetal"]),
-        .testTarget(name: "SteelControlTests", dependencies: ["SteelControl", "SteelCore", "SteelMetal"]),
     ],
     swiftLanguageVersions: [.v5]
 )

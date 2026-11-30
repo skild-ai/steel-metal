@@ -63,7 +63,7 @@ public final class ConcurrentSessionPlayer: Player {
 
     /// Draws the latest poses; the simulation runs on regardless of `wallSeconds`.
     public func advance(wallSeconds: Double) {
-        FrameProfile.measure(.poses) { showLatestPoses() }
+        showLatestPoses()
     }
 
     private func showLatestPoses() {

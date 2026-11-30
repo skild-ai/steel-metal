@@ -127,7 +127,7 @@ final class ColoredIndependentBatchTests: XCTestCase {
         try compare(ColoredFixtures.golden("box_drop"))
     }
     func testExplicitSpacingSelectsSharedLayout() throws {
-        let input = try ColoredSceneInput(newtonScene: SteelScene.load(from: ColoredFixtures.golden("box_drop")))
+        let input = try ColoredSceneInput(newtonScene: SteelScene.load(from: ColoredFixtures.scene("kinematic")))
         let result = try ColoredScenePacker.packReplicas(input, worlds: 3, spacing: 4)
         XCTAssertEqual(result.batchWorlds, 1)
         XCTAssertEqual(result.scene.bodyCount, 3 * input.bodies.count)

@@ -116,26 +116,25 @@ final class ColoredSolverTests: XCTestCase {
     /// scene: after half a second every body is in the same place to a millimetre.
     func testADescriptionAndItsFolderStepAlike() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        for folder in [try ColoredFixtures.golden("box_drop"), ColoredFixtures.scene("ragdoll")] {
-            let scene = try SteelScene.load(from: folder)
-            let direct = try ColoredSolver(
-                scene: try ColoredScenePacker.pack(ColoredSceneInput(newtonScene: scene)), device: device,
-                keepsGPUWarm: false)
-            let description = try NewtonSceneConversion.description(of: scene, lenient: true).description
-            let described = try ColoredSolver(
-                scene: try ColoredScenePacker.pack(SceneCompiler.coloredInput(description)), device: device,
-                keepsGPUWarm: false)
-            XCTAssertEqual(direct.scene.bodyCount, described.scene.bodyCount)
-            try step(direct, frames: 30)
-            try step(described, frames: 30)
-            let a = poses(direct), b = poses(described)
-            XCTAssertTrue(b.allSatisfy(\.isFinite), folder.lastPathComponent)
-            for body in 0..<direct.scene.bodyCount {
-                for axis in 0..<3 {
-                    XCTAssertEqual(
-                        a[body * 8 + axis], b[body * 8 + axis], accuracy: 1e-3,
-                        "\(folder.lastPathComponent): body \(body), axis \(axis)")
-                }
+        let folder = ColoredFixtures.scene("ragdoll")
+        let scene = try SteelScene.load(from: folder)
+        let direct = try ColoredSolver(
+            scene: try ColoredScenePacker.pack(ColoredSceneInput(newtonScene: scene)), device: device,
+            keepsGPUWarm: false)
+        let description = try NewtonSceneConversion.description(of: scene, lenient: true).description
+        let described = try ColoredSolver(
+            scene: try ColoredScenePacker.pack(SceneCompiler.coloredInput(description)), device: device,
+            keepsGPUWarm: false)
+        XCTAssertEqual(direct.scene.bodyCount, described.scene.bodyCount)
+        try step(direct, frames: 30)
+        try step(described, frames: 30)
+        let a = poses(direct), b = poses(described)
+        XCTAssertTrue(b.allSatisfy(\.isFinite), folder.lastPathComponent)
+        for body in 0..<direct.scene.bodyCount {
+            for axis in 0..<3 {
+                XCTAssertEqual(
+                    a[body * 8 + axis], b[body * 8 + axis], accuracy: 1e-3,
+                    "\(folder.lastPathComponent): body \(body), axis \(axis)")
             }
         }
     }

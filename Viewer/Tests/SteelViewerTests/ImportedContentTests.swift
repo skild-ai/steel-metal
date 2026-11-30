@@ -52,12 +52,7 @@ final class ImportedContentTests: XCTestCase {
         asset.scene.joints.append(.free("box", child: box, pose: .translation(0.34, 0.48, 0.07)))
         asset.scene.shapes.append(.init(name: "box", body: box, geometry: .box(halfExtents: SIMD3(repeating: 0.07))))
         let content = try SimulationContent.asset(asset, name: "arm contact test") { compiled in
-            try KeyframeController(
-                dofs: try ["shoulder", "elbow"].map { try XCTUnwrap(compiled.dof(ofJoint: $0)) },
-                keyframes: [
-                    JointKeyframe(time: 0, positions: [0, 0]),
-                    JointKeyframe(time: 2, positions: [1.5, 0]),
-                ])
+            TestRampController(dof: try XCTUnwrap(compiled.dof(ofJoint: "shoulder")), target: 1.5)
         }
         let session = try SimulationSession(content: content, backend: .metal)
         let start = session.bodyPoses()[box].position

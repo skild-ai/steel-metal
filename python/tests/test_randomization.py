@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import steel_metal as sm
+from test_controllers import quadruped
 
 
 def drop(sim, steps=40):
@@ -13,14 +14,14 @@ def drop(sim, steps=40):
 
 
 def test_unit_parameters_change_nothing():
-    model = sm.quadruped()
+    model = quadruped()
     ones = sm.WorldParameters(link_mass_scale=np.ones((4, 9)), drive_gain_scale=np.ones((4, 14)))
     with sm.Sim(model, worlds=4, substeps=2) as plain, sm.Sim(model, worlds=4, substeps=2, world_parameters=ones) as same:
         np.testing.assert_array_equal(drop(plain), drop(same))
 
 
 def test_seeded_parameters_are_reproducible_and_per_world():
-    model = sm.quadruped()
+    model = quadruped()
     a = sm.randomize(model, 4, seed=3, mass_scale=(0.5, 1.5), gain_scale=(0.2, 1.0), friction=(0.3, 1.0))
     b = sm.randomize(model, 4, seed=3, mass_scale=(0.5, 1.5), gain_scale=(0.2, 1.0), friction=(0.3, 1.0))
     np.testing.assert_array_equal(a.link_mass_scale, b.link_mass_scale)

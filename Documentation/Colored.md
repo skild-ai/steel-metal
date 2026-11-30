@@ -262,32 +262,6 @@ frame comes back much slower than the recent best. It costs one busy CPU thread 
 threadgroup between frames while simulating, and parks a quarter of a second after the last frame.
 `steel-bench --mode colored --no-keep-warm` shows the difference.
 
-## Packing
-
-The independent packing test loads all 46 scenes from the public WebGPU implementation at
-`066488d6752472e4efab89bbd7416d9d69a192f5`. Its JavaScript solver builds the initial state on the CPU.
-The recorder saves the GPU buffer sizes, initial writes, kernel constants and first uniform from
-that solver. It requires Node.js 18 or later. [WebGPU reference revision](https://github.com/skild-ai/steel-webgpu/tree/066488d6752472e4efab89bbd7416d9d69a192f5)
-
-From the Steel Metal repository, set `WEBGPU` to a clean checkout of that revision and run
-
-```sh
-packing=$(mktemp -d)
-node Tools/reference/capture_colored_packing.mjs "$WEBGPU" "$packing"
-STEEL_COLORED_SCENES="$WEBGPU/assets/scenes" STEEL_COLORED_REFERENCE="$packing" \
-    swift test --filter ColoredScenePackerTests
-```
-
-The test compares the initial poses and twists, body and shape properties, hull topology and
-collision filters, articulation coordinates, velocities, drives, baked targets, closures,
-and shared solver options at each packer's table offsets. It also checks timestep and gravity,
-row and warm-start capacity, alignment and empty scratch. Tangible representation differences
-include the native scalar-DOF effort clamp in a WebGPU padding lane and a one-binary32-ULP
-radius difference on some cylinders reconstructed from hulls. The row-drive limit gate follows
-the pinned Newton rule. [Packing tests](../Tests/SteelNewtonSceneTests/ColoredScenePackerTests.swift)
-
-Native warm-start storage and optional body damping change the table offsets. The packing tests compare each field at its format’s offset across all 46 reference scenes.
-
 ## Copies of a scene (batches)
 
 `ColoredSceneInput.replicated(worlds:spacing:)` lays copies of a scene on a square grid and the

@@ -57,7 +57,6 @@ Status: **same** (same algorithm), **equivalent** (same algorithm structure, dif
 | --- | --- | --- |
 | `articulated_contact_response` (`ss:387-401`), default `immediate` (`ss:2060`) | `SteelSolverConfiguration` (`SteelSolverConfiguration.swift:41`), `.newtonDefault`; `SteelMetalSolver.init(configuration:)` (`SteelMetalSolver.swift:324`), `SteelCPUSolver.init(configuration:)` | same |
 | `solve_mode`, default `serial` | `SteelMetalSolver` runs serial sweeps. `ColoredSolver` takes a packed scene from a scene folder, Swift model, or the C/Python model interface. | The scene-to-model compiler reports colored mode because it returns a serial model. |
-| Deprecated spellings `matrix_free`, `split`, `propagation_colored` (`ss:311-384`) | not accepted | missing (not needed) |
 | `serial` + `immediate` (`ss:6900` `_launch_pgs_solve`, kernel `ss:16124`) | Metal `steel_gs_solve` (`steel.metal:5025`) over `steel_gs_iterations` (`steel.metal:4959`); CPU `gsSolve` (`SteelSolve.swift:2077`) | equivalent, see "Serial + immediate" |
 | `serial` + `propagation` (`ss:12737` `_launch_propagation_solve`, CUDA kernel, CPU `cf:450`) | Metal `steel_prop_solve` (`steel_propagation.metal:292`); CPU `gsSolve` propagation branch (`SteelSolve.swift:2585`) | equivalent, see "Propagation" |
 
@@ -217,10 +216,3 @@ above.
   Newton trajectories needs those closed (golden replay is workstream E).
 - No Newton-produced reference was replayed for the propagation modes here; the parity evidence is
   the CPU oracle and the structural checks above.
-
-## Measured throughput
-
-`STEEL_MODE_BENCH=1 swift test -c release --filter SteelModeBenchmarkTests` (optional
-`STEEL_MODE_BENCH_WORLDS`, `STEEL_MODE_BENCH_OUTPUT`) measures step latency, GPU time per step and
-world-steps/s of the immediate and propagation responses on a two-footed slider walker, a
-two-link arm and a free box per world.

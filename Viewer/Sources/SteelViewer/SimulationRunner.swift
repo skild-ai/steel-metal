@@ -129,7 +129,7 @@ public final class SimulationRunner: @unchecked Sendable {
                     if playing && !failed {
                         let due = (frameDt - owed) / max(speed, 1e-9)
                         if due <= 0 { break }
-                        let elapsed = FrameProfile.seconds(ContinuousClock.now - lastTick)
+                        let elapsed = (ContinuousClock.now - lastTick) / .seconds(1)
                         if elapsed * speed + owed >= frameDt { break }
                         _ = condition.wait(until: Date(timeIntervalSinceNow: due - elapsed))
                     } else {
@@ -183,7 +183,7 @@ public final class SimulationRunner: @unchecked Sendable {
 
             if playing && !failed {
                 let now = ContinuousClock.now
-                owed += FrameProfile.seconds(now - lastTick) * speed
+                owed += (now - lastTick) / .seconds(1) * speed
                 lastTick = now
                 owed = min(owed, Self.maximumLag * speed)
                 if owed >= frameDt {
@@ -191,7 +191,7 @@ public final class SimulationRunner: @unchecked Sendable {
                     owed -= frameDt
                     window.simulated += frameDt
                 }
-                let elapsed = FrameProfile.seconds(ContinuousClock.now - window.start)
+                let elapsed = (ContinuousClock.now - window.start) / .seconds(1)
                 if elapsed >= Self.measurementWindow {
                     let factor = window.simulated / elapsed
                     window = (.now, 0)
@@ -229,7 +229,7 @@ public final class SimulationRunner: @unchecked Sendable {
         if session.failure == nil {
             let slot = ring.beginWrite()
             do {
-                try FrameProfile.measure(.poses) { try session.publishPoses(into: slot) }
+                try session.publishPoses(into: slot)
                 ring.endWrite()
             } catch {
                 ring.cancelWrite()

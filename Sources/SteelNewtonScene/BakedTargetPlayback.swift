@@ -11,7 +11,7 @@ import SteelSceneIO
 /// solver substep, so run this controller with a control period of one substep to match it.
 ///
 /// Not reproduced: sim.js's integral correction of the first `integralCount` dofs. It is a quirk of
-/// the browser port, absent from Newton's own runs (SceneToModel.md, "Targets and control").
+/// the browser port, absent from Newton's own runs.
 public final class BakedTargetPlayback: Controller {
     public let targets: SceneTargets
     public let dofs: [Int]
