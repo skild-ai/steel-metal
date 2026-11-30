@@ -13,17 +13,7 @@ extension CPUNarrowPhase {
     /// contact_reduction.py: twenty icosahedron bins with six spatial extremes and
     /// the deepest contact each, and a hundred voxel cells of the reference mesh.
     private struct MeshReduction {
-        static let normals: [F3] = [
-            F3(0.801030710, 0.296408060, -0.520088510), F3(0.296408080, 0.801030700, -0.520088510),
-            F3(-0.296408060, 0.520088510, -0.801030710), F3(-0.158165950, -0.158165960, -0.974662540),
-            F3(0.520088510, -0.296408080, -0.801030700), F3(0.801030700, -0.520088510, 0.296408080),
-            F3(0.520088510, -0.801030710, -0.296408060), F3(0.577350270, 0.577350270, 0.577350270),
-            F3(0.974662540, 0.158165950, 0.158165960), F3(-0.520088510, 0.801030710, 0.296408060),
-            F3(0.158165960, 0.974662540, 0.158165950), F3(-0.974662540, -0.158165950, -0.158165960),
-            F3(-0.801030700, 0.520088510, -0.296408080), F3(-0.158165960, -0.974662540, -0.158165950),
-            F3(-0.577350270, -0.577350270, -0.577350270), F3(0.158165950, 0.158165960, 0.974662540),
-            F3(-0.520088510, 0.296408080, 0.801030700), F3(-0.801030710, -0.296408060, 0.520088510),
-            F3(-0.296408080, -0.801030700, 0.520088510), F3(0.296408060, -0.520088510, 0.801030710)]
+        static let normals = meshReductionNormals
         static let directions = 6, voxels = 100
 
         let center: F3, orientation: Quat, size: F3, grid: SIMD3<Int>, beta: Float
@@ -54,15 +44,15 @@ extension CPUNarrowPhase {
             let bin = Self.normals.indices.max { dot(c.normal, Self.normals[$0]) < dot(c.normal, Self.normals[$1]) }!
             let base = bin * (Self.directions + 1)
             offer(base + Self.directions, -c.gap, c)
-            // Speculative candidates still apart compete below every touching one (see MeshContacts.metal).
-            let pole = Self.normals[bin], seed = abs(pole.y) < 0.9 ? F3(0, 1, 0) : F3(1, 0, 0)
-            let u = normalize(seed - pole * dot(seed, pole)), v = cross(pole, u)
-            let offset = point - center
-            let position = SIMD2<Float>(dot(offset, u), dot(offset, v))
-            let extent = 4 * length(size), tier: Float = c.gap < beta ? 0 : 4 * extent
-            for i in 0..<Self.directions {
-                let angle = Float(i) * 2 * .pi / Float(Self.directions)
-                offer(base + i, min(max(dot(position, SIMD2(cos(angle), sin(angle))), -extent), extent) - tier, c)
+            if c.gap < beta {
+                let pole = Self.normals[bin], seed = abs(pole.y) < 0.9 ? F3(0, 1, 0) : F3(1, 0, 0)
+                let u = normalize(seed - pole * dot(seed, pole)), v = cross(pole, u)
+                let offset = point - center
+                let position = SIMD2<Float>(dot(offset, u), dot(offset, v))
+                for i in 0..<Self.directions {
+                    let angle = Float(i) * 2 * .pi / Float(Self.directions)
+                    offer(base + i, dot(position, SIMD2(cos(angle), sin(angle))), c)
+                }
             }
             let local = orientation.inverse.act(point - center)
             let cell = SIMD3<Int>(simd_clamp((local / size + 0.5) * F3(grid), .zero, F3(grid &- 1)))

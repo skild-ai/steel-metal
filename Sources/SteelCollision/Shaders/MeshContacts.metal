@@ -152,17 +152,8 @@ constant uint meshCandidateBlock = 1024u;
 // mesh's diagonal (contact_reduction_global.py BETA_THRESHOLD).
 constant float meshReductionBeta = 1.0e-4f;
 
-constant float3 meshBinNormals[meshNormalBins] = {
-    float3(0.801030710f, 0.296408060f, -0.520088510f), float3(0.296408080f, 0.801030700f, -0.520088510f),
-    float3(-0.296408060f, 0.520088510f, -0.801030710f), float3(-0.158165950f, -0.158165960f, -0.974662540f),
-    float3(0.520088510f, -0.296408080f, -0.801030700f), float3(0.801030700f, -0.520088510f, 0.296408080f),
-    float3(0.520088510f, -0.801030710f, -0.296408060f), float3(0.577350270f, 0.577350270f, 0.577350270f),
-    float3(0.974662540f, 0.158165950f, 0.158165960f), float3(-0.520088510f, 0.801030710f, 0.296408060f),
-    float3(0.158165960f, 0.974662540f, 0.158165950f), float3(-0.974662540f, -0.158165950f, -0.158165960f),
-    float3(-0.801030700f, 0.520088510f, -0.296408080f), float3(-0.158165960f, -0.974662540f, -0.158165950f),
-    float3(-0.577350270f, -0.577350270f, -0.577350270f), float3(0.158165950f, 0.158165960f, 0.974662540f),
-    float3(-0.520088510f, 0.296408080f, 0.801030700f), float3(-0.801030710f, -0.296408060f, 0.520088510f),
-    float3(-0.296408080f, -0.801030700f, 0.520088510f), float3(0.296408060f, -0.520088510f, 0.801030710f)};
+// meshBinNormals[meshNormalBins]: Newton's icosahedron face normals, generated from
+// meshReductionNormals (CollisionGPUTypes.swift) ahead of this file.
 
 inline uint meshOrderedScore(float value) {
     const uint bits = as_type<uint>(value);
@@ -220,19 +211,14 @@ struct MeshReduction {
         const uint base = bin * (meshSpatialDirections + 1u);
         offerSlot(base + meshSpatialDirections, -gap, id);
         const float3 local = q_rotate(q_conj(reference.rotation), point - reference.center);
-        // Newton gives the spatial extremes only to candidates within beta. A
-        // speculative candidate that is still apart competes below every
-        // touching one, so an approaching face keeps its support polygon.
-        {
+        if (gap < beta) {
             const float3 pole = meshBinNormals[bin], seed = abs(pole.y) < .9f ? float3(0, 1, 0) : float3(1, 0, 0);
             const float3 u = normalize(seed - pole * dot(seed, pole)), v = cross(pole, u);
             const float3 offset = point - reference.center;
             const float2 position = float2(dot(offset, u), dot(offset, v));
-            const float extent = 4.f * length(reference.dimensions.xyz);
-            const float tier = gap < beta ? 0.f : 4.f * extent;
             for (uint i = 0; i < meshSpatialDirections; ++i) {
                 const float angle = float(i) * (2.f * M_PI_F / float(meshSpatialDirections));
-                offerSlot(base + i, clamp(dot(position, float2(cos(angle), sin(angle))), -extent, extent) - tier, id);
+                offerSlot(base + i, dot(position, float2(cos(angle), sin(angle))), id);
             }
         }
         const float3 cellf = (local / max(reference.dimensions.xyz, float3(1.e-8f)) + .5f) * float3(grid);

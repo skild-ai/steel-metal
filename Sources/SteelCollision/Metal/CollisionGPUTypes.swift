@@ -13,6 +13,28 @@ let collisionSurfacePatchContacts = 16
 /// normal bins with six spatial extremes and a deepest contact each, and a hundred voxel cells.
 let collisionMaxContacts = 20 * (6 + 1) + 100
 
+/// The normal bins of the mesh contact reduction: Newton's icosahedron face normals
+/// (contact_reduction.py). The Metal query (`meshBinNormals`) is generated from this table.
+let meshReductionNormals: [SIMD3<Float>] = [
+    SIMD3(0.80103071, 0.29640806, -0.52008851), SIMD3(0.29640808, 0.80103070, -0.52008851),
+    SIMD3(-0.29640806, 0.52008851, -0.80103071), SIMD3(-0.15816595, -0.15816596, -0.97466254),
+    SIMD3(0.52008851, -0.29640808, -0.80103070), SIMD3(0.80103070, -0.52008851, 0.29640808),
+    SIMD3(0.52008851, -0.80103071, -0.29640806), SIMD3(0.57735027, 0.57735027, 0.57735027),
+    SIMD3(0.97466254, 0.15816595, 0.15816596), SIMD3(-0.52008851, 0.80103071, 0.29640806),
+    SIMD3(0.15816596, 0.97466254, 0.15816595), SIMD3(-0.97466254, -0.15816595, -0.15816596),
+    SIMD3(-0.80103070, 0.52008851, -0.29640808), SIMD3(-0.15816596, -0.97466254, -0.15816595),
+    SIMD3(-0.57735027, -0.57735027, -0.57735027), SIMD3(0.15816595, 0.15816596, 0.97466254),
+    SIMD3(-0.52008851, 0.29640808, 0.80103070), SIMD3(-0.80103071, -0.29640806, 0.52008851),
+    SIMD3(-0.29640808, -0.80103070, 0.52008851), SIMD3(0.29640806, -0.52008851, 0.80103071),
+]
+
+/// `meshReductionNormals` as the Metal constant the mesh query reads.
+let meshReductionNormalsMetal: String = {
+    let rows = meshReductionNormals.map { "float3(\($0.x)f, \($0.y)f, \($0.z)f)" }
+    return "constant float3 meshBinNormals[\(meshReductionNormals.count)] = {\n    "
+        + rows.joined(separator: ",\n    ") + "};\n"
+}()
+
 /// `CollisionParams` in 00_collision_types.metal.
 struct CollisionParamsGPU {
     var dt: Float = 1.0 / 60.0

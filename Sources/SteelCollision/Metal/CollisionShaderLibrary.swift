@@ -73,6 +73,7 @@ final class CollisionShaderLibrary {
             // reads standalone.
             text = text.replacingOccurrences(of: "#include <metal_stdlib>", with: "")
             text = text.replacingOccurrences(of: "using namespace metal;", with: "")
+            if url.lastPathComponent == "MeshContacts.metal" { source += meshReductionNormalsMetal }
             source += text + "\n"
         }
         // A shader bundle out of step with these Swift mirrors fails here,
@@ -228,7 +229,11 @@ package func meshSDFQueryMetalSource() throws -> String {
     let files = try CollisionShaderLibrary.sourceURLs().filter {
         ["CollisionTypes.metal", "SupportMapping.metal", "MeshContacts.metal"].contains($0.lastPathComponent)
     }
-    let source = try files.map { try String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")
+    let source = try files.map { url in
+        let text = try String(contentsOf: url, encoding: .utf8)
+        guard url.lastPathComponent == "MeshContacts.metal" else { return text }
+        return meshReductionNormalsMetal + text
+    }.joined(separator: "\n")
     return meshContactLayoutDefines(capacity: collisionMaxContacts) + source + "\nstatic_assert(sizeof(MeshSDFCollider) == \(MemoryLayout<MeshSDFColliderGPU>.stride), \"MeshSDFCollider layout\");\n"
 }
 

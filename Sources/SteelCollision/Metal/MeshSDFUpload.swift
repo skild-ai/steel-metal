@@ -177,10 +177,11 @@ package struct MeshSDFUpload: Sendable {
             let first = UInt32(key >> 32), second = UInt32(truncatingIfNeeded: key)
             let ownsFirst = owner.insert(first).inserted, ownsSecond = owner.insert(second).inserted
             let a = field.vertices[Int(first)], b = field.vertices[Int(second)]
-            // The deepest-point search finds one minimum per edge. Split an edge
-            // much longer than the field's resolution so a flat edge resting on a
-            // face keeps contacts along its length; each new vertex has one owner.
-            let pieces = max(1, min(edgeSubdivisions, Int((simd_distance(a, b) / (edgePieceVoxels * field.voxelSize)).rounded(.up))))
+            // Newton's search returns one deepest point per edge. An edge much longer
+            // than the field's resolution is split so a flat edge facing a surface keeps
+            // a contact per piece; every new vertex has one owner.
+            let length = simd_distance(a, b) / (edgePieceVoxels * field.voxelSize)
+            let pieces = max(1, min(edgePieces, Int(length.rounded(.up))))
             for piece in 0..<pieces {
                 let v0 = piece == 0 ? a : a + (b - a) * (Float(piece) / Float(pieces))
                 let v1 = piece == pieces - 1 ? b : a + (b - a) * (Float(piece + 1) / Float(pieces))
@@ -191,7 +192,7 @@ package struct MeshSDFUpload: Sendable {
         return edges
     }
 
-    /// A contact edge spans at most this many voxels, and an edge splits into at most this many pieces.
+    /// A contact edge spans at most this many voxels and splits into at most this many pieces.
     private static let edgePieceVoxels: Float = 4
-    private static let edgeSubdivisions = 32
+    private static let edgePieces = 32
 }

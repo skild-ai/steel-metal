@@ -104,17 +104,17 @@ Heightfields require a separately authored approximation.
 
 ### Triangle mesh distance fields
 
-`MeshSDF(mesh:resolution:padding:)` cooks a local-space distance grid and stable surface samples
-from an indexed triangle mesh. Use `SceneCollider(body:meshSDF:friction:…)` to attach the cooked
+`MeshSDF(mesh:resolution:padding:)` cooks a local-space distance grid, kept with the mesh's vertices
+and triangles, from an indexed triangle mesh. Use `SceneCollider(body:meshSDF:friction:…)` to attach the cooked
 mesh at the authored local pose. Reuse the same asset for repeated shapes. Replicated worlds
-share the immutable grid and surface buffers. `SceneDescription.Geometry.meshSDF` works with
+share the immutable grid and mesh buffers. `SceneDescription.Geometry.meshSDF` works with
 both Metal solver modes. The shape pose refers to the original mesh origin.
 
 The serial and colored Metal collision stages call the same SteelCollision mesh query
 (`MeshContacts.metal`, after Newton's mesh collision) before constraint preparation. A SIMD group
 evaluates one broad-phase pair. A mesh and a plane collide through every mesh vertex within reach.
-Two meshes collide through their feature edges (coplanar diagonals dropped, long edges split to a
-few voxels): each edge's deepest point in the other mesh's field is found with Newton's bounded
+Two meshes collide through their feature edges (coplanar diagonals dropped; an edge longer than
+four voxels is split, at most 32 pieces): each edge's deepest point in the other mesh's field is found with Newton's bounded
 Brent search plus an endpoint check, and each mesh vertex belongs to one edge. A mesh and a convex
 shape find their nearby triangles through the mesh's triangle hierarchy; the per-triangle contacts
 are a hand-off to the unified convex narrow phase (`meshTriangleConvexContacts`) and are empty
