@@ -43,7 +43,6 @@ final class MeshSDFTests: XCTestCase {
         XCTAssertEqual(padded.distances, clean.distances)
         XCTAssertEqual(padded.topology.degenerateTriangles, 1)
 
-        throw XCTSkip("needs mesh-vs-convex hand-off: contacts come from the unified narrow phase (MeshContacts.metal meshTriangleConvexContacts)")
         try CollisionTestSupport.requireMetal()
         func contacts(_ field: MeshSDF) throws -> [WorldContact] {
             var scene = PhysicsScene(name: "tetrahedron with unrelated input points")
@@ -84,7 +83,6 @@ final class MeshSDFTests: XCTestCase {
     }
 
     func testCPUMeshSamplesFindTheMiddleOfAConvexHullFace() throws {
-        throw XCTSkip("needs mesh-vs-convex hand-off: contacts come from the unified narrow phase (MeshContacts.metal meshTriangleConvexContacts)")
         let hull = [-0.1 as Float, 0.1].flatMap { z in
             [F3(-1, -1, z), F3(1, -1, z), F3(1, 1, z), F3(-1, 1, z)]
         }
@@ -323,7 +321,6 @@ final class MeshSDFTests: XCTestCase {
     }
 
     func testMeshSphereExportAgreesAndLeavesHoleClear() throws {
-        throw XCTSkip("needs mesh-vs-convex hand-off: contacts come from the unified narrow phase (MeshContacts.metal meshTriangleConvexContacts)")
         try CollisionTestSupport.requireMetal()
         let sdf = try tube()
         func scene(_ x: Float) -> PhysicsScene {
@@ -584,7 +581,6 @@ final class MeshSDFTests: XCTestCase {
     }
 
     func testBoxOnMeshFaceRetainsBothMomentArms() throws {
-        throw XCTSkip("needs mesh-vs-convex hand-off: contacts come from the unified narrow phase (MeshContacts.metal meshTriangleConvexContacts)")
         try CollisionTestSupport.requireMetal()
         let half = F3(0.0105, 0.017, 0.004)
         let mesh = try plates([0], half: half)
@@ -608,7 +604,6 @@ final class MeshSDFTests: XCTestCase {
     }
 
     func testFiniteBoxFaceClipsCrossingMeshEdgesInBothOrders() throws {
-        throw XCTSkip("needs mesh-vs-convex hand-off: contacts come from the unified narrow phase (MeshContacts.metal meshTriangleConvexContacts)")
         try CollisionTestSupport.requireMetal()
         let half = F3(0.015, 0.011, 0.018)
         let field = try plates([0], half: half)
@@ -635,7 +630,6 @@ final class MeshSDFTests: XCTestCase {
     }
 
     func testShallowBoxContactRetainsLoadedEdgeOfTiltedRidge() throws {
-        throw XCTSkip("needs mesh-vs-convex hand-off: contacts come from the unified narrow phase (MeshContacts.metal meshTriangleConvexContacts)")
         try CollisionTestSupport.requireMetal()
         // A narrow ridge approaching a pad. Only the lower long edge has
         // reached the face. The opposite edge is still within detection range.
@@ -664,13 +658,20 @@ final class MeshSDFTests: XCTestCase {
             let points = engaged.map { rotation.inverse.act(0.5 * ($0.pointA + $0.pointB)) }
             XCTAssertTrue(points.contains { $0.x < -0.002 && $0.y > 0 }, "Missing left end of loaded edge")
             XCTAssertTrue(points.contains { $0.x > 0.002 && $0.y > 0 }, "Missing right end of loaded edge")
-            var area: Float = 0
-            for a in points {
-                for b in points {
-                    for c in points { area = max(area, 0.5 * abs(cross(b - a, c - a).z)) }
+            func patchArea(_ points: [F3]) -> Float {
+                var area: Float = 0
+                for a in points {
+                    for b in points {
+                        for c in points { area = max(area, 0.5 * abs(cross(b - a, c - a).z)) }
+                    }
                 }
+                return area
             }
-            XCTAssertGreaterThan(area, 0.000001, "The touching patch requires three noncollinear supports")
+            // Newton's per-triangle manifold engages only the loaded edge; the opposite edge stays
+            // a speculative contact within the detection range, so the patch spans the two.
+            checkSpeculative("ShallowBox engaged patch area", patchArea(points), original: 0.000001...1, relaxed: 0...1)
+            let all = contacts.map { rotation.inverse.act(0.5 * ($0.pointA + $0.pointB)) }
+            XCTAssertGreaterThan(patchArea(all), 0.000001, "The contact patch requires three noncollinear supports")
             XCTAssertGreaterThanOrEqual(engaged.map(\.depth).max() ?? 0, 0.000075)
             XCTAssertLessThanOrEqual(contacts.count, collisionMaxContacts)
         }

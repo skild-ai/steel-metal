@@ -237,7 +237,9 @@ public struct ColoredShaders {
         var source = try headers.map(SteelShaderResources.source)
         let ordinary = stage == .narrowPhase || stage == .buildManifolds
         if stage.usesMeshSDF {
-            source.append(try meshSDFQueryMetalSource())
+            // The mesh query runs the shared narrow phase on mesh triangles, after the colored helpers.
+            source.append(try meshSDFQueryMetalSource(consumer: try files.map(Self.read).joined(separator: "\n")))
+            files = []
         } else if ordinary && constants["HAS_CURVED"] == 1 {
             source.append(try convexQueryMetalSource())
         }
@@ -261,7 +263,11 @@ public struct ColoredShaders {
             macros[constant.key] =
                 (constant.key.hasPrefix("F_") ? "\(Float(constant.value))f" : "\(UInt32(constant.value))u") as NSString
         }.merging(ColoredStepCode.macros.mapValues { "\($0)u" as NSString }) { _, code in code }
-        if stage.usesMeshSDF { options.preprocessorMacros?["HAS_CURVED"] = "0u" as NSString }
+        if stage.usesMeshSDF {
+            // Curved shapes meet mesh triangles through SupportMapping's triangle kind.
+            options.preprocessorMacros?["HAS_CURVED"] = "1u" as NSString
+            options.preprocessorMacros?["NPC_TRIANGLE_SUPPORT"] = "1" as NSString
+        }
         options.preprocessorMacros?["MESH_SDF_PASS"] = (stage.usesMeshSDF ? "1u" : "0u") as NSString
         options.preprocessorMacros?["BUILD_MANIFOLDS"] = (stage == .buildManifolds ? "1u" : "0u") as NSString
         // The packed narrow phase keeps the historical colored GJK contract (SupportMapping.metal).

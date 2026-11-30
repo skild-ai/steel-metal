@@ -97,7 +97,6 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     // Colliders.
     private let colliderOwner, shapeType, shapeBuffer, colliderLocalPosition, colliderLocalRotation: MTLBuffer
     private let colliderFriction, colliderRestitution: MTLBuffer
-    private let hullRange, hullVertices: MTLBuffer
     // The pair narrow phase's shapes and hulls (PairGeometryUpload).
     private let pairRecords, pairColliderHulls, pairHulls, pairHullBounds, pairHullEdges, pairVertices, pairPlanes,
         pairFaces, pairFaceVertices, pairEdges: MTLBuffer
@@ -266,8 +265,6 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             }, "colliderLocalRotation")
         colliderFriction = try array(scene.colliders.map { SIMD4($0.friction, $0.dynamicFriction, $0.surfaceMargin, $0.contactGap == nil ? 0 : 1) }, "colliderFriction")
         colliderRestitution = try array(scene.colliders.map(\.restitution), "colliderRestitution")
-        hullRange = try array(convex.colliderRanges, "colliderHullRange")
-        hullVertices = try array(convex.vertices, "convexHullVertices")
         let pairGeometry = PairGeometryUpload(scene: scene, convex: convex)
         pairRecords = try array(pairGeometry.shapes, "pair shape records")
         pairColliderHulls = try array(pairGeometry.colliderHulls, "pair collider hulls")
@@ -1096,7 +1093,13 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         if !meshSDFBuffers.isEmpty {
             dispatchIndirect(encoder, "np_collide_mesh_sdf", argumentsOffset: 12) { e in
                 bindNarrowPhase(e)
-                e.setBuffers([self.hullRange, self.hullVertices], offsets: [0, 0], range: 14..<16)
+                // The convex side of a mesh pair: the pair narrow phase's shapes and hulls.
+                e.setBuffers(
+                    [
+                        self.pairRecords, self.pairColliderHulls, self.pairHulls, self.pairHullBounds, self.pairHullEdges,
+                        self.pairVertices, self.pairPlanes, self.pairFaces,
+                    ], offsets: Array(repeating: 0, count: 8), range: 14..<22)
+                e.setBuffers([self.pairFaceVertices, self.pairEdges], offsets: [0, 0], range: 28..<30)
                 e.setBuffers(self.meshSDFBuffers.map { Optional($0) }, offsets: [0, 0, 0], range: 24..<27)
                 e.setBuffer(self.manifoldOverflow, offset: 0, index: 27)
             }

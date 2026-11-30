@@ -56,7 +56,8 @@ final class CollisionShaderLibrary {
         var prefix = "#include <metal_stdlib>\nusing namespace metal;\n"
         prefix += meshContactLayoutDefines(capacity: contactSlots)
         if predictive { prefix += "#define NPC_PREDICT 1\n" }
-        if meshSDF { prefix += "#define NP_ENABLE_MESH_SDF 1\n" }
+        // Mesh triangles against convex shapes run the shared narrow phase, curved shapes included.
+        if meshSDF { prefix += "#define NP_ENABLE_MESH_SDF 1\n#define NPC_TRIANGLE_SUPPORT 1\n" }
         let urls = try Self.sourceURLs()
         func text(_ files: [URL]) throws -> String {
             try files.map { url in
@@ -76,9 +77,11 @@ final class CollisionShaderLibrary {
             static_assert(CTR_TOTAL == \(CollisionCounters.total), "counter layout");
 
             """
-        let base = prefix + (try text(urls.filter {
+        let base = prefix + (meshSDF ? "#define HAS_CURVED 1u\n" : "") + (try text(urls.filter {
             (meshSDF || !Self.meshSourceFiles.contains($0.lastPathComponent))
-                && !Self.pairSourceFiles.contains($0.lastPathComponent)
+                // The mesh query runs the shared narrow phase on mesh triangles.
+                && (meshSDF ? $0.lastPathComponent != "PairNarrowPhase.metal"
+                            : !Self.pairSourceFiles.contains($0.lastPathComponent))
                 // The mesh contacts use the support maps; otherwise they live in the pair library only.
                 && (meshSDF || $0.lastPathComponent != "SupportMapping.metal")
         })) + layout + """
@@ -139,11 +142,11 @@ final class CollisionShaderLibrary {
         "BroadPhaseHierarchy.metal",
         "SupportMapping.metal",
         "ManifoldWriter.metal",
+        "PackedNarrowPhaseSupport.metal",
+        "PackedNarrowPhase.metal",
         "MeshContacts.metal",
         "NarrowPhase.metal",
         "ContactExport.metal",
-        "PackedNarrowPhaseSupport.metal",
-        "PackedNarrowPhase.metal",
         "PairNarrowPhase.metal",
     ]
 
@@ -222,15 +225,16 @@ package func packedNarrowPhaseMetalSource() throws -> String {
 }
 
 /// The mesh pair query (MeshContacts.metal) with the support maps it uses,
-/// and the layout of the immutable asset buffers.
-package func meshSDFQueryMetalSource() throws -> String {
+/// and the layout of the immutable asset buffers. `consumer` (the solver's own helpers) comes
+/// before the shared pair narrow phase, which the mesh query runs on mesh triangles.
+package func meshSDFQueryMetalSource(consumer: String) throws -> String {
     let files = try CollisionShaderLibrary.sourceURLs().filter {
         ["CollisionTypes.metal", "SupportMapping.metal", "MeshContacts.metal"].contains($0.lastPathComponent)
     }
     let source = try files.map { url in
         let text = try String(contentsOf: url, encoding: .utf8)
         guard url.lastPathComponent == "MeshContacts.metal" else { return text }
-        return meshReductionNormalsMetal + text
+        return consumer + "\n" + (try packedNarrowPhaseMetalSource()) + "\n" + meshReductionNormalsMetal + text
     }.joined(separator: "\n")
     return meshContactLayoutDefines(capacity: collisionMaxContacts) + source + "\nstatic_assert(sizeof(MeshSDFCollider) == \(MemoryLayout<MeshSDFColliderGPU>.stride), \"MeshSDFCollider layout\");\n"
 }

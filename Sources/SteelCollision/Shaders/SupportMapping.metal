@@ -56,6 +56,11 @@ inline ulong npcBallot(bool value) { return value ? 1ul : 0ul; }
 inline float3 npcFrom(float3 value, uint) { return value; }
 #endif
 
+#ifdef NPC_TRIANGLE_SUPPORT
+// A mesh triangle, only in the mesh queries' compiles.
+#define SHAPE_TRIANGLE 10u
+#endif
+
 inline float3 npcSafeNormalize(float3 v, float3 fallback) {
     float l2 = dot(v, v);
     if (!finite_bits(l2) || l2 <= 1.0e-20f)
@@ -92,6 +97,21 @@ inline NPCShapePoint npcShapeSupportImpl(thread const NPCShape& s,
     result.feature = 0u;
 
     float3 localDirection = q_rotate(q_conj(s.rotation), direction);
+
+#ifdef NPC_TRIANGLE_SUPPORT
+    // A mesh triangle (MeshContacts.metal) in its own frame, in z = 0: vertices (x, 0),
+    // (y, z) and (w, collider bits).
+    if (s.kind == SHAPE_TRIANGLE) {
+        const float2 v0 = float2(s.dimensions.x, 0.0f), v1 = s.dimensions.yz;
+        const float2 v2 = float2(s.dimensions.w, as_type<float>(s.collider));
+        const float d0 = dot(v0, localDirection.xy), d1 = dot(v1, localDirection.xy), d2 = dot(v2, localDirection.xy);
+        const uint best = d0 >= d1 && d0 >= d2 ? 0u : (d1 >= d2 ? 1u : 2u);
+        const float2 corner = best == 0u ? v0 : (best == 1u ? v1 : v2);
+        result.point = s.center + q_rotate(s.rotation, float3(corner, 0.0f));
+        result.feature = best;
+        return result;
+    }
+#endif
 
     if (s.kind == 4u) {
         uint2 range = colliderHullRange[s.collider];

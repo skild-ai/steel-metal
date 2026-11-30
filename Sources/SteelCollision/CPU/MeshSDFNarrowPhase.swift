@@ -3,7 +3,7 @@ import SteelCore
 
 /// The CPU reference of `MeshContacts.metal` (Newton's mesh collision): a mesh and a
 /// plane collide through the mesh vertices, a mesh and a convex shape per nearby triangle
-/// (see the hand-off below), two meshes through each feature edge's deepest point in the
+/// (`meshTriangleConvexContacts`), two meshes through each feature edge's deepest point in the
 /// other's distance field. The candidates are reduced by Newton's contact slots.
 extension CPUNarrowPhase {
     private struct MeshCandidate {
@@ -139,15 +139,59 @@ extension CPUNarrowPhase {
         })
     }
 
-    /// HAND-OFF to the unified narrow phase, as in `MeshContacts.metal`
-    /// (`meshTriangleConvexContacts`): the contacts of one world-space mesh triangle and a
-    /// convex collider through the convex pair code, with the normal from the triangle
-    /// to the collider. Until it is filled in, a mesh and a convex shape have no contacts.
+    /// The contacts of one world-space mesh triangle and a convex collider, with the normal from
+    /// the triangle to the collider: the triangle as a flat hull through the CPU convex query, as
+    /// `MeshContacts.metal` runs it as a flat hull through the shared GPU narrow phase. The two
+    /// are different algorithms; they agree on normals and depths, not on every witness.
     private static func meshTriangleConvexContacts(
         _ triangle: [F3], _ convex: CPUCollider, _ pose: (position: F3, orientation: Quat),
         margin: Float, assets: [ConvexHullAsset]
     ) -> [(onTriangle: F3, onConvex: F3, normal: F3, gap: Float)] {
-        []
+        let hull = colliderHullVertices(assets: assets, collider: convex)
+        guard let shape = try? ConvexNarrowPhase.validate(convexShape(convex, hullVertices: hull), operand: .b),
+              let flat = triangleShape(triangle, toward: pose.position) else { return [] }
+        guard case .success(let manifold) = ConvexNarrowPhase.query(
+            validatedA: flat, poseA: .identity, validatedB: shape,
+            poseB: ConvexNarrowPhase.Pose(position: pose.position, orientation: pose.orientation),
+            options: ConvexNarrowPhase.Options(contactThreshold: margin)) else { return [] }
+        return manifold.contacts.map { ($0.pointA, $0.pointB, $0.normalAtoB, $0.signedDistance) }
+    }
+
+    /// A mesh triangle as a flat hull centred on Newton's MPR seed: the convex
+    /// shape's centre projected onto the triangle, nudged toward the centroid.
+    private static func triangleShape(_ t: [F3], toward point: F3) -> ConvexNarrowPhase.ValidatedShape? {
+        let crossed = cross(t[1] - t[0], t[2] - t[0])
+        let scale = max(length_squared(t[1] - t[0]), length_squared(t[2] - t[0]), length_squared(t[2] - t[1]))
+        guard scale > 0, length_squared(crossed) > 1e-12 * scale * scale else { return nil }
+        let n = normalize(crossed)
+        var seed = closestPointOnTriangle(point, t[0], t[1], t[2])
+        var toCentroid = (t[0] + t[1] + t[2]) / 3 - seed
+        toCentroid -= dot(toCentroid, n) * n
+        let centroidDistance = length(toCentroid)
+        if centroidDistance > 1e-12 {
+            seed += toCentroid * (0.01 * min(centroidDistance, abs(dot(point - t[0], n))) / centroidDistance)
+        }
+        return .hull(vertices: t.map { $0 - seed }, sourceCenter: seed, scale: sqrt(scale))
+    }
+
+    private static func closestPointOnTriangle(_ p: F3, _ a: F3, _ b: F3, _ c: F3) -> F3 {
+        let ab = b - a, ac = c - a, ap = p - a
+        let d1 = dot(ab, ap), d2 = dot(ac, ap)
+        if d1 <= 0 && d2 <= 0 { return a }
+        let bp = p - b
+        let d3 = dot(ab, bp), d4 = dot(ac, bp)
+        if d3 >= 0 && d4 <= d3 { return b }
+        let vc = d1 * d4 - d3 * d2
+        if vc <= 0 && d1 >= 0 && d3 <= 0 { return a + d1 / (d1 - d3) * ab }
+        let cp = p - c
+        let d5 = dot(ab, cp), d6 = dot(ac, cp)
+        if d6 >= 0 && d5 <= d6 { return c }
+        let vb = d5 * d2 - d1 * d6
+        if vb <= 0 && d2 >= 0 && d6 <= 0 { return a + d2 / (d2 - d6) * ac }
+        let va = d3 * d6 - d5 * d4
+        if va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0 { return b + (d4 - d3) / ((d4 - d3) + (d5 - d6)) * (c - b) }
+        let denominator = 1 / (va + vb + vc)
+        return a + ab * (vb * denominator) + ac * (vc * denominator)
     }
 
     /// The field outside its grid: distance to the grid box plus the nearest grid value.
