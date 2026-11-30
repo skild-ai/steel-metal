@@ -15,10 +15,8 @@ using namespace metal;
 // Generic convex support mapping + Newton-style MPR/GJK
 // ---------------------------------------------------------------------------
 
-// The generic path is entered only when at least one collider is a cooked
-// hull. Primitive-only pairs keep their specialized paths
-// (40_pair_contacts.metal). Torus is non-convex and is rejected when the
-// producer is built.
+// The shared pair narrow phase (PackedNarrowPhase.metal) queries curved
+// shapes through these maps. Torus is non-convex and never reaches them.
 #ifndef NPC_SIMD
 #define NPC_SIMD 0
 #endif
@@ -47,7 +45,6 @@ inline float3 npcFrom(float3 value, uint lane) {
     return float3(simd_max(mine ? value.x : -FLT_MAX), simd_max(mine ? value.y : -FLT_MAX),
                   simd_max(mine ? value.z : -FLT_MAX));
 }
-inline uint npcFromU(uint value, uint lane) { return simd_min(npcLane() == lane ? value : UINT_MAX); }
 #else
 inline uint npcLane() { return 0u; }
 inline uint npcLanes() { return 1u; }
@@ -57,7 +54,6 @@ inline uint npcMinU(uint value) { return value; }
 inline uint npcSumU(uint value) { return value; }
 inline ulong npcBallot(bool value) { return value ? 1ul : 0ul; }
 inline float3 npcFrom(float3 value, uint) { return value; }
-inline uint npcFromU(uint value, uint) { return value; }
 #endif
 
 inline float3 npcSafeNormalize(float3 v, float3 fallback) {

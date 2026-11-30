@@ -256,7 +256,7 @@ final class CapturedNarrowPhaseTests: XCTestCase {
         try CollisionTestSupport.requireMetal()
         let fixtures = try json("captured-floor-pairs") as! [[[String: Any]]]
         XCTAssertEqual(fixtures.count, 6, "keep every captured failure")
-        var searched = 0, pruned = 0, tested = 0, checked = 0
+        var checked = 0
         for (index, pair) in fixtures.enumerated() {
             for shifted in [false, true] {
                 for reversed in [false, true] {
@@ -275,30 +275,15 @@ final class CapturedNarrowPhaseTests: XCTestCase {
                         XCTAssertLessThan(distance(n, floorWitnesses[index].normal), 2e-4, "captured floor pair \(index)")
                     }
                     XCTAssertEqual(length(n), 1, accuracy: 1e-4)
-                    let stats = producer.lastConvexQueryStatistics
-                    XCTAssertEqual(stats.failures, 0, "captured pair \(index)")
-                    XCTAssertEqual(
-                        stats.mprAccepted + stats.gjkSeparated + stats.boundsSeparated + stats.recovered,
-                        1, "the single hull pair resolves at exactly one stage: \(stats)")
-                    if !shifted && !reversed {
-                        searched += stats.satQueries
-                        pruned += stats.satEdgePairsPruned
-                        tested += stats.satEdgeAxesTested
-                    }
                     checked += 1
                 }
             }
         }
         XCTAssertGreaterThan(checked, 0)
-        // Gauss-map pruning removes most edge pairs of the complete search.
-        if searched > 0 {
-            XCTAssertGreaterThan(pruned, 0)
-            XCTAssertLessThan(tested, pruned, "tested \(tested), pruned \(pruned)")
-        }
     }
 
-    /// Oriented-bounds rejection counts in the resolution statistics.
-    func testOrientedBoundsRejectionRemainsInCandidateAccounting() throws {
+    /// A separated candidate pair takes no place in the stream.
+    func testSeparatedThinHullsTakeNoPlaceInTheStream() throws {
         try CollisionTestSupport.requireMetal()
         var scene = PhysicsScene(name: "parallel separated thin hulls")
         var vertices: [F3] = []
@@ -319,9 +304,6 @@ final class CapturedNarrowPhaseTests: XCTestCase {
         let producer = try RigidContactGPUProducer(scene: scene)
         let stream = try producer.detectRigidContactsMetal()
         XCTAssertEqual(stream.pairCount, 0, "a candidate without contacts takes no place in the stream")
-        let stats = producer.lastConvexQueryStatistics
-        XCTAssertEqual(stats.boundsSeparated, 1)
-        XCTAssertEqual(stats.mprAccepted + stats.gjkSeparated + stats.boundsSeparated + stats.recovered, 1)
     }
 
     // MARK: - Hull upload (convex-seed-order-cells.json)

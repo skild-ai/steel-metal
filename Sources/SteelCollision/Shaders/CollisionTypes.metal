@@ -165,6 +165,7 @@ struct CollisionParams {
     uint worldPairCapacity; // per-world pair budget; 0 = unlimited
     uint worldFailureMode;  // 1: over-budget worlds are flagged per world, not in the header
     uint contactOverflowRows; // extra eight-row pages in the serial contact arena
+    float gravityX, gravityY, gravityZ; // scene gravity: which hull rests on a fixed support face
 };
 
 // ----------------------------------------------------------------------------
@@ -186,26 +187,7 @@ struct ManifoldOverflowRow {
 };
 
 // ----------------------------------------------------------------------------
-// Cooked convex hulls (one record per unique asset)
-// ----------------------------------------------------------------------------
-struct ConvexHullGPU {
-    uint4 verticesFaces;    // vertexStart, vertexCount, faceStart, faceCount
-    uint4 edgesLoops;       // edgeStart, edgeCount, loopStart, loopCount
-    float4 boundsMinRadius; // centered local min.xyz, support radius
-    float4 boundsMaxVolume; // centered local max.xyz, positive volume
-};
-
-struct ConvexFaceGPU {
-    float4 plane; // outward n.xyz, d: dot(n,p) <= d
-    uint4 loop;   // loopStart, loopCount, stable face id, reserved
-};
-
-struct ConvexEdgeGPU {
-    uint4 endpointsFaces; // vertex0, vertex1, adjacent face0, face1
-};
-
-// ----------------------------------------------------------------------------
-// Support-mapped query ABI (31_support_mapping.metal)
+// Support-mapped query ABI (SupportMapping.metal)
 // ----------------------------------------------------------------------------
 struct NPCShape {
     uint collider;
@@ -242,17 +224,10 @@ struct NPCResult {
 #define NPC_FEATURE_SMOOTH 0xF0000000u
 #define NPC_MPR_ITERATIONS 30
 #define NPC_GJK_ITERATIONS 30
-// A convex pair with a hull above this many vertices runs as one SIMD group.
-#define NPC_COOPERATIVE_VERTICES 32u
 // Rare recovery paths: compiled once and called, so the convex kernels stay small to build.
 // Packed consumers that must reproduce the historical colored arithmetic define it as inline.
 #ifndef NPC_COLD
 #define NPC_COLD __attribute__((noinline))
-#endif
-// Per-thread polygon clipping workspace; the host raises it for hulls with
-// faces of more than 16 vertices (ConvexHullGPU.clipWorkspaceVertices).
-#ifndef NPC_MAX_FACE_VERTICES
-#define NPC_MAX_FACE_VERTICES 32
 #endif
 
 // ----------------------------------------------------------------------------
@@ -260,31 +235,11 @@ struct NPCResult {
 // ----------------------------------------------------------------------------
 #define CTR_PAIRS 0                // pairs kept (clipped to maxPairs)
 #define CTR_PAIR_CANDIDATES 1      // pair demand before clipping
-#define CTR_CONVEX_QUERY_FAILURE 2 // uncertifiable support-map queries
-#define CTR_CONVEX_EDGE_PAIRS 3    // supporting edge pairs tested
-#define CTR_CONVEX_MPR_ACCEPTED 4  // how support-mapped pairs resolved
-#define CTR_CONVEX_GJK_SEPARATED 5
-#define CTR_CONVEX_RECOVERED_SWAPPED 6
-#define CTR_CONVEX_RECOVERED_ENLARGED 7
-#define CTR_CONVEX_RECOVERED_FACE 8
-#define CTR_CONVEX_RECOVERED_SAT 9
-#define CTR_CONVEX_SAT_QUERIES 10
-#define CTR_CONVEX_SAT_EDGE_AXES 11   // edge/edge axes tested
-#define CTR_CONVEX_SAT_EDGE_PRUNED 12 // edge pairs skipped by the Gauss map
-#define CTR_CONVEX_BOUNDS_SEPARATED 13
-#define CTR_MANIFOLDS 14 // manifolds taken from the pool (pairs with contacts)
-#define CTR_OVERFLOW_ROWS 15 // reserved rows beyond inline anchors
-#define CTR_LARGE_PAIRS 16 // large convex pairs queued for the SIMD-group pass
-#define CTR_TOTAL 17
+#define CTR_MANIFOLDS 2            // manifolds taken from the pool (pairs with contacts)
+#define CTR_OVERFLOW_ROWS 3        // reserved rows beyond inline anchors
+#define CTR_TOTAL 4
 
 // A candidate pair's manifold is a place in the pool, or one of these: the pair has no contacts,
 // or it has some and the pool was full (the export header then reports more pairs than it holds).
 #define MANIFOLD_NONE 0xffffffffu
 #define MANIFOLD_OVERFLOW 0xfffffffeu
-
-// The poison buffer keeps word 0 as a sticky failure flag and records the
-// first failing pair's shapes in words 2..27 (npcCaptureFailure).
-inline void latchConvexQueryFailure(device atomic_uint* counters, device atomic_uint* poison) {
-    atomic_fetch_add_explicit(&counters[CTR_CONVEX_QUERY_FAILURE], 1u, memory_order_relaxed);
-    atomic_store_explicit(poison, 1u, memory_order_relaxed);
-}
