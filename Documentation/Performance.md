@@ -20,7 +20,6 @@ Measure single-world latency in wall milliseconds per frame, including every req
 | `METAL_CAPTURE_ENABLED=1 steel-bench ... --capture-gputrace x.gputrace --capture-step F` | exactly one frame step in an `MTLCaptureScope`, with labelled command buffer, encoders and debug groups (substep > stage > sweep) |
 | `xcrun xctrace record --template 'Metal System Trace' --all-processes ...` + `Tools/trace_frames.py <trace> steel-bench` | per command buffer: GPU span, busy/idle, gap between frames, host encoding, driver time, GPU performance state (`--launch` does not record the process's GPU work; `--all-processes` does) |
 | `Tools/all_scenes.py <steel-bench> <scenes dir> out.jsonl` | every steel-webgpu scene folder |
-| `Tools/capture_readme.py` | the README next to a capture |
 
 For a stock colored folder, each release binary must load its own Metal resources. This
 example runs the complete cup placement task in both checkouts. A failed placement invalidates
