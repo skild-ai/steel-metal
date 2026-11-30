@@ -45,14 +45,9 @@ they hold (a trajectory, a network, a rollout simulator), which belongs in their
 observations (body poses, contact forces) would be added as fields of `ControlState`, which is
 source-compatible for every existing controller.
 
-## Built-in controllers
+## Scene playback
 
-| Controller | Does | Construction |
-| --- | --- | --- |
-| `SetPointController` | Constant PD set-points: holds the position (and velocity) targets of chosen dofs in every world. | `init(dofs:positions:velocities:)` |
-| `KeyframeController` | Keyframed joint targets, the same in every world, sampled at each control step's midpoint. `.step`, `.linear` or `.smooth` (cubic ease) between keyframes, optional looping; velocity targets follow the trajectory's slope. | `init(dofs:keyframes:interpolation:loops:)` with `JointKeyframe(time:positions:)` |
-| `BakedTargetPlayback` | Plays a scene folder's baked targets (`SceneTargets`) exactly as Documentation/SceneFormat.md specifies: 60 Hz rows, linear interpolation at `midpoint * 60 - 0.5`, or the floor row when held. Run it with a control period of one substep to match sim.js. sim.js's integral correction is not reproduced (it is a quirk of the port, not Newton). | `init(targets:dofs:)`, or `init(scene:compiled:)` which maps column `k` to the k-th dof of the simulated articulations |
-| `ClosureController` | Any control law as a closure, with an optional `prepare` closure. | `init(prepare:control:)` |
+The viewer implements the controller protocol for baked targets and scene controls.
 
 ## What planners need from the simulator
 

@@ -23,9 +23,6 @@ public enum NewtonSceneConversion {
     public static let unlimitedPositionBound = 1.0e10
     /// Steel's velocity-limit sentinel (`JOINT_VELOCITY_LIMIT_UNSET`): >= this or <= 0 is unlimited.
     public static let unlimitedVelocityBound = 1.0e6
-    /// Historic threshold used by older importers. Newton honors finite positive effort caps.
-    @available(*, deprecated, message: "Newton honors all positive finite effort limits.")
-    public static let unboundedEffort = 1.0e5
     /// Newton's default per-body angular damping of free bodies (`steel:rigid_body_angular_damping`).
     public static let defaultAngularDamping = 0.05
 

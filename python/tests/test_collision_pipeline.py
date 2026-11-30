@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 import steel_metal as sm
+from test_controllers import pushing_arm
 
 DT, SUBSTEPS = 1 / 240, 4
 
@@ -39,7 +40,7 @@ def test_large_raw_convex_hull_supports_its_body(mode):
 
 
 def test_auto_selects_the_pipeline_and_built_in_names_the_obstacle():
-    arm = sm.pushing_arm()
+    arm = pushing_arm()
     with sm.Sim(arm, worlds=1) as sim:
         assert sim.contact_pipeline == "pipeline"
         assert sim.shapes_per_world == 4
@@ -132,7 +133,7 @@ def test_contact_pair_capacity_fails_only_that_world():
 
 
 def test_branch_and_snapshot_replay_bitwise_with_the_pipeline():
-    sim = sm.Sim(sm.pushing_arm(), worlds=3, dt=DT, substeps=SUBSTEPS)
+    sim = sm.Sim(pushing_arm(), worlds=3, dt=DT, substeps=SUBSTEPS)
     sim.set_targets({"shoulder": -0.3, "elbow": 0.4})
     for _ in range(30):
         sim.step()

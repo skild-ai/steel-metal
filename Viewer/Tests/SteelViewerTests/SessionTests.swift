@@ -48,7 +48,7 @@ final class SessionTests: XCTestCase {
 
     func testControllerThatCannotDriveTheModelIsRejected() throws {
         var content = Fixtures.probe()
-        content.controller = try SetPointController(dofs: [10], positions: [0])
+        content.controller = TestRampController(dof: 10, target: 0)
         XCTAssertThrowsError(try SimulationSession(content: content, backend: .cpu)) { error in
             guard case .simulation = error as? ViewerError else { return XCTFail("\(error)") }
         }

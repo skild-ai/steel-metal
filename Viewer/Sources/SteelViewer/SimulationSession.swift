@@ -240,16 +240,15 @@ public final class SimulationSession {
             } catch {
                 throw stop("frame \(frame): \(error)")
             }
-            try FrameProfile.measure(.step) { try advance(substeps: count, dt: solverDt) }
+            try advance(substeps: count, dt: solverDt)
             if let gpu = solver.lastGPUTime { gpuSeconds = (gpuSeconds ?? 0) + gpu }
             done += count
             // The state comes back to the host after every advance: the controller and the spring
             // read it, and row-capacity regrowth restarts from it. It is a copy of q and qd from
             // shared memory (measured at 0.01 ms per frame).
-            FrameProfile.measure(.download) { solver.download(into: &state) }
+            solver.download(into: &state)
         }
         frame += 1
-        FrameProfile.shared?.simulated(seconds: Double(content.frameDt))
         let wall = clock.now - start
         statistics.record(
             wallSeconds: Double(wall.components.seconds) + Double(wall.components.attoseconds) * 1e-18,

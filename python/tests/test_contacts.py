@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import steel_metal as sm
+from test_controllers import quadruped
 
 
 def test_free_box_falls_and_rests_on_the_ground():
@@ -26,7 +27,7 @@ def test_box_without_ground_falls_through():
 
 
 def test_quadruped_stands_on_its_feet():
-    with sm.Sim(sm.quadruped(), worlds=8, substeps=4) as sim:
+    with sm.Sim(quadruped(), worlds=8, substeps=4) as sim:
         for _ in range(240):  # 4 s
             sim.step()
         q = sim.joint_q.numpy()

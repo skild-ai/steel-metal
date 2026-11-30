@@ -48,7 +48,7 @@ URDF, MJCF and USDA files load with `sm.load` (see
 import numpy as np, mlx.core as mx
 import steel_metal as sm
 
-model = sm.quadruped()                             # or sm.Model(ground=sm.Ground()).add_articulation([...])
+model = sm.load("robot.urdf")
 sim = sm.Sim(model, worlds=4096, dt=1/240, substeps=4, on_failure="reset")
 
 q, qd = sim.joint_q.mlx(), sim.joint_qd.mlx()      # MLX arrays over the solver's own memory
@@ -74,8 +74,6 @@ for t in range(1000):
 | `Model(articulations, gravity, ground=None)` / `Model.add_articulation(links)` | What one world contains. A sim replicates it into every world. Links are listed parents first. |
 | `pendulum_chain(links, length, mass, stiffness=0, damping=0, axis)` | An N-link chain hanging from the origin; starts horizontal (q = 0) and swings under gravity. No collision. |
 | `free_box(half_extents=(0.1,)*3, mass=1, height=0.5, friction=0.8, ground=Ground())` | A box on a free joint above a ground plane. q: position, quaternion (7); qd: linear, angular (6). |
-| `quadruped(stiffness=80, damping=2, height=0.47, ground=Ground(friction=1))` | A box torso on a free joint with four PD-driven legs (hip and knee about y, capsule links) on a ground plane. 15 coordinates, 14 DOFs. |
-| `pushing_arm(stiffness=300, damping=30, box_position=(0.55, 0.25))` | Named joints `shoulder`, `elbow` (revolute about z, driven) and `box` (free); links `upper_arm`, `forearm` (capsules and a paddle as posed colliders) and `box`. Runs on the collision pipeline. |
 
 Every model is checked before it reaches the solver: topology, finiteness, quaternions, axes,
 limits, shape sizes, friction and restitution. A bad model raises `InvalidArgumentError` and
@@ -701,8 +699,7 @@ workstream: the per-articulation `J^T` walk is the open piece.
 - **Simulator-side observation, reward and termination.** Those belong to the experiment, in
   MLX; see the task hook design above for the GPU-resident form.
 - **Selecting a subset of worlds to step, CPU fallback, a gym adapter.** Out of scope.
-  Rendering is the optional `steel_metal.viewer` module, built from `Viewer/`
-  (Documentation/Viewer.md).
+  The [standalone viewer](Viewer.md) opens scene files and external catalogs.
 
 ## C ABI
 
@@ -771,7 +768,7 @@ import steel_metal as sm
 
 settings = dict(dt=0.02, substeps=1, iterations=8, preset="newton", solve_mode="serial",
                 contacts="pipeline", contact_warmstart=True, nesterov=True)
-with sm.Sim(sm.quadruped(), worlds=8, **settings) as sim:
+with sm.Sim(sm.free_box(), worlds=8, **settings) as sim:
     tape = sim.backward_tape()
     tape.step(1)
     seed = np.zeros((sim.worlds, sim.dofs_per_world), dtype=np.float32)

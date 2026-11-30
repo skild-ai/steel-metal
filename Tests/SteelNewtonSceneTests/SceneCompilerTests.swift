@@ -136,18 +136,6 @@ final class SceneCompilerTests: XCTestCase {
         }
     }
 
-    func testNewtonPrereleaseSolveModeAliasesUseTheirSupportedResponse() throws {
-        for (key, spelling, mode, response) in [("solve_mode", "matrix_free", SteelSolveMode.serial, SteelArticulatedContactResponse.immediate),
-                                               ("solve_mode", "split", .serial, .immediate),
-                                               ("articulated_contact_response", "propagation_colored", .colored, .propagation)] {
-            let source = try scene("box_drop") { json in Self.edit(&json, "solver") { $0[key] = spelling } }
-            let d = try NewtonSceneConversion.description(of: source, acceptsColoredSolveMode: true).description
-            XCTAssertEqual(d.solver.solveMode, mode)
-            XCTAssertEqual(d.solver.articulatedContactResponse, response)
-            XCTAssertNoThrow(try ColoredSceneInput(newtonScene: source))
-        }
-    }
-
     func testMappedSolverOptions() throws {
         let c = try compile("box_drop") { json in
             Self.edit(&json, "solver") { s in

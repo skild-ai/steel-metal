@@ -13,7 +13,7 @@ from .errors import (AssetError, CapacityError, InvalidArgumentError, MetalError
                      NotAvailableError, SimFailedError, SteelError, UnsupportedFeatureError, UnsupportedModelError)
 from ._native import shader_directory
 from .model import (Box, Capsule, Closure, Collider, Cone, ConvexHull, Cylinder, Ellipsoid, Ground, JointAxis, Link, Mimic, Model, Plane, Pose, Sphere, Torus, free_box,
-                    pendulum_chain, pushing_arm, quadruped)
+                    pendulum_chain)
 from .randomization import WorldParameters, randomize
 from .sim import Buffer, Joint, LinkLayout, Sim, Snapshot
 from .assets import ImportReportEntry, NativeModel, load, register_importer
@@ -24,6 +24,6 @@ __all__ = [
     "AssetError", "Box", "Buffer", "ImportReportEntry", "UnsupportedFeatureError", "CapacityError", "Capsule", "Collider", "Cone", "ConvexHull", "Cylinder", "Ellipsoid", "Ground", "InvalidArgumentError", "Joint", "JointAxis", "Closure", "Mimic",
     "Link", "LinkLayout", "MetalError", "Model", "NativeModel", "NonFiniteStateError", "NotAvailableError", "Plane", "Pose",
     "Sim", "SimFailedError", "Snapshot", "Sphere", "SteelError", "Torus", "UnsupportedModelError", "WorldParameters",
-    "free_box", "load", "pendulum_chain", "pushing_arm", "quadruped", "randomize", "register_importer",
+    "free_box", "load", "pendulum_chain", "randomize", "register_importer",
     "shader_directory", "__version__",
 ]

@@ -1,8 +1,7 @@
 import MetalSimRenderer
 
-/// Something that advances a simulation between drawn frames and keeps a `RenderScene`'s poses
-/// current: a `SimulationSession` paced in real time (`SessionPlayer`), or an external loop such as
-/// Python (`ExternalPlayer`). The window and the headless renderer only talk to this.
+/// Advances playback between drawn frames and keeps the render poses current.
+/// The window and headless renderer use the same interface.
 @MainActor
 public protocol Player: AnyObject {
     var renderScene: RenderScene { get }

@@ -7,11 +7,12 @@ import numpy as np
 import pytest
 
 import steel_metal as sm
+from test_controllers import pushing_arm
 from steel_metal import _native
 
 
 def test_layout_and_named_views():
-    with sm.Sim(sm.pushing_arm(), worlds=4) as sim:
+    with sm.Sim(pushing_arm(), worlds=4) as sim:
         assert sim.joint_names == ["shoulder", "elbow", "box"]
         assert sim.link_names == ["upper_arm", "forearm", "box"]
         assert sim.joint_index("elbow") == 1 and sim.link_index("forearm") == 1
@@ -44,7 +45,7 @@ def test_unnamed_models_still_work():
 
 
 def test_model_level_queries_match_the_sim():
-    arm = sm.pushing_arm()
+    arm = pushing_arm()
     native = sm.NativeModel(arm._build(), "python-built")  # the path a loaded model takes
     assert native.link_names == ["upper_arm", "forearm", "box"]
     assert native.joint_names == ["shoulder", "elbow", "box"]
@@ -67,7 +68,7 @@ def test_python_importers_are_a_hook(tmp_path):
 
     def fake_usd(path, *, fixed_base, scale):
         seen.update(path=path, fixed_base=fixed_base, scale=scale)
-        return sm.pushing_arm()
+        return pushing_arm()
 
     sm.register_importer(".usda", fake_usd)
     try:

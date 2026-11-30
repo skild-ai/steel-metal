@@ -127,14 +127,13 @@ previous settings in effect.
 ```
 Viewer/
   SteelViewerRender   drawing, no solver: VisualScene, RenderScene (-> GPUSimPoseScene), Player,
-                      ExternalPlayer, ViewerStage (GPUSimRendererSource), OrbitCamera, the window
+                      ViewerStage (GPUSimRendererSource), OrbitCamera, the window
                       (AppKit + SwiftUI), HeadlessCapture
   SteelViewer         SimulationSession, SimulationContent (scene descriptions, imported
                       assets), ContentLoaders, the mapping of SceneDescription to
                       VisualScene, SessionPlayer, ViewerArguments, the scene gallery (SceneIndex,
                       SceneGallery, SceneGalleryView, GalleryThumbnails); re-exports SteelViewerRender
   steel-viewer        the command line (thin)
-  SteelViewerC        libSteelViewerC.dylib, the C ABI of the Python hook (steel_viewer.h)
 ```
 
 - **`SimulationSession`** is the testable core: content (model, initial state, options, capacity,
@@ -153,8 +152,7 @@ Viewer/
   centred grid through `worldOffsets`, and a camera that frames every world.
 - **Players** advance the simulation and keep the pose scene current: `ConcurrentSessionPlayer`
   (the window) runs the session on a thread of its own, `SessionPlayer` (headless capture, tests)
-  steps it inside the draw callback, at most 8 frames per draw, and `ExternalPlayer` calls an
-  external step function once per frame (the Python hook). `ViewerStage` is the renderer's
+  steps it inside the draw callback, at most eight frames per draw. `ViewerStage` is the renderer's
   `GPUSimRendererSource`: before every frame, window or headless, it lets the player advance.
 
 ### Threading model
@@ -169,8 +167,7 @@ binds it to the pose scene (which snapshots it when the frame is encoded, so nei
 waits for the other), and sends commands (play, pause, single step, reset, speed, grab and drag,
 settings) that the runner carries out in order between frames; pause stops the clock, a single
 step advances exactly one frame, and reset returns to the initial state before anything else
-runs. Headless capture keeps the synchronous `SessionPlayer`, so its images are unchanged, and the
-Python hook keeps `ExternalPlayer` on the main thread.
+runs. Headless capture uses the synchronous `SessionPlayer`.
 
 ### Where poses come from
 
@@ -186,10 +183,6 @@ the host state, as before.
 The renderer's pose scene snapshots the bound buffers into a frame-owned ring when it encodes a
 frame (metal-sim-renderer), so frames pipeline: the draw call does not wait for the GPU, and the
 simulation may rewrite a slot as soon as the frame that showed it has been encoded.
-
-The Python hook is zero-copy: the C ABI publishes body poses into shared `float4` buffers on the
-GPU (`STEEL_BUFFER_BODY_POSITION` / `BODY_ROTATION`), and the viewer binds them
-(`bindPoseBuffers`) and only marks them changed after each step.
 
 ### Rendering budget
 
@@ -212,10 +205,6 @@ off by default and can be switched on in the settings panel. The view draws at M
 
 ### Diagnostics
 
-- `STEEL_VIEWER_PROFILE=<seconds>`: the window measures itself for that long after a two-second
-  warm-up, closes, and prints per drawn frame the display interval (mean and percentiles), the
-  achieved real-time factor, solver stepping, pose transfer, the renderer's draw call, drawable
-  acquisition and the frame's GPU time.
 - `STEEL_VIEWER_RENDER=ao=1,contact=1,aa=0,scale=0.5,ground=0` overrides the render quality at
   start.
 - Metal System Trace of the live window:
@@ -253,60 +242,7 @@ app did. That costs one command buffer per substep while a body is held. steel-w
 applies the pull as an impulse sized by the grab point's effective mass inside the solve; a GPU
 version needs the solver change listed below. Which bodies may be dragged follows the scene
 format's `mouse_drag` (`false`: none; absent or `true`: free bodies and articulations without
-drives; `"all"`: everything). The Python hook has no mouse spring.
-
-## The Python hook
-
-```python
-import steel_metal as sm
-from steel_metal import viewer
-
-sim = sm.Sim(sm.pendulum_chain(4), worlds=16, dt=1/240, substeps=4)
-viewer.show(sim)                               # sim.step() every frame until the window closes
-
-def control():                                 # any loop body: numpy, MLX, a planner
-    sim.step(joint_torque=-2.0 * sim.joint_qd.numpy())
-    return sim.time < 10.0                     # False closes the window
-viewer.Viewer(sim).run(control)
-
-viewer.Viewer(sim).render_png("frame.png", frames=120)   # headless, for scripts and CI
-```
-
-Build it with `swift build -c release --package-path Viewer --product SteelViewerC` (next to
-`swift build -c release --product SteelC` for the simulator). `Viewer(sim, shapes=None, camera=None,
-ground=None, spacing=0)`: shapes are `viewer.Shape(link, "box" | "sphere" | "capsule", size,
-pose, color)`. By default the links' collision shapes are drawn (`viewer.collision_shapes(sim)`:
-spheres, boxes and capsules exactly, a torus as a ring of 16 spheres, a convex hull as its
-bounding box), or, for a model without shapes, every link as the box with its mass and inertia.
-The ground plane is drawn when the model has one.
-
-### Mechanism, and why
-
-Two designs were possible: (a) the viewer in the Python process, as a second dylib with a C ABI
-that receives the scene description and the simulator's pose buffers and runs a blocking loop on
-the main thread; (b) a separate `steel-viewer` process fed over shared memory or a socket.
-
-This is (a), for these reasons:
-
-- **Zero copy.** In one process the viewer reads the simulator's own `MTLBuffer`s on the GPU. A
-  second process cannot share an `MTLBuffer`; it would need IOSurface-backed shared memory and a
-  copy kernel, or a socket and a copy per frame, plus a protocol for the scene description.
-- **Synchronization for free.** The step callback runs on the main thread between draws, and
-  `Sim.step` returns only after the GPU has finished, so the renderer never reads a buffer the
-  solver is writing. Two processes would need a frame handshake.
-- **One code path.** The hook reuses the window, players, stage and pose scene of `steel-viewer`;
-  only `ExternalPlayer` and a thin C layer are specific to it.
-- **Lifetime is simple.** The viewer holds the `Sim`; there is no child process to start, find,
-  version-match or clean up.
-
-The cost of (a) is that `run` owns the main thread and blocks, as macOS requires for windows: the
-Python loop moves into the step callback (or the script renders headless). Jupyter kernels and
-background threads cannot open the window; (b) would allow that and remains possible later on top
-of the same `ExternalPlayer`. To keep the process tidy, the hook links only `SteelViewerRender`
-(no solver), so the solver's Swift modules are not loaded twice next to `libSteelC`.
-
-Errors: an exception in the step callback stops the loop, closes the window and is re-raised by
-`run` / `render_png`; invalid shapes or buffers raise `InvalidArgumentError`.
+drives; `"all"`: everything).
 
 ## Tests
 
@@ -321,11 +257,10 @@ and the captured image carries the drag line and dot; scene folders open with th
 worlds, draw visuals and mesh feet and step; the scripted arm moves the box; a red probe sphere's pixels are
 centred within 2.5 px of where the camera projects the solver's pose; the command line, HUD text,
 camera gestures as OrbitControls makes them (rates, limits, button and modifier mapping, wheel and
-pinch deltas, panning that follows the pointer) and the external player; the concurrent player (a single step is exactly one frame,
+pinch deltas, panning that follows the pointer); the concurrent player (a single step is exactly one frame,
 a paused scene does not drift, reset, playing follows the wall clock, settings apply between frames
 and bad ones are refused, solver-published poses match forward kinematics on every backend); a
-visible collision shape of a body with visuals is drawn. The window itself (event delivery, cursors, the marks view over the Metal view) is not unit tested. Python:
-`tests/test_viewer.py` renders a live `Sim` headless and checks callback stops and errors.
+visible collision shape of a body with visuals is drawn. The window itself (event delivery, cursors, the marks view over the Metal view) is not unit tested.
 
 ## Requests to other components
 

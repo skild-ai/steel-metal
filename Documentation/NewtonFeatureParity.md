@@ -111,7 +111,7 @@ Four strict one-step chain checks exceed the original joint-speed tolerance of 0
 
 - **Manipulation.** A moving grasp held its payload for three seconds. The cup and drawer fixtures check lift and placement. The pushing-arm control checks that the box moves when the arm is driven and stays at rest when parked.
 - **Articulations and contacts.** Tests cover a 300-DOF chain, a bridge with 70 closures, a reversing conveyor and a settling 201-body pile. The ten-cube tower held for 600 steps on 30 of 40 CPU seeds and four of five serial Metal seeds.
-- **Scene import.** The stock corpus at `066488d` loaded all 46 scenes and compiled 37 in strict serial mode. The independent WebGPU packing checks cover all 46. [Import coverage](Assets.md) · [Packing checks](Colored.md)
+- **Scene import.** The stock corpus at `066488d` loaded all 46 scenes and compiled 37 in strict serial mode. [Import coverage](Assets.md)
 
 The [original comparison report][cresults] records the reproduction commands for those measurements. See the [Python tests](../python/README.md) and [benchmark commands](Performance.md#benchmarking) for the current suite.
 

@@ -66,7 +66,7 @@ final class ConcurrentPlayerTests: XCTestCase {
         let start = ContinuousClock.now
         player.isPlaying = true
         usleep(600_000)
-        let elapsed = FrameProfile.seconds(ContinuousClock.now - start)
+        let elapsed = (ContinuousClock.now - start) / .seconds(1)
         XCTAssertEqual(player.snapshot.time, elapsed, accuracy: 0.15, "one simulated second per second")
         player.isPlaying = false
         try wait(player) { !$0.isPlaying }

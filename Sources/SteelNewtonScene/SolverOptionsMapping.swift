@@ -4,12 +4,11 @@ import SteelScene
 import SteelSceneIO
 
 extension SceneSolverOptions {
-    // Newton accepts the prerelease aliases. Scene folders also use sim.js's contact_response.
+    // Scene folders can use sim.js's contact_response.
     var newtonSelectors: (mode: String, response: String) {
         let response = string("articulated_contact_response")
         if response == "propagation_colored" { return ("colored", "propagation") }
-        var mode = string("solve_mode") ?? (string("contact_response") == "propagation_colored" ? "colored" : "serial")
-        if mode == "matrix_free" || mode == "split" { mode = "serial" }
+        let mode = string("solve_mode") ?? (string("contact_response") == "propagation_colored" ? "colored" : "serial")
         return (mode, response ?? (mode == "colored" ? "propagation" : "immediate"))
     }
 }

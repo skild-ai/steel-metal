@@ -20,8 +20,6 @@ let package = Package(
     products: [
         .library(name: "SteelViewer", targets: ["SteelViewer"]),
         .executable(name: "steel-viewer", targets: ["steel-viewer"]),
-        // C ABI for the Python viewer hook (python/steel_metal/viewer.py): libSteelViewerC.dylib.
-        .library(name: "SteelViewerC", type: .dynamic, targets: ["SteelViewerC"]),
     ],
     dependencies: [
         .package(name: "steel-metal", path: steelMetalPath),
@@ -29,7 +27,7 @@ let package = Package(
     ],
     targets: [
         // Drawing and the window, with no solver: visuals, the pose scene, players, camera, UI,
-        // headless capture. The Python hook links only this, next to Python's own libSteelC.
+        // headless capture.
         .target(
             name: "SteelViewerRender",
             dependencies: [
@@ -52,11 +50,6 @@ let package = Package(
                 .product(name: "SteelNewtonScene", package: "steel-metal"),
             ]),
         .executableTarget(name: "steel-viewer", dependencies: ["SteelViewer"]),
-        // CSteelViewer holds the public header (steel_viewer.h); SteelViewerC implements it.
-        .target(name: "CSteelViewer", path: "Sources/SteelViewerC/CSteelViewer"),
-        .target(
-            name: "SteelViewerC", dependencies: ["CSteelViewer", "SteelViewerRender"],
-            path: "Sources/SteelViewerC/Swift"),
         .testTarget(
             name: "SteelViewerTests",
             dependencies: [

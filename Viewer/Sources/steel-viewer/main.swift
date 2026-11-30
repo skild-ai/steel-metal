@@ -73,16 +73,6 @@ func runStage(_ stage: ViewerStage, arguments: ViewerArguments, name: String, ba
                         } ?? "")
                 } ?? ""))
         print(files.count == 1 ? "wrote \(files[0].path)" : "wrote \(files.count) images to \(headless.output.path)")
-        if let value = ProcessInfo.processInfo.environment["STEEL_VIEWER_BENCH"], let frames = Int(value), frames > 0 {
-            stage.quality = RenderQuality.fromEnvironment()
-            let ms = try RenderBenchmark.millisecondsPerFrame(
-                stage: stage, width: headless.width, height: headless.height,
-                frames: frames)
-            print(
-                String(
-                    format: "render benchmark: %.3f ms/frame at %dx%d (%@)", ms, headless.width, headless.height,
-                    ProcessInfo.processInfo.environment["STEEL_VIEWER_RENDER"] ?? "defaults"))
-        }
     } else {
         if let failure = ViewerWindow.run(
             stage: stage, title: "\(name) — steel-viewer", options: arguments.window)

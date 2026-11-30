@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import SteelControl
 import SteelCore
 import SteelMetal
 @testable import SteelViewer
@@ -35,5 +36,28 @@ enum Fixtures {
             name: "probe", model: model, initialState: SteelState(model: model), options: SteelOptions(),
             capacity: SteelCapacity(), frameDt: 1.0 / 60, substeps: 2, controlSubsteps: 2,
             controller: nil, visuals: visuals, notes: [])
+    }
+}
+
+/// Drives an imported arm along a two-second ramp, or exercises preparation for an invalid DOF.
+final class TestRampController: Controller {
+    let dof: Int
+    let target: Float
+
+    init(dof: Int, target: Float) {
+        self.dof = dof
+        self.target = target
+    }
+
+    func prepare(for layout: ControlLayout) throws {
+        try layout.validate(dofs: [dof], for: "test ramp")
+    }
+
+    func control(_ time: ControlTime, state: ControlState, commands: ControlCommands) {
+        let elapsed = min(time.midpoint, 2)
+        for world in 0..<commands.layout.worlds {
+            commands.setTargetPosition(target * Float(elapsed / 2), world: world, dof: dof)
+            commands.setTargetVelocity(elapsed < 2 ? target / 2 : 0, world: world, dof: dof)
+        }
     }
 }
