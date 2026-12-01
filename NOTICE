@@ -18,7 +18,7 @@ earlier Skild AI Metal physics project that is not public. Its history was not
 carried over.
 
 Test fixtures:
-Five scene folders in Tests/SteelSceneIOTests/Fixtures (d6, kinematic,
+Five scene folders in Tests/AssetsTests/Fixtures (d6, kinematic,
 linkages, load_friction, ragdoll) come from steel-webgpu
 (https://github.com/skild-ai/steel-webgpu, Apache-2.0); the LICENSE.md next to
 them carries its notice. The other test fixtures were written, generated or

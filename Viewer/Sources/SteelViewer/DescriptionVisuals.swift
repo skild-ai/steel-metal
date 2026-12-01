@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Scene
-import SteelScene
+import Solver
 import SteelViewerRender
 import simd
 

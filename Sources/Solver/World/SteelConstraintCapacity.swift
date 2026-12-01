@@ -3,6 +3,7 @@
 
 import Foundation
 import Metal
+import Scene
 
 extension SteelResidentSolver {
     func clearConstraintFlags(_ worlds: [Int], global: Bool) {

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Metal
+import Scene
 
 extension MTLDevice {
     /// A compute pipeline labelled with its function name (and `variant`), so per-dispatch

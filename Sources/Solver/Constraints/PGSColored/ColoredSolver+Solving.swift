@@ -4,6 +4,7 @@
 import Foundation
 import Metal
 import simd
+import Scene
 
 /// Each frame submits its substeps together. Independent worlds use a world-major host layout.
 extension ColoredSolver: SteelSolving {

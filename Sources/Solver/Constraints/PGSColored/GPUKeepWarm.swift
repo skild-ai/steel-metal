@@ -3,6 +3,7 @@
 
 import Foundation
 import Metal
+import Scene
 
 /// Brings the GPU to its working clock and keeps it there between the frames of a paced simulation.
 ///

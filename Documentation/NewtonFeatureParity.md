@@ -130,8 +130,8 @@ Newton’s current rest-pose array indexes joint coordinates. A separate mixed-s
 Positive-stiffness hydroelastic response, signed-distance-field contacts, triangle-mesh contacts and the cross-solver coupling interface are outside this comparison. Newton Steel's own exclusions include particles, gradients, cable joints and unconverted equality constraint types. A Newton feature that supplies input to the ordinary rigid solver remains relevant even when another solver can supply the same input. This includes external body wrenches and standard contact forces.
 
 Pinned Newton CPU checks cover frame refresh, inertia, sleep and wake, drive effort limits and finite-effort drives. The colored floating-base landing meets the CPU reference tolerances through 120 steps. GPU-specific schedules and wake transitions under combined loads still need matched CUDA traces. [Conformance results][cresults] · [Golden tests][replay]
-[passthrough]: ../Tests/SteelSceneTests/SceneDescriptionCompileTests.swift
-[masked]: ../Tests/SteelNewtonSceneTests/ColoredClosureSleepTests.swift
+[passthrough]: ../Tests/SolverTests/Compiler/SceneDescriptionCompileTests.swift
+[masked]: ../Tests/AssetsTests/Newton/ColoredClosureSleepTests.swift
 [mjtests]: ../Tests/AssetsTests/MJCFImporterTests.swift
 [cresults]: https://github.com/skild-ai/steel-metal/blob/6849a2db6fdbab7010ba07270a203ce0a7fce0c9/Documentation/Conformance.md
 [fourbar]: https://github.com/skild-ai/steel-metal/blob/6849a2db6fdbab7010ba07270a203ce0a7fce0c9/Conformance/golden/driven_four_bar/golden.json
@@ -161,32 +161,32 @@ Pinned Newton CPU checks cover frame refresh, inertia, sleep and wake, drive eff
 [friction]: Friction.md
 [collision]: Collision.md
 [axes]: ../Sources/Utils/Math/PrincipalAxes.swift
-[sm]: ../Sources/Solver/World/SteelModel.swift
+[sm]: ../Sources/Scene/Model/SteelModel.swift
 [ms]: ../Sources/Solver/Integrator/SteelMetalSolver.swift
 [ci]: ../Sources/Solver/Constraints/PGSColored/ColoredSceneInput.swift
-[cbatch]: ../Tests/SteelNewtonSceneTests/ColoredIndependentBatchTests.swift
+[cbatch]: ../Tests/AssetsTests/Newton/ColoredIndependentBatchTests.swift
 [pm]: ../python/steel_metal/model.py
 [ps]: ../python/steel_metal/sim.py
 [capi]: ../Sources/SteelC/CSteel/include/steel.h
-[map]: ../Sources/SteelNewtonScene/SolverOptionsMapping.swift
-[cmap]: ../Sources/SteelNewtonScene/NewtonColoredScene.swift
-[convert]: ../Sources/SteelNewtonScene/NewtonSceneConversion.swift
-[bodies]: ../Sources/Solver/World/SteelModel.swift
+[map]: ../Sources/Assets/Newton/Conversion/SolverOptionsMapping.swift
+[cmap]: ../Sources/Assets/Newton/Conversion/NewtonColoredScene.swift
+[convert]: ../Sources/Assets/Newton/Conversion/NewtonSceneConversion.swift
+[bodies]: ../Sources/Scene/Model/SteelModel.swift
 [grav]: ../Tests/SolverTests/SteelGravityTests.swift
 [mlx]: ../python/tests/test_zero_copy.py
 [live]: ../Sources/Solver/World/SteelModelUpdates.swift
-[worldsplit]: ../Sources/SteelScene/Description/SceneDescription+Worlds.swift
-[worldcolor]: ../Sources/SteelScene/SceneColoredInput.swift
-[worldtest]: ../Tests/SteelSceneTests/SceneDescriptionCompileTests.swift
+[worldsplit]: ../Sources/Scene/Description/SceneDescription+Worlds.swift
+[worldcolor]: ../Sources/Solver/Compiler/SceneColoredInput.swift
+[worldtest]: ../Tests/SolverTests/Compiler/SceneDescriptionCompileTests.swift
 [torsiontest]: ../Tests/SolverTests/SteelArticulatedTorsionTests.swift
-[topology]: ../Sources/SteelScene/CompileTopology.swift
+[topology]: ../Sources/Solver/Compiler/CompileTopology.swift
 [cmodel]: ../Sources/Solver/Constraints/PGSColored/ColoredSceneInput+Model.swift
-[shapes]: ../Sources/SteelScene/Description/SceneDescription+Shapes.swift
-[builtin]: ../Sources/SteelScene/CompileBuiltInShapes.swift
-[prod]: ../Sources/SteelScene/SceneProducerContacts.swift
+[shapes]: ../Sources/Scene/Description/SceneDescription+Shapes.swift
+[builtin]: ../Sources/Solver/Compiler/CompileBuiltInShapes.swift
+[prod]: ../Sources/Solver/Compiler/SceneProducerContacts.swift
 [mj]: ../Sources/Assets/MJCF/MJCFConstraints.swift
 [pack]: ../Sources/Solver/Constraints/PGSColored/ColoredScenePacker.swift
-[materials]: ../Sources/Solver/Constraints/Shared/SteelContactMaterial.swift
+[materials]: ../Sources/Scene/Config/SteelContactMaterial.swift
 [prep]: ../Sources/Solver/Shaders/Colored/Prepare.metal
 [obs]: ../Sources/Solver/World/SteelObservables.swift
 [reset]: ../Sources/Solver/World/SteelWorldReset.swift
@@ -201,7 +201,7 @@ Pinned Newton CPU checks cover frame refresh, inertia, sleep and wake, drive eff
 [sc]: ../Tests/SolverTests/SteelSerialConstraintParityTests.swift
 [cc]: ../Tests/SolverTests/SteelColoredConstraintParityTests.swift
 [replay]: https://github.com/skild-ai/steel-metal/blob/6849a2db6fdbab7010ba07270a203ce0a7fce0c9/Tests/SteelNewtonSceneTests/GoldenReplayTests.swift
-[resettest]: ../Tests/SteelNewtonSceneTests/ResetReplayTests.swift
+[resettest]: ../Tests/AssetsTests/Newton/ResetReplayTests.swift
 [pycollision]: ../python/tests/test_collision_pipeline.py
 [producer]: ../Tests/CollisionTests/ProducerParityTests.swift
 [filters]: ../Tests/CollisionTests/FilteringTests.swift
@@ -209,7 +209,7 @@ Pinned Newton CPU checks cover frame refresh, inertia, sleep and wake, drive eff
 [bounce]: ../Tests/SolverTests/SteelRestitutionTests.swift
 [cones]: ../Tests/SolverTests/SteelContactParityTests.swift
 [ang]: ../Tests/SolverTests/SteelAngularFrictionTests.swift
-[sleep]: ../Tests/SteelNewtonSceneTests/ColoredClosureSleepTests.swift
+[sleep]: ../Tests/AssetsTests/Newton/ColoredClosureSleepTests.swift
 [forces]: ../Tests/SolverTests/SteelForceObservablesTests.swift
 [det]: ../Tests/SolverTests/SteelMetalSolverTests.swift
 [cdet]: ../Tests/CollisionTests/CapacityAndDeterminismTests.swift

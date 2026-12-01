@@ -4,7 +4,7 @@
 import Foundation
 import Assets
 import Solver
-import SteelScene
+import Scene
 
 /// What a file loader gets from the command line.
 public struct ContentLoadRequest: Sendable {

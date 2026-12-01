@@ -5,21 +5,7 @@ import Metal
 import simd
 import Scene
 
-/// External collider support used by Newton's persistent friction patches.
-/// Dynamic centers use the body frame. Static centers use the world's frame.
-public struct SteelContactPatchLeaf: Sendable, Equatable {
-    public var center: F3
-    public var radius: Float
-    public var dynamicFriction: Float
-    /// A spherical collision witness has a world-normal surface offset on a plane.
-    public var isSphere: Bool = false
-
-    public init(center: F3, radius: Float, dynamicFriction: Float) {
-        self.center = center
-        self.radius = radius
-        self.dynamicFriction = dynamicFriction
-    }
-
+extension SteelContactPatchLeaf {
     package init(_ c: SceneCollider, in scene: PhysicsScene, owner: Int32) {
         if owner == Int32.min {
             self.init(center: .zero, radius: 0, dynamicFriction: 0)

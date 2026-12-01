@@ -4,7 +4,7 @@
 import CSteel
 import simd
 import Solver
-import SteelScene
+import Scene
 
 extension steel_link_desc {
     var coordinateWidth: Int {

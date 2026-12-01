@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
-import SteelScene
+import Scene
 
 /// Reads triangle meshes from OBJ and STL (binary and ASCII) files, natively.
 ///

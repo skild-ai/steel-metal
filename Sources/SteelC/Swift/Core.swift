@@ -5,7 +5,6 @@
 // only these two imports change.
 import Scene
 import Solver
-import SteelScene
 
 import CSteel
 import Foundation

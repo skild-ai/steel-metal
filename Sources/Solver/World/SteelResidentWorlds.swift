@@ -3,6 +3,7 @@
 
 import Foundation
 import Metal
+import Scene
 
 // Per-world addressing of the resident solver's memory, and the GPU kernels
 // (Shaders/steel_resident.metal) that reset, copy and write worlds.

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
+import Scene
 
 // Conditional maximum dissipation for the two tangent forces and spin torque.
 // Normal pressure is nonnegative and must preserve the supplied center of

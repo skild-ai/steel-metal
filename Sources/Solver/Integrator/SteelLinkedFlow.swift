@@ -3,6 +3,7 @@
 
 import Foundation
 import Metal
+import Scene
 
 /// Physical kinetic drift for supported articulation trees. Forces and impulses
 /// act at the current pose; terminal velocity is transported along the solved

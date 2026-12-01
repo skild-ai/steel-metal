@@ -4,6 +4,7 @@
 import Foundation
 import Metal
 import simd
+import Scene
 
 extension ColoredSolver: SteelMaskedResettableSolver {
     var resetWorldCount: Int { batchWorlds * logicalWorlds }

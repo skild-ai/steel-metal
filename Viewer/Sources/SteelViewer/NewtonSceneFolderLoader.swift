@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
-import SteelNewtonScene
-import SteelScene
-import SteelSceneIO
+import Assets
+import Scene
 import Solver
 
 /// `steel-viewer scene <folder>`: a Newton scene folder (`scene.json` + `scene.bin`) through the

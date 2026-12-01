@@ -7,12 +7,9 @@ import CSteel
 import Foundation
 import Metal
 import Assets
-import SteelSceneIO
-import SteelNewtonScene
 import Collision
 import Scene
 import Solver
-import SteelScene
 
 /// A model read from a file: the description, the import report, and the one-world compilation
 /// that fixes the link order and layout the C API reports.

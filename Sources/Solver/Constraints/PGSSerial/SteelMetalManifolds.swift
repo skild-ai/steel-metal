@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Metal
+import Scene
 
 /// Contact geometry before solver-specific reduction and row construction.
 /// The native layout determines the count unit and interpretation of records.

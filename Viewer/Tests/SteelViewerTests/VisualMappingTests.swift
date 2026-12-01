@@ -4,7 +4,7 @@
 import Metal
 import simd
 import Scene
-import SteelScene
+import Solver
 import XCTest
 @testable import SteelViewer
 @testable import SteelViewerRender

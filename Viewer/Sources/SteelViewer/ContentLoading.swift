@@ -4,7 +4,7 @@
 import Foundation
 import Solver
 import Assets
-import SteelScene
+import Scene
 import SteelViewerRender
 
 extension SimulationContent {

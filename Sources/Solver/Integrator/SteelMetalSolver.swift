@@ -26,12 +26,17 @@ public enum SteelMetalModelError: Error, CustomStringConvertible, Equatable {
     }
 }
 
-public enum SteelMetalRunError: Error, CustomStringConvertible {
+public enum SteelMetalRunError: Error, SteelRowCapacityError, CustomStringConvertible {
     case scratchAllocationFailed(name: String, bytes: Int)
     case commandBufferUnavailable
     case commandEncoderUnavailable
     case executionFailed(status: Int, message: String)
     case rowCapacityExceeded([SteelRowCapacityUsage])
+
+    public var rowCapacityUsage: [SteelRowCapacityUsage]? {
+        if case .rowCapacityExceeded(let usage) = self { return usage }
+        return nil
+    }
     case torsionCapacityExceeded(world: Int)
     case incompatibleContactDevice
     case invalidContactBuffers(String)

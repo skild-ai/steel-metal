@@ -6,7 +6,8 @@
 import CSteel
 import Foundation
 import simd
-import SteelScene
+import Scene
+import Solver
 
 extension SteelImportedModel {
     /// A new tree of links: the C link descriptor as a description body and joint. Returns the

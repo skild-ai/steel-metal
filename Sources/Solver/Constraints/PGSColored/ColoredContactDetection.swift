@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Metal
+import Scene
 
 typealias ColoredStagePlan = (ColoredStage, [(Int, ColoredBuffer)], MTLSize?, MTLSize)
 

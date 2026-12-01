@@ -5,7 +5,6 @@ import CSteel
 import simd
 import Scene
 import Solver
-import SteelScene
 
 extension SteelModelBuilder {
     func addMimic(follower: Int, leader: Int, offset: Float, scale: Float, enabled: Bool) throws {

@@ -4,6 +4,7 @@
 import Foundation
 import Metal
 import Collision
+import Scene
 
 /// A stage of the colored (single-world latency) step, in dispatch order.
 ///

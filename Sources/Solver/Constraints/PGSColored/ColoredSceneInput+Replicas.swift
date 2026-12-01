@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
+import Scene
 
 extension ColoredSceneInput {
     /// `worlds` copies of the scene side by side, solved as one colored system: the batch form of

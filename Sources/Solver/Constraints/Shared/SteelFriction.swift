@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
+import Scene
 
 // A straight kinetic-velocity ray reaches rest during this step. Use a
 // sufficient geometric condition; a turn through ninety degrees is not rest.

@@ -4,7 +4,7 @@
 // @_cdecl entry points declared in CSteel/include/steel.h. Handles are retained
 // Swift objects passed as opaque pointers; no Swift type crosses the boundary.
 import CSteel
-import SteelScene
+import Scene
 import Solver
 import Foundation
 import Metal

@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
 
+import Scene
+
 /// A controller reads the simulator state and writes its control inputs, once per control step,
 /// for every world of a batch at once.
 ///

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
+import Scene
 
 // The direct kernel uses fixed articulation windows per world. Irregular
 // layouts retain the ordinary solver, whose row blocks carry global indices.

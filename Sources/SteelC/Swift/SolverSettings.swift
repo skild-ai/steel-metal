@@ -3,7 +3,7 @@
 
 import CSteel
 import Solver
-import SteelScene
+import Scene
 
 extension steel_sim_desc {
     func resolvedSolveMode() throws -> SteelSolveMode {

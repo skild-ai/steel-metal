@@ -7,9 +7,7 @@ import Metal
 import simd
 import Solver
 import Scene
-import SteelNewtonScene
-import SteelScene
-import SteelSceneIO
+import Assets
 
 let usage = """
     usage: steel-bench <Newton scene folder> [options]
