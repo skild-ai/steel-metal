@@ -49,9 +49,9 @@ public struct TriangleMeshDistanceField: Sendable {
     public let triangles: [SIMD3<Int32>]
     public let topology: Topology
     public let signMethod: SignMethod
-    private let faceNormals: [F3]
-    private let vertexNormals: [F3]  // angle weighted
-    private let edgeNormals: [UInt64: F3]  // key = min << 32 | max
+    let faceNormals: [F3]
+    let vertexNormals: [F3]  // angle weighted
+    let edgeNormals: [UInt64: F3]  // key = min << 32 | max
     private let origin: F3
     private let cell: Float
     private let dims: SIMD3<Int>
@@ -406,6 +406,33 @@ struct TriangleMeshCookingQueries: Sendable {
             order.append(contentsOf: node.triangles.lazy.map(UInt32.init))
         }
         return order
+    }
+
+    /// The hierarchy as flat arrays for the GPU cook (MeshSDFGPUCook): per node its bounds,
+    /// children (-1 for a leaf), centroid, radius, area vector and leaf triangle range.
+    struct FlatNodes {
+        var lower: [F3] = [], upper: [F3] = [], centroid: [F3] = [], areaVector: [F3] = []
+        var radius: [Float] = [], left: [Int32] = [], right: [Int32] = []
+        var leafStart: [UInt32] = [], leafCount: [UInt32] = [], leafTriangles: [UInt32] = []
+        var root: Int32 = 0
+    }
+
+    var flatNodes: FlatNodes {
+        var flat = FlatNodes()
+        flat.root = Int32(root)
+        for node in nodes {
+            flat.lower.append(node.lower)
+            flat.upper.append(node.upper)
+            flat.centroid.append(node.centroid)
+            flat.areaVector.append(node.areaVector)
+            flat.radius.append(node.radius)
+            flat.left.append(Int32(node.left))
+            flat.right.append(Int32(node.right))
+            flat.leafStart.append(UInt32(flat.leafTriangles.count))
+            flat.leafCount.append(UInt32(node.triangles.count))
+            flat.leafTriangles.append(contentsOf: node.triangles.lazy.map(UInt32.init))
+        }
+        return flat
     }
 
     private struct Closest {

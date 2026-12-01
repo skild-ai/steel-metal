@@ -621,35 +621,13 @@ struct MeshPairQuery {
     // when the edge owns them, as the mesh-plane path offers vertices. Every vertex belongs to
     // one edge, so a face lying flat on another keeps its corners, which an edge's interior
     // search cannot prefer when the whole edge is at one depth.
-    bool edge_contact(uint id, thread float3& pointA, thread float3& pointB, thread float3& normal) const {
-        const uint side = id >> 28u, index = (id >> 2u) & 0x03ffffffu, part = id & 3u, targetSide = 1u - side;
-        const NPCShape source = side ? pair.b : pair.a, target = side ? pair.a : pair.b;
-        if (part == 3u || index >= edge_count_of(side)) return false;
-        float3 e0, e1;
-        uint owned;
-        side_edge(side, index, e0, e1, owned);
-        if (part != 0u && !(owned & part)) return false;
-        const float4 inverse = q_conj(target.rotation);
-        const float4 rotation = q_mul(inverse, source.rotation);
-        const float3 offset = q_rotate(inverse, source.center - target.center);
-        const float3 v0 = offset + q_rotate(rotation, e0), v1 = offset + q_rotate(rotation, e1);
-        float3 direction, local;
-        float gap;
-        if (part != 0u) {
-            local = part == 1u ? v0 : v1;
-            gap = distance_on(targetSide, local, direction);
-            if (!(gap < reach)) return false;
-        } else {
-            const float3 middle = .5f * (v0 + v1);
-            const float cull = .5f * distance(v0, v1) + reach;
-            const float midpoint = distance_on(targetSide, middle, direction);
-            if (!(midpoint <= cull)) return false;
-            uint endpoint;
-            gap = edge_search(v0, v1, midpoint, targetSide, local, endpoint);
-            // An endpoint winner is the endpoint candidate's contact.
-            if (!(gap < reach) || endpoint != 0u) return false;
-        }
-        distance_on(targetSide, local, direction);
+
+    // The contact of a point `local` of the target side's frame at `gap`, with the field's
+    // direction there, oriented from A to B.
+    void edge_finish(uint side, float3 local, float gap, float3 direction, thread float3& pointA,
+                     thread float3& pointB, thread float3& normal) const {
+        const uint targetSide = 1u - side;
+        const NPCShape target = side ? pair.a : pair.b;
         // Newton main's _recover_flat_texture_contact: inside a mesh where the field has no usable
         // gradient (a medial point), the exact nearest surface point gives the normal and depth,
         // kept when it agrees with the field within the cell's half diagonal.
@@ -661,10 +639,10 @@ struct MeshPairQuery {
             float3 closest;
             if (closestMeshTriangle(local, f, data.samples, bestSquared, closest) != UINT_MAX) {
                 const float3 offset = closest - local;
-                const float length = sqrt(length_squared(offset));
-                if (length > 0.f && abs(length + gap) <= tolerance) {
+                const float span = sqrt(length_squared(offset));
+                if (span > 0.f && abs(span + gap) <= tolerance) {
                     direction = offset;
-                    gap = -length;
+                    gap = -span;
                 }
             }
         }
@@ -676,6 +654,64 @@ struct MeshPairQuery {
         pointA = side ? onTarget : point;
         pointB = side ? point : onTarget;
         normal = side ? outward : -outward;
+    }
+
+    // Every candidate of feature edge `index` of a side, each edge loaded and moved into the
+    // target frame once. Returns a mask of the valid parts (bit 0 interior, bits 1 and 2 the
+    // owned endpoints); an edge whose midpoint is past half its length plus the reach has none,
+    // since a distance field changes by at most the distance moved.
+    uint edge_candidates(uint side, uint index, thread float3* pa, thread float3* pb, thread float3* pn) const {
+        const uint targetSide = 1u - side;
+        const NPCShape source = side ? pair.b : pair.a, target = side ? pair.a : pair.b;
+        if (index >= edge_count_of(side)) return 0u;
+        float3 e0, e1;
+        uint owned;
+        side_edge(side, index, e0, e1, owned);
+        const float4 inverse = q_conj(target.rotation);
+        const float4 rotation = q_mul(inverse, source.rotation);
+        const float3 offset = q_rotate(inverse, source.center - target.center);
+        const float3 v0 = offset + q_rotate(rotation, e0), v1 = offset + q_rotate(rotation, e1);
+        float3 direction;
+        const float midpoint = distance_on(targetSide, .5f * (v0 + v1), direction);
+        if (!(midpoint <= .5f * distance(v0, v1) + reach)) return 0u;
+        uint mask = 0u, endpoint;
+        float3 local;
+        const float gap = edge_search(v0, v1, midpoint, targetSide, local, endpoint);
+        // An endpoint winner is that endpoint's own candidate.
+        if (gap < reach && endpoint == 0u) {
+            distance_on(targetSide, local, direction);
+            edge_finish(side, local, gap, direction, pa[0], pb[0], pn[0]);
+            mask |= 1u;
+        }
+        for (uint part = 1u; part <= 2u; ++part) {
+            if (!(owned & part)) continue;
+            const float3 corner = part == 1u ? v0 : v1;
+            const float cornerGap = distance_on(targetSide, corner, direction);
+            if (!(cornerGap < reach)) continue;
+            edge_finish(side, corner, cornerGap, direction, pa[part], pb[part], pn[part]);
+            mask |= 1u << part;
+        }
+        return mask;
+    }
+
+    void offer_edge(thread const MeshReduction& reduction, uint side, uint index) const {
+        float3 a[3], b[3], n[3];
+        const uint mask = edge_candidates(side, index, a, b, n);
+        for (uint part = 0; part < 3u; ++part)
+            if (mask & (1u << part))
+                reduction.offer(.5f * (a[part] + b[part]), n[part], dot(b[part] - a[part], n[part]),
+                                (side << 28u) | (index << 2u) | part);
+    }
+
+    // A winning edge candidate rebuilt at export.
+    bool edge_contact(uint id, thread float3& pointA, thread float3& pointB, thread float3& normal) const {
+        const uint side = id >> 28u, index = (id >> 2u) & 0x03ffffffu, part = id & 3u;
+        if (part == 3u) return false;
+        float3 a[3], b[3], n[3];
+        if (!(edge_candidates(side, index, a, b, n) & (1u << part))) return false;
+        pointA = a[part];
+        pointB = b[part];
+        normal = n[part];
         return true;
     }
 
@@ -718,13 +754,16 @@ struct MeshPairQuery {
             return;
         }
         if (edge_route()) {
+            // One lane per feature edge; an edge's candidate ids span four, so a candidate block
+            // holds a quarter as many edges.
+            const uint edgesPerBlock = meshCandidateBlock / 4u;
             for (uint side = 0; side < 2u; ++side) {
-                const uint count = 4u * edge_count_of(side);
-                for (uint first = 0; first < count; first += meshCandidateBlock) {
-                    if ((first / meshCandidateBlock + side) % groups != group) continue;
-                    const uint end = min(count, first + meshCandidateBlock);
-                    for (uint i = first + lane; i < end; i += width) offer_id(reduction, (side << 28u) | i);
-                    reduction.flush((side << 28u) | first, lane, width);
+                const uint count = edge_count_of(side);
+                for (uint first = 0; first < count; first += edgesPerBlock) {
+                    if ((first / edgesPerBlock + side) % groups != group) continue;
+                    const uint end = min(count, first + edgesPerBlock);
+                    for (uint i = first + lane; i < end; i += width) offer_edge(reduction, side, i);
+                    reduction.flush((side << 28u) | (first << 2u), lane, width);
                 }
             }
             return;

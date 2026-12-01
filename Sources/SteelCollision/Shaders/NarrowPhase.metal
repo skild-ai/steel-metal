@@ -2,13 +2,12 @@
 using namespace metal;
 
 // ============================================================================
-// Mesh SDF pairs, one SIMD group per pair: the pairs the shared pair narrow
+// Mesh SDF pairs, one threadgroup of up to eight SIMD groups per pair: the pairs the shared pair narrow
 // phase (PairNarrowPhase.metal) does not take. Writes the ContactManifold of
 // its pairs and skips the rest of the pair stream.
 // ============================================================================
 
 #if NP_ENABLE_MESH_SDF
-template <bool SDF_PASS>
 inline void npCollidePass(device const float4* posLin,
                           device const float4* posAng,
                           device const float4* velLin,
@@ -50,27 +49,17 @@ inline void npCollidePass(device const float4* posLin,
     const bool roundA = (shapeType[p.ia] & COLLIDER_WORLD_ROUND_ANCHOR) != 0u;
     const bool roundB = (shapeType[p.ib] & COLLIDER_WORLD_ROUND_ANCHOR) != 0u;
     const NPPairMargins margins = npPairMargins(p, P, colliderLocalPosition, colliderFriction, velAng);
-    NPPairContacts primitive;
-#if NP_ENABLE_MESH_SDF
     MeshContactOutput mesh{meshRows, 0u, float3(0)};
-    if (SDF_PASS) {
-        const MeshSDFPair query{NPCShape{p.ia, p.stA, p.centerA, p.qA, p.shapeA},
-                                NPCShape{p.ib, p.stB, p.centerB, p.qB, p.shapeB},
-                                hulls.query_collider(p.ia), hulls.query_collider(p.ib)};
-        const MeshQueryData data{fields, distances, samples, hulls.query_ranges(), hulls.query_vertices()};
-        meshPairContacts(query, margins.params.collisionMargin, margins.margins, data, hulls, lane, width, group, groups,
-                         mesh, edgeBins, winners);
-        if (lane != 0u || group != 0u) return;
-    }
-#endif
-#if NP_ENABLE_MESH_SDF
-    NPManifoldView found{SDF_PASS ? nullptr : primitive.contacts, meshRows,
-                         SDF_PASS ? int(mesh.count) : primitive.count, SDF_PASS ? mesh.normalBA : primitive.normalBA};
-#else
-    NPManifoldView found{primitive.contacts, nullptr, primitive.count, primitive.normalBA};
-#endif
+    const MeshSDFPair query{NPCShape{p.ia, p.stA, p.centerA, p.qA, p.shapeA},
+                            NPCShape{p.ib, p.stB, p.centerB, p.qB, p.shapeB},
+                            hulls.query_collider(p.ia), hulls.query_collider(p.ib)};
+    const MeshQueryData data{fields, distances, samples, hulls.query_ranges(), hulls.query_vertices()};
+    meshPairContacts(query, margins.params.collisionMargin, margins.margins, data, hulls, lane, width, group, groups,
+                     mesh, edgeBins, winners);
+    if (lane != 0u || group != 0u) return;
+    NPManifoldView found{nullptr, meshRows, int(mesh.count), mesh.normalBA};
     npKeepWithinGaps(found, p, margins, P, colliderFriction, velAng);
-    npPublishManifold(found, p, roundA, roundB, gid, SDF_PASS, counters, manifolds, manifoldOfPair, manifoldCapacity,
+    npPublishManifold(found, p, roundA, roundB, gid, true, counters, manifolds, manifoldOfPair, manifoldCapacity,
                       colliderFriction, P, overflow);
 }
 
@@ -100,7 +89,7 @@ kernel void np_collide_mesh_sdf(
     threadgroup atomic_uint edgeBins[meshMaxSimdGroups * meshReductionSlots];
     threadgroup uint winners[3u * meshReductionSlots];
     threadgroup MeshContactRow meshRows[MESH_MANIFOLD_CAPACITY];
-    npCollidePass<true>(posLin, posAng, velLin, velAng, pairs, counters, manifolds, P, colliderOwner,
+    npCollidePass(posLin, posAng, velLin, velAng, pairs, counters, manifolds, P, colliderOwner,
                         shapeType, shape, colliderLocalPosition, colliderLocalRotation, colliderFriction,
                         SerialHullTables{records, colliderHulls, hulls, hullBounds, hullEdges, vertices, planes, faces,
                                          faceVertices, edges},

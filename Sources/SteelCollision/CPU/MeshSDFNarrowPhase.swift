@@ -93,22 +93,40 @@ extension CPUNarrowPhase {
                 let sourcePose = side == 0 ? poseA : poseB, targetPose = side == 0 ? poseB : poseA
                 guard let targetField = (side == 0 ? b : a).meshSDF else { continue }
                 let inverse = targetPose.orientation.inverse
-                for (index, edge) in source.meshEdges.enumerated() {
-                    let v0 = inverse.act(sourcePose.position + sourcePose.orientation.act(edge.v0) - targetPose.position)
-                    let v1 = inverse.act(sourcePose.position + sourcePose.orientation.act(edge.v1) - targetPose.position)
-                    let midpoint = sampleClamped(targetField, 0.5 * (v0 + v1)).distance
-                    guard midpoint <= 0.5 * distance(v0, v1) + margin else { continue }
-                    let (gap, local, endpoint) = edgeSearch(targetField, v0, v1, midpoint)
-                    guard gap < margin, endpoint == 0 || edge.owned & endpoint != 0 else { continue }
+                // As MeshContacts.metal: each edge's deepest interior point (part 0) and the
+                // endpoints it owns (parts 1 and 2), id (side << 28) | (edge << 2) | part.
+                func offer(_ local: F3, _ found: Float, _ id: Int) {
+                    var gap = found
                     var direction = sampleClamped(targetField, local).direction
+                    if gap < 0, length_squared(direction) < 1e-6 {
+                        // Newton main's flat-interior recovery: the exact nearest surface point.
+                        let tolerance = 0.8660254 * targetField.voxelSize
+                        if let closest = closestSurfacePoint(targetField, local, radius: (tolerance - gap) * 1.01) {
+                            let offset = closest - local, span = length(offset)
+                            if span > 0, abs(span + gap) <= tolerance { direction = offset; gap = -span }
+                        }
+                    }
                     let magnitude = length(direction)
-                    direction = magnitude > 0 ? direction / magnitude : F3(0, 0, 1)
+                    direction = magnitude > 0 ? direction / magnitude : normalize(local + F3(0, 0, 1e-12))
                     let outward = targetPose.orientation.act(direction)
                     let point = targetPose.position + targetPose.orientation.act(local)
                     let onTarget = point - gap * outward
                     reduction.offer(MeshCandidate(
                         pointA: side == 0 ? point : onTarget, pointB: side == 0 ? onTarget : point,
-                        normal: side == 0 ? -outward : outward, gap: gap, id: side << 28 | index))
+                        normal: side == 0 ? -outward : outward, gap: gap, id: id))
+                }
+                for (index, edge) in source.meshEdges.enumerated() {
+                    let v0 = inverse.act(sourcePose.position + sourcePose.orientation.act(edge.v0) - targetPose.position)
+                    let v1 = inverse.act(sourcePose.position + sourcePose.orientation.act(edge.v1) - targetPose.position)
+                    let midpoint = sampleClamped(targetField, 0.5 * (v0 + v1)).distance
+                    guard midpoint <= 0.5 * distance(v0, v1) + margin else { continue }
+                    let base = side << 28 | index << 2
+                    let (gap, local, endpoint) = edgeSearch(targetField, v0, v1, midpoint)
+                    if gap < margin, endpoint == 0 { offer(local, gap, base) }
+                    for (part, corner) in [(1, v0), (2, v1)] where edge.owned & UInt32(part) != 0 {
+                        let cornerGap = sampleClamped(targetField, corner).distance
+                        if cornerGap < margin { offer(corner, cornerGap, base | part) }
+                    }
                 }
             }
         } else {
@@ -120,6 +138,8 @@ extension CPUNarrowPhase {
                 let lower = simd_min(simd_min(local3[0], local3[1]), local3[2])
                 let upper = simd_max(simd_max(local3[0], local3[1]), local3[2])
                 guard simd_reduce_max(simd_max(lower - local, local - upper)) <= reach else { continue }
+                // Newton keeps the triangles whose front faces the convex shape's interior point.
+                guard !(dot(cross(local3[1] - local3[0], local3[2] - local3[0]), local - local3[0]) < 0) else { continue }
                 let found = meshTriangleConvexContacts(t, other, otherPose, margin: margin, assets: assets)
                 for (k, contact) in found.prefix(8).enumerated() where contact.gap <= margin {
                     reduction.offer(MeshCandidate(
@@ -201,8 +221,40 @@ extension CPUNarrowPhase {
         return (hit.distance + away, away > 0 ? outside / away : hit.gradient)
     }
 
+    /// The nearest point of a mesh's surface within `radius` of a point of its frame.
+    private static func closestSurfacePoint(_ field: MeshSDF, _ point: F3, radius: Float) -> F3? {
+        var best = radius * radius, closest: F3?
+        for face in field.triangles {
+            let a = field.vertices[Int(face.x)], b = field.vertices[Int(face.y)], c = field.vertices[Int(face.z)]
+            let lower = simd_min(simd_min(a, b), c) - F3(repeating: radius)
+            let upper = simd_max(simd_max(a, b), c) + F3(repeating: radius)
+            guard simd_reduce_max(simd_max(lower - point, point - upper)) <= 0 else { continue }
+            let q = closestOnTriangle(point, a, b, c), squared = length_squared(point - q)
+            if squared < best { best = squared; closest = q }
+        }
+        return closest
+    }
+
+    private static func closestOnTriangle(_ p: F3, _ a: F3, _ b: F3, _ c: F3) -> F3 {
+        let ab = b - a, ac = c - a, ap = p - a
+        let d1 = dot(ab, ap), d2 = dot(ac, ap)
+        if d1 <= 0 && d2 <= 0 { return a }
+        let bp = p - b, d3 = dot(ab, bp), d4 = dot(ac, bp)
+        if d3 >= 0 && d4 <= d3 { return b }
+        let vc = d1 * d4 - d3 * d2
+        if vc <= 0 && d1 >= 0 && d3 <= 0 { return a + d1 / (d1 - d3) * ab }
+        let cp = p - c, d5 = dot(ab, cp), d6 = dot(ac, cp)
+        if d6 >= 0 && d5 <= d6 { return c }
+        let vb = d5 * d2 - d1 * d6
+        if vb <= 0 && d2 >= 0 && d6 <= 0 { return a + d2 / (d2 - d6) * ac }
+        let va = d3 * d6 - d5 * d4
+        if va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0 { return b + (d4 - d3) / ((d4 - d3) + (d5 - d6)) * (c - b) }
+        let denominator = 1 / (va + vb + vc)
+        return a + ab * (vb * denominator) + ac * (vc * denominator)
+    }
+
     /// Newton's do_edge_sdf_collision_func: five Brent queries past the midpoint, then
-    /// the endpoints the bracket still contains (endpoint 1 is v0, 2 is v1).
+    /// both endpoints (endpoint 1 is v0, 2 is v1).
     private static func edgeSearch(_ field: MeshSDF, _ v0: F3, _ v1: F3, _ midpoint: Float)
         -> (gap: Float, point: F3, endpoint: UInt32) {
         let golden: Float = 0.381966011
@@ -246,15 +298,13 @@ extension CPUNarrowPhase {
                 }
             }
         }
+        // Brent's bracket only describes the local search: a nonconvex field can have a deeper
+        // well at either endpoint, so both are checked (Newton main).
         var bestT = x, best = fx, endpoint: UInt32 = 0
-        if a == 0 {
-            let f0 = f(0)
-            if f0 < best { (bestT, best, endpoint) = (0, f0, 1) }
-        }
-        if b == 1 {
-            let f1 = f(1)
-            if f1 < best { (bestT, best, endpoint) = (1, f1, 2) }
-        }
+        let f0 = f(0)
+        if f0 < best { (bestT, best, endpoint) = (0, f0, 1) }
+        let f1 = f(1)
+        if f1 < best { (bestT, best, endpoint) = (1, f1, 2) }
         return (best, v0 + edge * bestT, endpoint)
     }
 }

@@ -94,20 +94,9 @@ public final class MeshSDF: Sendable, Equatable {
 
         let queries = TriangleMeshCookingQueries(field)
 
-        // Each worker owns a disjoint Z slice of this temporary buffer.
-        let distances = Array<Float>(unsafeUninitializedCapacity: count) { buffer, initialized in
-            let storage = GridStorage(base: buffer.baseAddress!)
-            DispatchQueue.concurrentPerform(iterations: dims.z) { z in
-                for y in 0..<dims.y {
-                    for x in 0..<dims.x {
-                        let p = origin + voxel * F3(Float(x), Float(y), Float(z))
-                        let index = x + dims.x * (y + dims.y * z)
-                        storage.base.advanced(by: index).initialize(to: queries.distance(p))
-                    }
-                }
-            }
-            initialized = count
-        }
+        // The GPU cooks the grid (MeshSDFGPUCook); the CPU cook is the fallback without one.
+        let distances = MeshSDFGPUCook.distances(field: field, queries: queries, origin: origin, voxel: voxel, dims: dims)
+            ?? Self.cpuDistances(queries: queries, origin: origin, voxel: voxel, dims: dims)
         guard distances.allSatisfy(\.isFinite) else { throw CookingError.invalidDistance }
 
         var used: Set<Int32> = []
@@ -174,5 +163,27 @@ public final class MeshSDF: Sendable, Equatable {
 
     private struct GridStorage: @unchecked Sendable {
         let base: UnsafeMutablePointer<Float>
+    }
+}
+
+extension MeshSDF {
+    /// The CPU cook of the grid `origin + voxel * (x, y, z)`, x fastest. Each worker owns a
+    /// disjoint Z slice of the buffer.
+    static func cpuDistances(queries: TriangleMeshCookingQueries, origin: F3, voxel: Float,
+                             dims: SIMD3<Int>) -> [Float] {
+        let count = dims.x * dims.y * dims.z
+        return Array<Float>(unsafeUninitializedCapacity: count) { buffer, initialized in
+            let storage = GridStorage(base: buffer.baseAddress!)
+            DispatchQueue.concurrentPerform(iterations: dims.z) { z in
+                for y in 0..<dims.y {
+                    for x in 0..<dims.x {
+                        let p = origin + voxel * F3(Float(x), Float(y), Float(z))
+                        let index = x + dims.x * (y + dims.y * z)
+                        storage.base.advanced(by: index).initialize(to: queries.distance(p))
+                    }
+                }
+            }
+            initialized = count
+        }
     }
 }

@@ -66,8 +66,9 @@ extension SceneDescription {
         /// Restitution coefficient in [0, 1].
         public var restitution: Double
         /// Normal contact stiffness [N/m] and damping [N s/m] for compliant contact (Newton's
-        /// material `contact_stiffness`/`contact_damping`). Zero keeps the contact rigid; a nonzero
-        /// stiffness takes effect when the solver runs with contact compliance.
+        /// material `contact_stiffness`/`contact_damping`). Zero keeps the contact rigid. They act
+        /// only with `contact_compliance`, which the colored solver supports and the serial solver
+        /// rejects (SteelSolverConfiguration), so with compliance off both solvers ignore them.
         public var contactStiffness = 0.0
         public var contactDamping = 0.0
         /// Torsional and rolling friction lengths. A dimension of 4 enables spin and 6 adds rolling.
