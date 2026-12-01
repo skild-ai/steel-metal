@@ -89,8 +89,9 @@ sim = sm.Sim(model, worlds, *, dt=1/240, substeps=1, iterations=12, velocity_ite
 ```
 
 `solve_mode=None` selects `"serial"`, or the scene's solve mode under `preset="scene"`.
-`contact_response=None` selects `"immediate"` for serial and `"propagation"` for colored, or the
-scene's response under `preset="scene"`. The remaining keyword arguments are the solver options
+`contact_response=None` selects `"immediate"` for serial and `"propagation"` for colored. Under
+`preset="scene"` it takes the scene's response when the selected solve mode matches the scene's,
+and that mode's default otherwise. The remaining keyword arguments are the solver options
 described under [Solve configuration](#solve-configuration).
 
 `contacts`: `"auto"` (built-in narrow phase when every link has at most one centred sphere, box or
