@@ -599,7 +599,7 @@ def test_colored_rejects_invalid_reset_template_atomically():
 
 @pytest.mark.parametrize("mode", ["serial", "colored"])
 def test_scene_overflow_warning_key_is_accepted_and_ignored(tmp_path, mode):
-    source = Path(__file__).resolve().parents[2] / "Tests" / "SteelSceneIOTests" / "Fixtures" / "d6"
+    source = Path(__file__).resolve().parents[2] / "Tests" / "AssetsTests" / "Fixtures" / "d6"
     shutil.copytree(source, tmp_path / "scene")
     path = tmp_path / "scene" / "scene.json"
     scene = json.loads(path.read_text())
@@ -612,7 +612,7 @@ def test_scene_overflow_warning_key_is_accepted_and_ignored(tmp_path, mode):
 
 @pytest.mark.parametrize("response", [None, "propagation"])
 def test_scene_preset_preserves_authored_colored_mode(tmp_path, response):
-    source = Path(__file__).resolve().parents[2] / "Tests" / "SteelSceneIOTests" / "Fixtures" / "d6"
+    source = Path(__file__).resolve().parents[2] / "Tests" / "AssetsTests" / "Fixtures" / "d6"
     shutil.copytree(source, tmp_path / "scene")
     path = tmp_path / "scene" / "scene.json"
     scene = json.loads(path.read_text())
