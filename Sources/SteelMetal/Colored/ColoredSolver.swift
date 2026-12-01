@@ -4,7 +4,7 @@
 import Foundation
 import Metal
 import Scene
-import SteelCollision
+import Collision
 import simd
 
 /// The parameter block of one substep, as the kernels declare it (`StepParams` in Common.metal).

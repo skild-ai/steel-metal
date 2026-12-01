@@ -4,7 +4,7 @@
 import XCTest
 import Metal
 import Scene
-@testable import SteelCollision
+@testable import Collision
 
 final class ContactHostRecordsTests: XCTestCase {
     func testCandidateReaderUsesInlineStrideAndPackedOverflow() throws {

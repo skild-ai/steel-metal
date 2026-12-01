@@ -4,7 +4,7 @@
 import XCTest
 import simd
 import Scene
-@testable import SteelCollision
+@testable import Collision
 
 /// CPU (oracle) and Metal producers on every supported shape pair.
 ///

@@ -5,7 +5,7 @@ import XCTest
 import Metal
 import simd
 import Scene
-@testable import SteelCollision
+@testable import Collision
 
 /// W worlds in one producer: no cross-world pairs, each world's contacts equal
 /// to the same world run alone, per-world demand and capacity reporting.

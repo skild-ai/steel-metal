@@ -6,7 +6,7 @@
 import CSteel
 import Foundation
 import Metal
-import SteelCollision
+import Collision
 import Scene
 import SteelMetal
 

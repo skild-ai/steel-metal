@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
-import SteelCollision
+import Collision
 
 /// A buffer of the colored step. The raw value is the buffer's name in the scene layout.
 enum ColoredBuffer: String, CaseIterable, Sendable {

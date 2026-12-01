@@ -5,7 +5,7 @@ import XCTest
 import Metal
 import simd
 import Scene
-@testable import SteelCollision
+@testable import Collision
 
 /// avbd-metal's captured narrow-phase regressions (Fixtures/README.md), run
 /// against the ported Metal narrow phase. avbd-metal ran them through one

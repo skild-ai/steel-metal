@@ -4,7 +4,7 @@
 import XCTest
 import simd
 import Scene
-@testable import SteelCollision
+@testable import Collision
 
 /// Collision filtering on both producers: SteelCore and Newton group rules,
 /// explicit shape-pair filters, joint (parent-child) and authored exclusions.

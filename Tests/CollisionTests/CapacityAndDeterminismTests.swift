@@ -5,7 +5,7 @@ import XCTest
 import Metal
 import simd
 import Scene
-@testable import SteelCollision
+@testable import Collision
 
 final class CapacityAndDeterminismTests: XCTestCase {
     /// `count` spheres stacked in one place: every pair overlaps.

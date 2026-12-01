@@ -4,7 +4,7 @@
 import XCTest
 import simd
 import Scene
-@testable import SteelCollision
+@testable import Collision
 
 final class ConvexNarrowPhaseTests: XCTestCase {
     func testSmoothPrimitivesHaveExactOffAzimuthWitnesses() throws {

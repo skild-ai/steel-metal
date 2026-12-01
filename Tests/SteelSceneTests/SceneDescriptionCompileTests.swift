@@ -3,7 +3,7 @@
 
 import simd
 import Metal
-import SteelCollision
+import Collision
 import Scene
 @testable import SteelMetal
 import SteelScene

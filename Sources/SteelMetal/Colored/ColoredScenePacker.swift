@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
-import SteelCollision
+import Collision
 import Scene
 import simd
 

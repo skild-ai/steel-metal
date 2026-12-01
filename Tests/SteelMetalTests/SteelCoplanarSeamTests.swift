@@ -5,7 +5,7 @@ import XCTest
 import Metal
 import simd
 import Scene
-import SteelCollision
+import Collision
 @testable import SteelMetal
 
 final class SteelCoplanarSeamTests: XCTestCase {

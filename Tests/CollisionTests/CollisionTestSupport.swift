@@ -6,7 +6,7 @@ import Metal
 import XCTest
 import simd
 import Scene
-@testable import SteelCollision
+@testable import Collision
 
 /// A contact with both witnesses in world space.
 struct WorldContact {

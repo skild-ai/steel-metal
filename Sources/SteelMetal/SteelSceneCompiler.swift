@@ -3,7 +3,7 @@
 
 import simd
 import Scene
-import SteelCollision
+import Collision
 
 public struct SteelSupportIssue: Sendable, Equatable {
     public enum Code: Sendable, Equatable {

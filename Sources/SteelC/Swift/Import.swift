@@ -9,7 +9,7 @@ import Metal
 import Assets
 import SteelSceneIO
 import SteelNewtonScene
-import SteelCollision
+import Collision
 import Scene
 import SteelMetal
 import SteelScene

@@ -6,7 +6,7 @@ import Metal
 import simd
 import Scene
 @testable import SteelMetal
-import SteelCollision
+import Collision
 
 /// Rotor inertia belongs to relative angular motion, including joints cut
 /// by the articulation forest. These references use the physical 2x2 mass

@@ -48,7 +48,7 @@ let package = Package(
                 .product(name: "SteelScene", package: "steel-metal"),
                 .product(name: "Assets", package: "steel-metal"),
                 .product(name: "SteelControl", package: "steel-metal"),
-                .product(name: "SteelCollision", package: "steel-metal"),
+                .product(name: "Collision", package: "steel-metal"),
                 .product(name: "SteelSceneIO", package: "steel-metal"),
                 .product(name: "SteelNewtonScene", package: "steel-metal"),
             ]),

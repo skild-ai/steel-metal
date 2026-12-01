@@ -3,7 +3,7 @@
 
 import Foundation
 import Scene
-import SteelCollision
+import Collision
 import simd
 
 /// A compiled model as the colored step's input: the bodies and joints the serial solvers step,

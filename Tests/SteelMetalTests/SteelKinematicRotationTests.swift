@@ -5,7 +5,7 @@ import XCTest
 import simd
 import Scene
 @testable import SteelMetal
-import SteelCollision
+import Collision
 
 final class SteelKinematicRotationTests: XCTestCase {
     func fixture(omega: F3, gravity: F3 = F3(0, 0, -10), articulated: Bool = false) -> SteelModel {

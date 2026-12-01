@@ -3,7 +3,7 @@
 
 import Foundation
 import Metal
-import SteelCollision
+import Collision
 import Scene
 
 /// Where a solver writes body poses for a consumer such as a renderer: two shared-storage buffers

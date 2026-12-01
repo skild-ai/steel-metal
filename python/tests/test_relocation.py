@@ -57,7 +57,7 @@ def test_staged_library_loads_shaders_from_its_own_folder(tmp_path):
     for shader in ["Serial/Solver.metal", "Serial/ContactBlocks.metal"]:
         assert (bundle / relative / shader).is_file()
     assert 0.0 < float(height) < 0.5  # the box fell toward the ground
-    assert (folder / "steel-metal_SteelCollision.bundle").is_dir()
+    assert (folder / "steel-metal_Collision.bundle").is_dir()
 
 
 def test_invalid_resource_override_is_an_error(tmp_path):

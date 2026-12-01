@@ -5,7 +5,7 @@ import XCTest
 import Metal
 import simd
 import Scene
-@testable import SteelCollision
+@testable import Collision
 
 final class ActivePairScanTests: XCTestCase {
     /// Reuse one producer across growing/shrinking prefixes, including an empty

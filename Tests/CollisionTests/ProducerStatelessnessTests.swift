@@ -5,7 +5,7 @@ import XCTest
 import Metal
 import simd
 import Scene
-@testable import SteelCollision
+@testable import Collision
 
 /// The Metal producer keeps no state from one query to the next: the
 /// resident loop's branching, snapshots and resets rely on this (the contact

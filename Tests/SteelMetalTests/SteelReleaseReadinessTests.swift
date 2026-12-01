@@ -5,7 +5,7 @@ import XCTest
 import simd
 import Scene
 @testable import SteelMetal
-import SteelCollision
+import Collision
 
 final class SteelReleaseReadinessTests: XCTestCase {
     func testUnanchoredPatchWarmStartPreservesWorldWrench() throws {

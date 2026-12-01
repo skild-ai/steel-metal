@@ -6,7 +6,7 @@ import Metal
 import simd
 import Scene
 @testable import SteelMetal
-import SteelCollision
+import Collision
 
 final class SteelSceneDampingTests: XCTestCase {
     func testClosureDamperAndRotorMatchAnalyticRelativeDecay() throws {

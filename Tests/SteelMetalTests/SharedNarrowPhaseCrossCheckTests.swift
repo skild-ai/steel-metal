@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Metal
-import SteelCollision
+import Collision
 import Scene
 import XCTest
 import simd

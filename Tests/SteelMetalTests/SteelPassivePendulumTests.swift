@@ -6,7 +6,7 @@ import Metal
 import simd
 import Scene
 @testable import SteelMetal
-import SteelCollision
+import Collision
 
 /// Long contact/dynamics qualification for a passive, anchored, heavy-payload
 /// tree. A universal joint-speed cap is not physical: light links can rotate

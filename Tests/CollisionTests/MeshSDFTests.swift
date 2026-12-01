@@ -5,7 +5,7 @@ import Metal
 import XCTest
 import simd
 import Scene
-@testable import SteelCollision
+@testable import Collision
 
 final class MeshSDFTests: XCTestCase {
     // Square tube. The hole is in the centre of the original mesh, so a

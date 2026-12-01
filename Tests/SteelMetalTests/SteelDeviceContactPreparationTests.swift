@@ -5,7 +5,7 @@ import XCTest
 import Metal
 import Scene
 @testable import SteelMetal
-import SteelCollision
+import Collision
 
 final class SteelDeviceContactPreparationTests: XCTestCase {
     private func buffer<T>(_ values: [T], device: MTLDevice) -> MTLBuffer {

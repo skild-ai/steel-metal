@@ -6,7 +6,7 @@ import Metal
 import simd
 import Scene
 @testable import SteelMetal
-import SteelCollision
+import Collision
 
 /// The resident loop with SteelCollision's Metal producer: per-world state
 /// operations that carry the contact identity history (branch, snapshot,

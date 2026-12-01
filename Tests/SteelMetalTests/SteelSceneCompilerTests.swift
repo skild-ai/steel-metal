@@ -5,7 +5,7 @@ import XCTest
 import simd
 import Scene
 @testable import SteelMetal
-import SteelCollision
+import Collision
 
 /// One backend-agnostic `PhysicsScene`, compiled and stepped on Steel —
 /// the engine-level half of scene/backend switching.

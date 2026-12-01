@@ -6,7 +6,7 @@ import Metal
 import simd
 import Scene
 @testable import SteelMetal
-import SteelCollision
+import Collision
 
 /// Loop-closure constraints: joints beyond the spanning forest become
 /// bilateral rows, which is what suspension bridges, both-ends-pinned

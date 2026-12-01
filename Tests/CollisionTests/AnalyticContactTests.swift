@@ -4,7 +4,7 @@
 import XCTest
 import simd
 import Scene
-@testable import SteelCollision
+@testable import Collision
 
 /// Closed-form checks of the narrow phase, each run on both producers.
 final class AnalyticContactTests: XCTestCase {

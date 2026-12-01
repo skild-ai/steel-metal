@@ -18,7 +18,7 @@ let package = Package(
         .library(name: "SteelC", type: .dynamic, targets: ["SteelC"]),
         .executable(name: "steel-bench", targets: ["steel-bench"]),
         .library(name: "SteelScene", targets: ["SteelScene"]),
-        .library(name: "SteelCollision", targets: ["SteelCollision"]),
+        .library(name: "Collision", targets: ["Collision"]),
         // Controller protocol and access to solver state.
         .library(name: "SteelControl", targets: ["SteelControl"]),
         // Importers: URDF, MJCF and USD (USDA text) files to a SceneDescription.
@@ -31,7 +31,7 @@ let package = Package(
         .target(name: "Geometry", dependencies: ["Utils"]),
         .testTarget(name: "GeometryTests", dependencies: ["Utils", "Geometry"]),
         .target(name: "Scene", dependencies: ["Utils", "Geometry"]),
-        .target(name: "SteelMetal", dependencies: ["Scene", "SteelCollision"], resources: [.copy("Shaders")]),
+        .target(name: "SteelMetal", dependencies: ["Scene", "Collision"], resources: [.copy("Shaders")]),
         // Reads the scene folders (scene.json + scene.bin) that Newton exports for steel-webgpu.
         .target(name: "SteelSceneIO"),
         // Per-step and per-frame timing of Newton scene folders, on either solve mode
@@ -39,13 +39,13 @@ let package = Package(
         .executableTarget(
             name: "steel-bench",
             dependencies: [
-                "Scene", "SteelMetal", "SteelCollision", "SteelScene",
+                "Scene", "SteelMetal", "Collision", "SteelScene",
                 "SteelSceneIO", "SteelNewtonScene", "SteelControl",
             ],
             path: "Tools/steel-bench"),
         // The native scene description and its compiler to the Steel model and the contact producer
         // (Documentation/Assets.md).
-        .target(name: "SteelScene", dependencies: ["Scene", "SteelMetal", "SteelCollision"]),
+        .target(name: "SteelScene", dependencies: ["Scene", "SteelMetal", "Collision"]),
         .target(name: "Assets", dependencies: ["SteelScene", "Scene"]),
         .testTarget(
             name: "AssetsTests",
@@ -65,23 +65,23 @@ let package = Package(
             ]),
         .testTarget(name: "SceneTests", dependencies: ["Scene"], exclude: ["Fixtures"]),
         .testTarget(
-            name: "SteelMetalTests", dependencies: ["Scene", "SteelMetal", "SteelCollision"]),
+            name: "SteelMetalTests", dependencies: ["Scene", "SteelMetal", "Collision"]),
         .testTarget(name: "SteelSceneIOTests", dependencies: ["SteelSceneIO"], resources: [.copy("Fixtures")]),
         // The C ABI: CSteel holds the public header (steel.h), SteelC implements it in Swift.
         .target(name: "CSteel", path: "Sources/SteelC/CSteel"),
         .target(
             name: "SteelC",
-            dependencies: ["CSteel", "Scene", "SteelMetal", "SteelCollision", "SteelScene", "Assets", "SteelSceneIO", "SteelNewtonScene"],
+            dependencies: ["CSteel", "Scene", "SteelMetal", "Collision", "SteelScene", "Assets", "SteelSceneIO", "SteelNewtonScene"],
             path: "Sources/SteelC/Swift"),
         // Compiler tests on native descriptions.
         .testTarget(
             name: "SteelSceneTests",
-            dependencies: ["SteelScene", "Scene", "SteelMetal", "SteelCollision"]),
+            dependencies: ["SteelScene", "Scene", "SteelMetal", "Collision"]),
         // Broad and narrow phase producing the solver's contact stream on the CPU and on Metal
         // (Documentation/Collision.md). Depends on SteelCore's contact ABI only, not on the solver.
-        .target(name: "SteelCollision", dependencies: ["Utils", "Geometry", "Scene"], resources: [.copy("Shaders")]),
+        .target(name: "Collision", dependencies: ["Utils", "Geometry", "Scene"], resources: [.copy("Shaders")]),
         .testTarget(
-            name: "SteelCollisionTests", dependencies: ["Scene", "SteelCollision"],
+            name: "CollisionTests", dependencies: ["Scene", "Collision"],
             resources: [.copy("Fixtures")]),
         // Simulation controller interface.
         .target(name: "SteelControl", dependencies: ["SteelMetal"]),

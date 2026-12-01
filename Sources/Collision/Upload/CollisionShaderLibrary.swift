@@ -128,7 +128,7 @@ final class CollisionShaderLibrary {
         self.pipelines = pipelines
     }
 
-    static let bundleName = "steel-metal_SteelCollision.bundle"
+    static let bundleName = "steel-metal_Collision.bundle"
     static let meshSourceFiles: Set<String> = ["MeshContacts.metal"]
     /// The pair narrow phase's own sources: its library, and the colored step's packed narrow phase.
     static let pairSourceFiles: Set<String> = ["PackedNarrowPhaseSupport.metal", "PackedNarrowPhase.metal", "PairNarrowPhase.metal"]
@@ -140,18 +140,18 @@ final class CollisionShaderLibrary {
 
     /// Explicit compilation order of the collision shader sources.
     static let orderedSourceFiles = [
-        "CollisionTypes.metal",
-        "Scan.metal",
-        "BroadPhaseGrid.metal",
-        "BroadPhaseHierarchy.metal",
-        "SupportMapping.metal",
-        "ManifoldWriter.metal",
-        "PackedNarrowPhaseSupport.metal",
-        "PackedNarrowPhase.metal",
-        "MeshContacts.metal",
-        "NarrowPhase.metal",
-        "ContactExport.metal",
-        "PairNarrowPhase.metal",
+        "Stream/CollisionTypes.metal",
+        "BroadPhase/Scan.metal",
+        "BroadPhase/BroadPhaseGrid.metal",
+        "BroadPhase/BroadPhaseHierarchy.metal",
+        "NarrowPhase/SupportMapping.metal",
+        "Manifold/ManifoldWriter.metal",
+        "NarrowPhase/PackedNarrowPhaseSupport.metal",
+        "NarrowPhase/PackedNarrowPhase.metal",
+        "NarrowPhase/MeshContacts.metal",
+        "NarrowPhase/NarrowPhase.metal",
+        "Stream/ContactExport.metal",
+        "NarrowPhase/PairNarrowPhase.metal",
     ]
 
     /// The collision shader sources. SwiftPM's generated `Bundle.module`
@@ -208,7 +208,7 @@ final class CollisionShaderLibrary {
     }
 }
 
-/// A function whose address identifies the image that contains SteelCollision.
+/// A function whose address identifies the image that contains Collision.
 private let collisionImageAnchor: @convention(c) () -> Void = {}
 
 /// The colored narrow phase uses the same exact support maps and MPR/GJK implementation,
