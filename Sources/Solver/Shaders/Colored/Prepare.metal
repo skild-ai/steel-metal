@@ -1164,6 +1164,7 @@ struct Prepare {
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         const float nearest = as_type<float>(scan_values[0]);
         const bool shared_static = group_sums[0] != 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (sleeping) {
             if (worker == 0u) {
@@ -1211,7 +1212,8 @@ struct Prepare {
             if (shared_word != 0u) return;
         }
 
-        // Collect valid previous anchors in ascending order into S_SLOT[0 .. prev_count).
+        // Collect valid previous anchors in ascending order into S_SLOT[p * 26 + 15]
+        // (words 0..14 hold PreviousGeometry; words 24..25 hold graph_word for n <= 32).
         uint prev_count = 0u;
         for (uint base = previous.x; base < previous.y; base += PWG) {
             const uint j = base + worker;
@@ -1219,7 +1221,7 @@ struct Prepare {
             scan_values[worker] = uint(valid);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             prefix_sum(worker);
-            if (valid) store(schedule + S_SLOT + prev_count + scan_values[worker] - 1u, j);
+            if (valid) store(schedule + S_SLOT + (prev_count + scan_values[worker] - 1u) * 26u + 15u, j);
             prev_count += scan_values[PWG - 1u];
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         }
@@ -1264,6 +1266,7 @@ struct Prepare {
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 pair_gap = as_type<float>(scan_values[0]);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             const float anchor_gap = min(max(pair_gap, 0.0f) + friction_anchor::touch_tolerance * r, params.friction_gap);
             PatchContacts data{*this, kept, a, b, anchor_gap, free_angular};
@@ -1272,7 +1275,7 @@ struct Prepare {
             const float2 seed_angular = data.angular(seed);
             const bool seed_torsion = data.has_torsion(seed);
 
-            // Compact all unclaimed, region-compatible rows > seed in ascending order.
+            // Compact all unclaimed, region-compatible rows > seed in ascending order into S_SLOT[k * 26 + 16].
             uint cand_count = 0u;
             for (uint base = seed + 1u; base < end; base += PWG) {
                 const uint i = base + worker;
@@ -1283,14 +1286,14 @@ struct Prepare {
                 scan_values[worker] = uint(match);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 prefix_sum(worker);
-                if (match) store(schedule + S_SLOT + MAXC + cand_count + scan_values[worker] - 1u, i);
+                if (match) store(schedule + S_SLOT + (cand_count + scan_values[worker] - 1u) * 26u + 16u, i);
                 cand_count += scan_values[PWG - 1u];
                 threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
             }
 
             if (worker == 0u) {
                 data.claim(seed, seed);
-                store(schedule + S_SLOT + 2u * MAXC, seed);
+                store(schedule + S_SLOT + 17u, seed);
                 atomic_store_explicit(&shared_count, 1u, memory_order_relaxed);
             }
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
@@ -1299,12 +1302,12 @@ struct Prepare {
                 uint frontier_start = 0u, frontier_end = 1u;
                 while (frontier_start < frontier_end) {
                     for (uint k = worker; k < cand_count; k += PWG) {
-                        const uint i = load(schedule + S_SLOT + MAXC + k);
+                        const uint i = load(schedule + S_SLOT + k * 26u + 16u);
                         if (!data.available(i)) continue;
                         const uint2 si = data.shapes(i);
                         bool hit = false;
                         for (uint f = frontier_start; f < frontier_end; ++f) {
-                            if (data.adjacent(data.shapes(load(schedule + S_SLOT + 2u * MAXC + f)), si)) {
+                            if (data.adjacent(data.shapes(load(schedule + S_SLOT + f * 26u + 17u)), si)) {
                                 hit = true;
                                 break;
                             }
@@ -1312,7 +1315,7 @@ struct Prepare {
                         if (hit) {
                             data.claim(i, seed);
                             const uint slot = atomic_fetch_add_explicit(&shared_count, 1u, memory_order_relaxed);
-                            store(schedule + S_SLOT + 2u * MAXC + slot, i);
+                            store(schedule + S_SLOT + slot * 26u + 17u, i);
                         }
                     }
                     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
@@ -1324,7 +1327,7 @@ struct Prepare {
             if (worker == 0u) {
                 uint tail = seed;
                 for (uint k = 0; k < cand_count; ++k) {
-                    const uint i = load(schedule + S_SLOT + MAXC + k);
+                    const uint i = load(schedule + S_SLOT + k * 26u + 16u);
                     if (data.owner(i) == seed) {
                         data.link(tail, i);
                         tail = i;
@@ -1334,9 +1337,19 @@ struct Prepare {
             }
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
-            // Footprint and region setup on worker 0; previous-anchor matching across all PWG threads.
-            const auto footprint = friction_anchor::footprint(data, seed, end, r, 0u);
+            // Footprint and region setup on worker 0; broadcast footprint via scan_values[0..9].
             if (worker == 0u) {
+                const auto fp = friction_anchor::footprint(data, seed, end, r, 0u);
+                scan_values[0] = fp.first;
+                scan_values[1] = fp.second;
+                scan_values[2] = fp.count;
+                scan_values[3] = uint(fp.carry_only);
+                scan_values[4] = as_type<uint>(fp.location0.x);
+                scan_values[5] = as_type<uint>(fp.location0.y);
+                scan_values[6] = as_type<uint>(fp.location0.z);
+                scan_values[7] = as_type<uint>(fp.location1.x);
+                scan_values[8] = as_type<uint>(fp.location1.y);
+                scan_values[9] = as_type<uint>(fp.location1.z);
                 for (uint i = seed; i < end; i = data.next(i)) {
                     const uint o = i * ROWS;
                     set_history(patch_record(next, i) + 24u, seed);
@@ -1349,12 +1362,13 @@ struct Prepare {
             }
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
-            const uint first_a = footprint.first;
-            const uint second_a = footprint.second;
-            const uint anchors = footprint.count;
-            const bool carry_only = footprint.carry_only;
-            const float3 loc0 = footprint.location0;
-            const float3 loc1 = footprint.location1;
+            const uint first_a = scan_values[0];
+            const uint second_a = scan_values[1];
+            const uint anchors = scan_values[2];
+            const bool carry_only = scan_values[3] != 0u;
+            const float3 loc0 = float3(as_type<float>(scan_values[4]), as_type<float>(scan_values[5]), as_type<float>(scan_values[6]));
+            const float3 loc1 = float3(as_type<float>(scan_values[7]), as_type<float>(scan_values[8]), as_type<float>(scan_values[9]));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             float region_load = 0;
             if (worker == 0u) {
                 for (uint i = seed; i < end; i = as_type<uint>(rows[i * ROWS + PO + 3u].y)) {
@@ -1386,7 +1400,7 @@ struct Prepare {
                 uint local_chosen = MAXC;
                 float local_best = INFINITY;
                 for (uint p = worker; p < prev_count; p += PWG) {
-                    const uint j = load(schedule + S_SLOT + p);
+                    const uint j = load(schedule + S_SLOT + p * 26u + 15u);
                     const uint rec = patch_record(params.parity, j);
                     const float2 prev_mu = as_type<float2>(uint2(history_word(rec + 22u), history_word(rec + 23u)));
                     if ((history_word(rec + 1u) & patch_used) || any(prev_mu != mu_seed)) continue;
@@ -1465,7 +1479,7 @@ struct Prepare {
                         carried = true;
                         displacement = friction_anchor::transport(sample.error, sample.normal, nn);
                         for (uint p = 0; p < prev_count; ++p) {
-                            const uint j = load(schedule + S_SLOT + p);
+                            const uint j = load(schedule + S_SLOT + p * 26u + 15u);
                             const uint other = patch_record(params.parity, j);
                             if (j == chosen || !(history_word(other + 1u) & patch_valid) || history_word(other + 24u) != owner) {
                                 continue;
@@ -1521,14 +1535,15 @@ struct Prepare {
 
     // Run cooperative patch building for any large body-pair unit (n > 32).
     __attribute__((noinline))
-    void build_large_patches(uint worker, uint units, uint row_total, bool check_batched, bool only_batched, bool publish_all) {
+    void build_large_patches(uint worker, uint units, uint row_total, bool only_batched) {
         for (uint unit = 0u; unit < units; ++unit) {
             const uint n = min(unit_size(unit), MAXC - min(unit_start(unit), uint(MAXC)));
             if (n <= 32u) continue;
-            const bool batched = check_batched && load(&schedule[S_UTP + unit]) < row_total
-                && load(&schedule[S_UTC + unit]) > exact_colors;
-            if (only_batched && !batched) continue;
-            build_patch_cooperative(worker, unit, publish_all || !batched);
+            if (only_batched && (load(&schedule[S_UTP + unit]) >= row_total
+                                 || load(&schedule[S_UTC + unit]) <= exact_colors)) {
+                continue;
+            }
+            build_patch_cooperative(worker, unit, !only_batched);
         }
     }
     uint warm_word(uint o) const { return atomic_load_explicit(&warm[o], memory_order_relaxed); }
@@ -2745,16 +2760,12 @@ struct Prepare {
         }
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint unit = worker; unit < units; unit += PWG) {
-            // A unit with a row in a batch: the torsion row is solved with the unit's last row, and
-            // anchors set their own shares.
-            const uint last = load(&schedule[S_UTP + unit]);
-            if (last >= row_total || load(&schedule[S_UTC + unit]) <= exact_colors) {
-                continue;
-            }
-            const uint pair = unit_pair(unit);
-            const int a = int(pair & 0xffffu) - 1, b = int(pair >> 16) - 1;
-            if (PATCH == 1u) {
+        if (PATCH == 1u) {
+            for (uint unit = worker; unit < units; unit += PWG) {
+                const uint last = load(&schedule[S_UTP + unit]);
+                if (last >= row_total || load(&schedule[S_UTC + unit]) <= exact_colors) {
+                    continue;
+                }
 #if !WIDE
                 const uint n = min(unit_size(unit), MAXC - min(unit_start(unit), uint(MAXC)));
                 if (n <= 32u) build_patch(unit);
@@ -2762,18 +2773,28 @@ struct Prepare {
                 build_patch(unit);
 #endif
             }
-            if (TORS == 1u) {
+#if !WIDE
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            build_large_patches(worker, units, row_total, true);
+#endif
+        }
+        if (TORS == 1u) {
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint unit = worker; unit < units; unit += PWG) {
+                // A unit with a row in a batch: the torsion row is solved with the unit's last row, and
+                // anchors set their own shares.
+                const uint last = load(&schedule[S_UTP + unit]);
+                if (last >= row_total || load(&schedule[S_UTC + unit]) <= exact_colors) {
+                    continue;
+                }
+                const uint pair = unit_pair(unit);
+                const int a = int(pair & 0xffffu) - 1, b = int(pair >> 16) - 1;
                 enter_row(last, a, b);
                 build_torsion(unit);
             }
         }
-#if !WIDE
-        if (PATCH == 1u) {
-            threadgroup_barrier(mem_flags::mem_device);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            build_large_patches(worker, units, row_total, true, true, false);
-        }
-#endif
         rebuilding = false;
         sides = int2(-2);
         multiplicity = float2(1.0f);
@@ -3720,7 +3741,7 @@ struct Prepare {
             threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const uint units = load(&schedule[S_META]);
-            build_large_patches(worker, units, min(unit_start(units), uint(MAXC)), false, false, true);
+            build_large_patches(worker, units, min(unit_start(units), uint(MAXC)), false);
         }
         if (TORS == 1u) {
             threadgroup_barrier(mem_flags::mem_device);
