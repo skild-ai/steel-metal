@@ -247,4 +247,27 @@ final class ColoredSolverTests: XCTestCase {
         XCTAssertTrue(poses(solver).allSatisfy(\.isFinite))
         XCTAssertEqual(solver.frame, 30)
     }
+
+    func testToyWellImplicitPassiveDampingLimitsRopeEnergySpikes() throws {
+        guard let root = ProcessInfo.processInfo.environment["STEEL_COLORED_SCENES"] else {
+            throw XCTSkip("set STEEL_COLORED_SCENES to exported scenes for toy_well stability check")
+        }
+        let folder = URL(fileURLWithPath: root).appendingPathComponent("toy_well")
+        let packed = try ColoredScenePacker.pack(sceneFolder: folder)
+        let solver = try ColoredSolver(scene: packed, device: try XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+        let aQdOff = Int(try XCTUnwrap(packed.constants["A_QD"]))
+        let nd = Int(try XCTUnwrap(packed.constants["ND"]))
+        var spikeFrames = 0
+        for frame in 1...1200 {
+            try step(solver, frames: 1)
+            if frame >= 500 {
+                let art = solver.buffers[.articulations]!.contents().bindMemory(to: Float.self, capacity: aQdOff + nd)
+                var sumQd2: Float = 0
+                for d in 0..<nd { let v = art[aQdOff + d]; sumQd2 += v * v }
+                if sumQd2 > 200 { spikeFrames += 1 }
+            }
+        }
+        XCTAssertTrue(poses(solver).allSatisfy(\.isFinite))
+        XCTAssertLessThan(spikeFrames, 50, "toy_well rope should not exhibit frequent energy spikes after lifting")
+    }
 }
