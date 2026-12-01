@@ -257,7 +257,7 @@ final class ColoredSolverTests: XCTestCase {
         input.options.sleeping = true
         input.options.sleepQuietTime = 0.25
 
-        // Kinematic ground box (body 0) + one dynamic compound body (body 1) with 12 boxes producing > 32
+        // Kinematic ground box (body 0) + one dynamic compound body (body 1) with 20 boxes producing > 64
         // contacts across multiple regions, sliding briefly so previous-anchor history is exercised.
         var ground = ColoredSceneInput.Body(
             mass: 0, inertia: [1, 0, 0, 0, 1, 0, 0, 0, 1], centreOfMass: .zero,
