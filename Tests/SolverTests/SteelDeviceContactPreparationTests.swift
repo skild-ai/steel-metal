@@ -550,6 +550,36 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
         for (a, b) in zip(cached.qd, restaged.qd) { XCTAssertEqual(a, b, accuracy: 1e-4) }
     }
 
+    /// Newton gates each step's rows against the current poses, so a contact detected beyond the
+    /// gate still stops a body that reaches it later in the reuse interval.
+    func testReusedContactsApplyTheGapGateEverySubstep() throws {
+        var scene = PhysicsScene(name: "gated reuse")
+        _ = scene.addBody(size: F3(2, 2, 0.2), density: 0, friction: 0.5, position: F3(0, 0, -0.1))
+        _ = scene.addBody(size: F3(repeating: 0.1), density: 500, friction: 0.5, position: F3(0, 0, 0.056),
+                          velocity: F3(0, 0, -1))
+        for i in scene.colliders.indices { scene.colliders[i].contactGap = 0.005 }
+        let compiled = try SteelSceneCompiler.compile(from: scene, worlds: 1)
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        var options = SteelOptions.newtonSteel
+        options.contactGapGate = 0
+        func run(_ cadence: SteelContactCadence) throws -> SteelState {
+            let solver = try SteelResidentSolver(
+                model: compiled.model, initialState: compiled.initialState,
+                producer: try RigidContactGPUProducer(scene: scene, device: device),
+                bodyTargets: compiled.bodyMap.sceneBodyOfSteelBody, worldOrigins: [.zero], options: options)
+            solver.contactCadence = cadence
+            try solver.run(steps: 8, dt: 1 / 800)
+            var result = compiled.initialState
+            try solver.download(into: &result)
+            return result
+        }
+        let reused = try run(.perRun(maxSubsteps: 8)), restaged = try run(.everySubstep)
+        // Detected 6 mm apart, beyond a zero gate: ungated reuse would fall about 4.5 mm into the slab.
+        XCTAssertGreaterThan(reused.q[2], 0.05 - 0.001)
+        XCTAssertEqual(reused.q[2], restaged.q[2], accuracy: 5e-4)
+        XCTAssertEqual(reused.qd[2], restaged.qd[2], accuracy: 0.05)
+    }
+
     func testSubmittedContactFailureRequiresRecoveryAndDoesNotDisappear() throws {
         try checkContactFailure(submitted: true)
     }

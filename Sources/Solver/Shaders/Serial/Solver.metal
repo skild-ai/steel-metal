@@ -1930,6 +1930,10 @@ kernel void steel_external_contacts(constant Params& P [[buffer(0)]],
                                     constant uint& probeBase [[buffer(20)]],
                                     const device uint* stationaryProbeLinks [[buffer(21)]],
 #endif
+                                    // The gap gate at staging. Reused contacts stage ungated and are gated
+                                    // every substep after their witnesses move (steel_contacts_gate, refresh),
+                                    // as Newton gates each step's rows against the current poses.
+                                    constant float& stagingGapGate [[buffer(22)]],
                                     uint pair [[thread_position_in_grid]]) {
     if (pair >= P.pairCount)
         return;
@@ -2023,7 +2027,7 @@ kernel void steel_external_contacts(constant Params& P [[buffer(0)]],
         float3 pointB = bodyB >= 0 ? xpoint(bodyQ[bodyB], input.pointBThickness.xyz) : input.pointBThickness.xyz;
         pointA += input.pointAThickness.w * normal;
         pointB -= input.pointBThickness.w * normal;
-        if (dot(pointB - pointA, normal) > P.contactGapGate) continue;
+        if (dot(pointB - pointA, normal) > stagingGapGate) continue;
         out[k].pointA = float4(pointA, 0);
         out[k].pointB = float4(pointB, 0);
         out[k].normal = float4(normal, 1);
@@ -2306,8 +2310,10 @@ kernel void steel_contacts_capture_local(constant Params& P [[buffer(0)]],
     const int a = pairBodyA[pair], b = pairBodyB[pair];
     for (int k = 0; k < SLOTS_PER_PAIR; k++) {
         const StagedContact c = staged[pair].contacts[k];
-        if (c.normal.w == 0)
+        if (c.normal.w == 0) {
+            local[pair * SLOTS_PER_PAIR + k].tangentSeparation.w = 0;
             continue;
+        }
         const float3 n = c.normal.xyz, separation = c.pointB.xyz - c.pointA.xyz;
         if (P.newtonIntegrator) {
             float thicknessA = 0, thicknessB = 0;
@@ -2319,10 +2325,10 @@ kernel void steel_contacts_capture_local(constant Params& P [[buffer(0)]],
             float3 pa = c.pointA.xyz - n * thicknessA, pb = c.pointB.xyz + n * thicknessB;
             if (a >= 0) pa = qrot(qconj(bodyQ[a].q), pa - bodyQ[a].p.xyz);
             if (b >= 0) pb = qrot(qconj(bodyQ[b].q), pb - bodyQ[b].p.xyz);
-            local[pair * SLOTS_PER_PAIR + k] = StagedLocal{float4(pa, thicknessA), float4(pb, thicknessB), float4(0)};
+            local[pair * SLOTS_PER_PAIR + k] = StagedLocal{float4(pa, thicknessA), float4(pb, thicknessB), float4(0, 0, 0, 1)};
             continue;
         }
-        StagedLocal l = StagedLocal{c.pointA, c.pointB, float4(separation - n * dot(n, separation), 0)};
+        StagedLocal l = StagedLocal{c.pointA, c.pointB, float4(separation - n * dot(n, separation), 1)};
         if (a >= 0)
             l.offsetA = float4(c.pointA.xyz - bodyQ[a].p.xyz, 0);
         if (b >= 0)
@@ -2341,16 +2347,20 @@ kernel void steel_contacts_refresh(constant Params& P [[buffer(0)]],
     if (pair >= P.pairCount)
         return;
     const int a = pairBodyA[pair], b = pairBodyB[pair];
+    const bool gated = isfinite(P.contactGapGate);
     for (int k = 0; k < SLOTS_PER_PAIR; k++) {
         device StagedContact& c = staged[pair].contacts[k];
-        if (c.normal.w == 0)
-            continue;
         const StagedLocal l = local[pair * SLOTS_PER_PAIR + k];
+        // A gated slot stays captured: it gets rows on the substeps its gap is within the gate.
+        if (gated ? l.tangentSeparation.w == 0 : c.normal.w == 0)
+            continue;
         if (P.newtonIntegrator) {
             const float3 pa = a >= 0 ? xpoint(bodyQ[a], l.offsetA.xyz) : l.offsetA.xyz;
             const float3 pb = b >= 0 ? xpoint(bodyQ[b], l.offsetB.xyz) : l.offsetB.xyz;
             c.pointA.xyz = pa + c.normal.xyz * l.offsetA.w;
             c.pointB.xyz = pb - c.normal.xyz * l.offsetB.w;
+            if (gated)
+                c.normal.w = dot(c.pointB.xyz - c.pointA.xyz, c.normal.xyz) <= P.contactGapGate ? 1 : 0;
             continue;
         }
         // Static sides keep their world witness (stored as is).
@@ -2365,6 +2375,22 @@ kernel void steel_contacts_refresh(constant Params& P [[buffer(0)]],
             c.pointB.xyz = pointB;
             c.pointA.xyz = pointB - n * gap - l.tangentSeparation.xyz;
         }
+        if (gated)
+            c.normal.w = gap <= P.contactGapGate ? 1 : 0;
+    }
+}
+
+// The detection substep's gate, after capture: rows only for contacts within the gate, with
+// every captured contact kept for the reuse interval's refreshes.
+kernel void steel_contacts_gate(constant Params& P [[buffer(0)]],
+                                device StagedPair* staged [[buffer(1)]],
+                                uint pair [[thread_position_in_grid]]) {
+    if (pair >= P.pairCount)
+        return;
+    for (int k = 0; k < SLOTS_PER_PAIR; k++) {
+        device StagedContact& c = staged[pair].contacts[k];
+        if (c.normal.w != 0 && dot(c.pointB.xyz - c.pointA.xyz, c.normal.xyz) > P.contactGapGate)
+            c.normal.w = 0;
     }
 }
 

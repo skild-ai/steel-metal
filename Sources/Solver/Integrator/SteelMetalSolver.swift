@@ -177,6 +177,7 @@ public final class SteelMetalSolver {
     /// Built-in contact reuse across substeps (`contactCadence`).
     let contactsCaptureLocal: MTLComputePipelineState
     let contactsRefresh: MTLComputePipelineState
+    let contactsGate: MTLComputePipelineState
     var externalContacts: MTLComputePipelineState
     /// Body-pair contact reduction after staging (`steel_reduce_contacts`).
     let reducePrimitiveManifold: MTLComputePipelineState
@@ -754,6 +755,7 @@ public final class SteelMetalSolver {
         contacts = try pipeline("steel_contacts")
         contactsCaptureLocal = try pipeline("steel_contacts_capture_local")
         contactsRefresh = try pipeline("steel_contacts_refresh")
+        contactsGate = try pipeline("steel_contacts_gate")
         externalContacts = try pipeline("steel_external_contacts")
         reducePrimitiveManifold = try pipeline("steel_reduce_primitive_manifold")
         reduceSupportPolygon = try pipeline("steel_reduce_support_polygon")

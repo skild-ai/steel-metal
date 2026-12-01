@@ -181,6 +181,9 @@ extension SteelMetalSolver {
                 encoder.setBytes(&base, length: MemoryLayout<UInt32>.stride, index: 20)
                 encoder.setBuffer(contactProbeBatch?.stationaryLinks ?? bodyB, offset: 0, index: 21)
             }
+            // Reused contacts stage ungated; the gate follows capture and each refresh.
+            var stagingGate = detectionInterval > 1 && bStagedLocal != nil ? Float.infinity : options.contactGapGate
+            encoder.setBytes(&stagingGate, length: MemoryLayout<Float>.stride, index: 22)
             dispatchPairs(externalContacts)
             predict(records.points)
             if options.contactReductionPolicy == .supportPolygon {
@@ -224,6 +227,10 @@ extension SteelMetalSolver {
         if detectionInterval > 1, let local = bStagedLocal {
             captureContactWitnesses(into: encoder, stream: stream, bodyA: bodyA, bodyB: bodyB,
                                     local: local, dispatchPairs: dispatchPairs)
+            if stream != nil, options.contactGapGate.isFinite {
+                bind([bStaged])
+                dispatchPairs(contactsGate)
+            }
         }
     }
 }
