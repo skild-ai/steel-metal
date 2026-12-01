@@ -404,6 +404,7 @@ struct Refresh {
                 break;
             }
         }
+        threadgroup_barrier(mem_flags::mem_device);
     }
 #else
     void color_remaining(uint worker, uint found, uint exact) const {
@@ -428,6 +429,7 @@ struct Refresh {
                 break;
             }
         }
+        threadgroup_barrier(mem_flags::mem_device);
     }
 #endif
     // The palette, from the number of bodies carrying each number of touching contacts.
