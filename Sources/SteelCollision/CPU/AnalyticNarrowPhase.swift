@@ -4,8 +4,8 @@ import SteelCore
 // CPU analytic narrow phase: the reference (oracle) for the Metal kernels.
 //
 // OBB vs OBB SAT collision with face clipping and edge-edge closest points is
-// described by its author as a port of avbd-demo3d/collide.cpp (Chris
-// Giles; see PROVENANCE.md for the open licence question). Sphere, capsule and torus routines follow the same
+// an altered port of avbd-demo3d/collide.cpp by Chris Giles (MIT; see
+// THIRD_PARTY_NOTICES.md). Sphere, capsule and torus routines follow the same
 // conventions. Produces up to 8 contact points with stable feature keys that
 // a solver can use to warm-start.
 //

@@ -4,8 +4,8 @@ using namespace metal;
 // ============================================================================
 // Oriented-box features for the analytic narrow phase: separating-axis tests
 // with a speculative band, reference-face clipping, supporting edges and
-// segment closest points. The box-box algorithm is described by avbd-metal
-// as a port of avbd-demo3d's collide.cpp (see PROVENANCE.md).
+// segment closest points. The box-box algorithm is an altered port of
+// avbd-demo3d's collide.cpp (MIT; see THIRD_PARTY_NOTICES.md).
 // ============================================================================
 
 // A box face starts with four vertices; clipping by the four reference-face
