@@ -7,8 +7,8 @@ import simd
 import Utils
 @testable import Geometry
 
-/// Newton parity of the mesh-mesh contact inputs: the contact-edge selection and the texture-SDF grid.
-final class NewtonMeshContactTests: XCTestCase {
+/// Mesh-mesh contact inputs: the contact-edge selection and the bounds-fitted SDF grid.
+final class MeshContactEdgeTests: XCTestCase {
     private struct Fixture: Decodable {
         struct Mesh: Decodable {
             let name: String
@@ -19,27 +19,26 @@ final class NewtonMeshContactTests: XCTestCase {
         let meshes: [Mesh]
     }
 
-    /// Reference lists from Newton's `Mesh._build_collision_edges` (0.1 degree dihedral filter, fully
-    /// concave filter) on a star prism (concave vertical edges), a grooved bar and a box with split
+    /// Reference edge lists (0.1 degree dihedral filter, fully concave filter) for a star prism (concave vertical edges), a grooved bar and a box with split
     /// vertices and a degenerate triangle: same edges, same order, same orientation.
-    func testCollisionEdgesMatchNewton() throws {
+    func testContactEdgesMatchReference() throws {
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("Fixtures/newton-collision-edges.json")
+            .appendingPathComponent("Fixtures/contact-edges.json")
         let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: url))
         XCTAssertEqual(fixture.meshes.count, 3)
         for mesh in fixture.meshes {
             let vertices = mesh.vertices.map { SIMD3<Double>(Double($0[0]), Double($0[1]), Double($0[2])) }
             let triangles = mesh.triangles.map { SIMD3<UInt32>(UInt32($0[0]), UInt32($0[1]), UInt32($0[2])) }
-            let ours = NewtonCollisionEdges.edges(vertices: vertices, triangles: triangles).edges
+            let ours = MeshContactEdges.edges(vertices: vertices, triangles: triangles).edges
             let theirs = mesh.edges.map { SIMD2<UInt32>(UInt32($0[0]), UInt32($0[1])) }
             XCTAssertEqual(ours, theirs, mesh.name)
         }
     }
 
-    /// The cooked field carries the same edges, in the centred frame, with Newton's endpoint owners.
-    func testMeshSDFCooksNewtonEdges() throws {
+    /// The cooked field carries the same edges, in the centred frame, with unique endpoint owners.
+    func testMeshSDFCooksContactEdges() throws {
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("Fixtures/newton-collision-edges.json")
+            .appendingPathComponent("Fixtures/contact-edges.json")
         let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: url))
         let star = try XCTUnwrap(fixture.meshes.first { $0.name == "star_prism" })
         let mesh = SurfaceMesh(vertices: star.vertices.map { F3($0[0], $0[1], $0[2]) }, normals: [],
@@ -57,10 +56,10 @@ final class NewtonMeshContactTests: XCTestCase {
         }
     }
 
-    /// `MeshSDF(mesh:newtonMaxResolution:margin:)` lays out Newton's texture-SDF grid: the domain is the
+    /// `MeshSDF(mesh:maxResolution:margin:)` fits the grid to the bounds: the domain is the
     /// bounds grown by the margin, `dims = ceil(extent / (longest / maxResolution)) + 1` and every axis
     /// divides its extent into `dims - 1` cells, so samples lie on the domain faces.
-    func testNewtonGridLayout() throws {
+    func testBoundsGridLayout() throws {
         let size = F3(0.03, 0.017, 0.011), margin: Float = 0.004, maxResolution = 64
         let h = 0.5 * size
         let corners = (0..<8).map { i in F3(i & 1 == 0 ? -h.x : h.x, i & 2 == 0 ? -h.y : h.y, i & 4 == 0 ? -h.z : h.z) }
@@ -68,7 +67,7 @@ final class NewtonMeshContactTests: XCTestCase {
         let quads = [(0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)]
         let mesh = SurfaceMesh(vertices: corners, normals: [],
                                triangles: quads.flatMap { [($0.0, $0.1, $0.2), ($0.0, $0.2, $0.3)] })
-        let field = try MeshSDF(mesh: mesh, newtonMaxResolution: maxResolution, margin: margin)
+        let field = try MeshSDF(mesh: mesh, maxResolution: maxResolution, margin: margin)
         let extent = SIMD3<Double>(size) + 2 * Double(margin)
         let target = extent.max() / Double(maxResolution)
         let dims = SIMD3<Int>(Int((extent.x / target).rounded(.up)) + 1, Int((extent.y / target).rounded(.up)) + 1,

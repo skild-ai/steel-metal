@@ -17,7 +17,7 @@ public final class MeshSDF: Sendable, Equatable {
     public let center: F3
     public let size: F3
     public let origin: F3
-    /// The largest cell side; `cellSize` holds every axis (Newton's texture layout has per-axis cells).
+    /// The largest cell side; `cellSize` holds every axis (the bounds layout has per-axis cells).
     public let voxelSize: Float
     public let cellSize: F3
     public let dimensions: SIMD3<Int>
@@ -29,8 +29,8 @@ public final class MeshSDF: Sendable, Equatable {
     public let triangles: [SIMD3<UInt32>]
     package let spatialTriangleOrder: [UInt32]
     public let topology: TriangleMeshDistanceField.Topology
-    /// Mesh-mesh contact edges in the centred frame, as Newton selects them from the source mesh
-    /// (`NewtonCollisionEdges`), in Newton's order. `owned` marks the endpoints this edge owns
+    /// Mesh-mesh contact edges in the centred frame, selected on the source mesh
+    /// (`MeshContactEdges`). `owned` marks the endpoints this edge owns
     /// (bit 0 `v0`, bit 1 `v1`): the first edge to reach a vertex owns it.
     public let contactEdges: [ContactEdge]
 
@@ -49,20 +49,19 @@ public final class MeshSDF: Sendable, Equatable {
         try self.init(mesh: mesh, layout: .centred(resolution: resolution, padding: padding))
     }
 
-    /// Newton's texture-SDF grid (`sdf_texture.py`, `_create_texture_sdf_from_source`): the domain is
-    /// the mesh bounds grown by `margin`, the target cell is the longest domain side over
+    /// A grid fitted to the bounds: the domain is the mesh bounds grown by `margin`, the target cell is the longest domain side over
     /// `maxResolution`, `dims = ceil(extent / cell) + 1` and each axis divides its extent into
-    /// `dims - 1` cells, so samples sit on the domain faces where Newton samples.
-    public convenience init(mesh: SurfaceMesh, newtonMaxResolution maxResolution: Int, margin: Float) throws {
+    /// `dims - 1` cells, so samples sit on the domain faces.
+    public convenience init(mesh: SurfaceMesh, maxResolution: Int, margin: Float) throws {
         guard maxResolution > 0, maxResolution < 1 << 16, margin.isFinite, margin >= 0 else {
             throw CookingError.invalidSettings
         }
-        try self.init(mesh: mesh, layout: .newton(maxResolution: maxResolution, margin: margin))
+        try self.init(mesh: mesh, layout: .bounds(maxResolution: maxResolution, margin: margin))
     }
 
     enum Layout {
         case centred(resolution: Int, padding: Float)
-        case newton(maxResolution: Int, margin: Float)
+        case bounds(maxResolution: Int, margin: Float)
     }
 
     private init(mesh: SurfaceMesh, layout: Layout) throws {
@@ -122,8 +121,8 @@ public final class MeshSDF: Sendable, Equatable {
                 Int(ceilf(2 * half.z / voxel)) + 1)
             origin = -0.5 * voxel * F3(Float(dims.x - 1), Float(dims.y - 1), Float(dims.z - 1))
             cell = F3(repeating: voxel)
-        case let .newton(maxResolution, margin):
-            // Newton bounds every source vertex, in double precision.
+        case let .bounds(maxResolution, margin):
+            // Bounds of every source vertex, in double precision.
             var low = SIMD3<Double>(mesh.vertices[0]), high = low
             for v in mesh.vertices {
                 low = simd_min(low, SIMD3<Double>(v))
@@ -172,10 +171,10 @@ public final class MeshSDF: Sendable, Equatable {
         self.triangles = field.triangles.map { SIMD3<UInt32>(truncatingIfNeeded: $0) }
         self.spatialTriangleOrder = queries.spatialTriangleOrder
         self.topology = field.topology
-        // Newton selects the edges on the mesh it was given, before welding and degenerate removal.
+        // Edges are selected on the mesh as given, before welding and degenerate removal.
         let sourceVertices = mesh.vertices.map { SIMD3<Double>($0) }
         let sourceTriangles = mesh.triangles.map { SIMD3<UInt32>(UInt32($0.0), UInt32($0.1), UInt32($0.2)) }
-        let (edges, canonical) = NewtonCollisionEdges.edges(vertices: sourceVertices, triangles: sourceTriangles)
+        let (edges, canonical) = MeshContactEdges.edges(vertices: sourceVertices, triangles: sourceTriangles)
         var owner = Set<Int>()
         self.contactEdges = edges.map { e in
             let ownsFirst = owner.insert(canonical[Int(e.x)]).inserted

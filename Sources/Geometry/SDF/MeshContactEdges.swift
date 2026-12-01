@@ -4,18 +4,15 @@
 import Foundation
 import simd
 
-/// Newton's mesh-mesh contact edges (`Mesh._build_collision_edges` with its `build_sdf` defaults:
-/// a 0.1 degree dihedral filter and the fully concave edge filter, no box absorption), computed on
-/// the same triangles in the same order so the edge list, each edge's orientation and the endpoint
-/// owners agree with Newton's.
-///
-/// Port of `newton/_src/geometry/types.py` (`_canonical_vertex_ids`, `_build_edge_slot_topology`,
-/// `_filter_edges_by_dihedral_angle`) and `edge_concave_filter.py` (`filter_fully_concave_edges`).
-package enum NewtonCollisionEdges {
+/// The mesh-mesh contact edges of a triangle mesh: every edge except interior edges whose faces meet
+/// below a dihedral threshold (0.1 degree) and concave edges whose two endpoints are fully concave.
+/// Vertices closer than 0.1 um share one canonical id. Edges keep the order and orientation of their
+/// first triangle slot, so the first edge to reach a vertex can own it.
+package enum MeshContactEdges {
     package static let defaultLowerAngle = 0.1 * Double.pi / 180
     private static let minval = 1.0e-15
 
-    /// Edges as vertex index pairs into `vertices`, in Newton's first-slot order, with the
+    /// Edges as vertex index pairs into `vertices`, in first-slot order, with the
     /// canonical (geometric) vertex id of every vertex.
     package static func edges(
         vertices: [SIMD3<Double>], triangles: [SIMD3<UInt32>],
@@ -49,7 +46,7 @@ package enum NewtonCollisionEdges {
         let vertices: [SIMD3<Double>]
         let triangles: [SIMD3<UInt32>]
         let canonical: [Int]
-        /// One slot per (triangle, edge) in Newton's order (0,1), (1,2), (0,2): the oriented source edge.
+        /// One slot per (triangle, edge) in the order (0,1), (1,2), (0,2): the oriented source edge.
         let slotEdges: [SIMD2<UInt32>]
         /// Slots of every canonical edge in ascending slot order.
         let groups: [Int64: [Int]]
@@ -69,7 +66,7 @@ package enum NewtonCollisionEdges {
                 for (k, pair) in [(0, 1), (1, 2), (0, 2)].enumerated() {
                     let a = tri[pair.0], b = tri[pair.1]
                     slots.append(SIMD2(a, b))
-                    groups[NewtonCollisionEdges.key(canonical[Int(a)], canonical[Int(b)]), default: []].append(3 * t + k)
+                    groups[MeshContactEdges.key(canonical[Int(a)], canonical[Int(b)]), default: []].append(3 * t + k)
                 }
                 let v0 = vertices[Int(tri.x)], v1 = vertices[Int(tri.y)], v2 = vertices[Int(tri.z)]
                 let n = simd_cross(v1 - v0, v2 - v0)
@@ -82,7 +79,7 @@ package enum NewtonCollisionEdges {
             faceNorms = norms
         }
 
-        /// `_filter_edges_by_dihedral_angle`: the first slot of every boundary or non-manifold edge, and
+        /// the first slot of every boundary or non-manifold edge, and
         /// of a two-triangle edge unless both faces are valid and meet below the threshold.
         func dihedralFilter(lowerAngle: Double) -> [SIMD2<UInt32>] {
             let cosThreshold = cos(lowerAngle)
@@ -104,9 +101,9 @@ package enum NewtonCollisionEdges {
             return keep.sorted().map { slotEdges[$0] }
         }
 
-        /// `filter_fully_concave_edges`.
+        /// Drops concave manifold edges whose endpoints are both fully concave.
         func concaveFilter(_ edges: [SIMD2<UInt32>]) -> [SIMD2<UInt32>] {
-            let minval = NewtonCollisionEdges.minval
+            let minval = MeshContactEdges.minval
             var lower = vertices[0], upper = vertices[0]
             for v in vertices {
                 lower = simd_min(lower, v)
@@ -126,11 +123,11 @@ package enum NewtonCollisionEdges {
             let orientation = signedVolume > 0 ? 1.0 : -1.0
             let planeTolerance = 1.0e-7 * diagonal
 
-            // Positions by canonical id: the last vertex written wins, as in NumPy fancy assignment.
+            // Positions by canonical id: the last vertex written wins.
             let canonicalCount = (canonical.max() ?? -1) + 1
             var position = [SIMD3<Double>](repeating: .zero, count: canonicalCount)
             for (i, c) in canonical.enumerated() { position[c] = vertices[i] }
-            func count(_ a: Int, _ b: Int) -> Int { groups[NewtonCollisionEdges.key(a, b)]?.count ?? 0 }
+            func count(_ a: Int, _ b: Int) -> Int { groups[MeshContactEdges.key(a, b)]?.count ?? 0 }
 
             struct Corner {
                 var previous: Int, next: Int
@@ -213,7 +210,7 @@ package enum NewtonCollisionEdges {
             return edges.filter { e in
                 let a = canonical[Int(e.x)], b = canonical[Int(e.y)]
                 return !(fullyConcave.contains(a) && fullyConcave.contains(b)
-                         && concave.contains(NewtonCollisionEdges.key(a, b)))
+                         && concave.contains(MeshContactEdges.key(a, b)))
             }
         }
     }

@@ -25,7 +25,7 @@ struct MeshSDFCollider {
     uint2 edgeRange;         // feature edges, two records each
     uint2 triangleTree;      // triangle hierarchy [start, end)
     uint2 reserved;
-    float4 cell;             // per-axis cell size (Newton's texture layout), w the largest
+    float4 cell;             // per-axis cell size, w the largest
 };
 
 struct MeshSDFPair {
@@ -231,11 +231,9 @@ struct MeshReduction {
         offerSlot(meshNormalBins * (meshSpatialDirections + 1u) + voxel, -gap, id);
     }
 
-    // A mesh-mesh edge candidate, reduced as Newton's
-    // _export_and_reduce_contact_centered_two_spatial_depths: every candidate within the gap competes
-    // for the spatial slots, an inner one (closer than about a voxel) outranking any outer one; only
-    // inner candidates take the deepest slot of their normal bin and a voxel slot, the voxel cell taken
-    // in the frame of the mesh that owns the edge.
+    // A mesh-mesh edge candidate. Every candidate within the gap competes for the spatial slots, an
+    // inner one (closer than about a voxel) outranking any outer one; only inner candidates take the
+    // deepest slot of their normal bin and a voxel slot, the cell taken in the edge owner's frame.
     void offerTiered(float3 point, float3 normal, float gap, uint id, bool inner, NPCShape owner) const {
         uint bin = 0;
         float best = -FLT_MAX;
@@ -595,14 +593,14 @@ struct MeshPairQuery {
         const float3 edge = v1 - v0;
         const float length2 = length_squared(edge);
         const float inverseLength = length2 > 0.f ? rsqrt(length2) : 1.e12f;
-        // Newton's search precision: the margins, at most the queried field's voxel radius.
+        // Search precision: the margins, at most the queried field's voxel radius.
         const float floor = .5f * min(precision, .5f * length(field(targetSide).cell.xyz)) * inverseLength;
         float a = 0.f, b = 1.f, x = .5f, w = .5f, v = .5f;
         float fx = midpoint, fw = midpoint, fv = midpoint;
         float d = 0.f, e = 0.f;
         float3 unused;
-        // Newton's texture path (do_edge_sdf_collision_func): sample a symmetric golden pair first,
-        // use the three values to tighten the bracket, then spend three Brent queries.
+        // Sample a symmetric golden pair first, use the three values to tighten the bracket, then
+        // spend three Brent queries.
         if (floor < .25f) {
             const float left = .5f - .5f * golden, right = .5f + .5f * golden;
             const float fl = distance_on(targetSide, v0 + edge * left, unused);
@@ -736,8 +734,8 @@ struct MeshPairQuery {
         uint endpoint;
         float3 local;
         const float gap = edge_search(v0, v1, midpoint, targetSide, local, endpoint);
-        // Newton's mesh_sdf_contact_passes_inner_cull_consistency: a penetration the gap-widened
-        // search found must also pass the inner edge cull of a 1-Lipschitz distance field.
+        // A penetration the gap-widened search found must also pass the inner edge cull of a
+        // 1-Lipschitz distance field.
         if (gap < precision) {
             const float cull = halfLength + precision;
             const MeshSDFCollider f = field(targetSide);
@@ -745,7 +743,7 @@ struct MeshPairQuery {
             const float3 center = .5f * (v0 + v1);
             if (length_squared(center - clamp(center, lower, upper)) > cull * cull || midpoint > cull) return 0u;
         }
-        // Newton's endpoint ownership: an interior winner, an edge that owns no corner, or an owned corner.
+        // Endpoint ownership: an interior winner, an edge that owns no corner, or an owned corner.
         if (!(endpoint == 0u || owned == 0u || (owned & endpoint) != 0u)) return 0u;
         if (!(gap <= reach)) return 0u;
         distance_on(targetSide, local, direction);
@@ -758,7 +756,7 @@ struct MeshPairQuery {
         const uint mask = edge_candidates(side, index, a, b, n);
         if (!mask) return;
         const uint part = mask == 1u ? 0u : (mask == 2u ? 1u : 2u);
-        // Newton's inner spatial depth: the margins plus the queried field's voxel radius, at most the gap.
+        // Inner spatial depth: the margins plus the queried field's voxel radius, at most the gap.
         const float radius = .5f * length(field(1u - side).cell.xyz);
         const float inner = precision + min(radius, max(reach - precision, 0.f));
         const NPCShape owner = side ? pair.b : pair.a;

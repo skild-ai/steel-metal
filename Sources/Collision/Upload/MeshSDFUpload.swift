@@ -140,8 +140,8 @@ package struct MeshSDFUpload: Sendable {
         return SIMD2(UInt32(start), UInt32(data.count))
     }
 
-    /// The mesh-mesh contact edges, cooked with the field as Newton selects them
-    /// (`MeshSDF.contactEdges`), in Newton's edge order and with its endpoint owners.
+    /// The mesh-mesh contact edges cooked with the field (`MeshSDF.contactEdges`), with their
+    /// endpoint owners.
     package static func featureEdges(of field: MeshSDF) -> [MeshFeatureEdge] {
         field.contactEdges.map { MeshFeatureEdge(v0: $0.v0, v1: $0.v1, owned: $0.owned) }
     }
