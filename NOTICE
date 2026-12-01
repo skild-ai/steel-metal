@@ -21,8 +21,8 @@ Test fixtures:
 Five scene folders in Tests/SteelSceneIOTests/Fixtures (d6, kinematic,
 linkages, load_friction, ragdoll) come from steel-webgpu
 (https://github.com/skild-ai/steel-webgpu, Apache-2.0); the LICENSE.md next to
-them carries its notice. The other test fixtures were written or generated for
-this project.
+them carries its notice. The other test fixtures were written, generated or
+captured for this project or for avbd-metal.
 
 Trademarks:
 Skild, Skild AI and the Skild logo are trademarks of Skild AI and are not
