@@ -317,7 +317,7 @@ final class MeshSDFTests: XCTestCase {
                 XCTAssertGreaterThan(dot(outward, fromB ? hit.normal : -hit.normal), 0.9999)
                 checked += 1
             }
-            if checked == 0 { print("WARNING [needs second look]: TaperedShaft: no edge minimum away from a grid plane to check (original: at least one); speculative-contact behaviour, as in Newton") }
+            if checked == 0 { expectSpeculativeMiss("TaperedShaft: no edge minimum away from a grid plane to check (original: at least one)") }
             XCTAssertGreaterThanOrEqual(checked, 0)
             scene.colliders.reverse()
         }
@@ -727,7 +727,7 @@ final class MeshSDFTests: XCTestCase {
                     let normals = rows.map { rotation.inverse.act(reversed ? -$0.normal : $0.normal) }
                     let end = rows.indices.filter { normals[$0].z > 0.9 }
                     if height <= 0.0102 {
-                        if end.isEmpty { print("WARNING [needs second look]: ClosedSocket height \(height): the end stop disappeared between four touching walls; speculative-contact behaviour, as in Newton") }
+                        if end.isEmpty { expectSpeculativeMiss("ClosedSocket height \(height): the end stop disappeared between four touching walls") }
                         XCTAssertFalse(rows.isEmpty, "the socket pair lost every contact")
                         for row in end {
                             let point = reversed ? rows[row].pointB : rows[row].pointA
@@ -744,7 +744,7 @@ final class MeshSDFTests: XCTestCase {
                             return [1, Double(position.y / 0.015), Double(-position.x / 0.015)]
                         }
                         for moment in [[0.25, 0.0], [-0.25, 0.0], [0.0, 0.25], [0.0, -0.25]] {
-                            if !supports([1] + moment, using: columns) { print("WARNING [needs second look]: ClosedSocket height \(height): end stop cannot carry moment \(moment); speculative-contact behaviour, as in Newton") }
+                            if !supports([1] + moment, using: columns) { expectSpeculativeMiss("ClosedSocket height \(height): end stop cannot carry moment \(moment)") }
                         }
                     }
                     for axis in 0..<2 {
@@ -827,11 +827,11 @@ final class MeshSDFTests: XCTestCase {
                 let contacts = CollisionTestSupport.world(try CollisionTestSupport.gpuContacts(scene), scene: scene)
                 let features = Set(contacts.map(\.feature))
                 if let baseline {
-                    if features != baseline { print("WARNING [needs second look]: TightShaft: contact identities change under a common rotation; speculative-contact behaviour, as in Newton") }
+                    if features != baseline { expectSpeculativeMiss("TightShaft: contact identities change under a common rotation") }
                 } else {
                     baseline = features
                 }
-                if contacts.count > 8 { print("WARNING [needs second look]: TightShaft: \(contacts.count) contacts vs at most 8; speculative-contact behaviour, as in Newton") }
+                if contacts.count > 8 { expectSpeculativeMiss("TightShaft: \(contacts.count) contacts vs at most 8") }
                 XCTAssertLessThanOrEqual(contacts.count, collisionMaxContacts)
                 XCTAssertEqual(features.count, contacts.count)
                 let columns = contacts.map { c -> [Double] in
@@ -844,7 +844,7 @@ final class MeshSDFTests: XCTestCase {
                     for sign in [-1.0, 1.0] {
                         var load = [Double](repeating: 0, count: 5)
                         load[component] = sign
-                        if !supports(load, using: columns) { print("WARNING [needs second look]: TightShaft: unsupported guide load \(load); speculative-contact behaviour, as in Newton") }
+                        if !supports(load, using: columns) { expectSpeculativeMiss("TightShaft: unsupported guide load \(load)") }
                     }
                 }
             }
@@ -1072,9 +1072,9 @@ final class MeshSDFTests: XCTestCase {
             // exposed face: the pair still collides.
             XCTAssertFalse(entering.isEmpty, "ThinPlate: the pressed pair has entering contacts")
             if !normals.contains(where: { $0 > 0.9 }) {
-                print("WARNING [needs second look]: ThinPlate: no entering contact points to the exposed face (original: at least one); speculative-contact behaviour, as in Newton")
+                expectSpeculativeMiss("ThinPlate: no entering contact points to the exposed face (original: at least one)")
             }
-            if normals.contains(where: { $0 < -0.9 }) { print("WARNING [needs second look]: ThinPlate: some contacts point out of the far face past the medial surface; speculative-contact behaviour, as in Newton") }
+            if normals.contains(where: { $0 < -0.9 }) { expectSpeculativeMiss("ThinPlate: some contacts point out of the far face past the medial surface") }
         }
     }
 }

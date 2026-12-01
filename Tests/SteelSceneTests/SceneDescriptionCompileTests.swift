@@ -989,12 +989,24 @@ extension MeshSDF {
     }
 }
 
-/// Asserts a relaxed bound that speculative mesh contacts (as in Newton) meet, and prints a
-/// warning when the original, stricter bound is missed.
+/// Why a mesh fixture can miss the bound it was written for: its bound was set by the swept and
+/// flank-retention mesh contacts this code no longer has. Mesh contacts are speculative only, as
+/// in Newton (sdf_contact.py), so these cases are expected failures against the original bound.
+let speculativeMeshReason = "mesh contacts are speculative only, as in Newton; the original bound came from the removed swept and flank-retention contacts, and Newton finds the same deepest overlap for these poses (Tools comparison in PR #8)"
+
+/// Records an expected failure, with its measured value in the message, for a fixture that misses
+/// a bound speculative mesh contacts do not meet.
+func expectSpeculativeMiss(_ message: String, reason: String = speculativeMeshReason,
+                           file: StaticString = #filePath, line: UInt = #line) {
+    XCTExpectFailure(reason) { XCTFail(message, file: file, line: line) }
+}
+
+/// Asserts a relaxed bound that speculative mesh contacts meet. Missing the original, stricter
+/// bound is an expected failure that reports the measured value.
 func checkSpeculative(_ name: String, _ measured: Float, original: ClosedRange<Float>, relaxed: ClosedRange<Float>,
-                      file: StaticString = #filePath, line: UInt = #line) {
+                      reason: String = speculativeMeshReason, file: StaticString = #filePath, line: UInt = #line) {
     if !original.contains(measured) {
-        print("WARNING [needs second look]: \(name): \(measured) vs \(original); speculative-contact behaviour, as in Newton")
+        expectSpeculativeMiss("\(name): measured \(measured), original bound \(original)", reason: reason, file: file, line: line)
     }
     XCTAssertTrue(relaxed.contains(measured), "\(name): \(measured) outside \(relaxed)", file: file, line: line)
 }
