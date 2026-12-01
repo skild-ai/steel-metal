@@ -3,6 +3,7 @@
 
 import Dispatch
 import simd
+import Utils
 
 /// Cooked collision data shared by every instance of a triangle mesh. The grid
 /// and vertices use metres relative to the source mesh's AABB centre.

@@ -3,6 +3,7 @@
 
 import Foundation
 import simd
+import Utils
 
 /// Isosurface stuffing (Labelle and Shewchuk 2007): fill the region where a
 /// signed distance field is negative with a uniform tetrahedral mesh cut

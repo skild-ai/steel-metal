@@ -4,6 +4,7 @@
 import Darwin
 import Foundation
 import Metal
+import Utils
 
 private func meshContactLayoutDefines(capacity: Int) -> String {
     "#define MESH_MANIFOLD_CAPACITY \(capacity)\n"

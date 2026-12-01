@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
+import Utils
 
 /// Why a point set has no convex hull.
 public enum ConvexHullError: Error, Equatable, Sendable, CustomStringConvertible {

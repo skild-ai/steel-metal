@@ -4,6 +4,7 @@
 import Foundation
 import Metal
 import simd
+import Utils
 
 /// Cooks a `MeshSDF` distance grid on the GPU: one thread per voxel finds the nearest triangle
 /// through the cooking hierarchy (`TriangleMeshCookingQueries`) and signs it by the same rule as

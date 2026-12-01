@@ -2,16 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCore
+import Utils
 
 /// Deterministic convex-hull boundary reconstruction for the legacy inline
 /// point-cloud API. Cooked assets already carry canonical triangles; this
 /// utility prevents older vertex-only colliders from losing broad-face
 /// manifolds and collision-debug rendering.
-enum ConvexHullTopologyBuilder {
-    struct Failure: Error, Equatable, CustomStringConvertible {
-        var reason: String
-        var description: String { reason }
+package enum ConvexHullTopologyBuilder {
+    package struct Failure: Error, Equatable, CustomStringConvertible {
+        package var reason: String
+        package var description: String { reason }
     }
 
     private struct IndexedPoint {
@@ -90,11 +90,11 @@ enum ConvexHullTopologyBuilder {
     /// Double after accepting finite Float inputs; triangles retain indices
     /// into the original support array so collision support remains exactly
     /// the legacy point cloud, including harmless duplicate/interior samples.
-    static func triangulate(vertices: [F3]) throws -> [SIMD3<UInt32>] {
+    package static func triangulate(vertices: [F3]) throws -> [SIMD3<UInt32>] {
         guard vertices.count >= 4 else {
             throw Failure(reason: "requires at least four vertices")
         }
-        guard vertices.count <= SceneCollider.maximumRawHullVertices else {
+        guard vertices.count <= Int(UInt32.max) else {
             throw Failure(
                 reason: "has \(vertices.count) vertices; indices must fit UInt32")
         }

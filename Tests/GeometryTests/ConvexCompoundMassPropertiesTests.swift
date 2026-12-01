@@ -4,7 +4,8 @@
 import Foundation
 import simd
 import XCTest
-@testable import SteelCore
+@testable import Geometry
+import Utils
 
 final class ConvexCompoundMassPropertiesTests: XCTestCase {
     func testRightTetraIntegratesCompleteTensorAndPrincipalFrame() throws {

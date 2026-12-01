@@ -101,7 +101,7 @@ final class SteelContactProbeBatch {
             body[w] = Int32(w * n + feet[lane / 8])
             let sign: Float = lane.isMultiple(of: 2) ? -1 : 1
             if channel == 0 {
-                let shift = (sign * gap) * axes[lane / 8]
+                let shift: F3 = axes[lane / 8] * F3(repeating: sign * gap)
                 inputs[w].translation = SIMD4(shift.x, shift.y, shift.z, 0)
             } else {
                 inputs[w].velocity[channel - 1] = sign * speed

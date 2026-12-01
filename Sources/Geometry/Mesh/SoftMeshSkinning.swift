@@ -3,6 +3,7 @@
 
 import Foundation
 import simd
+import Utils
 
 public enum MeshUpAxis {
     case x, y, z

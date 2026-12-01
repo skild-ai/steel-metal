@@ -3,6 +3,7 @@
 
 import Foundation
 import simd
+import Utils
 
 extension SurfaceMesh {
     /// Rebuilds a triangle-corner normal field after welding repeated STL

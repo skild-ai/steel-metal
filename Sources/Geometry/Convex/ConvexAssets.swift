@@ -5,6 +5,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import simd
+import Utils
 
 public enum ConvexAssetLimits {
     public static let maximumEncodedBytes = 16 * 1024 * 1024
@@ -367,7 +368,7 @@ public struct ConvexHullAsset: Codable, Equatable, Sendable {
     /// derived metadata, but they are not part of the digest preimage. Two
     /// valid encodings of the same geometry may therefore differ slightly in
     /// those fields without constituting a SHA-256 collision.
-    func hasSameDigestGeometry(as other: ConvexHullAsset) -> Bool {
+    package func hasSameDigestGeometry(as other: ConvexHullAsset) -> Bool {
         guard vertices.count == other.vertices.count,
             triangles.count == other.triangles.count
         else {

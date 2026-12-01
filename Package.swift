@@ -9,6 +9,8 @@ let package = Package(
     name: "steel-metal",
     platforms: [.macOS(.v14), .iOS(.v17)],
     products: [
+        .library(name: "Utils", targets: ["Utils"]),
+        .library(name: "Geometry", targets: ["Geometry"]),
         .library(name: "SteelCore", targets: ["SteelCore"]),
         .library(name: "SteelMetal", targets: ["SteelMetal"]),
         .library(name: "SteelSceneIO", targets: ["SteelSceneIO"]),
@@ -25,7 +27,10 @@ let package = Package(
         .library(name: "SteelNewtonScene", targets: ["SteelNewtonScene"]),
     ],
     targets: [
-        .target(name: "SteelCore"),
+        .target(name: "Utils"),
+        .target(name: "Geometry", dependencies: ["Utils"]),
+        .testTarget(name: "GeometryTests", dependencies: ["Utils", "Geometry"]),
+        .target(name: "SteelCore", dependencies: ["Utils", "Geometry"]),
         .target(name: "SteelMetal", dependencies: ["SteelCore", "SteelCollision"], resources: [.copy("Shaders")]),
         // Reads the scene folders (scene.json + scene.bin) that Newton exports for steel-webgpu.
         .target(name: "SteelSceneIO"),
@@ -74,7 +79,7 @@ let package = Package(
             dependencies: ["SteelScene", "SteelCore", "SteelMetal", "SteelCollision"]),
         // Broad and narrow phase producing the solver's contact stream on the CPU and on Metal
         // (Documentation/Collision.md). Depends on SteelCore's contact ABI only, not on the solver.
-        .target(name: "SteelCollision", dependencies: ["SteelCore"], resources: [.copy("Shaders")]),
+        .target(name: "SteelCollision", dependencies: ["Utils", "Geometry", "SteelCore"], resources: [.copy("Shaders")]),
         .testTarget(
             name: "SteelCollisionTests", dependencies: ["SteelCore", "SteelCollision"],
             resources: [.copy("Fixtures")]),

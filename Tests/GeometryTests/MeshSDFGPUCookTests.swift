@@ -5,7 +5,8 @@ import Foundation
 import Metal
 import simd
 import XCTest
-@testable import SteelCore
+@testable import Geometry
+import Utils
 
 /// The GPU cook (MeshSDFGPUCook) against the CPU cook of the same grid.
 final class MeshSDFGPUCookTests: XCTestCase {

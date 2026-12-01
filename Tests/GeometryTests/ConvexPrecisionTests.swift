@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
-import SteelCore
+import Geometry
+import Utils
 import XCTest
 
 final class ConvexPrecisionTests: XCTestCase {

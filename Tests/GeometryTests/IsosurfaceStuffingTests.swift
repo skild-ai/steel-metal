@@ -3,7 +3,8 @@
 
 import XCTest
 import simd
-@testable import SteelCore
+@testable import Geometry
+import Utils
 
 final class IsosurfaceStuffingTests: XCTestCase {
     /// Boundary must be a closed 2-manifold: every boundary edge is used by
