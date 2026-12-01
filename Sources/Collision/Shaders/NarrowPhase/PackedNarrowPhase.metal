@@ -1,9 +1,15 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
 // SPDX-License-Identifier: Apache-2.0
+//
+// The generic convex path (MPR, GJK and the contact manifold) is an altered Metal implementation
+// inspired by Newton commits 37b75a212112cebc35bdbfb521357b8a2900d6be and
+// 8e2f385a3d17f27152479e77c5472d14f95ae09f. Newton's implementations derive from Jitter Physics 2
+// (MIT), with MPR based on XenoCollide (zlib). See THIRD_PARTY_NOTICES.md.
 
 // The narrow phase of every ordinary pair (planes, boxes, spheres, capsules, cylinders, cones,
 // ellipsoids, hulls), shared by every solver: the colored step (ColoredPackedScene in
-// SteelMetal/Shaders/Colored/NarrowPhase.metal) and the serial producer (SerialPairScene in
+// Solver/Shaders/Colored/NarrowPhase.metal) and the serial producer (SerialPairScene in
 // PairNarrowPhase.metal). It computes main's colored contacts exactly, and follows Newton's
 // collision pipeline, so contacts match Newton's.
 //
