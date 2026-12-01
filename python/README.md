@@ -12,7 +12,7 @@ a specific repository build even when a packaged library is present.
 
 ## Requirements
 
-Apple silicon, macOS 14 or later, Swift 6 (Xcode or the command-line tools), and
+Apple silicon, macOS 14 or later, Swift 5.10 or later (Xcode or the command-line tools), and
 [uv](https://docs.astral.sh/uv/) or any Python 3.10+.
 
 ## Build and test

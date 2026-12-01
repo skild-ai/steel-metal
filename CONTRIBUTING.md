@@ -6,9 +6,9 @@ implementation, its APIs and its documentation go here.
 
 ## Setup
 
-You need a Mac with Apple silicon, macOS 14 or later and Swift 6 (Xcode or the Command Line Tools).
-For the Python package, Python 3.10 or later; [python/README.md](python/README.md) sets up a virtual
-environment with NumPy, MLX and pytest.
+You need a Mac with Apple silicon, macOS 14 or later and Swift 5.10 or later (Xcode or the Command
+Line Tools). For the Python package, Python 3.10 or later; [python/README.md](python/README.md) sets
+up a virtual environment with NumPy, MLX and pytest.
 
 ```bash
 git clone https://github.com/skild-ai/steel-metal.git

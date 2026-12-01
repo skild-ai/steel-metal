@@ -37,7 +37,7 @@ commits, and there are no releases yet.
 
 - A Mac with Apple silicon.
 - macOS 14 or later. Some features need a newer macOS, as noted in their documentation.
-- Swift 6, from Xcode or the Command Line Tools.
+- Swift 5.10 or later, from Xcode or the Command Line Tools.
 - For the Python package: Python 3.10 or later, NumPy, and optionally MLX.
 
 ## Python
