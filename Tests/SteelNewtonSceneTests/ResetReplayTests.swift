@@ -4,7 +4,7 @@
 import Foundation
 import Scene
 import SteelNewtonScene
-import SteelMetal
+import Solver
 import SteelScene
 import SteelSceneIO
 import XCTest

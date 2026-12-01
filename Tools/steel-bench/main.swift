@@ -5,9 +5,8 @@ import Collision
 import Foundation
 import Metal
 import simd
-import SteelControl
+import Solver
 import Scene
-import SteelMetal
 import SteelNewtonScene
 import SteelScene
 import SteelSceneIO

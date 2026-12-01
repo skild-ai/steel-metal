@@ -4,7 +4,7 @@
 import simd
 import Collision
 import Scene
-import SteelMetal
+import Solver
 
 /// Compiles a `SceneDescription` into the Steel solver model, and into the inputs of SteelCollision's
 /// contact producer when the built-in narrow phase cannot represent the scene's collision geometry

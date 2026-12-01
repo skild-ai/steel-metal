@@ -5,7 +5,7 @@ import Metal
 import simd
 import Scene
 import SteelScene
-@testable import SteelMetal
+@testable import Solver
 import XCTest
 
 final class MeshSDFImpactTests: XCTestCase {

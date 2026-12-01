@@ -5,7 +5,7 @@ import Foundation
 import simd
 import Assets
 import Scene
-import SteelMetal
+import Solver
 import SteelScene
 import XCTest
 

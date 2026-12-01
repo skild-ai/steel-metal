@@ -4,7 +4,7 @@
 import CSteel
 import simd
 import Scene
-import SteelMetal
+import Solver
 import SteelScene
 
 extension SteelModelBuilder {

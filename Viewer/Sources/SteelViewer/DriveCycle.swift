@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
-import SteelControl
+import Solver
 import SteelSceneIO
 
 /// Samples joint targets every substep. Each track stores targets at the

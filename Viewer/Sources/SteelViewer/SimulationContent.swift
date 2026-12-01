@@ -3,9 +3,8 @@
 
 import Collision
 import Metal
-import SteelControl
+import Solver
 import Scene
-import SteelMetal
 import SteelViewerRender
 
 /// Everything a `SimulationSession` needs to simulate and draw one scene, loaded for one solve

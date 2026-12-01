@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelMetal
+import Solver
 
 extension SceneDescription {
     /// A rigid body. Mass properties are about the centre of mass, in the body frame.

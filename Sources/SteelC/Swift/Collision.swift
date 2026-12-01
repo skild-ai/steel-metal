@@ -8,7 +8,7 @@ import Foundation
 import Metal
 import Collision
 import Scene
-import SteelMetal
+import Solver
 
 /// Value snapshot used by both collision producers if the author later edits the builder.
 struct SteelCollisionGeometry {

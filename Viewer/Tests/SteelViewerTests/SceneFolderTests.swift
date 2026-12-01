@@ -5,7 +5,7 @@ import Foundation
 import Metal
 import MetalSimRenderer
 import Scene
-import SteelMetal
+import Solver
 @testable import SteelViewer
 import SteelNewtonScene
 @testable import SteelViewerRender

@@ -4,7 +4,7 @@
 import CSteel
 import Metal
 import simd
-import SteelMetal
+import Solver
 
 /// The array-based ABI stages host arrays in reusable shared Metal buffers.
 private final class BackwardTapeHandle {

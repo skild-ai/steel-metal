@@ -5,7 +5,7 @@ import CSteel
 import Metal
 import simd
 import Scene
-import SteelMetal
+import Solver
 import SteelScene
 
 /// Adapts the colored solver to the shared C buffer layout. The buffers always

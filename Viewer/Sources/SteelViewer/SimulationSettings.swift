@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Scene
-import SteelMetal
+import Solver
 
 /// The solver settings a running session can change: what the settings panel edits and
 /// `SimulationSession.apply(_:)` applies.

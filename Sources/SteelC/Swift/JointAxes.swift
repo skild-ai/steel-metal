@@ -3,7 +3,7 @@
 
 import CSteel
 import simd
-import SteelMetal
+import Solver
 import SteelScene
 
 extension steel_link_desc {

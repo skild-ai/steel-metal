@@ -3,9 +3,8 @@
 
 import Metal
 import simd
-import SteelControl
+import Solver
 import Scene
-import SteelMetal
 import SteelViewerRender
 
 /// A running simulation: content, the solver its settings ask for, the content's controller and a

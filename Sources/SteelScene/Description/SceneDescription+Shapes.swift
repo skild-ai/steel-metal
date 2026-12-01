@@ -3,7 +3,7 @@
 
 import simd
 import Scene
-import SteelMetal
+import Solver
 
 extension SceneDescription {
     /// Collision geometry, in the shape's own frame.

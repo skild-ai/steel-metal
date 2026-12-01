@@ -6,7 +6,7 @@ import Metal
 import simd
 import SteelNewtonScene
 import Scene
-import SteelMetal
+import Solver
 import SteelScene
 import SteelSceneIO
 import XCTest

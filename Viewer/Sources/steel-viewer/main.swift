@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
-import SteelMetal
+import Solver
 import SteelViewer
 
 // steel-viewer: open external scenes and scene galleries with rendering. See Documentation/Viewer.md.

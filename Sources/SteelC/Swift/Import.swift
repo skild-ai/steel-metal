@@ -11,7 +11,7 @@ import SteelSceneIO
 import SteelNewtonScene
 import Collision
 import Scene
-import SteelMetal
+import Solver
 import SteelScene
 
 /// A model read from a file: the description, the import report, and the one-world compilation

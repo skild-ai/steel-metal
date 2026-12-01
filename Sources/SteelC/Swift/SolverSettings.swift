@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import CSteel
-import SteelMetal
+import Solver
 import SteelScene
 
 extension steel_sim_desc {

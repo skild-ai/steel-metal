@@ -5,7 +5,7 @@
 // Swift objects passed as opaque pointers; no Swift type crosses the boundary.
 import CSteel
 import SteelScene
-import SteelMetal
+import Solver
 import Foundation
 import Metal
 import simd

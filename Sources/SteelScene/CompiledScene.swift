@@ -4,7 +4,7 @@
 import simd
 import Collision
 import Scene
-import SteelMetal
+import Solver
 
 /// A body's state in the description's conventions: the pose of the description's body frame (not
 /// Steel's principal frame) and the COM velocity, both in world coordinates.

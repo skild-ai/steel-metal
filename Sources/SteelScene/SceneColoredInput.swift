@@ -4,7 +4,7 @@
 import Foundation
 import simd
 import Scene
-import SteelMetal
+import Solver
 
 /// A scene description as the colored step's input (`ColoredSceneInput`): the same description
 /// the serial solvers compile to a model, laid out for the step that solves one world's contacts

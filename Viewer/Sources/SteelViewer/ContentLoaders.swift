@@ -3,7 +3,7 @@
 
 import Foundation
 import Assets
-import SteelMetal
+import Solver
 import SteelScene
 
 /// What a file loader gets from the command line.

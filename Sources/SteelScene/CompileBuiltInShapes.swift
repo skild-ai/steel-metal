@@ -3,7 +3,7 @@
 
 import simd
 import Scene
-import SteelMetal
+import Solver
 
 /// The scene's shapes on Steel's built-in narrow phase: one analytic shape per body at the body
 /// origin, static shapes at their poses, the z = 0 ground.

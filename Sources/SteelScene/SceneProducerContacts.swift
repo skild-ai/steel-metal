@@ -5,7 +5,7 @@ import Foundation
 import simd
 import Collision
 import Scene
-import SteelMetal
+import Solver
 
 /// The scene's collision shapes as SteelCollision colliders of one world (the template every
 /// world replicates), in collider order.

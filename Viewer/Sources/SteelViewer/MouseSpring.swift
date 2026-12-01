@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Scene
-import SteelMetal
+import Solver
 import SteelViewerRender
 
 /// Which bodies the mouse spring may pull (the scene format's `mouse_drag`).

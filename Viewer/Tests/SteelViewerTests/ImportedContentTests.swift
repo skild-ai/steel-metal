@@ -4,7 +4,7 @@
 import Foundation
 import simd
 import Assets
-import SteelControl
+import Solver
 import SteelScene
 import XCTest
 @testable import SteelViewer

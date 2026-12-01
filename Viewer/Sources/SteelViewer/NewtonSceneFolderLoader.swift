@@ -5,7 +5,7 @@ import Foundation
 import SteelNewtonScene
 import SteelScene
 import SteelSceneIO
-import SteelMetal
+import Solver
 
 /// `steel-viewer scene <folder>`: a Newton scene folder (`scene.json` + `scene.bin`) through the
 /// Newton adapter (`SteelNewtonScene`).

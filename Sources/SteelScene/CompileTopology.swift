@@ -3,7 +3,7 @@
 
 import simd
 import Scene
-import SteelMetal
+import Solver
 
 /// Trees and loop closures derived from the joints.
 struct SceneTopology {

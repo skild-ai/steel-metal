@@ -3,7 +3,7 @@
 
 import Foundation
 import simd
-import SteelMetal
+import Solver
 import SteelScene
 import SteelSceneIO
 

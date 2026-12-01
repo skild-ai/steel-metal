@@ -5,7 +5,7 @@ import simd
 import Metal
 import Collision
 import Scene
-@testable import SteelMetal
+@testable import Solver
 import SteelScene
 import XCTest
 
