@@ -20,7 +20,7 @@ standalone; later files use what earlier files declare.
 | `BroadPhaseHierarchy.metal` | Expansion of compound-body proxy pairs into collider pairs (body-local sphere BVH) | `bp_count_hierarchy_pairs`, `bp_emit_hierarchy_pairs`, `bp_finalize_hierarchy_pairs` |
 | `SupportMapping.metal` | Support functions of every convex kind; MPR (with enlargement) and GJK | none (pair library, and the colored step's curved pairs) |
 | `ManifoldWriter.metal` | A pair's context, its contact margin, and its `ContactManifold` | none |
-| `MeshContacts.metal` | Mesh pairs after Newton: mesh vertices on a plane, feature-edge deepest points in the other mesh's field, the triangle midphase, each triangle against a convex shape through the shared narrow phase (one lane per triangle, `SOLO`), Newton's contact-reduction slots | Shared narrow-phase functions |
+| `MeshContacts.metal` | Mesh pairs after Newton: mesh vertices on a plane, feature-edge deepest points in the other mesh's field, the triangle midphase, each facing triangle against a convex shape as Newton does (portal refinement or GJK, then the manifold builder, one lane per triangle: `SOLO`), the pair's candidate blocks split over a threadgroup's SIMD groups, Newton's contact-reduction slots | Shared narrow-phase functions |
 | `NarrowPhase.metal` | Mesh SDF pairs on the serial buffers | `np_collide_mesh_sdf` |
 | `ContactExport.metal` | Manifolds to the SteelCore contact ABI, batch header, per-world demand | `rigid_contact_export`, `rigid_contact_export_header` |
 | `PackedNarrowPhaseSupport.metal` | The colored step's quaternion helpers and hash, and the serial hull tables (`SerialHullTables`), for the serial libraries | none |

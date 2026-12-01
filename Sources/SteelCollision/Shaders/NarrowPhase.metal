@@ -30,7 +30,8 @@ inline void npCollidePass(device const float4* posLin,
                           device const MeshSDFCollider* fields = nullptr,
                           device const float* distances = nullptr,
                           device const float4* samples = nullptr,
-                          uint lane = 0u, uint width = 1u, threadgroup atomic_uint* edgeBins = nullptr,
+                          uint lane = 0u, uint width = 1u, uint group = 0u, uint groups = 1u,
+                          threadgroup atomic_uint* edgeBins = nullptr, threadgroup uint* winners = nullptr,
                           threadgroup MeshContactRow* meshRows = nullptr,
                           device ManifoldOverflowRow* overflow = nullptr) {
     uint numPairs = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
@@ -57,9 +58,9 @@ inline void npCollidePass(device const float4* posLin,
                                 NPCShape{p.ib, p.stB, p.centerB, p.qB, p.shapeB},
                                 hulls.query_collider(p.ia), hulls.query_collider(p.ib)};
         const MeshQueryData data{fields, distances, samples, hulls.query_ranges(), hulls.query_vertices()};
-        meshPairContacts(query, margins.params.collisionMargin, margins.margins, data, hulls, lane, width, mesh,
-                         edgeBins);
-        if (lane != 0u) return;
+        meshPairContacts(query, margins.params.collisionMargin, margins.margins, data, hulls, lane, width, group, groups,
+                         mesh, edgeBins, winners);
+        if (lane != 0u || group != 0u) return;
     }
 #endif
 #if NP_ENABLE_MESH_SDF
@@ -92,16 +93,19 @@ kernel void np_collide_mesh_sdf(
         device const float* distances [[buffer(25)]],
         device const float4* samples [[buffer(26)]],
         device ManifoldOverflowRow* overflow [[buffer(27)]],
-        uint gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
-        uint width [[threads_per_simdgroup]], uint simdGroup [[simdgroup_index_in_threadgroup]]) {
-    // The 64-thread dispatch owns two independent 32-lane pair queries.
-    threadgroup atomic_uint edgeBins[2][meshReductionSlots];
-    threadgroup MeshContactRow meshRows[2][MESH_MANIFOLD_CAPACITY];
+        uint pairIndex [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+        uint width [[threads_per_simdgroup]], uint simdGroup [[simdgroup_index_in_threadgroup]],
+        uint simdGroups [[simdgroups_per_threadgroup]]) {
+    // One threadgroup per pair; its SIMD groups split the pair's candidates (MeshContacts.metal).
+    threadgroup atomic_uint edgeBins[meshMaxSimdGroups * meshReductionSlots];
+    threadgroup uint winners[3u * meshReductionSlots];
+    threadgroup MeshContactRow meshRows[MESH_MANIFOLD_CAPACITY];
     npCollidePass<true>(posLin, posAng, velLin, velAng, pairs, counters, manifolds, P, colliderOwner,
                         shapeType, shape, colliderLocalPosition, colliderLocalRotation, colliderFriction,
                         SerialHullTables{records, colliderHulls, hulls, hullBounds, hullEdges, vertices, planes, faces,
                                          faceVertices, edges},
                         manifoldOfPair, manifoldCapacity,
-                        gid / width, fields, distances, samples, lane, width, edgeBins[simdGroup], meshRows[simdGroup], overflow);
+                        pairIndex, fields, distances, samples, lane, width, simdGroup, min(simdGroups, meshMaxSimdGroups),
+                        edgeBins, winners, meshRows, overflow);
 }
 #endif

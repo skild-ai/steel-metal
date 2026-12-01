@@ -326,14 +326,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         }
         for iterations in [8, 128] {
             let mesh = try press(mesh: true, iterations: iterations), boxes = try press(mesh: false, iterations: iterations)
-            if iterations == 8 {
-                // Newton's per-triangle mesh contacts converge more slowly at eight iterations; the
-                // converged solve below holds the floor as before.
-                checkSpeculative("InclinedLink mesh floor / box floor, 8 iterations", mesh.floor / boxes.floor,
-                                 original: 0...1.25, relaxed: 0...1.4)
-            } else {
-                XCTAssertGreaterThanOrEqual(mesh.floor, 1.25 * boxes.floor - 0.000005, "\(iterations) iterations")
-            }
+            XCTAssertGreaterThanOrEqual(mesh.floor, 1.25 * boxes.floor - 0.000005, "\(iterations) iterations")
             XCTAssertLessThan(mesh.overlap, 0.0015, "\(iterations) iterations")
             if iterations == 128 { XCTAssertGreaterThanOrEqual(mesh.floor, -0.0001) }
         }

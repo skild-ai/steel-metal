@@ -33,7 +33,8 @@ struct ColoredContactDetection {
             (
                 .narrowPhase, narrowInputs, nil, size(32)
             ),
-            (.meshSDFContacts, narrowInputs, nil, size(32)),
+            // One threadgroup of eight SIMD groups per mesh pair.
+            (.meshSDFContacts, narrowInputs, nil, size(256)),
             (.buildManifolds, narrowInputs, nil, size(64)),
         ]
     }

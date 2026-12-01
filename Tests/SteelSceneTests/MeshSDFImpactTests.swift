@@ -368,10 +368,7 @@ final class MeshSDFImpactTests: XCTestCase {
         }
         let field = try MeshSDF(mesh: .init(vertices: vertices, normals: [], triangles: faces), resolution: 96)
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        // The mesh block also runs converged: its per-triangle contacts (Newton's) need more than
-        // eight iterations to hold as the box does.
-        for (part, iterations) in [(SceneDescription.Geometry.box(halfExtents: half), 8), (.meshSDF(field), 8),
-                                   (.meshSDF(field), 64)] {
+        for (part, iterations) in [(SceneDescription.Geometry.box(halfExtents: half), 8), (.meshSDF(field), 8)] {
             var scene = SceneDescription(name: "Opposed sliding jaws")
             scene.bodies = [.init(name: "base", mass: 2, principalInertia: .init(repeating: 0.1))]
             scene.joints = [.init(name: "base", kind: .fixed, parent: nil, child: 0, parentFrame: .translation(0, 0, 0.2))]
@@ -413,12 +410,7 @@ final class MeshSDFImpactTests: XCTestCase {
                     for (a, b) in zip(points, baseline) { maxSlip = max(maxSlip, simd_distance(a, b)) }
                 }
             }
-            if case .meshSDF = part, iterations == 8 {
-                checkSpeculative("OpposedJaws mesh corner excursion, 8 iterations", maxSlip, original: 0...0.0001,
-                                 relaxed: 0...0.002)
-            } else {
-                XCTAssertLessThan(maxSlip, 0.0001, "\(part.name) corner excursion under a constant load, \(iterations) iterations")
-            }
+            XCTAssertLessThan(maxSlip, 0.0001, "\(part.name) corner excursion under a constant load, \(iterations) iterations")
         }
     }
 

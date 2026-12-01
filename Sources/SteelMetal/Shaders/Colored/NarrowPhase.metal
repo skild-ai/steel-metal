@@ -218,8 +218,12 @@ kernel void narrow_phase(device const float4* scene_f [[buffer(0)]],
                          device float4* raw [[buffer(6)]],
                          constant StepParams& params [[buffer(15)]],
                          uint3 group [[threadgroup_position_in_grid]],
-                         uint lane [[thread_index_in_threadgroup]],
+                         uint3 thread_in_group [[thread_position_in_threadgroup]],
+                         uint3 group_size [[threads_per_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]],
                          uint width [[threads_per_simdgroup]],
+                         uint simd_group [[simdgroup_index_in_threadgroup]],
+                         uint simd_groups [[simdgroups_per_threadgroup]],
                          device const MeshSDFCollider* fields [[buffer(21)]],
                          device const float* distances [[buffer(22)]],
                          device const float4* samples [[buffer(23)]],
@@ -234,7 +238,9 @@ kernel void narrow_phase(device const float4* scene_f [[buffer(0)]],
         batch_plane(raw, planeStrides[6], group.z)
     };
     const uint pairCount = min(load(&adapter.counters[0]), uint(MAXP));
-    threadgroup atomic_uint bins[meshReductionSlots];
+    // One threadgroup per pair; its SIMD groups split the pair's candidates (MeshContacts.metal).
+    threadgroup atomic_uint bins[meshMaxSimdGroups * meshReductionSlots];
+    threadgroup uint winners[3u * meshReductionSlots];
     threadgroup MeshContactRow rows[MESH_MANIFOLD_CAPACITY];
     const MeshQueryData data = adapter.query_data(fields, distances, samples);
     for (uint pair = group.x; pair < pairCount; pair += params.narrow_groups) {
@@ -246,14 +252,15 @@ kernel void narrow_phase(device const float4* scene_f [[buffer(0)]],
         const MeshSDFPair query{adapter.shape_at(sa), adapter.shape_at(sb), adapter.hull_index(sa), adapter.hull_index(sb)};
         MeshContactOutput found{rows, 0u, float3(0)};
         const float margin = adapter.surface_margin(sa, sb);
-        meshPairContacts(query, adapter.candidate_threshold(sa, sb), margin, data, adapter, lane, width, found, bins);
+        meshPairContacts(query, adapter.candidate_threshold(sa, sb), margin, data, adapter, lane, width, simd_group,
+                         min(simd_groups, meshMaxSimdGroups), found, bins, winners);
         const uint seed = hash(sa * 7919u + sb * 104729u);
-        for (uint i = lane; i < found.count; i += width) {
+        for (uint i = thread_in_group.x; i < found.count; i += group_size.x) {
             const MeshContactRow row = rows[i];
             const float3 a = row.pointA, b = row.pointB, normal = row.normal;
             adapter.emit(sa, sb, .5f * (a + b), normal, dot(normal, b - a), hash(seed ^ row.feature));
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 #else

@@ -1603,6 +1603,68 @@ struct PackedNarrowPhase {
         return FaceQuery{r.x, uint(r.y)};
     }
 
+#if HAS_CURVED
+    // Newton's convex pair (collision_convex.py, solve_convex_multi_contact): portal refinement
+    // for an overlap, GJK for a gap, then the manifold of the witnesses. A in its own frame, B at
+    // (rBA, tBA); `a` and `b` are the shapes as the support maps read them. `reach` bounds the
+    // witnesses' distance: the threshold, plus the radii a Minkowski core leaves out.
+    void support_mapped_pair(uint sa, uint sb, Geometry a, Geometry b, float3 pa, float4 qa, float4 rBA, float3 tBA,
+                             float threshold, float reach) {
+        NPCShape shapeA = scene.query_shape(sa, a, float3(0), float4(0, 0, 0, 1)),
+                 shapeB = scene.query_shape(sb, b, tBA, rBA);
+        device const uint2* ranges = scene.query_ranges();
+        device const float4* vertices = scene.query_vertices();
+        NPCResult w;
+        const bool analytic = (shapeA.kind == SHAPE_SPHERE || shapeB.kind == SHAPE_SPHERE)
+            && npcRoundCylinderWitness(shapeA, shapeB, ranges, vertices, w);
+        if (!analytic) w = npcMPR(shapeA, shapeB, ranges, vertices);
+        if (!analytic && !npcCorrectedMPRIsConsistent(w)) {
+            w = npcGJKWithIterationLimit(shapeA, shapeB, reach, ranges, vertices, 64);
+            if (!w.valid || w.overlap) {
+                w = npcMPR(shapeB, shapeA, ranges, vertices);
+                if (npcCorrectedMPRIsConsistent(w)) {
+                    float3 tmp = w.pointA; w.pointA = w.pointB; w.pointB = tmp; w.normalAB = -w.normalAB;
+                } else {
+                    w = npcMPRWithEnlarge(shapeA, shapeB, ranges, vertices, max(0.001f, min(0.05f, reach)));
+                    // No certified witness: the scene reports it, or answers as Newton would.
+                    if (!npcCorrectedMPRIsConsistent(w) &&
+                        !npcRoundCylinderWitness(shapeA, shapeB, ranges, vertices, w) &&
+                        !scene.query_failed(shapeA, shapeB, ranges, vertices, w)) {
+                        return;
+                    }
+                }
+            }
+        }
+        if (w.valid && w.signedDistance <= reach) {
+            queue_manifold(sa, sb, a, b, pa, qa, rBA, tBA, w.pointA, w.pointB, w.normalAB, threshold);
+        }
+    }
+
+    // A pair through the support-mapped path alone, as Newton runs every mesh triangle against a
+    // convex shape (narrow_phase.py): no separating-axis search, portal refinement on hulls or
+    // per-pair shortcut. Spheres and capsules keep Newton's Minkowski core. Lane 0 queues the
+    // manifold (run_manifold builds it).
+    void collide_support_mapped(uint pair, uint lane) {
+        const uint2 shapes = scene.pair_shapes(pair);
+        const bool swap = geometry_type(shapes.x) > geometry_type(shapes.y);
+        const uint sa = swap ? shapes.y : shapes.x, sb = swap ? shapes.x : shapes.y;
+        const float3 pa = scene.position(sa);
+        const float4 qa = scene.rotation(sa);
+        const float3 pb = scene.position(sb);
+        const float4 qb = scene.rotation(sb);
+        const float threshold = scene.threshold(sa, sb);
+        const float4 rBA = multiply(conjugate(qa), qb);
+        const float3 tBA = rotate_inverse(qa, pb - pa);
+        if (lane == 0u) {
+            const Geometry a = geometry(sa), b = geometry(sb);
+            // Newton queries a sphere's or capsule's core with its radius added to the cutoff.
+            const float ra = a.type == geometry_sphere || a.type == geometry_capsule ? scene.geometry_record(sa).y : 0.0f;
+            const float rb = b.type == geometry_sphere || b.type == geometry_capsule ? scene.geometry_record(sb).y : 0.0f;
+            support_mapped_pair(sa, sb, a, b, pa, qa, rBA, tBA, threshold, threshold + ra + rb);
+        }
+    }
+#endif
+
     void collide(uint pair, uint lane) {
         const uint2 shapes = scene.pair_shapes(pair);
         // Newton's pair order: shape A has the lower geometry type.
@@ -1639,34 +1701,7 @@ struct PackedNarrowPhase {
                 Geometry a = geometry(sa), b = geometry(sb);
                 a.scale = scene.geometry_record(sa).yzw;
                 b.scale = scene.geometry_record(sb).yzw;
-                NPCShape shapeA = scene.query_shape(sa, a, float3(0), float4(0, 0, 0, 1)),
-                         shapeB = scene.query_shape(sb, b, tBA, rBA);
-                device const uint2* ranges = scene.query_ranges();
-                device const float4* vertices = scene.query_vertices();
-                NPCResult w;
-                const bool analytic = (shapeA.kind == SHAPE_SPHERE || shapeB.kind == SHAPE_SPHERE)
-                    && npcRoundCylinderWitness(shapeA, shapeB, ranges, vertices, w);
-                if (!analytic) w = npcMPR(shapeA, shapeB, ranges, vertices);
-                if (!analytic && !npcCorrectedMPRIsConsistent(w)) {
-                    w = npcGJKWithIterationLimit(shapeA, shapeB, threshold, ranges, vertices, 64);
-                    if (!w.valid || w.overlap) {
-                        w = npcMPR(shapeB, shapeA, ranges, vertices);
-                        if (npcCorrectedMPRIsConsistent(w)) {
-                            float3 tmp = w.pointA; w.pointA = w.pointB; w.pointB = tmp; w.normalAB = -w.normalAB;
-                        } else {
-                            w = npcMPRWithEnlarge(shapeA, shapeB, ranges, vertices, max(0.001f, min(0.05f, threshold)));
-                            // No certified witness: the scene reports it, or answers as Newton would.
-                            if (!npcCorrectedMPRIsConsistent(w) &&
-                                !npcRoundCylinderWitness(shapeA, shapeB, ranges, vertices, w) &&
-                                !scene.query_failed(shapeA, shapeB, ranges, vertices, w)) {
-                                return;
-                            }
-                        }
-                    }
-                }
-                if (w.valid && w.signedDistance <= threshold) {
-                    queue_manifold(sa, sb, a, b, pa, qa, rBA, tBA, w.pointA, w.pointB, w.normalAB, threshold);
-                }
+                support_mapped_pair(sa, sb, a, b, pa, qa, rBA, tBA, threshold, threshold);
             }
             return;
         }
