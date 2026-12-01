@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
-import SteelMetal
+import Solver
 import SteelScene
 import SteelSceneIO
 

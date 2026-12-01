@@ -3,7 +3,7 @@
 
 import Combine
 import Foundation
-import SteelMetal
+import Solver
 import SteelViewerRender
 
 /// The settings panel's state: the session's settings as last applied, the render quality and the

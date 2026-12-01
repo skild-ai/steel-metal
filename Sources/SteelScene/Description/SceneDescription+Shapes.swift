@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCore
-import SteelMetal
+import Scene
+import Solver
 
 extension SceneDescription {
     /// Collision geometry, in the shape's own frame.

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
-import SteelCore
+import Scene
 import SteelViewerRender
 
 /// Runs a `SimulationSession` on a thread of its own, paced by the wall clock, and publishes body

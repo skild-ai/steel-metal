@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
-import SteelControl
+import Solver
 
 // Copied from SteelControlTests (ControllerTests.swift) for the baked-target tests that moved here.
 /// A batch of control arrays for driving a controller without a simulator.

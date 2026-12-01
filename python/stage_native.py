@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Stage the native library into a self-contained folder: libSteelC.dylib plus
-steel-metal_SteelMetal.bundle and steel-metal_SteelCollision.bundle (the Metal
+steel-metal_Solver.bundle and steel-metal_Collision.bundle (the Metal
 shader sources it compiles at run time).
 
 The library finds the bundle next to itself, so the folder can be copied
@@ -21,7 +21,7 @@ import subprocess
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-BUNDLES = ("steel-metal_SteelMetal.bundle", "steel-metal_SteelCollision.bundle")
+BUNDLES = ("steel-metal_Solver.bundle", "steel-metal_Collision.bundle")
 BUNDLE = BUNDLES[0]  # the solver's shaders, which sm.shader_directory() reports
 LIBRARY = "libSteelC.dylib"
 

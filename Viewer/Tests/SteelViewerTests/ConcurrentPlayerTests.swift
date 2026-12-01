@@ -4,8 +4,8 @@
 import Foundation
 import Metal
 import simd
-import SteelCore
-import SteelMetal
+import Scene
+import Solver
 import XCTest
 @testable import SteelViewer
 @testable import SteelViewerRender

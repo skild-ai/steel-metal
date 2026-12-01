@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCollision
-import SteelCore
-import SteelMetal
+import Collision
+import Scene
+import Solver
 
 /// A body's state in the description's conventions: the pose of the description's body frame (not
 /// Steel's principal frame) and the COM velocity, both in world coordinates.

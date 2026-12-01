@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import SteelScene
-import SteelControl
+import Solver
 import SteelSceneIO
 
 /// Plays back a scene folder's baked drive targets (`SceneTargets`), as sim.js does.

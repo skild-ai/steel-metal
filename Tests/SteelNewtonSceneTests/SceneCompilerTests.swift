@@ -5,8 +5,8 @@ import Foundation
 import Metal
 import simd
 import SteelNewtonScene
-import SteelCore
-import SteelMetal
+import Scene
+import Solver
 import SteelScene
 import SteelSceneIO
 import XCTest

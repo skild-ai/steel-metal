@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCollision
-import SteelCore
-import SteelMetal
+import Collision
+import Scene
+import Solver
 
 /// Compiles a `SceneDescription` into the Steel solver model, and into the inputs of SteelCollision's
 /// contact producer when the built-in narrow phase cannot represent the scene's collision geometry

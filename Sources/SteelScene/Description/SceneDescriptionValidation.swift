@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelMetal
+import Solver
 
 /// A description that is not self-consistent: an index out of range, an array of the wrong
 /// length, a non-finite number. `path` names the element, for example `joints[3].dofs`.

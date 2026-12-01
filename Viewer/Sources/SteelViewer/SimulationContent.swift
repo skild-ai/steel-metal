@@ -1,11 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
 
-import SteelCollision
+import Collision
 import Metal
-import SteelControl
-import SteelCore
-import SteelMetal
+import Solver
+import Scene
 import SteelViewerRender
 
 /// Everything a `SimulationSession` needs to simulate and draw one scene, loaded for one solve

@@ -3,7 +3,7 @@
 
 import Metal
 import simd
-import SteelCore
+import Scene
 import SteelViewerRender
 
 /// Plays a `SimulationSession` on its own thread (`SimulationRunner`) while the window draws the

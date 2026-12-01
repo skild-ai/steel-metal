@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
 
-import SteelMetal
+import Solver
 import ImageIO
 import MetalSimRenderer
 import simd
-import SteelCore
+import Scene
 import XCTest
 @testable import SteelViewer
 @testable import SteelViewerRender

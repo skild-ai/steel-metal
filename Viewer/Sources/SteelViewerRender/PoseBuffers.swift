@@ -3,7 +3,7 @@
 
 import Metal
 import simd
-import SteelCore
+import Scene
 
 /// One set of body poses in a `RenderScene`'s layout, in shared memory: world-major, `posesPerWorld`
 /// entries per world, the first `bodiesPerWorld` of them the simulated bodies and the rest (the

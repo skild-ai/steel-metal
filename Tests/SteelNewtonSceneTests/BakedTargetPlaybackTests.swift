@@ -7,7 +7,7 @@ import SteelScene
 import SteelNewtonScene
 @testable import SteelSceneIO
 import XCTest
-import SteelControl
+import Solver
 
 final class BakedTargetPlaybackTests: XCTestCase {
     /// `Tests/SteelSceneIOTests/Fixtures/synthetic_driven`: two driven revolute joints, three 60 Hz rows.

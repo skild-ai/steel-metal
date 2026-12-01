@@ -4,8 +4,8 @@
 import CSteel
 import Metal
 import simd
-import SteelCore
-import SteelMetal
+import Scene
+import Solver
 import SteelScene
 
 /// Adapts the colored solver to the shared C buffer layout. The buffers always

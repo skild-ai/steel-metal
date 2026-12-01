@@ -287,7 +287,7 @@ work. The CPU reference has separate integration limits.
 
 ## Validation and local development
 
-Run `swift test -c release --filter SteelMetalTests` for the standard release
+Run `swift test -c release --filter SolverTests` for the standard release
 regression suite, and the same command with `STEEL_HEAVY=1` for the opt-in
 long-horizon tests. Integration changes must pass release kernels both with and
 without Metal shader validation; instrumentation can change optimizer behavior.

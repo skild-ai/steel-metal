@@ -3,7 +3,7 @@
 
 import simd
 import MetalSimRenderer
-import SteelCore
+import Scene
 import SteelViewerRender
 
 /// Plays a `SimulationSession` on the main thread, inside the draw callback: each drawn frame steps

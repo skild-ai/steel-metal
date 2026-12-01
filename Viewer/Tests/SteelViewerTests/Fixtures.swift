@@ -3,9 +3,8 @@
 
 import Foundation
 import XCTest
-import SteelControl
-import SteelCore
-import SteelMetal
+import Solver
+import Scene
 @testable import SteelViewer
 @testable import SteelViewerRender
 

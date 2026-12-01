@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCore
+import Scene
 
 extension SceneDescription {
     /// The description with every length multiplied by `factor` (> 0): frames, centres of mass,

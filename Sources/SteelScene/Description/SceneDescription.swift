@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelMetal
+import Solver
 
 /// A rigid multibody scene in this repository's own terms: bodies, joints with their degrees of
 /// freedom, drives and limits, collision shapes with local poses and materials, filters, visuals,

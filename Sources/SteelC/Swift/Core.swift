@@ -3,8 +3,8 @@
 
 // The only file of the C layer that touches the solver. At the module rename
 // only these two imports change.
-import SteelCore
-import SteelMetal
+import Scene
+import Solver
 import SteelScene
 
 import CSteel

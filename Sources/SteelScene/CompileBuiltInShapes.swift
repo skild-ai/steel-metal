@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCore
-import SteelMetal
+import Scene
+import Solver
 
 /// The scene's shapes on Steel's built-in narrow phase: one analytic shape per body at the body
 /// origin, static shapes at their poses, the z = 0 ground.

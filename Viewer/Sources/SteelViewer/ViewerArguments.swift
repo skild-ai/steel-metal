@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
-import SteelMetal
+import Solver
 import SteelViewerRender
 
 /// The `steel-viewer` command line.

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCore
+import Scene
 
 extension VisualGeometry {
     /// Radius of a sphere around the shape frame's origin that contains the shape.

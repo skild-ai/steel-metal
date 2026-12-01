@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
-import SteelMetal
+import Solver
 import SteelViewerRender
 
 /// A directory of scene folders and its `index.json`: the list the WebGPU viewer's gallery and

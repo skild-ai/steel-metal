@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Metal
-import SteelMetal
+import Solver
 import SteelNewtonScene
 import SteelSceneIO
 import XCTest

@@ -3,8 +3,8 @@
 
 import Foundation
 import simd
-import SteelAssets
-import SteelControl
+import Assets
+import Solver
 import SteelScene
 import XCTest
 @testable import SteelViewer
@@ -13,7 +13,7 @@ import XCTest
 /// URDF and MJCF content through the loaders `steel-viewer urdf|mjcf` use, and a description
 /// scripted by hand.
 final class ImportedContentTests: XCTestCase {
-    static let assetFixtures = Fixtures.repository.appendingPathComponent("Tests/SteelAssetsTests/Fixtures")
+    static let assetFixtures = Fixtures.repository.appendingPathComponent("Tests/AssetsTests/Fixtures")
 
     func testURDFLoaderReplicatesWorldsAndDrawsVisuals() throws {
         var request = ContentLoadRequest(url: Self.assetFixtures.appendingPathComponent("two_link_arm.urdf"))

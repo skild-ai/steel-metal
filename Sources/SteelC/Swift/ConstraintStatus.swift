@@ -3,7 +3,7 @@
 
 import CSteel
 import Foundation
-import SteelMetal
+import Solver
 
 extension SteelSimulation {
     func capacityFlags() throws -> [UInt32] {

@@ -3,8 +3,8 @@
 
 import CSteel
 import simd
-import SteelCore
-import SteelMetal
+import Scene
+import Solver
 import SteelScene
 
 extension SteelModelBuilder {

@@ -3,7 +3,7 @@
 
 import Foundation
 import simd
-import SteelMetal
+import Solver
 import SteelSceneIO
 
 /// A Newton scene folder as the colored step's input. The folder is Newton's own model, which is

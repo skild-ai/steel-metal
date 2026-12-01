@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
 
-import SteelCore
-import SteelMetal
+import Scene
+import Solver
 import SteelViewerRender
 
 /// Which bodies the mouse spring may pull (the scene format's `mouse_drag`).

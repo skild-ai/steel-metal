@@ -4,7 +4,7 @@
 import Metal
 import MetalSimRenderer
 import simd
-import SteelCore
+import Scene
 
 /// A `VisualScene` turned into the renderer's `GPUSimPoseScene`, with the bookkeeping to feed it
 /// poses.

@@ -4,8 +4,8 @@
 import Foundation
 import Metal
 import MetalSimRenderer
-import SteelCore
-import SteelMetal
+import Scene
+import Solver
 @testable import SteelViewer
 import SteelNewtonScene
 @testable import SteelViewerRender

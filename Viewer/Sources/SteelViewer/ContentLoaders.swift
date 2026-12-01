@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
-import SteelAssets
-import SteelMetal
+import Assets
+import Solver
 import SteelScene
 
 /// What a file loader gets from the command line.

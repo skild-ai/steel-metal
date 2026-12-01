@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCore
+import Scene
 
 /// Mass properties of solids at unit density: volume, centroid, and the inertia tensor about the
 /// centroid (row-major 3x3, kg m^2 per kg/m^3). Multiply the inertia by the density (or by

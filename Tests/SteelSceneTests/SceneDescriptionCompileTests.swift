@@ -3,9 +3,9 @@
 
 import simd
 import Metal
-import SteelCollision
-import SteelCore
-@testable import SteelMetal
+import Collision
+import Scene
+@testable import Solver
 import SteelScene
 import XCTest
 

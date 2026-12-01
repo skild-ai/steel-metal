@@ -3,7 +3,7 @@
 
 import Foundation
 import simd
-import SteelCore
+import Scene
 
 /// What to draw, independent of the renderer: shapes attached to the simulator's bodies or fixed in
 /// the world, a default camera, and whether the renderer's ground plane stands in for the floor,

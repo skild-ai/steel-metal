@@ -1,13 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
 
-import SteelCollision
+import Collision
 import Foundation
 import Metal
 import simd
-import SteelControl
-import SteelCore
-import SteelMetal
+import Solver
+import Scene
 import SteelNewtonScene
 import SteelScene
 import SteelSceneIO
