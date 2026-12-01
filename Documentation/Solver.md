@@ -287,66 +287,20 @@ work. The CPU reference has separate integration limits.
 
 ## Validation and local development
 
-In this repository, run `swift test -c release --filter SteelMetalTests` for the
-standard release regression suite, and the same command with `STEEL_HEAVY=1` for
-opt-in long-horizon tests (see the README). The `make` targets, the `Tools/`
-scripts, the `Development` test target and the AVBD comparisons named in this
-section stay in `avbd-metal`; tests that need demo scenes or AVBD contact
-producers are set aside in `Tests/Quarantine` (see its README). The separate
-`make test-steel-scenes` gate retains difficult scene counterexamples,
-including known closed-loop failures. Panda manipulation qualification lives
-in `Development/Tests/AVBDTests/SteelManipulationTests.swift`. Floating-tree
-batch/submission regression lives in `SteelCentroidalH1Tests` in the same target.
-Integration changes must pass release kernels both with and without Metal
-shader validation; instrumentation can change optimizer behavior.
+Run `swift test -c release --filter SteelMetalTests` for the standard release
+regression suite, and the same command with `STEEL_HEAVY=1` for the opt-in
+long-horizon tests. Integration changes must pass release kernels both with and
+without Metal shader validation; instrumentation can change optimizer behavior.
 
-The same scene gate includes `grasp-120-12`, `grasp-120-16`, `grasp-240-12` and
-`grasp-240-16`: ten-second holds plus lift, placement and release on Metal. Select cases with `Tools/run_steel_scene_gate.py --case ... --output ...`.
-It verifies the full horizon and unchanged slip, penetration, tracking and
-effort gates. `--max-load` sets the per-case GPU utilization threshold.
+For timing, use a release build, remove `MTL_DEBUG_LAYER` and
+`MTL_SHADER_VALIDATION`, and follow [Measuring Metal performance](Performance.md):
+`steel-bench` for single scenes and `Tools/ab_bench.py` for interleaved
+comparisons of two builds, under `Tools/gpu_lock.sh`. Compare throughput or
+latency at comparable physical error, and run physical checks with Metal API and
+shader validation enabled. A skipped test is not measurement evidence.
+Configured passes make work budgets visible; they do not imply identical
+numerical work or physical accuracy.
 
-Performance runs use `Tools/run_steel_perf.py` to record GPU load before
-measurement. Choose an explicit output location outside Git and compare
-throughput or latency at comparable physical error. Physical checks run with
-Metal API and shader validation enabled.
-
-Two opt-in benchmarks compare the actual GPU paths with AVBD:
-
-- `SteelBackendLatencyTests.testMatchedFrameLatency` measures completed demo
-  frames without rendering. Set `STEEL_BACKEND_LATENCY_OUTPUT` to a JSON path,
-  `STEEL_BACKEND_LATENCY_BACKEND=avbd|serial`, and select
-  `STEEL_BACKEND_LATENCY_SCENE` / `STEEL_BACKEND_LATENCY_SCALE`. Defaults are
-  RobotDrop, scale 2, 180 frames, four substeps and three configured passes.
-  AVBD gets three iterations; Steel gets two position and one velocity pass.
-  Output includes Steel's maximum conditional work and continuous end-of-frame
-  collision-pose publication. `STEEL_BACKEND_LATENCY_FRAME_PUBLICATION=teleport`
-  reproduces the old publication cost; `none` isolates the substep loop.
-  Anchor separation is a descriptive diagnostic, not a valid error metric for every joint type.
-- `SteelPandaScriptedResidentTests.testContactIntensiveResidentThroughput` in
-  the Development test target executes the same GPU-controlled Panda push
-  trajectory with `STEEL_PANDA_BACKEND=serial|avbd`. Set
-  `STEEL_PANDA_SCRIPTED_OUTPUT`, `STEEL_PANDA_PERF_GUARDED=1`,
-  `STEEL_PANDA_PERF_WORLDS=1024` or `4096`, and `STEEL_PANDA_ITERATIONS=10`.
-  This assigns Steel ten position plus one velocity pass and AVBD eleven
-  iterations. Without an override, Steel uses the task's authored full-pass
-  allowance: five position plus one velocity pass, at most fourteen including
-  conditional work, against the scene's fifteen-pass allowance. Compare this
-  task-default schedule separately from equal configured pass counts.
-  Each action has five fresh-collision physics steps. Timing
-  includes scripted controls and sampled diagnostics, and excludes policy
-  inference, observations, rewards and resets.
-
-Run each benchmark under `Tools/run_steel_perf.py` with `STEEL_HEAVY=1` and
-`STEEL_PERF_MAX_GPU_LOAD` set to the chosen threshold. Use a release build,
-remove `MTL_DEBUG_LAYER` and `MTL_SHADER_VALIDATION` for native timing, and
-alternate backend order to expose machine-load drift. A skipped test is not
-measurement evidence. Configured passes make work budgets visible; they do
-not imply identical numerical work or physical accuracy. Panda penetration
-samples currently use backend-specific contact diagnostics, so a matched
-physical-error claim requires separate completed-pose qualification.
-
-Keep exploratory solvers, research notes, trial traces and local recovery
-bundles in the ignored top-level `Research/` directory. They are not SwiftPM
-targets or shipped resources. Maintained source, regression tests, test
-fixtures, and user/architecture documentation belong in Git; generated
-qualification and benchmark outputs do not.
+Maintained source, regression tests, test fixtures, and user and architecture
+documentation belong in Git; generated qualification and benchmark outputs do
+not.

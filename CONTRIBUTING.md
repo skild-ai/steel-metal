@@ -18,8 +18,8 @@ swift build -c release
 
 ## Checks
 
-There is no GPU in CI, so run the checks on a Mac before opening a pull request and paste what you
-ran, with the results, into its description.
+The checks need a Mac with Metal and there is no CI that has one, so run them before opening a pull
+request and paste what you ran, with the results, into its description.
 
 ```bash
 swift test -c release --filter SteelMetalTests       # solver regression suite
