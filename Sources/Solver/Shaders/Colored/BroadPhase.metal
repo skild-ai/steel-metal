@@ -89,7 +89,11 @@ kernel void grid_count(const device float4* scene_f [[buffer(0)]],
     // The box the shape can be in before the next detection, in lowest-level cells.
     const int body = int(scene_f[SF_SHAPE + shape * 7u].x);
     const Bodies bodies{scene_f};
+#if HAS_PREDICT_CONTACTS
     const float interval = params.detection_slack < 0.0f ? params.dt : params.frame_dt;
+#else
+    const float interval = params.detection_slack < 0.0f ? 0.0f : params.frame_dt;
+#endif
     const float3 travel =
         body < 0 || bodies.kind(body) == body_immovable ? float3(0) : twists[uint(body) * 2u].xyz * interval;
     const float3 centre = float3(F_GRID_X, F_GRID_Y, F_GRID_Z);
@@ -364,7 +368,11 @@ kernel void broad_phase(const device float4* scene_f [[buffer(0)]],
     grid = batch_plane(grid, planeStrides[6], batchGroup.z);
     // counters[3] says whether contacts are detected this substep (Solve.metal); a host that
     // dispatches the detection stages in every substep relies on this.
+#if HAS_PREDICT_CONTACTS
     const float interval = params.detection_slack < 0.0f ? params.dt : params.frame_dt;
+#else
+    const float interval = params.detection_slack < 0.0f ? 0.0f : params.frame_dt;
+#endif
     const BroadPhase stage{scene_f, scene_u, poses, counters, grid, pairs, twists, interval};
 #if PAIR_CELL_MASKS
     // A bit means the pair shares a cell at its coarser level (or involves a large

@@ -1195,8 +1195,15 @@ public final class ColoredSolver {
         if dispatch.stage == .narrowPhase || dispatch.stage == .meshSDFContacts {
             groups = MTLSize(width: narrowGroups, height: 1, depth: 1)
         }
-        if [.buildManifolds, .reductionKeys, .reductionWinners].contains(dispatch.stage) {
-            groups = MTLSize(width: updateGroups, height: 1, depth: 1)
+        if dispatch.stage == .buildManifolds {
+            // buildManifolds uses 64 threads per group and runs over pre-reduction manifold jobs
+            // (bounded by broad-phase pairs), whereas updateGroups is sized for 256-thread groups.
+            let manifoldGroups = min(max((narrowGroups + 63) / 64, 4 * updateGroups), 2 * Self.concurrentGroups)
+            groups = MTLSize(width: manifoldGroups, height: 1, depth: 1)
+        }
+        if dispatch.stage == .reductionKeys || dispatch.stage == .reductionWinners {
+            // 64 threads per group vs updateGroups' 256-thread sizing.
+            groups = MTLSize(width: min(4 * updateGroups, 2 * Self.concurrentGroups), height: 1, depth: 1)
         }
         if dispatch.stage == .contactUpdate {
             // The kernel strides over the candidates by the threads it is dispatched with.

@@ -36,7 +36,11 @@ kernel void shape_poses(const device float4* scene_f [[buffer(0)]],
     const int body = int(scene_f[record].x);
     const uint hull = uint(scene_f[record].y);
 
+#if HAS_PREDICT_CONTACTS
     const float interval = params.detection_slack < 0.0f ? params.dt : params.frame_dt;
+#else
+    const float interval = params.detection_slack < 0.0f ? 0.0f : params.frame_dt;
+#endif
     float3 origin = float3(0);
     float4 orientation = float4(0, 0, 0, 1);
     float swing = 0;

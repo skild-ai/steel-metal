@@ -54,7 +54,11 @@ struct ColoredPackedScene {
     float3 gravity(uint shape) const { return world_gravity(params, poses, scene_f, int(shape_field(shape, 0u).x)); }
 
     float detection_interval() const {
+#if HAS_PREDICT_CONTACTS
         return params.detection_slack < 0.0f ? params.dt : params.frame_dt;
+#else
+        return params.detection_slack < 0.0f ? 0.0f : params.frame_dt;
+#endif
     }
 
     // The detection margin: the shapes' gaps, plus the most the pair can close before the next
