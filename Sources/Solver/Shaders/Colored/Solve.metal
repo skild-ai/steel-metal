@@ -764,24 +764,38 @@ struct Solve {
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    // Every `stride`-th unit from `first`: the unit's load is the sum of its members' normal impulses.
+    // Every `stride`-th row/unit from `first`: the unit's (or region's) load is the sum of its
+    // members' normal impulses. Multi-region units sum each region owner in parallel across rows so
+    // a single large body pair does not serialize on one thread.
     void sum_unit_loads(uint first, uint stride, uint units) {
+        const uint contact_rows = min(atomic_load_explicit(&schedule[S_USTART + units], memory_order_relaxed), uint(MAXC));
+        for (uint m = first; m < contact_rows; m += stride) {
+            const uint o = m * ROWS;
+            const uint group = as_type<uint>(rows[o + PO + 3u].x);
+            if (group == ~0u || !(group & patch_multi) || (group & ~patch_multi) != m) continue;
+            const uint unit = unit_of_row(m);
+            const uint stop = atomic_load_explicit(&schedule[S_USTART + unit], memory_order_relaxed)
+                            + atomic_load_explicit(&schedule[S_USIZE + unit], memory_order_relaxed);
+            float regional = 0;
+            for (uint j = m; j < stop; j = as_type<uint>(rows[j * ROWS + PO + 3u].y)) {
+                regional += rows[j * ROWS + 6u].x + row_adhesive_pull(rows, j * ROWS);
+            }
+            if (region_cache_offset) cached_unit_loads[region_cache_offset + m] = regional;
+            else rows[o + PO + 2u].w = regional;
+        }
         for (uint unit = first; unit < units; unit += stride) {
-            const uint first = atomic_load_explicit(&schedule[S_USTART + unit], memory_order_relaxed);
+            const uint start = atomic_load_explicit(&schedule[S_USTART + unit], memory_order_relaxed);
             const uint size = atomic_load_explicit(&schedule[S_USIZE + unit], memory_order_relaxed);
             float sum = 0;
-            for (uint m = first; m < first + size; m++) {
+            for (uint m = start; m < start + size; m++) {
                 const uint o = m * ROWS;
                 const uint group = as_type<uint>(rows[o + PO + 3u].x);
+                if (group == ~0u) continue;
                 if (group & patch_multi) {
-                    if ((group & ~patch_multi) != m) continue;
-                    float regional = 0;
-                    for (uint j = m; j < first + size; j = as_type<uint>(rows[j * ROWS + PO + 3u].y)) {
-                        regional += rows[j * ROWS + 6u].x + row_adhesive_pull(rows, j * ROWS);
-                    }
-                    if (region_cache_offset) cached_unit_loads[region_cache_offset + m] = regional;
-                    else rows[o + PO + 2u].w = regional;
-                } else if (rows[o + PO].w != 1.0f) {
+                    sum = 0;
+                    break;
+                }
+                if (rows[o + PO].w != 1.0f) {
                     sum += rows[o + 6u].x + row_adhesive_pull(rows, o);
                 }
             }
@@ -1851,7 +1865,7 @@ struct Solve {
         }
         // The loads a sweep's contact rows read. A solve the host sequences sums them in a
         // dispatch of their own (solve_wide).
-        if (PATCH == 1u && mode == solve_rows && phase != phase_joints && WIDE == 0u) {
+        if (PATCH == 1u && mode == solve_rows && phase != phase_joints && WIDE == 0u && shared_pair.y > 0u) {
             threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             sum_unit_loads(worker, solve_threads, shared_pair.x);

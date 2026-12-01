@@ -434,10 +434,7 @@ struct Articulations {
         const float dt = params.dt;
         const float4 drive = dof_drive(d);
         const float damping = dof_passive(d).x;
-        augmentation = drive.x;
-#if !NEWTON_INTEGRATION
-        augmentation += dt * damping;
-#endif
+        augmentation = drive.x + dt * damping;
         float tau = -damping * art[A_QD + d] + art[A_JF + d];
         // Free-root input effort is conjugate to the COM velocity. The floating tree
         // integrates the pivot velocity; its angular columns also move the COM.

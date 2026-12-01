@@ -247,4 +247,121 @@ final class ColoredSolverTests: XCTestCase {
         XCTAssertTrue(poses(solver).allSatisfy(\.isFinite))
         XCTAssertEqual(solver.frame, 30)
     }
+
+    func testLargePatchCooperativeMatchesSequenced() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        var input = ColoredSceneInput(name: "large compound patch")
+        input.gravity = SIMD3(0, 0, -9.81)
+        input.substeps = 4
+        input.iterations = 12
+        input.options.sleeping = true
+        input.options.sleepQuietTime = 0.25
+
+        // Kinematic ground box (body 0) + one dynamic compound body (body 1) with 20 boxes producing > 64
+        // contacts across multiple regions, sliding briefly so previous-anchor history is exercised.
+        var ground = ColoredSceneInput.Body(
+            mass: 0, inertia: [1, 0, 0, 0, 1, 0, 0, 0, 1], centreOfMass: .zero,
+            pose: .init(position: SIMD3(0, 0, -0.5)))
+        ground.kinematic = true
+        input.bodies.append(ground)
+        var groundShape = input.box(body: 0, pose: .init(), halfExtents: SIMD3(20, 20, 0.5), friction: 0.6)
+        groundShape.group = 1
+        input.shapes.append(groundShape)
+
+        var body = ColoredSceneInput.Body(
+            mass: 10,
+            inertia: [2, 0, 0, 0, 2, 0, 0, 0, 2],
+            centreOfMass: .zero,
+            pose: .init(position: SIMD3(0, 0, 0.11))
+        )
+        body.twist = (linear: SIMD3(0.4, 0.15, 0), angular: .zero)
+        input.bodies.append(body)
+        for i in 0..<20 {
+            // Two clusters separated by 3.0m (> 2 * radius) so multi-region flooding is exercised.
+            let cluster = Double(i / 10) * 3.0
+            let col = Double(i % 5) * 0.22
+            let row = Double((i % 10) / 5) * 0.22
+            let boxPose = ColoredSceneInput.Pose(position: SIMD3(cluster + col, row, 0))
+            var shape = input.box(body: 1, pose: boxPose, halfExtents: SIMD3(0.08, 0.08, 0.1), friction: 0.6)
+            shape.group = 1
+            input.shapes.append(shape)
+        }
+
+        let fast = try ColoredSolver(
+            scene: ColoredScenePacker.pack(input, capacities: nil, sequenced: false), device: device, keepsGPUWarm: false)
+        let sequenced = try ColoredSolver(
+            scene: ColoredScenePacker.pack(input, capacities: nil, sequenced: true), device: device, keepsGPUWarm: false)
+        for frame in 0..<45 {
+            try step(fast, frames: 1)
+            try step(sequenced, frames: 1)
+            XCTAssertEqual(poses(fast), poses(sequenced), "large patch frame \(frame)")
+        }
+        XCTAssertGreaterThan(fast.statistics.peakDetectedContacts, 64, "test must exercise n > 64 cooperative patch path")
+    }
+
+    func testImplicitPassiveDampingStableForLowInertiaArticulation() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        var input = ColoredSceneInput(name: "low inertia damped pendulum")
+        input.gravity = SIMD3(0, 0, -9.81)
+        input.substeps = 4
+        input.iterations = 8
+        input.options.usesNewtonIntegration = true
+
+        // Low-inertia revolute link where dt * passiveDamping / I >> 2 (unstable under explicit damping).
+        let inertia: [Double] = [1e-6, 0, 0, 0, 1e-6, 0, 0, 0, 1e-6]
+        input.bodies.append(.init(
+            mass: 1e-3, inertia: inertia, centreOfMass: SIMD3(0.02, 0, 0),
+            pose: .init(position: SIMD3(0, 0, 1))))
+        var joint = ColoredSceneInput.Joint(
+            kind: .revolute, parent: -1, child: 0, articulation: 0,
+            parentFrame: .init(position: SIMD3(0, 0, 1)), childFrame: .init())
+        var dof = ColoredSceneInput.Dof(axis: SIMD3(0, 1, 0))
+        dof.passiveDamping = 0.05
+        joint.dofs = [dof]
+        joint.coordinates = [0.0]
+        joint.rates = [2.0]
+        input.joints.append(joint)
+
+        let packed = try ColoredScenePacker.pack(input)
+        let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+        let aQdOff = Int(try XCTUnwrap(packed.constants["A_QD"]))
+        let artBuf = try XCTUnwrap(solver.buffers[.articulations])
+        var prevQd: Float = 2.0
+        for frame in 1...60 {
+            try step(solver, frames: 1)
+            let qd = artBuf.contents().bindMemory(to: Float.self, capacity: aQdOff + 1)[aQdOff]
+            XCTAssertTrue(qd.isFinite, "frame \(frame) diverged")
+            XCTAssertLessThan(abs(qd), 5.0, "frame \(frame) velocity blew up under passive damping: \(qd)")
+            if frame <= 5 {
+                // Should decay smoothly rather than flipping sign wildly.
+                XCTAssertLessThanOrEqual(abs(qd), abs(prevQd) + 0.5, "frame \(frame) oscillated: \(prevQd) -> \(qd)")
+            }
+            prevQd = qd
+        }
+        XCTAssertTrue(poses(solver).allSatisfy(\.isFinite))
+    }
+
+    func testToyWellImplicitPassiveDampingLimitsRopeEnergySpikes() throws {
+        guard let root = ProcessInfo.processInfo.environment["STEEL_COLORED_SCENES"] else {
+            throw XCTSkip("set STEEL_COLORED_SCENES to exported scenes for toy_well stability check")
+        }
+        let folder = URL(fileURLWithPath: root).appendingPathComponent("toy_well")
+        let packed = try ColoredScenePacker.pack(sceneFolder: folder)
+        let solver = try ColoredSolver(scene: packed, device: try XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+        let aQdOff = Int(try XCTUnwrap(packed.constants["A_QD"]))
+        let nd = Int(try XCTUnwrap(packed.constants["ND"]))
+        let artBuf = try XCTUnwrap(solver.buffers[.articulations])
+        var spikeFrames = 0
+        for frame in 1...1200 {
+            try step(solver, frames: 1)
+            if frame >= 500 {
+                let art = artBuf.contents().bindMemory(to: Float.self, capacity: aQdOff + nd)
+                var sumQd2: Float = 0
+                for d in 0..<nd { let v = art[aQdOff + d]; sumQd2 += v * v }
+                if sumQd2 > 200 { spikeFrames += 1 }
+            }
+        }
+        XCTAssertTrue(poses(solver).allSatisfy(\.isFinite))
+        XCTAssertLessThan(spikeFrames, 50, "toy_well rope should not exhibit frequent energy spikes after lifting")
+    }
 }
