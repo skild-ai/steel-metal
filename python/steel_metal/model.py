@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Model authoring: articulations of links (a body plus the joint to its parent)."""
 
 from __future__ import annotations

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // steel_model_load: a robot file through SteelAssets' importers into a SceneDescription, compiled by
 // SceneCompiler when a sim is created (the one compile path every way in shares).
 import CSteel

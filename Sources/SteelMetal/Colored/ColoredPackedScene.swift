@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 import Foundation
 
 /// A buffer of the colored step. The raw value is the buffer's name in the scene layout.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // The narrow phase: the contacts of every candidate pair. A threadgroup of 32 threads (one SIMD
 // group) works on one pair at a time: the lanes share the scans over faces, edges and vertices, and
 // lane 0 writes the contacts. A contact kept here is a candidate for the frame (ContactRefresh.metal).

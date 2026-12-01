@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // Embedded Heun / SSPRK3. Reuse the rejected Heun predictor as stage two.
 constant float flowA[3][2] = {{0}, {1}, {0.25f, 0.25f}};
 constant float flowB[3] = {1.0f / 6, 1.0f / 6, 2.0f / 3};

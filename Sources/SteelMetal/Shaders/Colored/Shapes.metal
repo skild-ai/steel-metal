@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // Shape poses: the world pose and bounding box of every shape, from the bodies' centre-of-mass poses.
 //
 // poses holds, as float4 pairs: body centre and orientation at P_BODY, shape position (with the

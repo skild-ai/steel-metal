@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // Contacts once per frame.
 //
 // Shapes, broad phase and narrow phase run in a frame's first substep, and again in a later one

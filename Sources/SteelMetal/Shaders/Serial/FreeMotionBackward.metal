@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // Compiled after BackwardTape.metal with BACKWARD_JOINTS equal to the moving tree size.
 // Cache the differential of inverse dynamics at the contact-free acceleration.
 // A direction is either a generalized pose tangent or an incoming velocity.

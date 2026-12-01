@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // Per-world state operations of the resident loop (SteelResidentSolver):
 // masked history reset, world-to-world copies (branching, snapshots) and
 // validated state writes. Only the resident loop uses this file; it never

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 /// Invalid caller input rejected before changing solver state or history.
 public enum SteelInputError: Error, CustomStringConvertible {
     case timeStep(Float)

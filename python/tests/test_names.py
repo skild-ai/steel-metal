@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Joints and links by name: layout queries, named views, named targets, and
 asset loading (a typed error until the native importer is wired)."""
 

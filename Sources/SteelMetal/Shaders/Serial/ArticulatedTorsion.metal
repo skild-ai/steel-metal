@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // One thread owns a world's ordered contacts. Point friction groups touching witnesses
 // of one shape pair by coplanarity. Anchor friction reuses its exact load region.
 struct TorsionWitness {

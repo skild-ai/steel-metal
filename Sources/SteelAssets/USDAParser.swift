@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 import Foundation
 
 /// A value of a USDA attribute: numbers, tuples and arrays of them, strings and tokens.

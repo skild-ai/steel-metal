@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // The contact sort: put the narrow phase's contacts in a canonical order, so the solve does not depend on
 // which thread wrote which contact. Keys order contacts by body pair, then feature, then a hash of
 // the contact point, then arrival index (so keys are distinct).

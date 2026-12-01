@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Minimal DLPack producer/consumer in pure Python (ctypes).
 
 Metal convention (verified against MLX 0.32): a DLTensor with device type

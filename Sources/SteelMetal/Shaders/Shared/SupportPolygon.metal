@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // A bounded flat manifold in canonical candidate order. Geometry and identity
 // stay in the detection buffer; the schedule owns the retained-point mask.
 struct FlatSupportPoints {

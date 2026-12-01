@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """A staged copy of the native library runs from an unrelated directory and
 compiles its shaders from the bundle next to it, not from the build tree."""
 

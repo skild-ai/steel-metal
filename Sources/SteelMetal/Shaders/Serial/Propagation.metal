@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // Newton's articulated_contact_response="propagation" (appended to steel.metal
 // when a solver is constructed with it; shares the prelude and row solver).
 //

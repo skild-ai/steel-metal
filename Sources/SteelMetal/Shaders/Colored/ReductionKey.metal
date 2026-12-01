@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // Select the reference origin and the material groups for the shared body-pair reduction.
 static inline ReductionKey colored_reduction_key(const device float4* contacts,
                                                  const device float4* scene_f,

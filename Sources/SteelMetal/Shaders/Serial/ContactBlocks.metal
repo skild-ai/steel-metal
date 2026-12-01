@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // Per-witness normal complementarity and conditional Coulomb friction. All
 // witnesses in a world couple through the same drive-effective articulated
 // mass.

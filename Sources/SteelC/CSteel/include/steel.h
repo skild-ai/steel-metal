@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 /*
  * steel.h: C ABI of steel-metal, the Steel (Steel) rigid-body solver on Metal.
  *

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 /// Where a compiled scene's contacts come from.
 public enum SceneContactSource: String, Sendable, CaseIterable, Equatable {
     /// The built-in narrow phase when it represents the scene's collision geometry exactly (spheres,

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // Default initializers for the C ABI structs. Everything else is implemented in
 // Swift (Sources/SteelC/Swift) with @_cdecl.
 #include "steel.h"

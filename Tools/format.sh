@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+# SPDX-License-Identifier: Apache-2.0
+
 # Formats every Swift, Metal and C source of the repository in place: Swift with swift-format
 # (.swift-format), Metal shaders and the C ABI with clang-format (.clang-format; the shaders are
 # read as C++, since clang-format does not know the .metal extension).

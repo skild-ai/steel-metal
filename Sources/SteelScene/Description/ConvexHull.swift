@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 import simd
 
 /// A convex polyhedron in its shape's frame: vertices, outward face planes and counter-clockwise

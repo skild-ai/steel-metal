@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """World-steps per second for N-link pendulum chains, and what the policy coupling costs.
 
 A "world-step" is one control step of one world: `--substeps` solver substeps

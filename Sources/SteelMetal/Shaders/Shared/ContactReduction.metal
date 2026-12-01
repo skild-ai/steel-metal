@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 constant float3 reduction_bins[20] = {float3(-0.57095543f, 0.75026579f, 0.33333337f),
                                       float3(-0.64404845f, 0.17218052f, 0.74535593f),
                                       float3(-0.86918069f, -0.36525859f, 0.33333330f),

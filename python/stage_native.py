@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Stage the native library into a self-contained folder: libSteelC.dylib plus
 steel-metal_SteelMetal.bundle and steel-metal_SteelCollision.bundle (the Metal
 shader sources it compiles at run time).

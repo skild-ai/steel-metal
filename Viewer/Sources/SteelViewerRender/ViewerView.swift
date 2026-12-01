@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 import SwiftUI
 
 /// The window's content: the Metal view, the HUD (top left) and the playback controls (bottom).

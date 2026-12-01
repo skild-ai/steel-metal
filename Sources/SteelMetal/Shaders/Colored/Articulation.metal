@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // Articulated bodies in reduced coordinates, shared by the prepare and solve stages.
 //
 // An articulation is a tree of links. Its state lives in `art`, a float buffer: joint coordinates at

@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+# SPDX-License-Identifier: Apache-2.0
+
 # Run a command holding the exclusive GPU lock shared by every agent that measures or tests on
 # this machine (Documentation/Performance.md). mkdir is atomic; the lock is released on exit.
 #

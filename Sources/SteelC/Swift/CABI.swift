@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // @_cdecl entry points declared in CSteel/include/steel.h. Handles are retained
 // Swift objects passed as opaque pointers; no Swift type crosses the boundary.
 import CSteel

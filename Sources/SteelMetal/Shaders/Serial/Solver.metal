@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #include <metal_stdlib>
 #ifndef STEEL_COMPOUND_PATCH
 #define STEEL_COMPOUND_PATCH 0

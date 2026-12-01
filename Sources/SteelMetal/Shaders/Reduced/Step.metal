@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // Substep history, loads, and the reduced linear solve. All cubatureHistory, point loads, and solves stay on device.
 
 struct ReducedStep {

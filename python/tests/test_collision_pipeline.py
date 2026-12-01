@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """The collision pipeline from Python: shapes beyond one centred primitive per
 link run on SteelCollision's Metal producer inside the resident loop."""
 

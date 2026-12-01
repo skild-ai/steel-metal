@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Read one table of an `xctrace export --xpath ...` XML file into dicts.
 
 xctrace writes each distinct value once with an `id` and repeats it as `ref`;

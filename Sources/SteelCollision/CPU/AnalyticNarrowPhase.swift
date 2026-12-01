@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-FileCopyrightText: Copyright (c) 2025 Chris Giles
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+
 import simd
 import SteelCore
 

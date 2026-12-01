@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #include <metal_stdlib>
 using namespace metal;
 constant int N = BACKWARD_DOFS;

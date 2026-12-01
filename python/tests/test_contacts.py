@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Contacts from the built-in narrow phase: a free box and a legged articulation on a ground plane."""
 
 import numpy as np

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // A local derivative on the contact branch selected by Steel. Each accepted row
 // stores its velocity constraint and the articulated response after eliminating
 // earlier rows. The backward kernel applies these factors in reverse order.

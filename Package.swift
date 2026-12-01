@@ -1,4 +1,7 @@
 // swift-tools-version: 5.10
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 import PackageDescription
 
 // steel-metal: the Steel rigid-body solver on Metal. Simulation only: no renderer, no learning code.

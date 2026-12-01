@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Per-frame breakdown of a Metal System Trace of one process (Documentation/Performance.md).
 
     trace_frames.py <file.trace> <process-name-substring> [--detail N]
