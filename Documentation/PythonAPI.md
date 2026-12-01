@@ -83,15 +83,20 @@ does not crash the process.
 
 ```python
 sim = sm.Sim(model, worlds, *, dt=1/240, substeps=1, iterations=12, velocity_iterations=0,
-             contact_response="immediate", preset="default",
+             contact_response=None, preset="default",
              on_failure="raise", max_rows_per_world=64, max_contact_pairs_per_world=16,
-             world_parameters=None, contacts="auto", solve_mode="serial")
+             world_parameters=None, contacts="auto", solve_mode=None, ...)
 ```
+
+`solve_mode=None` selects `"serial"`, or the scene's solve mode under `preset="scene"`.
+`contact_response=None` selects `"immediate"` for serial and `"propagation"` for colored, or the
+scene's response under `preset="scene"`. The remaining keyword arguments are the solver options
+described under [Solve configuration](#solve-configuration).
 
 `contacts`: `"auto"` (built-in narrow phase when every link has at most one centred sphere, box or
 capsule, no groups and no filters; the collision pipeline otherwise), `"built-in"` (a model
 beyond it raises `UnsupportedModelError` naming the shape) or `"pipeline"`. `sim.contact_pipeline`
-says which one runs (`"built-in"` or `"pipeline"`); `max_contact_pairs_per_world` bounds the
+says which one runs (`"built-in"`, `"pipeline"`, or `"colored"` for a colored sim); `max_contact_pairs_per_world` bounds the
 pipeline's pairs per world (see [Failures](#failures)).
 
 Creating a sim compiles Metal shaders. The first sim of a configuration on a machine takes
@@ -620,7 +625,7 @@ sim = sm.Sim(model, worlds=64)
 sim.set_targets({"shoulder": 0.5, "elbow": 1.2})
 ```
 
-`sm.load(path, *, fixed_base=False, scale=1.0, lenient=False)` returns a model a `Sim` accepts,
+`sm.load(path, *, fixed_base=False, scale=1.0, world=None, lenient=False)` returns a model a `Sim` accepts,
 with link names, joint names and the dof layout (`sim.joint(name)`, `sim.dof_slice(name)`). Two
 routes:
 
