@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
+import Scene
 
 /// Nonnegative pressure coordinates on up to eight witnesses. The support
 /// center is projected to their actual convex hull; no bounding rectangle is

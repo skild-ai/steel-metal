@@ -67,28 +67,6 @@ func steelPreconditionTimeStep(_ dt: Float) {
         "Steel timestep must be finite and positive")
 }
 
-/// Backend-neutral rigid state reconstructed from reduced coordinates.
-/// Linear and angular velocity at the body's centre of mass, in world axes.
-public struct SteelBodyTwist: Sendable, Equatable {
-    public var linear, angular: F3
-    public init(linear: F3, angular: F3) { self.linear = linear; self.angular = angular }
-}
-
-public struct SteelBodyState: Sendable {
-    public let pose: Transform
-    public let linearVelocity: F3
-    public let angularVelocity: F3
-
-    public init(
-        pose: Transform, linearVelocity: F3,
-        angularVelocity: F3
-    ) {
-        self.pose = pose
-        self.linearVelocity = linearVelocity
-        self.angularVelocity = angularVelocity
-    }
-}
-
 /// CPU reference implementation of the Steel pipeline (matrix-free,
 /// immediate articulated response, implicit-PD drives). This is the oracle
 /// the Metal backend is validated against; clarity beats speed here, but the

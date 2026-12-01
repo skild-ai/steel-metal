@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
-import SteelScene
+import Scene
 
 /// Why an asset could not be imported. Every case names the file and, where there is one, the
 /// element (an XML path such as `robot/joint[@name='elbow']`) or prim.

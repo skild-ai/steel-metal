@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+import Scene
 
 // Newton's `articulated_contact_response="propagation"` on the CPU oracle.
 //

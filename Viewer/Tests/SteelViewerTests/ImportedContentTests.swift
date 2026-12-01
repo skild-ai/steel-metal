@@ -5,7 +5,7 @@ import Foundation
 import simd
 import Assets
 import Solver
-import SteelScene
+import Scene
 import XCTest
 @testable import SteelViewer
 @testable import SteelViewerRender

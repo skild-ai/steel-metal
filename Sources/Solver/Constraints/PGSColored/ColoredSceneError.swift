@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+import Scene
 
 /// A scene the colored step cannot run.
 public enum ColoredSceneError: Error, CustomStringConvertible {

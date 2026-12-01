@@ -6,7 +6,6 @@ import Metal
 import simd
 import Scene
 import Solver
-import SteelScene
 
 /// Adapts the colored solver to the shared C buffer layout. The buffers always
 /// keep their addresses, including when reset repacks the pose and joint state.

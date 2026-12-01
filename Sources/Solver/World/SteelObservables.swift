@@ -5,13 +5,6 @@ import Metal
 import simd
 import Scene
 
-public struct SteelObservables: OptionSet, Sendable {
-    public let rawValue: UInt32
-    public init(rawValue: UInt32) { self.rawValue = rawValue }
-
-    public static let contactForce = Self(rawValue: 1 << 0)
-}
-
 public struct SteelSpatialForce: Equatable, Sendable {
     /// World-frame force [N].
     public var force: F3

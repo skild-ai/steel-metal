@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Metal
+import Scene
 
 /// The evaluator's GPU work lists and scratch offsets, prepared once per asset.
 struct ReducedPlan {

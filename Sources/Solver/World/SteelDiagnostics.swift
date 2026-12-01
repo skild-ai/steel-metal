@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
+import Scene
 
 public struct SteelStageTimings: Sendable, Equatable {
     /// Build from labeled encoder intervals; unknown labels are ignored.

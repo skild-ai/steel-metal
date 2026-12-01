@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Metal
+import Scene
 
 /// GPU timestamp intervals for a sequence of labeled compute encoders in one
 /// command. Apple GPU timestamp sample buffers expose seven encoder intervals

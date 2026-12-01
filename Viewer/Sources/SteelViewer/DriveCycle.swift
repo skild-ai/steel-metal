@@ -3,7 +3,7 @@
 
 import Foundation
 import Solver
-import SteelSceneIO
+import Assets
 
 /// Samples joint targets every substep. Each track stores targets at the
 /// ends of consecutive sampling intervals, with an optional lead-in before the repeating part.

@@ -7,7 +7,7 @@ import MetalSimRenderer
 import Scene
 import Solver
 @testable import SteelViewer
-import SteelNewtonScene
+import Assets
 @testable import SteelViewerRender
 import XCTest
 

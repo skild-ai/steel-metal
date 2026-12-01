@@ -5,32 +5,6 @@ import Metal
 import simd
 import Scene
 
-// Newton converts the two authored rotational axes through a quaternion made from the
-// columns [a, b, a×b]. This differs from Gram–Schmidt for a nonorthogonal pair.
-struct SteelD6AngularPair: Sendable {
-    var first, second: F3
-    init(_ first: F3, _ second: F3) { self.first = first; self.second = second }
-
-    var basis: Self {
-        let m = simd_float3x3(columns: (first, second, simd_cross(first, second)))
-        let trace = m[0][0] + m[1][1] + m[2][2]
-        var q = SIMD4<Float>.zero
-        if trace >= 0 {
-            q = SIMD4(m[1][2] - m[2][1], m[2][0] - m[0][2], m[0][1] - m[1][0], 1 + trace)
-        } else {
-            var i = m[1][1] > m[0][0] ? 1 : 0
-            if m[2][2] > m[i][i] { i = 2 }
-            let j = (i + 1) % 3, k = (i + 2) % 3
-            q[i] = 1 + m[i][i] - m[j][j] - m[k][k]
-            q[j] = m[i][j] + m[j][i]
-            q[k] = m[i][k] + m[k][i]
-            q.w = m[j][k] - m[k][j]
-        }
-        let rotation = Quat(vector: simd_normalize(q))
-        return Self(rotation.act(F3(1, 0, 0)), rotation.act(F3(0, 1, 0)))
-    }
-}
-
 /// Optional changes to the two joint attachment frames.
 public struct SteelLinkFrameUpdate: Sendable, Equatable {
     public var parent: Transform?, child: Transform?

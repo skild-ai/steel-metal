@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Metal
+import Scene
 
 /// Labels for GPU captures (`MTLCaptureManager`): when enabled, every solver step pushes a debug
 /// group per stage (dynamics, contacts, row assembly, response, warm start, position solve,

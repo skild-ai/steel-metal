@@ -4,6 +4,7 @@
 import Foundation
 import Metal
 import simd
+import Scene
 
 /// A constant world-space force or a spring attached to a material probe.
 /// Springs target the probe's position in the initial configuration.

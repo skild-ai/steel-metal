@@ -4,7 +4,8 @@
 import Foundation
 import simd
 import Assets
-import SteelScene
+import Scene
+import Solver
 import XCTest
 
 final class USDAImporterTests: XCTestCase {

@@ -20,7 +20,7 @@ enum Fixtures {
         return URL(fileURLWithPath: root).appendingPathComponent(name)
     }
     static func sceneIO(_ name: String) -> URL {
-        repository.appendingPathComponent("Tests/SteelSceneIOTests/Fixtures/\(name)")
+        repository.appendingPathComponent("Tests/AssetsTests/Fixtures/\(name)")
     }
 
     /// One free body (a red sphere of radius 0.1) released at `start` under gravity, nothing else.

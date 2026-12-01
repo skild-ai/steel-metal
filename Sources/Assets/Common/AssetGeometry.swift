@@ -3,7 +3,7 @@
 
 import Foundation
 import simd
-import SteelScene
+import Scene
 
 /// How an asset importer handles bodies or links that omit explicit inertial properties.
 public enum MissingInertiaPolicy: Sendable, Equatable {

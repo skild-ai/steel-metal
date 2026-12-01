@@ -3,6 +3,7 @@
 
 import Foundation
 import Metal
+import Scene
 
 /// GPU time of one compute dispatch in a profiled command (`SteelDispatchProfiler`).
 public struct SteelDispatchTiming: Sendable {

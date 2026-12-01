@@ -5,6 +5,7 @@ import Foundation
 import Metal
 #if canImport(Darwin)
 import Darwin
+import Scene
 #endif
 
 /// The Metal shader sources were not found, or could not be read.

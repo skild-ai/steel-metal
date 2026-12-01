@@ -3,6 +3,7 @@
 
 import Foundation
 import Collision
+import Scene
 
 /// A buffer of the colored step. The raw value is the buffer's name in the scene layout.
 enum ColoredBuffer: String, CaseIterable, Sendable {

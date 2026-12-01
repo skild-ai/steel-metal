@@ -4,6 +4,7 @@
 import Foundation
 import Metal
 import simd
+import Scene
 
 /// One asset and body slot shared by all worlds. Evaluator work identifies the
 /// world instance, and the substep kernels address the same batch by grid y.

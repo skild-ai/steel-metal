@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
+import Scene
 
 /// Newton's restitution under `SteelImpactModel.steelBias` (kernels.py
 /// `contact_rebound_velocity`, `contact_restitution_fires`): a contact

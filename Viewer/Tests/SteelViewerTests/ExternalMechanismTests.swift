@@ -4,7 +4,7 @@
 import Foundation
 import simd
 import Scene
-import SteelSceneIO
+import Assets
 import SteelViewer
 import XCTest
 

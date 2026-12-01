@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+import Scene
 
 enum ReducedLimits {
     static let maximumCoordinates = 384

@@ -3,6 +3,7 @@
 
 import Foundation
 import Metal
+import Scene
 
 // Masked solver-history reset, Newton's `SolverSteel.reset(state, world_mask)`.
 // The caller writes the state of the selected

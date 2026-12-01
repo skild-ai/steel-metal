@@ -6,7 +6,6 @@ import simd
 import Assets
 import Scene
 import Solver
-import SteelScene
 import XCTest
 
 let fixtures = Bundle.module.resourceURL!.appendingPathComponent("Fixtures")

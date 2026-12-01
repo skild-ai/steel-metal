@@ -195,7 +195,7 @@ adapter that depends on the main targets, never the reverse:
 | --- | --- |
 | `Sources/SteelSceneIO/` | the folder reader (now also decoding the conformance exporter's `worlds`, `joints.qd`, `shapes[].box`, `bodies.linear_damping`) |
 | `Sources/SteelNewtonScene/` | `NewtonSceneConversion` (type codes, sentinels, solver-option names via `SolverOptionsMapping.swift`, visuals), `SceneCompiler.compile(SteelScene)` and the `newtonJointQ`-style names, `BakedTargetPlayback` |
-| `Tests/SteelSceneIOTests/`, `Tests/SteelNewtonSceneTests/` | reader tests, Newton compiler tests, baked targets, the external scene corpus |
+| `Tests/AssetsTests/NewtonIO/`, `Tests/AssetsTests/Newton/` | reader tests, Newton compiler tests, baked targets, the external scene corpus |
 | `Viewer/Sources/SteelViewer/NewtonSceneFolderLoader.swift` | Loads scene folders for the viewer and gallery. |
 
 Tests that use reference scenes exported by Newton read them from the directory set in `STEEL_GOLDEN_ROOT`.
@@ -232,12 +232,12 @@ MJCF mesh geoms and visual-only geoms, and USD non-colliding geometry in `visual
 
 ```bash
 swift build --build-tests
-swift test --filter "SteelSceneTests|SteelAssetsTests"                 # description, compiler, importers
-swift test --filter "SteelSceneIOTests|SteelNewtonSceneTests"           # Newton interop and goldens
+swift test --filter "SceneTests|SolverTests|AssetsTests"               # description, compiler, importers
+swift test --filter "AssetsTests"                                      # importers, Newton interop, and goldens
 
 cd Viewer   # see Documentation/Viewer.md for STEEL_METAL_PATH / METAL_SIM_RENDERER_PATH in worktrees
-swift run -c release steel-viewer urdf ../Tests/SteelAssetsTests/Fixtures/two_link_arm.urdf --worlds 4
-swift run -c release steel-viewer mjcf ../Tests/SteelAssetsTests/Fixtures/hopper.xml --fixed
-swift run -c release steel-viewer usd ../Tests/SteelAssetsTests/Fixtures/pendulum_and_cube.usda
+swift run -c release steel-viewer urdf ../Tests/AssetsTests/Fixtures/two_link_arm.urdf --worlds 4
+swift run -c release steel-viewer mjcf ../Tests/AssetsTests/Fixtures/hopper.xml --fixed
+swift run -c release steel-viewer usd ../Tests/AssetsTests/Fixtures/pendulum_and_cube.usda
 swift run -c release steel-viewer scene <steel-webgpu>/assets/scenes/box_turn --worlds 2 --headless --frames 120 --output box_turn.png
 ```

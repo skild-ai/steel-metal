@@ -3,9 +3,9 @@
 
 import Foundation
 import Metal
+import Scene
 import Solver
-import SteelNewtonScene
-import SteelSceneIO
+import Assets
 import simd
 
 // steel-bench --mode colored: scene folders on the colored step, with the simulation's GPU time

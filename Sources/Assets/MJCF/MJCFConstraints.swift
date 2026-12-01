@@ -3,7 +3,7 @@
 
 import Foundation
 import simd
-import SteelScene
+import Scene
 
 extension MJCFBuilder {
     // MARK: actuators

@@ -3,7 +3,8 @@
 
 import Foundation
 import simd
-import SteelScene
+import Scene
+import Solver
 
 /// Imports a URDF robot into a `SceneDescription`.
 ///
