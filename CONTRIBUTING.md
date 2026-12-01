@@ -32,7 +32,7 @@ Tools/format.sh --check                              # formatting
   GPU.
 - A change to solver behavior needs a test that shows it, and, where Newton defines the behavior, a
   comparison against a Newton export. [Documentation/NewtonFeatureParity.md](Documentation/NewtonFeatureParity.md)
-  lists the existing ones.
+  describes the comparisons and their limits.
 - A performance claim needs the scene, the chip, the build and the protocol from
   [Documentation/Performance.md](Documentation/Performance.md): release builds, interleaved rounds,
   the first round discarded.

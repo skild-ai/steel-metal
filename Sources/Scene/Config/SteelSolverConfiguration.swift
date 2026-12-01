@@ -9,7 +9,7 @@ public enum SteelSolveMode: String, Codable, Sendable, CaseIterable, Hashable {
     /// and `SteelCPUSolver`, on a compiled model.
     case serial
     /// Contacts that share no body at the same time: one world, as fast as a frame can go.
-    /// `ColoredSolver`, on a scene packed by `ColoredScenePacker` (Documentation/Colored.md).
+    /// `ColoredSolver`, on a scene packed by `ColoredScenePacker` (Documentation/Modes.md).
     case colored
 }
 

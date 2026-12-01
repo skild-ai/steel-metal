@@ -21,7 +21,7 @@ import Scene
 /// The protocol is deliberately small. Scripted playback, PD set-points, inverse kinematics,
 /// sampling-based model-predictive control and neural policies all have this shape: what differs
 /// is what they hold (a trajectory, a solver for rollouts, a network), not what they are given.
-/// See Documentation/Control.md.
+/// See Documentation/Modes.md.
 public protocol Controller: AnyObject {
     /// Checks the controller against the batch layout and clears any internal state (integrators,
     /// planner warm starts, recurrent policy state). Throws `ControlError` when the controller

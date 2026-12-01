@@ -26,7 +26,7 @@ public enum ColoredScenePacker {
         public static let articulationRows = 512
         /// Bodies from which the host sequences prepare and the solve over many threadgroups. The
         /// two forms take the same time at about 1400 awake dominoes, 2600 with three quarters of
-        /// them asleep, and 2400 to 2800 bodies of a pile (Documentation/Colored.md, Large scenes).
+        /// them asleep, and 2400 to 2800 bodies of a pile.
         public static let wideSolveBodies = 2400
         /// Body indices travel in 16 bits of a pair key, with one value for the world.
         public static let bodies = 65534

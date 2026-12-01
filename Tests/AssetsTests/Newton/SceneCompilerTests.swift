@@ -9,7 +9,7 @@ import Scene
 import Solver
 import XCTest
 
-/// The compiler's mapping (Documentation/SceneToModel.md) on the golden scenes and on edited copies
+/// The compiler's mapping (Documentation/Assets.md) on the golden scenes and on edited copies
 /// of them. The edits are made to `scene.json` in memory; the goldens are never modified.
 final class SceneCompilerTests: XCTestCase {
     typealias JSON = [String: Any]

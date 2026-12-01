@@ -9,7 +9,7 @@ import Assets
 import simd
 
 // steel-bench --mode colored: scene folders on the colored step, with the simulation's GPU time
-// per frame (median, 99th percentile, worst, frames over 5 ms). See Documentation/Colored.md.
+// per frame (median, 99th percentile, worst, frames over 5 ms). See Documentation/Performance.md.
 
 let coloredUsage = """
     usage: steel-bench --mode colored <scene folder>... [options]
