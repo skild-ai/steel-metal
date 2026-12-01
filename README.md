@@ -4,7 +4,7 @@ A Metal port of Newton’s Steel rigid-body solver for Apple silicon. Simulate b
 
 ## Requirements
 
-An Apple silicon Mac with macOS 14 or later and Swift 6. The Python bindings require Python 3.10 or later and use NumPy. MLX is optional.
+An Apple silicon Mac with macOS 14 or later, and Xcode 16 or later or its Command Line Tools (Swift 6 and the macOS 15 SDK). The package uses Swift tools version 5.10 and the Swift 5 language mode. The Python bindings require Python 3.10 or later and use NumPy. MLX is optional.
 
 ## Quick start
 
