@@ -229,28 +229,10 @@ extension CPUNarrowPhase {
             let lower = simd_min(simd_min(a, b), c) - F3(repeating: radius)
             let upper = simd_max(simd_max(a, b), c) + F3(repeating: radius)
             guard simd_reduce_max(simd_max(lower - point, point - upper)) <= 0 else { continue }
-            let q = closestOnTriangle(point, a, b, c), squared = length_squared(point - q)
+            let q = closestPointOnTriangle(point, a, b, c), squared = length_squared(point - q)
             if squared < best { best = squared; closest = q }
         }
         return closest
-    }
-
-    private static func closestOnTriangle(_ p: F3, _ a: F3, _ b: F3, _ c: F3) -> F3 {
-        let ab = b - a, ac = c - a, ap = p - a
-        let d1 = dot(ab, ap), d2 = dot(ac, ap)
-        if d1 <= 0 && d2 <= 0 { return a }
-        let bp = p - b, d3 = dot(ab, bp), d4 = dot(ac, bp)
-        if d3 >= 0 && d4 <= d3 { return b }
-        let vc = d1 * d4 - d3 * d2
-        if vc <= 0 && d1 >= 0 && d3 <= 0 { return a + d1 / (d1 - d3) * ab }
-        let cp = p - c, d5 = dot(ab, cp), d6 = dot(ac, cp)
-        if d6 >= 0 && d5 <= d6 { return c }
-        let vb = d5 * d2 - d1 * d6
-        if vb <= 0 && d2 >= 0 && d6 <= 0 { return a + d2 / (d2 - d6) * ac }
-        let va = d3 * d6 - d5 * d4
-        if va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0 { return b + (d4 - d3) / ((d4 - d3) + (d5 - d6)) * (c - b) }
-        let denominator = 1 / (va + vb + vc)
-        return a + ab * (vb * denominator) + ac * (vc * denominator)
     }
 
     /// Newton's do_edge_sdf_collision_func: five Brent queries past the midpoint, then

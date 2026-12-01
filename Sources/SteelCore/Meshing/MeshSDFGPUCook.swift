@@ -59,8 +59,13 @@ enum MeshSDFGPUCook {
                 edgeNormals.append(SIMD4(field.edgeNormals[key] ?? field.faceNormals[t], 0))
             }
         }
+        // At least 16 bytes for every binding, filled with only the array's own bytes.
         func buffer<T>(_ array: [T]) -> MTLBuffer? {
-            array.withUnsafeBytes { device.makeBuffer(bytes: $0.baseAddress!, length: max($0.count, 16), options: .storageModeShared) }
+            array.withUnsafeBytes { bytes in
+                guard let buffer = device.makeBuffer(length: max(bytes.count, 16), options: .storageModeShared) else { return nil }
+                if let base = bytes.baseAddress, bytes.count > 0 { buffer.contents().copyMemory(from: base, byteCount: bytes.count) }
+                return buffer
+            }
         }
         let count = dims.x * dims.y * dims.z
         guard let a = buffer(nodeA), let b = buffer(nodeB), let c = buffer(nodeC), let d = buffer(nodeD),
