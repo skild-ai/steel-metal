@@ -16,17 +16,18 @@
 //                   1 sphere, 2 capsule, 4 plane; radius; half height), hull_of, gap, position,
 //                   rotation, fixed, gravity, threshold(sa, sb) (the detection margin, including
 //                   the shapes' surface margins), key_seed(sa, sb) (seed of the contact keys)
-//   curved queries  query_collider, query_ranges, query_vertices (hull ranges as SupportMapping
-//                   reads them) and query_failed (no certified witness: report it, or answer)
+//   curved queries  query_shape (the shape as SupportMapping reads it, usually ::query_shape with
+//                   query_collider), query_ranges, query_vertices (hull ranges) and query_failed
+//                   (no certified witness: report it, or answer)
 //   output          emit(sa, sb, point midway between the surfaces, normal sa to sb, signed
 //                   distance, key)
 // The consumer also provides rotate, rotate_inverse, multiply, conjugate, rotation_matrix and hash
 // (Common.metal, or PackedNarrowPhaseSupport.metal) and, with HAS_CURVED, SupportMapping.metal.
 //
-// Mesh triangles enter the same way (the hand-off point for a mesh midphase): a scene that names a
+// Mesh triangles enter the same way (MeshTriangleScene in MeshContacts.metal): the scene names a
 // triangle as a shape of Newton type convex, with a hull of its three vertices, two opposed faces
-// (the triangle's front and back) and its three edges, runs triangle-against-convex through the
-// hull paths here like any other hull pair.
+// (the triangle's front and back) and its three edges, and each lane of the mesh query runs
+// triangle-against-convex alone (SOLO) through the paths here like any other pair.
 
 constant uint lanes = 32u;
 
@@ -541,17 +542,20 @@ static inline bool is_discrete(uint type) {
 // The narrow phase of one pair, as seen by one of its 32 lanes. `Scene` is the solver's view of its
 // own buffers (see the file header): the shared code reads geometry and poses and writes contacts
 // only through it.
-template <typename Scene>
+//
+// SOLO: one thread alone runs the pair (lane 0, no SIMD group, no threadgroup memory), as each lane
+// of a mesh query does for its own triangle (MeshContacts.metal). The shared storage is then null.
+template <typename Scene, bool SOLO = false>
 struct PackedNarrowPhase {
     Scene scene;
     bool one_simd;
     // Shared by the pair's lanes.
     threadgroup float* lane_value;
     threadgroup uint* lane_index;
-    threadgroup float2& shared_best;
-    threadgroup EdgeQuery& shared_edge;
-    threadgroup uint& shared_flag;
-    threadgroup SegmentQuery& shared_segment;
+    threadgroup float2* shared_best;
+    threadgroup EdgeQuery* shared_edge;
+    threadgroup uint* shared_flag;
+    threadgroup SegmentQuery* shared_segment;
     // The generic manifold is built once, at the end, from whichever path queued it.
     ManifoldJob job;
 
@@ -590,7 +594,7 @@ struct PackedNarrowPhase {
     FaceQuery face_query(uint ha, uint hb, float4 rotation, float3 translation, uint lane) const {
         FaceQuery best{-1e30f, 0u};
         const uint fo = first_face(ha), nf = face_count(ha), nv = vertex_count(hb);
-        for (uint f = lane; f < nf; f += lanes) {
+        for (uint f = lane; f < nf; f += (SOLO ? 1u : lanes)) {
             const float4 plane = face_plane(fo + f);
             const float3 nb = rotate_inverse(rotation, plane.xyz);
             float m = 1e30f;
@@ -626,7 +630,7 @@ struct PackedNarrowPhase {
         const float3 centre_a = hull_centre(ha);
         const float3 centre_b = rotate(rotation, hull_centre(hb)) + translation;
         const uint nea = edge_count(ha), neb = edge_count(hb);
-        for (uint k = lane; k < nea * neb; k += lanes) {
+        for (uint k = lane; k < nea * neb; k += (SOLO ? 1u : lanes)) {
             const uint4 ea = edge(ha, k / neb), eb = edge(hb, k % neb);
             // Gauss map: only edge pairs whose normal arcs cross build a face of the Minkowski
             // difference (Gregorius); the margin keeps the near-boundary pairs the exact support
@@ -674,13 +678,16 @@ struct PackedNarrowPhase {
     float3 support_lanes(uint hull, float3 d, uint lane) const {
         float best = -1e30f;
         float3 point = float3(0);
-        for (uint v = lane; v < vertex_count(hull); v += lanes) {
+        for (uint v = lane; v < vertex_count(hull); v += (SOLO ? 1u : lanes)) {
             const float3 x = hull_vertex(hull, v);
             const float s = dot(d, x);
             if (s > best) {
                 best = s;
                 point = x;
             }
+        }
+        if (SOLO) {
+            return point;
         }
         const float m = simd_max(best);
         const uint winner = simd_min(best == m ? lane : 0xffffffffu);
@@ -997,7 +1004,7 @@ struct PackedNarrowPhase {
     FaceQuery face_query_segment(uint hull, float3 e0, float3 e1, float r, uint lane) const {
         FaceQuery best{-1e30f, 0u};
         const uint fo = first_face(hull);
-        for (uint f = lane; f < face_count(hull); f += lanes) {
+        for (uint f = lane; f < face_count(hull); f += (SOLO ? 1u : lanes)) {
             const float4 plane = face_plane(fo + f);
             const float s = min(dot(plane.xyz, e0), dot(plane.xyz, e1)) - plane.w - r;
             if (s > best.separation) {
@@ -1027,7 +1034,7 @@ struct PackedNarrowPhase {
     SegmentQuery segment_hull_query(uint hull, float3 e0, float3 e1, uint lane) const {
         SegmentQuery best{1e30f, float3(0), float3(0), 0u, 1u};
         const uint fo = first_face(hull);
-        for (uint f = lane; f < face_count(hull); f += lanes) {
+        for (uint f = lane; f < face_count(hull); f += (SOLO ? 1u : lanes)) {
             const float4 plane = face_plane(fo + f);
             const uint start = loop_start(fo + f), count = loop_count(fo + f);
             bool in0 = dot(plane.xyz, e0) > plane.w, in1 = dot(plane.xyz, e1) > plane.w;
@@ -1534,13 +1541,15 @@ struct PackedNarrowPhase {
 
     // Lane 0 publishes a value every lane computed identically, so all lanes branch together.
     bool agree(uint lane, bool value) {
+        if (SOLO)
+            return value;
         if (one_simd)
             return simd_broadcast(uint(value), 0u) != 0u;
         if (lane == 0u) {
-            shared_flag = value ? 1u : 0u;
+            *shared_flag = value ? 1u : 0u;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const bool agreed = shared_flag != 0u;
+        const bool agreed = *shared_flag != 0u;
         // Every lane has read the flag before lane 0 can write the next one.
         threadgroup_barrier(mem_flags::mem_threadgroup);
         return agreed;
@@ -1548,6 +1557,8 @@ struct PackedNarrowPhase {
     // Preserve the serial scan's first-lane tie break. If lane zero starts
     // with NaN, every ordered comparison against it is false.
     uint winning_lane(uint lane, float value, bool smallest) {
+        if (SOLO)
+            return lane;
         if (one_simd) {
             const float best = smallest ? simd_min(value) : simd_max(value);
             const uint winner = simd_min(value == best ? lane : lanes);
@@ -1569,6 +1580,8 @@ struct PackedNarrowPhase {
 
     // The best face over all lanes.
     FaceQuery reduce(uint lane, FaceQuery q) {
+        if (SOLO)
+            return q;
         if (one_simd) {
             const ushort winner = ushort(winning_lane(lane, q.separation, false));
             return FaceQuery{simd_shuffle(q.separation, winner), simd_shuffle(q.face, winner)};
@@ -1583,10 +1596,10 @@ struct PackedNarrowPhase {
                     b = k;
                 }
             }
-            shared_best = float2(lane_value[b], float(lane_index[b]));
+            *shared_best = float2(lane_value[b], float(lane_index[b]));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float2 r = shared_best;
+        const float2 r = *shared_best;
         return FaceQuery{r.x, uint(r.y)};
     }
 
@@ -1626,8 +1639,8 @@ struct PackedNarrowPhase {
                 Geometry a = geometry(sa), b = geometry(sb);
                 a.scale = scene.geometry_record(sa).yzw;
                 b.scale = scene.geometry_record(sb).yzw;
-                NPCShape shapeA = query_shape(a, scene.query_collider(sa), float3(0), float4(0, 0, 0, 1)),
-                         shapeB = query_shape(b, scene.query_collider(sb), tBA, rBA);
+                NPCShape shapeA = scene.query_shape(sa, a, float3(0), float4(0, 0, 0, 1)),
+                         shapeB = scene.query_shape(sb, b, tBA, rBA);
                 device const uint2* ranges = scene.query_ranges();
                 device const float4* vertices = scene.query_vertices();
                 NPCResult w;
@@ -1688,12 +1701,14 @@ struct PackedNarrowPhase {
                 // Core outside the hull: face planes alone overstate overlap beside edges, so use
                 // the exact closest features.
                 const SegmentQuery mine = segment_hull_query(h, e0, e1, lane);
-                if (lane == winning_lane(lane, mine.distance2, true)) {
-                    shared_segment = mine;
+                if (!SOLO) {
+                    if (lane == winning_lane(lane, mine.distance2, true)) {
+                        *shared_segment = mine;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (lane == 0u && pr.x == 2.0f && !clip_capsule) {
-                    const SegmentQuery q = shared_segment;
+                    const SegmentQuery q = SOLO ? mine : *shared_segment;
                     const float d = sqrt(q.distance2);
                     if (d >= 1e-9f) {
                         const float3 nh = (q.on_hull - q.on_segment) / d;
@@ -1701,7 +1716,7 @@ struct PackedNarrowPhase {
                                      q.on_segment + nh * 1e-4f, q.on_hull, nh, threshold);
                     }
                 } else if (lane == 0u) {
-                    const SegmentQuery q = shared_segment;
+                    const SegmentQuery q = SOLO ? mine : *shared_segment;
                     const float d = sqrt(q.distance2);
                     const float phi = d - pr.y;
                     const float3 n = (q.on_segment - q.on_hull) / max(d, 1e-9f);
@@ -1790,7 +1805,7 @@ struct PackedNarrowPhase {
         const float4 rot = other_side ? rAB : rBA;
         const float3 offset = other_side ? tAB : tBA;
         bool covered = false;
-        if (one_simd && vi < vertex_count(visitor)) {
+        if (!SOLO && one_simd && vi < vertex_count(visitor)) {
             float3 point = rotate(rot, hull_vertex(visitor, vi)) + offset;
             const float scale = 1.0f + length(offset) + length(abs(hull_centre(home)) + hull_half(home))
                                 + length(abs(hull_centre(visitor)) + hull_half(visitor));
@@ -1809,18 +1824,21 @@ struct PackedNarrowPhase {
                 covered = dot(plane.xyz, point) - plane.w < -erosion * length(plane.xyz);
             }
         }
-        const bool skip_edges = one_simd && simd_any(covered);
+        // A thread alone skips the shortcut and searches the edges.
+        const bool skip_edges = !SOLO && one_simd && simd_any(covered);
         if (skip_edges) {
             if (lane == 0u)
                 hull_pair(sa, sb, ha, hb, pa, qa, rBA, tBA, threshold, fa, fb, no_edge);
             return;
         }
         const EdgeQuery mine = edge_query(ha, hb, rBA, tBA, lane);
-        if (lane == winning_lane(lane, mine.separation, false)) {
-            shared_edge = mine;
+        if (!SOLO) {
+            if (lane == winning_lane(lane, mine.separation, false)) {
+                *shared_edge = mine;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        eq = shared_edge;
+        eq = SOLO ? mine : *shared_edge;
         if (agree(lane, eq.separation > threshold)) {
             return;
         }

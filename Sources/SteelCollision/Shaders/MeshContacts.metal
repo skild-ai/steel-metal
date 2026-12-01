@@ -2,7 +2,7 @@
 // - a mesh and a plane: every mesh vertex within reach of the plane;
 // - a mesh and a convex shape: the triangle hierarchy finds the nearby triangles
 //   and each triangle collides with the shape through the convex pair code
-//   (narrow_phase.py); see the hand-off at meshTriangleConvexContacts;
+//   (narrow_phase.py): the shared narrow phase, see meshTriangleConvexContacts;
 // - two meshes: every feature edge of each mesh is searched for its deepest
 //   point in the other's distance field (sdf_contact.py, do_edge_sdf_collision_func).
 // The candidates of a pair are reduced by contact_reduction.py's slots: twenty
@@ -269,29 +269,195 @@ struct MeshTriangle {
     float3 a, b, c;  // world positions
 };
 
-// HAND-OFF to the unified narrow phase (Newton: narrow_phase.py
-// narrow_phase_process_mesh_triangle_contacts_kernel). A mesh triangle collides
-// with a convex shape through the same convex pair code as any other pair: the
-// triangle as a support-map shape, MPR/GJK for the witness, then the pair's
-// manifold. Write at most meshTriangleContacts contacts (the point on the
-// triangle, the point on the convex shape) with gaps up to `reach`, set
-// `normal` from the triangle to the convex shape and return the count. The
-// midphase above it (the triangle hierarchy walk) and the reduction below it are
-// done; the convex shape's hull, if any, is `data.hullRanges[convex.collider]`.
-// Until the unified narrow phase fills this in, a mesh and a convex shape have
-// no contacts.
-inline uint meshTriangleConvexContacts(thread const MeshTriangle& triangle, thread const NPCShape& convex, float reach,
-                                       thread const MeshQueryData& data, thread float3* onTriangle,
+// A mesh triangle against a convex shape goes through the shared narrow phase
+// (PackedNarrowPhase.metal) as Newton's narrow_phase.py does through its convex pair
+// code: the triangle is a convex shape of its own, a flat hull of its three vertices
+// with two opposed faces (Newton's TRIANGLE is two-sided) and three edges. Each lane of
+// the mesh query runs the narrow phase alone for its own triangle (SOLO).
+
+// The triangle's ids: no solver shape, hull or face uses them.
+constant uint meshTriangleShape = 0xfffffff0u;
+constant uint meshTriangleHull = 0xfffffff1u;
+constant uint meshTriangleFace = 0xfffffff2u;  // and the next: the back face
+constant uint meshTriangleLoop = 0xfffffff8u;  // the two loops, three entries each
+
+// The rotation that takes the basis (x, y, z) to the world axes' images.
+inline float4 meshBasisRotation(float3 x, float3 y, float3 z) {
+    const float trace = x.x + y.y + z.z;
+    float4 q;
+    if (trace > 0.f) {
+        const float s = 0.5f / sqrt(trace + 1.f);
+        q = float4((y.z - z.y) * s, (z.x - x.z) * s, (x.y - y.x) * s, 0.25f / s);
+    } else if (x.x > y.y && x.x > z.z) {
+        const float s = 2.f * sqrt(1.f + x.x - y.y - z.z);
+        q = float4(0.25f * s, (y.x + x.y) / s, (z.x + x.z) / s, (y.z - z.y) / s);
+    } else if (y.y > z.z) {
+        const float s = 2.f * sqrt(1.f + y.y - x.x - z.z);
+        q = float4((y.x + x.y) / s, 0.25f * s, (z.y + y.z) / s, (z.x - x.z) / s);
+    } else {
+        const float s = 2.f * sqrt(1.f + z.z - x.x - y.y);
+        q = float4((z.x + x.z) / s, (z.y + y.z) / s, 0.25f * s, (x.y - y.x) / s);
+    }
+    return normalize(q);
+}
+
+// The shared narrow phase's view of one triangle and one convex shape: the triangle's
+// tables here, the convex shape's from the solver (`Hulls`: its hull tables and shape
+// records, as a PackedNarrowPhase scene has them).
+template <typename Hulls>
+struct MeshTriangleScene {
+    Hulls hulls;
+    uint convex;               // the convex shape's index in the solver's records
+    float3 convexCenter;
+    float4 convexRotation;
+    float3 corner[3];          // the triangle in its own frame: centroid at 0, in z = 0, v0 on +x
+    float3 lower, upper;       // the triangle's bounds in its frame
+    float3 triangleCenter;     // the triangle's frame
+    float4 triangleRotation;
+    float reach;
+    // The contacts: on the triangle, on the convex shape, normal from the triangle.
+    float3 onTriangle[meshTriangleContacts], onConvex[meshTriangleContacts];
+    float3 normal;
+    uint count;
+
+    // Returns false for a triangle without area.
+    bool place(thread const MeshTriangle& t) {
+        const float3 c = (t.a + t.b + t.c) / 3.f;
+        const float3 crossed = cross(t.b - t.a, t.c - t.a);
+        const float scale = max(max(length_squared(t.b - t.a), length_squared(t.c - t.a)), length_squared(t.c - t.b));
+        const float3 toA = t.a - c;
+        if (!(length_squared(crossed) > 1.e-12f * scale * scale) || !(length_squared(toA) > 0.f)) return false;
+        const float3 z = normalize(crossed), x = normalize(toA - z * dot(toA, z)), y = cross(z, x);
+        triangleCenter = c;
+        triangleRotation = meshBasisRotation(x, y, z);
+        const float3 world[3] = {t.a, t.b, t.c};
+        lower = float3(FLT_MAX);
+        upper = float3(-FLT_MAX);
+        for (uint i = 0; i < 3u; ++i) {
+            const float3 d = world[i] - c;
+            corner[i] = float3(dot(d, x), dot(d, y), 0.f);
+            lower = min(lower, corner[i]);
+            upper = max(upper, corner[i]);
+        }
+        corner[0].y = 0.f;
+        return true;
+    }
+
+    float3 hull_vertex(uint hull, uint i) const {
+        return hull == meshTriangleHull ? corner[min(i, 2u)] : hulls.hull_vertex(hull, i);
+    }
+    uint vertex_count(uint hull) const { return hull == meshTriangleHull ? 3u : hulls.vertex_count(hull); }
+    uint first_face(uint hull) const { return hull == meshTriangleHull ? meshTriangleFace : hulls.first_face(hull); }
+    uint face_count(uint hull) const { return hull == meshTriangleHull ? 2u : hulls.face_count(hull); }
+    // Front face (z up, loop 0 1 2) and back face (z down, loop 0 2 1).
+    float4 face_plane(uint face) const {
+        if (face == meshTriangleFace) return float4(0, 0, 1, 0);
+        if (face == meshTriangleFace + 1u) return float4(0, 0, -1, 0);
+        return hulls.face_plane(face);
+    }
+    uint loop_start(uint face) const {
+        return face >= meshTriangleFace && face <= meshTriangleFace + 1u ? meshTriangleLoop + 3u * (face - meshTriangleFace)
+                                                                      : hulls.loop_start(face);
+    }
+    uint loop_count(uint face) const {
+        return face >= meshTriangleFace && face <= meshTriangleFace + 1u ? 3u : hulls.loop_count(face);
+    }
+    uint loop_vertex(uint k) const {
+        if (k >= meshTriangleLoop) {
+            const uint i = k - meshTriangleLoop;
+            return i < 3u ? i : (i == 3u ? 0u : (i == 4u ? 2u : 1u));
+        }
+        return hulls.loop_vertex(k);
+    }
+    // Edges as the colored packer lists them: (0 1), (1 2), (0 2), each on both faces.
+    uint edge_count(uint hull) const { return hull == meshTriangleHull ? 3u : hulls.edge_count(hull); }
+    uint4 edge(uint hull, uint k) const {
+        if (hull == meshTriangleHull) return k == 0u ? uint4(0, 1, 0, 1) : (k == 1u ? uint4(1, 2, 0, 1) : uint4(0, 2, 0, 1));
+        return hulls.edge(hull, k);
+    }
+    float3 hull_centre(uint hull) const { return hull == meshTriangleHull ? 0.5f * (lower + upper) : hulls.hull_centre(hull); }
+    float3 hull_half(uint hull) const { return hull == meshTriangleHull ? 0.5f * (upper - lower) : hulls.hull_half(hull); }
+
+    uint2 pair_shapes(uint) const { return uint2(meshTriangleShape, convex); }
+    // The triangle is a Newton convex (type 10) hull.
+    float4 geometry_record(uint shape) const {
+        return shape == meshTriangleShape ? float4(10, 1, 1, 1) : hulls.geometry_record(shape);
+    }
+    float4 primitive(uint shape) const { return shape == meshTriangleShape ? float4(0) : hulls.primitive(shape); }
+    uint hull_of(uint shape) const { return shape == meshTriangleShape ? meshTriangleHull : hulls.hull_of(shape); }
+    float gap(uint) const { return 0.f; }
+    float3 position(uint shape) const { return shape == meshTriangleShape ? triangleCenter : convexCenter; }
+    float4 rotation(uint shape) const { return shape == meshTriangleShape ? triangleRotation : convexRotation; }
+    // A mesh is no flat support face; leave the shortcut out.
+    bool fixed(uint) const { return false; }
+    float3 gravity(uint) const { return float3(0); }
+    float threshold(uint, uint) const { return reach; }
+    uint key_seed(uint, uint) const { return 0u; }
+
+    // Curved shapes meet the triangle through SupportMapping's triangle kind (NPC_TRIANGLE_SUPPORT).
+    uint query_collider(uint shape) const { return hulls.query_collider(shape); }
+    device const uint2* query_ranges() const { return hulls.query_ranges(); }
+    device const float4* query_vertices() const { return hulls.query_vertices(); }
+#if HAS_CURVED
+    NPCShape query_shape(uint shape, Geometry g, float3 position, float4 rotation) const {
+        if (shape != meshTriangleShape) return ::query_shape(g, query_collider(shape), position, rotation);
+        NPCShape s;
+        s.kind = SHAPE_TRIANGLE;
+        s.center = position;
+        s.rotation = rotation;
+        s.dimensions = float4(corner[0].x, corner[1].x, corner[1].y, corner[2].x);
+        s.collider = as_type<uint>(corner[2].y);
+        return s;
+    }
+#endif
+    // No certified witness: Newton takes portal refinement's answer as it is.
+    bool query_failed(thread const NPCShape& a, thread const NPCShape& b, device const uint2* ranges,
+                      device const float4* points, thread NPCResult& w) {
+        w = npcMPR(a, b, ranges, points);
+        return w.valid;
+    }
+
+    void emit(uint sa, uint, float3 p, float3 n, float phi, uint) {
+        if (count >= meshTriangleContacts || !(phi <= reach)) return;
+        const bool fromTriangle = sa == meshTriangleShape;
+        const float3 a = p - (0.5f * phi) * n, b = p + (0.5f * phi) * n;
+        onTriangle[count] = fromTriangle ? a : b;
+        onConvex[count] = fromTriangle ? b : a;
+        if (count == 0u) normal = fromTriangle ? n : -n;
+        count++;
+    }
+};
+
+// The contacts of a triangle and a convex shape (shape `convex` of the solver, with world pose):
+// at most meshTriangleContacts (point on the triangle, point on the convex shape) with gaps up to
+// `reach`, `normal` from the triangle to the convex shape.
+template <typename Hulls>
+inline uint meshTriangleConvexContacts(thread const MeshTriangle& triangle, thread const Hulls& hulls,
+                                       thread const NPCShape& convex, float reach, thread float3* onTriangle,
                                        thread float3* onConvex, thread float3& normal) {
-    return 0u;
+    MeshTriangleScene<Hulls> scene{hulls, convex.collider, convex.center, convex.rotation, {}, float3(0), float3(0),
+                                   float3(0), float4(0, 0, 0, 1), reach, {}, {}, float3(0, 0, 1), 0u};
+    if (!scene.place(triangle)) return 0u;
+    PackedNarrowPhase<MeshTriangleScene<Hulls>, true> narrow{
+        scene, false, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, ManifoldJob{}};
+    narrow.collide(0u, 0u);
+    if (narrow.job.pending) narrow.run_manifold();
+    for (uint k = 0; k < narrow.scene.count; ++k) {
+        onTriangle[k] = narrow.scene.onTriangle[k];
+        onConvex[k] = narrow.scene.onConvex[k];
+    }
+    normal = narrow.scene.normal;
+    return narrow.scene.count;
 }
 
 // ---------------------------------------------------------------------------
 // The pair query.
 
+template <typename Hulls>
 struct MeshPairQuery {
     MeshSDFPair pair;
     MeshQueryData data;
+    Hulls hulls;  // the solver's hull tables and shape records, for the convex side
     float reach, precision;
     bool meshA, meshB;  // which shapes are meshes
     uint planeSide;     // the plane side of a mesh-plane pair, or 2
@@ -337,7 +503,7 @@ struct MeshPairQuery {
     // Contacts of the triangle at a hierarchy address, oriented from A to B.
     uint triangle_contacts(uint address, thread float3* pointsA, thread float3* pointsB, thread float3& normal) const {
         float3 onTriangle[meshTriangleContacts], onConvex[meshTriangleContacts], fromTriangle = float3(0);
-        const uint count = min(meshTriangleConvexContacts(triangle_at(address), convex_shape(), reach, data,
+        const uint count = min(meshTriangleConvexContacts(triangle_at(address), hulls, other(), reach,
                                                           onTriangle, onConvex, fromTriangle), meshTriangleContacts);
         for (uint k = 0; k < count; ++k) {
             pointsA[k] = meshA ? onTriangle[k] : onConvex[k];
@@ -345,6 +511,13 @@ struct MeshPairQuery {
         }
         normal = meshA ? fromTriangle : -fromTriangle;
         return count;
+    }
+
+    // Every contact of the triangle at candidate id `first` (contact index 0) to the reduction.
+    void offer_triangle(thread const MeshReduction& reduction, uint first) const {
+        float3 a[meshTriangleContacts], b[meshTriangleContacts], n;
+        const uint count = triangle_contacts(mesh_tree().x + (first >> 3u), a, b, n);
+        for (uint k = 0; k < count; ++k) reduction.offer(.5f * (a[k] + b[k]), n, dot(b[k] - a[k], n), first | k);
     }
 
     bool convex_contact(uint id, thread float3& pointA, thread float3& pointB, thread float3& normal) const {
@@ -534,8 +707,7 @@ struct MeshPairQuery {
                 const uint id = (node - tree.x) << 3u;
                 const uint idBlock = id / meshCandidateBlock;
                 if (queued == width || (queued > 0u && idBlock != block)) {
-                    if (mine != UINT_MAX)
-                        for (uint k = 0; k < meshTriangleContacts; ++k) offer_id(reduction, mine | k);
+                    if (mine != UINT_MAX) offer_triangle(reduction, mine);
                     reduction.flush(block * meshCandidateBlock, lane, width);
                     queued = 0u;
                     mine = UINT_MAX;
@@ -546,8 +718,7 @@ struct MeshPairQuery {
             }
         }
         if (queued > 0u) {
-            if (mine != UINT_MAX)
-                for (uint k = 0; k < meshTriangleContacts; ++k) offer_id(reduction, mine | k);
+            if (mine != UINT_MAX) offer_triangle(reduction, mine);
             reduction.flush(block * meshCandidateBlock, lane, width);
         }
     }
@@ -555,19 +726,15 @@ struct MeshPairQuery {
 
 // The contacts of a pair with at least one mesh, written to `out.rows` (lane zero
 // owns the count after the final barrier).
+template <typename Hulls>
 inline void meshPairContacts(thread const MeshSDFPair& pair, float reach, float precision,
-                             thread const MeshQueryData& data, uint lane, uint width,
+                             thread const MeshQueryData& data, thread const Hulls& hulls, uint lane, uint width,
                              thread MeshContactOutput& out, threadgroup atomic_uint* bins) {
     out.count = 0u;
     out.normalBA = float3(0);
-    MeshPairQuery query;
-    query.pair = pair;
-    query.data = data;
-    query.reach = reach;
-    query.precision = precision;
-    query.meshA = pair.a.kind == SHAPE_MESH_SDF;
-    query.meshB = pair.b.kind == SHAPE_MESH_SDF;
-    query.planeSide = pair.a.kind == SHAPE_PLANE ? 0u : pair.b.kind == SHAPE_PLANE ? 1u : 2u;
+    const MeshPairQuery<Hulls> query{pair, data, hulls, reach, precision, pair.a.kind == SHAPE_MESH_SDF,
+                                     pair.b.kind == SHAPE_MESH_SDF,
+                                     pair.a.kind == SHAPE_PLANE ? 0u : pair.b.kind == SHAPE_PLANE ? 1u : 2u};
     if (!query.meshA && !query.meshB) return;
     MeshReduction reduction(bins, query.mesh(), lane, width);
     query.gather(reduction, lane, width);

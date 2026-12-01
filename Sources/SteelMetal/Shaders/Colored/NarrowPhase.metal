@@ -2,14 +2,8 @@
 // the shared packed narrow phase (SteelCollision/Shaders/PackedNarrowPhase.metal). Mesh SDF pairs:
 // one SIMD group per pair runs SteelCollision's mesh query (MeshContacts.metal), below.
 #if MESH_SDF_PASS
-// Reads colored solver buffers and exports raw contacts from SteelCollision.
-constant uint geometry_plane = 1u;
-constant uint geometry_sphere = 3u;
-constant uint geometry_capsule = 4u;
-constant uint geometry_ellipsoid = 5u;
-constant uint geometry_cylinder = 6u;
-constant uint geometry_box = 7u;
-constant uint geometry_cone = 9u;
+// Reads colored solver buffers and exports raw contacts from SteelCollision. The other Newton
+// geometry types come with the shared narrow phase (PackedNarrowPhase.metal).
 constant uint geometry_mesh_sdf = 11u;
 
 // Adaptive detection only runs again if a body leaves its predicted path.
@@ -41,6 +35,27 @@ struct ColoredNarrowPhase {
 
     float3 hull_centre(uint hull) const { return scene_f[SF_HAABB + hull * 2u].xyz; }
     float3 hull_half(uint hull) const { return scene_f[SF_HAABB + hull * 2u + 1u].xyz; }
+    // The rest of the hull tables and shape records, as ColoredPackedScene reads them: the convex
+    // side of a mesh pair goes through the shared narrow phase (MeshContacts.metal).
+    float3 hull_vertex(uint hull, uint i) const { return scene_f[SF_VERTS + scene_u[SU_HULL + hull * 4u] + i].xyz; }
+    uint vertex_count(uint hull) const { return scene_u[SU_HULL + hull * 4u + 1u]; }
+    uint first_face(uint hull) const { return scene_u[SU_HULL + hull * 4u + 2u]; }
+    uint face_count(uint hull) const { return scene_u[SU_HULL + hull * 4u + 3u]; }
+    float4 face_plane(uint face) const { return scene_f[SF_FPLANE + face]; }
+    uint loop_start(uint face) const { return scene_u[SU_FACE + face * 2u]; }
+    uint loop_count(uint face) const { return scene_u[SU_FACE + face * 2u + 1u]; }
+    uint loop_vertex(uint k) const { return scene_u[SU_FV + k]; }
+    uint edge_count(uint hull) const { return scene_u[SU_HEDGE + hull * 2u + 1u]; }
+    uint4 edge(uint hull, uint k) const {
+        const uint o = SU_EDGE + (scene_u[SU_HEDGE + hull * 2u] + k) * 4u;
+        return uint4(scene_u[o], scene_u[o + 1u], scene_u[o + 2u], scene_u[o + 3u]);
+    }
+    float4 primitive(uint shape) const { return shape_field(shape, 3u); }
+    float4 geometry_record(uint shape) const { return shape_field(shape, 6u); }
+    uint hull_of(uint shape) const { return uint(shape_field(shape, 0u).y); }
+    uint query_collider(uint shape) const { return 2u * hull_of(shape); }
+    device const uint2* query_ranges() const { return reinterpret_cast<device const uint2*>(scene_u + SU_HULL); }
+    device const float4* query_vertices() const { return scene_f + SF_VERTS; }
     // The velocity of the point of a body that is at world position p.
     float3 point_velocity(int body, float3 p) const {
         if (body < 0) {
@@ -231,7 +246,7 @@ kernel void narrow_phase(device const float4* scene_f [[buffer(0)]],
         const MeshSDFPair query{adapter.shape_at(sa), adapter.shape_at(sb), adapter.hull_index(sa), adapter.hull_index(sb)};
         MeshContactOutput found{rows, 0u, float3(0)};
         const float margin = adapter.surface_margin(sa, sb);
-        meshPairContacts(query, adapter.candidate_threshold(sa, sb), margin, data, lane, width, found, bins);
+        meshPairContacts(query, adapter.candidate_threshold(sa, sb), margin, data, adapter, lane, width, found, bins);
         const uint seed = hash(sa * 7919u + sb * 104729u);
         for (uint i = lane; i < found.count; i += width) {
             const MeshContactRow row = rows[i];
@@ -308,6 +323,11 @@ struct ColoredPackedScene {
     uint key_seed(uint sa, uint sb) const { return sa * 7919u + sb * 104729u; }
     // Support-mapped queries read the hull headers as (first vertex, count) ranges.
     uint query_collider(uint shape) const { return 2u * hull_of(shape); }
+#if HAS_CURVED
+    NPCShape query_shape(uint shape, Geometry g, float3 position, float4 rotation) const {
+        return ::query_shape(g, query_collider(shape), position, rotation);
+    }
+#endif
     device const uint2* query_ranges() const { return reinterpret_cast<device const uint2*>(scene_u + SU_HULL); }
     device const float4* query_vertices() const { return scene_f + SF_VERTS; }
 #if HAS_CURVED
@@ -458,7 +478,7 @@ kernel void narrow_phase(const device float4* scene_f [[buffer(0)]],
     threadgroup SegmentQuery shared_segment;
     PackedNarrowPhase<ColoredPackedScene> narrow{
         ColoredPackedScene{scene_f, scene_u, poses, twists, params, pairs, counters, raw},
-        simd_width == lanes, lane_value, lane_index, shared_best, shared_edge, shared_flag, shared_segment, ManifoldJob{}};
+        simd_width == lanes, lane_value, lane_index, &shared_best, &shared_edge, &shared_flag, &shared_segment, ManifoldJob{}};
 #if PACK_MANIFOLDS
     // Sorting writes the new canonical contact list after all jobs have finished. When the
     // queue fills, the pair's original lane finishes its own patch immediately.

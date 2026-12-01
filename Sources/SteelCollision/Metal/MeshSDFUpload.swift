@@ -176,23 +176,11 @@ package struct MeshSDFUpload: Sendable {
         for key in keys {
             let first = UInt32(key >> 32), second = UInt32(truncatingIfNeeded: key)
             let ownsFirst = owner.insert(first).inserted, ownsSecond = owner.insert(second).inserted
-            let a = field.vertices[Int(first)], b = field.vertices[Int(second)]
-            // Newton's search returns one deepest point per edge. An edge much longer
-            // than the field's resolution is split so a flat edge facing a surface keeps
-            // a contact per piece; every new vertex has one owner.
-            let length = simd_distance(a, b) / (edgePieceVoxels * field.voxelSize)
-            let pieces = max(1, min(edgePieces, Int(length.rounded(.up))))
-            for piece in 0..<pieces {
-                let v0 = piece == 0 ? a : a + (b - a) * (Float(piece) / Float(pieces))
-                let v1 = piece == pieces - 1 ? b : a + (b - a) * (Float(piece + 1) / Float(pieces))
-                let owned = (piece > 0 || ownsFirst ? 1 as UInt32 : 0) | (piece == pieces - 1 && ownsSecond ? 2 : 0)
-                edges.append(MeshFeatureEdge(v0: v0, v1: v1, owned: owned))
-            }
+            // Newton's search returns one deepest point per edge (sdf_contact.py,
+            // do_edge_sdf_collision_func); each vertex has one owner.
+            edges.append(MeshFeatureEdge(v0: field.vertices[Int(first)], v1: field.vertices[Int(second)],
+                                         owned: (ownsFirst ? 1 : 0) | (ownsSecond ? 2 : 0)))
         }
         return edges
     }
-
-    /// A contact edge spans at most this many voxels and splits into at most this many pieces.
-    private static let edgePieceVoxels: Float = 4
-    private static let edgePieces = 32
 }

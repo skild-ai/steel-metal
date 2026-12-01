@@ -203,9 +203,23 @@ public enum ConvexNarrowPhase {
         poseB: Pose = .identity,
         options: Options = Options()
     ) -> Result<Manifold, Failure> {
+        let a: ValidatedShape, b: ValidatedShape
         do {
-            let a = try validate(shapeA, operand: .a)
-            let b = try validate(shapeB, operand: .b)
+            a = try validate(shapeA, operand: .a)
+            b = try validate(shapeB, operand: .b)
+        } catch let failure as Failure {
+            return .failure(failure)
+        } catch {
+            return .failure(.nonFiniteComputation(stage: .validation))
+        }
+        return query(validatedA: a, poseA: poseA, validatedB: b, poseB: poseB, options: options)
+    }
+
+    /// The query of two already validated shapes (a mesh triangle is one, see MeshSDFNarrowPhase.swift).
+    static func query(
+        validatedA a: ValidatedShape, poseA: Pose, validatedB b: ValidatedShape, poseB: Pose, options: Options
+    ) -> Result<Manifold, Failure> {
+        do {
             let transforms = try relativeTransform(
                 poseA: poseA, sourceCenterA: a.sourceCenter,
                 poseB: poseB, sourceCenterB: b.sourceCenter)
@@ -347,7 +361,7 @@ public enum ConvexNarrowPhase {
 
 // MARK: - Validated geometry
 
-private extension ConvexNarrowPhase {
+extension ConvexNarrowPhase {
     static let antiFlickerEpsilon: Float = 1.0e-4
     static let mprEpsilon: Float = 1.0e-5
     static let gjkEpsilon: Float = 1.0e-4

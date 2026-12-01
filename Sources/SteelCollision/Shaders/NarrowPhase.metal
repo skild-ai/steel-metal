@@ -7,10 +7,7 @@ using namespace metal;
 // its pairs and skips the rest of the pair stream.
 // ============================================================================
 
-#if !NP_ENABLE_MESH_SDF
-struct MeshSDFCollider;
-#endif
-
+#if NP_ENABLE_MESH_SDF
 template <bool SDF_PASS>
 inline void npCollidePass(device const float4* posLin,
                           device const float4* posAng,
@@ -26,8 +23,7 @@ inline void npCollidePass(device const float4* posLin,
                           device const float4* colliderLocalPosition,
                           device const float4* colliderLocalRotation,
                           device const float4* colliderFriction,
-                          device const uint2* colliderHullRange,
-                          device const float4* convexHullVertices,
+                          thread const SerialHullTables& hulls,
                           device uint* manifoldOfPair,
                           uint manifoldCapacity,
                           uint gid,
@@ -58,9 +54,11 @@ inline void npCollidePass(device const float4* posLin,
     MeshContactOutput mesh{meshRows, 0u, float3(0)};
     if (SDF_PASS) {
         const MeshSDFPair query{NPCShape{p.ia, p.stA, p.centerA, p.qA, p.shapeA},
-                                NPCShape{p.ib, p.stB, p.centerB, p.qB, p.shapeB}, p.ia, p.ib};
-        const MeshQueryData data{fields, distances, samples, colliderHullRange, convexHullVertices};
-        meshPairContacts(query, margins.params.collisionMargin, margins.margins, data, lane, width, mesh, edgeBins);
+                                NPCShape{p.ib, p.stB, p.centerB, p.qB, p.shapeB},
+                                hulls.query_collider(p.ia), hulls.query_collider(p.ib)};
+        const MeshQueryData data{fields, distances, samples, hulls.query_ranges(), hulls.query_vertices()};
+        meshPairContacts(query, margins.params.collisionMargin, margins.margins, data, hulls, lane, width, mesh,
+                         edgeBins);
         if (lane != 0u) return;
     }
 #endif
@@ -75,7 +73,6 @@ inline void npCollidePass(device const float4* posLin,
                       colliderFriction, P, overflow);
 }
 
-#if NP_ENABLE_MESH_SDF
 kernel void np_collide_mesh_sdf(
         device const float4* posLin [[buffer(0)]], device const float4* posAng [[buffer(1)]],
         device const float4* velLin [[buffer(2)]], device const float4* velAng [[buffer(3)]],
@@ -84,9 +81,13 @@ kernel void np_collide_mesh_sdf(
         device const uint* colliderOwner [[buffer(8)]], device const uint* shapeType [[buffer(9)]],
         device const float4* shape [[buffer(10)]], device const float4* colliderLocalPosition [[buffer(11)]],
         device const float4* colliderLocalRotation [[buffer(12)]],
-        device const float4* colliderFriction [[buffer(13)]], device const uint2* colliderHullRange [[buffer(14)]],
-        device const float4* convexHullVertices [[buffer(15)]],
+        device const float4* colliderFriction [[buffer(13)]],
+        device const float4* records [[buffer(14)]], device const uint* colliderHulls [[buffer(15)]],
+        device const uint4* hulls [[buffer(16)]], device const float4* hullBounds [[buffer(17)]],
+        device const uint2* hullEdges [[buffer(18)]], device const float4* vertices [[buffer(19)]],
+        device const float4* planes [[buffer(20)]], device const uint2* faces [[buffer(21)]],
         device uint* manifoldOfPair [[buffer(22)]], constant uint& manifoldCapacity [[buffer(23)]],
+        device const uint* faceVertices [[buffer(28)]], device const uint4* edges [[buffer(29)]],
         device const MeshSDFCollider* fields [[buffer(24)]],
         device const float* distances [[buffer(25)]],
         device const float4* samples [[buffer(26)]],
@@ -98,7 +99,9 @@ kernel void np_collide_mesh_sdf(
     threadgroup MeshContactRow meshRows[2][MESH_MANIFOLD_CAPACITY];
     npCollidePass<true>(posLin, posAng, velLin, velAng, pairs, counters, manifolds, P, colliderOwner,
                         shapeType, shape, colliderLocalPosition, colliderLocalRotation, colliderFriction,
-                        colliderHullRange, convexHullVertices, manifoldOfPair, manifoldCapacity,
+                        SerialHullTables{records, colliderHulls, hulls, hullBounds, hullEdges, vertices, planes, faces,
+                                         faceVertices, edges},
+                        manifoldOfPair, manifoldCapacity,
                         gid / width, fields, distances, samples, lane, width, edgeBins[simdGroup], meshRows[simdGroup], overflow);
 }
 #endif

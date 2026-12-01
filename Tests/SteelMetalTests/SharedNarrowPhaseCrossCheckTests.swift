@@ -18,6 +18,7 @@ final class SharedNarrowPhaseCrossCheckTests: XCTestCase {
         case cone(radius: Float, halfHeight: Float)
         case hull([F3])
         case plane
+        case mesh(MeshSDF)  // static only
     }
 
     struct Placed {
@@ -73,6 +74,10 @@ final class SharedNarrowPhaseCrossCheckTests: XCTestCase {
             case .plane:
                 scene.addBody(size: F3(8, 8, 0.1), density: 0, friction: 0.5, position: placed.position, rotation: placed.rotation)
                 scene.colliders[scene.colliders.count - 1].isInfinitePlane = true
+            case .mesh(let field):
+                let body = scene.addBody(size: field.size, density: 0, friction: 0.5, position: placed.position,
+                                         rotation: placed.rotation, collisionEnabled: false)
+                scene.colliders.append(SceneCollider(body: body, meshSDF: field, friction: 0.5))
             }
             scene.colliders[scene.colliders.count - 1].contactGap = gap
         }
@@ -122,7 +127,14 @@ final class SharedNarrowPhaseCrossCheckTests: XCTestCase {
                 rotation: SIMD4<Double>(SIMD4<Float>(frame.rotation.imag, frame.rotation.real)))
             let size = SIMD3<Double>(collider.size)
             var shape: ColoredSceneInput.Shape
-            if hulls.indices[index] != UInt32.max {
+            if let field = collider.meshSDF {
+                let sourcePose = Transform(position: sceneBody.position, rotation: sceneBody.rotation) * collider.sourceLocalPose
+                shape = input.meshSDF(
+                    body: body,
+                    pose: .init(position: SIMD3<Double>(sourcePose.position),
+                                rotation: SIMD4<Double>(SIMD4<Float>(sourcePose.rotation.imag, sourcePose.rotation.real))),
+                    field: field, friction: 0.5)
+            } else if hulls.indices[index] != UInt32.max {
                 shape = .init(body: body, pose: pose, geometry: .convexHull, friction: 0.5)
                 shape.hull = hullBase + Int(hulls.indices[index])
             } else if collider.isInfinitePlane {
@@ -220,6 +232,50 @@ final class SharedNarrowPhaseCrossCheckTests: XCTestCase {
         try check("capsule on hull", Placed(kind: .hull(large), position: .zero),
                   Placed(kind: .capsule(radius: 0.02, halfHeight: 0.05), position: F3(0.01, 0, 0.079),
                          rotation: Self.rotation(.pi / 2, F3(1, 0.2, 0))), expect: 1...2)
+    }
+
+    /// A mesh plate (two triangles a face) under every convex kind: each triangle runs the shared
+    /// narrow phase in both solvers' mesh passes.
+    func testMeshTrianglePairs() throws {
+        let h = F3(0.15, 0.12, 0.02)
+        let corners = [-h.z, h.z].flatMap { z in [F3(-h.x, -h.y, z), F3(h.x, -h.y, z), F3(h.x, h.y, z), F3(-h.x, h.y, z)] }
+        var faces = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7)]
+        for i in 0..<4 {
+            let j = (i + 1) % 4
+            faces += [(i, j, j + 4), (i, j + 4, i + 4)]
+        }
+        let plate = try MeshSDF(mesh: .init(vertices: corners, normals: [], triangles: faces), resolution: 48)
+        let small = Self.prism(sides: 6, radius: 0.05, halfHeight: 0.04)
+        let top = h.z - 0.001
+        let tilt = Self.rotation(0.3, F3(0, 0, 1)) * Self.rotation(0.02, F3(1, 0, 0))
+        // The deepest point of each shape: 1 mm into the face, plus what its tilt lowers it.
+        let cases: [(String, Placed, ClosedRange<Int>, Float)] = [
+            ("sphere on mesh", Placed(kind: .sphere(0.04), position: F3(0.02, 0.01, top + 0.04)), 1...2, -0.001),
+            ("box on mesh", Placed(kind: .box(F3(0.1, 0.08, 0.06)), position: F3(0.01, -0.02, top + 0.03), rotation: tilt),
+             3...16, -0.001 - 0.04 * sin(0.02) + 0.03 * (1 - cos(0.02))),
+            ("hull on mesh", Placed(kind: .hull(small), position: F3(-0.01, 0.02, top + 0.04), rotation: tilt), 3...16, -0.00196),
+            ("capsule on mesh", Placed(kind: .capsule(radius: 0.02, halfHeight: 0.05), position: F3(0.01, 0, top + 0.02),
+                                       rotation: Self.rotation(.pi / 2, F3(0, 1, 0.05))), 1...8, -0.00122),
+            ("cylinder on mesh", Placed(kind: .cylinder(radius: 0.04, halfHeight: 0.03), position: F3(0.02, 0.01, top + 0.03),
+                                        rotation: Self.rotation(0.05, F3(1, 0, 0))), 1...16,
+             -0.001 - 0.04 * sin(0.05) + 0.03 * (1 - cos(0.05))),
+            ("cone on mesh", Placed(kind: .cone(radius: 0.04, halfHeight: 0.03), position: F3(-0.02, 0.01, top + 0.03)), 1...16, -0.001),
+        ]
+        for (name, moving, expected, depth) in cases {
+            let scene = Self.physicsScene(Placed(kind: .mesh(plate), position: .zero), moving)
+            let serial = try serialContacts(scene), colored = try coloredContacts(scene)
+            XCTAssertTrue(expected.contains(serial.count), "\(name): \(serial.count) serial contacts")
+            XCTAssertEqual(serial.count, colored.count, "\(name): serial \(serial) colored \(colored)")
+            // Every contact pushes the shape up off the plate's top face.
+            for c in serial { XCTAssertGreaterThan(c.normal.z, 0.99, "\(name): \(c)") }
+            XCTAssertEqual(serial.map(\.distance).min() ?? 0, depth, accuracy: 5e-5, "\(name) depth")
+            for c in colored {
+                XCTAssertTrue(serial.contains {
+                    simd_length($0.point - c.point) < 1e-4 && simd_length($0.normal - c.normal) < 1e-4
+                        && abs($0.distance - c.distance) < 1e-4
+                }, "\(name): colored contact \(c) has no serial match in \(serial)")
+            }
+        }
     }
 
     func testCurvedAndPlanePairs() throws {

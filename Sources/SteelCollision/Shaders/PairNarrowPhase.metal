@@ -77,6 +77,9 @@ struct SerialPairScene {
     }
     // Support-mapped queries read the hull headers as (first vertex, count) ranges.
     uint query_collider(uint shape) const { return 2u * hull_of(shape); }
+    NPCShape query_shape(uint shape, Geometry g, float3 position, float4 rotation) const {
+        return ::query_shape(g, query_collider(shape), position, rotation);
+    }
     device const uint2* query_ranges() const { return reinterpret_cast<device const uint2*>(hulls); }
     device const float4* query_vertices() const { return vertices; }
     // No certified witness: Newton takes portal refinement's answer as it is.
@@ -148,7 +151,7 @@ kernel void np_collide_pairs(
                             faceVertices, edges, colliderLocalPosition, posLin, colliderOwner, P, pairs, pair,
                             {p.centerA, p.centerB}, {p.qA, p.qB}, {p.vA, p.vB}, margins.params.collisionMargin,
                             speculative, {}, {}, 0},
-            simd_width == lanes, lane_value, lane_index, shared_best, shared_edge, shared_flag, shared_segment,
+            simd_width == lanes, lane_value, lane_index, &shared_best, &shared_edge, &shared_flag, &shared_segment,
             ManifoldJob{}};
         narrow.collide(gid, lane);
         if (narrow.job.pending) {
