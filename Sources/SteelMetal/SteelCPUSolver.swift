@@ -400,6 +400,7 @@ public final class SteelCPUSolver {
         let world: Int32
         let shapeA: Int32
         let shapeB: Int32
+        var page = 0
     }
     /// External pairs are assigned a persistent warm-start block on
     /// first sight. The dictionary changes only when contact topology does.

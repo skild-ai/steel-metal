@@ -348,10 +348,6 @@ extension SteelCPUSolver {
                 end += 1
             }
             let count = end - index
-            guard count <= SteelWarmLayout.contactsPerPair else {
-                throw SteelContactStreamError.tooManyContacts(
-                    world: world, shapeA: first.shapeA, shapeB: first.shapeB)
-            }
             let pairMaterial = stream.materials[index]
             for contact in (index + 1)..<end
             where stream.records[contact].friction != first.friction
@@ -359,11 +355,13 @@ extension SteelCPUSolver {
             {
                 throw SteelContactStreamError.inconsistentMaterial(index: contact)
             }
+            let pageSize = SteelWarmLayout.contactsPerPair
+            var wideFeatures = Set<Int32>()
             for i in 0..<count {
                 let feature = stream.records[index + i].feature
-                if (0..<i).contains(where: {
-                    stream.records[index + $0].feature == feature
-                }) {
+                let repeated = count > pageSize ? !wideFeatures.insert(feature).inserted
+                    : (0..<i).contains { stream.records[index + $0].feature == feature }
+                if repeated {
                     throw SteelContactStreamError.duplicateFeature(
                         world: world, shapeA: first.shapeA,
                         shapeB: first.shapeB, feature: feature)
@@ -394,16 +392,20 @@ extension SteelCPUSolver {
                 index = end
                 continue
             }
-            pairsPerWorld[world] += 1
+            let pages = (count + pageSize - 1) / pageSize
+            pairsPerWorld[world] += pages
             guard pairsPerWorld[world] <= capacity.maxContactPairsPerWorld else {
                 throw SteelContactStreamError.pairCapacityExceeded(
                     world: world, demanded: pairsPerWorld[world],
                     capacity: capacity.maxContactPairsPerWorld)
             }
-            runs.append(
-                ExternalContactRun(
-                    key: key, start: index, end: end, world: world,
-                    bodyA: bodyA, bodyB: bodyB))
+            for page in 0..<pages {
+                var block = key
+                block.page = page
+                let start = index + page * pageSize
+                runs.append(ExternalContactRun(key: block, start: start, end: min(end, start + pageSize),
+                                               world: world, bodyA: bodyA, bodyB: bodyB))
+            }
             index = end
         }
         return runs

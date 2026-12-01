@@ -15,10 +15,52 @@ using namespace metal;
 // Generic convex support mapping + Newton-style MPR/GJK
 // ---------------------------------------------------------------------------
 
-// The generic path is entered only when at least one collider is a cooked
-// hull. Primitive-only pairs keep their specialized paths
-// (40_pair_contacts.metal). Torus is non-convex and is rejected when the
-// producer is built.
+// The shared pair narrow phase (PackedNarrowPhase.metal) queries curved
+// shapes through these maps.
+#ifndef NPC_SIMD
+#define NPC_SIMD 0
+#endif
+// GJK accepts a separation its best support plane proves, even when the iteration stalls or
+// leaves the query band (the serial producer's contract). Packed consumers that must match the
+// historical colored narrow phase exactly compile with it off.
+#ifndef NPC_GJK_PROVEN_SEPARATION
+#define NPC_GJK_PROVEN_SEPARATION 1
+#endif
+
+// Cooperative convex queries. With NPC_SIMD a whole SIMD group evaluates one
+// pair: scalar state is identical on every lane, and per-vertex, per-face and
+// per-edge loops stride over the lanes before a deterministic reduction.
+// Without it these helpers are the identity and the loops run on one thread.
+#if NPC_SIMD
+inline uint npcLane() { return simd_prefix_exclusive_sum(1u); }
+inline uint npcLanes() { return simd_sum(1u); }
+inline bool npcAny(bool value) { return simd_any(value); }
+inline float npcMax(float value) { return simd_max(value); }
+inline uint npcMinU(uint value) { return simd_min(value); }
+inline uint npcSumU(uint value) { return simd_sum(value); }
+inline ulong npcBallot(bool value) { return ulong(simd_vote::vote_t(simd_ballot(value))); }
+// One lane's value on every lane: the other lanes contribute the reduction's identity.
+inline float3 npcFrom(float3 value, uint lane) {
+    const bool mine = npcLane() == lane;
+    return float3(simd_max(mine ? value.x : -FLT_MAX), simd_max(mine ? value.y : -FLT_MAX),
+                  simd_max(mine ? value.z : -FLT_MAX));
+}
+#else
+inline uint npcLane() { return 0u; }
+inline uint npcLanes() { return 1u; }
+inline bool npcAny(bool value) { return value; }
+inline float npcMax(float value) { return value; }
+inline uint npcMinU(uint value) { return value; }
+inline uint npcSumU(uint value) { return value; }
+inline ulong npcBallot(bool value) { return value ? 1ul : 0ul; }
+inline float3 npcFrom(float3 value, uint) { return value; }
+#endif
+
+#ifdef NPC_TRIANGLE_SUPPORT
+// A mesh triangle, only in the mesh queries' compiles.
+#define SHAPE_TRIANGLE 10u
+#endif
+
 inline float3 npcSafeNormalize(float3 v, float3 fallback) {
     float l2 = dot(v, v);
     if (!finite_bits(l2) || l2 <= 1.0e-20f)
@@ -44,16 +86,32 @@ inline float3 npcCurvedSupport(uint kind, float3 s, float3 d) {
     return float3(radius * radial, z);
 }
 
-inline NPCShapePoint npcShapeSupport(thread const NPCShape& s,
-                                     float3 worldDirection,
-                                     device const uint2* colliderHullRange,
-                                     device const float4* convexHullVertices,
-                                     bool centeredBoxTies) {
+inline NPCShapePoint npcShapeSupportImpl(thread const NPCShape& s,
+                                         float3 worldDirection,
+                                         device const uint2* colliderHullRange,
+                                         device const float4* convexHullVertices,
+                                         bool centeredBoxTies,
+                                         bool lanes) {
     NPCShapePoint result;
     float3 direction = finite3(worldDirection) ? worldDirection : float3(1, 0, 0);
     result.feature = 0u;
 
     float3 localDirection = q_rotate(q_conj(s.rotation), direction);
+
+#ifdef NPC_TRIANGLE_SUPPORT
+    // A mesh triangle (MeshContacts.metal) in its own frame, in z = 0: vertices (x, 0),
+    // (y, z) and (w, collider bits).
+    if (s.kind == SHAPE_TRIANGLE) {
+        const float2 v0 = float2(s.dimensions.x, 0.0f), v1 = s.dimensions.yz;
+        const float2 v2 = float2(s.dimensions.w, as_type<float>(s.collider));
+        const float d0 = dot(v0, localDirection.xy), d1 = dot(v1, localDirection.xy), d2 = dot(v2, localDirection.xy);
+        const uint best = d0 >= d1 && d0 >= d2 ? 0u : (d1 >= d2 ? 1u : 2u);
+        const float2 corner = best == 0u ? v0 : (best == 1u ? v1 : v2);
+        result.point = s.center + q_rotate(s.rotation, float3(corner, 0.0f));
+        result.feature = best;
+        return result;
+    }
+#endif
 
     if (s.kind == 4u) {
         uint2 range = colliderHullRange[s.collider];
@@ -66,7 +124,10 @@ inline NPCShapePoint npcShapeSupport(thread const NPCShape& s,
         uint best = 0u;
         // Full scan is Newton's deterministic correctness path. Canonical
         // vertex order plus the strict comparison gives stable tie-breaking.
-        for (uint i = 0u; i < range.y; i++) {
+        // In a cooperative query the scan splits across the lanes and keeps
+        // the largest product at the lowest index, as the serial scan does.
+        const uint lane = lanes ? npcLane() : 0u, width = lanes ? npcLanes() : 1u;
+        for (uint i = lane; i < range.y; i += width) {
             float3 v = convexHullVertices[range.x + i].xyz;
             float d = dot(v, localDirection);
             if (d > bestDot) {
@@ -74,6 +135,12 @@ inline NPCShapePoint npcShapeSupport(thread const NPCShape& s,
                 best = i;
             }
         }
+#if NPC_SIMD
+        if (lanes) {
+            const float top = npcMax(bestDot);
+            best = npcMinU(bestDot == top ? best : UINT_MAX);
+        }
+#endif
         result.point = s.center + q_rotate(s.rotation, convexHullVertices[range.x + best].xyz);
         result.feature = (4u << 28) | (best & 0x0FFFFFFFu);
         return result;
@@ -124,11 +191,23 @@ inline NPCShapePoint npcShapeSupport(thread const NPCShape& s,
     return result;
 }
 
+// Uniform callers: cooperative under NPC_SIMD.
+inline NPCShapePoint npcShapeSupport(thread const NPCShape& s, float3 worldDirection,
+                                     device const uint2* colliderHullRange, device const float4* convexHullVertices,
+                                     bool centeredBoxTies) {
+    return npcShapeSupportImpl(s, worldDirection, colliderHullRange, convexHullVertices, centeredBoxTies, true);
+}
 inline NPCShapePoint npcShapeSupport(thread const NPCShape& s,
                                      float3 worldDirection,
                                      device const uint2* colliderHullRange,
                                      device const float4* convexHullVertices) {
-    return npcShapeSupport(s, worldDirection, colliderHullRange, convexHullVertices, false);
+    return npcShapeSupportImpl(s, worldDirection, colliderHullRange, convexHullVertices, false, true);
+}
+// Callers inside a lane-strided loop: always one thread's scan.
+inline NPCShapePoint npcShapeSupportSerial(thread const NPCShape& s, float3 worldDirection,
+                                           device const uint2* colliderHullRange,
+                                           device const float4* convexHullVertices) {
+    return npcShapeSupportImpl(s, worldDirection, colliderHullRange, convexHullVertices, false, false);
 }
 
 // Every generic convex query is solved in shape A's local frame, so all
@@ -349,7 +428,7 @@ inline NPCResult npcFlatFaceWitness(thread const NPCShape& shape,
 // until the hull has moved the nearer axial escape distance. If both ends
 // are at least that far inside the rim, no shorter translation can remove
 // the segment from the cylinder, including a translation across the side.
-inline NPCResult npcCylinderPenetrationWitness(thread const NPCShape& a,
+NPC_COLD NPCResult npcCylinderPenetrationWitness(thread const NPCShape& a,
                                                thread const NPCShape& b,
                                                device const uint2* ranges,
                                                device const float4* vertices) {
@@ -386,7 +465,7 @@ inline NPCResult npcCylinderPenetrationWitness(thread const NPCShape& a,
 }
 
 // Certify separation in either feature order and return points in the caller's A/B order.
-inline NPCResult npcEitherFlatFaceWitness(thread const NPCShape& a, thread const NPCShape& b,
+NPC_COLD NPCResult npcEitherFlatFaceWitness(thread const NPCShape& a, thread const NPCShape& b,
                                             device const uint2* ranges, device const float4* vertices) {
     NPCResult face = npcFlatFaceWitness(a, b, ranges, vertices);
     if (face.valid) return face;
@@ -600,7 +679,7 @@ inline bool npcCorrectedMPRInAFrameIsConsistent(thread const NPCResult& result) 
            && length(tangentResidual) <= tolerance;
 }
 
-inline NPCResult npcMPRWithEnlarge(thread const NPCShape& a,
+NPC_COLD NPCResult npcMPRWithEnlarge(thread const NPCShape& a,
                                    thread const NPCShape& b,
                                    device const uint2* colliderHullRange,
                                    device const float4* convexHullVertices,
@@ -875,6 +954,8 @@ inline NPCResult npcGJKWithIterationLimitLocal(thread const NPCShape& a,
     float distSq = dot(v, v);
     float3 lastDirection = out.normalAB;
     bool converged = false;
+    // Each support plane bounds the separation from below; keep the best.
+    float lowerBound = -FLT_MAX;
 
     for (int iteration = 0; iteration < iterationLimit; iteration++) {
         if (!finite_bits(distSq))
@@ -893,6 +974,7 @@ inline NPCResult npcGJKWithIterationLimitLocal(thread const NPCShape& a,
             converged = true;
             break;
         }
+        lowerBound = max(lowerBound, dot(v, support.w) * rsqrt(max(distSq, 1.0e-30f)));
         float gap = dot(v, v - support.w);
         if (gap <= 0.0f || gap * gap < epsilon * epsilon * distSq) {
             converged = true;
@@ -918,7 +1000,10 @@ inline NPCResult npcGJKWithIterationLimitLocal(thread const NPCShape& a,
             float duplicateUpper = sqrt(max(distSq, 0.0f));
             float duplicateProjection = dot(v, support.w);
             bool duplicateSeparated = duplicateProjection > epsilon * duplicateUpper;
-            if (maxDistance > 0.0f && duplicateUpper <= maxDistance && duplicateSeparated) {
+            // A positive support-plane bound proves separation. Report it at
+            // the conservative upper distance: beyond the query band the
+            // caller rejects the pair, inside it the witness stays separated.
+            if (maxDistance > 0.0f && (NPC_GJK_PROVEN_SEPARATION || duplicateUpper <= maxDistance) && duplicateSeparated) {
                 converged = true;
                 break;
             }
@@ -978,7 +1063,9 @@ inline NPCResult npcGJKWithIterationLimitLocal(thread const NPCShape& a,
         float upper = sqrt(max(upperSquared, 0.0f));
         float supportProjection = dot(previousClosest, support.w);
         bool robustlySeparated = supportProjection > epsilon * upper;
-        if (stationary && maxDistance > 0.0f && upper <= maxDistance && robustlySeparated) {
+        // As for a duplicate support, a robust support-plane bound proves
+        // separation; beyond the band the caller rejects the pair.
+        if (stationary && maxDistance > 0.0f && (NPC_GJK_PROVEN_SEPARATION || upper <= maxDistance) && robustlySeparated) {
             v = closest;
             distSq = upperSquared;
             converged = true;
@@ -991,6 +1078,10 @@ inline NPCResult npcGJKWithIterationLimitLocal(thread const NPCShape& a,
     // A finite last simplex is not evidence of separation. If the bounded
     // loop used its entire budget without one of the explicit convergence
     // conditions above, return invalid so callers fail the frame closed.
+    // A cycling query whose best support plane still bounds the separation
+    // robustly above zero is separated; report it at the upper distance.
+    if (NPC_GJK_PROVEN_SEPARATION && !converged && maxDistance > 0.0f && lowerBound > epsilon * sqrt(max(distSq, 0.0f)))
+        converged = true;
     if (!converged) {
         // Preserve the conservative simplex-distance upper bound for the
         // caller's bounded retry; all witness fields remain invalid.

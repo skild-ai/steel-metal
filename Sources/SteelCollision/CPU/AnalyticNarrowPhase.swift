@@ -5,7 +5,7 @@ import SteelCore
 //
 // OBB vs OBB SAT collision with face clipping and edge-edge closest points is
 // described by its author as a port of avbd-demo3d/collide.cpp (Chris
-// Giles; see PROVENANCE.md for the open licence question). Sphere, capsule and torus routines follow the same
+// Giles; see PROVENANCE.md for the open licence question). Sphere and capsule routines follow the same
 // conventions. Produces up to 8 contact points with stable feature keys that
 // a solver can use to warm-start.
 //
@@ -339,14 +339,6 @@ extension CPUNarrowPhase {
                 case .sphere: consider(-n * (0.5 * size.x), 0)
                 case .capsule:
                     for k in 0..<2 { consider(F3(0, 0, (Float(k) - 0.5) * size.x) - size.y * n, k) }
-                case .torus:
-                    let radial = F3(n.x, n.y, 0), r = length(radial)
-                    if r > 1e-6 { consider(-size.x / r * radial - size.y * n, 0) }
-                    else {
-                        for (k, axis) in [F3(1, 0, 0), F3(0, 1, 0), F3(-1, 0, 0), F3(0, -1, 0)].enumerated() {
-                            consider(axis * size.x - n * size.y, k)
-                        }
-                    }
                 case .cylinder, .cone, .ellipsoid:
                     let support = shape.shape.curvedSupport(direction: -n, size: size)
                     let radial = length(F3(n.x, n.y, 0))
@@ -442,7 +434,7 @@ extension CPUNarrowPhase {
         return .success(count)
     }
 
-    private static func colliderHullVertices(
+    static func colliderHullVertices(
         assets: [ConvexHullAsset], collider: CPUCollider
     ) -> [F3]? {
         if let assetID = collider.convexAssetID {
@@ -455,7 +447,7 @@ extension CPUNarrowPhase {
             ? nil : collider.convexHullVertices
     }
 
-    private static func convexShape(
+    static func convexShape(
         _ collider: CPUCollider, hullVertices: [F3]?
     ) -> ConvexNarrowPhase.Shape {
         if let hullVertices { return .convexHull(vertices: hullVertices) }
@@ -474,10 +466,6 @@ extension CPUNarrowPhase {
         case .cylinder: return .cylinder(radius: collider.size.x, halfHeight: collider.size.y, barrelRadius: collider.size.z)
         case .cone: return .cone(radius: collider.size.x, halfHeight: collider.size.y)
         case .ellipsoid: return .ellipsoid(radii: collider.size)
-        case .torus:
-            return .torus(
-                majorRadius: collider.size.x,
-                minorRadius: collider.size.y)
         }
     }
 
@@ -498,7 +486,7 @@ extension CPUNarrowPhase {
             : proxy.positionLin + anchor
     }
 
-    private static func ownerAnchor(
+    static func ownerAnchor(
         worldPoint: F3, body: CollisionProxy, collider: CPUCollider
     ) -> F3 {
         if collider.usesWorldSpaceRoundAnchor {
@@ -529,25 +517,6 @@ extension CPUNarrowPhase {
                 &contacts, &basisOut)
         case (.box, .box):
             return collideBoxBox(bodyA, bodyB, margin: margin, &contacts, &basisOut)
-        case (.torus, .sphere):
-            return collideTorusSphere(
-                bodyA, bodyB, torusIsA: true, margin: margin,
-                &contacts, &basisOut)
-        case (.sphere, .torus):
-            return collideTorusSphere(
-                bodyB, bodyA, torusIsA: false, margin: margin,
-                &contacts, &basisOut)
-        case (.torus, .box):
-            return collideTorusBox(
-                bodyA, bodyB, torusIsA: true, margin: margin,
-                &contacts, &basisOut)
-        case (.box, .torus):
-            return collideTorusBox(
-                bodyB, bodyA, torusIsA: false, margin: margin,
-                &contacts, &basisOut)
-        case (.torus, .torus):
-            return collideTorusTorus(
-                bodyA, bodyB, margin: margin, &contacts, &basisOut)
         case (.capsule, .sphere):
             return collideCapsuleSphere(
                 bodyA, bodyB, capsuleIsA: true, margin: margin,
@@ -567,14 +536,6 @@ extension CPUNarrowPhase {
         case (.capsule, .capsule):
             return collideCapsuleCapsule(
                 bodyA, bodyB, margin: margin, &contacts, &basisOut)
-        case (.torus, .capsule):
-            return collideTorusCapsule(
-                bodyA, bodyB, torusIsA: true, margin: margin,
-                &contacts, &basisOut)
-        case (.capsule, .torus):
-            return collideTorusCapsule(
-                bodyB, bodyA, torusIsA: false, margin: margin,
-                &contacts, &basisOut)
         default:
             preconditionFailure("curved convex shapes must use collideColliders")
         }
@@ -722,235 +683,6 @@ extension CPUNarrowPhase {
     }
 }
 
-// MARK: - Torus collision (implicit surface, alternating projection)
-
-/// Closest point on the torus SPINE circle (local frame: circle of radius R
-/// in the xy-plane) to a local-space point.
-@inline(__always)
-private func projectToSpine(_ p: F3, _ R: Float) -> F3 {
-    var d = F3(p.x, p.y, 0)
-    let len = length(d)
-    if len < 1e-6 { d = F3(1, 0, 0) } else { d /= len }
-    return d * R
-}
-
-extension CPUNarrowPhase {
-    /// Exact torus-sphere: project sphere center onto spine; tube vs sphere.
-    static func collideTorusSphere(
-        _ torus: CollisionProxy, _ sphere: CollisionProxy,
-        torusIsA: Bool, margin: Float,
-        _ contacts: inout [CPUContactPoint],
-        _ basisOut: inout (F3, F3, F3)
-    ) -> Int {
-        contacts.removeAll(keepingCapacity: true)
-        let R = torus.size.x, r = torus.size.y
-        let rs = sphere.size.x / 2
-        let qc = torus.positionAng.conjugate
-        let local = qc.act(sphere.positionLin - torus.positionLin)
-        let spine = projectToSpine(local, R)
-        let d = local - spine
-        let dist = length(d)
-        if dist > r + rs + margin { return 0 }
-        let nLocal = dist > 1e-6 ? d / dist : F3(0, 0, 1)
-        let nW = torus.positionAng.act(nLocal)  // torus -> sphere
-        let xTorus = torus.positionLin + torus.positionAng.act(spine + nLocal * r)
-        let xSphere = sphere.positionLin - nW * rs
-
-        let n = torusIsA ? -nW : nW  // B -> A
-        basisOut = orthonormalBasis(n)
-        var c = CPUContactPoint()
-        c.featureKey = 0
-        let (bodyA, xA, xB) = torusIsA ? (torus, xTorus, xSphere) : (sphere, xSphere, xTorus)
-        let bodyB = torusIsA ? sphere : torus
-        // both shapes are round: world-space offsets
-        c.rA = xA - bodyA.positionLin
-        c.rB = xB - bodyB.positionLin
-        contacts.append(c)
-        return 1
-    }
-
-    /// Torus-box via alternating projection: seed points around the spine,
-    /// project box<->spine until converged; keep up to 4 distinct contacts
-    /// (a torus resting flat on a box needs a multi-point base).
-    static func collideTorusBox(
-        _ torus: CollisionProxy, _ box: CollisionProxy,
-        torusIsA: Bool, margin: Float,
-        _ contacts: inout [CPUContactPoint],
-        _ basisOut: inout (F3, F3, F3)
-    ) -> Int {
-        contacts.removeAll(keepingCapacity: true)
-        let R = torus.size.x, r = torus.size.y
-        let half = box.size * 0.5
-        // work in box-local space; transform the spine circle there
-        let qbc = box.positionAng.conjugate
-        let c0 = qbc.act(torus.positionLin - box.positionLin)
-        let axis = qbc.act(torus.positionAng.act(F3(0, 0, 1)))
-        var u = abs(axis.x) > abs(axis.z) ? F3(-axis.y, axis.x, 0) : F3(0, -axis.z, axis.y)
-        u = normalize(u)
-        let v = cross(axis, u)
-
-        func spinePoint(_ a: Float) -> F3 { c0 + (u * cos(a) + v * sin(a)) * R }
-        func projectToSpineBL(_ p: F3) -> F3 {
-            var d = p - c0
-            d -= axis * dot(axis, d)
-            let len = length(d)
-            return len < 1e-6 ? c0 + u * R : c0 + d / len * R
-        }
-
-        var found:
-            [(
-                q: F3, b: F3, n: F3, dist: Float,
-                separation: Float
-            )] = []
-        for seed in 0..<8 {
-            var q = spinePoint(Float(seed) / 8 * 2 * .pi)
-            var b = F3.zero
-            for _ in 0..<5 {
-                b = simd_clamp(q, -half, half)
-                q = projectToSpineBL(b)
-            }
-            let d = q - b
-            var dist = length(d)
-            var n: F3
-            let separation: Float
-            if dist < 1e-6 {
-                // spine intersects the box: face ejection with TRUE depth
-                let pen = half - abs(b)
-                var axisI = 0
-                if pen.y < pen[axisI] { axisI = 1 }
-                if pen.z < pen[axisI] { axisI = 2 }
-                n = F3.zero
-                n[axisI] = b[axisI] >= 0 ? 1 : -1
-                b = q + n * pen[axisI]  // box surface point (true depth)
-                dist = 0
-                separation = -pen[axisI] - r
-            } else {
-                n = d / dist
-                separation = dist - r
-            }
-            if separation > margin { continue }
-            // dedup by spine point
-            if found.contains(where: { length($0.q - q) < 0.25 * R }) { continue }
-            if found.count < 4 {
-                found.append((q, b, n, dist, separation))
-            }
-        }
-        if found.isEmpty { return 0 }
-
-        // One manifold has one separating normal. A box threaded through a
-        // torus can produce equally deep samples on opposite faces; averaging
-        // those normals cancels to zero. Select the deepest patch and retain
-        // only its coherent face fan, as capsule-box does below.
-        let reference = found.min { $0.separation < $1.separation }!
-        let boxToTorusLocal = reference.n
-        let boxToTorus = box.positionAng.act(boxToTorusLocal)
-        let n = torusIsA ? boxToTorus : -boxToTorus  // B -> A
-        basisOut = orthonormalBasis(n)
-
-        for (i, f) in found.enumerated()
-        where dot(f.n, boxToTorusLocal) > 0.5 {
-            let xTorus =
-                box.positionLin
-                + box.positionAng.act(f.q - f.n * r)
-            let xBox = box.positionLin + box.positionAng.act(f.b)
-            var c = CPUContactPoint()
-            c.featureKey = Int32(i)
-            let (bodyA, xA, xB) = torusIsA ? (torus, xTorus, xBox) : (box, xBox, xTorus)
-            let bodyB = torusIsA ? box : torus
-            c.rA =
-                bodyA.shape == .box
-                ? rotate(bodyA.positionAng.conjugate, xA - bodyA.positionLin)
-                : xA - bodyA.positionLin
-            c.rB =
-                bodyB.shape == .box
-                ? rotate(bodyB.positionAng.conjugate, xB - bodyB.positionLin)
-                : xB - bodyB.positionLin
-            contacts.append(c)
-        }
-        return contacts.count
-    }
-
-    /// Torus-torus: alternating projection between the two spine circles
-    /// from several seeds; multiple contacts support interlocked rings.
-    static func collideTorusTorus(
-        _ a: CollisionProxy, _ b: CollisionProxy,
-        margin: Float,
-        _ contacts: inout [CPUContactPoint],
-        _ basisOut: inout (F3, F3, F3)
-    ) -> Int {
-        contacts.removeAll(keepingCapacity: true)
-        let Ra = a.size.x, ra = a.size.y
-        let Rb = b.size.x, rb = b.size.y
-        // world-space circle frames
-        let ca = a.positionLin
-        let axa = a.positionAng.act(F3(0, 0, 1))
-        let cb = b.positionLin
-        let axb = b.positionAng.act(F3(0, 0, 1))
-        var ua = abs(axa.x) > abs(axa.z) ? F3(-axa.y, axa.x, 0) : F3(0, -axa.z, axa.y)
-        ua = normalize(ua)
-        let va = cross(axa, ua)
-
-        func projA(_ p: F3) -> F3 {
-            var d = p - ca
-            d -= axa * dot(axa, d)
-            let l = length(d)
-            return l < 1e-6 ? ca + ua * Ra : ca + d / l * Ra
-        }
-        func projB(_ p: F3) -> F3 {
-            var d = p - cb
-            d -= axb * dot(axb, d)
-            let l = length(d)
-            return l < 1e-6
-                ? cb + normalize(cross(axb, axa + F3(0.01, 0, 0))) * Rb
-                : cb + d / l * Rb
-        }
-
-        var found: [(pa: F3, pb: F3)] = []
-        for seed in 0..<8 {
-            let ang = Float(seed) / 8 * 2 * .pi
-            var qa = ca + (ua * cos(ang) + va * sin(ang)) * Ra
-            var qb = F3.zero
-            for _ in 0..<6 {
-                qb = projB(qa)
-                qa = projA(qb)
-            }
-            if length(qa - qb) > ra + rb + margin { continue }
-            if found.contains(where: { length($0.pa - qa) < 0.25 * Ra }) { continue }
-            if found.count < 4 { found.append((qa, qb)) }
-        }
-        if found.isEmpty { return 0 }
-
-        // basis from the deepest contact's normal (b -> a)
-        var deep = found[0]
-        var minD = Float.greatestFiniteMagnitude
-        for f in found {
-            let d = length(f.pa - f.pb)
-            if d < minD {
-                minD = d
-                deep = f
-            }
-        }
-        var n = deep.pa - deep.pb
-        let nl = length(n)
-        n = nl > 1e-6 ? n / nl : F3(0, 0, 1)
-        basisOut = orthonormalBasis(n)
-
-        for (i, f) in found.enumerated() {
-            var nf = f.pa - f.pb
-            let l = length(nf)
-            nf = l > 1e-6 ? nf / l : n
-            var c = CPUContactPoint()
-            c.featureKey = Int32(i)
-            let xA = f.pa - nf * ra
-            let xB = f.pb + nf * rb
-            c.rA = xA - a.positionLin  // round: world offsets
-            c.rB = xB - b.positionLin
-            contacts.append(c)
-        }
-        return contacts.count
-    }
-}
-
 // MARK: - Capsule collision (segment + radius)
 
 @inline(__always)
@@ -1090,57 +822,5 @@ extension CPUNarrowPhase {
         c.rB = pb + n * rb - b.positionLin
         contacts.append(c)
         return 1
-    }
-
-    /// Torus spine sampled against the capsule segment (exact per sample) —
-    /// the round-on-round bearing pair.
-    static func collideTorusCapsule(
-        _ torus: CollisionProxy, _ cap: CollisionProxy,
-        torusIsA: Bool, margin: Float,
-        _ contacts: inout [CPUContactPoint],
-        _ basisOut: inout (F3, F3, F3)
-    ) -> Int {
-        contacts.removeAll(keepingCapacity: true)
-        let R = torus.size.x, rt = torus.size.y
-        let (p0, p1, rc) = capsuleSegment(cap)
-        let center = torus.positionLin
-        let axis = torus.positionAng.act(F3(0, 0, 1))
-        var u = abs(axis.x) > abs(axis.z) ? F3(-axis.y, axis.x, 0) : F3(0, -axis.z, axis.y)
-        u = normalize(u)
-        let v = cross(axis, u)
-
-        var found: [(q: F3, b: F3)] = []
-        var best: (q: F3, b: F3, dist: Float)? = nil
-        for k in 0..<32 {
-            let a = Float(k) / 32 * 2 * .pi
-            let q = center + (u * cos(a) + v * sin(a)) * R
-            let b = closestOnSegment(q, p0, p1)
-            let dist = length(q - b)
-            if best == nil || dist < best!.dist { best = (q, b, dist) }
-            if dist - rt - rc > margin { continue }
-            if found.contains(where: { length($0.q - q) < 0.35 * R }) { continue }
-            if found.count < 4 { found.append((q, b)) }
-        }
-        if found.isEmpty { return 0 }
-        var n = best!.q - best!.b
-        let l = length(n)
-        n = l > 1e-6 ? n / l : F3(0, 0, 1)  // capsule -> torus
-        let nBA = torusIsA ? n : -n  // B -> A
-        basisOut = orthonormalBasis(nBA)
-        for (i, f) in found.enumerated() {
-            var nf = f.q - f.b
-            let lf = length(nf)
-            nf = lf > 1e-6 ? nf / lf : n
-            var c = CPUContactPoint()
-            c.featureKey = Int32(i)
-            let xT = f.q - nf * rt
-            let xC = f.b + nf * rc
-            let (bodyA, xA, xB) = torusIsA ? (torus, xT, xC) : (cap, xC, xT)
-            let bodyB = torusIsA ? cap : torus
-            c.rA = xA - bodyA.positionLin
-            c.rB = xB - bodyB.positionLin
-            contacts.append(c)
-        }
-        return contacts.count
     }
 }

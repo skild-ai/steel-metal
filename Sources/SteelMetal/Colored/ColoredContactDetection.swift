@@ -33,6 +33,8 @@ struct ColoredContactDetection {
             (
                 .narrowPhase, narrowInputs, nil, size(32)
             ),
+            // One threadgroup of eight SIMD groups per mesh pair.
+            (.meshSDFContacts, narrowInputs, nil, size(256)),
             (.buildManifolds, narrowInputs, nil, size(64)),
         ]
     }
@@ -45,7 +47,7 @@ struct ColoredContactDetection {
         case .gridCount: return [(3, motion), (5, grid)]
         case .gridOffsets, .gridFill: return [(5, grid)]
         case .broadPhase: return [(3, motion), (6, grid)]
-        case .narrowPhase, .buildManifolds: return [(3, motion)] + manifoldBindings(pointsIndex: 6)
+        case .narrowPhase, .meshSDFContacts, .buildManifolds: return [(3, motion)] + manifoldBindings(pointsIndex: 6)
         case .contactSortBlocks, .contactSortMerge: return manifoldBindings(pointsIndex: 14)
         default: return []
         }

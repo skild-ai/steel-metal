@@ -1,6 +1,7 @@
 import Foundation
 import Metal
 import SteelCore
+import SteelCollision
 import simd
 
 /// The parameter block of one substep, as the kernels declare it (`StepParams` in Common.metal).
@@ -225,6 +226,8 @@ public final class ColoredSolver {
     var perWorldSceneFloats = false
     /// The model tables last uploaded. Live edits write the uploaded tables in place and persist
     /// through any reset that loads the same tables.
+    let meshSDFBuffers: [MTLBuffer]
+    var uploadedMeshSDF: [ColoredPackedScene.MeshSDFBuffer] = []
     var uploadedModel: (floats: ColoredPackedScene.Contents?, words: ColoredPackedScene.Contents?)?
     let bodyTable: Int
     private let keepWarm: GPUKeepWarm?
@@ -289,6 +292,8 @@ public final class ColoredSolver {
             }
             buffers[buffer] = try makeBuffer(contents.size, buffer.rawValue, shared: buffer == .sceneFloats || buffer == .sceneWords)
         }
+        meshSDFBuffers = try zip(scene.meshSDFBuffers, ["SDF shape headers", "SDF distance grids", "SDF samples"])
+            .map { try makeBuffer($0.0.size, $0.1, shared: true) }
         func constant(_ name: String) throws -> Int {
             guard let value = scene.constants[name] else {
                 throw ColoredSolverError.scene("the packed scene has no constant \(name)")
@@ -410,10 +415,21 @@ public final class ColoredSolver {
             ),
         ]
         let stages = ColoredStage.stages(constants: scene.constants)
-        for (stage, uses, groups, threads) in collision.stages + solvePlan where stages.compiled.contains(stage) {
-            let pipeline = try Self.makePipeline(stage, threads: threads, shaders: shaders, device: device)
+        // Every stage compiles at once: each library and pipeline builds in its own compiler process.
+        let plan = (collision.stages + solvePlan).filter { stages.compiled.contains($0.0) }
+        let built = try concurrentMap(plan.count) {
+            try Self.makePipeline(plan[$0].0, threads: plan[$0].3, shaders: shaders, device: device)
+        }
+        for (index, (stage, uses, groups, threads)) in plan.enumerated() {
+            let pipeline = built[index]
+            if stage.usesMeshSDF, pipeline.threadExecutionWidth != 32 {
+                throw ColoredSolverError.scene("mesh SDF collision requires a 32-lane SIMD group")
+            }
             var bindings = uses.map { (index: $0.0, buffer: buffers[$0.1]!) }
             bindings += collision.bindings(for: stage, motion: motion, grid: grid)
+            if stage.usesMeshSDF {
+                bindings += meshSDFBuffers.enumerated().map { (index: 21 + $0.offset, buffer: $0.element) }
+            }
             if stage == .solve || stage == .solveWide {
                 bindings += [
                     (index: 12, buffer: jointResponse), (index: 6, buffer: motion), (index: 17, buffer: bodyResponse),
@@ -441,8 +457,8 @@ public final class ColoredSolver {
             if stage == .contactReduce, scene.constants["REDUCE_RUNS"] == 1 {
                 bindings.append((index: 14, buffer: buffers[.rawContacts]!))
             }
-            var bindingStrides = [UInt64](repeating: 0, count: 20)
-            for binding in bindings { bindingStrides[binding.index] = strides[ObjectIdentifier(binding.buffer)]! }
+            var bindingStrides = [UInt64](repeating: 0, count: 27)
+            for binding in bindings where binding.index < bindingStrides.count { bindingStrides[binding.index] = strides[ObjectIdentifier(binding.buffer)]! }
             let dispatch = Dispatch(
                 stage: stage, strides: bindingStrides, pipeline: pipeline, bindings: bindings, groups: groups, threads: threads)
             if stages.encoded.contains(stage) { dispatches.append(dispatch) }
@@ -783,7 +799,7 @@ public final class ColoredSolver {
             if scene.constants["HAS_CURVED"] == 1 {
                 let words = worldContents(buffers[.counters]!, world).assumingMemoryBound(to: UInt32.self)
                 if words[Int(scene.constants["CURVED_QUERY_STATUS"]!)] != 0 {
-                    throw ColoredSolverError.scene("world \(world): curved convex contact query failed to converge")
+                    throw ColoredSolverError.scene("world \(world): convex contact query failed to converge")
                 }
             }
             if deferContactLoss { continue }
@@ -952,7 +968,8 @@ public final class ColoredSolver {
     /// Sizes the dispatches whose work the host cannot know while encoding, from the last frame
     /// that has finished. Every size does all the work; a good one does it fastest.
     ///
-    /// - The narrow phase: a threadgroup per pair of the last detection, with a quarter to spare.
+    /// - Narrow phase: one thread per ordinary pair and one SIMD group per mesh pair,
+    ///   with a quarter to spare.
     /// - The loops over contacts (the contact update, the reduction, the coloring, the rows): two
     ///   threads per contact of the last substep, in at most 32 threadgroups, which is as many as
     ///   an M5 runs at once; more only queue.
@@ -1171,7 +1188,10 @@ public final class ColoredSolver {
     private func encodeWhole(_ dispatch: Dispatch, parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder) {
         encoder.setComputePipelineState(dispatch.pipeline)
         var groups = dispatch.groups
-        if dispatch.stage == .narrowPhase { groups = MTLSize(width: narrowGroups, height: 1, depth: 1) }
+        // A threadgroup per candidate pair (the ordinary narrow phase and the mesh contacts pass).
+        if dispatch.stage == .narrowPhase || dispatch.stage == .meshSDFContacts {
+            groups = MTLSize(width: narrowGroups, height: 1, depth: 1)
+        }
         if [.buildManifolds, .reductionKeys, .reductionWinners].contains(dispatch.stage) {
             groups = MTLSize(width: updateGroups, height: 1, depth: 1)
         }

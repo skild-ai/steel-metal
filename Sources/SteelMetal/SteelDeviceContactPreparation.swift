@@ -12,6 +12,25 @@ final class SteelDeviceContactPreparation {
     private let clear, scatter, validate, prepare, prefix, compact: MTLComputePipelineState
     private let pairsRank, pairsBegin, pairsInsertOld, pairsIdentify, pairsAllocate, pairsSlots, pairsRelease,
         pairsCompact: MTLComputePipelineState
+    private let pageMetadata: MTLComputePipelineState
+    private struct ContactPages {
+        let header, counts, shapes, worlds, keys: MTLBuffer
+        init(device: MTLDevice, count: Int) throws {
+            func allocate(_ size: Int) throws -> MTLBuffer {
+                guard let buffer = device.makeBuffer(length: size, options: .storageModePrivate) else {
+                    throw SteelMetalRunError.scratchAllocationFailed(name: "contact page metadata", bytes: size)
+                }
+                return buffer
+            }
+            header = try allocate(16)
+            counts = try allocate(count * 4)
+            shapes = try allocate(count * 8)
+            worlds = try allocate(count * 4)
+            keys = try allocate(count * 8)
+        }
+    }
+    private var pages: ContactPages?
+    private var physicalPairCapacity = 0
     private let lookup, lookupNew, freeList: MTLBuffer
     /// Few worlds with many pairs prepare pair-parallel; many small worlds
     /// keep one serial owner per world, which is cheaper at that scale.
@@ -37,7 +56,11 @@ final class SteelDeviceContactPreparation {
             let base = w * stride
             forEachOccupiedContactSlot(live + base, count: stride) { slot, _ in
                 let id = base + slot
-                guard edit.affects(Int(keys[id].x), Int(keys[id].y), sources: sources) else { return }
+                let key = keys[id]
+                let shapeCount = max(1, Int(parameters.shapes))
+                let a = key.x >= 0 ? Int(key.x) % shapeCount : Int(key.x)
+                let b = key.y >= 0 ? Int(key.y) % shapeCount : Int(key.y)
+                guard edit.affects(a, b, sources: sources) else { return }
                 solver.invalidateContactHistory(pair: id)
             }
         }
@@ -47,8 +70,8 @@ final class SteelDeviceContactPreparation {
     var producerFailure: String {
         guard let header = producerHeader?.contents().assumingMemoryBound(to: UInt32.self) else { return "no batch" }
         var causes: [String] = []
-        if header[1] > parameters.sourceCapacity || header[0] > parameters.sourceCapacity {
-            causes.append("\(header[1]) body pairs demanded, the producer holds \(parameters.sourceCapacity)")
+        if Int(header[1]) > physicalPairCapacity || Int(header[0]) > physicalPairCapacity {
+            causes.append("\(header[1]) body pairs demanded, the producer holds \(physicalPairCapacity)")
         }
         if header[2] & 1 != 0 { causes.append("a convex query found no certified witness") }
         if header[2] & 2 != 0 { causes.append("a pair joined two worlds") }
@@ -80,6 +103,7 @@ final class SteelDeviceContactPreparation {
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try device.makeLabeledPipeline(library.makeFunction(name: name)!)
         }
+        pageMetadata = try pipeline("contact_page_metadata")
         prefix = try pipeline("contact_world_prefix")
         compact = try pipeline("contact_world_compact")
         clear = try pipeline("contact_world_clear")
@@ -151,13 +175,6 @@ final class SteelDeviceContactPreparation {
             hashCapacity: UInt32(hashCapacity))
     }
 
-    private func stagedInput(from batch: RigidContactMetalBatch) -> SteelStepContacts {
-        let storage = batch.storage
-        return .stream(.init(
-            records: storage.records, materials: storage.materials, pairContactCounts: storage.pairContactCounts,
-            capacity: solver.externalPairCapacity, deviceCount: totalPairs, indirectDispatch: solveDispatch))
-    }
-
     func resetHistory() {
         memset(occupied.contents(), 0, occupied.length)
     }
@@ -167,22 +184,36 @@ final class SteelDeviceContactPreparation {
     @discardableResult
     func encode(_ batch: RigidContactMetalBatch, into encoder: MTLComputeCommandEncoder) throws -> SteelStepContacts {
         let storage = batch.storage
-        guard let worlds = storage.pairWorlds, storage.pairCapacity > 0,
-            storage.pairCapacity <= min(Int(UInt32.max), Int.max / 512)
+        let stride = storage.contactStride
+        let extra = storage.overflow
+        let maxContacts = extra?.maxContactsPerPair ?? stride
+        let extraRows = extra?.rowCapacity ?? 0
+        guard let sourceWorlds = storage.pairWorlds, storage.pairCapacity > 0,
+            stride >= 8, stride.isMultiple(of: 8), stride <= Int(Int32.max),
+            maxContacts >= stride, maxContacts.isMultiple(of: 8), maxContacts <= Int(Int32.max),
+            extraRows >= 0, extraRows < Int(Int32.max), extraRows.isMultiple(of: 8),
+            extra == nil || (stride == 8 && extraRows > 0),
+            storage.pairCapacity <= (Int(Int32.max) - extraRows) / stride,
+            Int(parameters.shapes) <= Int(Int32.max) / (maxContacts / 8)
         else {
             throw SteelMetalRunError.invalidContactBuffers(
                 "resident contacts require explicit world metadata and positive capacity")
         }
-        let buffers: [(MTLBuffer, Int)] = [
-            (batch.header, 16), (storage.records, storage.pairCapacity * 8 * 64),
-            (storage.materials, storage.pairCapacity * 8 * 8), (storage.pairShapes, storage.pairCapacity * 8),
-            (storage.pairContactCounts, storage.pairCapacity * 4), (storage.pairFeatures, storage.pairCapacity * 32),
-            (worlds, storage.pairCapacity * 4),
+        let rowCapacity = storage.pairCapacity * stride + extraRows
+        var buffers: [(MTLBuffer, Int)] = [
+            (batch.header, 16), (storage.records, rowCapacity * 64),
+            (storage.materials, rowCapacity * 8), (storage.pairShapes, storage.pairCapacity * 8),
+            (storage.pairContactCounts, storage.pairCapacity * 4), (storage.pairFeatures, rowCapacity * 4),
+            (sourceWorlds, storage.pairCapacity * 4),
         ]
+        if let extra { buffers.append((extra.pairOffsets, storage.pairCapacity * 4)) }
         guard buffers.allSatisfy({ $0.0.device.registryID == solver.device.registryID && $0.0.length >= $0.1 }) else {
             throw SteelMetalRunError.invalidContactBuffers("resident contact buffer device or capacity mismatch")
         }
-        parameters.sourceCapacity = UInt32(storage.pairCapacity)
+        let blocks = maxContacts / 8
+        physicalPairCapacity = storage.pairCapacity
+        let pageCount = rowCapacity / 8
+        parameters.sourceCapacity = UInt32(pageCount)
         producerHeader = batch.header
         func dispatch(_ pipeline: MTLComputePipelineState, _ count: Int) {
             encoder.setComputePipelineState(pipeline)
@@ -201,11 +232,32 @@ final class SteelDeviceContactPreparation {
                 MTLSize(width: worldCount, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 1024, height: 1, depth: 1))
         }
+        var header = batch.header, contactCounts = storage.pairContactCounts
+        var shapes = storage.pairShapes, worlds = sourceWorlds, historyKeys = shapes
+        if blocks > 1 || extra != nil {
+            let layoutPages: ContactPages
+            if let pages, pages.counts.length / 4 >= pageCount {
+                layoutPages = pages
+            } else {
+                layoutPages = try ContactPages(device: solver.device, count: pageCount)
+                pages = layoutPages
+            }
+            var layout = SIMD4(UInt32(storage.pairCapacity), UInt32(blocks), parameters.shapes, UInt32(extraRows))
+            encoder.setBytes(&layout, length: MemoryLayout.size(ofValue: layout), index: 0)
+            bind([header, contactCounts, shapes, worlds, storage.pairFeatures,
+                  layoutPages.header, layoutPages.counts, layoutPages.shapes, layoutPages.worlds, layoutPages.keys, errors,
+                  extra?.pairOffsets ?? contactCounts])
+            encoder.setComputePipelineState(pageMetadata)
+            encoder.dispatchThreadgroups(MTLSize(width: storage.pairCapacity, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: pageMetadata.threadExecutionWidth, height: 1, depth: 1))
+            (header, contactCounts, shapes, worlds, historyKeys) =
+                (layoutPages.header, layoutPages.counts, layoutPages.shapes, layoutPages.worlds, layoutPages.keys)
+        }
         if pairParallel {
             encoder.setBytes(&parameters, length: MemoryLayout<Parameters>.stride, index: 0)
             bind([
-                batch.header, storage.pairContactCounts, worlds, counts, sourcePairs, errors,
-                storage.pairShapes, bodyMap, responds, storage.pairFeatures,
+                header, contactCounts, worlds, counts, sourcePairs, errors,
+                shapes, bodyMap, responds, storage.pairFeatures,
             ])
             dispatchWorldGroups(pairsRank)
             bind([lookup, lookupNew, historyState, reserved])
@@ -213,19 +265,20 @@ final class SteelDeviceContactPreparation {
             bind([historyState, occupied, keys, lookup])
             dispatch(pairsInsertOld, worldCount * capacity)
             bind([
-                counts, sourcePairs, storage.pairShapes, bodyMap, bodyA, bodyB, self.worlds,
+                counts, sourcePairs, shapes, bodyMap, bodyA, bodyB, self.worlds,
                 identities, slots, keys, reserved, lookup, lookupNew, historyState, errors,
             ])
+            encoder.setBuffer(historyKeys, offset: 0, index: 16)
             dispatch(pairsIdentify, worldCount * capacity)
             let warmNormals = solver.bNewtonWarmNormals ?? solver.bWarmStore
             bind([
-                counts, sourcePairs, storage.pairShapes, identities, reserved, occupied, keys,
+                counts, sourcePairs, historyKeys, identities, reserved, occupied, keys,
                 solver.bWarmStore, solver.bPatchFrictionAnchor, historyState, freeList, errors,
                 solver.bFrictionPatches, warmNormals,
             ])
             dispatchWorldGroups(pairsAllocate)
             bind([
-                counts, sourcePairs, storage.pairContactCounts, storage.pairFeatures, identities,
+                counts, sourcePairs, contactCounts, storage.pairFeatures, identities,
                 slots, occupied, features, solver.bWarmStore, solver.bPatchFrictionAnchor, errors,
                 solver.bFrictionPatches, warmNormals,
             ])
@@ -234,15 +287,15 @@ final class SteelDeviceContactPreparation {
             dispatch(pairsRelease, worldCount * capacity)
         } else {
             encoder.setBuffer(counts, offset: 0, index: 0)
-            encoder.setBuffer(batch.header, offset: 0, index: 1)
+            encoder.setBuffer(header, offset: 0, index: 1)
             encoder.setBuffer(dispatchArgs, offset: 0, index: 2)
             var sourceCapacity = parameters.sourceCapacity
             encoder.setBytes(&sourceCapacity, length: 4, index: 3)
             dispatch(clear, solver.model.worldCount)
             encoder.setBytes(&parameters, length: MemoryLayout<Parameters>.stride, index: 0)
             for (index, buffer) in [
-                batch.header, storage.pairContactCounts, worlds, counts,
-                sourcePairs, errors, storage.pairShapes, bodyMap, responds, storage.pairFeatures,
+                header, contactCounts, worlds, counts,
+                sourcePairs, errors, shapes, bodyMap, responds, storage.pairFeatures,
             ].enumerated() {
                 encoder.setBuffer(buffer, offset: 0, index: index + 1)
             }
@@ -251,7 +304,7 @@ final class SteelDeviceContactPreparation {
                 indirectBuffer: dispatchArgs, indirectBufferOffset: 0,
                 threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
             for (index, buffer) in [
-                counts, sourcePairs, storage.pairShapes, storage.pairContactCounts,
+                counts, sourcePairs, shapes, contactCounts,
                 storage.pairFeatures, bodyMap, responds, bodyA, bodyB,
                 self.worlds, identities, slots,
                 solver.bExternalWorldPairStart, keys, occupied, features, reserved, solver.bWarmStore,
@@ -263,7 +316,9 @@ final class SteelDeviceContactPreparation {
             encoder.setBuffer(historyState, offset: 0, index: 22)
             encoder.setBuffer(solver.bFrictionPatches, offset: 0, index: 23)
             encoder.setBuffer(solver.bNewtonWarmNormals ?? solver.bWarmStore, offset: 0, index: 24)
+            encoder.setBuffer(historyKeys, offset: 0, index: 25)
             dispatch(validate, solver.model.worldCount)
+            encoder.setBuffer(historyKeys, offset: 0, index: 3)
             dispatch(prepare, solver.model.worldCount)
         }
         for (index, buffer) in [counts, errors, solver.bExternalWorldPairStart, totalPairs, solveDispatch].enumerated()
@@ -281,6 +336,8 @@ final class SteelDeviceContactPreparation {
             encoder.setBuffer(buffer, offset: 0, index: index + 1)
         }
         if pairParallel { dispatch(pairsCompact, worldCount * capacity) } else { dispatch(compact, worldCount) }
-        return stagedInput(from: batch)
+        return .stream(.init(
+            records: storage.records, materials: storage.materials, pairContactCounts: contactCounts,
+            capacity: solver.externalPairCapacity, deviceCount: totalPairs, indirectDispatch: solveDispatch))
     }
 }

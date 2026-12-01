@@ -1,4 +1,6 @@
 import Foundation
+import SteelCollision
+import SteelCore
 import simd
 
 /// Packs a scene folder into the buffers and constants of the colored step.
@@ -423,6 +425,12 @@ public enum ColoredScenePacker {
 
         // Collision shapes and their hulls; shapes sharing vertex data share a hull.
         let shapes = input.shapes, hulls = input.hulls
+        guard shapes.allSatisfy({ ($0.geometry == .meshSDF) == ($0.meshSDF != nil) }) else {
+            throw ColoredSceneError.unsupported("a mesh SDF shape requires a cooked field")
+        }
+        let meshOwners = Set(shapes.lazy.filter { $0.meshSDF != nil }.map(\.body))
+        let hasMeshSDF = !meshOwners.isEmpty
+        var meshSDF = MeshSDFUpload()
         guard shapes.allSatisfy({ Float($0.surfaceMargin).isFinite && Float($0.gap).isFinite }) else {
             throw ColoredSceneError.unsupported("shape surface margins and gaps must be finite")
         }
@@ -675,7 +683,7 @@ public enum ColoredScenePacker {
         for shape in shapes {
             let body = shape.body
             if body < 0 || shape.geometry == .plane { continue }
-            let centre = array(input.bodies[body].centreOfMass), frame = array(shape.pose)
+            let centre = array(input.bodies[body].centreOfMass), frame = array(shape.collisionPose)
             let reach = shape.round.map { $0.isCapsule ? $0.radius + $0.halfHeight : $0.radius }
                 ?? shape.hull.map { hullRadii[$0] } ?? 0
             let distance = length(frame[0] - centre[0], frame[1] - centre[1], frame[2] - centre[2])
@@ -735,6 +743,7 @@ public enum ColoredScenePacker {
         let reductionGroup = SteelContactReduction.groups(for: Array(shapes.indices), body: { shapes[$0].body },
                                                           material: { materialKeys[$0].components })
         func geometryScale(_ shape: ColoredSceneInput.Shape) -> [Double] {
+            if let field = shape.meshSDF { return [Double(field.size.x), Double(field.size.y), Double(field.size.z)] }
             if let s = shape.curvedScale { return [s.x, s.y, s.z] }
             if shape.geometry == .sphere || shape.geometry == .capsule {
                 return [shape.round?.radius ?? .nan, shape.round?.halfHeight ?? .nan, 0]
@@ -762,7 +771,7 @@ public enum ColoredScenePacker {
                 // Zero is neutral. Owner 1 is global; owners 2 and above are local worlds 0 and up.
                 sceneWords[worldWords + i] = UInt32((input.bodies[b].world + 2) * 2 + (responds ? 1 : 0))
             }
-            let frame = array(shape.pose), plane = shape.geometry == .plane
+            let frame = array(shape.collisionPose), plane = shape.geometry == .plane
             let hull = shape.hull ?? 0
             sceneFloats.set([Double(shape.body), Double(hull), shape.friction, shape.gap], at: o)
             if !plane { boundedShapes.append((hull, max(0, shape.gap + shape.surfaceMargin))) }
@@ -775,7 +784,9 @@ public enum ColoredScenePacker {
                 [shape.restitution, shape.torsionalFriction, shape.rollingFriction, Double(shape.contactDimension)],
                 at: o + 16)
             sceneFloats.set([shape.stiffness, shape.damping, Double(reductionGroup[i]), shape.adhesion], at: o + 20)
-            sceneFloats.set([Double(shape.geometry.rawValue)] + geometryScale(shape), at: o + 24)
+            let scale = geometryScale(shape)
+            sceneFloats.set([Double(shape.geometry.rawValue)] + scale, at: o + 24)
+            if hasMeshSDF { try meshSDF.append(field: shape.meshSDF) }
         }
         // Hull geometry.
         var vertexCursor = 0, faceCursor = 0, faceVertexCursor = 0, edgeCursor = 0
@@ -839,11 +850,11 @@ public enum ColoredScenePacker {
                 case .ellipsoid: reach = max(s[0], max(s[1], s[2]))
                 case .box: reach = length(s[0], s[1], s[2])
                 case .plane: reach = 1.0e6
-                case .mesh, .convexHull: reach = 0.5 * hullDiagonals[shape.hull ?? 0]
+                case .mesh, .convexHull, .meshSDF: reach = 0.5 * hullDiagonals[shape.hull ?? 0]
                 }
                 radii[i] = reach
                 if shape.body >= 0 {
-                    let p = shape.pose.position, body = shapeCount + shape.body
+                    let p = shape.collisionPose.position, body = shapeCount + shape.body
                     radii[body] = max(radii[body], length(p.x, p.y, p.z) + reach)
                 }
             }
@@ -1246,6 +1257,7 @@ public enum ColoredScenePacker {
         constants["HAS_LOCAL_GRAVITY"] = hasLocalGravity ? 1 : 0
         constants["HAS_FREE_ARMATURE"] = hasFreeArmature ? 1 : 0
         constants["HAS_CURVED"] = hasCurved ? 1 : 0
+        if hasMeshSDF { constants["HAS_MESH_SDF"] = 1 }
         let family = options.constraintFamilies
         let familyStart = curvedQueryStatus + (hasCurved ? 1 : 0)
         let flagsOffset = familyStart + maxContacts + dofCount + loopJoints.count + mimics.count + bodyClosures.count
@@ -1315,6 +1327,13 @@ public enum ColoredScenePacker {
             name: input.name, constants: constants, buffers: buffers, framesPerSecond: input.framesPerSecond,
             gravity: SIMD3<Float>(input.gravity), substeps: substeps, iterations: iterations, settings: settings,
             capacity: capacity)
+        if hasMeshSDF {
+            packed.meshSDFBuffers = [
+                .bytes(contents(meshSDF.colliders.count * MemoryLayout<MeshSDFColliderGPU>.stride, meshSDF.colliders)),
+                .grids(meshSDF.distances),
+                .bytes(contents(meshSDF.samples.count * MemoryLayout<SIMD4<Float>>.stride, meshSDF.samples)),
+            ]
+        }
         packed.unsolvableGlobalArticulations = unsolvableGlobalArticulations.sorted()
         packed.mimicLayout = mimicLayout
         var loopLocations: [ColoredSceneInput.AuthoredLoop: ColoredPackedScene.LoopLocation] = [:]

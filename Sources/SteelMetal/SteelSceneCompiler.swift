@@ -74,8 +74,8 @@ public enum SteelSceneCompiler {
     /// Features the v1 Steel backend can honor.
     public static let supportedFeatures: SceneFeatures = [
         .rigidBodies, .hingeJoints, .sphericalJoints, .weldJoints,
-        .restitution, .capsules, .tori, .convexHulls,
-        .customStaticGeometry, .kinematicSurfaces,
+        .restitution, .capsules, .convexHulls,
+        .customStaticGeometry, .kinematicSurfaces, .meshSDF,
     ]
 
     public static func supports(_ scene: PhysicsScene) -> Bool {
@@ -661,21 +661,6 @@ public enum SteelSceneCompiler {
             case .cylinder, .cone, .ellipsoid:
                 let moments = body.shape.curvedMassProperties(size: SIMD3<Double>(body.size))
                 return (Float(moments.volume) * body.density, F3(moments.inertia) * body.density)
-            case .torus:
-                let major = body.size.x
-                let minor = body.size.y
-                let m = max(
-                    2 * .pi * .pi * major * minor * minor
-                        * body.density, 1e-6)
-                let diameter =
-                    m
-                    * (major * major / 2
-                        + 5 * minor * minor / 8)
-                let axis =
-                    m
-                    * (major * major
-                        + 3 * minor * minor / 4)
-                return (m, F3(diameter, diameter, axis))
             default:
                 let m = max(body.density * body.size.x * body.size.y * body.size.z, 1e-6)
                 let h = body.size / 2
@@ -696,7 +681,7 @@ public enum SteelSceneCompiler {
                     radius: size.y,
                     halfLength: size.x / 2)
             case .box: return .box(size / 2)
-            case .torus, .cylinder, .cone, .ellipsoid: return .none
+            case .cylinder, .cone, .ellipsoid: return .none
             }
         }
         func steelBody(_ i: Int) -> SteelBody {
@@ -710,8 +695,7 @@ public enum SteelSceneCompiler {
             }
             return SteelBody(
                 mass: m, inertia: d, com: .zero,
-                shape: collider.map { shape($0.shape, size: $0.size) }
-                    ?? .none,
+                shape: collider.map { $0.meshSDF == nil ? shape($0.shape, size: $0.size) : .none } ?? .none,
                 friction: collider?.friction ?? b.friction,
                 restitution: collider?.restitution ?? b.restitution,
                 gravityScale: b.gravityScale)
@@ -958,7 +942,7 @@ public enum SteelSceneCompiler {
                     radius: size.y,
                     halfLength: size.x / 2)
             case .box: return .box(size / 2)
-            case .torus, .cylinder, .cone, .ellipsoid: return .none
+            case .cylinder, .cone, .ellipsoid: return .none
             }
         }
 
@@ -974,7 +958,7 @@ public enum SteelSceneCompiler {
         var staticIndicesOfScene: [Int: [Int]] = [:]
         var contactShapeOfStatic: [Int32] = []
         for (colliderIndex, collider) in scene.colliders.enumerated()
-        where collider.collisionEnabled {
+        where collider.collisionEnabled && collider.meshSDF == nil {
             guard scene.bodies.indices.contains(collider.body) else { continue }
             let body = scene.bodies[collider.body]
             guard !body.isDynamic && !body.isParticle else { continue }

@@ -38,6 +38,14 @@ extension ColoredSceneInput {
         return shape
     }
 
+    /// A cooked mesh field. The pose refers to the source mesh's authored origin.
+    public mutating func meshSDF(body: Int, pose: Pose, field: MeshSDF, friction: Double) -> Shape {
+        var shape = Shape(body: body, pose: pose, geometry: .meshSDF, friction: friction)
+        shape.meshSDF = field
+        shape.hull = addBoxHull(halfExtents: 0.5 * SIMD3<Double>(field.size))
+        return shape
+    }
+
     /// The XY plane of `pose`, facing its +Z, fixed in the world.
     public static func plane(pose: Pose = Pose(), friction: Double) -> Shape {
         Shape(body: -1, pose: pose, geometry: .plane, friction: friction)
@@ -120,5 +128,14 @@ extension ColoredSceneInput.Options {
         sleepLinearThreshold = Double(solver.sleepLinearSpeed)
         sleepAngularThreshold = Double(solver.sleepAngularSpeed)
         sleepQuietTime = solver.sleepQuietTime.map(Double.init) ?? Double(solver.sleepSteps) * stepDuration
+    }
+}
+
+
+extension ColoredSceneInput.Shape {
+    var collisionPose: ColoredSceneInput.Pose {
+        guard let meshSDF else { return pose }
+        let rotation = simd_quatd(vector: pose.rotation).normalized
+        return .init(position: pose.position + rotation.act(SIMD3<Double>(meshSDF.center)), rotation: pose.rotation)
     }
 }

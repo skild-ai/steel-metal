@@ -17,7 +17,7 @@ extension VisualScene {
     /// whose body `accepts(world, body)`, with `poses` world-major in solver order and `offsets`
     /// the worlds' display offsets. Shapes of other bodies and world-fixed shapes neither count
     /// nor hide what is behind them, as in the WebGPU viewer, which skips undraggable hits.
-    /// Boxes, spheres, capsules and meshes are hit exactly; tori by sphere tracing their distance.
+    /// Boxes, spheres, capsules and meshes are hit exactly.
     public func pick(
         origin: SIMD3<Float>, direction: SIMD3<Float>, poses: [Transform], offsets: [SIMD3<Float>],
         accepts: (_ world: Int, _ body: Int) -> Bool
@@ -67,8 +67,6 @@ extension VisualGeometry {
             let s = denominator > 1e-9 ? (simd_dot(w, SIMD3(0, 0, 1)) - b * simd_dot(d, w)) / denominator : 0
             let z = min(max(s, -length / 2), length / 2)
             return Self.sphere(center: SIMD3(0, 0, z), radius: radius, origin: o, direction: d)
-        case .torus(let major, let minor):
-            return Self.torus(major: major, minor: minor, origin: o, direction: d)
         case .mesh(let vertices, let triangles, _):
             guard Self.sphere(center: .zero, radius: boundingRadius, origin: o, direction: d) != nil else { return nil }
             var nearest: Float?
@@ -114,24 +112,4 @@ extension VisualGeometry {
         return t >= 0 ? t : nil
     }
 
-    /// Sphere tracing of the torus's exact distance function (the torus in the xy plane), from
-    /// where the ray enters its bounding sphere until it leaves it.
-    private static func torus(major: Float, minor: Float, origin: SIMD3<Float>, direction: SIMD3<Float>) -> Float? {
-        let bound = major + minor
-        let b = simd_dot(origin, direction), c = simd_dot(origin, origin) - bound * bound
-        let discriminant = b * b - c
-        guard discriminant >= 0 else { return nil }
-        let exit = -b + discriminant.squareRoot()
-        guard exit >= 0 else { return nil }
-        var t = max(-b - discriminant.squareRoot(), 0)
-        let tolerance = max(minor, 1e-4) * 1e-3
-        for _ in 0..<256 {
-            let p = origin + t * direction
-            let distance = simd_length(SIMD2(simd_length(SIMD2(p.x, p.y)) - major, p.z)) - minor
-            if distance < tolerance { return t }
-            t += distance
-            if t > exit { return nil }
-        }
-        return nil
-    }
 }

@@ -200,7 +200,7 @@ def test_add_body_helper_composes_prop_with_loaded_asset():
     model.add_body(sm.Box((0.05, 0.05, 0.05)), mass=0.5, position=(0.4, 0.0, 0.2), name="cube")
     assert model.link_names[-1] == "cube"
     with pytest.raises(ValueError, match="cannot auto-compute inertia"):
-        model.add_body(sm.Torus(0.1, 0.02), mass=0.5)
+        model.add_body(sm.Cone(0.1, 0.05), mass=0.5)
     with sm.Sim(model, worlds=4, dt=1 / 60) as sim:
         sim.set_targets({"shoulder": 0.5})
         for _ in range(10):

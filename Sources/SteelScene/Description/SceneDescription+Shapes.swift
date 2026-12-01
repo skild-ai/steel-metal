@@ -1,4 +1,5 @@
 import simd
+import SteelCore
 import SteelMetal
 
 extension SceneDescription {
@@ -14,6 +15,7 @@ extension SceneDescription {
         /// Axis along local Z, apex at +halfLength.
         case cone(radius: Double, halfLength: Double)
         case convexHull(ConvexHull)
+        case meshSDF(MeshSDF)
         /// A zero-thickness rectangle in local XY. Each dimension is a half extent.
         case rectangularPlane(halfExtents: SIMD2<Double>)
         /// The infinite plane z = 0 of the shape frame, normal +Z.
@@ -29,6 +31,7 @@ extension SceneDescription {
             case let .ellipsoid(radii): return radii.max()
             case let .rectangularPlane(halfExtents): return simd_length(halfExtents)
             case .plane: return 1e6
+            case let .meshSDF(field): return Double(simd_length(field.center) + 0.5 * simd_length(field.size))
             case let .convexHull(hull):
                 guard let first = hull.vertices.first else { return 0 }
                 var lower = first, upper = first
@@ -49,6 +52,7 @@ extension SceneDescription {
             case .cylinder: return "cylinder"
             case .cone: return "cone"
             case .convexHull: return "convex hull"
+            case .meshSDF: return "mesh SDF"
             case .rectangularPlane: return "rectangular plane"
             case .plane: return "plane"
             }
@@ -61,6 +65,12 @@ extension SceneDescription {
         public var friction: Double
         /// Restitution coefficient in [0, 1].
         public var restitution: Double
+        /// Normal contact stiffness [N/m] and damping [N s/m] for compliant contact (Newton's
+        /// material `contact_stiffness`/`contact_damping`). Zero keeps the contact rigid. They act
+        /// only with `contact_compliance`, which the colored solver supports and the serial solver
+        /// rejects (SteelSolverConfiguration), so with compliance off both solvers ignore them.
+        public var contactStiffness = 0.0
+        public var contactDamping = 0.0
         /// Torsional and rolling friction lengths. A dimension of 4 enables spin and 6 adds rolling.
         public var contactDimension: Int?
         package var angular: SteelShapeAngularMaterial {

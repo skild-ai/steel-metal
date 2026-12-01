@@ -1,4 +1,5 @@
 import simd
+import SteelCore
 
 extension SceneDescription {
     /// The description with every length multiplied by `factor` (> 0): frames, centres of mass,
@@ -15,6 +16,7 @@ extension SceneDescription {
                 facePlanes: h.facePlanes.map { SIMD4($0.x, $0.y, $0.z, $0.w * Float(s)) },
                 faceStart: h.faceStart, faceVertices: h.faceVertices)
         }
+        var scaledMeshFields: [ObjectIdentifier: MeshSDF] = [:]
         func geometry(_ g: Geometry) -> Geometry {
             switch g {
             case .sphere(let r): return .sphere(radius: r * s)
@@ -24,6 +26,12 @@ extension SceneDescription {
             case let .ellipsoid(r): return .ellipsoid(radii: r * s)
             case let .cone(r, h): return .cone(radius: r * s, halfLength: h * s)
             case .convexHull(let h): return .convexHull(hull(h))
+            case let .meshSDF(field):
+                let key = ObjectIdentifier(field)
+                if let scaled = scaledMeshFields[key] { return .meshSDF(scaled) }
+                let scaled = field.scaled(by: Float(s))
+                scaledMeshFields[key] = scaled
+                return .meshSDF(scaled)
             case .rectangularPlane(let h): return .rectangularPlane(halfExtents: h * s)
             case .plane: return .plane
             }

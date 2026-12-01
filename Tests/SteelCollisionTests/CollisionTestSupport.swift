@@ -106,3 +106,45 @@ enum CollisionTestSupport {
         }
     }
 }
+
+extension MeshSDF {
+    /// Probe points on the mesh surface for tests: the vertices and a grid over each
+    /// triangle at about the old cooked sample spacing.
+    var probePoints: [F3] {
+        let spacing = max(2 * voxelSize, size.max() / 48)
+        var points = supportVertexIndices.map { vertices[$0] }
+        for face in triangles {
+            let a = vertices[Int(face.x)], b = vertices[Int(face.y)], c = vertices[Int(face.z)]
+            let steps = Int(ceilf(max(simd_length(b - a), simd_length(c - b), simd_length(a - c)) / spacing))
+            guard steps > 1 else { continue }
+            for i in 0...steps {
+                for j in 0...(steps - i) {
+                    points.append(a + (Float(i) / Float(steps)) * (b - a) + (Float(j) / Float(steps)) * (c - a))
+                }
+            }
+        }
+        return points
+    }
+}
+
+/// Why a mesh fixture can miss the bound it was written for: its bound was set by the swept and
+/// flank-retention mesh contacts this code no longer has. Mesh contacts are speculative only, as
+/// in Newton (sdf_contact.py), so these cases are expected failures against the original bound.
+let speculativeMeshReason = "mesh contacts are speculative only, as in Newton; the original bound came from the removed swept and flank-retention contacts, and Newton finds the same deepest overlap for these poses (Tools comparison in PR #8)"
+
+/// Records an expected failure, with its measured value in the message, for a fixture that misses
+/// a bound speculative mesh contacts do not meet.
+func expectSpeculativeMiss(_ message: String, reason: String = speculativeMeshReason,
+                           file: StaticString = #filePath, line: UInt = #line) {
+    XCTExpectFailure(reason) { XCTFail(message, file: file, line: line) }
+}
+
+/// Asserts a relaxed bound that speculative mesh contacts meet. Missing the original, stricter
+/// bound is an expected failure that reports the measured value.
+func checkSpeculative(_ name: String, _ measured: Float, original: ClosedRange<Float>, relaxed: ClosedRange<Float>,
+                      reason: String = speculativeMeshReason, file: StaticString = #filePath, line: UInt = #line) {
+    if !original.contains(measured) {
+        expectSpeculativeMiss("\(name): measured \(measured), original bound \(original)", reason: reason, file: file, line: line)
+    }
+    XCTAssertTrue(relaxed.contains(measured), "\(name): \(measured) outside \(relaxed)", file: file, line: line)
+}

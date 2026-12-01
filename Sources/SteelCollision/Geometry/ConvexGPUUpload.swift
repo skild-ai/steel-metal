@@ -1,3 +1,4 @@
+import Foundation
 import simd
 import SteelCore
 
@@ -606,3 +607,4 @@ enum ConvexGPUUploadBuilder {
         return upload
     }
 }
+

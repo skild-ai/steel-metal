@@ -7,7 +7,7 @@ using namespace metal;
 // list of oversized or shared items. Grouping (not full sorting) suffices:
 // count -> exclusive scan -> scatter -> per-cell rank sort.
 //
-// An item is a collider, or (21_broadphase_hierarchy.metal) a bounded
+// An item is a collider, or (BroadPhaseHierarchy.metal) a bounded
 // subtree of one compound body's colliders. Pairs are emitted in producer
 // order through a count / scan / emit sequence, so identical states give
 // identical pair lists without any scheduling-dependent atomic append.
@@ -71,8 +71,7 @@ bpItemCenter(device const float4* posLin, device const float4* posAng, thread co
     return posLin[item.owner].xyz + q_rotate(posAng[item.owner], item.localCenterRadius.xyz);
 }
 
-// Speculative reach granted to support-mapped pairs; mirrors
-// npSpeculativeCap in 30_box_features.metal.
+// Extra candidate reach of support-mapped pairs: it only widens their bounds.
 inline float bpSpeculativeCap(float radiusA, float radiusB, constant CollisionParams& P) {
     return min(0.25f, max(4.0f * P.collisionMargin, 3.0f * min(radiusA, radiusB)));
 }
@@ -423,4 +422,12 @@ kernel void bp_finalize_pairs(device const uint* pairCounts [[buffer(0)]],
     dispatchArgs[0] = (n + 63) / 64;
     dispatchArgs[1] = 1;
     dispatchArgs[2] = 1;
+    // The SDF query uses one 32-lane SIMD group per pair, two per dispatch group.
+    dispatchArgs[3] = (n + 1u) / 2u;
+    dispatchArgs[4] = 1;
+    dispatchArgs[5] = 1;
+    // The pair narrow phase uses one 32-thread threadgroup per pair.
+    dispatchArgs[6] = n;
+    dispatchArgs[7] = 1;
+    dispatchArgs[8] = 1;
 }

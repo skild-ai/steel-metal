@@ -8,7 +8,6 @@ extension VisualGeometry {
         case .box(let size): return simd_length(size) / 2
         case .sphere(let radius): return radius
         case .capsule(let length, let radius): return length / 2 + radius
-        case .torus(let major, let minor): return major + minor
         case .mesh(let vertices, _, _): return vertices.map(simd_length).max() ?? 0
         }
     }

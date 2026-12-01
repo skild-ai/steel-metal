@@ -22,6 +22,105 @@ final class USDAImporterTests: XCTestCase {
         XCTAssertEqual(geoms.map(\.adhesion), [6.25, 0])
     }
 
+    func testMeshCanOptIntoSignedDistanceCollision() throws {
+        let source = """
+            #usda 1.0
+            (
+                metersPerUnit = 1
+                upAxis = "Z"
+            )
+            def Mesh "tetrahedron" (
+                prepend apiSchemas = ["PhysicsCollisionAPI"]
+            ) {
+                point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)]
+                int[] faceVertexCounts = [3, 3, 3, 3]
+                int[] faceVertexIndices = [0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3]
+                custom int steel:sdfResolution = 16
+                custom float steel:sdfPadding = 0.2
+            }
+            """
+        let shape = try XCTUnwrap(USDAImporter().load(text: source).scene.shapes.first { $0.name == "/tetrahedron" })
+        guard case let .meshSDF(field) = shape.geometry else { return XCTFail("expected mesh SDF geometry") }
+        XCTAssertEqual(field.voxelSize, 1.0 / 16)
+        XCTAssertTrue(field.topology.isClosedManifold)
+        XCTAssertLessThan(try XCTUnwrap(field.sample(SIMD3(repeating: -0.25))).distance, 0)
+    }
+
+    func testDisabledMeshCollisionSkipsCookingAndKeepsTheVisual() throws {
+        let source = """
+            #usda 1.0
+            def Mesh "sheet" (prepend apiSchemas = ["PhysicsCollisionAPI"]) {
+                bool physics:collisionEnabled = false
+                point3f[] points = [(0, 0, 0), (0.0001, 0, 0), (0, 0.0001, 0)]
+                int[] faceVertexCounts = [3]
+                int[] faceVertexIndices = [0, 1, 2]
+                custom int steel:sdfResolution = 256
+            }
+            """
+        let scene = try USDAImporter().load(text: source).scene
+        XCTAssertFalse(scene.shapes.contains { $0.name == "/sheet" })
+        XCTAssertEqual(scene.visuals.count, 1)
+        guard case let .mesh(mesh) = scene.visuals[0].geometry else { return XCTFail("expected the mesh visual") }
+        XCTAssertEqual(mesh.positions.count, 3)
+    }
+
+    func testMeshSDFRejectsNonnumericAuthoredProperties() {
+        for (authored, attribute) in [
+            (#"custom string steel:sdfResolution = "16""#, "steel:sdfResolution"),
+            (#"custom int steel:sdfResolution = 16 custom token steel:sdfPadding = "true""#, "steel:sdfPadding"),
+        ] {
+            let source = """
+                #usda 1.0
+                def Mesh "sheet" (prepend apiSchemas = ["PhysicsCollisionAPI"]) {
+                    point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+                    int[] faceVertexCounts = [3]
+                    int[] faceVertexIndices = [0, 1, 2]
+                    \(authored)
+                }
+                """
+            XCTAssertThrowsError(try USDAImporter().load(text: source)) { error in
+                XCTAssertTrue(String(describing: error).contains(attribute), "\(error)")
+            }
+        }
+    }
+
+    func testOpenSDFSheetRequiresInertiaOnlyForADynamicBody() throws {
+        func sheet(schemas: String, mass: String = "") -> String {
+            """
+            #usda 1.0
+            (
+                metersPerUnit = 1
+                upAxis = "Z"
+            )
+            def Mesh "sheet" (prepend apiSchemas = [\(schemas)]) {
+                point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+                int[] faceVertexCounts = [3]
+                int[] faceVertexIndices = [0, 1, 2]
+                custom int steel:sdfResolution = 16
+                \(mass)
+            }
+            """
+        }
+        let fixed = #""PhysicsCollisionAPI""#
+        let dynamic = #""PhysicsCollisionAPI", "PhysicsRigidBodyAPI", "PhysicsMassAPI""#
+        let fixedScene = try USDAImporter().load(text: sheet(schemas: fixed)).scene
+        let fixedShape = try XCTUnwrap(fixedScene.shapes.first { $0.name == "/sheet" })
+        guard case .meshSDF = fixedShape.geometry else { return XCTFail("expected the static SDF collider") }
+        let massOnly = sheet(schemas: dynamic, mass: "float physics:mass = 2")
+        XCTAssertThrowsError(try USDAImporter().load(text: massOnly))
+        var options = USDAImporter.Options()
+        options.missingInertia = .computeOrPlaceholder()
+        let fallback = try USDAImporter(options: options).load(text: massOnly)
+        let body = try XCTUnwrap(fallback.scene.bodies.first)
+        XCTAssertEqual(body.mass, 2)
+        XCTAssertGreaterThan(body.inertia[0], 0)
+        let authored = try USDAImporter().load(text: sheet(schemas: dynamic, mass: """
+            float physics:mass = 2
+            float3 physics:diagonalInertia = (3, 3, 3)
+            """))
+        XCTAssertEqual(authored.scene.bodies.first?.inertia[0], 3)
+    }
+
     func testPhysicsSchemaSubset() throws {
         let asset = try USDAImporter().load(fixtures.appendingPathComponent("pendulum_and_cube.usda"))
         let d = asset.scene

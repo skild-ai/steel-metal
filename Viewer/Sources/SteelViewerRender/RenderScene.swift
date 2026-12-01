@@ -66,7 +66,6 @@ public final class RenderScene {
             case .box(let size): primitive = .box(size: size)
             case .sphere(let radius): primitive = .sphere(radius: radius)
             case .capsule(let length, let radius): primitive = .capsule(length: length, radius: radius)
-            case .torus(let major, let minor): primitive = .torus(majorRadius: major, minorRadius: minor)
             case .mesh(let vertices, let triangles, let flat):
                 var materialID: UInt32 = 0
                 if let texture = shape.texture {

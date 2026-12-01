@@ -159,6 +159,8 @@ extension VisualScene {
             guard let hull = try? ConvexHull(points: points) else { return .sphere(radius: size.x) }
             return .mesh(vertices: hull.vertices, triangles: hull.triangles, flat: false)
         case .convexHull(let hull): return .mesh(vertices: hull.vertices, triangles: hull.triangles, flat: true)
+        case .meshSDF(let field):
+            return .mesh(vertices: field.vertices.map { $0 + field.center }, triangles: field.triangles, flat: true)
         case .rectangularPlane(let h): return .box(size: F3(Float(2 * h.x), Float(2 * h.y), 0))
         case .plane: return .box(size: SIMD3(2.4, 2.4, 0.02))
         }

@@ -1,5 +1,6 @@
 import Foundation
 import simd
+import SteelCore
 import SteelScene
 
 /// Imports the UsdPhysics subset of a USDA (text) layer into a `SceneDescription`, natively.
@@ -21,7 +22,7 @@ import SteelScene
 ///   its convex hull whatever `physics:approximation` says) and `Plane` (`axis`); static when no
 ///   rigid-body ancestor; `physics:collisionEnabled`;
 /// - `material:binding:physics` to a `PhysicsMaterialAPI` prim: `physics:dynamicFriction`,
-///   `physics:restitution`;
+///   `physics:restitution`, `newton:contactStiffness`, `newton:contactDamping`;
 /// - joints `PhysicsRevoluteJoint`, `PhysicsPrismaticJoint` (`physics:axis`,
 ///   `physics:lowerLimit`/`upperLimit`, degrees for revolute), `PhysicsSphericalJoint`,
 ///   `PhysicsFixedJoint`: `physics:body0`/`body1`, `physics:localPos0/1`, `physics:localRot0/1`,
@@ -278,9 +279,22 @@ struct USDABuilder {
         for b in scene.bodies.indices {
             guard let spec = massSpecs[b] else { continue }
             let path = bodyOfPath.first { $0.value == b }?.key ?? scene.bodies[b].name
+            let explicitInertia = spec.inertia?.count == 3 && spec.inertia?.contains(where: { $0 > 0 }) == true
+            var estimatedOpenMesh = false
+            var missingOpenMeshVolume = false
             let parts = (collisionParts[b] ?? []).compactMap {
                 part -> (mass: Double, com: SIMD3<Double>, inertia: [Double])? in
-                guard let props = MassProperties.of(part.geometry), props.volume > 0 else { return nil }
+                let props: (volume: Double, centroid: SIMD3<Double>, inertia: [Double])?
+                if case let .meshSDF(field) = part.geometry, !field.topology.isClosedManifold,
+                    !explicitInertia, !scene.bodies[b].kinematic {
+                    let hull = try? ConvexHull(points: field.vertices.map { $0 + field.center })
+                    props = hull?.massProperties
+                    if let props, props.volume > 0 { estimatedOpenMesh = true }
+                    else { missingOpenMeshVolume = true }
+                } else {
+                    props = MassProperties.of(part.geometry)
+                }
+                guard let props, props.volume > 0 else { return nil }
                 let m = part.mass ?? (part.density ?? spec.density ?? 1000) * props.volume
                 let s = m / props.volume
                 return (
@@ -289,6 +303,13 @@ struct USDABuilder {
                 )
             }
             var total = AssetGeometry.combine(parts)
+            if missingOpenMeshVolume {
+                // A partial tensor cannot describe a body with a missing collider contribution.
+                total = try AssetGeometry.resolveMissingInertia(
+                    parts: [], policy: options.missingInertia, file: file, path: path, report: &report)
+            } else if estimatedOpenMesh {
+                report.convert(path, "physics:diagonalInertia", "estimated mass properties from the open mesh's convex envelope")
+            }
             if let mass = spec.mass, mass > 0 {
                 let factor = total.mass > 0 ? mass * kilograms / total.mass : 0
                 total.inertia = total.inertia.map { $0 * factor }
@@ -303,7 +324,7 @@ struct USDABuilder {
                 total.inertia = AssetGeometry.rotate(
                     inertia: [d[0] * s, 0, 0, 0, d[1] * s, 0, 0, 0, d[2] * s], by: axes)
             }
-            if total.mass <= 0 {
+            if total.mass <= 0 && !scene.bodies[b].kinematic {
                 let resolved = try AssetGeometry.resolveMissingInertia(
                     parts: [], policy: options.missingInertia, file: file, path: path, report: &report)
                 total = (resolved.mass, total.com, resolved.inertia)
@@ -335,6 +356,7 @@ struct USDABuilder {
         var pose = ScenePose(position: world.position, rotation: world.rotation)
         let geometry: SceneDescription.Geometry
         var mesh: TriangleMesh?
+        let collisionEnabled = prim.has("PhysicsCollisionAPI") && prim.attribute("physics:collisionEnabled")?.number != 0
         switch prim.typeName {
         case "Cube":
             let size = prim.attribute("size")?.number ?? 2
@@ -374,11 +396,32 @@ struct USDABuilder {
             guard triangles.allSatisfy({ Int(max($0.x, $0.y, $0.z)) < points.count }) else {
                 throw invalid(prim, "faceVertexIndices", "an index is out of range")
             }
+            let reverse = (prim.attribute("orientation")?.string == "leftHanded") != (s.x * s.y * s.z < 0)
             let m = TriangleMesh(
                 positions: points.map { SIMD3<Float>(Float($0[0] * s.x), Float($0[1] * s.y), Float($0[2] * s.z)) },
-                triangles: triangles)
+                triangles: reverse ? triangles.map { SIMD3($0.x, $0.z, $0.y) } : triangles)
             mesh = m
-            if prim.has("PhysicsCollisionAPI") {
+            if collisionEnabled, let resolution = prim.attribute("steel:sdfResolution") {
+                guard case let .number(sdfResolution) = resolution, (8...256).contains(sdfResolution),
+                      sdfResolution.rounded() == sdfResolution else {
+                    throw invalid(prim, "steel:sdfResolution", "expected an integer from 8 to 256")
+                }
+                var padding = 0.01
+                if let authored = prim.attribute("steel:sdfPadding") {
+                    guard case let .number(value) = authored, value >= 0, Float(value * unit).isFinite else {
+                        throw invalid(prim, "steel:sdfPadding", "expected finite nonnegative padding")
+                    }
+                    padding = value * unit
+                }
+                let soup = SurfaceMesh(vertices: m.positions,
+                    normals: Array(repeating: .zero, count: m.positions.count),
+                    triangles: m.triangles.map { (Int($0.x), Int($0.y), Int($0.z)) })
+                do {
+                    geometry = .meshSDF(try MeshSDF(mesh: soup, resolution: Int(sdfResolution), padding: Float(padding)))
+                } catch {
+                    throw invalid(prim, "steel:sdfResolution", "could not cook collision mesh: \(error)")
+                }
+            } else if collisionEnabled {
                 geometry = .convexHull(
                     try AssetGeometry.collisionHull(
                         m, maxVertices: options.maxHullVertices, element: prim.path,
@@ -394,7 +437,7 @@ struct USDABuilder {
         let color = prim.attribute("primvars:displayColor")?.items.first?.numbers.flatMap {
             $0.count == 3 ? SIMD3($0[0], $0[1], $0[2]) : nil
         }
-        guard prim.has("PhysicsCollisionAPI"), prim.attribute("physics:collisionEnabled")?.number != 0 else {
+        guard collisionEnabled else {
             let visual: SceneDescription.Visual.Geometry = mesh.map { .mesh($0) } ?? .shape(geometry)
             if geometry != .plane || mesh != nil {
                 scene.visuals.append(
@@ -421,6 +464,17 @@ struct USDABuilder {
         if let material = prim.relationship("material:binding:physics")?.first.flatMap({ primByPath[$0] }) {
             if let mu = material.attribute("physics:dynamicFriction")?.number { shape.material.friction = mu }
             if let e = material.attribute("physics:restitution")?.number { shape.material.restitution = e }
+            // Newton's compliant-contact coefficients. Force per length and force per speed scale
+            // with the stage mass unit only.
+            for (attribute, key) in [("newton:contactStiffness", \SceneDescription.Material.contactStiffness),
+                                     ("newton:contactDamping", \SceneDescription.Material.contactDamping)] {
+                guard let authored = material.attribute(attribute) else { continue }
+                guard let value = authored.number, value >= 0, (value * kilograms).isFinite,
+                      value * kilograms <= Double(Float.greatestFiniteMagnitude) else {
+                    throw invalid(material, attribute, "expected a finite non-negative contact coefficient")
+                }
+                shape.material[keyPath: key] = value * kilograms
+            }
             if material.attribute("physics:staticFriction") != nil {
                 report.ignore(
                     material.path, "physics:staticFriction", "one friction coefficient: the dynamic one is used")
