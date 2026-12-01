@@ -53,15 +53,20 @@ struct ColoredPackedScene {
     }
     float3 gravity(uint shape) const { return world_gravity(params, poses, scene_f, int(shape_field(shape, 0u).x)); }
 
+    float detection_interval() const {
+        return params.detection_slack < 0.0f ? params.dt : params.frame_dt;
+    }
+
     // The detection margin: the shapes' gaps, plus the most the pair can close before the next
     // detection (each shape's reach, the bodies' relative travel, half a frame of free fall).
     float threshold(uint sa, uint sb) const {
+        const float interval = detection_interval();
         const int body_a = int(shape_field(sa, 0u).x), body_b = int(shape_field(sb, 0u).x);
         const float3 va = body_a >= 0 ? twists[uint(body_a) * 2u].xyz : float3(0);
         const float3 vb = body_b >= 0 ? twists[uint(body_b) * 2u].xyz : float3(0);
         const float closing =
             poses[P_SHAPE + sa * 2u].w + poses[P_SHAPE + sb * 2u].w
-            + (length(vb - va) + 0.5f * max(length(world_gravity(params, poses, scene_f, body_a)), length(world_gravity(params, poses, scene_f, body_b))) * params.frame_dt) * params.frame_dt;
+            + (length(vb - va) + 0.5f * max(length(world_gravity(params, poses, scene_f, body_a)), length(world_gravity(params, poses, scene_f, body_b))) * interval) * interval;
         return min(shape_field(sa, 0u).w + shape_field(sb, 0u).w + closing, params.contact_gap)
                + shape_field(sa, 1u).w + shape_field(sb, 1u).w;
     }
@@ -193,9 +198,9 @@ struct ColoredPackedScene {
         raw[k * 5u + 4u] = float4(kc, shape_field(sa, 5u).y + shape_field(sb, 5u).y, ga, gb);
     }
 
-    // A contact from the shared packed narrow phase: detected once a frame.
+    // A contact from the shared packed narrow phase: detected once a frame, or every substep when configured.
     void emit(uint sa, uint sb, float3 p, float3 n, float phi, uint key) {
-        emit_contact(sa, sb, p, n, phi, key, params.frame_dt, false);
+        emit_contact(sa, sb, p, n, phi, key, detection_interval(), false);
     }
 };
 

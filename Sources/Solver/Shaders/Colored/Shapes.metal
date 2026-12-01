@@ -36,12 +36,13 @@ kernel void shape_poses(const device float4* scene_f [[buffer(0)]],
     const int body = int(scene_f[record].x);
     const uint hull = uint(scene_f[record].y);
 
+    const float interval = params.detection_slack < 0.0f ? params.dt : params.frame_dt;
     float3 origin = float3(0);
     float4 orientation = float4(0, 0, 0, 1);
     float swing = 0;
     if (body >= 0) {
         if (bodies.kind(body) != body_immovable) {
-            swing = length(twists[uint(body) * 2u + 1u].xyz) * bodies.radius(body) * params.frame_dt;
+            swing = length(twists[uint(body) * 2u + 1u].xyz) * bodies.radius(body) * interval;
         }
         const float3 centre = poses[P_BODY + uint(body) * 2u].xyz;
         orientation = poses[P_BODY + uint(body) * 2u + 1u];
