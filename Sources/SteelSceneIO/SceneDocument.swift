@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 import Foundation
 
 // The simulation part of `scene.json`, mirroring the keys Newton's exporter

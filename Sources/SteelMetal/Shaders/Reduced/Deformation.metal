@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // Contactless evaluator ported from CMG runtime/lab/lab_eval.metal at 6add693f.
 // Evaluate the skeletal tree and local displacement charts, differentiate the
 // resulting material point maps, and project the Stable Neo-Hookean and

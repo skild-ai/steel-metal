@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // The narrow phase of every ordinary pair (planes, boxes, spheres, capsules, cylinders, cones,
 // ellipsoids, hulls), shared by every solver: the colored step (ColoredPackedScene in
 // SteelMetal/Shaders/Colored/NarrowPhase.metal) and the serial producer (SerialPairScene in

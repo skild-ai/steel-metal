@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 import Foundation
 
 /// What the solvers and the contact producer allocate on the GPU, by name: the bytes of every

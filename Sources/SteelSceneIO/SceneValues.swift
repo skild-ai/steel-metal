@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 import Foundation
 
 // Small fixed-length values that `scene.json` writes as plain arrays. Each one decodes strictly: an

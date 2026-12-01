@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // Mesh contacts, after Newton's mesh collision (newton/_src/geometry):
 // - a mesh and a plane: every mesh vertex within reach of the plane;
 // - a mesh and a convex shape: the triangle hierarchy finds the nearby triangles

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // The broad phase: the shape pairs the narrow phase examines.
 //
 // A pair survives when the shapes belong to different bodies, at least one of them can move, the

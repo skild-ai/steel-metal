@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 /// Why the viewer cannot load, simulate or draw something.
 public enum ViewerError: Error, Equatable, CustomStringConvertible {
     /// The command line or a configuration is invalid.

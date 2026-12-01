@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 /// Shape values used to group contacts on one body. Newton scene files distinguish an omitted
 /// property from an explicitly authored zero, including after another property is edited.
 public struct ColoredMaterialKey: Sendable {

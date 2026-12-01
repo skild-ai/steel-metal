@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Robot descriptions from files: ``steel_metal.load("arm.urdf")``.
 
 ``load`` returns a model a ``Sim`` accepts, with link and joint names, so a

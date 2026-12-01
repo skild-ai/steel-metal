@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // The loaded step satisfies H du = df + d(J^T) lambda + J^T d(lambda).
 // Differentiate this equation on Steel's realized drive/stop/contact branch.
 kernel void contact_realized_drives(constant Config& c [[buffer(0)]],

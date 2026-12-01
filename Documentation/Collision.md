@@ -6,9 +6,9 @@ export to the contact ABI that `SteelCore` defines (`RigidContactStream`,
 oracle, and a Metal producer, `RigidContactGPUProducer`, which keeps everything on the GPU and plugs
 into the resident loop (`SteelResidentSolver`) without a host round trip.
 
-Both were ported from avbd-metal (`codex/steel-ordered-colored-solve` at `2f70381`, plus the
-collision fixes that only exist on avbd `main`, listed below), where the same code lived inside the
-AVBD solver as `GPUSolver` and `RigidContactCPUProducer`. The AVBD constraint solve, its warm-start
+Both were ported from avbd-metal, an earlier Metal physics project that is not public (commit
+`2f70381`, plus the collision fixes that only exist on its `main`, listed below), where the same code
+lived inside the AVBD solver as `GPUSolver` and `RigidContactCPUProducer`. The AVBD constraint solve, its warm-start
 state, and the cloth, soft-body, particle and cable paths were removed.
 
 ## 1. Where collision lives: its own target
@@ -29,9 +29,9 @@ What the code says:
   (kept/demanded/failure), the 8-slot pair layout, the (shape, world) identities and the feature
   ids for warm starting are consumed by `steel_contact_prepare.metal`. A separate package (c) would
   have to put these types in a third package or duplicate them, and every ABI change would become
-  a two-repository release. Nothing outside this package consumes contacts today: the renderer
-  (`metal-sim-renderer`) does not, the Newton exporter does not, and `mlx-robotics` will reach
-  collision through the Python package.
+  a two-repository release. Nothing outside this package consumes contacts today: the viewer's
+  renderer does not, the Newton exporter does not, and learning code reaches collision through the
+  Python package.
 - **Build time and isolation.** The Swift side compiles in seconds; the shaders compile at run
   time, so a separate package buys no build-time saving. A separate target already gives
   isolated tests (`SteelCollisionTests` depends on `SteelCore` and `SteelCollision` only, not on
@@ -274,6 +274,8 @@ property with a canonical sort of contacts by (body pair, feature, point bits)
 streams are additionally sorted by `(world, shapeA, shapeB, feature)`.
 
 ## 9. Carried over from avbd-metal
+
+The commits named in this section and the next are avbd-metal's.
 
 | Item | Status |
 | --- | --- |

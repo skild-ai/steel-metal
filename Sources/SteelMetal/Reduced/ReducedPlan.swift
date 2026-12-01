@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 import Metal
 
 /// The evaluator's GPU work lists and scratch offsets, prepared once per asset.

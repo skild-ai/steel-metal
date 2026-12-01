@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // The only file of the C layer that touches the solver. At the module rename
 // only these two imports change.
 import SteelCore

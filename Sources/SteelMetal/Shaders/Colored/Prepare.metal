@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // Prepare: everything the solve needs, built from the sorted contacts.
 //
 // At a detection (reduce_detected) the contacts are grouped into units, the runs of contacts of

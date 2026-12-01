@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 extension SceneDescription {
     /// A local world's bodies, constraints, filters and visuals, in source order. Each projection
     /// retains shared static shapes and standalone prescribed global bodies. Its state arrays have

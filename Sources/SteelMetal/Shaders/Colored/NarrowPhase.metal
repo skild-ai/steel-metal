@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // The colored narrow phase. Ordinary pairs: one threadgroup of 32 threads per candidate pair runs
 // the shared packed narrow phase (SteelCollision/Shaders/PackedNarrowPhase.metal). Mesh SDF pairs:
 // one threadgroup of up to eight SIMD groups per pair runs SteelCollision's mesh query (MeshContacts.metal), below.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // Assemble the reduced Hessian and gradient as J^T [C J | r].
 // Each SIMD group multiplies one sparse tile. The finish pass combines
 // the partial products and mirrors the symmetric Hessian.

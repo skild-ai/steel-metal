@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // Links and shapes added through the C API to a model loaded from a file (for example a free box
 // next to an imported arm) become part of its SceneDescription, so the one compile path stays.
 import CSteel

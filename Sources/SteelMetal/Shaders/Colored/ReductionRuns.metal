@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // Each sorted row tests the current competitors in its body-pair run. A single
 // winning slot proves survival, including exact score/identity ties.
 static inline uint sorted_body_pair(const device float4* contacts, uint c) {

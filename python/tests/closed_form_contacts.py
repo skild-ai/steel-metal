@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Closed-form 5 ms Steel fixture for a two-kilogram sphere on a level plane."""
 
 import numpy as np

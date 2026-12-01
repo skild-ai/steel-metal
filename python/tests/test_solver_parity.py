@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Solver settings, model construction and runtime behavior through the Python API."""
 import json
 from pathlib import Path

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Sampling MPC with nothing but the Sim API: random shooting over branched
 worlds swings a torque-limited pendulum from hanging to upright. This is the
 sketch in Documentation/PythonAPI.md; no planner library."""

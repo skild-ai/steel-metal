@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef RUN_TO_RUN
 #define RUN_TO_RUN 0
 #endif

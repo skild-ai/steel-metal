@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 import MetalKit
 
 /// The view's delegate: forwards to the renderer and times each draw call on the main thread for

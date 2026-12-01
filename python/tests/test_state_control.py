@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Reset, state writes, branching, snapshots, failure policies, solve
 configuration and pipelined steps, on a contact-rich model (bitwise checks)."""
 

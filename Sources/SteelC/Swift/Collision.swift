@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // The collision pipeline behind a C model: SteelCollision's Metal producer,
 // built from the model's shapes, running inside the resident loop.
 import CSteel

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Interleaved A/B timing of steel-bench variants (Documentation/Performance.md).
 
     ab_bench.py --rounds 4 --cooldown 5 --variant before='/path/a/steel-bench' \

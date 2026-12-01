@@ -3,19 +3,26 @@
 ## Newton
 
 `Sources/SteelCollision/CPU/ConvexNarrowPhase.swift` and the generic convex path in
-`Sources/SteelCollision/Shaders/31_support_mapping.metal`,
-`32_polyhedral_manifold.metal` and `33_polyhedral_separation.metal` (ported from avbd-metal's
-`ConvexNarrowPhase.swift` and `30`/`31_*narrowphase.metal`) are altered Swift and Metal
-implementations inspired by the support mapping, MPR, GJK simplex, and contact
-manifold implementations in Newton commit
-`37b75a212112cebc35bdbfb521357b8a2900d6be`, plus centered-box MPR support from
-commit `8e2f385a`:
+`Sources/SteelCollision/Shaders/SupportMapping.metal` and
+`Sources/SteelCollision/Shaders/PackedNarrowPhase.metal` are altered Swift and Metal
+implementations inspired by the support mapping, MPR, GJK simplex, and contact manifold
+implementations in Newton commit `37b75a212112cebc35bdbfb521357b8a2900d6be`, plus centered-box MPR
+support from commit `8e2f385a`:
 
 - `newton/_src/geometry/support_function.py`
 - `newton/_src/geometry/mpr.py`
 - `newton/_src/geometry/simplex_solver.py`
 - `newton/_src/geometry/multicontact.py`
 - `newton/_src/geometry/collision_convex.py`
+
+`Sources/SteelCollision/Shaders/MeshContacts.metal`,
+`Sources/SteelCollision/CPU/MeshSDFNarrowPhase.swift`, and the icosahedron reduction normals in
+`Sources/SteelCollision/Metal/CollisionGPUTypes.swift` are altered Metal and Swift implementations
+inspired by Newton's `newton/_src/geometry/sdf_contact.py`, `contact_reduction.py`, and
+`narrow_phase.py`.
+
+`Sources/SteelMetal/Shaders/Shared/GyroscopicVelocity.metal` is a port of `_gyroscopic_velocity`
+in Newton's `newton/_src/solvers/steel/kernels.py`.
 
 Copyright (c) 2025 The Newton Developers.
 
@@ -76,54 +83,47 @@ the following restrictions:
    misrepresented as being the original software.
 3. This notice may not be removed or altered from any source distribution.
 
-## Stanford 3D Scanning Repository models
+## avbd-demo3d
 
-The bundled Stanford Bunny, Dragon, and Armadillo visual meshes, cooked
-collision compounds, and debug meshes are derivatives of scan reconstructions
-published by the Stanford University Computer Graphics Laboratory.
+The oriented-box separating-axis test, face clipping and edge-edge contacts in
+`Sources/SteelCollision/CPU/AnalyticNarrowPhase.swift` are an altered port of `collide.cpp` in
+avbd-demo3d (<https://github.com/savant117/avbd-demo3d>).
 
-Stanford permits research use and free redistribution with acknowledgement,
-but prohibits commercial use and inclusion in a product for sale without its
-permission, except for scholarly journals and books. These assets are not
-covered by this repository's software license. Exact source and derivative
-hashes are recorded in
-`Sources/GPUSimDemos/Assets/classic/PROVENANCE.md`.
+MIT License
 
-Official terms and credits:
-<https://graphics.stanford.edu/data/3Dscanrep/>
+Copyright (c) 2025 Chris Giles
 
-Stanford asks users to remember that the Dragon is a symbol of Chinese culture.
-AVBD keeps the bundled model intact and undeformed. Its tabletop rigid-body
-demo changes only the object's whole-body pose under physics, analogous to
-moving a physical reproduction of the scanned object.
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
 
-## Solid Utah Teapot
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
 
-The bundled Utah Teapot is derived from the solid STL published by Nik Clark
-(`zzubnik`) under the Creative Commons CC0 1.0 Universal public-domain
-dedication.
-
-- Source: <https://commons.wikimedia.org/wiki/File:Utah_teapot_(solid).stl>
-- CC0 1.0: <https://creativecommons.org/publicdomain/zero/1.0/>
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ## CoACD
 
-In avbd-metal, `Tools/cook_convex_asset.py` invoked an independently installed,
-exact-version CoACD Python package to generate offline convex compounds; this repository
-reads such compounds (`SteelCore` `ConvexCompoundAsset`, consumed by `SteelCollision`) but
-neither vendors, links nor runs CoACD. The checked-in demonstration
-assets record CoACD `1.0.11`, their full parameters, seed, and source hashes.
+`SteelCore`'s `ConvexCompoundAsset` reads convex compounds that CoACD can generate offline. This
+repository neither vendors, links nor runs CoACD. The test fixture
+`Tests/SteelCoreTests/Fixtures/concave-u.avbdconvex.json` records the CoACD version
+(`1.0.11`), parameters and seed that produced it.
 
-Copyright (c) 2022 Xinyue Wei, Minghua Liu.
-
-CoACD's root project is distributed under the MIT License. Installers should
-review the licenses of the exact CoACD distribution and its dependencies; this
-repository deliberately does not redistribute CoACD's mixed third-party source
-tree.
+CoACD is Copyright (c) 2022 Xinyue Wei, Minghua Liu, and its root project is distributed under
+the MIT License.
 
 ## Apache License 2.0 text
 
-The Newton-derived file identified above is distributed under these terms:
+The Newton-derived files identified above are distributed under these terms:
 
 ```text
                                  Apache License

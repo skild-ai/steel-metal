@@ -1,0 +1,30 @@
+steel-metal
+Copyright 2026 Skild AI and the Steel contributors.
+The authors are listed in AUTHORS.
+
+steel-metal is an implementation of Steel on Apple's Metal API. Steel was
+created by Skild AI in collaboration with NVIDIA. Its reference implementation
+is SolverSteel in Newton (https://github.com/newton-physics/newton), the
+open-source physics engine hosted by the Linux Foundation.
+
+Some files are altered ports of Newton code, or of other third-party code, and
+keep their original copyright and SPDX notices. They are listed, with the full
+license texts, in THIRD_PARTY_NOTICES.md. The Apache-2.0 license applies to the
+project code and documentation, not automatically to third-party code, data or
+trademarks.
+
+The first versions of the solver and collision code came from avbd-metal, an
+earlier Skild AI Metal physics project that is not public. Its history was not
+carried over.
+
+Test fixtures:
+Five scene folders in Tests/SteelSceneIOTests/Fixtures (d6, kinematic,
+linkages, load_friction, ragdoll) come from steel-webgpu
+(https://github.com/skild-ai/steel-webgpu, Apache-2.0); the LICENSE.md next to
+them carries its notice. The other test fixtures were written, generated or
+captured for this project or for avbd-metal.
+
+Trademarks:
+Skild, Skild AI and the Skild logo are trademarks of Skild AI and are not
+licensed under Apache-2.0. Apple, Apple silicon, Metal and macOS are trademarks
+of Apple Inc.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 import simd
 
 /// Principal axes of a symmetric 3x3 inertia tensor: `I = R diag(moments) R^T`, with `R` a proper

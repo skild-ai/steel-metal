@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Per-world model parameters: the simulation-side seam for domain randomization.
 
 The simulator draws nothing itself. ``randomize`` draws per-world values from

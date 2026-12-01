@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // The solve: warm start, every sweep over the row colors with propagation through the
 // articulations after each, the velocity pass, integration, and the tables the next substep
 // warm-starts from.

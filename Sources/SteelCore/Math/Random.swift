@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 /// Deterministic RNG shared by reproducible scenes, robot randomization, and
 /// reinforcement-learning tasks.
 public struct SplitMix64 {

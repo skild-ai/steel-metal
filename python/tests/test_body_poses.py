@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Body pose buffers: forward kinematics of joint_q, zero-copy, through step, reset and set_state."""
 
 import math

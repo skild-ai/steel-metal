@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // External producers emit separate manifolds for convex leaves. Assemble the Newton
 // footprint in body-pair order, while leaving the original witnesses in the producer's
 // layout for contact reporting, normal warm starts and the row allocator.

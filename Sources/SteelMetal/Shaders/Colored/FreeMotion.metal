@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 // The mouse spring on a free body: a damped point spring, applied as the impulse that gives
 // the grab point exactly the spring's velocity change. Using the point's effective mass keeps
 // light bodies grabbed far from their centre stable.

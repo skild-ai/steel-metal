@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
 /// A scene feature the Steel solver model cannot represent exactly. Every rejection names one of
 /// these, so a caller (or a test) can tell exactly which part of Newton's model was not compiled.
 public enum SceneFeature: String, Sendable, CaseIterable, Equatable {
