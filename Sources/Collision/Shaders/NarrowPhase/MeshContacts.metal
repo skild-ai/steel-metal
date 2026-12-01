@@ -25,6 +25,7 @@ struct MeshSDFCollider {
     uint2 edgeRange;         // feature edges, two records each
     uint2 triangleTree;      // triangle hierarchy [start, end)
     uint2 reserved;
+    float4 cell;             // per-axis cell size (Newton's texture layout), w the largest
 };
 
 struct MeshSDFPair {
@@ -49,8 +50,8 @@ struct MeshQueryData {
 
 inline bool sampleMeshSDF(float3 point, MeshSDFCollider field, device const float* distances,
                           thread float& distance, thread float3& gradient) {
-    float voxel = field.originVoxel.w;
-    float3 p = (point - field.originVoxel.xyz) / voxel;
+    const float3 cell = field.cell.xyz;
+    float3 p = (point - field.originVoxel.xyz) / cell;
     uint3 dims = field.dimensionsOffset.xyz;
     if (any(p < 0.0f) || any(p > float3(dims - 1u))) return false;
     uint3 b = min(uint3(p), dims - 2u);
@@ -65,7 +66,7 @@ inline bool sampleMeshSDF(float3 point, MeshSDFCollider field, device const floa
     float z0 = mix(z0y0, z0y1, f.y), z1 = mix(z1y0, z1y1, f.y);
     distance = mix(z0, z1, f.z);
     gradient = float3(mix(mix(d100-d000, d110-d010, f.y), mix(d101-d001, d111-d011, f.y), f.z),
-                      mix(z0y1-z0y0, z1y1-z1y0, f.z), z1-z0) / voxel;
+                      mix(z0y1-z0y0, z1y1-z1y0, f.z), z1-z0) / cell;
     return true;
 }
 
@@ -75,7 +76,7 @@ inline bool sampleMeshSDF(float3 point, MeshSDFCollider field, device const floa
 inline float sampleMeshSDFClamped(float3 point, MeshSDFCollider field, device const float* distances,
                                   thread float3& direction) {
     const float3 lower = field.originVoxel.xyz;
-    const float3 upper = lower + float3(field.dimensionsOffset.xyz - 1u) * field.originVoxel.w;
+    const float3 upper = lower + float3(field.dimensionsOffset.xyz - 1u) * field.cell.xyz;
     const float3 clamped = clamp(point, lower, upper);
     float value;
     float3 gradient;
@@ -227,6 +228,44 @@ struct MeshReduction {
         const float3 cellf = (local / max(reference.dimensions.xyz, float3(1.e-8f)) + .5f) * float3(grid);
         const uint3 cell = uint3(clamp(cellf, float3(0), float3(grid - 1u)));
         const uint voxel = min(cell.x + grid.x * (cell.y + grid.y * cell.z), meshVoxelSlots - 1u);
+        offerSlot(meshNormalBins * (meshSpatialDirections + 1u) + voxel, -gap, id);
+    }
+
+    // A mesh-mesh edge candidate, reduced as Newton's
+    // _export_and_reduce_contact_centered_two_spatial_depths: every candidate within the gap competes
+    // for the spatial slots, an inner one (closer than about a voxel) outranking any outer one; only
+    // inner candidates take the deepest slot of their normal bin and a voxel slot, the voxel cell taken
+    // in the frame of the mesh that owns the edge.
+    void offerTiered(float3 point, float3 normal, float gap, uint id, bool inner, NPCShape owner) const {
+        uint bin = 0;
+        float best = -FLT_MAX;
+        for (uint i = 0; i < meshNormalBins; ++i) {
+            const float cosine = dot(normal, meshBinNormals[i]);
+            if (cosine > best) {
+                best = cosine;
+                bin = i;
+            }
+        }
+        const uint base = bin * (meshSpatialDirections + 1u);
+        const uint low = meshCandidateBlock - 1u - (id & (meshCandidateBlock - 1u));
+        const float3 pole = meshBinNormals[bin], seed = abs(pole.y) < .9f ? float3(0, 1, 0) : float3(1, 0, 0);
+        const float3 u = normalize(seed - pole * dot(seed, pole)), v = cross(pole, u);
+        const float3 offset = point - reference.center;
+        const float2 position = float2(dot(offset, u), dot(offset, v));
+        for (uint i = 0; i < meshSpatialDirections; ++i) {
+            const float angle = float(i) * (2.f * M_PI_F / float(meshSpatialDirections));
+            const float score = dot(position, float2(cos(angle), sin(angle)));
+            const uint packed = (inner ? 0x80000000u : 0u) | ((meshOrderedScore(score) >> 11u) << 10u) | low;
+            atomic_fetch_max_explicit(bins + base + i, max(packed, 1u), memory_order_relaxed);
+        }
+        if (!inner) return;
+        offerSlot(base + meshSpatialDirections, -gap, id);
+        const float3 local = q_rotate(q_conj(owner.rotation), point - owner.center);
+        const float3 size = max(owner.dimensions.xyz, float3(1.e-8f));
+        const uint3 cells = meshVoxelGrid(size);
+        const float3 cellf = (local / size + .5f) * float3(cells);
+        const uint3 cell = uint3(clamp(cellf, float3(0), float3(cells - 1u)));
+        const uint voxel = min(cell.x + cells.x * (cell.y + cells.y * cell.z), meshVoxelSlots - 1u);
         offerSlot(meshNormalBins * (meshSpatialDirections + 1u) + voxel, -gap, id);
     }
 
@@ -556,12 +595,28 @@ struct MeshPairQuery {
         const float3 edge = v1 - v0;
         const float length2 = length_squared(edge);
         const float inverseLength = length2 > 0.f ? rsqrt(length2) : 1.e12f;
-        const float floor = .5f * min(precision, .5f * field(targetSide).originVoxel.w) * inverseLength;
+        // Newton's search precision: the margins, at most the queried field's voxel radius.
+        const float floor = .5f * min(precision, .5f * length(field(targetSide).cell.xyz)) * inverseLength;
         float a = 0.f, b = 1.f, x = .5f, w = .5f, v = .5f;
         float fx = midpoint, fw = midpoint, fv = midpoint;
         float d = 0.f, e = 0.f;
         float3 unused;
-        for (uint iteration = 0; iteration < 5u; ++iteration) {
+        // Newton's texture path (do_edge_sdf_collision_func): sample a symmetric golden pair first,
+        // use the three values to tighten the bracket, then spend three Brent queries.
+        if (floor < .25f) {
+            const float left = .5f - .5f * golden, right = .5f + .5f * golden;
+            const float fl = distance_on(targetSide, v0 + edge * left, unused);
+            const float fr = distance_on(targetSide, v0 + edge * right, unused);
+            if (fl < fx && fl <= fr) {
+                b = .5f; x = left; fx = fl; w = .5f; fw = midpoint; v = right; fv = fr;
+            } else if (fr < fx) {
+                a = .5f; x = right; fx = fr; w = .5f; fw = midpoint; v = left; fv = fl;
+            } else {
+                a = left; b = right; w = left; fw = fl; v = right; fv = fr;
+            }
+        }
+        const uint iterations = floor < .25f ? 3u : 5u;
+        for (uint iteration = 0; iteration < iterations; ++iteration) {
             const float m = .5f * (a + b);
             const float tol = max(1.e-2f * abs(x) + 1.e-8f, floor), tol2 = 2.f * tol;
             if (abs(x - m) <= tol2 - .5f * (b - a)) break;
@@ -636,7 +691,7 @@ struct MeshPairQuery {
         // kept when it agrees with the field within the cell's half diagonal.
         if (gap < 0.f && length_squared(direction) < 1.e-6f) {
             const MeshSDFCollider f = field(targetSide);
-            const float tolerance = 0.8660254f * f.originVoxel.w;
+            const float tolerance = .5f * length(f.cell.xyz);
             const float radius = (tolerance - gap) * 1.01f;
             float bestSquared = radius * radius;
             float3 closest;
@@ -676,45 +731,50 @@ struct MeshPairQuery {
         const float3 v0 = offset + q_rotate(rotation, e0), v1 = offset + q_rotate(rotation, e1);
         float3 direction;
         const float midpoint = distance_on(targetSide, .5f * (v0 + v1), direction);
-        if (!(midpoint <= .5f * distance(v0, v1) + reach)) return 0u;
-        uint mask = 0u, endpoint;
+        const float halfLength = .5f * distance(v0, v1);
+        if (!(midpoint <= halfLength + reach)) return 0u;
+        uint endpoint;
         float3 local;
         const float gap = edge_search(v0, v1, midpoint, targetSide, local, endpoint);
-        // An endpoint winner is that endpoint's own candidate.
-        if (gap < reach && endpoint == 0u) {
-            distance_on(targetSide, local, direction);
-            edge_finish(side, local, gap, direction, pa[0], pb[0], pn[0]);
-            mask |= 1u;
+        // Newton's mesh_sdf_contact_passes_inner_cull_consistency: a penetration the gap-widened
+        // search found must also pass the inner edge cull of a 1-Lipschitz distance field.
+        if (gap < precision) {
+            const float cull = halfLength + precision;
+            const MeshSDFCollider f = field(targetSide);
+            const float3 lower = f.originVoxel.xyz, upper = lower + float3(f.dimensionsOffset.xyz - 1u) * f.cell.xyz;
+            const float3 center = .5f * (v0 + v1);
+            if (length_squared(center - clamp(center, lower, upper)) > cull * cull || midpoint > cull) return 0u;
         }
-        for (uint part = 1u; part <= 2u; ++part) {
-            if (!(owned & part)) continue;
-            const float3 corner = part == 1u ? v0 : v1;
-            const float cornerGap = distance_on(targetSide, corner, direction);
-            if (!(cornerGap < reach)) continue;
-            edge_finish(side, corner, cornerGap, direction, pa[part], pb[part], pn[part]);
-            mask |= 1u << part;
-        }
-        return mask;
+        // Newton's endpoint ownership: an interior winner, an edge that owns no corner, or an owned corner.
+        if (!(endpoint == 0u || owned == 0u || (owned & endpoint) != 0u)) return 0u;
+        if (!(gap <= reach)) return 0u;
+        distance_on(targetSide, local, direction);
+        edge_finish(side, local, gap, direction, pa[0], pb[0], pn[0]);
+        return 1u << endpoint;
     }
 
     void offer_edge(thread const MeshReduction& reduction, uint side, uint index) const {
-        float3 a[3], b[3], n[3];
+        float3 a[1], b[1], n[1];
         const uint mask = edge_candidates(side, index, a, b, n);
-        for (uint part = 0; part < 3u; ++part)
-            if (mask & (1u << part))
-                reduction.offer(.5f * (a[part] + b[part]), n[part], dot(b[part] - a[part], n[part]),
-                                (side << 28u) | (index << 2u) | part);
+        if (!mask) return;
+        const uint part = mask == 1u ? 0u : (mask == 2u ? 1u : 2u);
+        // Newton's inner spatial depth: the margins plus the queried field's voxel radius, at most the gap.
+        const float radius = .5f * length(field(1u - side).cell.xyz);
+        const float inner = precision + min(radius, max(reach - precision, 0.f));
+        const NPCShape owner = side ? pair.b : pair.a;
+        const float gap = dot(b[0] - a[0], n[0]);
+        reduction.offerTiered(.5f * (a[0] + b[0]), n[0], gap, (side << 28u) | (index << 2u) | part, gap < inner, owner);
     }
 
     // A winning edge candidate rebuilt at export.
     bool edge_contact(uint id, thread float3& pointA, thread float3& pointB, thread float3& normal) const {
         const uint side = id >> 28u, index = (id >> 2u) & 0x03ffffffu, part = id & 3u;
         if (part == 3u) return false;
-        float3 a[3], b[3], n[3];
-        if (!(edge_candidates(side, index, a, b, n) & (1u << part))) return false;
-        pointA = a[part];
-        pointB = b[part];
-        normal = n[part];
+        float3 a[1], b[1], n[1];
+        if (edge_candidates(side, index, a, b, n) != (1u << part)) return false;
+        pointA = a[0];
+        pointB = b[0];
+        normal = n[0];
         return true;
     }
 

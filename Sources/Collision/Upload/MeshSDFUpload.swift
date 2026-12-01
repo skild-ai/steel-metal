@@ -13,6 +13,7 @@ package struct MeshSDFColliderGPU: Sendable, Equatable {
     var triangleTree = SIMD2<UInt32>.zero
     // The header is uploaded and compared byte-for-byte on a masked reset.
     private var reserved = SIMD2<UInt32>.zero
+    var cell = SIMD4<Float>.zero  // per-axis cell size, w the largest
 }
 
 /// A feature edge of a mesh and the endpoints it owns (bit 0: v0, bit 1: v1), so
@@ -75,6 +76,7 @@ package struct MeshSDFUpload: Sendable {
                     throw RigidContactGPUProducer.ProducerError.allocationFailed("SDF grid or vertex index range")
                 }
                 header.originVoxel = SIMD4(field.origin, field.voxelSize)
+                header.cell = SIMD4(field.cellSize, field.voxelSize)
                 header.dimensionsOffset = SIMD4(
                     UInt32(field.dimensions.x), UInt32(field.dimensions.y), UInt32(field.dimensions.z),
                     UInt32(distances.count))
@@ -138,52 +140,9 @@ package struct MeshSDFUpload: Sendable {
         return SIMD2(UInt32(start), UInt32(data.count))
     }
 
-    /// The mesh-mesh contact edges, sorted by vertex pair: every edge except the
-    /// diagonals shared by two coplanar triangles (Newton drops near-coplanar
-    /// interior edges as well). The first edge to reach a vertex owns it.
+    /// The mesh-mesh contact edges, cooked with the field as Newton selects them
+    /// (`MeshSDF.contactEdges`), in Newton's edge order and with its endpoint owners.
     package static func featureEdges(of field: MeshSDF) -> [MeshFeatureEdge] {
-        struct Incidence {
-            var normal: F3
-            var opposite: F3
-            var count: Int
-            var coplanar: Bool
-        }
-        var incidence = [UInt64: Incidence]()
-        let tolerance = 8 * Float.ulpOfOne * field.size.max()
-        for triangle in field.triangles {
-            let a = field.vertices[Int(triangle.x)]
-            let b = field.vertices[Int(triangle.y)]
-            let c = field.vertices[Int(triangle.z)]
-            let normal = simd_normalize(simd_cross(b - a, c - a))
-            for axis in 0..<3 {
-                let x = triangle[axis], y = triangle[(axis + 1) % 3]
-                let origin = field.vertices[Int(x)]
-                let opposite = field.vertices[Int(triangle[(axis + 2) % 3])]
-                let key = UInt64(min(x, y)) << 32 | UInt64(max(x, y))
-                if var edge = incidence[key] {
-                    edge.count += 1
-                    // Both triangles share this edge. Test the two remaining
-                    // vertices against the opposing planes in mesh units.
-                    edge.coplanar = edge.coplanar && simd_dot(edge.normal, normal) > 0
-                        && abs(simd_dot(edge.normal, opposite - origin)) <= tolerance
-                        && abs(simd_dot(normal, edge.opposite - origin)) <= tolerance
-                    incidence[key] = edge
-                } else {
-                    incidence[key] = Incidence(normal: normal, opposite: opposite, count: 1, coplanar: true)
-                }
-            }
-        }
-        let keys = incidence.compactMap { key, edge in edge.count == 2 && edge.coplanar ? nil : key }.sorted()
-        var owner = Set<UInt32>()
-        var edges: [MeshFeatureEdge] = []
-        for key in keys {
-            let first = UInt32(key >> 32), second = UInt32(truncatingIfNeeded: key)
-            let ownsFirst = owner.insert(first).inserted, ownsSecond = owner.insert(second).inserted
-            // Newton's search returns one deepest point per edge (sdf_contact.py,
-            // do_edge_sdf_collision_func); each vertex has one owner.
-            edges.append(MeshFeatureEdge(v0: field.vertices[Int(first)], v1: field.vertices[Int(second)],
-                                         owned: (ownsFirst ? 1 : 0) | (ownsSecond ? 2 : 0)))
-        }
-        return edges
+        field.contactEdges.map { MeshFeatureEdge(v0: $0.v0, v1: $0.v1, owned: $0.owned) }
     }
 }

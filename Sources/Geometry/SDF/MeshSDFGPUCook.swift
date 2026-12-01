@@ -35,7 +35,7 @@ enum MeshSDFGPUCook {
 
     /// The grid `origin + voxel * (x, y, z)`, x fastest, or nil without a usable GPU.
     static func distances(field: TriangleMeshDistanceField, queries: TriangleMeshCookingQueries,
-                          origin: F3, voxel: Float, dims: SIMD3<Int>) -> [Float]? {
+                          origin: F3, cell: F3, dims: SIMD3<Int>) -> [Float]? {
         guard let pipeline, !field.triangles.isEmpty else { return nil }
         let device = pipeline.device
         let flat = queries.flatNodes
@@ -80,6 +80,7 @@ enum MeshSDFGPUCook {
         else { return nil }
         struct Params {
             var originVoxel: SIMD4<Float>
+            var cell: SIMD4<Float>  // per-axis cell size
             var dims: SIMD4<UInt32>  // x, y, z, sign method (0 pseudonormal, 1 winding)
             var counts: SIMD4<UInt32>  // root, nodes, triangles, first voxel
         }
@@ -89,7 +90,7 @@ enum MeshSDFGPUCook {
         while first < count {
             let n = min(chunk, count - first)
             var params = Params(
-                originVoxel: SIMD4(origin, voxel),
+                originVoxel: SIMD4(origin, cell.max()), cell: SIMD4(cell, 0),
                 dims: SIMD4(UInt32(dims.x), UInt32(dims.y), UInt32(dims.z), field.signMethod == .windingNumber ? 1 : 0),
                 counts: SIMD4(UInt32(flat.root), UInt32(nodeCount), UInt32(field.triangles.count), UInt32(first)))
             guard let commands = pipeline.queue.makeCommandBuffer(),
@@ -113,7 +114,7 @@ enum MeshSDFGPUCook {
     #include <metal_stdlib>
     using namespace metal;
 
-    struct Params { float4 originVoxel; uint4 dims; uint4 counts; };
+    struct Params { float4 originVoxel; float4 cell; uint4 dims; uint4 counts; };
 
     // TriangleMeshDistanceField.closest: the closest point and its feature
     // (0, 1, 2 vertices; 3 edge ab, 4 edge bc, 5 edge ca; 6 face).
@@ -164,7 +165,7 @@ enum MeshSDFGPUCook {
         const uint3 dims = params.dims.xyz;
         if (index >= dims.x * dims.y * dims.z) return;
         const uint x = index % dims.x, y = (index / dims.x) % dims.y, z = index / (dims.x * dims.y);
-        const float3 p = params.originVoxel.xyz + params.originVoxel.w * float3(float(x), float(y), float(z));
+        const float3 p = params.originVoxel.xyz + params.cell.xyz * float3(float(x), float(y), float(z));
         const uint root = params.counts.x, nodes = params.counts.y, triangleCount = params.counts.z;
 
         // Nearest triangle: the minimum of (squared distance, triangle index).

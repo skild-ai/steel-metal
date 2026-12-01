@@ -103,7 +103,7 @@ extension CPUNarrowPhase {
                     var direction = sampleClamped(targetField, local).direction
                     if gap < 0, length_squared(direction) < 1e-6 {
                         // Newton main's flat-interior recovery: the exact nearest surface point.
-                        let tolerance = 0.8660254 * targetField.voxelSize
+                        let tolerance = 0.5 * simd_length(targetField.cellSize)
                         if let closest = closestSurfacePoint(targetField, local, radius: (tolerance - gap) * 1.01) {
                             let offset = closest - local, span = length(offset)
                             if span > 0, abs(span + gap) <= tolerance { direction = offset; gap = -span }
@@ -217,7 +217,7 @@ extension CPUNarrowPhase {
 
     /// The field outside its grid: distance to the grid box plus the nearest grid value.
     private static func sampleClamped(_ field: MeshSDF, _ point: F3) -> (distance: Float, direction: F3) {
-        let upper = field.origin + F3(field.dimensions &- 1) * field.voxelSize
+        let upper = field.origin + F3(field.dimensions &- 1) * field.cellSize
         let clamped = simd_clamp(point, field.origin, upper)
         guard let hit = field.sample(clamped) else { return (.greatestFiniteMagnitude, F3(0, 0, 1)) }
         let outside = point - clamped, away = length(outside)

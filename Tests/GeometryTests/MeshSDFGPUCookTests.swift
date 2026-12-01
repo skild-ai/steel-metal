@@ -41,8 +41,8 @@ final class MeshSDFGPUCookTests: XCTestCase {
         let voxel = (upper - lower).max() / Float(resolution)
         let dims = SIMD3<Int>(((upper - lower) / voxel).rounded(.up)) &+ 5
         let origin = lower - 2 * voxel
-        let gpu = try XCTUnwrap(MeshSDFGPUCook.distances(field: field, queries: queries, origin: origin, voxel: voxel, dims: dims))
-        let cpu = MeshSDF.cpuDistances(queries: queries, origin: origin, voxel: voxel, dims: dims)
+        let gpu = try XCTUnwrap(MeshSDFGPUCook.distances(field: field, queries: queries, origin: origin, cell: F3(repeating: voxel), dims: dims))
+        let cpu = MeshSDF.cpuDistances(queries: queries, origin: origin, cell: F3(repeating: voxel), dims: dims)
         XCTAssertEqual(gpu.count, cpu.count)
         var worst: Float = 0, signs = 0
         for (g, c) in zip(gpu, cpu) {

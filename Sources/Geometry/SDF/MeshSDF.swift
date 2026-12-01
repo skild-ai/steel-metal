@@ -17,7 +17,9 @@ public final class MeshSDF: Sendable, Equatable {
     public let center: F3
     public let size: F3
     public let origin: F3
+    /// The largest cell side; `cellSize` holds every axis (Newton's texture layout has per-axis cells).
     public let voxelSize: Float
+    public let cellSize: F3
     public let dimensions: SIMD3<Int>
     /// Dense, X-major grid. Distances are negative inside the mesh.
     public let distances: [Float]
@@ -27,14 +29,43 @@ public final class MeshSDF: Sendable, Equatable {
     public let triangles: [SIMD3<UInt32>]
     package let spatialTriangleOrder: [UInt32]
     public let topology: TriangleMeshDistanceField.Topology
+    /// Mesh-mesh contact edges in the centred frame, as Newton selects them from the source mesh
+    /// (`NewtonCollisionEdges`), in Newton's order. `owned` marks the endpoints this edge owns
+    /// (bit 0 `v0`, bit 1 `v1`): the first edge to reach a vertex owns it.
+    public let contactEdges: [ContactEdge]
+
+    public struct ContactEdge: Sendable, Equatable {
+        public var v0: F3, v1: F3
+        public var owned: UInt32
+    }
 
     /// `resolution` is the number of cells along the longest unpadded axis.
     /// The padding covers contact offsets outside the surface. A caller using
     /// speculative contacts should include that reach in its padding budget.
-    public init(mesh: SurfaceMesh, resolution: Int = 96, padding: Float = 0.01) throws {
+    public convenience init(mesh: SurfaceMesh, resolution: Int = 96, padding: Float = 0.01) throws {
         guard (8...256).contains(resolution), padding.isFinite, padding >= 0 else {
             throw CookingError.invalidSettings
         }
+        try self.init(mesh: mesh, layout: .centred(resolution: resolution, padding: padding))
+    }
+
+    /// Newton's texture-SDF grid (`sdf_texture.py`, `_create_texture_sdf_from_source`): the domain is
+    /// the mesh bounds grown by `margin`, the target cell is the longest domain side over
+    /// `maxResolution`, `dims = ceil(extent / cell) + 1` and each axis divides its extent into
+    /// `dims - 1` cells, so samples sit on the domain faces where Newton samples.
+    public convenience init(mesh: SurfaceMesh, newtonMaxResolution maxResolution: Int, margin: Float) throws {
+        guard maxResolution > 0, maxResolution < 1 << 16, margin.isFinite, margin >= 0 else {
+            throw CookingError.invalidSettings
+        }
+        try self.init(mesh: mesh, layout: .newton(maxResolution: maxResolution, margin: margin))
+    }
+
+    enum Layout {
+        case centred(resolution: Int, padding: Float)
+        case newton(maxResolution: Int, margin: Float)
+    }
+
+    private init(mesh: SurfaceMesh, layout: Layout) throws {
 
         // USD meshes often split shared vertices by material or normal.
         // Exact welding restores their topology without changing geometry.
@@ -77,18 +108,40 @@ public final class MeshSDF: Sendable, Equatable {
         let upper = referenced.reduce(first, simd_max)
         let size = upper - lower
         let center = lower + 0.5 * size
-        let voxel = size.max() / Float(resolution)
-        guard voxel.isFinite, voxel > 0, padding / voxel <= 256 else {
-            throw CookingError.invalidSettings
+        let dims: SIMD3<Int>, origin: F3, cell: F3
+        switch layout {
+        case let .centred(resolution, padding):
+            let voxel = size.max() / Float(resolution)
+            guard voxel.isFinite, voxel > 0, padding / voxel <= 256 else {
+                throw CookingError.invalidSettings
+            }
+            let border = max(2 * voxel, padding)
+            let half = 0.5 * size + F3(repeating: border)
+            dims = SIMD3<Int>(
+                Int(ceilf(2 * half.x / voxel)) + 1, Int(ceilf(2 * half.y / voxel)) + 1,
+                Int(ceilf(2 * half.z / voxel)) + 1)
+            origin = -0.5 * voxel * F3(Float(dims.x - 1), Float(dims.y - 1), Float(dims.z - 1))
+            cell = F3(repeating: voxel)
+        case let .newton(maxResolution, margin):
+            // Newton bounds every source vertex, in double precision.
+            var low = SIMD3<Double>(mesh.vertices[0]), high = low
+            for v in mesh.vertices {
+                low = simd_min(low, SIMD3<Double>(v))
+                high = simd_max(high, SIMD3<Double>(v))
+            }
+            let lower = low - Double(margin), extent = high + Double(margin) - lower
+            let target = extent.max() / Double(maxResolution)
+            guard target.isFinite, target > 0 else { throw CookingError.invalidSettings }
+            let d = SIMD3<Int>(Int((extent.x / target).rounded(.up)) + 1, Int((extent.y / target).rounded(.up)) + 1,
+                               Int((extent.z / target).rounded(.up)) + 1)
+            dims = d
+            let cells = extent / SIMD3<Double>(Double(d.x - 1), Double(d.y - 1), Double(d.z - 1))
+            cell = F3(cells)
+            origin = F3(lower - SIMD3<Double>(center))
         }
-        let border = max(2 * voxel, padding)
-        let half = 0.5 * size + F3(repeating: border)
-        let dims = SIMD3<Int>(
-            Int(ceilf(2 * half.x / voxel)) + 1, Int(ceilf(2 * half.y / voxel)) + 1,
-            Int(ceilf(2 * half.z / voxel)) + 1)
+        let voxel = cell.max()
         let count = dims.x * dims.y * dims.z
         guard count <= 24_000_000 else { throw CookingError.gridTooLarge }
-        let origin = -0.5 * voxel * F3(Float(dims.x - 1), Float(dims.y - 1), Float(dims.z - 1))
 
         let triangles = usable.map { (compactIndices[$0.x], compactIndices[$0.y], compactIndices[$0.z]) }
         let vertices = referenced.map { $0 - center }
@@ -99,8 +152,8 @@ public final class MeshSDF: Sendable, Equatable {
         let queries = TriangleMeshCookingQueries(field)
 
         // The GPU cooks the grid (MeshSDFGPUCook); the CPU cook is the fallback without one.
-        let distances = MeshSDFGPUCook.distances(field: field, queries: queries, origin: origin, voxel: voxel, dims: dims)
-            ?? Self.cpuDistances(queries: queries, origin: origin, voxel: voxel, dims: dims)
+        let distances = MeshSDFGPUCook.distances(field: field, queries: queries, origin: origin, cell: cell, dims: dims)
+            ?? Self.cpuDistances(queries: queries, origin: origin, cell: cell, dims: dims)
         guard distances.allSatisfy(\.isFinite) else { throw CookingError.invalidDistance }
 
         var used: Set<Int32> = []
@@ -110,6 +163,7 @@ public final class MeshSDF: Sendable, Equatable {
         self.center = center
         self.size = size
         self.voxelSize = voxel
+        self.cellSize = cell
         self.dimensions = dims
         self.origin = origin
         self.distances = distances
@@ -118,6 +172,17 @@ public final class MeshSDF: Sendable, Equatable {
         self.triangles = field.triangles.map { SIMD3<UInt32>(truncatingIfNeeded: $0) }
         self.spatialTriangleOrder = queries.spatialTriangleOrder
         self.topology = field.topology
+        // Newton selects the edges on the mesh it was given, before welding and degenerate removal.
+        let sourceVertices = mesh.vertices.map { SIMD3<Double>($0) }
+        let sourceTriangles = mesh.triangles.map { SIMD3<UInt32>(UInt32($0.0), UInt32($0.1), UInt32($0.2)) }
+        let (edges, canonical) = NewtonCollisionEdges.edges(vertices: sourceVertices, triangles: sourceTriangles)
+        var owner = Set<Int>()
+        self.contactEdges = edges.map { e in
+            let ownsFirst = owner.insert(canonical[Int(e.x)]).inserted
+            let ownsSecond = owner.insert(canonical[Int(e.y)]).inserted
+            return ContactEdge(v0: mesh.vertices[Int(e.x)] - center, v1: mesh.vertices[Int(e.y)] - center,
+                               owned: (ownsFirst ? 1 : 0) | (ownsSecond ? 2 : 0))
+        }
     }
 
     public static func == (lhs: MeshSDF, rhs: MeshSDF) -> Bool { lhs === rhs }
@@ -132,6 +197,7 @@ public final class MeshSDF: Sendable, Equatable {
         size = source.size * scale
         origin = source.origin * scale
         voxelSize = source.voxelSize * scale
+        cellSize = source.cellSize * scale
         dimensions = source.dimensions
         distances = source.distances.map { $0 * scale }
         supportVertexIndices = source.supportVertexIndices
@@ -139,12 +205,13 @@ public final class MeshSDF: Sendable, Equatable {
         triangles = source.triangles
         spatialTriangleOrder = source.spatialTriangleOrder
         topology = source.topology
+        contactEdges = source.contactEdges.map { ContactEdge(v0: $0.v0 * scale, v1: $0.v1 * scale, owned: $0.owned) }
     }
 
     /// Trilinear distance and its analytic gradient in the centred mesh frame.
     /// A query outside the cooked grid has no distance sample.
     public func sample(_ point: F3) -> (distance: Float, gradient: F3)? {
-        let p = (point - origin) / voxelSize
+        let p = (point - origin) / cellSize
         let maximum = F3(Float(dimensions.x - 1), Float(dimensions.y - 1), Float(dimensions.z - 1))
         guard p.x >= 0, p.x <= maximum.x, p.y >= 0, p.y <= maximum.y, p.z >= 0, p.z <= maximum.z else {
             return nil
@@ -162,7 +229,7 @@ public final class MeshSDF: Sendable, Equatable {
         let z0 = mix(z0y0, z0y1, f.y), z1 = mix(z1y0, z1y1, f.y)
         let dx = mix(mix(d100 - d000, d110 - d010, f.y), mix(d101 - d001, d111 - d011, f.y), f.z)
         let dy = mix(z0y1 - z0y0, z1y1 - z1y0, f.z)
-        return (mix(z0, z1, f.z), F3(dx, dy, z1 - z0) / voxelSize)
+        return (mix(z0, z1, f.z), F3(dx, dy, z1 - z0) / cellSize)
     }
 
     private struct GridStorage: @unchecked Sendable {
@@ -173,7 +240,7 @@ public final class MeshSDF: Sendable, Equatable {
 extension MeshSDF {
     /// The CPU cook of the grid `origin + voxel * (x, y, z)`, x fastest. Each worker owns a
     /// disjoint Z slice of the buffer.
-    static func cpuDistances(queries: TriangleMeshCookingQueries, origin: F3, voxel: Float,
+    static func cpuDistances(queries: TriangleMeshCookingQueries, origin: F3, cell: F3,
                              dims: SIMD3<Int>) -> [Float] {
         let count = dims.x * dims.y * dims.z
         return Array<Float>(unsafeUninitializedCapacity: count) { buffer, initialized in
@@ -181,7 +248,7 @@ extension MeshSDF {
             DispatchQueue.concurrentPerform(iterations: dims.z) { z in
                 for y in 0..<dims.y {
                     for x in 0..<dims.x {
-                        let p = origin + voxel * F3(Float(x), Float(y), Float(z))
+                        let p = origin + cell * F3(Float(x), Float(y), Float(z))
                         let index = x + dims.x * (y + dims.y * z)
                         storage.base.advanced(by: index).initialize(to: queries.distance(p))
                     }
