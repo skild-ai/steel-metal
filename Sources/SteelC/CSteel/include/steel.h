@@ -49,7 +49,7 @@
  * steel_sim_desc gained contacts (the contact pipeline); steel_sim_info gained
  * shapes_per_world and contact_pipeline; collision shapes beyond one centred
  * primitive per link (steel_shape_desc, steel_model_add_shape: several shapes
- * per link with local poses, tori, convex hulls, per-shape material and
+ * per link with local poses, convex hulls, per-shape material and
  * collision group; steel_model_filter_shape_pair); name and layout queries
  * (steel_model_get_link_info, steel_sim_get_link_info); steel_model_load
  * (asset import, STEEL_ERROR_NOT_AVAILABLE in this build); STEEL_ERROR_NOT_AVAILABLE;
@@ -65,6 +65,9 @@
  * Version 5 (from 4): steel_sim_desc lost solve_mode and STEEL_SOLVE_SERIAL /
  * STEEL_SOLVE_COLORED: every sim sweeps each world's rows in order (Newton's
  * solve_mode="serial"); the colored schedule was removed.
+ *
+ * Version 6 (from 5): STEEL_SHAPE_TORUS (4) was removed, as Newton has no
+ * torus; shape type 4 is unused and rejected.
  */
 #ifndef STEEL_H
 #define STEEL_H
@@ -137,8 +140,7 @@ enum {
     STEEL_SHAPE_SPHERE = 1,     /* size[0] = radius */
     STEEL_SHAPE_BOX = 2,        /* size = half extents */
     STEEL_SHAPE_CAPSULE = 3,    /* size[0] = radius, [1] = half length along local z, caps excluded */
-    STEEL_SHAPE_TORUS = 4,      /* size[0] = major radius, [1] = minor radius; axis local z.
-                                steel_model_add_shape only */
+    /* 4 is unused (it was the torus); the other values keep their numbers. */
     STEEL_SHAPE_CONVEX_HULL = 5 /* the convex hull of `vertices` (at least four points, shape frame).
                                    steel_model_add_shape only */
 };
@@ -265,7 +267,7 @@ steel_status steel_model_add_link(steel_model* model, const steel_link_desc* des
    the model-wide shape index. Shapes are numbered in the order they were
    added; a link's own shape_type is added with the link.
    A model whose shapes go beyond one centred sphere, box or capsule per link
-   (several shapes, a pose, a torus or a hull, a nonzero group) or that has
+   (several shapes, a pose, a hull, a nonzero group) or that has
    shape-pair filters needs the collision pipeline (steel_sim_desc.contacts). */
 steel_status steel_model_add_shape(steel_model* model, int32_t link, const steel_shape_desc* desc, int32_t* out_shape);
 

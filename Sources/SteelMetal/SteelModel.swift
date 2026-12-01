@@ -458,6 +458,8 @@ public struct SteelConstraintFamilyLimits: Sendable, Equatable {
 
 public struct SteelCapacity: Sendable, Equatable {
     public let maxRowsPerWorld: Int
+    /// Contact manifold blocks per world. A shape pair with more than eight
+    /// external contacts occupies one block for each group of up to eight.
     public let maxContactPairsPerWorld: Int
     public let constraintFamilies: SteelConstraintFamilyLimits?
 

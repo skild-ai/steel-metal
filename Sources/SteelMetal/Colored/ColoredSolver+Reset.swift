@@ -80,6 +80,12 @@ extension ColoredSolver: SteelMaskedResettableSolver {
             }
             uploadedModel = model
         }
+        if uploadedMeshSDF != packed.meshSDFBuffers {
+            for (buffer, contents) in zip(meshSDFBuffers, packed.meshSDFBuffers) {
+                contents.copy(to: .init(start: buffer.contents(), count: buffer.length))
+            }
+            uploadedMeshSDF = packed.meshSDFBuffers
+        }
         for world in 0..<batchWorlds { resetPlane(world, using: packed) }
         narrowGroups = 1024
         frame = 0
@@ -119,6 +125,7 @@ extension ColoredSolver: SteelMaskedResettableSolver {
     private func validateResetLayout(_ packed: ColoredPackedScene) throws {
         let layoutIndependent = Set(["F_GRID_X", "F_GRID_Y", "F_GRID_Z", "PWG"])
         guard packed.constants.filter({ !layoutIndependent.contains($0.key) }) == scene.constants.filter({ !layoutIndependent.contains($0.key) }),
+              packed.meshSDFBuffers.map(\.size) == scene.meshSDFBuffers.map(\.size),
               packed.buffers.allSatisfy({ scene.buffers[$0.key]?.size == $0.value.size })
         else { throw ColoredSolverError.scene("reset changed the packed scene layout") }
     }
@@ -127,7 +134,7 @@ extension ColoredSolver: SteelMaskedResettableSolver {
     private func validateSameModel(_ packed: ColoredPackedScene) throws {
         try validateResetLayout(packed)
         guard let uploadedModel, packed.buffers[.sceneFloats] == uploadedModel.floats,
-              packed.buffers[.sceneWords] == uploadedModel.words else {
+              packed.buffers[.sceneWords] == uploadedModel.words, packed.meshSDFBuffers == uploadedMeshSDF else {
             throw ColoredSolverError.scene("independent states must share the same model tables")
         }
     }

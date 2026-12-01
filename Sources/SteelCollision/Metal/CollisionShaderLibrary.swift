@@ -5,9 +5,16 @@ import Darwin
 import Foundation
 import Metal
 
-/// Compiles the collision kernels (Shaders/*.metal, concatenated in filename
-/// order; see Shaders/README.md) and caches one pipeline set per device and
-/// clip-workspace size, so producers built for many scenes share them.
+private func meshContactLayoutDefines(capacity: Int) -> String {
+    "#define MESH_MANIFOLD_CAPACITY \(capacity)\n"
+}
+
+/// Compiles the collision kernels (Shaders/*.metal, concatenated in the order
+/// below; see Shaders/README.md) and caches one pipeline set per device and
+/// configuration, so producers built for many scenes share them. Two
+/// libraries: the broad phase, the mesh SDF kernel and the export; and
+/// the shared pair narrow phase, compiled with the colored step's
+/// support-mapping switches so both solvers compute the same contacts.
 final class CollisionShaderLibrary {
     let pipelines: [String: MTLComputePipelineState]
 
@@ -15,25 +22,28 @@ final class CollisionShaderLibrary {
         "scan_blocks", "scan_block_sums", "scan_add_offsets", "scan_prepare_pairs",
         "bp_count", "bp_scatter", "bp_rank_cells", "bp_count_pairs", "bp_emit_pairs",
         "bp_finalize_pairs", "bp_count_hierarchy_pairs", "bp_emit_hierarchy_pairs",
-        "bp_finalize_hierarchy_pairs", "np_collide_analytic", "np_collide_convex",
+        "bp_finalize_hierarchy_pairs",
         "rigid_contact_export", "rigid_contact_export_header", "rigid_contact_flag_pairs",
     ]
+    static let pairKernel = "np_collide_pairs"
 
     private struct Key: Hashable {
         let device: UInt64
-        let clipWorkspaceVertices: Int
-        let wideEdgeIndices: Bool
+        let contactSlots: Int
         let predictive: Bool
+        let meshSDF: Bool
     }
     private static var cache: [Key: CollisionShaderLibrary] = [:]
     private static let lock = NSLock()
 
-    static func shared(device: MTLDevice, clipWorkspaceVertices: Int, wideEdgeIndices: Bool = false, predictive: Bool = false) throws -> CollisionShaderLibrary {
-        let key = Key(device: device.registryID, clipWorkspaceVertices: clipWorkspaceVertices, wideEdgeIndices: wideEdgeIndices, predictive: predictive)
+    static func shared(device: MTLDevice, contactSlots: Int = collisionConvexMaxContacts, predictive: Bool = false,
+                       meshSDF: Bool = false) throws -> CollisionShaderLibrary {
+        let key = Key(device: device.registryID, contactSlots: contactSlots, predictive: predictive, meshSDF: meshSDF)
         lock.lock()
         defer { lock.unlock() }
         if let library = cache[key] { return library }
-        let library = try CollisionShaderLibrary(device: device, clipWorkspaceVertices: clipWorkspaceVertices, wideEdgeIndices: wideEdgeIndices, predictive: predictive)
+        let library = try CollisionShaderLibrary(device: device, contactSlots: contactSlots, predictive: predictive,
+                                                 meshSDF: meshSDF)
         cache[key] = library
         return library
     }
@@ -45,59 +55,87 @@ final class CollisionShaderLibrary {
         return pipeline
     }
 
-    private init(device: MTLDevice, clipWorkspaceVertices: Int, wideEdgeIndices: Bool, predictive: Bool) throws {
-        var source = "#include <metal_stdlib>\nusing namespace metal;\n"
-        if wideEdgeIndices { source += "#define NPC_WIDE_EDGE_INDICES 1\n" }
-        if predictive { source += "#define NPC_PREDICT 1\n" }
-        if clipWorkspaceVertices != 32 {
-            source += "#define NPC_MAX_FACE_VERTICES \(clipWorkspaceVertices)\n"
-        }
-        for url in try Self.sourceURLs() {
-            var text = try String(contentsOf: url, encoding: .utf8)
-            // One include at the top is enough; each file keeps its own so it
-            // reads standalone.
-            text = text.replacingOccurrences(of: "#include <metal_stdlib>", with: "")
-            text = text.replacingOccurrences(of: "using namespace metal;", with: "")
-            source += text + "\n"
+    private init(device: MTLDevice, contactSlots: Int, predictive: Bool, meshSDF: Bool) throws {
+        var prefix = "#include <metal_stdlib>\nusing namespace metal;\n"
+        prefix += meshContactLayoutDefines(capacity: contactSlots)
+        if predictive { prefix += "#define NPC_PREDICT 1\n" }
+        // Mesh triangles against convex shapes run the shared narrow phase, curved shapes included.
+        if meshSDF { prefix += "#define NP_ENABLE_MESH_SDF 1\n#define NPC_TRIANGLE_SUPPORT 1\n" }
+        let urls = try Self.sourceURLs()
+        func text(_ files: [URL]) throws -> String {
+            try files.map { url in
+                // One include at the top is enough; each file keeps its own so it reads standalone.
+                (url.lastPathComponent == "MeshContacts.metal" ? meshReductionNormalsMetal : "")
+                    + (try String(contentsOf: url, encoding: .utf8)
+                        .replacingOccurrences(of: "#include <metal_stdlib>", with: "")
+                        .replacingOccurrences(of: "using namespace metal;", with: "")) + "\n"
+            }.joined()
         }
         // A shader bundle out of step with these Swift mirrors fails here,
         // at load time, rather than corrupting buffers.
-        source += """
+        let layout = """
             static_assert(sizeof(CollisionParams) == \(MemoryLayout<CollisionParamsGPU>.stride), "CollisionParams layout");
+            static_assert(sizeof(ContactManifold) == \(collisionManifoldStride(contactSlots: collisionConvexMaxContacts)), "ContactManifold layout");
+            static_assert(MESH_MANIFOLD_CAPACITY == \(contactSlots), "contact slots per pair");
+            static_assert(CTR_TOTAL == \(CollisionCounters.total), "counter layout");
+
+            """
+        let base = prefix + (meshSDF ? "#define HAS_CURVED 1u\n" : "") + (try text(urls.filter {
+            (meshSDF || !Self.meshSourceFiles.contains($0.lastPathComponent))
+                // The mesh query runs the shared narrow phase on mesh triangles.
+                && (meshSDF ? $0.lastPathComponent != "PairNarrowPhase.metal"
+                            : !Self.pairSourceFiles.contains($0.lastPathComponent))
+                // The mesh contacts use the support maps; otherwise they live in the pair library only.
+                && (meshSDF || $0.lastPathComponent != "SupportMapping.metal")
+        })) + layout + """
             static_assert(sizeof(BroadphaseItem) == \(MemoryLayout<BroadphaseItemGPU>.stride), "BroadphaseItem layout");
             static_assert(sizeof(ColliderBVHNodeGPU) == \(MemoryLayout<ColliderBVHNodeGPU>.stride), "BVH node layout");
-            static_assert(sizeof(ConvexHullGPU) == \(MemoryLayout<ConvexHullGPU>.stride), "ConvexHullGPU layout");
-            static_assert(sizeof(ConvexFaceGPU) == \(MemoryLayout<ConvexFaceGPU>.stride), "ConvexFaceGPU layout");
-            static_assert(sizeof(ConvexEdgeGPU) == \(MemoryLayout<ConvexEdgeGPU>.stride), "ConvexEdgeGPU layout");
-            static_assert(sizeof(ContactManifold) == \(MemoryLayout<ContactManifoldGPU>.stride), "ContactManifold layout");
-            static_assert(MAX_CONTACTS == \(collisionMaxContacts), "contact slots per pair");
-            static_assert(CTR_TOTAL == \(CollisionCounters.total), "counter layout");
+            #if NP_ENABLE_MESH_SDF
+            static_assert(sizeof(MeshSDFCollider) == \(MemoryLayout<MeshSDFColliderGPU>.stride), "MeshSDFCollider layout");
+            #endif
             static_assert(HIERARCHY_MAX_LEAVES == \(RigidBroadphaseHierarchy.maxLeavesPerProxy)u, "leaves per proxy");
 
             """
+        // The colored step's GJK contract and inlined recovery (ColoredShaders.function): the
+        // shared narrow phase rounds the same way in both solvers.
+        let pairs = prefix + "#define HAS_CURVED 1u\n#define NPC_GJK_PROVEN_SEPARATION 0\n#define NPC_COLD inline\n"
+            + (try text(Self.pairLibraryFiles.compactMap { name in urls.first { $0.lastPathComponent == name } }))
+            + layout
         let options = MTLCompileOptions()
         if #available(macOS 15.0, iOS 18.0, *) {
             options.mathMode = .fast
         } else {
             options.fastMathEnabled = true
         }
-        let library: MTLLibrary
+        // Both libraries compile at once, then every kernel's pipeline.
+        let libraries: [MTLLibrary]
         do {
-            library = try device.makeLibrary(source: source, options: options)
+            libraries = try concurrentMap(2) { try device.makeLibrary(source: $0 == 0 ? base : pairs, options: options) }
         } catch {
             throw RigidContactGPUProducer.ProducerError.shaderCompile("\(error)")
         }
-        var pipelines: [String: MTLComputePipelineState] = [:]
-        for name in Self.kernelNames {
-            guard let function = library.makeFunction(name: name) else {
-                throw RigidContactGPUProducer.ProducerError.kernelMissing(name)
+        let kernels = (meshSDF ? Self.kernelNames.union(["np_collide_mesh_sdf"]) : Self.kernelNames).sorted()
+        let jobs = kernels.map { (library: libraries[0], name: $0) } + [(library: libraries[1], name: Self.pairKernel)]
+        let built = try concurrentMap(jobs.count) { index -> MTLComputePipelineState in
+            guard let function = jobs[index].library.makeFunction(name: jobs[index].name) else {
+                throw RigidContactGPUProducer.ProducerError.kernelMissing(jobs[index].name)
             }
-            pipelines[name] = try device.makeLabeledPipeline(function)
+            return try device.makeLabeledPipeline(function)
         }
+        var pipelines: [String: MTLComputePipelineState] = [:]
+        for (job, pipeline) in zip(jobs, built) { pipelines[job.name] = pipeline }
         self.pipelines = pipelines
     }
 
     static let bundleName = "steel-metal_SteelCollision.bundle"
+    static let meshSourceFiles: Set<String> = ["MeshContacts.metal"]
+    /// The pair narrow phase's own sources: its library, and the colored step's packed narrow phase.
+    static let pairSourceFiles: Set<String> = ["PackedNarrowPhaseSupport.metal", "PackedNarrowPhase.metal", "PairNarrowPhase.metal"]
+    /// The pair library, in order.
+    static let pairLibraryFiles = [
+        "CollisionTypes.metal", "SupportMapping.metal", "ManifoldWriter.metal", "PackedNarrowPhaseSupport.metal",
+        "PackedNarrowPhase.metal", "PairNarrowPhase.metal",
+    ]
 
     /// Explicit compilation order of the collision shader sources.
     static let orderedSourceFiles = [
@@ -105,14 +143,14 @@ final class CollisionShaderLibrary {
         "Scan.metal",
         "BroadPhaseGrid.metal",
         "BroadPhaseHierarchy.metal",
-        "BoxFeatures.metal",
         "SupportMapping.metal",
-        "PolyhedralManifold.metal",
-        "PolyhedralSeparation.metal",
-        "RoundShapes.metal",
-        "PairContacts.metal",
+        "ManifoldWriter.metal",
+        "PackedNarrowPhaseSupport.metal",
+        "PackedNarrowPhase.metal",
+        "MeshContacts.metal",
         "NarrowPhase.metal",
         "ContactExport.metal",
+        "PairNarrowPhase.metal",
     ]
 
     /// The collision shader sources. SwiftPM's generated `Bundle.module`
@@ -180,3 +218,27 @@ package func convexQueryMetalSource() throws -> String {
     }
     return try files.map { try String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")
 }
+
+/// The packed-scene narrow phase: every pair's geometry, for solvers that keep shapes, hulls and
+/// poses in packed scene tables and provide the layout and the pair kernel themselves.
+package func packedNarrowPhaseMetalSource() throws -> String {
+    guard let url = try CollisionShaderLibrary.sourceURLs().first(where: { $0.lastPathComponent == "PackedNarrowPhase.metal" })
+    else { throw CocoaError(.fileNoSuchFile) }
+    return try String(contentsOf: url, encoding: .utf8)
+}
+
+/// The mesh pair query (MeshContacts.metal) with the support maps it uses,
+/// and the layout of the immutable asset buffers. `consumer` (the solver's own helpers) comes
+/// before the shared pair narrow phase, which the mesh query runs on mesh triangles.
+package func meshSDFQueryMetalSource(consumer: String) throws -> String {
+    let files = try CollisionShaderLibrary.sourceURLs().filter {
+        ["CollisionTypes.metal", "SupportMapping.metal", "MeshContacts.metal"].contains($0.lastPathComponent)
+    }
+    let source = try files.map { url in
+        let text = try String(contentsOf: url, encoding: .utf8)
+        guard url.lastPathComponent == "MeshContacts.metal" else { return text }
+        return consumer + "\n" + (try packedNarrowPhaseMetalSource()) + "\n" + meshReductionNormalsMetal + text
+    }.joined(separator: "\n")
+    return meshContactLayoutDefines(capacity: collisionMaxContacts) + source + "\nstatic_assert(sizeof(MeshSDFCollider) == \(MemoryLayout<MeshSDFColliderGPU>.stride), \"MeshSDFCollider layout\");\n"
+}
+

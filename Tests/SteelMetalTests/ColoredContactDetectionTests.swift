@@ -170,6 +170,49 @@ final class ColoredContactDetectionTests: XCTestCase {
         }
     }
 
+    func testTiltedCylinderKeepsACapFootprintOnAPlane() throws {
+        var input = ColoredSceneInput(name: "cylinder cap on plane")
+        input.gravity = .zero
+        input.substeps = 1
+        input.options.contactReductionPolicy = .allWitnesses
+        let tilt = simd_quatd(angle: 0.08, axis: SIMD3(0, 1, 0)).vector
+        input.bodies = [body(at: SIMD3(0, 0, 0.047))]
+        var cap = input.curved(body: 0, pose: .init(rotation: tilt),
+                               kind: .cylinder, size: SIMD3(0.03, 0.05, 0), friction: 0)
+        cap.group = 1
+        input.shapes = [ColoredSceneInput.plane(friction: 0), cap]
+        let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input),
+                                        device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
+        try advance(solver)
+        XCTAssertGreaterThanOrEqual(solver.statistics.peakDetectedContacts, 3)
+    }
+
+    func testCurvedPairsKeepTheirBearingFootprint() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        for (other, capsule) in [("box", false), ("cylinder", false), ("hull", true)] {
+            var input = ColoredSceneInput(name: "curved patch against \(other)")
+            input.gravity = .zero
+            input.substeps = 1
+            input.options.contactReductionPolicy = .allWitnesses
+            input.bodies = [body(at: SIMD3(0, 0, capsule ? 0.07 : 0.0998))]
+            var support = other == "cylinder"
+                ? input.curved(body: -1, pose: .init(), kind: .cylinder, size: SIMD3(0.07, 0.05, 0), friction: 0)
+                : input.box(body: -1, pose: .init(), halfExtents: SIMD3(0.1, 0.1, 0.05), friction: 0)
+            if other == "hull" { support.geometry = .convexHull }
+            var moving = capsule
+                ? input.capsule(body: 0, pose: .init(rotation: simd_quatd(angle: .pi / 2, axis: SIMD3(0, 1, 0)).vector),
+                                radius: 0.021, halfHeight: 0.027, friction: 0)
+                : input.curved(body: 0, pose: .init(), kind: .cylinder, size: SIMD3(0.04, 0.05, 0), friction: 0)
+            moving.group = 1
+            support.group = 1
+            input.shapes = [support, moving]
+            let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
+            try advance(solver)
+            try solver.checkCapacity()
+            XCTAssertGreaterThanOrEqual(solver.statistics.peakDetectedContacts, 2, other)
+        }
+    }
+
     func testSphereRestsOnFlatCylinderCapAtOnePoint() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let start = SIMD3<Double>(0.123, -0.4, 0.045)

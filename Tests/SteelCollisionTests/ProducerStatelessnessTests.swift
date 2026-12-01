@@ -9,10 +9,9 @@ import SteelCore
 
 /// The Metal producer keeps no state from one query to the next: the
 /// resident loop's branching, snapshots and resets rely on this (the contact
-/// identity history lives in the solver, which copies it). Also: torus/hull
-/// validation follows the export worlds.
+/// identity history lives in the solver, which copies it).
 final class ProducerStatelessnessTests: XCTestCase {
-    /// Boxes, a sphere, a hull and a torus on a ground; `phase` moves them.
+    /// Boxes, a sphere and a hull on a ground; `phase` moves them.
     private func poses(_ scene: PhysicsScene, phase: Float) -> [BodyPoseRecord] {
         scene.bodies.indices.filter { scene.bodies[$0].isDynamic }.map { body in
             let base = scene.bodies[body].position
@@ -38,8 +37,6 @@ final class ProducerStatelessnessTests: XCTestCase {
             size: F3(repeating: 0.2), density: 100, friction: 0.5, position: F3(-0.3, 0, 0.1),
             collisionEnabled: false)
         scene.addConvexCollider(body: hull, vertices: CollisionTestSupport.boxHull(F3(0.1, 0.08, 0.1)))
-        let torus = scene.addTorus(major: 0.15, minor: 0.04, density: 100, friction: 0.5, position: F3(0, 0.45, 0.04))
-        scene.addCollisionExclusion(bodyA: hull, bodyB: torus)
         return scene
     }
 
@@ -88,41 +85,4 @@ final class ProducerStatelessnessTests: XCTestCase {
         XCTAssertEqual(try raw(used), expected)
     }
 
-    /// A hull and a torus in different worlds of one batched scene never
-    /// meet, so the scene is accepted; in the same world it is rejected.
-    func testTorusHullValidationFollowsExportWorlds() throws {
-        try CollisionTestSupport.requireMetal()
-        var scene = PhysicsScene(name: "torus-hull-worlds")
-        CollisionTestSupport.addGround(&scene)
-        let hull = scene.addBody(
-            size: F3(repeating: 0.2), density: 100, friction: 0.5, position: F3(0, 0, 0.1),
-            collisionEnabled: false)
-        scene.addConvexCollider(body: hull, vertices: CollisionTestSupport.boxHull(F3(repeating: 0.1)))
-        scene.addTorus(major: 0.15, minor: 0.04, density: 100, friction: 0.5, position: F3(0, 0, 0.1))
-        let apart: [RigidContactShapeIdentity] = [
-            .init(shape: 0, world: -1), .init(shape: 1, world: 0),
-            .init(shape: 1, world: 1),
-        ]
-        let together: [RigidContactShapeIdentity] = [
-            .init(shape: 0, world: -1), .init(shape: 1, world: 0),
-            .init(shape: 2, world: 0),
-        ]
-        let origins = [F3](repeating: .zero, count: 2)
-        let gpu = try RigidContactGPUProducer(scene: scene)
-        try gpu.configureRigidContactExport(shapes: apart, worldOrigins: origins)
-        _ = try gpu.detectRigidContactsMetal()
-        XCTAssertThrowsError(try gpu.configureRigidContactExport(shapes: together, worldOrigins: origins)) {
-            XCTAssertEqual($0 as? CollisionSceneError, .unsupportedTorusHull(colliderA: 1, colliderB: 2))
-        }
-        // Unconfigured, the producer is one world: rejected at the first query.
-        let single = try RigidContactGPUProducer(scene: scene)
-        XCTAssertThrowsError(try single.detectRigidContactsMetal())
-        let cpu = try RigidContactCPUProducer(scene: scene)
-        try cpu.configureRigidContactExport(shapes: apart, worldOrigins: origins)
-        _ = try cpu.detect(poses: CollisionTestSupport.poses(scene), capacity: 64)
-        XCTAssertThrowsError(
-            try RigidContactCPUProducer(scene: scene).detect(
-                poses: CollisionTestSupport.poses(scene),
-                capacity: 64))
-    }
 }

@@ -77,7 +77,7 @@ the library with its shaders into the package (`python stage_native.py`, or `--o
 - `tests/test_randomization.py`: per-world masses, frictions and gains; seeded and reproducible.
 - `tests/test_relocation.py`: a staged copy runs from a temporary directory with its own shaders.
 - `tests/test_collision_pipeline.py`: the collision pipeline (automatic selection, built-in
-  rejection naming the shape, resting heights of boxes, tori and hulls, filters, groups, posed
+  rejection naming the shape, resting heights of boxes and hulls, filters, groups, posed
   colliders, per-world contact pair capacity, branch and snapshot replay, per-world friction).
 - `tests/test_names.py`: joint and link names, layout, named views and targets, `load` (a typed
   `NotAvailableError` until the native importer is wired) and Python importers.

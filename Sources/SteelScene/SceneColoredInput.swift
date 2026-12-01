@@ -8,8 +8,8 @@ import SteelMetal
 
 /// A scene description as the colored step's input (`ColoredSceneInput`): the same description
 /// the serial solvers compile to a model, laid out for the step that solves one world's contacts
-/// in colors. The colored step collides hulls, so boxes, cylinders and cones go over as their
-/// hulls, and spheres and capsules as their analytic form next to a hull that bounds them.
+/// in colors. Analytic, convex hull and mesh SDF shapes keep their collision geometry.
+/// Bounded shapes also supply hull bounds for the colored broad phase.
 extension SceneCompiler {
     public static func coloredInput(_ source: SceneDescription) throws -> ColoredSceneInput {
         let description = source.resolvingPassthroughBodies()
@@ -172,6 +172,8 @@ extension SceneCompiler {
                 shape = input.curved(body: body, pose: frame, kind: .cone, size: SIMD3(r, h, 0), friction: friction)
             case let .ellipsoid(r):
                 shape = input.curved(body: body, pose: frame, kind: .ellipsoid, size: r, friction: friction)
+            case .meshSDF(let field):
+                shape = input.meshSDF(body: body, pose: frame, field: field, friction: friction)
             case .convexHull(let given):
                 shape = hullShape(.convexHull, given)
             }
@@ -181,6 +183,8 @@ extension SceneCompiler {
             shape.adhesion = source.adhesion
             shape.torsionRadius = source.minTorsionalPatchRadius
             shape.restitution = source.material.restitution
+            shape.stiffness = source.material.contactStiffness
+            shape.damping = source.material.contactDamping
             shape.torsionalFriction = source.material.torsionalFriction
             shape.rollingFriction = source.material.rollingFriction
             shape.contactDimension = source.material.angular.resolvedDimension

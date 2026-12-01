@@ -4,15 +4,45 @@
 import simd
 import SteelCore
 
-// Swift mirrors of the Metal struct layouts in Shaders/00_collision_types.metal,
-// 20_broadphase_grid.metal and 21_broadphase_hierarchy.metal. All structs are
+// Swift mirrors of the Metal struct layouts in Shaders/CollisionTypes.metal,
+// BroadPhaseGrid.metal and BroadPhaseHierarchy.metal. All structs are
 // float4/uint4-granular so the layouts match exactly; RigidContactGPUProducer
 // checks the strides when it compiles the library.
 
-/// Contacts per narrow-phase manifold, and record slots per exported pair.
-let collisionMaxContacts = 8
+/// Inline ordinary rows and the mesh query's capacity.
+let collisionConvexMaxContacts = 8
+let collisionSurfacePatchContacts = 16
+/// The normal bins of the mesh contact reduction: Newton's icosahedron face normals
+/// (contact_reduction.py, rotated so every coordinate axis has 14.1° of bin clearance). Newton
+/// main defaults to its 12-bin dodecahedron for cost; the 20 bins hold a gripped mesh block about
+/// 3.7x tighter at 8 iterations (testOpposedJawsHoldAFlatMeshUnderTransverseLoad). The Metal query
+/// (`meshBinNormals`, `meshNormalBins`) is generated from this table.
+let meshReductionNormals: [SIMD3<Float>] = [
+    SIMD3(0.80103071, 0.29640806, -0.52008851), SIMD3(0.29640808, 0.80103070, -0.52008851),
+    SIMD3(-0.29640806, 0.52008851, -0.80103071), SIMD3(-0.15816595, -0.15816596, -0.97466254),
+    SIMD3(0.52008851, -0.29640808, -0.80103070), SIMD3(0.80103070, -0.52008851, 0.29640808),
+    SIMD3(0.52008851, -0.80103071, -0.29640806), SIMD3(0.57735027, 0.57735027, 0.57735027),
+    SIMD3(0.97466254, 0.15816595, 0.15816596), SIMD3(-0.52008851, 0.80103071, 0.29640806),
+    SIMD3(0.15816596, 0.97466254, 0.15816595), SIMD3(-0.97466254, -0.15816595, -0.15816596),
+    SIMD3(-0.80103070, 0.52008851, -0.29640808), SIMD3(-0.15816596, -0.97466254, -0.15816595),
+    SIMD3(-0.57735027, -0.57735027, -0.57735027), SIMD3(0.15816595, 0.15816596, 0.97466254),
+    SIMD3(-0.52008851, 0.29640808, 0.80103070), SIMD3(-0.80103071, -0.29640806, 0.52008851),
+    SIMD3(-0.29640808, -0.80103070, 0.52008851), SIMD3(0.29640806, -0.52008851, 0.80103071),
+]
 
-/// `CollisionParams` in 00_collision_types.metal.
+/// A mesh pair keeps the winners of Newton's reduction slots (MeshContacts.metal): each normal
+/// bin's six spatial extremes and deepest contact, and a hundred voxel cells.
+let collisionMaxContacts = meshReductionNormals.count * (6 + 1) + 100
+
+/// `meshReductionNormals` as the Metal constants the mesh query reads.
+let meshReductionNormalsMetal: String = {
+    let rows = meshReductionNormals.map { "float3(\($0.x)f, \($0.y)f, \($0.z)f)" }
+    return "constant uint meshNormalBins = \(meshReductionNormals.count)u;\n"
+        + "constant float3 meshBinNormals[\(meshReductionNormals.count)] = {\n    "
+        + rows.joined(separator: ",\n    ") + "};\n"
+}()
+
+/// `CollisionParams` in CollisionTypes.metal.
 struct CollisionParamsGPU {
     var dt: Float = 1.0 / 60.0
     var predictiveMax: Float = -1
@@ -34,9 +64,12 @@ struct CollisionParamsGPU {
     /// 1: a world over `worldPairCapacity` is flagged in the per-world failure
     /// buffer instead of the batch header (failure isolation).
     var worldFailureMode: UInt32 = 0
+    var contactOverflowRows: UInt32 = 0
+    /// Scene gravity: the pair narrow phase rests a hull on a fixed support face it presses on.
+    var gravityX: Float = 0, gravityY: Float = 0, gravityZ: Float = 0
 }
 
-/// `BroadphaseItem` in 20_broadphase_grid.metal: a collider, or a
+/// `BroadphaseItem` in BroadPhaseGrid.metal: a collider, or a
 /// hierarchy proxy (a bounded subtree of one compound body's colliders).
 struct BroadphaseItemGPU {
     static let supportMapped: UInt32 = 1
@@ -57,11 +90,12 @@ struct BroadphaseItemGPU {
 enum ColliderKindGPU {
     static let box: UInt32 = 0
     static let sphere: UInt32 = 1
-    static let torus: UInt32 = 2
+    // 2 is unused (it was the torus); the other kinds keep their values, shared with CollisionTypes.metal.
     static let capsule: UInt32 = 3
     static let cylinder: UInt32 = 6, cone: UInt32 = 7, ellipsoid: UInt32 = 8
     static let hull: UInt32 = 4
     static let plane: UInt32 = 5
+    static let meshSDF: UInt32 = 9
     /// `COLLIDER_WORLD_ROUND_ANCHOR`
     static let worldRoundAnchor: UInt32 = 0x20
 }
@@ -126,51 +160,28 @@ struct ColliderBVHNodeGPU {
     var links: SIMD4<UInt32> = .zero
 }
 
-/// `ContactManifold` in 00_collision_types.metal (stride check only; the
-/// host reads exported records, not manifolds).
-struct ContactManifoldGPU {
-    var header: SIMD4<UInt32> = .zero
-    var colliders: SIMD4<UInt32> = .zero
-    var normalFriction: SIMD4<Float> = .zero
-    var material: SIMD4<Float> = .zero
-    var anchorA:
-        (
-            SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
-            SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>
-        ) = (.zero, .zero, .zero, .zero, .zero, .zero, .zero, .zero)
-    var anchorB:
-        (
-            SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
-            SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>
-        ) = (.zero, .zero, .zero, .zero, .zero, .zero, .zero, .zero)
+/// Four vector headers and two local anchor vectors per contact. The host
+/// reads the exported records. The shader checks this stride when compiled.
+func collisionManifoldStride(contactSlots: Int) -> Int {
+    (4 + 2 * contactSlots) * MemoryLayout<SIMD4<Float>>.stride
 }
 
-/// Counter slots (`CTR_*` in 00_collision_types.metal).
+/// Counter slots (`CTR_*` in CollisionTypes.metal).
 enum CollisionCounters {
     static let pairs = 0
     static let pairCandidates = 1
-    static let convexQueryFailures = 2
-    static let convexEdgePairTests = 3
-    static let convexMPRAccepted = 4
-    static let convexGJKSeparated = 5
-    static let convexRecoveredSwapped = 6
-    static let convexRecoveredEnlarged = 7
-    static let convexRecoveredFace = 8
-    static let convexRecoveredSAT = 9
-    static let convexSATQueries = 10
-    static let convexSATEdgeAxesTested = 11
-    static let convexSATEdgePairsPruned = 12
-    static let convexBoundsSeparated = 13
-    static let manifolds = 14
-    static let total = 15
+    static let manifolds = 2
+    static let overflowRows = 3
+    static let total = 4
 }
 
 /// Failure bits of a batch header (`EXPORT_FAILURE_*` in
-/// 50_contact_export.metal). Any nonzero value fails the batch closed.
+/// ContactExport.metal). Any nonzero value fails the batch closed.
 public struct RigidContactBatchFailure: OptionSet, Sendable {
     public let rawValue: UInt32
     public init(rawValue: UInt32) { self.rawValue = rawValue }
-    /// A support-mapped query found no certified witness.
+    /// A support-mapped query found no certified witness. The shared pair narrow phase answers
+    /// every pair (as Newton does), so the producer no longer raises it; the bit stays reserved.
     public static let geometry = RigidContactBatchFailure(rawValue: 1)
     /// A pair joined two different worlds.
     public static let crossWorld = RigidContactBatchFailure(rawValue: 2)
@@ -178,27 +189,6 @@ public struct RigidContactBatchFailure: OptionSet, Sendable {
     public static let worldCapacity = RigidContactBatchFailure(rawValue: 4)
     /// The broad phase found more candidate pairs than `RigidContactGPUProducer.pairCapacity`.
     public static let candidates = RigidContactBatchFailure(rawValue: 8)
-}
-
-/// How the support-mapped (hull) pairs of the last detection resolved. Every
-/// hull pair increments exactly one resolution counter or `failures`.
-public struct ConvexQueryStatistics: Equatable, Sendable {
-    public var mprAccepted = 0
-    public var gjkSeparated = 0
-    public var boundsSeparated = 0
-    public var recoveredSwapped = 0
-    public var recoveredEnlarged = 0
-    public var recoveredFace = 0
-    public var recoveredSAT = 0
-    public var satQueries = 0
-    public var satEdgeAxesTested = 0
-    public var satEdgePairsPruned = 0
-    public var edgePairTests = 0
-    public var failures = 0
-
-    public init() {}
-
-    public var recovered: Int {
-        recoveredSwapped + recoveredEnlarged + recoveredFace + recoveredSAT
-    }
+    /// The producer exceeded its extra contact-row arena.
+    public static let contactRows = RigidContactBatchFailure(rawValue: 16)
 }

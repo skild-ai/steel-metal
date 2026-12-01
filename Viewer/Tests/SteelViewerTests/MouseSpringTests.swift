@@ -61,8 +61,8 @@ final class MouseSpringTests: XCTestCase {
             })
     }
 
-    /// Meshes are hit on their triangles and tori on their surface, not on bounding spheres.
-    func testMeshesAndToriAreHitExactly() {
+    /// Meshes are hit on their triangles, not on bounding spheres.
+    func testMeshesAreHitExactly() {
         // A tetrahedron with its apex up; its bounding sphere reaches far beyond its faces.
         let tetrahedron = VisualGeometry.mesh(
             vertices: [SIMD3(-1, -1, 0), SIMD3(1, -1, 0), SIMD3(0, 1, 0), SIMD3(0, 0, 1)],
@@ -75,14 +75,6 @@ final class MouseSpringTests: XCTestCase {
         XCTAssertNil(
             tetrahedron.intersect(origin: SIMD3(0.9, 0.9, 5), direction: SIMD3(0, 0, -1)),
             "inside the bounding sphere but beside the faces")
-
-        let torus = VisualGeometry.torus(majorRadius: 1, minorRadius: 0.25)
-        XCTAssertNil(torus.intersect(origin: SIMD3(0, 0, 5), direction: SIMD3(0, 0, -1)), "through the hole")
-        XCTAssertEqual(torus.intersect(origin: SIMD3(1, 0, 5), direction: SIMD3(0, 0, -1)) ?? 0, 4.75, accuracy: 1e-3)
-        XCTAssertEqual(torus.intersect(origin: SIMD3(-5, 0, 0), direction: SIMD3(1, 0, 0)) ?? 0, 3.75, accuracy: 1e-3)
-        XCTAssertNil(
-            torus.intersect(origin: SIMD3(1.2, -5, 0.2), direction: SIMD3(0, 1, 0)),
-            "inside the bounding sphere but beside the tube")
     }
 
     /// The pull moves its target in the plane through the anchor that faces the camera (not the

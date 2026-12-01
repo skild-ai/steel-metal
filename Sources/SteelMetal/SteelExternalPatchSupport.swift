@@ -48,7 +48,7 @@ public struct SteelContactPatchLeaf: Sendable, Equatable {
             case .sphere: radius = s.x * 0.5
             case .box: radius = simd_length(s * 0.5)
             case .capsule: radius = s.x * 0.5 + s.y
-            case .cylinder, .cone, .torus: radius = s.x + s.y
+            case .cylinder, .cone: radius = s.x + s.y
             case .ellipsoid: radius = max(s.x, s.y, s.z)
             }
         }

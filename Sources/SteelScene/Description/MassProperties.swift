@@ -92,6 +92,10 @@ public enum MassProperties {
             return (v, SIMD3(0, 0, -h + height / 4), diagonal(SIMD3(side, side, 0.3 * v * r * r)))
         case .convexHull(let hull):
             return hull.massProperties
+        case .meshSDF(let field):
+            guard field.topology.isClosedManifold else { return nil }
+            let props = of(vertices: field.vertices.map { SIMD3<Double>($0) }, triangles: field.triangles)
+            return (props.volume, props.centroid + SIMD3<Double>(field.center), props.inertia)
         case .rectangularPlane, .plane:
             return nil
         }

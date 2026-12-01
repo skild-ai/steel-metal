@@ -5,53 +5,12 @@
 using namespace metal;
 
 // ============================================================================
-// Narrow-phase kernels: one thread per broad-phase pair, writing the
-// ContactManifold slot of that pair. Pairs with a cooked hull and analytic
-// pairs run as two kernels over the same pair stream (each skips the other
-// kind), so the analytic kernel does not carry the register cost of the
-// MPR/GJK and polygon-clipping workspaces. Scenes without a hull pair never
-// dispatch the convex kernel.
+// Mesh SDF pairs, one threadgroup of up to eight SIMD groups per pair: the pairs the shared pair narrow
+// phase (PairNarrowPhase.metal) does not take. Writes the ContactManifold of
+// its pairs and skips the rest of the pair stream.
 // ============================================================================
 
-// Sphere and capsule support points lie on their center or segment. Their swept
-// radius is reapplied along the current world normal when the solver refreshes a contact.
-inline float contact_core_radius(uint type, float4 size) {
-    return type == SHAPE_SPHERE ? 0.5f * size.x : (type == SHAPE_CAPSULE ? size.y : 0.0f);
-}
-
-inline void npWriteManifold(device ContactManifold& m,
-                            thread const NPPair& p,
-                            thread const NPPairContacts& found,
-                            bool roundA,
-                            bool roundB,
-                            device const float4* colliderFriction, // static, dynamic
-                            constant CollisionParams& P) {
-    m.colliders = uint4(p.ia, p.ib, 0u, 0u);
-    if (found.count == 0) {
-        m.header = uint4(p.ba, p.bb, 0u, 0u);
-        return;
-    }
-    float staticFriction = combine_friction(colliderFriction[p.ia].x, colliderFriction[p.ib].x, P.frictionCombineMode);
-    float dynamicFriction = combine_friction(colliderFriction[p.ia].y, colliderFriction[p.ib].y, P.frictionCombineMode);
-    m.header =
-        uint4(p.ba, p.bb, uint(found.count), (roundA ? MANIFOLD_ROUND_A : 0u) | (roundB ? MANIFOLD_ROUND_B : 0u));
-    m.normalFriction = float4(-found.normalBA, dynamicFriction);
-    const float radiusA = contact_core_radius(p.stA, p.shapeA);
-    const float radiusB = contact_core_radius(p.stB, p.shapeB);
-    m.material = float4(staticFriction, radiusA + colliderFriction[p.ia].z, radiusB + colliderFriction[p.ib].z, 0);
-    float4 qAc = q_conj(p.qBodyA);
-    float4 qBc = q_conj(p.qBodyB);
-    for (int i = 0; i < found.count; i++) {
-        const float3 offsetA = (found.contacts[i].xA - p.bodyPA) + radiusA * found.normalBA;
-        const float3 offsetB = (found.contacts[i].xB - p.bodyPB) - radiusB * found.normalBA;
-        float3 rA = roundA ? offsetA : q_rotate(qAc, offsetA);
-        float3 rB = roundB ? offsetB : q_rotate(qBc, offsetB);
-        m.anchorA[i] = float4(rA, as_type<float>(found.contacts[i].feature));
-        m.anchorB[i] = float4(rB, 0.0f);
-    }
-}
-
-template <bool CONVEX_PASS>
+#if NP_ENABLE_MESH_SDF
 inline void npCollidePass(device const float4* posLin,
                           device const float4* posAng,
                           device const float4* velLin,
@@ -66,158 +25,79 @@ inline void npCollidePass(device const float4* posLin,
                           device const float4* colliderLocalPosition,
                           device const float4* colliderLocalRotation,
                           device const float4* colliderFriction,
-                          device const uint2* colliderHullRange,
-                          device const float4* convexHullVertices,
-                          device const uint* colliderConvexAssetID,
-                          device const ConvexHullGPU* convexHulls,
-                          device const ConvexFaceGPU* convexFaces,
-                          device const uint* convexFaceVertexIndices,
-                          device const ConvexEdgeGPU* convexEdges,
-                          device atomic_uint* convexQueryPoison,
+                          thread const SerialHullTables& hulls,
                           device uint* manifoldOfPair,
                           uint manifoldCapacity,
-                          uint gid) {
+                          uint gid,
+                          device const MeshSDFCollider* fields = nullptr,
+                          device const float* distances = nullptr,
+                          device const float4* samples = nullptr,
+                          uint lane = 0u, uint width = 1u, uint group = 0u, uint groups = 1u,
+                          threadgroup atomic_uint* edgeBins = nullptr, threadgroup uint* winners = nullptr,
+                          threadgroup MeshContactRow* meshRows = nullptr,
+                          device ManifoldOverflowRow* overflow = nullptr) {
     uint numPairs = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
     if (gid >= numPairs)
         return;
 
-    uint2 pair = pairs[gid];
-    NPPair p;
-    p.ia = pair.x;
-    p.ib = pair.y;
-    p.stA = shapeType[p.ia] & SHAPE_KIND_MASK;
-    p.stB = shapeType[p.ib] & SHAPE_KIND_MASK;
-    bool hullPair = p.stA == SHAPE_HULL || p.stB == SHAPE_HULL || p.stA >= SHAPE_CYLINDER || p.stB >= SHAPE_CYLINDER;
-    // Reject the other pass's pairs before loading poses.
-    if (CONVEX_PASS != hullPair)
+    const uint2 pair = pairs[gid];
+    const uint stA = shapeType[pair.x] & SHAPE_KIND_MASK, stB = shapeType[pair.y] & SHAPE_KIND_MASK;
+    const bool sdfPair = stA == SHAPE_MESH_SDF || stB == SHAPE_MESH_SDF;
+    // Reject the other kernel's pairs before loading poses.
+    if (!sdfPair)
         return;
 
-    p.ba = colliderOwner[p.ia];
-    p.bb = colliderOwner[p.ib];
-    p.bodyPA = posLin[p.ba].xyz;
-    p.bodyPB = posLin[p.bb].xyz;
-    p.qBodyA = posAng[p.ba];
-    p.qBodyB = posAng[p.bb];
-    p.centerA = p.bodyPA + q_rotate(p.qBodyA, colliderLocalPosition[p.ia].xyz);
-    p.centerB = p.bodyPB + q_rotate(p.qBodyB, colliderLocalPosition[p.ib].xyz);
-    p.qA = q_mul(p.qBodyA, colliderLocalRotation[p.ia]);
-    p.qB = q_mul(p.qBodyB, colliderLocalRotation[p.ib]);
-    p.vA = velLin[p.ba].xyz + cross(velAng[p.ba].xyz, p.centerA - p.bodyPA);
-    p.vB = velLin[p.bb].xyz + cross(velAng[p.bb].xyz, p.centerB - p.bodyPB);
-    p.relVel = p.vB - p.vA;
-    p.shapeA = shape[p.ia];
-    p.shapeB = shape[p.ib];
-    p.A.center = p.centerA;
-    p.A.half3_ = p.shapeA.xyz * 0.5f;
-    p.A.ax0 = q_rotate(p.qA, float3(1, 0, 0));
-    p.A.ax1 = q_rotate(p.qA, float3(0, 1, 0));
-    p.A.ax2 = q_rotate(p.qA, float3(0, 0, 1));
-    p.B.center = p.centerB;
-    p.B.half3_ = p.shapeB.xyz * 0.5f;
-    p.B.ax0 = q_rotate(p.qB, float3(1, 0, 0));
-    p.B.ax1 = q_rotate(p.qB, float3(0, 1, 0));
-    p.B.ax2 = q_rotate(p.qB, float3(0, 0, 1));
-
-    bool roundA = (shapeType[p.ia] & COLLIDER_WORLD_ROUND_ANCHOR) != 0u;
-    bool roundB = (shapeType[p.ib] & COLLIDER_WORLD_ROUND_ANCHOR) != 0u;
-    bool torusPair = p.stA == SHAPE_TORUS || p.stB == SHAPE_TORUS;
-    bool capsulePair = p.stA == SHAPE_CAPSULE || p.stB == SHAPE_CAPSULE;
-    bool spherePair = p.stA == SHAPE_SPHERE || p.stB == SHAPE_SPHERE;
-
-    const float aGap = colliderLocalPosition[p.ia].w, bGap = colliderLocalPosition[p.ib].w;
-    CollisionParams pairParams = P;
-    pairParams.collisionMargin = aGap + bGap;
-    const float baseGap = pairParams.collisionMargin;
-    const float aMargin = colliderFriction[p.ia].z, bMargin = colliderFriction[p.ib].z;
-    const float margins = aMargin + bMargin;
-#if NPC_PREDICT
-    const float speedBound = length(p.relVel) + length(velAng[p.ba].xyz)*p.shapeA.w + length(velAng[p.bb].xyz)*p.shapeB.w;
-    pairParams.collisionMargin = nextafter(max(baseGap, min(P.predictiveMax, speedBound*P.dt)), INFINITY);
-#endif
-    pairParams.collisionMargin = max(0.0f, pairParams.collisionMargin + margins);
-    pairParams.queryMargin = pairParams.collisionMargin;
-    NPPairContacts found;
-    if (p.stA == SHAPE_PLANE || p.stB == SHAPE_PLANE) {
-        npPlanePairContacts(p, pairParams.collisionMargin, colliderHullRange, convexHullVertices, found);
-    } else if (CONVEX_PASS) {
-        npHullPairContacts(p, pairParams, counters, colliderHullRange, convexHullVertices, colliderConvexAssetID, convexHulls,
-                           convexFaces, convexFaceVertexIndices, convexEdges, convexQueryPoison, found);
-    } else if (capsulePair && !torusPair) {
-        npCapsulePairContacts(p, pairParams, found);
-    } else if (torusPair) {
-        npTorusPairContacts(p, pairParams, found);
-    } else if (spherePair) {
-        npSpherePairContacts(p, pairParams, found);
-    } else {
-        // Box anchors are always body-local.
-        npBoxPairContacts(p, pairParams, velAng, found);
-        roundA = false;
-        roundB = false;
-    }
-    // The broad phase and speculative queries cover the largest pair. Enforce
-    // authored distances at physical witnesses, without inflating the shapes.
-#if NPC_PREDICT
-    {
-        int kept = 0;
-        for (int i = 0; i < found.count; ++i) {
-            const float3 a = found.contacts[i].xA, b = found.contacts[i].xB;
-            const float gap = dot(a-b,found.normalBA) - margins;
-            const float3 vA = p.vA + cross(velAng[p.ba].xyz,a-p.centerA);
-            const float3 vB = p.vB + cross(velAng[p.bb].xyz,b-p.centerB);
-            const float closing = max(0.0f,dot(vB-vA,found.normalBA));
-            if (gap <= max(baseGap,min(P.predictiveMax,P.dt*closing))) found.contacts[kept++] = found.contacts[i];
-        }
-        found.count = kept;
-    }
-#else
-    if (colliderFriction[p.ia].w > 0 || colliderFriction[p.ib].w > 0 || aMargin != 0 || bMargin != 0) {
-        int kept = 0;
-        for (int i = 0; i < found.count; ++i) {
-            if (dot(found.contacts[i].xA - found.contacts[i].xB, found.normalBA) <= baseGap + margins)
-                found.contacts[kept++] = found.contacts[i];
-        }
-        found.count = kept;
-    }
-#endif
-    // Only a pair with contacts takes a manifold from the pool. The pool's order is whichever
-    // thread came first; the export walks the candidates in their own order.
-    if (found.count == 0) {
-        manifoldOfPair[gid] = MANIFOLD_NONE;
-        return;
-    }
-    uint place = atomic_fetch_add_explicit(&counters[CTR_MANIFOLDS], 1u, memory_order_relaxed);
-    if (place >= manifoldCapacity) {
-        manifoldOfPair[gid] = MANIFOLD_OVERFLOW;
-        return;
-    }
-    manifoldOfPair[gid] = place;
-    npWriteManifold(manifolds[place], p, found, roundA, roundB, colliderFriction, P);
+    const NPPair p = npLoadPair(pair, stA, stB, posLin, posAng, velLin, velAng, colliderOwner, shape,
+                                colliderLocalPosition, colliderLocalRotation);
+    const bool roundA = (shapeType[p.ia] & COLLIDER_WORLD_ROUND_ANCHOR) != 0u;
+    const bool roundB = (shapeType[p.ib] & COLLIDER_WORLD_ROUND_ANCHOR) != 0u;
+    const NPPairMargins margins = npPairMargins(p, P, colliderLocalPosition, colliderFriction, velAng);
+    MeshContactOutput mesh{meshRows, 0u, float3(0)};
+    const MeshSDFPair query{NPCShape{p.ia, p.stA, p.centerA, p.qA, p.shapeA},
+                            NPCShape{p.ib, p.stB, p.centerB, p.qB, p.shapeB},
+                            hulls.query_collider(p.ia), hulls.query_collider(p.ib)};
+    const MeshQueryData data{fields, distances, samples, hulls.query_ranges(), hulls.query_vertices()};
+    meshPairContacts(query, margins.params.collisionMargin, margins.margins, data, hulls, lane, width, group, groups,
+                     mesh, edgeBins, winners);
+    if (lane != 0u || group != 0u) return;
+    NPManifoldView found{nullptr, meshRows, int(mesh.count), mesh.normalBA};
+    npKeepWithinGaps(found, p, margins, P, colliderFriction, velAng);
+    npPublishManifold(found, p, roundA, roundB, gid, true, counters, manifolds, manifoldOfPair, manifoldCapacity,
+                      colliderFriction, P, overflow);
 }
 
-#define NARROWPHASE_KERNEL(NAME, CONVEX)                                                                               \
-    kernel void NAME(                                                                                                  \
-        device const float4* posLin [[buffer(0)]], device const float4* posAng [[buffer(1)]],                          \
-        device const float4* velLin [[buffer(2)]], device const float4* velAng [[buffer(3)]],                          \
-        device const uint2* pairs [[buffer(4)]], device atomic_uint* counters [[buffer(5)]],                           \
-        device ContactManifold* manifolds [[buffer(6)]], constant CollisionParams& P [[buffer(7)]],                    \
-        device const uint* colliderOwner [[buffer(8)]], device const uint* shapeType [[buffer(9)]],                    \
-        device const float4* shape [[buffer(10)]], device const float4* colliderLocalPosition [[buffer(11)]],          \
-        device const float4* colliderLocalRotation [[buffer(12)]],                                                     \
-        device const float4* colliderFriction [[buffer(13)]], device const uint2* colliderHullRange [[buffer(14)]],    \
-        device const float4* convexHullVertices [[buffer(15)]],                                                        \
-        device const uint* colliderConvexAssetID [[buffer(16)]],                                                       \
-        device const ConvexHullGPU* convexHulls [[buffer(17)]],                                                        \
-        device const ConvexFaceGPU* convexFaces [[buffer(18)]],                                                        \
-        device const uint* convexFaceVertexIndices [[buffer(19)]],                                                     \
-        device const ConvexEdgeGPU* convexEdges [[buffer(20)]], device atomic_uint* convexQueryPoison [[buffer(21)]],  \
-        device uint* manifoldOfPair [[buffer(22)]], constant uint& manifoldCapacity [[buffer(23)]],                    \
-        uint gid [[thread_position_in_grid]]) {                                                                        \
-        npCollidePass<CONVEX>(posLin, posAng, velLin, velAng, pairs, counters, manifolds, P, colliderOwner, shapeType, \
-                              shape, colliderLocalPosition, colliderLocalRotation, colliderFriction,                   \
-                              colliderHullRange, convexHullVertices, colliderConvexAssetID, convexHulls, convexFaces,  \
-                              convexFaceVertexIndices, convexEdges, convexQueryPoison, manifoldOfPair,                 \
-                              manifoldCapacity, gid);                                                                  \
-    }
-
-NARROWPHASE_KERNEL(np_collide_analytic, false)
-NARROWPHASE_KERNEL(np_collide_convex, true)
+kernel void np_collide_mesh_sdf(
+        device const float4* posLin [[buffer(0)]], device const float4* posAng [[buffer(1)]],
+        device const float4* velLin [[buffer(2)]], device const float4* velAng [[buffer(3)]],
+        device const uint2* pairs [[buffer(4)]], device atomic_uint* counters [[buffer(5)]],
+        device ContactManifold* manifolds [[buffer(6)]], constant CollisionParams& P [[buffer(7)]],
+        device const uint* colliderOwner [[buffer(8)]], device const uint* shapeType [[buffer(9)]],
+        device const float4* shape [[buffer(10)]], device const float4* colliderLocalPosition [[buffer(11)]],
+        device const float4* colliderLocalRotation [[buffer(12)]],
+        device const float4* colliderFriction [[buffer(13)]],
+        device const float4* records [[buffer(14)]], device const uint* colliderHulls [[buffer(15)]],
+        device const uint4* hulls [[buffer(16)]], device const float4* hullBounds [[buffer(17)]],
+        device const uint2* hullEdges [[buffer(18)]], device const float4* vertices [[buffer(19)]],
+        device const float4* planes [[buffer(20)]], device const uint2* faces [[buffer(21)]],
+        device uint* manifoldOfPair [[buffer(22)]], constant uint& manifoldCapacity [[buffer(23)]],
+        device const uint* faceVertices [[buffer(28)]], device const uint4* edges [[buffer(29)]],
+        device const MeshSDFCollider* fields [[buffer(24)]],
+        device const float* distances [[buffer(25)]],
+        device const float4* samples [[buffer(26)]],
+        device ManifoldOverflowRow* overflow [[buffer(27)]],
+        uint pairIndex [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+        uint width [[threads_per_simdgroup]], uint simdGroup [[simdgroup_index_in_threadgroup]],
+        uint simdGroups [[simdgroups_per_threadgroup]]) {
+    // One threadgroup per pair; its SIMD groups split the pair's candidates (MeshContacts.metal).
+    threadgroup atomic_uint edgeBins[meshMaxSimdGroups * meshReductionSlots];
+    threadgroup uint winners[3u * meshReductionSlots];
+    threadgroup MeshContactRow meshRows[MESH_MANIFOLD_CAPACITY];
+    npCollidePass(posLin, posAng, velLin, velAng, pairs, counters, manifolds, P, colliderOwner,
+                        shapeType, shape, colliderLocalPosition, colliderLocalRotation, colliderFriction,
+                        SerialHullTables{records, colliderHulls, hulls, hullBounds, hullEdges, vertices, planes, faces,
+                                         faceVertices, edges},
+                        manifoldOfPair, manifoldCapacity,
+                        pairIndex, fields, distances, samples, lane, width, simdGroup, min(simdGroups, meshMaxSimdGroups),
+                        edgeBins, winners, meshRows, overflow);
+}
+#endif

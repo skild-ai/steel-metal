@@ -254,13 +254,6 @@ final class ConvexNarrowPhaseTests: XCTestCase {
         XCTAssertEqual(contact.normalAtoB.x, 1, accuracy: 1e-5)
     }
 
-    func testTorusIsExplicitlyUnsupported() {
-        let result = ConvexNarrowPhase.query(
-            shapeA: .torus(majorRadius: 1, minorRadius: 0.2),
-            shapeB: .sphere(radius: 1))
-        XCTAssertEqual(failure(result), .unsupportedShape(operand: .a, kind: .torus))
-    }
-
     func testPlanarHullReturnsTypedDegeneracyFailure() {
         let planar = [
             F3(-1, -1, 0), F3(1, -1, 0),

@@ -234,7 +234,7 @@ class Sim:
     capsule and there are no groups or filters; the collision pipeline
     otherwise), "built-in" (fails with UnsupportedModelError naming what it
     cannot represent) or "pipeline" (SteelCollision's Metal producer inside the
-    resident loop: tori, convex hulls, several posed colliders per link,
+    resident loop: convex hulls, several posed colliders per link,
     groups, filters; ``max_contact_pairs_per_world`` bounds each world's
     contact pairs, and a world over it fails alone, as ``on_failure`` says).
 

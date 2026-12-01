@@ -54,7 +54,7 @@ SteelCollision
   CollisionFiltering.swift      RigidContactShapeIdentity, RigidCollisionFilter, CollisionPairPolicy,
                                 ContactExportLayout (shared by both producers)
   CPU/                          RigidContactCPUProducer (sweep-and-prune), AnalyticNarrowPhase
-                                (box/sphere/capsule/torus), ConvexNarrowPhase (MPR/GJK, sampled
+                                (box/sphere/capsule), ConvexNarrowPhase (MPR/GJK, sampled
                                 manifold), CPUCollisionGeometry
   Geometry/                     ConvexGPUUpload (hull dedup, recentring, polygon faces and edges),
                                 ConvexHullTopology (inline point clouds to triangles),
@@ -79,8 +79,7 @@ contact history and matches contacts by feature id.
 
 ## 3. Shapes and pairs
 
-Shapes: box, sphere, capsule (`size.x` cylinder length along local z, `size.y` radius), torus
-(`size.x` major, `size.y` minor radius, axis z), convex hull (inline vertices on a collider, or a
+Shapes: box, sphere, capsule (`size.x` cylinder length along local z, `size.y` radius), convex hull (inline vertices on a collider, or a
 cooked `ConvexHullAsset`). Raw convex shapes use 32-bit support indices and imported source-face topology. The encoded asset format accepts up to 256 vertices and 64 per face. Compound bodies
 (several colliders per body, including CoACD `ConvexCompoundAsset` parts through
 `addConvexCompound`) and offset/rotated colliders are supported on both producers. An infinite plane uses the collider’s local origin and +Z outward normal. Hull, compound and offset colliders that share a
@@ -92,16 +91,56 @@ body and a collision domain go through the broad-phase hierarchy.
 | sphere-sphere, sphere-box | closed form | same | yes | |
 | capsule-sphere, capsule-capsule | segment closest points | same | yes | |
 | capsule-box | 3 seeds of alternating projection, coherent face fan | same | yes | |
-| torus-sphere | closed form | same | yes | |
-| torus-box, torus-torus | 8 spine seeds, projection | 32 spine samples, refined, coherent patch | yes | different sampling; same normal and deepest depth |
-| torus-capsule | 32 spine samples, no refinement | 32 samples, refined | yes | CPU depth is coarse (ProducerParityTests tolerates it) |
-| hull-hull, hull-box | MPR/GJK, sampled manifold (<= 5) | oriented-bounds rejection, MPR, GJK, recovery ladder, polyhedral clipping (<= 8), edge enrichment | yes | |
-| hull-sphere, hull-capsule | MPR/GJK, sampled manifold | MPR/GJK, recovery ladder with certified smooth witness | yes | |
-| hull-torus | rejected | rejected | - | a torus has no support map (as in avbd-metal). Checked against the filters and export worlds when `configureRigidContactExport` runs (or before the first detection), so batched worlds may hold a hull and a torus that never meet |
+| hull-hull, hull-box | MPR/GJK, sampled manifold (<= 5) | shared narrow phase (`PackedNarrowPhase.metal`, Newton's pipeline): face and edge separating axes or portal refinement, Newton's support-sampled manifold | yes | serial and colored run the same code |
+| hull-sphere, hull-capsule | MPR/GJK, sampled manifold | shared narrow phase: segment face query, exact segment-hull closest features | yes | serial and colored run the same code |
 
-Triangle meshes, signed distance fields and heightfields have no shape here
-(meshes reach the collision pipeline as convex decompositions). Cylinders, cones,
-ellipsoids and bounded rectangular planes are supported through the convex support-map path.
+Cylinders, cones, ellipsoids and bounded rectangular planes use the convex support-map path.
+Heightfields require a separately authored approximation.
+
+### Triangle mesh distance fields
+
+`MeshSDF(mesh:resolution:padding:)` cooks a local-space distance grid, kept with the mesh's vertices
+and triangles, from an indexed triangle mesh. Use `SceneCollider(body:meshSDF:friction:…)` to attach the cooked
+mesh at the authored local pose. Reuse the same asset for repeated shapes. Replicated worlds
+share the immutable grid and mesh buffers. `SceneDescription.Geometry.meshSDF` works with
+both Metal solver modes. The shape pose refers to the original mesh origin.
+
+The serial and colored Metal collision stages call the same SteelCollision mesh query
+(`MeshContacts.metal`, after Newton's mesh collision) before constraint preparation. A threadgroup
+of up to eight SIMD groups evaluates one broad-phase pair.
+
+- A mesh and a plane collide through every mesh vertex within reach.
+- Two meshes collide through their feature edges (coplanar diagonals dropped, one record per
+  edge). Each edge's deepest interior point in the other mesh's field is found with Newton's
+  bounded Brent search, and every vertex is offered once, by the edge that owns it, so faces lying
+  flat on each other keep their corners. Inside a mesh where the field has no usable gradient, the
+  exact nearest surface point gives the normal and depth (Newton's flat-interior recovery).
+- A mesh and a convex shape find their nearby triangles through the mesh's triangle hierarchy,
+  keep those facing the shape, and run each triangle through the shared narrow phase as a flat
+  two-sided hull: portal refinement or GJK, then the manifold builder. Newton routes a box or hull
+  through the edge kernel when SDFs are on for all shapes; here it keeps the triangles, whose
+  clipped face manifolds hold flat contacts exactly where voxel-field edge samples round them.
+
+The candidates of a pair are reduced by Newton's contact-reduction slots (twenty icosahedron
+normal bins with six spatial extremes and a deepest contact each, and a
+hundred voxel cells), and every slot winner is kept.
+
+Mesh contacts are speculative: there is no swept or time-of-impact query. Every candidate within
+the pair's reach (the contact gap plus the distance the pair can close before the next
+detection) is kept with its own gap, as for ordinary pairs. A pair that passes close to an edge
+within one step can therefore receive a speculative impulse.
+
+For a body that can reach a surface from outside its authored contact gap in one step,
+`speculativeContactGapMax` sets the maximum prediction distance in meters. With the Newton
+friction model, `contactFrictionGapMax` sets the separation at which friction can act.
+Setting it to the sum of the shapes' contact gaps preserves tangential free flight while a
+speculative normal constraint limits the approach speed.
+
+Resolution controls the longest unpadded grid axis. Choose a voxel size finer than the clearance
+you need to resolve and enough padding for the contact search distance. Trilinear sampling
+approximates contact at sharp features. Closed oriented meshes use the closest-feature
+pseudonormal to determine the sign at grid nodes. Open or nonmanifold surfaces use generalized
+winding number, where the meaning of the interior depends on the mesh.
 
 ## 4. The contact ABI
 
@@ -122,7 +161,7 @@ What travels with each contact:
 | Shape local transform | yes | Witnesses are relative to the owning body, so offsets and rotations are already applied |
 | Friction (static and dynamic) | yes | Per collider, combined by `SimSettings.frictionCombineMode` |
 | Restitution | yes | Per collider, combined by `restitutionCombineMode` |
-| Feature id | yes | Stable within a pair: box face/clip vertex and edge ids, capsule seed, torus spine sample, a 24-bit hash of the hull feature pair |
+| Feature id | yes | Stable within a pair: box face/clip vertex and edge ids, capsule seed, a 24-bit hash of the hull feature pair |
 | World | yes | From the export identities |
 | Per-shape contact gap | used during detection | The two collider gaps add. A search gap preserves physical separation. Each collider’s separate surface margin offsets its force witness along the normal. Serial pipeline and native colored support live signed values for both distances. |
 | Torsional / rolling friction | no | Not in the ABI |
@@ -252,7 +291,7 @@ The commits named in this section and the next are avbd-metal's.
 | Hashed/global partition and cell size without double-counted reach (avbd `main` `e23331e`) | ported |
 | Exact-cell filter instead of a per-thread visited-bucket list, `NP_MAX_POLY 8` (avbd `main` `aa9dc4f`) | ported |
 | Velocity-dependent face/edge preference, CPU and GPU (avbd `main` `aa9dc4f`, `fadc9a8`) | ported (the CPU proxies now carry velocities, so CPU and Metal choose alike) |
-| Coplanar-seam SAT tie break, coherent capsule-box and torus-box patches (`8a4e4fb`, `dcf4ecc`) | ported (these exist on the import branch only, not on avbd `main`) |
+| Coplanar-seam SAT tie break, coherent capsule-box patches (`8a4e4fb`, `dcf4ecc`) | ported (these exist on the import branch only, not on avbd `main`) |
 | Clip workspace sized from the largest hull face (32/64/128 for faces through 64 vertices, twice the face width for larger raw polygons) | ported (one translation unit, see section 10) |
 | Compact contacts, avbd `main` only (`2fa6a39`, -11% GPU time, -60% contact storage) | partly: the producer's manifold is 320 bytes instead of 688 (no solver state). The exported ABI is still 8 fixed slots of 64 + 8 bytes per pair; the ABI change it would need is in section 11 |
 | Contact-motion prediction from AVBD joint penalties (`predict_joint_contact_motion`) | not carried: it bounds motion from AVBD's own joint multipliers; the producer reads the published velocities instead |
@@ -284,7 +323,7 @@ The commits named in this section and the next are avbd-metal's.
 
 Done (workstream M):
 
-1. **C/Python API collision.** `steel_model_add_shape` (sphere, box, capsule, torus, convex
+1. **C/Python API collision.** `steel_model_add_shape` (sphere, box, capsule, convex
    hull; local pose; friction, restitution, collision group) and `steel_model_filter_shape_pair`;
    `steel_sim_desc.contacts` picks the built-in narrow phase or the pipeline (automatically when
    the model needs it). `Sources/SteelC/Swift/Collision.swift` builds one `PhysicsScene` holding
@@ -336,8 +375,7 @@ two projected face normals differ. If one sampled surface spans multiple planes 
 lies on a verified supporting face, the detector projects the individual surface vertices onto
 that face. A slightly warped resting hull therefore retains each penetrating corner at its own depth.
 
-Triangle mesh contacts, signed distance fields and hydroelastic contacts are outside this
-implementation. Enabling `speculative_contact_gap_max` admits a separated witness if its
+Enabling `speculative_contact_gap_max` admits a separated witness if its
 normal closing velocity brings it into contact by the next collision query, up to the chosen
 cap. See [the feature comparison](NewtonFeatureParity.md).
 
@@ -345,8 +383,7 @@ cap. See [the feature comparison](NewtonFeatureParity.md).
 
 `SteelCollisionTests` (no solver dependency):
 
-- `ProducerStatelessnessTests`: identical bytes for identical poses whatever came before; torus
-  and hull validation by export worlds.
+- `ProducerStatelessnessTests`: identical bytes for identical poses whatever came before.
 
 - `ProducerParityTests`: CPU and Metal on all 24 supported ordered shape pairs (normal, deepest
   depth, exact witnesses where the algorithms match), separated pairs, static partners, compound

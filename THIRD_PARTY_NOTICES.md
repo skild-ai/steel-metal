@@ -3,17 +3,23 @@
 ## Newton
 
 `Sources/SteelCollision/CPU/ConvexNarrowPhase.swift` and the generic convex path in
-`Sources/SteelCollision/Shaders/SupportMapping.metal`, `PolyhedralManifold.metal` and
-`PolyhedralSeparation.metal` are altered Swift and Metal implementations inspired by the support
-mapping, MPR, GJK simplex, and contact manifold implementations in Newton commit
-`37b75a212112cebc35bdbfb521357b8a2900d6be`, plus centered-box MPR support from
-commit `8e2f385a`:
+`Sources/SteelCollision/Shaders/SupportMapping.metal` and
+`Sources/SteelCollision/Shaders/PackedNarrowPhase.metal` are altered Swift and Metal
+implementations inspired by the support mapping, MPR, GJK simplex, and contact manifold
+implementations in Newton commit `37b75a212112cebc35bdbfb521357b8a2900d6be`, plus centered-box MPR
+support from commit `8e2f385a`:
 
 - `newton/_src/geometry/support_function.py`
 - `newton/_src/geometry/mpr.py`
 - `newton/_src/geometry/simplex_solver.py`
 - `newton/_src/geometry/multicontact.py`
 - `newton/_src/geometry/collision_convex.py`
+
+`Sources/SteelCollision/Shaders/MeshContacts.metal`,
+`Sources/SteelCollision/CPU/MeshSDFNarrowPhase.swift`, and the icosahedron reduction normals in
+`Sources/SteelCollision/Metal/CollisionGPUTypes.swift` are altered Metal and Swift implementations
+inspired by Newton's `newton/_src/geometry/sdf_contact.py`, `contact_reduction.py`, and
+`narrow_phase.py`.
 
 `Sources/SteelMetal/Shaders/Shared/GyroscopicVelocity.metal` is a port of `_gyroscopic_velocity`
 in Newton's `newton/_src/solvers/steel/kernels.py`.
@@ -80,8 +86,7 @@ the following restrictions:
 ## avbd-demo3d
 
 The oriented-box separating-axis test, face clipping and edge-edge contacts in
-`Sources/SteelCollision/CPU/AnalyticNarrowPhase.swift` and
-`Sources/SteelCollision/Shaders/BoxFeatures.metal` are altered ports of `collide.cpp` in
+`Sources/SteelCollision/CPU/AnalyticNarrowPhase.swift` are an altered port of `collide.cpp` in
 avbd-demo3d (<https://github.com/savant117/avbd-demo3d>).
 
 MIT License

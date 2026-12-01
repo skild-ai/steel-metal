@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+import SteelCollision
 
 /// A buffer of the colored step. The raw value is the buffer's name in the scene layout.
 enum ColoredBuffer: String, CaseIterable, Sendable {
@@ -70,10 +71,32 @@ public struct ColoredPackedScene: Sendable {
         }
     }
 
+    enum MeshSDFBuffer: Equatable, Sendable {
+        case bytes(Contents)
+        case grids(MeshSDFDistanceGrids)
+
+        var size: Int {
+            switch self {
+            case .bytes(let contents): return contents.size
+            case .grids(let grids): return max(16, (grids.byteCount + 15) / 16 * 16)
+            }
+        }
+
+        func copy(to target: UnsafeMutableRawBufferPointer) {
+            switch self {
+            case .bytes(let contents):
+                contents.initial?.withUnsafeBytes { target.copyMemory(from: $0) }
+            case .grids(let grids):
+                grids.copy(to: target)
+            }
+        }
+    }
+
     public var name: String
     /// Scene constants by name. Names starting with `F_` are floats; the rest are unsigned integers.
     var constants: [String: Double]
     var buffers: [ColoredBuffer: Contents]
+    var meshSDFBuffers: [MeshSDFBuffer] = []
     public var framesPerSecond: Double
     public var gravity: SIMD3<Float>
     public var substeps: Int

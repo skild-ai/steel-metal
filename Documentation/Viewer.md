@@ -224,7 +224,7 @@ grab point facing the camera (`PointerPull`, after the WebGPU viewer's `DragPull
 pinching while pulling moves that plane towards the camera or away from it by 0.5 mm per wheel
 pixel, and the camera does not move until the button is released. Picking casts the pointer's ray
 against the body-attached shapes of every world, on the poses on screen: boxes, spheres, capsules
-and meshes (triangle by triangle) exactly, tori by sphere tracing. Bodies that may not be pulled,
+and meshes (triangle by triangle) exactly. Bodies that may not be pulled,
 and world-fixed geometry, neither count nor hide a pullable body behind them, as in the WebGPU
 viewer. While a body is held the view draws the WebGPU viewer's drag marks over the scene: a
 one-pixel amber (#ffd54f) line from the grab point, where the body is drawn, to the target, and a
@@ -250,7 +250,7 @@ drives; `"all"`: everything).
 Set `STEEL_MECHANISM_SCENES` to an external catalog of the exported Skild mechanism scenes to include the five trajectory checks.
 Sessions step, reset, run
 controllers and baked targets, reject bad content; scene-folder mappings have the expected
-shapes, anchors and grid; picking (meshes and tori exactly, unpullable bodies skipped), the pull
+shapes, anchors and grid; picking (meshes exactly, unpullable bodies skipped), the pull
 (drag plane facing the camera, wheel depth) and the mouse spring (holds against gravity and lets go
 on every backend; drag policies); on the colored step, a pull through the pointer moves the body
 and the captured image carries the drag line and dot; scene folders open with the WebGPU camera; headless renders of the `bounce` and `floating_base` scene folders are not blank and change between frame 0 and a later frame; URDF and MJCF loaders replicate

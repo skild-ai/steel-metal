@@ -15,7 +15,7 @@ import SteelCollision
 final class SteelResidentProducerTests: XCTestCase {
     private static let dt: Float = 1.0 / 240.0
 
-    /// A contact-rich world: boxes, spheres, a hull and a torus falling onto
+    /// A contact-rich world: boxes, spheres and a hull falling onto
     /// a static ground slab and onto each other.
     private static func pile(spheres: Int = 2, raised: Float = 0) -> PhysicsScene {
         var scene = PhysicsScene(name: "resident-producer-pile")
@@ -40,11 +40,6 @@ final class SteelResidentProducerTests: XCTestCase {
             F3(0.05, 0.05, 0.05),
         ]
         _ = scene.addConvexCollider(body: hull, vertices: tetra)
-        let torus = scene.addTorus(
-            major: 0.15, minor: 0.04, density: 300, friction: 0.5,
-            position: F3(0, 0.55, 0.3 + raised))
-        // A torus has no support map: hull-torus pairs must be filtered.
-        scene.addCollisionExclusion(bodyA: hull, bodyB: torus)
         return scene
     }
 

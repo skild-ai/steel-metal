@@ -20,6 +20,7 @@ struct ProducerShapePlan {
         var pose: Transform
         var hull: [F3]
         var faceLoops: ConvexFaceLoops?
+        var meshSDF: MeshSDF?
         var friction: Float
         var restitution: Float
         var group: Int32
@@ -177,6 +178,10 @@ extension CompileBuilder {
         case let .cylinder(r, h, b): return collider(.cylinder, F3(Float(r), Float(h), Float(b)))
         case let .cone(r, h): return collider(.cone, F3(Float(r), Float(h), 0))
         case let .ellipsoid(r): return collider(.ellipsoid, F3(r))
+        case .meshSDF(let field):
+            var result = collider(.box, field.size)
+            result.meshSDF = field
+            return result
         case .convexHull(let hull):
             var result = try hullCollider(hull.vertices)
             // Small inline hulls retain their existing canonical feature ordering. Larger
@@ -256,11 +261,17 @@ extension CompileBuilder {
                 owner = staticBody
                 bodyOfShape.append(-1)
             }
-            template.colliders.append(
-                SceneCollider(
+            let collider: SceneCollider
+            if let field = c.meshSDF {
+                collider = SceneCollider(body: owner, meshSDF: field, friction: c.friction, restitution: c.restitution,
+                    localPosition: c.pose.position, localRotation: c.pose.rotation)
+            } else {
+                collider = SceneCollider(
                     body: owner, size: c.size, friction: c.friction, restitution: c.restitution,
                     localPosition: c.pose.position, localRotation: c.pose.rotation, shape: c.shape,
-                    convexHullVertices: c.hull, convexAssetID: nil))
+                    convexHullVertices: c.hull, convexAssetID: nil)
+            }
+            template.colliders.append(collider)
             template.colliders[template.colliders.count - 1].convexFaceLoops = c.faceLoops
             template.colliders[template.colliders.count - 1].isInfinitePlane = d.shapes[c.sceneShape].geometry == .plane
             template.colliders[template.colliders.count - 1].contactGap = Float(d.shapes[c.sceneShape].gap)

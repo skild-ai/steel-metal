@@ -93,7 +93,7 @@ struct SteelCollisionPipeline {
                     case steel_shape_type(STEEL_SHAPE_ELLIPSOID): (size, kind) = (shape.size, .ellipsoid)
                     case steel_shape_type(STEEL_SHAPE_CAPSULE):
                         (size, kind) = (F3(2 * shape.size.y, shape.size.x, 0), .capsule)
-                    default: (size, kind) = (F3(shape.size.x, shape.size.y, 0), .torus)
+                    default: preconditionFailure("shape type \(shape.type) was rejected when the shape was added")
                     }
                     scene.addCollider(
                         body: body, size: size, friction: friction, restitution: shape.restitution,

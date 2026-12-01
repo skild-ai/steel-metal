@@ -49,7 +49,6 @@ public enum ConvexNarrowPhase {
         case convexHull
         case rectangularPlane
         case cylinder, cone, ellipsoid
-        case torus
     }
 
     public enum Algorithm: String, Equatable, Sendable {
@@ -78,7 +77,6 @@ public enum ConvexNarrowPhase {
     }
 
     public enum Failure: Error, Equatable, Sendable {
-        case unsupportedShape(operand: Operand, kind: ShapeKind)
         case nonFiniteParameter(operand: Operand?, parameter: Parameter)
         case nonPositiveParameter(operand: Operand, parameter: Parameter)
         case negativeParameter(operand: Operand, parameter: Parameter)
@@ -118,10 +116,6 @@ public enum ConvexNarrowPhase {
         case ellipsoid(radii: F3)
         case convexHull(vertices: [F3])
 
-        /// Present only so unsupported torus use fails explicitly rather than silently
-        /// falling through to an origin support point.
-        case torus(majorRadius: Float, minorRadius: Float)
-
         public var kind: ShapeKind {
             switch self {
             case .box: .box
@@ -132,7 +126,6 @@ public enum ConvexNarrowPhase {
             case .cone: .cone
             case .ellipsoid: .ellipsoid
             case .convexHull: .convexHull
-            case .torus: .torus
             }
         }
     }
@@ -180,6 +173,26 @@ public enum ConvexNarrowPhase {
         public var intersects: Bool { signedDistance <= 0 }
     }
 
+    // Prepare the convex support map once for a batch of mesh-surface witnesses.
+    static func pointDistance(to shape: Shape) -> ((F3) -> (distance: Float, gradient: F3)?)? {
+        guard let target = try? validate(shape, operand: .a) else { return nil }
+        let center = target.sourceCenter
+        return { point in
+            let context = SupportContext(a: target, b: .sphere(0), orientationB: Pose.identity.orientation,
+                                         positionB: point - center)
+            let iterations = Options().maximumIterations
+            if case .separated(let witness) = solveGJK(context: context, maximumIterations: iterations) {
+                return (witness.distance, witness.normal)
+            }
+            if case .overlap(let overlap) = solveMPR(context: context, extend: antiFlickerEpsilon,
+                                                     maximumIterations: iterations) {
+                let witness = correctedMPRQuery(overlap, enlarge: antiFlickerEpsilon)
+                if isConsistentCorrectedMPR(witness) { return (witness.signedDistance, witness.normal) }
+            }
+            return nil
+        }
+    }
+
     /// Query two convex shapes. Every successful value is finite and contains one
     /// through five deterministic contacts. Invalid or unsupported inputs return a
     /// typed failure before arithmetic can produce NaNs.
@@ -190,9 +203,23 @@ public enum ConvexNarrowPhase {
         poseB: Pose = .identity,
         options: Options = Options()
     ) -> Result<Manifold, Failure> {
+        let a: ValidatedShape, b: ValidatedShape
         do {
-            let a = try validate(shapeA, operand: .a)
-            let b = try validate(shapeB, operand: .b)
+            a = try validate(shapeA, operand: .a)
+            b = try validate(shapeB, operand: .b)
+        } catch let failure as Failure {
+            return .failure(failure)
+        } catch {
+            return .failure(.nonFiniteComputation(stage: .validation))
+        }
+        return query(validatedA: a, poseA: poseA, validatedB: b, poseB: poseB, options: options)
+    }
+
+    /// The query of two already validated shapes (a mesh triangle is one, see MeshSDFNarrowPhase.swift).
+    static func query(
+        validatedA a: ValidatedShape, poseA: Pose, validatedB b: ValidatedShape, poseB: Pose, options: Options
+    ) -> Result<Manifold, Failure> {
+        do {
             let transforms = try relativeTransform(
                 poseA: poseA, sourceCenterA: a.sourceCenter,
                 poseB: poseB, sourceCenterB: b.sourceCenter)
@@ -334,7 +361,7 @@ public enum ConvexNarrowPhase {
 
 // MARK: - Validated geometry
 
-private extension ConvexNarrowPhase {
+extension ConvexNarrowPhase {
     static let antiFlickerEpsilon: Float = 1.0e-4
     static let mprEpsilon: Float = 1.0e-5
     static let gjkEpsilon: Float = 1.0e-4
@@ -435,9 +462,6 @@ private extension ConvexNarrowPhase {
 
     static func validate(_ shape: Shape, operand: Operand) throws -> ValidatedShape {
         switch shape {
-        case .torus:
-            throw Failure.unsupportedShape(operand: operand, kind: .torus)
-
         case .rectangularPlane(let half):
             guard half.x.isFinite && half.y.isFinite else {
                 throw Failure.nonFiniteParameter(operand: operand, parameter: .halfExtents)

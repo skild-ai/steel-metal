@@ -100,6 +100,10 @@ extension SceneDescription {
             try check(
                 s.material.friction >= 0 && s.material.friction.isFinite, path + ".material.friction",
                 "must be finite and non-negative")
+            try check(s.material.contactStiffness.isFinite && s.material.contactStiffness >= 0,
+                      path + ".material.contactStiffness", "must be finite and non-negative")
+            try check(s.material.contactDamping.isFinite && s.material.contactDamping >= 0,
+                      path + ".material.contactDamping", "must be finite and non-negative")
             try check(Float(s.gap).isFinite, path + ".gap", "must be finite")
             try check(Float(s.surfaceMargin).isFinite, path + ".surfaceMargin", "must be finite")
             try check(SteelContactTorsion.validRadius(s.minTorsionalPatchRadius),
@@ -122,7 +126,7 @@ extension SceneDescription {
             case .rectangularPlane(let h):
                 try check(h.x.isFinite && h.y.isFinite && h.min() >= 0 && h.max() > 0,
                           path, "rectangle half extents must be finite and nonnegative, with a positive dimension")
-            case .plane: break
+            case .meshSDF, .plane: break
             }
         }
         for (i, p) in excludedShapePairs.enumerated() {

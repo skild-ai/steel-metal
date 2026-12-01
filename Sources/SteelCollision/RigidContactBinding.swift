@@ -129,12 +129,15 @@ public struct RigidContactBinding {
     public func makeGPUProducer(
         maxPairsPerBody: Int = Self.defaultMaxPairsPerBody, maxContactPairsPerBody: Int = 12, device: MTLDevice? = nil, broadPhase: RigidBroadPhase = .automatic
     ) throws -> RigidContactGPUProducer {
+        let layout = try identities.map { try ContactExportLayout(identities: $0, worldOrigins: worldOrigins, scene: scene) }
         let producer = try RigidContactGPUProducer(
             scene: scene, device: device, maxPairsPerBody: maxPairsPerBody,
-            maxContactPairsPerBody: maxContactPairsPerBody, filter: filter)
-        if identities != nil || broadPhase == .precomputed {
-            let shapes = identities ?? ContactExportLayout.identity(colliderCount: scene.colliders.count).identities
-            try producer.configureRigidContactExport(shapes: shapes, worldOrigins: worldOrigins, broadPhase: broadPhase)
+            maxContactPairsPerBody: maxContactPairsPerBody, filter: filter, exportLayout: layout)
+        if let layout {
+            try producer.configureRigidContactExport(shapes: layout.identities, worldOrigins: layout.worldOrigins, broadPhase: broadPhase)
+        } else if broadPhase == .precomputed {
+            let single = ContactExportLayout.identity(colliderCount: scene.colliders.count)
+            try producer.configureRigidContactExport(shapes: single.identities, worldOrigins: worldOrigins, broadPhase: broadPhase)
         }
         return producer
     }

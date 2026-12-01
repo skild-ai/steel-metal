@@ -89,12 +89,11 @@ public struct VisualTexture: Equatable {
 }
 
 /// Shape geometry. Sizes follow the renderer: box full extents; capsule `length` between the
-/// hemisphere centres along local z; torus in the local xy plane.
+/// hemisphere centres along local z.
 public enum VisualGeometry {
     case box(size: SIMD3<Float>)
     case sphere(radius: Float)
     case capsule(length: Float, radius: Float)
-    case torus(majorRadius: Float, minorRadius: Float)
     /// A triangle mesh in the shape frame; `flat` splits normals at every edge (hulls, creased meshes).
     case mesh(vertices: [SIMD3<Float>], triangles: [SIMD3<UInt32>], flat: Bool)
 

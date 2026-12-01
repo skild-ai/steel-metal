@@ -81,8 +81,6 @@ public final class RigidContactCPUProducer {
     /// Contacts each world demanded in the last `detect`, before any capacity
     /// clipping (index = world of the export layout).
     public private(set) var lastWorldContactDemand: [Int] = []
-    /// Torus/hull pairs are validated once the export worlds are known.
-    private var torusHullPairsChecked = false
 
     public init(scene: PhysicsScene, filter: RigidCollisionFilter = RigidCollisionFilter()) throws {
         try scene.validateCollisionGeometry()
@@ -104,10 +102,8 @@ public final class RigidContactCPUProducer {
 
         for (shapeIndex, collider) in scene.colliders.enumerated()
         where collider.collisionEnabled && policy.participates(shapeIndex) {
-            proxies.append(
-                Proxy(
-                    shapeIndex: shapeIndex, collider: collider,
-                    geometry: CPUCollider(index: shapeIndex, collider: collider, assets: scene.convexAssets)))
+            let geometry = CPUCollider(index: shapeIndex, collider: collider, assets: scene.convexAssets)
+            proxies.append(Proxy(shapeIndex: shapeIndex, collider: collider, geometry: geometry))
         }
     }
 
@@ -154,10 +150,8 @@ public final class RigidContactCPUProducer {
         let layout = try ContactExportLayout(identities: shapes, worldOrigins: worldOrigins, scene: scene)
         var policy = self.policy
         policy.worlds = layout.identities.map(\.world)
-        try scene.validateTorusHullPairs(policy: policy)
         self.layout = layout
         self.policy = policy
-        torusHullPairsChecked = true
     }
 
     /// Produce current contacts and bound the next refresh using pair
@@ -227,10 +221,6 @@ public final class RigidContactCPUProducer {
         margin: Float? = nil, predictionHorizon: Float? = nil
     ) throws -> RigidContactStream {
         guard capacity >= 0 else { throw ProducerError.invalidCapacity(capacity) }
-        if !torusHullPairsChecked {
-            try scene.validateTorusHullPairs(policy: policy)
-            torusHullPairsChecked = true
-        }
         let contactMargin = margin ?? scene.settings.collisionMargin
         guard contactMargin.isFinite, contactMargin >= 0 else {
             throw ProducerError.invalidMargin(contactMargin)
@@ -314,27 +304,27 @@ public final class RigidContactCPUProducer {
                 let ownerB = b.collider.body
                 contacts.removeAll(keepingCapacity: true)
                 let baseGap = (a.collider.contactGap ?? contactMargin / 2) + (b.collider.contactGap ?? contactMargin / 2)
+                let margin = max(0, max(baseGap, cap ?? baseGap) + a.collider.surfaceMargin + b.collider.surfaceMargin)
                 let count: Int
-                switch CPUNarrowPhase.collideColliders(
-                    assets: scene.convexAssets,
-                    bodyA: owner(ownerA), colliderA: a.geometry,
-                    bodyB: owner(ownerB), colliderB: b.geometry,
-                    margin: max(0, max(baseGap, cap ?? baseGap) + a.collider.surfaceMargin + b.collider.surfaceMargin),
-                    &contacts, &basis)
-                {
-                case .success(let value):
-                    count = value
-                case .failure(let failure):
-                    throw ProducerError.convexQuery(
-                        colliderA: a.shapeIndex, colliderB: b.shapeIndex,
-                        failure: failure)
+                if a.geometry.meshSDF != nil || b.geometry.meshSDF != nil {
+                    CPUNarrowPhase.collideMeshSDF(
+                        a.geometry, owner(ownerA), b.geometry, owner(ownerB),
+                        margin: margin, assets: scene.convexAssets, contacts: &contacts)
+                    count = contacts.count
+                } else {
+                    switch CPUNarrowPhase.collideColliders(
+                        assets: scene.convexAssets,
+                        bodyA: owner(ownerA), colliderA: a.geometry,
+                        bodyB: owner(ownerB), colliderB: b.geometry,
+                        margin: margin, &contacts, &basis) {
+                    case .success(let value):
+                        count = value
+                    case .failure(let failure):
+                        throw ProducerError.convexQuery(
+                            colliderA: a.shapeIndex, colliderB: b.shapeIndex, failure: failure)
+                    }
                 }
                 guard count > 0 else { continue }
-                let normal = -basis.0
-                let normalLengthSquared = simd_length_squared(normal)
-                guard normalLengthSquared.isFinite, normalLengthSquared > 1e-12 else {
-                    throw ProducerError.invalidContactNormal(shapeA: a.shapeIndex, shapeB: b.shapeIndex)
-                }
                 let identity = try layout.map(a.shapeIndex, b.shapeIndex, pair: pairIndex)
                 pairIndex += 1
 
@@ -348,6 +338,11 @@ public final class RigidContactCPUProducer {
                     a.collider.restitution, b.collider.restitution)
                 let radiusA = a.geometry.contactCoreRadius, radiusB = b.geometry.contactCoreRadius
                 for contact in contacts.prefix(count) {
+                    let normal = contact.normalAB ?? -basis.0
+                    let normalLengthSquared = simd_length_squared(normal)
+                    guard normalLengthSquared.isFinite, normalLengthSquared > 1e-12 else {
+                        throw ProducerError.invalidContactNormal(shapeA: a.shapeIndex, shapeB: b.shapeIndex)
+                    }
                     let surfaceA = witnessWorld(contact.rA, proxy: a), surfaceB = witnessWorld(contact.rB, proxy: b)
                     let worldA = surfaceA + normal * a.collider.surfaceMargin
                     let worldB = surfaceB - normal * b.collider.surfaceMargin

@@ -103,14 +103,6 @@ class Ellipsoid:
 
 
 @dataclass(frozen=True)
-class Torus:
-    """A torus about the shape's local z axis (collision pipeline only)."""
-
-    major_radius: float
-    minor_radius: float
-
-
-@dataclass(frozen=True)
 class ConvexHull:
     """The convex hull of at least four points in the shape frame (collision pipeline only).
 
@@ -123,7 +115,7 @@ class ConvexHull:
         object.__setattr__(self, "vertices", tuple(tuple(float(c) for c in v) for v in vertices))
 
 
-Shape = Union[Plane, Sphere, Box, Capsule, Cylinder, Cone, Ellipsoid, Torus, ConvexHull]
+Shape = Union[Plane, Sphere, Box, Capsule, Cylinder, Cone, Ellipsoid, ConvexHull]
 
 
 @dataclass(frozen=True)
@@ -133,7 +125,7 @@ class Collider:
     ``friction`` and ``restitution`` default to the link's. ``group``: 0
     collides with every shape; shapes with nonzero groups collide only when
     the groups are equal. Anything beyond one centred sphere, box or capsule
-    per link (several colliders, a pose, a torus, a hull, a group, filters)
+    per link (several colliders, a pose, a hull, a group, filters)
     runs on the collision pipeline (SteelCollision's Metal producer inside
     the resident loop), which ``Sim(contacts="auto")`` selects by itself."""
 
@@ -318,10 +310,10 @@ class Link:
         elif isinstance(self.shape, Capsule):
             d.shape_type = native.SHAPE["capsule"]
             d.shape_size[:] = [self.shape.radius, self.shape.half_length, 0.0]
-        elif self.shape is not None and not isinstance(self.shape, (Plane, Cylinder, Cone, Ellipsoid, Torus, ConvexHull)):
-            raise TypeError(f"shape must be a Plane, Sphere, Box, Capsule, Cylinder, Cone, Ellipsoid, Torus, ConvexHull or None, "
+        elif self.shape is not None and not isinstance(self.shape, (Plane, Cylinder, Cone, Ellipsoid, ConvexHull)):
+            raise TypeError(f"shape must be a Plane, Sphere, Box, Capsule, Cylinder, Cone, Ellipsoid, ConvexHull or None, "
                             f"not {type(self.shape).__name__}")
-        if isinstance(self.shape, (Plane, Cylinder, Cone, Ellipsoid, Torus, ConvexHull)):
+        if isinstance(self.shape, (Plane, Cylinder, Cone, Ellipsoid, ConvexHull)):
             d.shape_type = native.SHAPE["none"]  # added as a collider by Model._build
         d.friction = self.friction
         d.restitution = self.restitution
@@ -518,14 +510,12 @@ class Model(_ModelBuilderMixin):
             d.type, d.size[:] = native.SHAPE["cone"], [shape.radius, shape.half_length, 0.0]
         elif isinstance(shape, Ellipsoid):
             d.type, d.size[:] = native.SHAPE["ellipsoid"], list(shape.radii)
-        elif isinstance(shape, Torus):
-            d.type, d.size[:] = native.SHAPE["torus"], [shape.major_radius, shape.minor_radius, 0.0]
         elif isinstance(shape, ConvexHull):
             flat = (ctypes.c_float * (3 * len(shape.vertices)))(*[c for v in shape.vertices for c in v])
             keep.append(flat)
             d.type, d.vertices, d.vertex_count = native.SHAPE["convex_hull"], flat, len(shape.vertices)
         else:
-            raise TypeError(f"collider shape must be a Plane, Sphere, Box, Capsule, Cylinder, Cone, Ellipsoid, Torus or ConvexHull, "
+            raise TypeError(f"collider shape must be a Plane, Sphere, Box, Capsule, Cylinder, Cone, Ellipsoid or ConvexHull, "
                             f"not {type(shape).__name__}")
         d.pose.position[:] = list(collider.pose.position)
         d.pose.rotation[:] = list(collider.pose.rotation)
