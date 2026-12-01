@@ -65,6 +65,11 @@ extension SceneDescription {
         public var friction: Double
         /// Restitution coefficient in [0, 1].
         public var restitution: Double
+        /// Normal contact stiffness [N/m] and damping [N s/m] for compliant contact (Newton's
+        /// material `contact_stiffness`/`contact_damping`). Zero keeps the contact rigid; a nonzero
+        /// stiffness takes effect when the solver runs with contact compliance.
+        public var contactStiffness = 0.0
+        public var contactDamping = 0.0
         /// Torsional and rolling friction lengths. A dimension of 4 enables spin and 6 adds rolling.
         public var contactDimension: Int?
         package var angular: SteelShapeAngularMaterial {

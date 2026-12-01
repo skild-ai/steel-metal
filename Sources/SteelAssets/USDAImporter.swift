@@ -22,7 +22,7 @@ import SteelScene
 ///   its convex hull whatever `physics:approximation` says) and `Plane` (`axis`); static when no
 ///   rigid-body ancestor; `physics:collisionEnabled`;
 /// - `material:binding:physics` to a `PhysicsMaterialAPI` prim: `physics:dynamicFriction`,
-///   `physics:restitution`;
+///   `physics:restitution`, `newton:contactStiffness`, `newton:contactDamping`;
 /// - joints `PhysicsRevoluteJoint`, `PhysicsPrismaticJoint` (`physics:axis`,
 ///   `physics:lowerLimit`/`upperLimit`, degrees for revolute), `PhysicsSphericalJoint`,
 ///   `PhysicsFixedJoint`: `physics:body0`/`body1`, `physics:localPos0/1`, `physics:localRot0/1`,
@@ -464,6 +464,17 @@ struct USDABuilder {
         if let material = prim.relationship("material:binding:physics")?.first.flatMap({ primByPath[$0] }) {
             if let mu = material.attribute("physics:dynamicFriction")?.number { shape.material.friction = mu }
             if let e = material.attribute("physics:restitution")?.number { shape.material.restitution = e }
+            // Newton's compliant-contact coefficients. Force per length and force per speed scale
+            // with the stage mass unit only.
+            for (attribute, key) in [("newton:contactStiffness", \SceneDescription.Material.contactStiffness),
+                                     ("newton:contactDamping", \SceneDescription.Material.contactDamping)] {
+                guard let authored = material.attribute(attribute) else { continue }
+                guard let value = authored.number, value >= 0, (value * kilograms).isFinite,
+                      value * kilograms <= Double(Float.greatestFiniteMagnitude) else {
+                    throw invalid(material, attribute, "expected a finite non-negative contact coefficient")
+                }
+                shape.material[keyPath: key] = value * kilograms
+            }
             if material.attribute("physics:staticFriction") != nil {
                 report.ignore(
                     material.path, "physics:staticFriction", "one friction coefficient: the dynamic one is used")

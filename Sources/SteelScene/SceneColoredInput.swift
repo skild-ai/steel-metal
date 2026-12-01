@@ -180,6 +180,8 @@ extension SceneCompiler {
             shape.adhesion = source.adhesion
             shape.torsionRadius = source.minTorsionalPatchRadius
             shape.restitution = source.material.restitution
+            shape.stiffness = source.material.contactStiffness
+            shape.damping = source.material.contactDamping
             shape.torsionalFriction = source.material.torsionalFriction
             shape.rollingFriction = source.material.rollingFriction
             shape.contactDimension = source.material.angular.resolvedDimension

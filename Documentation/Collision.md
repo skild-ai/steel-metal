@@ -106,17 +106,24 @@ share the immutable grid and mesh buffers. `SceneDescription.Geometry.meshSDF` w
 both Metal solver modes. The shape pose refers to the original mesh origin.
 
 The serial and colored Metal collision stages call the same SteelCollision mesh query
-(`MeshContacts.metal`, after Newton's mesh collision) before constraint preparation. A SIMD group
-evaluates one broad-phase pair. A mesh and a plane collide through every mesh vertex within reach.
-Two meshes collide through their feature edges (coplanar diagonals dropped; an edge longer than
-four voxels is split, at most 32 pieces): each edge's deepest point in the other mesh's field is found with Newton's bounded
-Brent search plus an endpoint check, and each mesh vertex belongs to one edge. A mesh and a convex
-shape find their nearby triangles through the mesh's triangle hierarchy; the per-triangle contacts
-are a hand-off to the unified convex narrow phase (`meshTriangleConvexContacts`) and are empty
-until it is filled in. The candidates of a pair are reduced by
-Newton's contact-reduction slots (twenty icosahedron normal bins with six spatial extremes and a
-deepest contact each, and a hundred voxel cells), and each kept point carries its measured
-separation, normal and material witnesses.
+(`MeshContacts.metal`, after Newton's mesh collision) before constraint preparation. A threadgroup
+of up to eight SIMD groups evaluates one broad-phase pair.
+
+- A mesh and a plane collide through every mesh vertex within reach.
+- Two meshes collide through their feature edges (coplanar diagonals dropped, one record per
+  edge). Each edge's deepest interior point in the other mesh's field is found with Newton's
+  bounded Brent search, and every vertex is offered once, by the edge that owns it, so faces lying
+  flat on each other keep their corners. Inside a mesh where the field has no usable gradient, the
+  exact nearest surface point gives the normal and depth (Newton's flat-interior recovery).
+- A mesh and a convex shape find their nearby triangles through the mesh's triangle hierarchy,
+  keep those facing the shape, and run each triangle through the shared narrow phase as a flat
+  two-sided hull: portal refinement or GJK, then the manifold builder. Newton routes a box or hull
+  through the edge kernel when SDFs are on for all shapes; here it keeps the triangles, whose
+  clipped face manifolds hold flat contacts exactly where voxel-field edge samples round them.
+
+The candidates of a pair are reduced by Newton's contact-reduction slots (twenty icosahedron
+normal bins with six spatial extremes and a deepest contact each, and a
+hundred voxel cells), and every slot winner is kept.
 
 Mesh contacts are speculative: there is no swept or time-of-impact query. Every candidate within
 the pair's reach (the contact gap plus the distance the pair can close before the next

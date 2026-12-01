@@ -414,8 +414,10 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             }
             if meshPairs >= pairCapacity { break }
         }
-        // Plane contacts can use the wider mesh workspace for sampled hull witnesses.
-        let maxContacts = meshPairs > 0 ? collisionMaxContacts : collisionSurfacePatchContacts
+        // A scene with a mesh compiles the mesh query, which stages one row per reduction slot,
+        // so its manifolds keep the full slot width even before any mesh pair is possible. The
+        // row arena below still grows only with the mesh pairs that can occur.
+        let maxContacts = collisionMaxContacts
         let wide = min(pairCapacity, meshPairs > 0 ? meshPairs + planePairs : 0)
         let surface = min(pairCapacity - wide, otherPairs + (meshPairs == 0 ? planePairs : 0))
         return (maxContacts, wide * (maxContacts - collisionConvexMaxContacts)
