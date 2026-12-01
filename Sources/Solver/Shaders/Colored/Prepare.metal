@@ -1533,12 +1533,13 @@ struct Prepare {
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     }
 
-    // Run cooperative patch building for any large body-pair unit (n > 32).
+    // Run cooperative patch building for any large body-pair unit (n > large_patch_threshold).
+    static constant uint large_patch_threshold = 64u;
     __attribute__((noinline))
     void build_large_patches(uint worker, uint units, uint row_total, bool only_batched) {
         for (uint unit = 0u; unit < units; ++unit) {
             const uint n = min(unit_size(unit), MAXC - min(unit_start(unit), uint(MAXC)));
-            if (n <= 32u) continue;
+            if (n <= large_patch_threshold) continue;
             if (only_batched && (load(&schedule[S_UTP + unit]) >= row_total
                                  || load(&schedule[S_UTC + unit]) <= exact_colors)) {
                 continue;
@@ -2768,7 +2769,7 @@ struct Prepare {
                 }
 #if !WIDE
                 const uint n = min(unit_size(unit), MAXC - min(unit_start(unit), uint(MAXC)));
-                if (n <= 32u) build_patch(unit);
+                if (n <= large_patch_threshold) build_patch(unit);
 #else
                 build_patch(unit);
 #endif
@@ -3330,7 +3331,7 @@ struct Prepare {
             if (patches) {
 #if !WIDE
                 const uint n = min(unit_size(unit), MAXC - min(unit_start(unit), uint(MAXC)));
-                if (n <= 32u) build_patch(unit);
+                if (n <= large_patch_threshold) build_patch(unit);
 #else
                 build_patch(unit);
 #endif

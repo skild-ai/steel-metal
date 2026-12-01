@@ -276,11 +276,11 @@ final class ColoredSolverTests: XCTestCase {
         )
         body.twist = (linear: SIMD3(0.4, 0.15, 0), angular: .zero)
         input.bodies.append(body)
-        for i in 0..<12 {
+        for i in 0..<20 {
             // Two clusters separated by 3.0m (> 2 * radius) so multi-region flooding is exercised.
-            let cluster = Double(i / 6) * 3.0
-            let col = Double(i % 3) * 0.22
-            let row = Double((i % 6) / 3) * 0.22
+            let cluster = Double(i / 10) * 3.0
+            let col = Double(i % 5) * 0.22
+            let row = Double((i % 10) / 5) * 0.22
             let boxPose = ColoredSceneInput.Pose(position: SIMD3(cluster + col, row, 0))
             var shape = input.box(body: 1, pose: boxPose, halfExtents: SIMD3(0.08, 0.08, 0.1), friction: 0.6)
             shape.group = 1
@@ -296,7 +296,7 @@ final class ColoredSolverTests: XCTestCase {
             try step(sequenced, frames: 1)
             XCTAssertEqual(poses(fast), poses(sequenced), "large patch frame \(frame)")
         }
-        XCTAssertGreaterThan(fast.statistics.peakDetectedContacts, 32, "test must exercise n > 32 cooperative patch path")
+        XCTAssertGreaterThan(fast.statistics.peakDetectedContacts, 64, "test must exercise n > 64 cooperative patch path")
     }
 
     func testImplicitPassiveDampingStableForLowInertiaArticulation() throws {
