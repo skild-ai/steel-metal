@@ -3,7 +3,7 @@
 
 import Metal
 import simd
-import SteelCore
+import Scene
 
 /// Scratch worlds only. The first B worlds follow the nominal path. Every other
 /// block of B replays the identical hard contact history with one signed input.

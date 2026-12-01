@@ -3,7 +3,7 @@
 
 import Metal
 import simd
-import SteelCore
+import Scene
 
 /// External collider support used by Newton's persistent friction patches.
 /// Dynamic centers use the body frame. Static centers use the world's frame.

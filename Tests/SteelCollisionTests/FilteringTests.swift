@@ -3,7 +3,7 @@
 
 import XCTest
 import simd
-import SteelCore
+import Scene
 @testable import SteelCollision
 
 /// Collision filtering on both producers: SteelCore and Newton group rules,

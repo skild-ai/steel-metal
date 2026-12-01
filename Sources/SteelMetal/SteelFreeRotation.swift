@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCore
+import Scene
 
 extension SteelModel {
     /// A single free joint has a constant principal inertia in body axes.

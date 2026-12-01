@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCore
+import Scene
 import SteelMetal
 
 /// The scene's shapes on Steel's built-in narrow phase: one analytic shape per body at the body

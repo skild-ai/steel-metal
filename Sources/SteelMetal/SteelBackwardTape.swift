@@ -3,7 +3,7 @@
 
 import Metal
 import simd
-import SteelCore
+import Scene
 
 /// An optional impulse readout in a link frame. Sites on the same link share its measured load.
 public struct SteelFootProbe {

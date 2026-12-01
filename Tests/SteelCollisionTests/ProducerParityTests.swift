@@ -3,7 +3,7 @@
 
 import XCTest
 import simd
-import SteelCore
+import Scene
 @testable import SteelCollision
 
 /// CPU (oracle) and Metal producers on every supported shape pair.

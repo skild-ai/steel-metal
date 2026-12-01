@@ -3,7 +3,7 @@
 
 import Foundation
 import simd
-import SteelCore
+import Scene
 
 /// Shapes and hulls as the shared pair narrow phase (Shaders/PackedNarrowPhase.metal) reads them:
 /// the same records and hull tables the colored step packs, so both solvers give a pair the same

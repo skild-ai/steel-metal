@@ -3,7 +3,7 @@
 
 import simd
 import SteelCollision
-import SteelCore
+import Scene
 import SteelMetal
 
 /// A body's state in the description's conventions: the pose of the description's body frame (not

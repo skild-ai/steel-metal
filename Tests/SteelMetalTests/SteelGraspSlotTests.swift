@@ -4,7 +4,7 @@
 import XCTest
 import Metal
 import simd
-import SteelCore
+import Scene
 @testable import SteelMetal
 
 /// Runtime grasp slots: closures reserved before the solver is built, bound

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCore
+import Scene
 
 /// Header per collider, with ranges into the immutable mesh data (`MeshSDFCollider` in MeshContacts.metal).
 package struct MeshSDFColliderGPU: Sendable, Equatable {

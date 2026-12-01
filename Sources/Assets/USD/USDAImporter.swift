@@ -3,7 +3,7 @@
 
 import Foundation
 import simd
-import SteelCore
+import Scene
 import SteelScene
 
 /// Imports the UsdPhysics subset of a USDA (text) layer into a `SceneDescription`, natively.

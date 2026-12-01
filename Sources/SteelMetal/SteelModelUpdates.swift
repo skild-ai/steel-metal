@@ -3,7 +3,7 @@
 
 import Metal
 import simd
-import SteelCore
+import Scene
 
 // Newton converts the two authored rotational axes through a quaternion made from the
 // columns [a, b, a×b]. This differs from Gram–Schmidt for a nonorthogonal pair.

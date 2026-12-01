@@ -4,7 +4,7 @@
 import XCTest
 import Metal
 import simd
-import SteelCore
+import Scene
 @testable import SteelCollision
 
 /// The Metal producer keeps no state from one query to the next: the

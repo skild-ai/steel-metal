@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Metal
-import SteelCore
+import Scene
 
 /// Selects how the GPU producer obtains narrow-phase candidate pairs.
 public enum RigidBroadPhase: Sendable {

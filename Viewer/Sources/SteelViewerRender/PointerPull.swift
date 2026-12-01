@@ -4,7 +4,7 @@
 import CoreGraphics
 import MetalSimRenderer
 import simd
-import SteelCore
+import Scene
 
 /// The ray from the camera through the pointer, in the display frame, with the camera it came from.
 public struct PointerRay: Equatable {

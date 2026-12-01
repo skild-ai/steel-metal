@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Metal
-import SteelCore
+import Scene
 
 /// Internal building block for the resident serial pipeline. Counts, stable
 /// producer ordering, pair identities and feature history remain device-owned.

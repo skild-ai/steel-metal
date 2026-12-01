@@ -4,7 +4,7 @@
 import CSteel
 import Metal
 import simd
-import SteelCore
+import Scene
 import SteelMetal
 import SteelScene
 

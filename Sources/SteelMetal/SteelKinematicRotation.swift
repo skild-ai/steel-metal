@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCore
+import Scene
 
 /// Prescribed rotation of a mass-zero scene body about its fixed world origin.
 /// Collision hosts publish this pose at the same time as the dynamic bodies.

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCore
+import Scene
 
 /// The witness set consumed by constraint assembly. Compact support polygons
 /// apply to compound body pairs. Spatial extremes preserve distinct material,

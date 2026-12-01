@@ -5,7 +5,7 @@ import Foundation
 import Metal
 import simd
 import SteelNewtonScene
-import SteelCore
+import Scene
 import SteelMetal
 import SteelScene
 import SteelSceneIO

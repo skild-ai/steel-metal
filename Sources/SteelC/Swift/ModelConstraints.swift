@@ -3,7 +3,7 @@
 
 import CSteel
 import simd
-import SteelCore
+import Scene
 import SteelMetal
 import SteelScene
 

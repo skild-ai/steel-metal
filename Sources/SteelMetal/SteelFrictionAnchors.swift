@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCore
+import Scene
 
 extension SteelCPUSolver {
     /// Keep the relative material frame of a fully sticking area contact. Normal target

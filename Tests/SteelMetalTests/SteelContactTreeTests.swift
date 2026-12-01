@@ -4,7 +4,7 @@
 import Metal
 import simd
 import XCTest
-import SteelCore
+import Scene
 @testable import SteelMetal
 
 final class SteelContactTreeTests: XCTestCase {

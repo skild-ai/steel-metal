@@ -3,7 +3,7 @@
 
 import Metal
 import simd
-import SteelCore
+import Scene
 import SteelScene
 @testable import SteelMetal
 import XCTest

@@ -3,7 +3,7 @@
 
 import Foundation
 import simd
-import SteelCore
+import Scene
 import SteelSceneIO
 import SteelViewer
 import XCTest

@@ -3,7 +3,7 @@
 
 import Foundation
 import Metal
-import SteelCore
+import Scene
 
 /// Per-world contact failure isolation for the resident loop with an
 /// external producer (steel_resident.metal, `resident_contact_*`).

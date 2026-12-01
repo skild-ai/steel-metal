@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Darwin
-import SteelCore
+import Scene
 import simd
 
 /// One authored collider may expand into several ordered narrow-phase leaves.

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCore
+import Scene
 
 /// CPU producer of the backend-neutral rigid contact stream, and the oracle
 /// for `RigidContactGPUProducer`.

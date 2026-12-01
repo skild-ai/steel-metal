@@ -4,7 +4,7 @@
 import Foundation
 import Metal
 import simd
-import SteelCore
+import Scene
 
 /// Metal producer of the solver contact stream: spatial-hash broad phase
 /// (with a hierarchy for compound bodies), analytic and support-mapped

@@ -4,7 +4,7 @@
 import XCTest
 import simd
 import Metal
-import SteelCore
+import Scene
 @testable import SteelMetal
 
 /// Deep-chain explicit-integration regressions. For these fixtures, increasing

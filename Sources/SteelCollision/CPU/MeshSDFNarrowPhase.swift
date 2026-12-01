@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCore
+import Scene
 
 /// The CPU reference of `MeshContacts.metal` (Newton's mesh collision): a mesh and a
 /// plane collide through the mesh vertices, a mesh and a convex shape per nearby triangle

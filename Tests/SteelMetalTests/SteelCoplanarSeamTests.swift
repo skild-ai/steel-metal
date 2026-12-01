@@ -4,7 +4,7 @@
 import XCTest
 import Metal
 import simd
-import SteelCore
+import Scene
 import SteelCollision
 @testable import SteelMetal
 

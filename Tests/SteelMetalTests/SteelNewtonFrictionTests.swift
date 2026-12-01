@@ -3,7 +3,7 @@
 
 import XCTest
 import simd
-import SteelCore
+import Scene
 @testable import SteelMetal
 
 /// Newton's fixed_normal contact friction (SteelFrictionModel.newtonFixedNormal) with and without

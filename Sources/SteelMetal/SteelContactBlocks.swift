@@ -4,7 +4,7 @@
 import Metal
 import os
 import simd
-import SteelCore
+import Scene
 
 /// Material anchors belong to the differentiated contact model. Their origin
 /// is a specific input state and witness, even when a tape is reused.

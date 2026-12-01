@@ -3,7 +3,7 @@
 
 import Foundation
 import Metal
-import SteelCore
+import Scene
 import simd
 
 /// Runtime grasp slots: world-anchored weld closures whose held body and

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Metal
-import SteelCore
+import Scene
 
 /// Body poses of an `SteelMetalSolver` published on the GPU into caller-owned
 /// buffers, for renderers and observers of the non-resident solver: the

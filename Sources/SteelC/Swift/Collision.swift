@@ -7,7 +7,7 @@ import CSteel
 import Foundation
 import Metal
 import SteelCollision
-import SteelCore
+import Scene
 import SteelMetal
 
 /// Value snapshot used by both collision producers if the author later edits the builder.

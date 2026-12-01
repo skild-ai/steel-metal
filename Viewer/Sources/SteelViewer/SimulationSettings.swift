@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
 
-import SteelCore
+import Scene
 import SteelMetal
 
 /// The solver settings a running session can change: what the settings panel edits and

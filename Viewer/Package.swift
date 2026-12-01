@@ -34,7 +34,7 @@ let package = Package(
         .target(
             name: "SteelViewerRender",
             dependencies: [
-                .product(name: "SteelCore", package: "steel-metal"),
+                .product(name: "Scene", package: "steel-metal"),
                 .product(name: "MetalSimRenderer", package: "MetalSimRenderer"),
             ]),
         // Simulation sessions for imported scenes, and what steel-viewer needs on top.
@@ -43,10 +43,10 @@ let package = Package(
             dependencies: [
                 "SteelViewerRender",
                 .product(name: "MetalSimRenderer", package: "MetalSimRenderer"),
-                .product(name: "SteelCore", package: "steel-metal"),
+                .product(name: "Scene", package: "steel-metal"),
                 .product(name: "SteelMetal", package: "steel-metal"),
                 .product(name: "SteelScene", package: "steel-metal"),
-                .product(name: "SteelAssets", package: "steel-metal"),
+                .product(name: "Assets", package: "steel-metal"),
                 .product(name: "SteelControl", package: "steel-metal"),
                 .product(name: "SteelCollision", package: "steel-metal"),
                 .product(name: "SteelSceneIO", package: "steel-metal"),
@@ -58,10 +58,10 @@ let package = Package(
             dependencies: [
                 "SteelViewer", "SteelViewerRender",
                 .product(name: "SteelMetal", package: "steel-metal"),
-                .product(name: "SteelAssets", package: "steel-metal"),
+                .product(name: "Assets", package: "steel-metal"),
                 .product(name: "SteelScene", package: "steel-metal"),
                 .product(name: "SteelControl", package: "steel-metal"),
-                .product(name: "SteelCore", package: "steel-metal"),
+                .product(name: "Scene", package: "steel-metal"),
                 .product(name: "SteelSceneIO", package: "steel-metal"),
                 .product(name: "SteelNewtonScene", package: "steel-metal"),
             ]),

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Metal
-import SteelCore
+import Scene
 
 /// Contact inputs to a serial Metal substep. The primitive kernel writes the
 /// staged pairs directly. The stream adapter writes the same staging layout.

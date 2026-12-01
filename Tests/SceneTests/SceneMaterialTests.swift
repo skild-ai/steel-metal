@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import XCTest
-import SteelCore
+import Scene
 
 final class SceneMaterialTests: XCTestCase {
     func testColliderFrictionOverrideMatchesSingleCoefficientMaterial() {

@@ -4,7 +4,7 @@
 import Foundation
 import Metal
 import simd
-import SteelCore
+import Scene
 
 /// When the resident loop runs collision detection (external producer only).
 public enum SteelContactCadence: Equatable, Sendable {

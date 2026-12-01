@@ -3,7 +3,7 @@
 
 import XCTest
 import Metal
-import SteelCore
+import Scene
 @testable import SteelCollision
 
 final class ContactHostRecordsTests: XCTestCase {

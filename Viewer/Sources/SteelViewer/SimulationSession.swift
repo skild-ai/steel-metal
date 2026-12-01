@@ -4,7 +4,7 @@
 import Metal
 import simd
 import SteelControl
-import SteelCore
+import Scene
 import SteelMetal
 import SteelViewerRender
 

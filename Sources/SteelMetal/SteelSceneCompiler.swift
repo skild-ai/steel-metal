@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCore
+import Scene
 import SteelCollision
 
 public struct SteelSupportIssue: Sendable, Equatable {

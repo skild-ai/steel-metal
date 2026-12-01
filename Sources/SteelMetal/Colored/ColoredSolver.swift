@@ -3,7 +3,7 @@
 
 import Foundation
 import Metal
-import SteelCore
+import Scene
 import SteelCollision
 import simd
 

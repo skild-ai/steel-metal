@@ -3,7 +3,7 @@
 
 import simd
 import SteelCollision
-import SteelCore
+import Scene
 import SteelMetal
 
 /// Compiles a `SceneDescription` into the Steel solver model, and into the inputs of SteelCollision's

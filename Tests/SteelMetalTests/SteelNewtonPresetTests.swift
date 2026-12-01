@@ -3,7 +3,7 @@
 
 import XCTest
 import Metal
-import SteelCore
+import Scene
 @testable import SteelMetal
 
 /// `SteelOptions.newtonSteel` (Newton-compatible integration and contact/limit

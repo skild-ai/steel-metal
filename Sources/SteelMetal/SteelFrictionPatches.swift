@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCore
+import Scene
 
 // Newton SolverSteel's persistent friction patches (`friction_patches.py`,
 // commit a7a32688), used by `SteelFrictionModel.newtonFixedNormal` with a

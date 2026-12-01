@@ -3,7 +3,7 @@
 
 import XCTest
 import simd
-import SteelCore
+import Scene
 @testable import SteelMetal
 
 /// Independent Cartesian-Jacobian reference for the contact-free ball-chain

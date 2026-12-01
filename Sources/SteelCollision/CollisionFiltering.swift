@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCore
+import Scene
 
 /// Identity of one producer collider in a solver's replica template: the
 /// collider index the solver knows (`shape`) and the world it belongs to.

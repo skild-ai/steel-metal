@@ -4,7 +4,7 @@
 import Foundation
 import XCTest
 import SteelControl
-import SteelCore
+import Scene
 import SteelMetal
 @testable import SteelViewer
 @testable import SteelViewerRender

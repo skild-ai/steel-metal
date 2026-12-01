@@ -5,7 +5,7 @@ import Foundation
 import Metal
 import XCTest
 import simd
-import SteelCore
+import Scene
 @testable import SteelCollision
 
 /// A contact with both witnesses in world space.

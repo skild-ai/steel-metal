@@ -3,7 +3,7 @@
 
 import XCTest
 import simd
-import SteelCore
+import Scene
 @testable import SteelCollision
 
 final class ConvexNarrowPhaseTests: XCTestCase {

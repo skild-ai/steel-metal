@@ -6,11 +6,11 @@
 import CSteel
 import Foundation
 import Metal
-import SteelAssets
+import Assets
 import SteelSceneIO
 import SteelNewtonScene
 import SteelCollision
-import SteelCore
+import Scene
 import SteelMetal
 import SteelScene
 

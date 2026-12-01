@@ -3,7 +3,7 @@
 
 import Foundation
 import SteelCollision
-import SteelCore
+import Scene
 import simd
 
 /// Packs a scene folder into the buffers and constants of the colored step.

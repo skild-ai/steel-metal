@@ -3,7 +3,7 @@
 
 import XCTest
 import simd
-import SteelCore
+import Scene
 @testable import SteelCollision
 
 /// Closed-form checks of the narrow phase, each run on both producers.

@@ -4,7 +4,7 @@
 import Foundation
 import Metal
 import SteelCollision
-import SteelCore
+import Scene
 
 /// Where a solver writes body poses for a consumer such as a renderer: two shared-storage buffers
 /// of `float4` values, world-major, `posesPerWorld` entries per world of which the first

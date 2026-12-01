@@ -3,7 +3,7 @@
 
 import Foundation
 import Metal
-import SteelCore
+import Scene
 
 /// Metal state of Newton's `articulated_contact_response="propagation"`
 /// (see `SteelPropagation.swift` for the formulation and

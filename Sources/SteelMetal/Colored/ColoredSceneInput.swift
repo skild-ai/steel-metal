@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
-import SteelCore
+import Scene
 import simd
 
 /// What the colored step is packed from: one world's bodies, joints, collision shapes and solver

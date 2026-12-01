@@ -4,7 +4,7 @@
 import XCTest
 import Metal
 import simd
-import SteelCore
+import Scene
 @testable import SteelCollision
 
 /// avbd-metal's captured narrow-phase regressions (Fixtures/README.md), run

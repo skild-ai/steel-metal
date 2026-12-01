@@ -3,7 +3,7 @@
 
 import Foundation
 import SteelControl
-import SteelAssets
+import Assets
 import SteelScene
 import SteelViewerRender
 

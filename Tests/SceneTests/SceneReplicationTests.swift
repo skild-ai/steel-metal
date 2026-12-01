@@ -3,7 +3,7 @@
 
 import XCTest
 import simd
-@testable import SteelCore
+@testable import Scene
 
 final class SceneReplicationTests: XCTestCase {
     func testGridReplicationBoundsLargeBatchCoordinates() {

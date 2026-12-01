@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCore
+import Scene
 
 /// A rigid transform: a rotation, then a translation. It maps points from a child frame into its
 /// parent frame, `p_parent = rotation.act(p_child) + position`. Units are metres.

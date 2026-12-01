@@ -3,7 +3,7 @@
 
 import Foundation
 import simd
-import SteelAssets
+import Assets
 import SteelScene
 import XCTest
 

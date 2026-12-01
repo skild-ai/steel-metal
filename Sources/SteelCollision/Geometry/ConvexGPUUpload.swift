@@ -3,7 +3,7 @@
 
 import Foundation
 import simd
-import SteelCore
+import Scene
 
 /// Device layout of every convex hull a scene uses: deduplicated, recentred
 /// support vertices plus polygon faces and edges for manifold clipping.

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCore
+import Scene
 
 /// Body-local sphere BVHs for compound bodies, exposed to the grid broad
 /// phase as bounded proxies (21_broadphase_hierarchy.metal). Ported from

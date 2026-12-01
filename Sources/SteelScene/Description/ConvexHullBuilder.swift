@@ -3,9 +3,9 @@
 
 import Foundation
 import simd
-import SteelCore
+import Scene
 
-public typealias ConvexHullError = SteelCore.ConvexHullError
+public typealias ConvexHullError = Scene.ConvexHullError
 
 /// Convex hulls of point sets (`ConvexHull`: vertices, outward
 /// face planes, counter-clockwise face polygons with coplanar triangles merged).

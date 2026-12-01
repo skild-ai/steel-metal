@@ -4,7 +4,7 @@
 import SteelCollision
 import Metal
 import SteelControl
-import SteelCore
+import Scene
 import SteelMetal
 import SteelViewerRender
 

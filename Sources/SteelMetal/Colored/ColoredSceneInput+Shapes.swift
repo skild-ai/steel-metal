@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
-import SteelCore
+import Scene
 import simd
 
 /// Shapes for a `ColoredSceneInput`, with the hull each one collides or is bounded by. Every front

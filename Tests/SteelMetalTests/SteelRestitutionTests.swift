@@ -3,7 +3,7 @@
 
 import XCTest
 import simd
-import SteelCore
+import Scene
 @testable import SteelMetal
 
 /// Newton's restitution under SteelImpactModel.steelBias (kernels.py contact_rebound_velocity,

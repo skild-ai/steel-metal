@@ -4,7 +4,7 @@
 import XCTest
 import simd
 import Metal
-import SteelCore
+import Scene
 @testable import SteelMetal
 
 /// Newton's free-rigid torsional and rolling friction (`steel:condim` 4 / 6, `SteelBody`

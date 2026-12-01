@@ -4,7 +4,7 @@
 import XCTest
 import Metal
 import simd
-import SteelCore
+import Scene
 @testable import SteelMetal
 
 /// A moving arm, unlike the constant-inertia prismatic pinch fixture. Three

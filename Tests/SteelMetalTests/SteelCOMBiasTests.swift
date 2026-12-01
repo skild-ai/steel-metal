@@ -4,7 +4,7 @@
 import XCTest
 import Metal
 import simd
-import SteelCore
+import Scene
 @testable import SteelMetal
 
 /// Uniform translation of a free robot cannot change its internal inertial

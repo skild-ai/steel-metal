@@ -4,7 +4,7 @@
 import XCTest
 import simd
 import Metal
-import SteelCore
+import Scene
 @testable import SteelMetal
 
 final class SteelImpactTests: XCTestCase {

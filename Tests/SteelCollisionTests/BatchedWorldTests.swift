@@ -4,7 +4,7 @@
 import XCTest
 import Metal
 import simd
-import SteelCore
+import Scene
 @testable import SteelCollision
 
 /// W worlds in one producer: no cross-world pairs, each world's contacts equal

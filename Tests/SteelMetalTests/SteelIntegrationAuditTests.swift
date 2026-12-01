@@ -3,7 +3,7 @@
 
 import XCTest
 import simd
-import SteelCore
+import Scene
 @testable import SteelMetal
 
 /// Contact-free diagnostics. Failed rates are recorded, never made to pass

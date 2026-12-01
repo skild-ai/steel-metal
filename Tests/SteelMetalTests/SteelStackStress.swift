@@ -3,7 +3,7 @@
 
 import XCTest
 import simd
-import SteelCore
+import Scene
 @testable import SteelMetal
 
 /// Stack stress gates from the patch-wrench handoff

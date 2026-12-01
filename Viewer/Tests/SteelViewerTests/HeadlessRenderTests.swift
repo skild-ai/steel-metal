@@ -5,7 +5,7 @@ import SteelMetal
 import ImageIO
 import MetalSimRenderer
 import simd
-import SteelCore
+import Scene
 import XCTest
 @testable import SteelViewer
 @testable import SteelViewerRender

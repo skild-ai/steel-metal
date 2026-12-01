@@ -9,7 +9,7 @@
 // (zlib). See THIRD_PARTY_NOTICES.md.
 
 import Foundation
-import SteelCore
+import Scene
 import simd
 
 /// A translation-stable interior point for a finite convex support cloud.

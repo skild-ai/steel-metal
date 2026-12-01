@@ -5,7 +5,7 @@ import XCTest
 import Metal
 import CryptoKit
 import simd
-import SteelCore
+import Scene
 @testable import SteelMetal
 
 final class SteelDynamicsThroughputTests: XCTestCase {

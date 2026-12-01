@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import SteelControl
-import SteelCore
+import Scene
 import SteelMetal
 import XCTest
 @testable import SteelViewer

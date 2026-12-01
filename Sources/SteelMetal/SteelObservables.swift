@@ -3,7 +3,7 @@
 
 import Metal
 import simd
-import SteelCore
+import Scene
 
 public struct SteelObservables: OptionSet, Sendable {
     public let rawValue: UInt32

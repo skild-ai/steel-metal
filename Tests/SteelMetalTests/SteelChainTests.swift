@@ -3,7 +3,7 @@
 
 import XCTest
 import simd
-import SteelCore
+import Scene
 @testable import SteelMetal
 
 /// Deep-articulation coverage: multi-link chains exercise the ancestor-chain

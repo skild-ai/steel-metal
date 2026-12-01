@@ -4,7 +4,7 @@
 import Foundation
 import Metal
 import simd
-import SteelCore
+import Scene
 
 /// A valid Steel model that exceeds a fixed Metal kernel resource limit.
 /// Such a model may require `SteelCPUSolver`; runtime/compilation
@@ -79,7 +79,7 @@ public enum SteelMetalRunError: Error, CustomStringConvertible {
 }
 
 /// Compatibility name for the shared Metal contact transport.
-public typealias SteelMetalContactStream = SteelCore.RigidContactMetalStream
+public typealias SteelMetalContactStream = Scene.RigidContactMetalStream
 
 /// Metal Steel backend. Throughput-oriented: every stage is batched
 /// across worlds, per-articulation serial work is fused into single

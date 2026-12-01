@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCore
+import Scene
 
 /// Namespace of the CPU narrow-phase routines (`AnalyticNarrowPhase.swift`).
 enum CPUNarrowPhase {}

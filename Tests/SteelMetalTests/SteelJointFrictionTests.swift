@@ -3,7 +3,7 @@
 
 import XCTest
 import simd
-import SteelCore
+import Scene
 @testable import SteelMetal
 
 /// Dry joint friction (Newton `enable_joint_friction`, `SteelJoint.friction`): one row per DOF with a

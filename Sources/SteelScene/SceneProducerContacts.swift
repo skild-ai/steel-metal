@@ -4,7 +4,7 @@
 import Foundation
 import simd
 import SteelCollision
-import SteelCore
+import Scene
 import SteelMetal
 
 /// The scene's collision shapes as SteelCollision colliders of one world (the template every

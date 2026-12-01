@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0 AND MIT
 
 import simd
-import SteelCore
+import Scene
 
 // CPU analytic narrow phase: the reference (oracle) for the Metal kernels.
 //

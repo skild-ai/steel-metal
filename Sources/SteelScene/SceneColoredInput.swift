@@ -3,7 +3,7 @@
 
 import Foundation
 import simd
-import SteelCore
+import Scene
 import SteelMetal
 
 /// A scene description as the colored step's input (`ColoredSceneInput`): the same description

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
-import SteelCore
+import Scene
 import simd
 
 /// Shared runtime step scalars derived from `SteelOptions` and mutable solver state.

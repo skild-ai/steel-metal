@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Metal
-import SteelCore
+import Scene
 
 /// Compiled kinematic handoff for a resident pipeline. Mapping and replica
 /// origins upload once; every publication evaluates the current GPU state.

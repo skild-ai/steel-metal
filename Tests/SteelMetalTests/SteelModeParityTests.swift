@@ -4,7 +4,7 @@
 import XCTest
 import Metal
 import simd
-import SteelCore
+import Scene
 @testable import SteelMetal
 
 /// Newton's `articulated_contact_response` (immediate | propagation) with the

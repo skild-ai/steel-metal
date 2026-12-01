@@ -4,7 +4,7 @@
 import XCTest
 import Metal
 import simd
-import SteelCore
+import Scene
 @testable import SteelMetal
 
 /// CPU-vs-Metal agreement + system-level physics on the GPU + throughput.

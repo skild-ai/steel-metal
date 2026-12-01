@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import simd
-import SteelCore
+import Scene
 
 /// Composite rigid inertia about its own center of mass. Keeping the small
 /// rotational inertia separate avoids subtracting m*r² terms when a distant
