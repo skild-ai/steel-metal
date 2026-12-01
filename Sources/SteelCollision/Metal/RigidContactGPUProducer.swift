@@ -1081,7 +1081,12 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             indirectBuffer: dispatchArgs, indirectBufferOffset: 24,
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         if !meshSDFBuffers.isEmpty {
-            dispatchIndirect(encoder, "np_collide_mesh_sdf", argumentsOffset: 12) { e in
+            // One threadgroup per pair (indirect arguments at 24: the pair count), of up to eight SIMD
+            // groups that split the pair's candidates.
+            let mesh = library.pipeline("np_collide_mesh_sdf")
+            encoder.setComputePipelineState(mesh)
+            do {
+                let e = encoder
                 bindNarrowPhase(e)
                 // The convex side of a mesh pair: the pair narrow phase's shapes and hulls.
                 e.setBuffers(
@@ -1093,6 +1098,10 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
                 e.setBuffers(self.meshSDFBuffers.map { Optional($0) }, offsets: [0, 0, 0], range: 24..<27)
                 e.setBuffer(self.manifoldOverflow, offset: 0, index: 27)
             }
+            let threads = min(256, mesh.maxTotalThreadsPerThreadgroup / 32 * 32)
+            encoder.dispatchThreadgroups(
+                indirectBuffer: dispatchArgs, indirectBufferOffset: 24,
+                threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
         }
 
         try stage("contact export")

@@ -1,8 +1,9 @@
 // Mesh contacts, after Newton's mesh collision (newton/_src/geometry):
 // - a mesh and a plane: every mesh vertex within reach of the plane;
 // - a mesh and a convex shape: the triangle hierarchy finds the nearby triangles
-//   and each triangle collides with the shape through the convex pair code
-//   (narrow_phase.py): the shared narrow phase, see meshTriangleConvexContacts;
+//   that face the shape, and each collides with it as Newton's narrow_phase.py
+//   does: portal refinement or GJK, then the manifold builder, through the shared
+//   narrow phase (meshTriangleConvexContacts);
 // - two meshes: every feature edge of each mesh is searched for its deepest
 //   point in the other's distance field (sdf_contact.py, do_edge_sdf_collision_func).
 // The candidates of a pair are reduced by contact_reduction.py's slots: twenty
@@ -10,7 +11,9 @@
 // contact, and a hundred voxel cells that keep their deepest contact.
 // Contacts are speculative: every candidate within `reach` is kept with its own
 // signed gap. There is no swept or time-of-impact query.
-// A SIMD group cooperates on one pair; only lane zero owns the pair's output.
+// A threadgroup takes one pair. Its SIMD groups split the candidates by block (block b
+// to group b % groups), each reduces its own blocks, and the groups' slot winners merge
+// by the order-free winner rule; thread zero owns the pair's output.
 
 struct MeshSDFCollider {
     float4 originVoxel;      // grid origin (mesh frame), voxel size
@@ -144,6 +147,9 @@ constant uint meshSpatialDirections = 6u;
 constant uint meshVoxelSlots = 100u;
 constant uint meshReductionSlots = meshNormalBins * (meshSpatialDirections + 1u) + meshVoxelSlots;
 constant uint meshReductionTiles = (meshReductionSlots + 31u) / 32u;
+// The SIMD groups one pair may spread over: each reduces its own candidate blocks, and the
+// groups' slot winners merge (the winner rule does not depend on the order).
+constant uint meshMaxSimdGroups = 8u;
 // A slot packs the top 22 bits of an ordered score with a 10-bit candidate
 // index within one block of 1024 candidates. Each block is merged into the
 // lanes' slot winners before the next block starts.
@@ -245,18 +251,6 @@ struct MeshReduction {
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
-
-    // A candidate that wins several slots is emitted once, by its first slot.
-    uint uniqueKey(uint tile, uint lane, uint width) const {
-        const uint id = keys[tile];
-        bool duplicate = false;
-        for (uint previous = 0; previous <= tile; ++previous)
-            for (ushort k = 0; k < width; ++k) {
-                const uint other = simd_shuffle(keys[previous], k);
-                duplicate |= (previous != tile || k < lane) && id == other;
-            }
-        return duplicate ? UINT_MAX : id;
-    }
 };
 
 // ---------------------------------------------------------------------------
@@ -273,7 +267,8 @@ struct MeshTriangle {
 // (PackedNarrowPhase.metal) as Newton's narrow_phase.py does through its convex pair
 // code: the triangle is a convex shape of its own, a flat hull of its three vertices
 // with two opposed faces (Newton's TRIANGLE is two-sided) and three edges. Each lane of
-// the mesh query runs the narrow phase alone for its own triangle (SOLO).
+// the mesh query runs Newton's convex pair alone for its own triangle (SOLO,
+// collide_support_mapped): portal refinement or GJK, then the manifold builder.
 
 // The triangle's ids: no solver shape, hull or face uses them.
 constant uint meshTriangleShape = 0xfffffff0u;
@@ -440,7 +435,8 @@ inline uint meshTriangleConvexContacts(thread const MeshTriangle& triangle, thre
     if (!scene.place(triangle)) return 0u;
     PackedNarrowPhase<MeshTriangleScene<Hulls>, true> narrow{
         scene, false, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, ManifoldJob{}};
-    narrow.collide(0u, 0u);
+    // Newton's per-triangle cost: portal refinement or GJK for the witnesses, then the manifold.
+    narrow.collide_support_mapped(0u, 0u);
     if (narrow.job.pending) narrow.run_manifold();
     for (uint k = 0; k < narrow.scene.count; ++k) {
         onTriangle[k] = narrow.scene.onTriangle[k];
@@ -665,10 +661,12 @@ struct MeshPairQuery {
     }
 
     // Every candidate goes through the reduction; returns with the winners in `reduction`.
-    void gather(thread MeshReduction& reduction, uint lane, uint width) const {
+    // Candidate block b belongs to SIMD group b % groups.
+    void gather(thread MeshReduction& reduction, uint lane, uint width, uint group, uint groups) const {
         if (planeSide < 2u) {
             const uint count = field(1u - planeSide).vertexRange.y;
             for (uint first = 0; first < count; first += meshCandidateBlock) {
+                if ((first / meshCandidateBlock) % groups != group) continue;
                 const uint end = min(count, first + meshCandidateBlock);
                 for (uint i = first + lane; i < end; i += width) offer_id(reduction, i);
                 reduction.flush(first, lane, width);
@@ -679,6 +677,7 @@ struct MeshPairQuery {
             for (uint side = 0; side < 2u; ++side) {
                 const uint count = min(field(side).edgeRange.y, 0x0fffffffu);
                 for (uint first = 0; first < count; first += meshCandidateBlock) {
+                    if ((first / meshCandidateBlock + side) % groups != group) continue;
                     const uint end = min(count, first + meshCandidateBlock);
                     for (uint i = first + lane; i < end; i += width) offer_id(reduction, (side << 28u) | i);
                     reduction.flush((side << 28u) | first, lane, width);
@@ -691,6 +690,10 @@ struct MeshPairQuery {
         // next triangle starts a new candidate block.
         float3 lower, upper;
         convex_bounds(lower, upper);
+        // Newton keeps the triangles whose front faces the convex shape's interior point
+        // (collision_core.py, _mesh_triangle_is_front_facing_local).
+        const NPCShape m = mesh();
+        const float3 inside = q_rotate(q_conj(m.rotation), other().center - m.center);
         const uint2 tree = mesh_tree();
         uint queued = 0u, mine = UINT_MAX, block = UINT_MAX;
         for (uint node = tree.x; node < tree.y;) {
@@ -701,11 +704,21 @@ struct MeshPairQuery {
             }
             node += 2u;
             const uint count = min(as_type<uint>(hi.w), 8u);
+            // The leaf's triangles are tested at once, one per lane; the queue below takes the
+            // survivors in order.
+            bool keep = false;
+            if (lane < count) {
+                const uint t = node + 3u * lane;
+                const float3 a = data.samples[t].xyz, b = data.samples[t + 1u].xyz, c = data.samples[t + 2u].xyz;
+                keep = !(any(min(min(a, b), c) > upper) || any(max(max(a, b), c) < lower))
+                    && !(dot(cross(b - a, c - a), inside - a) < 0.f);
+            }
+            const ulong kept = ulong(simd_vote::vote_t(simd_ballot(keep)));
             for (uint i = 0; i < count; ++i, node += 3u) {
-                const float3 a = data.samples[node].xyz, b = data.samples[node + 1u].xyz, c = data.samples[node + 2u].xyz;
-                if (any(min(min(a, b), c) > upper) || any(max(max(a, b), c) < lower)) continue;
+                if (((kept >> i) & 1ul) == 0ul) continue;
                 const uint id = (node - tree.x) << 3u;
                 const uint idBlock = id / meshCandidateBlock;
+                if (idBlock % groups != group) continue;
                 if (queued == width || (queued > 0u && idBlock != block)) {
                     if (mine != UINT_MAX) offer_triangle(reduction, mine);
                     reduction.flush(block * meshCandidateBlock, lane, width);
@@ -729,23 +742,60 @@ struct MeshPairQuery {
 template <typename Hulls>
 inline void meshPairContacts(thread const MeshSDFPair& pair, float reach, float precision,
                              thread const MeshQueryData& data, thread const Hulls& hulls, uint lane, uint width,
-                             thread MeshContactOutput& out, threadgroup atomic_uint* bins) {
+                             uint group, uint groups, thread MeshContactOutput& out, threadgroup atomic_uint* bins,
+                             threadgroup uint* winners) {
+    // Every thread of the threadgroup takes the same pair: `groups` SIMD groups of `width` lanes.
+    // `bins` holds meshReductionSlots words per SIMD group, `winners` 3 meshReductionSlots words.
     out.count = 0u;
     out.normalBA = float3(0);
     const MeshPairQuery<Hulls> query{pair, data, hulls, reach, precision, pair.a.kind == SHAPE_MESH_SDF,
                                      pair.b.kind == SHAPE_MESH_SDF,
                                      pair.a.kind == SHAPE_PLANE ? 0u : pair.b.kind == SHAPE_PLANE ? 1u : 2u};
     if (!query.meshA && !query.meshB) return;
-    MeshReduction reduction(bins, query.mesh(), lane, width);
-    query.gather(reduction, lane, width);
-    for (uint tile = 0; tile < meshReductionTiles; ++tile) {
-        const uint id = reduction.uniqueKey(tile, lane, width);
-        float3 a = 0.f, b = 0.f, n = 0.f;
-        const bool valid = id != UINT_MAX && query.contact(id, a, b, n);
-        const uint slot = out.count + simd_prefix_exclusive_sum(uint(valid));
-        if (valid && slot < MESH_MANIFOLD_CAPACITY)
-            out.rows[slot] = {packed_float3(a), packed_float3(b), packed_float3(n), id};
-        out.count = min(uint(MESH_MANIFOLD_CAPACITY), out.count + simd_sum(uint(valid)));
+    MeshReduction reduction(bins + group * meshReductionSlots, query.mesh(), lane, width);
+    query.gather(reduction, lane, width, group, groups);
+    // Merge the SIMD groups' slot winners: the higher rank, then the lower candidate.
+    threadgroup uint* rank = winners;
+    threadgroup uint* key = winners + meshReductionSlots;
+    threadgroup uint* valid = winners + 2u * meshReductionSlots;
+    for (uint g = 0; g < groups; ++g) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (group != g) continue;
+        for (uint tile = 0; tile < meshReductionTiles; ++tile) {
+            const uint slot = tile * width + lane;
+            if (slot >= meshReductionSlots) continue;
+            const uint r = reduction.ranks[tile], k = reduction.keys[tile];
+            if (g == 0u || r > rank[slot] || (r == rank[slot] && k < key[slot])) {
+                rank[slot] = r;
+                key[slot] = k;
+            }
+        }
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // A candidate that wins several slots is emitted once, by its first slot; the contacts go
+    // out in slot order.
+    const uint thread_id = group * width + lane, threads = groups * width;
+    float3 pa[meshReductionTiles], pb[meshReductionTiles], pn[meshReductionTiles];
+    for (uint k = 0; k < meshReductionTiles; ++k) {
+        const uint slot = thread_id + k * threads;
+        if (slot >= meshReductionSlots) break;
+        const uint id = key[slot];
+        bool first = id != UINT_MAX;
+        for (uint earlier = 0; first && earlier < slot; ++earlier) first = key[earlier] != id;
+        pa[k] = pb[k] = pn[k] = float3(0);
+        valid[slot] = first && query.contact(id, pa[k], pb[k], pn[k]) ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint total = 0u;
+    for (uint slot = 0; slot < meshReductionSlots; ++slot) total += valid[slot];
+    for (uint k = 0; k < meshReductionTiles; ++k) {
+        const uint slot = thread_id + k * threads;
+        if (slot >= meshReductionSlots) break;
+        if (!valid[slot]) continue;
+        uint row = 0u;
+        for (uint earlier = 0; earlier < slot; ++earlier) row += valid[earlier];
+        if (row < MESH_MANIFOLD_CAPACITY) out.rows[row] = {packed_float3(pa[k]), packed_float3(pb[k]), packed_float3(pn[k]), key[slot]};
+    }
+    out.count = min(uint(MESH_MANIFOLD_CAPACITY), total);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 }
