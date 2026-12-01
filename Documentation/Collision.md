@@ -29,9 +29,9 @@ What the code says:
   (kept/demanded/failure), the 8-slot pair layout, the (shape, world) identities and the feature
   ids for warm starting are consumed by `steel_contact_prepare.metal`. A separate package (c) would
   have to put these types in a third package or duplicate them, and every ABI change would become
-  a two-repository release. Nothing outside this package consumes contacts today: the renderer
-  (`metal-sim-renderer`) does not, the Newton exporter does not, and `mlx-robotics` will reach
-  collision through the Python package.
+  a two-repository release. Nothing outside this package consumes contacts today: the viewer's
+  renderer does not, the Newton exporter does not, and learning code reaches collision through the
+  Python package.
 - **Build time and isolation.** The Swift side compiles in seconds; the shaders compile at run
   time, so a separate package buys no build-time saving. A separate target already gives
   isolated tests (`SteelCollisionTests` depends on `SteelCore` and `SteelCollision` only, not on
