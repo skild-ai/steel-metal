@@ -742,8 +742,8 @@ on `steel_link_desc`, `steel_shape_desc`, and `steel_ground_desc`.
 ## Distribution: finding the shaders
 
 The solver and the collision pipeline compile their Metal shader sources at run time.
-`libSteelC.dylib` finds them in `steel-metal_SteelMetal.bundle` and
-`steel-metal_SteelCollision.bundle` next to itself, wherever it is copied, so a folder holding all
+`libSteelC.dylib` finds them in `steel-metal_Solver.bundle` and
+`steel-metal_Collision.bundle` next to itself, wherever it is copied, so a folder holding all
 three is self-contained. The search order, reported by `sm.shader_directory()`:
 
 1. `STEEL_METAL_RESOURCES`: the bundle, or a directory containing it. If set, it must be valid.

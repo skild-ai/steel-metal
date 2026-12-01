@@ -109,7 +109,7 @@ const char* steel_last_error_message(void);
 const char* steel_last_error_element(void);
 /* Directory holding the Metal shader sources this library compiles, searched
    in order: $STEEL_METAL_RESOURCES (must be valid if set),
-   steel-metal_SteelMetal.bundle next to this library, the main bundle, the
+   steel-metal_Solver.bundle next to this library, the main bundle, the
    source checkout it was built from. *out has static storage. Fails with
    STEEL_ERROR_METAL, listing the searched paths. */
 steel_status steel_shader_directory(const char** out);

@@ -11,7 +11,7 @@ import pytest
 import steel_metal as sm
 
 REPO = Path(__file__).resolve().parents[2]
-FIXTURES = REPO / "Tests" / "SteelAssetsTests" / "Fixtures"
+FIXTURES = REPO / "Tests" / "AssetsTests" / "Fixtures"
 
 
 def test_urdf_names_layout_and_report():

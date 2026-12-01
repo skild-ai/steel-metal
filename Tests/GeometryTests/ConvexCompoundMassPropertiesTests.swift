@@ -118,7 +118,7 @@ final class ConvexCompoundMassPropertiesTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .appendingPathComponent(
-                "Tests/SteelCoreTests/Fixtures/concave-u.avbdconvex.json"
+                "Tests/GeometryTests/Fixtures/concave-u.avbdconvex.json"
             )
         let properties = try ConvexCompoundAsset.load(from: url)
             .massProperties()
@@ -194,7 +194,7 @@ final class ConvexCompoundMassPropertiesTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .appendingPathComponent(
-                "Tests/SteelCoreTests/Fixtures/concave-u.avbdconvex.json"
+                "Tests/GeometryTests/Fixtures/concave-u.avbdconvex.json"
             )
         let fixture = try ConvexCompoundAsset.load(from: fixtureURL)
         return try ConvexCompoundAsset(

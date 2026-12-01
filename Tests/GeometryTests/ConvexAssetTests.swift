@@ -5,6 +5,7 @@ import Foundation
 import simd
 import XCTest
 @testable import Geometry
+import Scene
 import Utils
 
 final class ConvexAssetTests: XCTestCase {
@@ -30,7 +31,7 @@ final class ConvexAssetTests: XCTestCase {
             .deletingLastPathComponent()  // Tests
             .deletingLastPathComponent()  // repository
             .appendingPathComponent(
-                "Tests/SteelCoreTests/Fixtures/concave-u.avbdconvex.json"
+                "Tests/GeometryTests/Fixtures/concave-u.avbdconvex.json"
             )
     }
 

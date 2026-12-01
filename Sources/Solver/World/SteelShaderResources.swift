@@ -34,7 +34,7 @@ public enum SteelShaderResourceError: Error, CustomStringConvertible, Equatable 
 /// Locates the Metal shader sources (`Shaders/*.metal`) that the solver
 /// compiles at run time.
 ///
-/// SwiftPM copies them into `steel-metal_SteelMetal.bundle` next to the
+/// SwiftPM copies them into `steel-metal_Solver.bundle` next to the
 /// built products. Its generated `Bundle.module` only looks next to the main
 /// executable and at the absolute build path, and terminates the process when
 /// neither exists; a library copied elsewhere (for example `libSteelC.dylib`
@@ -44,7 +44,7 @@ public enum SteelShaderResourceError: Error, CustomStringConvertible, Equatable 
 ///    it (or containing `Shaders/` directly). If set, it must be valid: an
 ///    invalid value is an error, never skipped.
 /// 2. Next to the binary image that contains this code (a dylib or an
-///    executable): `<image dir>/steel-metal_SteelMetal.bundle`.
+///    executable): `<image dir>/steel-metal_Solver.bundle`.
 /// 3. The main bundle's resources (an app that embeds the bundle).
 /// 4. The source checkout this code was compiled from
 ///    (`Sources/SteelMetal/Shaders`), for tests and in-tree tools.

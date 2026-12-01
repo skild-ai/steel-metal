@@ -27,7 +27,7 @@ let package = Package(
     targets: [
         .target(name: "Utils"),
         .target(name: "Geometry", dependencies: ["Utils"]),
-        .testTarget(name: "GeometryTests", dependencies: ["Utils", "Geometry"]),
+        .testTarget(name: "GeometryTests", dependencies: ["Utils", "Geometry", "Scene"], exclude: ["Fixtures"]),
         .target(name: "Scene", dependencies: ["Utils", "Geometry"]),
         .target(name: "Solver", dependencies: ["Scene", "Collision"], resources: [.copy("Shaders")]),
         // Reads the scene folders (scene.json + scene.bin) that Newton exports for steel-webgpu.
@@ -61,7 +61,7 @@ let package = Package(
                 "SteelNewtonScene", "SteelSceneIO", "SteelScene", "Scene",
                 "Solver",
             ]),
-        .testTarget(name: "SceneTests", dependencies: ["Scene"], exclude: ["Fixtures"]),
+        .testTarget(name: "SceneTests", dependencies: ["Scene"]),
         .testTarget(
             name: "SolverTests", dependencies: ["Scene", "Solver", "Collision"]),
         .testTarget(name: "SteelSceneIOTests", dependencies: ["SteelSceneIO"], resources: [.copy("Fixtures")]),

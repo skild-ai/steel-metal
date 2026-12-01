@@ -53,7 +53,7 @@ pip install -e python
 import steel_metal as sm
 
 # Load a robot asset (URDF, MJCF, or USDA) and add a prop next to it
-model = sm.load("Tests/SteelAssetsTests/Fixtures/two_link_arm.urdf", fixed_base=True)
+model = sm.load("Tests/AssetsTests/Fixtures/two_link_arm.urdf", fixed_base=True)
 model.add_body(sm.Box((0.05, 0.05, 0.05)), mass=0.5, position=(0.4, 0.0, 0.2))
 
 sim = sm.Sim(model, worlds=1024, dt=1 / 60)
@@ -71,11 +71,11 @@ print(q[0])
 
 ## Swift
 
-Add `steel-metal` as a Swift Package Manager dependency and import `SteelMetal`:
+Add `steel-metal` as a Swift Package Manager dependency and import `Solver`:
 
 ```swift
-import SteelCore
-import SteelMetal
+import Scene
+import Solver
 
 let body = SteelBody(mass: 1, inertia: F3(repeating: 0.1), shape: .sphere(radius: 0.1))
 let art = SteelArticulation(bodies: [body], joints: [.init(type: .free, parent: -1, child: 0)])
@@ -96,7 +96,7 @@ print("z =", state.q[2])
 
 ```bash
 swift build -c release
-swift test -c release --filter SteelMetalTests      # solver regression suite
+swift test -c release --filter SolverTests          # solver regression suite
 swift test -c release                               # every Swift test target
 cd python && python -m pytest -q                    # Python tests, after the Python setup above
 ```
