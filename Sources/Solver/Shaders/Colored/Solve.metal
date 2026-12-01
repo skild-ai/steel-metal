@@ -658,6 +658,7 @@ struct Solve {
     // Other kernels read the loads directly from device memory.
     threadgroup float* cached_unit_loads = nullptr;
     threadgroup uint* device_colors = nullptr;
+    threadgroup atomic_uint* tg_shared_acc = nullptr;
     bool unit_cache_active = false;
     uint region_cache_offset = 0;
 
@@ -1005,6 +1006,13 @@ struct Solve {
     // the body that velocity.
     void accumulate(uint share, uint field, float3 value, float quantum) {
         const int3 steps = int3(round(value / quantum));
+        if (tg_shared_acc != nullptr) {
+            for (uint k = 0; k < 3u; k++) {
+                atomic_fetch_add_explicit(&tg_shared_acc[share * 12u + field + k], uint(steps[k]),
+                                          memory_order_relaxed);
+            }
+            return;
+        }
         for (uint k = 0; k < 3u; k++) {
             atomic_fetch_add_explicit(&schedule[S_SHACC + share * 12u + field + k], uint(steps[k]),
                                       memory_order_relaxed);
@@ -1012,6 +1020,13 @@ struct Solve {
     }
     float3 take(uint share, uint field, float quantum) {
         int3 steps;
+        if (tg_shared_acc != nullptr) {
+            for (uint k = 0; k < 3u; k++) {
+                steps[k] = int(atomic_exchange_explicit(&tg_shared_acc[share * 12u + field + k], 0u,
+                                                        memory_order_relaxed));
+            }
+            return float3(steps) * quantum;
+        }
         for (uint k = 0; k < 3u; k++) {
             steps[k] =
                 int(atomic_exchange_explicit(&schedule[S_SHACC + share * 12u + field + k], 0u, memory_order_relaxed));
@@ -1059,7 +1074,7 @@ struct Solve {
                 link_impulse[body * 2u + 1u] += float4(take(body, 9u, quanta.y), 0);
             }
         }
-        threadgroup_barrier(mem_flags::mem_device);
+        if (tg_shared_acc == nullptr) threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
@@ -1085,9 +1100,12 @@ struct Solve {
         float4 lambda = rows[o + 6u];
         const Sides s{side(a, link_a, share_a, slot.inverse_share_a), side(b, link_b, share_b, slot.inverse_share_b)};
         RowFrame f{n, t1, t2, ra, rb, ra, rb};
+        float4 po0 = float4(0), po1 = float4(0);
         if (EXTRA == 1u) {
-            f.fra = rows[o + PO].xyz;
-            f.frb = rows[o + PO + 1u].xyz;
+            po0 = rows[o + PO];
+            po1 = rows[o + PO + 1u];
+            f.fra = po0.xyz;
+            f.frb = po1.xyz;
         }
 
         if (inert) {
@@ -1095,14 +1113,9 @@ struct Solve {
             apply(ta, tb, s, f, row, response_normal, lambda.x);
             apply(ta, tb, s, f, row, response_tangent1, lambda.y);
             apply(ta, tb, s, f, row, response_tangent2, lambda.z);
-            float3 fra = ra, frb = rb;
-            if (EXTRA == 1u) {
-                fra = rows[o + PO].xyz;
-                frb = rows[o + PO + 1u].xyz;
-            }
             const float3 fn = n * lambda.x, ft = t1 * lambda.y + t2 * lambda.z;
-            add_link_impulse(link_a, share_a, -fn - ft, -cross(ra, fn) - cross(fra, ft));
-            add_link_impulse(link_b, share_b, fn + ft, cross(rb, fn) + cross(frb, ft));
+            add_link_impulse(link_a, share_a, -fn - ft, -cross(ra, fn) - cross(f.fra, ft));
+            add_link_impulse(link_b, share_b, fn + ft, cross(rb, fn) + cross(f.frb, ft));
         } else {
             // Normal row.
             const float weight = velocity_pass ? 1.0f : rows[o + 5u].w;
@@ -1122,25 +1135,39 @@ struct Solve {
 
             // Friction acts at the contact, or at a patch anchor with the region's pooled load and
             // its displacement bias. Region members without an anchor carry none.
-            float3 fra = ra, frb = rb;
+            const float3 fra = f.fra, frb = f.frb;
             float limit = r2.w * (normal + pull);
             float2 bias = float2(0);
             float role = 1.0f;
             bool multi_patch = false;
             float pooled = normal + pull;
             if (EXTRA == 1u) {
-                const float4 po0 = rows[o + PO];
-                const float4 po1 = rows[o + PO + 1u];
                 role = po0.w;
                 multi_patch = PATCH == 1u && (as_type<uint>(po1.w) & patch_multi) != 0u;
-                if (PATCH == 1u && role != 1.0f && !slot.in_batch) {
-                    if (multi_patch) add_patch_load(unit, row, dn);
-                    else add_unit_load(unit, dn);
+                uint patch_group = 0u;
+                if (PATCH == 1u && multi_patch && ((role != 1.0f && !slot.in_batch) || role == 2.0f)) {
+                    patch_group = as_type<uint>(rows[o + PO + 3u].x);
                 }
-                fra = po0.xyz;
-                frb = po1.xyz;
+                if (PATCH == 1u && role != 1.0f && !slot.in_batch) {
+                    if (multi_patch) {
+                        if (!(patch_group & patch_multi)) add_unit_load(unit, dn);
+                        else {
+                            const uint owner = patch_group & ~patch_multi;
+                            if (region_cache_offset) cached_unit_loads[region_cache_offset + owner] += dn;
+                            else rows[owner * ROWS + PO + 2u].w += dn;
+                        }
+                    } else {
+                        add_unit_load(unit, dn);
+                    }
+                }
                 if (PATCH == 1u && role == 2.0f) {
-                    pooled = multi_patch ? patch_load(unit, row) : unit_load(unit);
+                    if (multi_patch && (patch_group & patch_multi)) {
+                        const uint owner = patch_group & ~patch_multi;
+                        pooled = region_cache_offset ? cached_unit_loads[region_cache_offset + owner]
+                                                     : rows[owner * ROWS + PO + 2u].w;
+                    } else {
+                        pooled = unit_load(unit);
+                    }
                     limit = r2.w * pooled;
                     const float3 e = rows[o + PO + 2u].xyz;
                     bias = velocity_pass ? float2(0) : F_ANCHOR_BETA * float2(dot(t1, e), dot(t2, e)) / params.dt;
@@ -1591,6 +1618,9 @@ struct Solve {
     // Dense rows of every articulation, one SIMD group each in rounds of solve_threads / 32, then
     // the twists of the articulations they moved.
     void dense_phase(uint worker, uint mode, uint iteration, uint phase) {
+        if (atomic_load_explicit(&schedule[S_META + 3u], memory_order_relaxed) == 0u) {
+            return;
+        }
         for (uint base = 0u; base < NA; base += solve_threads / 32u) {
             const uint a = base + worker / 32u;
             bool touched = false;
@@ -1869,11 +1899,14 @@ struct Solve {
             threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             sum_unit_loads(worker, solve_threads, shared_pair.x);
+            if (!unit_cache_active || region_cache_offset == 0u) {
+                threadgroup_barrier(mem_flags::mem_device);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
             threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_device);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (!NEWTON_INTEGRATION || mode == solve_rows) dense_phase(worker, solve_rows, iteration, phase);
         if (NPIN != 0u && phase != phase_joints) {
             solve_closures(worker, mode);
@@ -2025,7 +2058,7 @@ struct Solve {
             // both sides of every color containing any torsion-enabled unit. Batches
             // retain the device fence for their atomic accumulators and fold_shared.
             bool needs_device = true;
-            if (unit_cache_active && color < first_batch) {
+            if (unit_cache_active && (color < first_batch || tg_shared_acc != nullptr)) {
                 needs_device = device_colors[color] != 0u
                     || (color + 1u < min(colors, uint(NCOL)) && device_colors[color + 1u] != 0u);
             }
@@ -2046,9 +2079,13 @@ struct Solve {
         }
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (!NEWTON_INTEGRATION || solve_limits) limit_free_body_velocities(worker);
-        threadgroup_barrier(mem_flags::mem_device);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if ((!NEWTON_INTEGRATION || solve_limits) && (VLIM_FREE || NEWTON_INTEGRATION) && params.free_speed_limits) {
+            limit_free_body_velocities(worker);
+#if BIG
+            threadgroup_barrier(mem_flags::mem_device);
+#endif
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
     void sweep(uint worker, uint mode, uint color_count, uint iteration, uint phase) {
         start_sweep(worker, mode, iteration, phase);
@@ -2319,8 +2356,14 @@ struct Solve {
         }
         for (uint i = worker; i < shared_bodies; i += solve_threads) {
             const uint body = atomic_load_explicit(&schedule[S_SHLIST + i], memory_order_relaxed);
-            for (uint k = 0; k < 12u; k++) {
-                atomic_store_explicit(&schedule[S_SHACC + body * 12u + k], 0u, memory_order_relaxed);
+            if (tg_shared_acc != nullptr) {
+                for (uint k = 0; k < 12u; k++) {
+                    atomic_store_explicit(&tg_shared_acc[body * 12u + k], 0u, memory_order_relaxed);
+                }
+            } else {
+                for (uint k = 0; k < 12u; k++) {
+                    atomic_store_explicit(&schedule[S_SHACC + body * 12u + k], 0u, memory_order_relaxed);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_device);
@@ -2702,8 +2745,8 @@ struct Solve {
         begin_unit_cache(worker);
         dense_phase(worker, apply_warm_start, 0u, phase_all);
         const uint units = shared_pair.x, colors = shared_pair.y;
-        sweep(worker, apply_warm_start, colors, 0u, phase_all);
         if (CTI == 1u) {
+            sweep(worker, apply_warm_start, colors, 0u, phase_all);
             // Every contact iteration first, then the joint rows.
             for (uint it = 0; it < params.iterations; it++) {
                 if (NEST == 1u) {
@@ -2715,11 +2758,13 @@ struct Solve {
                 sweep(worker, solve_rows, colors, it, phase_joints);
             }
         } else {
-            for (uint it = 0; it < params.iterations; it++) {
-                if (NEST == 1u) {
+            for (uint step_it = 0; step_it <= params.iterations; step_it++) {
+                const uint mode = step_it == 0u ? uint(apply_warm_start) : uint(solve_rows);
+                const uint it = step_it == 0u ? 0u : step_it - 1u;
+                if (NEST == 1u && step_it > 0u) {
                     momentum_step(worker, colors, it);
                 }
-                sweep(worker, solve_rows, colors, it, phase_all);
+                sweep(worker, mode, colors, it, phase_all);
             }
         }
         if (VELITERS > 0u) {
@@ -3116,6 +3161,14 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
     threadgroup uint torsion_color_mask[NCOL];
     stage.cached_unit_loads = unit_load_cache;
     stage.device_colors = torsion_color_mask;
+#if (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 2048 * 4 + NCOL * 4 + NBP * 48 <= 32768)
+    threadgroup atomic_uint shared_acc_cache[NBP * 12u];
+    stage.tg_shared_acc = shared_acc_cache;
+#endif
+#elif WIDE == 0 && BIG == 0 && NEST == 0 && NPIN == 0 \
+    && (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + NBP * 48 <= 32768)
+    threadgroup atomic_uint shared_acc_cache[NBP * 12u];
+    stage.tg_shared_acc = shared_acc_cache;
 #endif
     stage.run(worker);
 }

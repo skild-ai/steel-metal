@@ -499,6 +499,12 @@ struct Prepare {
         if (first == end) return;
         const uint pair = unit_pair(unit);
         const int a = int(pair & 0xffffu) - 1, b = int(pair >> 16) - 1;
+#if !ORDERED_CONTACT_COLORS && !FAMILY_STATUS
+        if (load(&schedule[S_META + 6u]) != 0u && load(&schedule[S_UTC + unit]) > exact_colors) {
+            const uint last = load(&schedule[S_UTP + unit]);
+            if (last < MAXC) enter_row(last, a, b);
+        }
+#endif
         const Bodies table = bodies();
         const bool articulated = (a >= 0 && table.kind(a) >= 2u) || (b >= 0 && table.kind(b) >= 2u);
         uint head = end, tail = end;
@@ -583,6 +589,10 @@ struct Prepare {
             g = next;
         }
         rows[first * ROWS + TO + 5u].w = float(active);
+#if !ORDERED_CONTACT_COLORS && !FAMILY_STATUS
+        sides = int2(-2);
+        multiplicity = float2(1.0f);
+#endif
     }
 
     // Each body pair exclusively owns its contiguous values for the duration of
@@ -712,11 +722,16 @@ struct Prepare {
     }
 
     // The narrow phase's directional reduction has finished using S_SLOT. For
-    // compact compounds each witness lane now checks its seed's geometric gates
-    // and bounding-sphere adjacencies. The pair lane can then flood the exact
-    // connected component with integer masks, retaining ordered region ownership.
-    bool parallel_compound(uint count) const { return count > 6u && count <= 32u; }
-    uint graph_word(uint row) const { return S_SLOT + row * 26u + 24u; }
+    // compact compounds (up to 64 witnesses) each witness lane now checks its
+    // seed's geometric gates and bounding-sphere adjacencies into 64-bit masks
+    // in words 22..25 of S_SLOT (disjoint from PreviousGeometry in words 0..14).
+    // The pair lane can then flood the exact connected component with integer
+    // masks, retaining ordered region ownership.
+    bool parallel_compound(uint count) const { return count > 6u && count <= 64u; }
+    uint graph_word(uint row) const { return S_SLOT + row * 26u + 22u; }
+    ulong load_graph_mask(uint word) const {
+        return ulong(load(schedule + word)) | (ulong(load(schedule + word + 1u)) << 32u);
+    }
     void cache_connections(uint row, uint unit) {
         const uint count = unit_size(unit);
         if (!parallel_compound(count)) return;
@@ -733,25 +748,29 @@ struct Prepare {
         const bool seed_torsion = TORS == 1u && contacts[seed * 5u + 3u].w > 0.0f;
         const float3 normal = contacts[seed * 5u + 1u].xyz;
         const float3 point = contacts[seed * 5u].xyz;
+        const uint2 seed_shapes = patch_shapes(seed);
         const uint kept = S_KEPT + load(schedule + S_OSTART + unit);
-        uint compatible = 0u;
-        uint adjacent = 0u;
+        ulong compatible = 0ull;
+        ulong adjacent = 0ull;
         for (uint k = 0; k < count; ++k) {
             const uint c = load(schedule + kept + k);
             if (contacts[c * 5u].w > contacts[MAXC * 5u + c].z) continue;
-            const uint bit = 1u << k;
+            const ulong bit = 1ull << k;
             const float2 c_angular = angular ? contacts[c * 5u + 3u].yz : float2(0);
             const bool c_torsion = TORS == 1u && contacts[c * 5u + 3u].w > 0.0f;
             if (friction_anchor::region(contacts[c * 5u + 1u].xyz, normal, contacts[c * 5u].xyz - point,
                                         shape_friction(c), mu, c_angular, am, r, c_torsion, seed_torsion)) {
                 compatible |= bit;
             }
-            if (patch_adjacent(patch_shapes(seed), patch_shapes(c), a, b)) {
+            if (patch_adjacent(seed_shapes, patch_shapes(c), a, b)) {
                 adjacent |= bit;
             }
         }
-        store(schedule + graph_word(row), compatible);
-        store(schedule + graph_word(row) + 1u, adjacent);
+        const uint w = graph_word(row);
+        store(schedule + w, uint(compatible));
+        store(schedule + w + 1u, uint(compatible >> 32u));
+        store(schedule + w + 2u, uint(adjacent));
+        store(schedule + w + 3u, uint(adjacent >> 32u));
     }
 
     struct PatchContacts {
@@ -876,7 +895,7 @@ struct Prepare {
             first_previous = j;
         }
         uint groups = 0;
-        uint claimed = 0u;
+        ulong claimed = 0ull;
         for (uint seed = first_row; seed < end; ++seed) {
             if (as_type<uint>(rows[seed * ROWS + PO + 3u].x) != MAXC) continue;
             ++groups;
@@ -900,28 +919,28 @@ struct Prepare {
             PatchContacts data{*this, kept, a, b, anchor_gap, free_angular};
             uint members;
             if (parallel_compound(n)) {
-                const uint bit = 1u << (seed - first_row);
-                uint mask = bit;
-                uint wave = bit;
-                const uint allowed = load(schedule + graph_word(seed)) & ~claimed;
+                const ulong bit = 1ull << (seed - first_row);
+                ulong mask = bit;
+                ulong wave = bit;
+                const ulong allowed = load_graph_mask(graph_word(seed)) & ~claimed;
                 while (wave) {
-                    const uint q = first_row + ctz(wave);
-                    wave &= wave - 1u;
-                    const uint connected = load(schedule + graph_word(q) + 1u) & allowed & ~mask;
+                    const uint q = first_row + uint(ctz(wave));
+                    wave &= wave - 1ull;
+                    const ulong connected = load_graph_mask(graph_word(q) + 2u) & allowed & ~mask;
                     wave |= connected;
                     mask |= connected;
                 }
                 claimed |= mask;
                 uint tail = seed;
                 data.claim(seed, seed);
-                for (uint rest = mask & ~bit; rest; rest &= rest - 1u) {
-                    const uint m = first_row + ctz(rest);
+                for (ulong rest = mask & ~bit; rest; rest &= rest - 1ull) {
+                    const uint m = first_row + uint(ctz(rest));
                     data.claim(m, seed);
                     data.link(tail, m);
                     tail = m;
                 }
                 data.link(tail, end);
-                members = mask >> (seed - first_row);
+                members = n <= 32u ? uint(mask >> (seed - first_row)) : 0u;
             } else {
                 members = friction_anchor::flood(data, seed, end, r);
             }
@@ -976,9 +995,15 @@ struct Prepare {
             const float3 location = k == 1u ? loc1 : loc0;
             const float3 nn = rows[o].xyz, t1 = rows[o + 1u].xyz, t2 = rows[o + 2u].xyz;
             const float3 fra = location - ca, frb = location - cb;
+#if !ORDERED_CONTACT_COLORS && !FAMILY_STATUS
+            if (load(&schedule[S_META + 6u]) != 0u) {
+                enter_row(i, a, b);
+            }
+#else
             if (rebuilding) {
                 enter_row(i, a, b);
             }
+#endif
             // Tangent rows at the anchor.
             Twist Ma[2], Mb[2];
             const float3 directions[2] = {t1, t2};
@@ -1091,6 +1116,10 @@ struct Prepare {
             rows[o + PO + 2u] = float4(displacement, 0);
             rows[o + PO + 3u].z = as_type<float>(chosen);
         }
+#if !ORDERED_CONTACT_COLORS && !FAMILY_STATUS
+        sides = int2(-2);
+        multiplicity = float2(1.0f);
+#endif
     }
 
     // Cooperative variant of build_patch for large body-pair units (n > large_patch_threshold) on a
@@ -1446,7 +1475,11 @@ struct Prepare {
                         }
                     }
 
+#if !ORDERED_CONTACT_COLORS && !FAMILY_STATUS
+                    if (load(&schedule[S_META + 6u]) != 0u) enter_row(i, a, b);
+#else
                     if (rebuilding) enter_row(i, a, b);
+#endif
                     Twist Ma[2], Mb[2];
                     const float3 directions[2] = {t1, t2};
                     for (uint q = 0; q < 2u; q++) {
@@ -1519,6 +1552,10 @@ struct Prepare {
                         rows[o + PO + 2u] = float4(displacement, 0);
                         rows[o + PO + 3u].z = as_type<float>(chosen);
                     }
+#if !ORDERED_CONTACT_COLORS && !FAMILY_STATUS
+                    sides = int2(-2);
+                    multiplicity = float2(1.0f);
+#endif
                 }
                 threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
             }
@@ -2772,7 +2809,7 @@ struct Prepare {
                 build_patch(unit);
 #endif
             }
-#if !WIDE
+#if !WIDE && (ORDERED_CONTACT_COLORS || FAMILY_STATUS)
             threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             build_large_patches(worker, units, row_total, true);
@@ -3144,6 +3181,26 @@ struct Prepare {
             color_rows(worker, contact_count, units, min(unit_start(units), uint(MAXC)),
                        NATIVE_TORSION_ORDER ? ColorRows::map_only : ColorRows::detection);
         }
+#if !ORDERED_CONTACT_COLORS && !FAMILY_STATUS
+        if (exact_colors < NCOL) {
+            const uint units = load(&schedule[S_META]);
+            const uint row_total = min(unit_start(units), uint(MAXC));
+            if (worker == 0u) {
+                atomic_store_explicit(&shared_count, 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            count_batch_rows(worker, row_total);
+            list_shared_bodies(worker);
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (worker == 0u) {
+                store(&schedule[S_META + 6u], atomic_load_explicit(&shared_count, memory_order_relaxed));
+            }
+        } else if (worker == 0u) {
+            store(&schedule[S_META + 6u], 0u);
+        }
+#endif
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         return share;
@@ -3313,6 +3370,23 @@ struct Prepare {
     // Every `stride`-th row from `first`.
     void build_rows(uint first, uint stride) {
         const uint row_total = min(unit_start(load(&schedule[S_META])), uint(MAXC));
+#if !ORDERED_CONTACT_COLORS && !FAMILY_STATUS
+        if (load(&schedule[S_META + 6u]) != 0u) {
+            for (uint row = first; row < row_total; row += stride) {
+                const uint unit = load(&schedule[S_RUNIT + row]);
+                const uint pair = unit_pair(unit);
+                enter_row(row, int(pair & 0xffffu) - 1, int(pair >> 16) - 1);
+                build_row(row, unit);
+                if (PATCH == 1u) {
+                    cache_previous(row, unit);
+                    cache_connections(row, unit);
+                }
+            }
+            sides = int2(-2);
+            multiplicity = float2(1.0f);
+            return;
+        }
+#endif
         for (uint row = first; row < row_total; row += stride) {
             const uint unit = load(&schedule[S_RUNIT + row]);
             build_row(row, unit);
@@ -3701,7 +3775,9 @@ struct Prepare {
             color_rows(worker, contact_count, units, row_total, ColorRows::ordered);
         }
 #endif
-        rebuild_shared_rows(worker, units, min(unit_start(units), uint(MAXC)));
+        if (ORDERED_CONTACT_COLORS || FAMILY_STATUS || load(&schedule[S_META + 6u]) == 0xffffffffu) {
+            rebuild_shared_rows(worker, units, min(unit_start(units), uint(MAXC)));
+        }
 
         // Dense rows keep fixed slots (contacts in contact order, then loop closures, then mimics),
         // so the dense sweep order repeats from run to run.

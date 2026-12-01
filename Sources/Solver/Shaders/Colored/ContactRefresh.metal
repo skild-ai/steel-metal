@@ -378,6 +378,34 @@ struct Refresh {
         }
     }
     // Rounds until no contact waits, in one threadgroup.
+#if !BIG && !WIDE
+    void color_remaining(uint worker, uint found, uint exact, threadgroup atomic_uint& tg_left) const {
+        while (true) {
+            reset_bids(worker, refresh_threads);
+            if (worker == 0u) {
+                atomic_store_explicit(&tg_left, 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            bid(worker, refresh_threads, found, exact);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint c = worker; c < found; c += refresh_threads) {
+#if COLOR_ORDER == 1
+                if (work[c].z == 0u) { continue; }
+#endif
+                const uint4 w = work[c];
+                if (w.w == uncolored && !take_run<false>(w, c, found, exact)) {
+                    atomic_fetch_add_explicit(&tg_left, 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint left = atomic_load_explicit(&tg_left, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (left == 0u) {
+                break;
+            }
+        }
+    }
+#else
     void color_remaining(uint worker, uint found, uint exact) const {
         while (true) {
             reset_bids(worker, refresh_threads);
@@ -401,6 +429,7 @@ struct Refresh {
             }
         }
     }
+#endif
     // The palette, from the number of bodies carrying each number of touching contacts.
     uint size_palette(uint worker, threadgroup atomic_uint* bodies_carrying, threadgroup uint& palette) const {
         for (uint i = worker; i <= NCOL; i += refresh_threads) {
@@ -604,14 +633,18 @@ kernel void contact_refresh(REFRESH_ARGUMENTS, uint worker [[thread_index_in_thr
     stage.mark_uncolored(worker, refresh_threads, found);
     threadgroup_barrier(mem_flags::mem_device);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-#if COLOR_ORDER == 1 && !BIG && !WIDE
+#if !BIG && !WIDE
     threadgroup atomic_uint local_left;
+#if COLOR_ORDER == 1
     if (found <= refresh_runs_per_thread * refresh_threads) {
         stage.color_local_runs(worker, found, exact, local_left);
         return;
     }
 #endif
+    stage.color_remaining(worker, found, exact, local_left);
+#else
     stage.color_remaining(worker, found, exact);
+#endif
     stage.store_colors(worker, refresh_threads, found);
 #endif
 }
