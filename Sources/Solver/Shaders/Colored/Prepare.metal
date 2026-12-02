@@ -2695,8 +2695,16 @@ struct Prepare {
     }
     bool in_tail(uint row) const {
         if (load(&schedule[S_PCOL + row]) != tail_color) return false;
-        return within_gap(load(&schedule[S_RCON + row]))
-               || (TORS == 1u && row == load(&schedule[S_UTP + load(&schedule[S_RUNIT + row])]));
+        if (within_gap(load(&schedule[S_RCON + row]))) return true;
+        if (TORS != 1u) return false;
+        const uint unit = load(&schedule[S_RUNIT + row]);
+        if (row != load(&schedule[S_UTP + unit])) return false;
+        // Only keep an inactive torsion-anchor row in the tail if another row of its unit is touching.
+        const uint first = unit_start(unit), end = min(first + unit_size(unit), uint(MAXC));
+        for (uint r = first; r < end; ++r) {
+            if (r != row && within_gap(load(&schedule[S_RCON + r]))) return true;
+        }
+        return false;
     }
 
 

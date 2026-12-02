@@ -390,8 +390,8 @@ struct Refresh {
         }
     }
 #else
-    void color_remaining(uint worker, uint found, uint exact) const {
-        for (uint round = 0; round < color_rounds; ++round) {
+    void color_remaining(uint worker, uint found, uint exact, uint rounds_done = 0u) const {
+        for (uint round = rounds_done; round < color_rounds; ++round) {
             reset_bids(worker, refresh_threads);
             if (worker == 0u) {
                 atomic_store_explicit(&waiting[0], 0u, memory_order_relaxed);
@@ -529,7 +529,7 @@ kernel void contact_refresh(REFRESH_ARGUMENTS,
     if (step.part == refresh_palette) {
         stage.size_palette(worker, bodies_carrying, palette);
     } else {
-        stage.color_remaining(worker, uint(candidates[0].x), load(&schedule[S_META + 7u]));
+        stage.color_remaining(worker, uint(candidates[0].x), load(&schedule[S_META + 7u]), step.groups);
     }
 }
 

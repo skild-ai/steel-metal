@@ -1888,7 +1888,7 @@ struct Solve {
             }
             threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (color >= first_batch) {
+            if (color >= first_batch && color != tail) {
                 fold_shared(worker);
             }
         }
@@ -2090,7 +2090,7 @@ struct Solve {
             }
             if (needs_device) threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (color >= first_batch) {
+            if (color >= first_batch && color != tail) {
                 fold_shared(worker);
             }
         }

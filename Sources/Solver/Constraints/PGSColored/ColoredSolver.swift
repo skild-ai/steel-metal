@@ -1144,7 +1144,7 @@ public final class ColoredSolver {
             run(loops, part: Part.bid.rawValue, groups: updateGroups, into: encoder)
             run(loops, part: Part.color.rawValue, groups: updateGroups, into: encoder)
         }
-        run(one, part: Part.finish.rawValue, into: encoder)
+        run(one, (Part.finish.rawValue, UInt32(coloringRounds)), groups: 1, name: "part \(Part.finish.rawValue)", into: encoder)
         run(loops, part: Part.storeColors.rawValue, groups: updateGroups, into: encoder)
     }
 
