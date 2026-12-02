@@ -15,7 +15,7 @@ with sm.Sim(arm, worlds=4) as sim:
 | USDA (`.usda`) | A subset of UsdPhysics in ASCII layers, including rigid bodies, colliders, mass properties and supported physics joints. |
 | Newton scene folder | A directory with `scene.json` and `scene.bin`. For a multi-world folder, `sm.load(path, world=i)` selects one local world with its shared scenery. `Sim(..., worlds=n)` replicates that selection. [Scene format](SceneFormat.md) |
 
-The import report lists conversions and ignored elements. Inspect `model.import_report` when importing a new asset. Strict compilation reports unsupported features. Passing `lenient=True` permits the documented approximations and records them in the report. Imported triangle meshes commonly collide as convex hulls, which can fill concavities. [Collision geometry](Collision.md)
+The import report lists conversions and ignored elements. Inspect `model.import_report` when importing a new asset. Strict compilation reports unsupported features. Passing `lenient=True` permits the documented approximations and records them in the report. Imported triangle meshes commonly collide as convex hulls, which can fill concavities. A scene folder's mesh colliders that collide as hulls are listed in the report in both modes. [Hull-only mesh colliders](SceneFormat.md#hull-only-mesh-colliders) [Collision geometry](Collision.md)
 
 ## Swift
 

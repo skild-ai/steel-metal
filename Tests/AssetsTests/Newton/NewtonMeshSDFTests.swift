@@ -387,4 +387,55 @@ final class NewtonMeshSDFTests: XCTestCase {
         let coloredZ = poseFloats[2]
         XCTAssertEqual(coloredZ, 0.09, accuracy: 0.015, "colored sphere should settle on recessed floor, not convex hull rim")
     }
+
+    /// Two MESH shapes without triangle data (the sphere's box hull stands in for theirs) and one
+    /// CONVEX_MESH shape: one report entry names the two meshes, in strict and lenient mode alike.
+    func testHullOnlyMeshCollidersAreReportedOnceInBothModes() throws {
+        let dir = try makeTroughSceneFolder(duplicateTrough: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let withMesh = try SteelScene.load(from: dir)
+        for lenient in [false, true] {
+            let (_, issues) = try NewtonSceneConversion.description(of: withMesh, lenient: lenient)
+            XCTAssertFalse(issues.contains { $0.feature == .meshHull }, "mesh data must not be reported")
+        }
+
+        let jsonURL = dir.appendingPathComponent("scene.json")
+        var obj = try JSONSerialization.jsonObject(with: Data(contentsOf: jsonURL)) as! [String: Any]
+        var shapes = obj["shapes"] as! [[String: Any]]
+        let boxHull = shapes[1]["hull"]!
+        for i in [0, 2] {
+            shapes[i]["mesh"] = nil
+            shapes[i]["sdf_resolution"] = nil
+            shapes[i]["sdf_padding"] = nil
+            shapes[i]["hull"] = boxHull
+        }
+        var convex = shapes[0]
+        convex["sid"] = 3
+        convex["type"] = SceneGeoType.convexMesh.rawValue
+        convex["xf"] = [4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+        shapes.append(convex)
+        obj["shapes"] = shapes
+        try JSONSerialization.data(withJSONObject: obj).write(to: jsonURL)
+
+        let hullOnly = try SteelScene.load(from: dir)
+        for lenient in [false, true] {
+            let (description, issues) = try NewtonSceneConversion.description(of: hullOnly, lenient: lenient)
+            let reported = issues.filter { $0.feature == .meshHull }
+            XCTAssertEqual(reported.count, 1, "lenient \(lenient): \(issues)")
+            XCTAssertEqual(reported.first?.location, "shapes")
+            XCTAssertEqual(
+                reported.first?.detail,
+                "2 mesh colliders have no triangle data and collide as their convex hulls, "
+                    + "which fills holes and cavities: shapes [0, 2]")
+            for i in [0, 2, 3] {
+                guard case .convexHull = description.shapes[i].geometry else {
+                    return XCTFail("shape \(i) should collide as its hull")
+                }
+            }
+
+            let compiled = try SceneCompiler.compile(hullOnly, options: SceneCompileOptions(lenient: lenient))
+            XCTAssertEqual(compiled.issues.filter { $0.feature == .meshHull }, reported)
+        }
+    }
 }

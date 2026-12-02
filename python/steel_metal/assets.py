@@ -54,7 +54,8 @@ def register_importer(suffix: str, importer: Importer) -> None:
 class ImportReportEntry(NamedTuple):
     """One line of an import report: ``kind`` is "ignored" (read but not
     carried), "converted" (changed by the import) or "approximated" (lenient
-    compilation)."""
+    compilation, plus scene-folder mesh colliders that collide as their convex
+    hulls, which are listed in both modes with attribute "meshHull")."""
 
     kind: str
     element: str

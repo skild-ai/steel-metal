@@ -65,6 +65,10 @@ public enum SceneFeature: String, Sendable, CaseIterable, Equatable {
     /// when explicitly budgeted; lenient: reduced from inside to that many
     /// support points, with the deviation reported.
     case hullSize
+    /// A triangle-mesh collider exported without its triangles, which collides as its convex hull
+    /// (the reference engine collides the concave mesh). Recorded in strict and lenient mode alike:
+    /// the importer cannot tell a deliberately convex piece from a lost concave mesh.
+    case meshHull
     /// A malformed scene (inconsistent arrays); the reader validates most of this already.
     case malformed
 }
