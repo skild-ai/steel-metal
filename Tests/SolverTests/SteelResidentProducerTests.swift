@@ -400,7 +400,7 @@ final class SteelResidentProducerTests: XCTestCase {
     private static func meshPlates() throws -> PhysicsScene {
         let half = F3(0.08, 0.08, 0.02)
         let plate = try tessellatedBox(halfExtents: half, n: 6)
-        var scene = PhysicsScene(name: "run-to-run mesh plates")
+        var scene = PhysicsScene(name: "mesh plates")
         _ = scene.addBody(size: F3(4, 4, 0.2), density: 0, friction: 0.6, position: F3(0, 0, -0.1))
         let places: [F3] = [F3(-0.2, 0, 0.0195), F3(-0.19, 0.005, 0.0585), F3(-0.2, -0.005, 0.0975),
                             F3(0.2, 0, 0.0195), F3(0.21, -0.005, 0.0585), F3(0.2, 0.005, 0.0975)]
@@ -413,13 +413,11 @@ final class SteelResidentProducerTests: XCTestCase {
         return scene
     }
 
-    /// Wide mesh pairs take extra rows from a shared arena in thread-arrival order. Under
-    /// run-to-run determinism the stream places them in pair order, so the solver's row order
-    /// is a function of the state alone.
-    func testRunToRunPlacesWideMeshRowsInPairOrder() throws {
+    /// Wide mesh pairs take extra rows from a shared arena in thread-arrival order. The stream
+    /// places them in pair order, so the solver's row order is a function of the state alone.
+    func testWideMeshRowsArePlacedInPairOrder() throws {
         let setup = try Setup(Self.meshPlates(), worlds: 2)
         let producer = try setup.producer()
-        try producer.setRigidContactRunToRun(true)
         var reference: [UInt32]?
         for _ in 0..<20 {
             let stream = try producer.detectRigidContactsMetal()
@@ -441,12 +439,11 @@ final class SteelResidentProducerTests: XCTestCase {
         }
     }
 
-    /// Two runs of a multi-contact serial scene from the same state, with run-to-run determinism,
-    /// end in bit-identical states.
-    func testRunToRunMeshPlatesReplayBitwise() throws {
+    /// Two runs of a multi-contact serial scene from the same state end in bit-identical states
+    /// with the default options: the serial solve is always deterministic.
+    func testSerialMeshPlatesReplayBitwise() throws {
         let setup = try Setup(Self.meshPlates(), worlds: 2)
-        var options = SteelOptions()
-        options.deterministic = .runToRun
+        let options = SteelOptions()
         func run() throws -> SteelState {
             let producer = try setup.producer()
             let resident = try SteelResidentSolver(

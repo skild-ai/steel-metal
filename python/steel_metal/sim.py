@@ -328,6 +328,7 @@ class Sim:
                 or not isinstance(update_mass_matrix_interval, (int, np.integer))
                 or not 1 <= update_mass_matrix_interval < 2**31):
             raise InvalidArgumentError("update_mass_matrix_interval requires a positive 32-bit integer")
+        # Selects the colored solver's repeatability; the serial solve is always run-to-run deterministic.
         modes = {"not_guaranteed": 0, "run_to_run": 1}
         if deterministic is not None and deterministic not in modes:
             raise InvalidArgumentError("deterministic must be 'not_guaranteed' or 'run_to_run'")
@@ -980,7 +981,8 @@ class Sim:
     # -- observables ------------------------------------------------------
     @property
     def deterministic(self) -> str:
-        """Selected same-GPU repeatability mode, including an inherited scene setting."""
+        """Selected same-GPU repeatability mode of the colored solver, including an inherited scene
+        setting. The serial solve is always run-to-run deterministic, whatever this reports."""
         self._check_open()
         mode = ctypes.c_int32()
         native.check(native.lib.steel_sim_get_determinism(self._handle, ctypes.byref(mode)))

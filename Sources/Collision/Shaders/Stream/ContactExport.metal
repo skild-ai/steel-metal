@@ -55,11 +55,10 @@ kernel void rigid_contact_flag_pairs(device const uint* manifoldOfPair [[buffer(
     flags[pair] = pair < pairCount && manifoldOfPair[pair] != MANIFOLD_NONE ? 1u : 0u;
 }
 
-// Run-to-run order of the extra rows. The narrow phase takes a wide pair's extra rows from a
-// shared arena in whichever order its threads arrive, and the solver pages follow arena order.
-// Under run-to-run determinism each candidate's rows are counted here, rounded to whole pages
-// as the narrow phase reserved them, and an exclusive scan in candidate order gives the export
-// its place in the arena.
+// The order of the extra rows. The narrow phase takes a wide pair's extra rows from a shared
+// arena in whichever order its threads arrive, and the solver pages follow stream order. Each
+// candidate's rows are counted here, rounded to whole pages as the narrow phase reserved them,
+// and an exclusive scan in candidate order gives the export their place in the stream.
 kernel void rigid_contact_flag_extra_rows(device const ContactManifold* manifolds [[buffer(0)]],
                                           device const uint* manifoldOfPair [[buffer(1)]],
                                           device const atomic_uint* counters [[buffer(2)]],
@@ -101,7 +100,6 @@ kernel void rigid_contact_export(device const ContactManifold* manifolds [[buffe
                                  device const ManifoldOverflowRow* overflow [[buffer(20)]],
                                  device uint* pairExtraStarts [[buffer(21)]],
                                  device const uint* orderedExtraStarts [[buffer(22)]],
-                                 constant uint& orderedExtra [[buffer(23)]],
                                  uint candidate [[thread_position_in_grid]]) {
     uint pairCount = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
     if (candidate >= pairCount || manifoldOfPair[candidate] >= MANIFOLD_OVERFLOW)
@@ -116,10 +114,10 @@ kernel void rigid_contact_export(device const ContactManifold* manifolds [[buffe
     if (pair >= contactPairCapacity)
         return;
     pairContactCounts[pair] = count;
-    // The narrow phase's rows (source) and their place in the stream (extra): the same unless
-    // run-to-run order moves them to the candidate-order scan.
+    // The narrow phase's rows (source, in arrival order) and their place in the stream (extra,
+    // from the candidate-order scan, which exists whenever the producer has extra rows).
     const uint source = manifold.colliders.z;
-    const uint extra = orderedExtra != 0u ? orderedExtraStarts[candidate] : source;
+    const uint extra = P.contactOverflowRows > 0u ? orderedExtraStarts[candidate] : source;
     if (P.contactOverflowRows > 0u) pairExtraStarts[pair] = extra;
 
     uint bodyA = manifold.header.x;

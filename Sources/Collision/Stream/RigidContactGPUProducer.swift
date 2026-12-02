@@ -131,9 +131,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     // Narrow phase and export.
     private let counters, dispatchArgs, manifolds, manifoldOfPair: MTLBuffer
     private let manifoldOverflow, pairExtraStarts: MTLBuffer
-    /// Run-to-run order of the extra contact rows: each candidate's rows and their scan, allocated
-    /// when the order is requested (`setRigidContactRunToRun`). Nil keeps the arena order.
-    private var orderedExtraRows: (count: MTLBuffer, start: MTLBuffer, total: MTLBuffer)?
+    /// The extra contact rows' place in the stream: each candidate's rows and their scan in
+    /// candidate order, so the order is a function of the state (nil without extra rows).
+    private let orderedExtraRows: (count: MTLBuffer, start: MTLBuffer, total: MTLBuffer)?
     private let records, materials, pairContactCounts, pairShapes, pairFeatures, pairWorlds, header: MTLBuffer
     private var shapeIdentities, worldOrigins, worldPairDemand, worldFailures: MTLBuffer
 
@@ -327,6 +327,11 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         manifolds = try buffer(contactPairCapacity * collisionManifoldStride(contactSlots: collisionConvexMaxContacts), "manifolds")
         manifoldOverflow = try buffer(overflowRowCapacity * 32, "extra manifold rows")
         pairExtraStarts = try buffer(overflowRowCapacity > 0 ? contactPairCapacity * 4 : 0, "extra contact row starts")
+        orderedExtraRows = overflowRowCapacity > 0
+            ? (try buffer(pairCapacity * 4, "ordered extra row counts"),
+               try buffer(pairCapacity * 4, "ordered extra row starts"),
+               try buffer(4, "ordered extra row total"))
+            : nil
         manifoldOfPair = try buffer(pairCapacity * 4, "manifoldOfPair")
 
         let slots = contactPairCapacity * collisionConvexMaxContacts + overflowRowCapacity
@@ -884,29 +889,6 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         timeStep = dt
     }
 
-    /// Run-to-run determinism: the stream's order is a pure function of the state. The candidates,
-    /// their contacts and the pair order already are; the extra rows of wide (mesh) pairs come
-    /// from a shared arena in thread-arrival order, so this places them in candidate order with
-    /// one more flag pass and scan per detection. Off, they keep the arena order.
-    public func setRigidContactRunToRun(_ enabled: Bool) throws {
-        guard enabled, overflowRowCapacity > 0 else {
-            orderedExtraRows = nil
-            return
-        }
-        guard orderedExtraRows == nil else { return }
-        func buffer(_ length: Int, _ label: String) throws -> MTLBuffer {
-            BufferLedger.record("producer \(label)", bytes: max(length, 16))
-            guard let buffer = device.makeBuffer(length: max(length, 16), options: .storageModeShared) else {
-                throw ProducerError.allocationFailed(label)
-            }
-            buffer.label = label
-            return buffer
-        }
-        orderedExtraRows = (try buffer(pairCapacity * 4, "ordered extra row counts"),
-                            try buffer(pairCapacity * 4, "ordered extra row starts"),
-                            try buffer(4, "ordered extra row total"))
-    }
-
     /// Switch to per-world failure isolation and return the per-world
     /// failure buffer (cleared by every detection, written on the GPU).
     /// `worlds` must equal the configured export worlds.
@@ -1142,11 +1124,11 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             e.setBytes(&candidateCapacity, length: 4, index: 3)
         }
         try scanActivePairs(capacity: pairCapacity)
-        var orderedExtra: UInt32 = 0
         if let ordered = orderedExtraRows {
-            // The pair scan's metadata (the active candidate prefix) serves this scan too; its own
-            // total keeps the pair total for the header.
-            orderedExtra = 1
+            // The narrow phase reserves extra rows in thread-arrival order; their place in the
+            // stream comes from a scan in candidate order instead. The pair scan's metadata (the
+            // active candidate prefix) serves this scan too; its own total keeps the pair total
+            // for the header.
             dispatchIndirect(encoder, "rigid_contact_flag_extra_rows") { e in
                 e.setBuffers([self.manifolds, self.manifoldOfPair, self.counters, ordered.count],
                              offsets: [0, 0, 0, 0], range: 0..<4)
@@ -1177,8 +1159,8 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             e.setBuffer(self.manifoldOfPair, offset: 0, index: 19)
             e.setBuffer(self.manifoldOverflow, offset: 0, index: 20)
             e.setBuffer(self.pairExtraStarts, offset: 0, index: 21)
+            // Read only when the producer has extra rows (then the scan above exists).
             e.setBuffer(self.orderedExtraRows?.start ?? self.pairExtraStarts, offset: 0, index: 22)
-            e.setBytes(&orderedExtra, length: 4, index: 23)
         }
         encoder.endEncoding()
     }
