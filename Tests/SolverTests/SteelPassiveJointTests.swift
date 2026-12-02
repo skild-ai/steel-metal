@@ -233,6 +233,39 @@ final class SteelPassiveJointTests: XCTestCase {
             gpu.download(into: &gpuState)
             XCTAssertEqual(gpuState.qd[0], 0.5, accuracy: 1e-4)
             XCTAssertEqual(gpuState.qd[0], cpuState.qd[0], accuracy: 1e-5)
+
+            // Reused mass factor (massMatrixInterval = 4) keeps dt * c on the diagonal across 4 steps: 0.5^4 = 0.0625.
+            var reused = newton
+            reused.massMatrixInterval = 4
+            var cpuReused = SteelState(model: m)
+            cpuReused.qd[0] = 1
+            let cpuR = SteelCPUSolver(model: m, options: reused)
+            for _ in 0..<4 { try cpuR.stepChecked(&cpuReused, dt: 0.01) }
+            XCTAssertEqual(cpuReused.qd[0], 0.0625, accuracy: 1e-4)
+            let gpuR = try SteelMetalSolver(model: m, options: reused)
+            gpuR.upload(initial)
+            try gpuR.run(steps: 4, dt: 0.01)
+            var gpuReused = initial
+            gpuR.download(into: &gpuReused)
+            XCTAssertEqual(gpuReused.qd[0], 0.0625, accuracy: 1e-4)
+            XCTAssertEqual(gpuReused.qd[0], cpuReused.qd[0], accuracy: 1e-5)
+
+            // Stiff damping (dt * c / M = 5 > 2, unstable under explicit damping): v_new = 1 / 6.
+            var stiffModel = SteelModel(
+                articulations: [
+                    SteelArticulation(
+                        bodies: [SteelBody(mass: 1, inertia: F3(repeating: 1))],
+                        joints: [SteelJoint(type: .prismatic, parent: -1, child: 0, passiveDamping: 500)])
+                ], worlds: 1, gravity: .zero)
+            stiffModel.groundEnabled = false
+            var stiffInit = SteelState(model: stiffModel)
+            stiffInit.qd[0] = 1
+            let gpuStiff = try SteelMetalSolver(model: stiffModel, options: newton)
+            gpuStiff.upload(stiffInit)
+            try gpuStiff.run(steps: 2, dt: 0.01)
+            var stiffOut = stiffInit
+            gpuStiff.download(into: &stiffOut)
+            XCTAssertEqual(stiffOut.qd[0], Float(1.0 / 36.0), accuracy: 1e-4)
         }
     }
 

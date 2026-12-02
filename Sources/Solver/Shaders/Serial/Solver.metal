@@ -943,7 +943,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
 #if STEEL_HAS_PASSIVE_MATERIAL
         if (P.usesPassiveMaterial) {
             for (int d = 0; d < n; d++) {
-                float k = D_PK(dofBase + d), c = D_PC(dofBase + d);
+                float k = D_PK(dofBase + d), c = max(D_PC(dofBase + d), 0.0f);
                 // Newton integrates positive passive damping implicitly (dt*c on the mass diagonal)
                 // and passive springs explicitly (newton-physics/newton#5010).
                 driveK[d] = P.newtonIntegrator != 0 ? dt * c : dt * c + dt * dt * k;

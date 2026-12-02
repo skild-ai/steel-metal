@@ -1084,7 +1084,7 @@ public final class SteelCPUSolver {
         // and passive springs explicitly (newton-physics/newton#5010).
         let explicitSpring = options.integrator == .semiImplicitEuler
         for d in dofBase..<dofEnd {
-            let k = model.passiveStiffness[d], c = model.passiveDamping[d]
+            let k = model.passiveStiffness[d], c = max(model.passiveDamping[d], 0)
             driveK[d] = explicitSpring ? dt * c : dt * c + dt * dt * k
             tau[d] -= (explicitSpring ? c : c + dt * k) * qdWork[d]
         }
