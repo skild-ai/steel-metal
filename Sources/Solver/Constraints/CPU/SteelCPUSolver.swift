@@ -1080,17 +1080,19 @@ public final class SteelCPUSolver {
         // Euler is exact for scalar springs/dampers; the ball spring uses the
         // principal rotation vector with an isotropic positive tangent k*I.
         // This is a linearized implicit update, not a nonlinear equilibrium solve.
-        let explicitMaterial = options.integrator == .semiImplicitEuler
+        // Newton integrates positive passive damping implicitly (dt*c on the mass diagonal)
+        // and passive springs explicitly (newton-physics/newton#5010).
+        let explicitSpring = options.integrator == .semiImplicitEuler
         for d in dofBase..<dofEnd {
             let k = model.passiveStiffness[d], c = model.passiveDamping[d]
-            driveK[d] = explicitMaterial ? 0 : dt * c + dt * dt * k
-            tau[d] -= (explicitMaterial ? c : c + dt * k) * qdWork[d]
+            driveK[d] = explicitSpring ? dt * c : dt * c + dt * dt * k
+            tau[d] -= (explicitSpring ? c : c + dt * k) * qdWork[d]
         }
         for j in jStart..<jEnd {
             let type = SteelJointType(rawValue: model.jointType[j])!
             let ds = Int(model.jointQdStart[j]), de = Int(model.jointQdStart[j + 1])
             let cs = Int(model.jointQStart[j])
-            if type == .ball && !explicitMaterial && model.passiveStiffness[ds] > 0 {
+            if type == .ball && !explicitSpring && model.passiveStiffness[ds] > 0 {
                 var r = SIMD4(state.q[cs], state.q[cs + 1], state.q[cs + 2], state.q[cs + 3])
                 if r.w < 0 { r = -r }
                 let v = F3(r.x, r.y, r.z), n = simd_length(v)

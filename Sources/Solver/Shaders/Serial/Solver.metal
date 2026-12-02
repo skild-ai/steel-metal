@@ -944,7 +944,9 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
         if (P.usesPassiveMaterial) {
             for (int d = 0; d < n; d++) {
                 float k = D_PK(dofBase + d), c = D_PC(dofBase + d);
-                driveK[d] = P.newtonIntegrator != 0 ? 0 : dt * c + dt * dt * k;
+                // Newton integrates positive passive damping implicitly (dt*c on the mass diagonal)
+                // and passive springs explicitly (newton-physics/newton#5010).
+                driveK[d] = P.newtonIntegrator != 0 ? dt * c : dt * c + dt * dt * k;
                 tauLocal[d] -= (P.newtonIntegrator != 0 ? c : c + dt * k) * incomingRate[dofBase + d];
             }
             for (int j = jStart; j < jEnd; j++) {

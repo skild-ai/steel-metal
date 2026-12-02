@@ -199,7 +199,7 @@ final class SteelGeneralJointTests: XCTestCase {
         compare(actual, expected, tolerance: 0.0001)
     }
 
-    func testNewtonPassiveSpringAndDampingAreExplicit() throws {
+    func testNewtonPassiveSpringIsExplicitAndDampingIsImplicit() throws {
         let body = SteelBody(mass: 1, inertia: F3(repeating: 1))
         var joint = SteelJoint(type: .prismatic, parent: -1, child: 0,
             passiveStiffness: 100, passiveDamping: 10)
@@ -211,7 +211,9 @@ final class SteelGeneralJointTests: XCTestCase {
         var initial = SteelState(model: model)
         initial.qd[0] = 1
         let (expected, actual, _) = try runMatched(model, initial: initial, steps: 1, dt: 0.1)
-        XCTAssertEqual(actual.qd[0], 10, accuracy: 0.0001)
+        // Explicit spring (k*(q_ref - q) = 100) + implicit damping (M + dt*c = 2):
+        // v_new = (M*qd + dt*k*(q_ref - q)) / (M + dt*c) = (1 + 10) / 2 = 5.5.
+        XCTAssertEqual(actual.qd[0], 5.5, accuracy: 0.0001)
         compare(actual, expected, tolerance: 0.0001)
     }
 

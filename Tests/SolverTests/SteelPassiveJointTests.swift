@@ -198,6 +198,44 @@ final class SteelPassiveJointTests: XCTestCase {
         for i in result.q.indices { XCTAssertEqual(result.q[i], reference.q[i], accuracy: 0.003) }
     }
 
+    /// Under the Newton preset (semi-implicit Euler), passive joint damping is integrated
+    /// implicitly via `dt * c` on the mass diagonal, matching Newton (`newton-physics/newton#5010`)
+    /// and colored Metal: a 1 kg slider at 1 m/s with c = 100 N*s/m over dt = 0.01 s lands at
+    /// `1 / (1 + 0.01 * 100) = 0.5 m/s` (explicit damping would zero it).
+    func testNewtonPresetIntegratesPassiveDampingImplicitly() throws {
+        var m = SteelModel(
+            articulations: [
+                SteelArticulation(
+                    bodies: [SteelBody(mass: 1, inertia: F3(repeating: 1))],
+                    joints: [
+                        SteelJoint(type: .prismatic, parent: -1, child: 0, passiveDamping: 100)
+                    ])
+            ], worlds: 1, gravity: .zero)
+        m.groundEnabled = false
+        var newton = SteelOptions.newtonSteel
+        newton.iterations = 0
+        newton.velocityIterations = 0
+        newton.massMatrixInterval = 1
+
+        var cpuState = SteelState(model: m)
+        cpuState.qd[0] = 1
+        let cpu = SteelCPUSolver(model: m, options: newton)
+        try cpu.stepChecked(&cpuState, dt: 0.01)
+        XCTAssertEqual(cpuState.qd[0], 0.5, accuracy: 1e-4)
+
+        if MTLCreateSystemDefaultDevice() != nil {
+            var initial = SteelState(model: m)
+            initial.qd[0] = 1
+            let gpu = try SteelMetalSolver(model: m, options: newton)
+            gpu.upload(initial)
+            try gpu.run(steps: 1, dt: 0.01)
+            var gpuState = initial
+            gpu.download(into: &gpuState)
+            XCTAssertEqual(gpuState.qd[0], 0.5, accuracy: 1e-4)
+            XCTAssertEqual(gpuState.qd[0], cpuState.qd[0], accuracy: 1e-5)
+        }
+    }
+
     func testMaterialDynamicsCost() throws {
         guard let path = ProcessInfo.processInfo.environment["STEEL_PASSIVE_COST_OUTPUT"] else {
             throw XCTSkip("opt-in passive rope dynamics cost")
