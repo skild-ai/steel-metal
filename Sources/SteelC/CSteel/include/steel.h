@@ -79,10 +79,8 @@
 extern "C" {
 #endif
 
-/* Version 1: unified C ABI for Steel Metal.
-   Version 2: steel_sim_desc loses `deterministic` and steel_sim_get_determinism is gone; every
-   run repeats bit for bit. */
-#define STEEL_ABI_VERSION 2u
+/* Version 1: unified C ABI for Steel Metal. */
+#define STEEL_ABI_VERSION 1u
 
 typedef int32_t steel_status;
 enum {
