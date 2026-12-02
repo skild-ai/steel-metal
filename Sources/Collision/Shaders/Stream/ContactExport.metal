@@ -55,6 +55,29 @@ kernel void rigid_contact_flag_pairs(device const uint* manifoldOfPair [[buffer(
     flags[pair] = pair < pairCount && manifoldOfPair[pair] != MANIFOLD_NONE ? 1u : 0u;
 }
 
+// Run-to-run order of the extra rows. The narrow phase takes a wide pair's extra rows from a
+// shared arena in whichever order its threads arrive, and the solver pages follow arena order.
+// Under run-to-run determinism each candidate's rows are counted here, rounded to whole pages
+// as the narrow phase reserved them, and an exclusive scan in candidate order gives the export
+// its place in the arena.
+kernel void rigid_contact_flag_extra_rows(device const ContactManifold* manifolds [[buffer(0)]],
+                                          device const uint* manifoldOfPair [[buffer(1)]],
+                                          device const atomic_uint* counters [[buffer(2)]],
+                                          device uint* extraRows [[buffer(3)]],
+                                          constant uint& candidateCapacity [[buffer(4)]],
+                                          uint pair [[thread_position_in_grid]]) {
+    if (pair >= candidateCapacity)
+        return;
+    uint pairCount = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
+    uint rows = 0u;
+    if (pair < pairCount && manifoldOfPair[pair] < MANIFOLD_OVERFLOW) {
+        const uint count = manifolds[manifoldOfPair[pair]].header.z;
+        if (count > MAX_CONTACTS)
+            rows = (count - MAX_CONTACTS + MAX_CONTACTS - 1u) / MAX_CONTACTS * MAX_CONTACTS;
+    }
+    extraRows[pair] = rows;
+}
+
 kernel void rigid_contact_export(device const ContactManifold* manifolds [[buffer(0)]],
                                  device const atomic_uint* counters [[buffer(1)]],
                                  device const float4* posLin [[buffer(2)]],
@@ -77,6 +100,8 @@ kernel void rigid_contact_export(device const ContactManifold* manifolds [[buffe
                                  device const uint* manifoldOfPair [[buffer(19)]],
                                  device const ManifoldOverflowRow* overflow [[buffer(20)]],
                                  device uint* pairExtraStarts [[buffer(21)]],
+                                 device const uint* orderedExtraStarts [[buffer(22)]],
+                                 constant uint& orderedExtra [[buffer(23)]],
                                  uint candidate [[thread_position_in_grid]]) {
     uint pairCount = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
     if (candidate >= pairCount || manifoldOfPair[candidate] >= MANIFOLD_OVERFLOW)
@@ -91,7 +116,10 @@ kernel void rigid_contact_export(device const ContactManifold* manifolds [[buffe
     if (pair >= contactPairCapacity)
         return;
     pairContactCounts[pair] = count;
-    const uint extra = manifold.colliders.z;
+    // The narrow phase's rows (source) and their place in the stream (extra): the same unless
+    // run-to-run order moves them to the candidate-order scan.
+    const uint source = manifold.colliders.z;
+    const uint extra = orderedExtra != 0u ? orderedExtraStarts[candidate] : source;
     if (P.contactOverflowRows > 0u) pairExtraStarts[pair] = extra;
 
     uint bodyA = manifold.header.x;
@@ -126,9 +154,10 @@ kernel void rigid_contact_export(device const ContactManifold* manifolds [[buffe
     for (uint contact = 0u; contact < count; ++contact) {
         const bool inlineRow = contact < MAX_CONTACTS;
         const uint extraRow = extra + contact - MAX_CONTACTS;
+        const uint sourceRow = source + contact - MAX_CONTACTS;
         const uint index = inlineRow ? pair * MAX_CONTACTS + contact : contactPairCapacity * MAX_CONTACTS + extraRow;
-        const float4 anchorA = inlineRow ? manifold.anchorA[contact] : overflow[extraRow].anchorA;
-        const float4 anchorB = inlineRow ? manifold.anchorB[contact] : overflow[extraRow].anchorB;
+        const float4 anchorA = inlineRow ? manifold.anchorA[contact] : overflow[sourceRow].anchorA;
+        const float4 anchorB = inlineRow ? manifold.anchorB[contact] : overflow[sourceRow].anchorB;
         RigidContactRecordGPU record;
         record.metadata = int4(a.x, b.x, world, as_type<int>(anchorA.w));
         pairFeatures[index] = record.metadata.w;

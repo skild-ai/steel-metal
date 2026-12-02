@@ -131,6 +131,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     // Narrow phase and export.
     private let counters, dispatchArgs, manifolds, manifoldOfPair: MTLBuffer
     private let manifoldOverflow, pairExtraStarts: MTLBuffer
+    /// Run-to-run order of the extra contact rows: each candidate's rows and their scan, allocated
+    /// when the order is requested (`setRigidContactRunToRun`). Nil keeps the arena order.
+    private var orderedExtraRows: (count: MTLBuffer, start: MTLBuffer, total: MTLBuffer)?
     private let records, materials, pairContactCounts, pairShapes, pairFeatures, pairWorlds, header: MTLBuffer
     private var shapeIdentities, worldOrigins, worldPairDemand, worldFailures: MTLBuffer
 
@@ -881,6 +884,29 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         timeStep = dt
     }
 
+    /// Run-to-run determinism: the stream's order is a pure function of the state. The candidates,
+    /// their contacts and the pair order already are; the extra rows of wide (mesh) pairs come
+    /// from a shared arena in thread-arrival order, so this places them in candidate order with
+    /// one more flag pass and scan per detection. Off, they keep the arena order.
+    public func setRigidContactRunToRun(_ enabled: Bool) throws {
+        guard enabled, overflowRowCapacity > 0 else {
+            orderedExtraRows = nil
+            return
+        }
+        guard orderedExtraRows == nil else { return }
+        func buffer(_ length: Int, _ label: String) throws -> MTLBuffer {
+            BufferLedger.record("producer \(label)", bytes: max(length, 16))
+            guard let buffer = device.makeBuffer(length: max(length, 16), options: .storageModeShared) else {
+                throw ProducerError.allocationFailed(label)
+            }
+            buffer.label = label
+            return buffer
+        }
+        orderedExtraRows = (try buffer(pairCapacity * 4, "ordered extra row counts"),
+                            try buffer(pairCapacity * 4, "ordered extra row starts"),
+                            try buffer(4, "ordered extra row total"))
+    }
+
     /// Switch to per-world failure isolation and return the per-world
     /// failure buffer (cleared by every detection, written on the GPU).
     /// `worlds` must equal the configured export worlds.
@@ -1116,6 +1142,18 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             e.setBytes(&candidateCapacity, length: 4, index: 3)
         }
         try scanActivePairs(capacity: pairCapacity)
+        var orderedExtra: UInt32 = 0
+        if let ordered = orderedExtraRows {
+            // The pair scan's metadata (the active candidate prefix) serves this scan too; its own
+            // total keeps the pair total for the header.
+            orderedExtra = 1
+            dispatchIndirect(encoder, "rigid_contact_flag_extra_rows") { e in
+                e.setBuffers([self.manifolds, self.manifoldOfPair, self.counters, ordered.count],
+                             offsets: [0, 0, 0, 0], range: 0..<4)
+                e.setBytes(&candidateCapacity, length: 4, index: 4)
+            }
+            encodeActivePairScan(encoder, input: ordered.count, output: ordered.start, total: ordered.total)
+        }
         var extraCapacity = UInt32(overflowRowCapacity)
         dispatch(encoder, "rigid_contact_export_header", 1) { e in
             e.setBuffers([self.counters, self.header, self.scanTotal], offsets: [0, 0, 0], range: 0..<3)
@@ -1139,6 +1177,8 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             e.setBuffer(self.manifoldOfPair, offset: 0, index: 19)
             e.setBuffer(self.manifoldOverflow, offset: 0, index: 20)
             e.setBuffer(self.pairExtraStarts, offset: 0, index: 21)
+            e.setBuffer(self.orderedExtraRows?.start ?? self.pairExtraStarts, offset: 0, index: 22)
+            e.setBytes(&orderedExtra, length: 4, index: 23)
         }
         encoder.endEncoding()
     }
@@ -1206,19 +1246,25 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     /// Scan only the current device-counted candidate prefix. Stale tails are
     /// never read. The middle kernel always runs so an empty prefix clears total.
     private func encodeActivePairScan(_ encoder: MTLComputeCommandEncoder) {
+        encodeActivePairScan(encoder, input: pairScanCount, output: pairScanStart, total: scanTotal)
+    }
+
+    private func encodeActivePairScan(
+        _ encoder: MTLComputeCommandEncoder, input: MTLBuffer, output: MTLBuffer, total: MTLBuffer
+    ) {
         let threads = MTLSize(width: Self.scanThreadgroup, height: 1, depth: 1)
         encoder.setComputePipelineState(library.pipeline("scan_blocks"))
-        encoder.setBuffers([pairScanCount, pairScanStart, scanBlockSums], offsets: [0, 0, 0], range: 0..<3)
+        encoder.setBuffers([input, output, scanBlockSums], offsets: [0, 0, 0], range: 0..<3)
         encoder.setBuffer(scanMetadata, offset: 0, index: 3)
         encoder.dispatchThreadgroups(
             indirectBuffer: scanMetadata, indirectBufferOffset: 8, threadsPerThreadgroup: threads)
         encoder.setComputePipelineState(library.pipeline("scan_block_sums"))
         encoder.setBuffer(scanBlockSums, offset: 0, index: 0)
         encoder.setBuffer(scanMetadata, offset: 4, index: 1)
-        encoder.setBuffer(scanTotal, offset: 0, index: 2)
+        encoder.setBuffer(total, offset: 0, index: 2)
         encoder.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: threads)
         encoder.setComputePipelineState(library.pipeline("scan_add_offsets"))
-        encoder.setBuffers([pairScanStart, scanBlockSums], offsets: [0, 0], range: 0..<2)
+        encoder.setBuffers([output, scanBlockSums], offsets: [0, 0], range: 0..<2)
         encoder.setBuffer(scanMetadata, offset: 0, index: 2)
         encoder.dispatchThreadgroups(
             indirectBuffer: scanMetadata, indirectBufferOffset: 20, threadsPerThreadgroup: threads)

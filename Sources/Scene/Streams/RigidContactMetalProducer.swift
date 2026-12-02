@@ -58,11 +58,16 @@ public protocol RigidContactMetalProducer: AnyObject {
     /// Why the last completed query's batch header carries a failure, as the producer's own
     /// error (which names the colliders or the capacity); nil when it carries none.
     func rigidContactFailure() -> Error?
+    /// Run-to-run determinism: with it on, the stream (its pairs, their contacts and every row's
+    /// place) must be a pure function of the state. A producer whose order already is, or that
+    /// cannot honour it, ignores it (the default).
+    func setRigidContactRunToRun(_ enabled: Bool) throws
 }
 
 extension RigidContactMetalProducer {
     public func setRigidContactTimeStep(_ dt: Float) {}
     public func rigidContactFailure() -> Error? { nil }
     public func rigidContactWorldFailures(worlds: Int) throws -> MTLBuffer? { nil }
+    public func setRigidContactRunToRun(_ enabled: Bool) throws {}
 }
 #endif

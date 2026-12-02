@@ -244,6 +244,9 @@ public final class SteelResidentSolver {
             try predictive.setRigidPredictionGap(cap)
         }
         self.producer = producer
+        // The serial solve sweeps rows in stream order, so run-to-run determinism needs the
+        // producer's order to be a pure function of the state too.
+        try producer?.setRigidContactRunToRun(options.deterministic == .runToRun)
         self.device = device
         self.failurePolicy = failurePolicy
         solver = try SteelMetalSolver(

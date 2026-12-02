@@ -361,6 +361,117 @@ final class SteelResidentProducerTests: XCTestCase {
         try resident.synchronize()
         XCTAssertEqual(resident.failedWorlds, [1])
     }
+
+    /// A closed box surface with every face split into `n` x `n` quads, so a face resting on
+    /// another surface touches it with many triangles and its pair needs extra contact rows.
+    private static func tessellatedBox(halfExtents h: F3, n: Int) throws -> MeshSDF {
+        var index: [SIMD3<Int>: Int] = [:], vertices: [F3] = [], triangles: [(Int, Int, Int)] = []
+        func vertex(_ p: SIMD3<Int>) -> Int {
+            if let i = index[p] { return i }
+            index[p] = vertices.count
+            vertices.append(F3(Float(p.x), Float(p.y), Float(p.z)) / Float(n) * 2 * h - h)
+            return vertices.count - 1
+        }
+        for axis in 0..<3 {
+            let u = (axis + 1) % 3, v = (axis + 2) % 3
+            for side in [0, n] {
+                for i in 0..<n {
+                    for j in 0..<n {
+                        func corner(_ di: Int, _ dj: Int) -> Int {
+                            var p = SIMD3<Int>(repeating: 0)
+                            p[axis] = side
+                            p[u] = i + di
+                            p[v] = j + dj
+                            return vertex(p)
+                        }
+                        let (a, b, c, d) = (corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1))
+                        // Counterclockwise in (u, v) faces +axis; the low face is reversed.
+                        if side == n { triangles += [(a, b, c), (a, c, d)] } else { triangles += [(a, c, b), (a, d, c)] }
+                    }
+                }
+            }
+        }
+        return try MeshSDF(mesh: SurfaceMesh(vertices: vertices, normals: [], triangles: triangles),
+                           resolution: 32, padding: 0.01)
+    }
+
+    /// Two stacks of three mesh plates on a static slab: every plate pair is a wide mesh pair, and
+    /// the pairs of a stack share bodies, so their row order changes the solve.
+    private static func meshPlates() throws -> PhysicsScene {
+        let half = F3(0.08, 0.08, 0.02)
+        let plate = try tessellatedBox(halfExtents: half, n: 6)
+        var scene = PhysicsScene(name: "run-to-run mesh plates")
+        _ = scene.addBody(size: F3(4, 4, 0.2), density: 0, friction: 0.6, position: F3(0, 0, -0.1))
+        let places: [F3] = [F3(-0.2, 0, 0.0195), F3(-0.19, 0.005, 0.0585), F3(-0.2, -0.005, 0.0975),
+                            F3(0.2, 0, 0.0195), F3(0.21, -0.005, 0.0585), F3(0.2, 0.005, 0.0975)]
+        for (i, position) in places.enumerated() {
+            let body = scene.addBody(
+                size: 2 * half, density: 400, friction: 0.6, position: position,
+                rotation: Quat(angle: 0.05 * Float(i), axis: F3(0, 0, 1)), collisionEnabled: false)
+            scene.colliders.append(SceneCollider(body: body, meshSDF: plate, friction: 0.6))
+        }
+        return scene
+    }
+
+    /// Wide mesh pairs take extra rows from a shared arena in thread-arrival order. Under
+    /// run-to-run determinism the stream places them in pair order, so the solver's row order
+    /// is a function of the state alone.
+    func testRunToRunPlacesWideMeshRowsInPairOrder() throws {
+        let setup = try Setup(Self.meshPlates(), worlds: 2)
+        let producer = try setup.producer()
+        try producer.setRigidContactRunToRun(true)
+        var reference: [UInt32]?
+        for _ in 0..<20 {
+            let stream = try producer.detectRigidContactsMetal()
+            let overflow = try XCTUnwrap(stream.overflow, "the plates must need extra contact rows")
+            let counts = stream.pairContactCounts.contents().assumingMemoryBound(to: UInt32.self)
+            let starts = overflow.pairOffsets.contents().assumingMemoryBound(to: UInt32.self)
+            var next: UInt32 = 0, wide = 0, layout: [UInt32] = []
+            for pair in 0..<stream.pairCount where counts[pair] > 8 {
+                XCTAssertEqual(starts[pair], next, "pair \(pair) extra rows out of pair order")
+                next += (counts[pair] - 1) / 8 * 8
+                wide += 1
+                layout += [UInt32(pair), counts[pair], starts[pair]]
+            }
+            XCTAssertGreaterThanOrEqual(wide, 8, "every world needs several wide pairs")
+            let rows = stream.pairCapacity * 8 + Int(next)
+            let records = stream.records.contents().assumingMemoryBound(to: UInt32.self)
+            layout += Array(UnsafeBufferPointer(start: records, count: rows * MemoryLayout<RigidContactRecord>.stride / 4))
+            if let reference { XCTAssertEqual(layout, reference) } else { reference = layout }
+        }
+    }
+
+    /// Two runs of a multi-contact serial scene from the same state, with run-to-run determinism,
+    /// end in bit-identical states.
+    func testRunToRunMeshPlatesReplayBitwise() throws {
+        let setup = try Setup(Self.meshPlates(), worlds: 2)
+        var options = SteelOptions()
+        options.deterministic = .runToRun
+        func run() throws -> SteelState {
+            let producer = try setup.producer()
+            let resident = try SteelResidentSolver(
+                model: setup.compiled.model, initialState: setup.compiled.initialState, producer: producer,
+                bodyTargets: setup.bodyTargets, worldOrigins: [.zero, .zero], options: options,
+                capacity: SteelCapacity(maxRowsPerWorld: 2048, maxContactPairsPerWorld: 128))
+            var controls = setup.compiled.initialState
+            // A push keeps the plates sliding on each other and on the slab.
+            for dof in stride(from: 0, to: controls.appliedTau.count, by: 6) { controls.appliedTau[dof] = 4 }
+            try resident.uploadControls(controls)
+            try resident.run(steps: 120, dt: Self.dt)
+            let final = try state(resident, setup.compiled)
+            // Every plate slid and stayed supported by the slab or the plate below it.
+            for plate in 0..<12 {
+                XCTAssertGreaterThan(final.q[7 * plate + 2], 0.015, "plate \(plate) must stay supported")
+                XCTAssertLessThan(final.q[7 * plate + 2], 0.105, "plate \(plate) must stay supported")
+                XCTAssertGreaterThan(final.qd[6 * plate], 0.1, "plate \(plate) must slide")
+            }
+            return final
+        }
+        let first = try run(), second = try run()
+        XCTAssertTrue(first.q.allSatisfy(\.isFinite))
+        XCTAssertEqual(first.q.map(\.bitPattern), second.q.map(\.bitPattern))
+        XCTAssertEqual(first.qd.map(\.bitPattern), second.qd.map(\.bitPattern))
+    }
 }
 
 extension SteelResidentProducerTests {
