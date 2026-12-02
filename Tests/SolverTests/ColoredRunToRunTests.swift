@@ -308,19 +308,33 @@ final class ColoredRunToRunTests: XCTestCase {
     /// The tail has none: the tray stands where a lookup of the tail's color as a batch would read
     /// its counts, which would make the box respond as if split and leave it falling.
     func testTailRowsSeeTheRowsBeforeThem() throws {
+        try checkTailRowsSeeTheRowsBeforeThem(spheres: 0)
+    }
+
+    /// The same landing in a scene of thousands of bodies (a bed of spheres resting on the ground far
+    /// away, and no tray), whose coloring the host sequences over many threadgroups. Without
+    /// batches the wide solve's dispatches take the tail too, and must keep it to one thread.
+    func testWideTailRowsSeeTheRowsBeforeThem() throws {
+        try checkTailRowsSeeTheRowsBeforeThem(spheres: ColoredScenePacker.Capacity.wideSolveBodies)
+    }
+
+    private func checkTailRowsSeeTheRowsBeforeThem(spheres: Int) throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         func scene(trayIndex: Int) throws -> ColoredPackedScene {
             let thrown = SteelBody(mass: 1, inertia: F3(repeating: 0.0067), shape: .box(F3(repeating: 0.1)), friction: 0)
             let tray = SteelBody(mass: 6, inertia: F3(0.6, 0.6, 1.1), shape: .box(F3(0.5, 0.5, 0.03)), friction: 0.7)
             let box = SteelBody(mass: 0.4, inertia: F3(repeating: 0.0012), shape: .box(F3(repeating: 0.05)), friction: 0.6)
+            let ball = SteelBody(mass: 1, inertia: F3(repeating: 0.00144), shape: .sphere(radius: 0.06), friction: 0.5)
             func free(_ body: SteelBody, _ position: F3) -> SteelArticulation {
                 SteelArticulation(bodies: [body], joints: [
                     SteelJoint(type: .free, parent: -1, child: 0, parentAnchor: Transform(position: position, rotation: identity),
                                armature: 0)])
             }
-            var loaded = (0..<16).map { k in free(box, F3(3 + Float(k % 4) * 0.21 - 0.315, Float(k / 4) * 0.21 - 0.315, 0.111)) }
-            loaded.insert(free(tray, F3(3, 0, 0.03)), at: trayIndex - 1)
-            var model = SteelModel(articulations: [free(thrown, F3(0, 0, 0.16))] + loaded, worlds: 1, gravity: F3(0, 0, -9.81))
+            var loaded = spheres > 0 ? [] : (0..<16).map { k in free(box, F3(3 + Float(k % 4) * 0.21 - 0.315, Float(k / 4) * 0.21 - 0.315, 0.111)) }
+            if spheres == 0 { loaded.insert(free(tray, F3(3, 0, 0.03)), at: trayIndex - 1) }
+            let bed = (0..<spheres).map { k in free(ball, F3(6 + Float(k % 60) * 0.13, Float(k / 60) * 0.13, 0.0605)) }
+            var model = SteelModel(articulations: [free(thrown, F3(0, 0, 0.16))] + loaded + bed, worlds: 1,
+                                   gravity: F3(0, 0, -9.81))
             model.groundEnabled = true
             model.groundFriction = 0
             var state = SteelState(model: model)
@@ -329,8 +343,16 @@ final class ColoredRunToRunTests: XCTestCase {
             options.iterations = 1
             options.velocityIterations = 0
             options.contactWarmStart = false
-            return try ColoredScenePacker.pack(ColoredSceneInput(name: "thrown box", model: model, state: state,
-                                                                 options: options, frameDuration: 1.0 / 30, substeps: 8))
+            var input = try ColoredSceneInput(name: "thrown box", model: model, state: state,
+                                              options: options, frameDuration: 1.0 / 30, substeps: 8)
+            if spheres > 0 {
+                input.options.maxPairs = 65536
+                input.options.maxContacts = 16384
+                input.options.maxBodyPairs = 16384
+            }
+            let packed = try ColoredScenePacker.pack(input)
+            XCTAssertEqual(packed.constants["WIDE"] ?? 0, spheres > 0 ? 1 : 0)
+            return packed
         }
         // With fewer than eight exact colors, a lookup of the tail's color (63) as a batch for
         // body 0 reads the counts of body 7, the tray.
@@ -341,7 +363,9 @@ final class ColoredRunToRunTests: XCTestCase {
             let colors = solver.propagationContactColors(), tail = solver.tailColor()
             if tail < colors.count { tailRows = max(tailRows, colors[tail].count) }
         }
-        XCTAssertLessThan(solver.contactBodies().exactColors, 8, "the tray's surplus must go to the batches")
+        if spheres == 0 {
+            XCTAssertLessThan(solver.contactBodies().exactColors, 8, "the tray's surplus must go to the batches")
+        }
         let twist = try solver.bodyTwists(world: 0)[0]
         XCTAssertGreaterThan(tailRows, 1, "the landing must reach the tail")
         XCTAssertLessThan(twist.linear.z, 0.2, "the box must not leave the ground")
