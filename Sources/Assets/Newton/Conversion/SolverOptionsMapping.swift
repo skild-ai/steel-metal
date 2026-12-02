@@ -97,7 +97,6 @@ enum SteelDefaults {
         "sleep_skip_constraints": .bool(true),
         "articulated_contact_response": .string("immediate"),
         "propagation_same_articulation_rows": .bool(false),
-        "propagation_color_order": .string("contact"),
         "friction_combine": .string("average"),
         "restitution_combine": .string("average"),
         "free_rigid_torsional_friction": .null,
@@ -202,7 +201,8 @@ extension SceneCompiler {
         o.restitutionVelocityThreshold = Float(number("restitution_velocity_threshold") ?? 0.5)
         o.contactSpeculativeScale = Float(number("contact_speculative_scale") ?? 1)  // Steel 1.5
         o.velocityLimitActivationFraction = Float(number("velocity_limit_activation_fraction") ?? 0)  // Steel 0.9
-        // `deterministic` is accepted and ignored: every run repeats bit for bit.
+        // `deterministic` is accepted and ignored: every run repeats bit for bit. So is
+        // `propagation_color_order`: every colored scene colors its contacts the same way.
         if let interval = scene.solver.integer("update_mass_matrix_interval"), interval >= 1 {
             o.massMatrixInterval = interval
         } else if raw["update_mass_matrix_interval"] != nil {
@@ -265,8 +265,6 @@ extension SceneCompiler {
             try reject("enable_sleeping", "sleeping with propagation requires the colored solver")
             o.sleepEnabled = false
         }
-        // This setting is used only if a caller runs the scene with the colored engine.
-        o.propagationColorOrder = colored || raw["propagation_color_order"].map({ !$0.isNull }) == true ? .contact : .native
         o.nesterovMomentum = bool("nesterov_momentum") ?? false
         if o.nesterovMomentum && !colored && response != "immediate" {
             try reject("nesterov_momentum", "requires immediate response")
@@ -373,7 +371,8 @@ extension SceneCompiler {
             "fuse_joint_velocity_limits", "joint_limit_activation_gap", "contact_gap_gate",
             "iterations", "velocity_iterations", "contact_regularization", "baumgarte", "cfm",
             "relaxation", "restitution_velocity_threshold", "contact_speculative_scale",
-            "velocity_limit_activation_fraction", "deterministic", "update_mass_matrix_interval", "enable_sleeping",
+            "velocity_limit_activation_fraction", "deterministic", "propagation_color_order",
+            "update_mass_matrix_interval", "enable_sleeping",
             "sleep_linear_threshold", "sleep_angular_threshold", "sleep_quiet_time", "solve_mode",
             "articulated_contact_response", "contact_response", "drive_mode", "enable_joint_limits",
             "enable_joint_velocity_limits", "enable_restitution", "friction_mode", "friction_anchor_beta",

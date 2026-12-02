@@ -91,7 +91,6 @@ extension ColoredSceneInput.Options {
     public init(_ solver: SteelOptions, stepDuration: Double) {
         self.init()
         usesNewtonIntegration = solver.integrator == .semiImplicitEuler
-        propagationColorOrder = solver.propagationColorOrder
         momentum = solver.nesterovMomentum
         observables = solver.observables
         massMatrixInterval = solver.massMatrixInterval

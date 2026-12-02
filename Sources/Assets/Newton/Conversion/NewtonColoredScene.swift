@@ -246,12 +246,8 @@ extension ColoredSceneInput.Options {
         guard response == "propagation" || (response == "immediate" && !coloredMode) else {
             throw ColoredSceneError.unsupported("solver.articulated_contact_response = " + response + " for " + solveMode)
         }
-        try requireDefault("propagation_color_order", .string("contact"))
-        if value("propagation_color_order") != nil || coloredMode {
-            // An authored Newton colored solve defaults to contact order. A caller
-            // choosing the native colored engine for a serial scene keeps its ordering.
-            propagationColorOrder = .contact
-        }
+        // `propagation_color_order` is accepted and ignored: every colored scene colors its
+        // contacts the same way.
         try requireDefault("enable_bilateral_preelimination", .bool(false))
         try requireDefault("bilateral_preelimination_include_mimics", .bool(true))
         try requireDefault("propagation_same_articulation_rows", .bool(false))

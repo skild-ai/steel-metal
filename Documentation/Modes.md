@@ -31,7 +31,7 @@ solver.download(into: &state)
 print(state.q[2])
 ```
 
-Both solve modes repeat bit for bit: the same inputs on the same GPU and build give the same results on every run, with no setting to choose. Every order the solve depends on (contacts, colors, rows within a color, warm-start winners, dense rows) is a function of the state, not of thread timing. This holds while the broad-phase pairs and detected contacts fit their capacities: a colored step that overflows them stops, or with constraint family budgets reports the loss, and which pairs or contacts were dropped then depends on timing. A scene file's `deterministic` key is accepted and ignored.
+Both solve modes repeat bit for bit: the same inputs on the same GPU and build give the same results on every run, with no setting to choose. Every order the solve depends on (contacts, colors, rows within a color, warm-start winners, dense rows) is a function of the state, not of thread timing. This holds while the broad-phase pairs and detected contacts fit their capacities: a colored step that overflows them stops, or with constraint family budgets reports the loss, and which pairs or contacts were dropped then depends on timing. A scene file's `deterministic` key is accepted and ignored, as is `propagation_color_order`: every colored scene colors its contacts the same way.
 
 Use `SteelCPUSolver` to inspect a serial solve on the CPU. For colored execution, construct a `ColoredSceneInput` from a model or scene, pack it with `ColoredScenePacker` and step a `ColoredSolver`. The viewer and benchmark accept `--mode colored`. [Colored solver](../Sources/Solver/Constraints/PGSColored)
 

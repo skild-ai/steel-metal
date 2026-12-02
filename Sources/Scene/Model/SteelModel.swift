@@ -620,21 +620,10 @@ public enum SteelImpactModel: String, Sendable, CaseIterable, Hashable {
     case steelBias
 }
 
-/// Formerly the priority used to assign conflicting contact blocks to propagation colors.
-/// Deprecated: it has no effect. Every colored scene colors the contacts within their gaps first
-/// fit in contact order (Solver ContactRefresh.metal). Kept for source compatibility until it is
-/// removed.
-public enum SteelPropagationColorOrder: Int32, Sendable, CaseIterable {
-    case native = -1
-    case contact = 0
-}
-
 public struct SteelOptions: Sendable {
     /// Compile the support-perturbation kernels for a dedicated serial contact probe batch.
     public var contactProbeKernels = false
     public var constraintFamilies: SteelConstraintFamilyLimits?
-    /// Deprecated: has no effect (SteelPropagationColorOrder).
-    public var propagationColorOrder: SteelPropagationColorOrder = .native
     /// Reuse the response of limited motor rows for the end-of-iteration speed clamp.
     public var fuseJointVelocityLimits = false
     public var iterations: Int = 12
@@ -840,7 +829,6 @@ public struct SteelOptions: Sendable {
         options.velocityLimitActivationFraction = 0
         options.patchWrenchContacts = false
         options.maxDepenetrationVelocity = 1.0e6
-        options.propagationColorOrder = .contact
         options.contactWarmStart = false
         options.frictionModel = .newtonFixedNormal
         return options

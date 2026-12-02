@@ -371,7 +371,6 @@ final class ColoredContactDetectionTests: XCTestCase {
             input.gravity = .zero
             input.substeps = 1
             input.options.contactReductionPolicy = .allWitnesses
-            input.options.propagationColorOrder = .contact
             input.options.maxPairs = cutoff
             input.options.maxContacts = cutoff + 1
             input.bodies = Array(repeating: body(at: SIMD3(0, 0, 0.099)), count: 2)

@@ -92,21 +92,23 @@ final class ColoredSolverTests: XCTestCase {
 
     /// A colored scene folder may still carry `deterministic` (every run repeats now): either value
     /// is accepted and changes nothing in the packed scene.
-    func testColoredSceneAcceptsAndIgnoresDeterministic() throws {
+    func testColoredSceneAcceptsAndIgnoresRetiredSettings() throws {
         let source = ColoredFixtures.scene("kinematic")
         let reference = try ColoredScenePacker.pack(ColoredSceneInput(newtonScene: SteelScene.load(from: source)))
-        for value in [0, 1] {
-            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("deterministic-\(value)-\(UUID())")
+        let settings: [(String, Any)] = [("deterministic", 0), ("deterministic", 1),
+                                         ("propagation_color_order", "contact"), ("propagation_color_order", "rotating")]
+        for (key, value) in settings {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("retired-\(key)-\(UUID())")
             try FileManager.default.copyItem(at: source, to: folder)
             defer { try? FileManager.default.removeItem(at: folder) }
             let file = folder.appendingPathComponent("scene.json")
             var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
             var solver = json["solver"] as? [String: Any] ?? [:]
-            solver["deterministic"] = value
+            solver[key] = value
             json["solver"] = solver
             try JSONSerialization.data(withJSONObject: json).write(to: file)
             let packed = try ColoredScenePacker.pack(ColoredSceneInput(newtonScene: SteelScene.load(from: folder)))
-            XCTAssertEqual(packed.constants, reference.constants, "deterministic = \(value)")
+            XCTAssertEqual(packed.constants, reference.constants, "\(key) = \(value)")
         }
     }
 

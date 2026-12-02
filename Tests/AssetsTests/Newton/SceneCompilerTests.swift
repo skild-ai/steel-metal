@@ -571,20 +571,6 @@ final class SceneCompilerTests: XCTestCase {
         }
     }
 
-    func testImplicitColorOrderFollowsTheAuthoredSolveMode() throws {
-        let cases: [(JSON, SteelPropagationColorOrder)] = [
-            ([:], .native), (["solve_mode": "serial"], .native), (["solve_mode": "colored"], .contact),
-            (["contact_response": "propagation_colored"], .contact), (["propagation_color_order": "contact"], .contact),
-        ]
-        for (settings, expected) in cases {
-            let source = try scene("box_drop") { $0["solver"] = settings }
-            let direct = try ColoredSceneInput(newtonScene: source)
-            XCTAssertEqual(direct.options.propagationColorOrder, expected)
-            let description = try NewtonSceneConversion.description(of: source, acceptsColoredSolveMode: true).description
-            XCTAssertEqual(try SceneCompiler.coloredInput(description).options.propagationColorOrder, expected)
-        }
-    }
-
     func testContactMatchingAndReductionRejectIneffectiveSettingsOnBothImporters() throws {
         // Geometric contact matching is not provided: its defaults load, other values do not.
         let defaults: JSON = ["contact_matching": "disabled", "contact_matching_body_frame": false,
@@ -729,7 +715,6 @@ final class SceneCompilerTests: XCTestCase {
         try rejects("friction_mode", "invalid_cone")
         // Options Steel does not provide accept only Newton's default.
         for (key, value) in [("row_schedule", "phased" as Any), ("row_schedule", "contact_then_internal"),
-                             ("propagation_color_order", "longest_first"), ("propagation_color_order", "rotating"),
                              ("sleep_skip_constraints", false), ("velocity_drive_mode", "active"),
                              ("enable_bilateral_preelimination", true), ("bilateral_preelimination_include_mimics", false),
                              ("propagation_same_articulation_rows", true)] {
@@ -739,17 +724,15 @@ final class SceneCompilerTests: XCTestCase {
                 XCTAssertTrue(String(describing: error).contains(key), "\(error)")
             }
         }
-        let defaults = try compile("box_drop") { json in
+        _ = try compile("box_drop") { json in
             Self.edit(&json, "solver") {
                 $0["row_schedule"] = "interleaved"
-                $0["propagation_color_order"] = "contact"
                 $0["sleep_skip_constraints"] = true
                 $0["velocity_drive_mode"] = "freeze"
                 $0["enable_bilateral_preelimination"] = false
                 $0["propagation_same_articulation_rows"] = false
             }
         }
-        XCTAssertEqual(defaults.options.propagationColorOrder, .contact)
         try rejects("contact_gap_gate", -0.1)
         try rejects("joint_limit_activation_gap", -0.1)
         try rejects("contact_warmstart_decay", -0.5)

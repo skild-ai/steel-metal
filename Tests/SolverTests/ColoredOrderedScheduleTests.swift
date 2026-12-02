@@ -7,8 +7,8 @@ import XCTest
 import simd
 @testable import Solver
 
-/// The parts of a substep's prepare that depend on a contact's place in an order: the constraint
-/// family budgets (which contacts and joint rows are admitted) and the ordered coloring.
+/// The parts of a step that depend on a contact's place in an order: the constraint family
+/// budgets (which contacts and joint rows are admitted) and the coloring.
 final class ColoredOrderedScheduleTests: XCTestCase {
     private let dt = 1.0 / 120
 
@@ -94,7 +94,7 @@ final class ColoredOrderedScheduleTests: XCTestCase {
 
     /// The coloring colors in parallel rounds: no exact color may hold two contacts on
     /// one moving body, and the poses repeat bit for bit from run to run.
-    func testOrderedColorsShareNoBodyAndRepeatRunToRun() throws {
+    func testColorsShareNoBodyAndRepeatRunToRun() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         do {
             let input = try pile { _ in }
