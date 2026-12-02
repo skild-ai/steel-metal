@@ -163,7 +163,10 @@ final class SteelDeviceContactPreparation {
             }
         }
         responds = try zeros(model.bodyCount * 4)
-        let responseValues = model.bodyHasResponseDof.map { $0 ? UInt32(1) : 0 }
+        // Bit 0: the body responds. Bit 1: contacts touching it sweep with the articulated rows.
+        let responseValues = model.bodyHasResponseDof.enumerated().map { body, responds -> UInt32 in
+            (responds ? 1 : 0) | (model.contactSweepsWithArticulation(body: body) ? 2 : 0)
+        }
         let responseBuffer = responds
         responseValues.withUnsafeBytes { bytes in
             if let source = bytes.baseAddress {
@@ -197,6 +200,8 @@ final class SteelDeviceContactPreparation {
             extraRows >= 0, extraRows < Int(Int32.max), extraRows.isMultiple(of: 8),
             extra == nil || (stride == 8 && extraRows > 0),
             storage.pairCapacity <= (Int(Int32.max) - extraRows) / stride,
+            // The serial owner tags free-body sources with bit 30 while it sorts them.
+            (storage.pairCapacity * stride + extraRows) / 8 < 1 << 30,
             Int(parameters.shapes) <= Int(Int32.max) / (maxContacts / 8)
         else {
             throw SteelMetalRunError.invalidContactBuffers(

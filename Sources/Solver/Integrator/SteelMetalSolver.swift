@@ -1937,6 +1937,9 @@ public final class SteelMetalSolver {
             }
             index = end
         }
+        runs = steelArticulatedContactsFirst(
+            runs, world: { Int($0.key.world) },
+            articulated: { model.contactSweepsWithArticulation(Int($0.bodyA), Int($0.bodyB)) })
 
         let dummy = RigidContactRecord(
             shapeA: -1, shapeB: -1, worldIndex: 0,
@@ -2205,6 +2208,10 @@ public final class SteelMetalSolver {
             }
             runs = ordered
         }
+        // The serial sweep order, which the resident device preparation ranks the same way.
+        runs = steelArticulatedContactsFirst(
+            runs, world: { Int($0.key.world) },
+            articulated: { model.contactSweepsWithArticulation(Int($0.bodyA), Int($0.bodyB)) })
 
         if blocks > 1 || extra != nil {
             let bytes = max(1, rowCapacity / Self.slotsPerPair) * MemoryLayout<UInt32>.stride

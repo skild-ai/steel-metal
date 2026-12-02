@@ -339,8 +339,10 @@ public final class SteelCPUSolver {
     public internal(set) var constraintOverflow: [Bool] = []
     /// Global DOF → owning articulation (block responses need it).
     let articulationOfDof: [Int]
-    /// Deterministic collision pair list (ground pairs then body-body pairs
-    /// in (a < b) order — identical to the Metal pair enumeration) and the
+    /// Deterministic collision pair list (per world, the articulated pairs
+    /// first, then the free-body pairs; each group ground pairs, static
+    /// pairs, then body-body pairs in (a < b) order — identical to the
+    /// Metal pair enumeration) and the
     /// per-(pair, slot, rowInContact) warm-start impulse store.
     let pairBodyA: [Int32]
     let pairBodyB: [Int32]

@@ -74,6 +74,21 @@ extension SteelModel {
         return articulationRootIsFree[art] != 0 && articulationJointStart[art + 1] - articulationJointStart[art] == 1
     }
 
+    /// Whether contacts touching `body` belong to the articulated (dense) rows, which the serial
+    /// sweep visits before the free-body contacts: the body is a link of an articulation that has
+    /// DOFs and is not a single free rigid body. Links without DOFs of their own (a fixed base,
+    /// a kinematic link) count with their articulation; static geometry, zero-DOF articulations
+    /// and free rigid bodies do not.
+    package func contactSweepsWithArticulation(body: Int) -> Bool {
+        guard body >= 0 else { return false }
+        return articulationDofCount[Int(jointArticulation[body])] > 0 && !usesFreeRigidContactRoute(body: body)
+    }
+
+    /// Whether a contact between `bodyA` and `bodyB` (negative: static) is swept with the articulated rows.
+    package func contactSweepsWithArticulation(_ bodyA: Int, _ bodyB: Int) -> Bool {
+        contactSweepsWithArticulation(body: bodyA) || contactSweepsWithArticulation(body: bodyB)
+    }
+
     /// Reasons this model cannot use the propagation response, or nil.
     /// Newton rejects loop-closing joints with propagation as well.
     package func propagationUnsupportedReason() -> String? {

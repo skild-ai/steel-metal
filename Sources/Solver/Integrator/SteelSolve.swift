@@ -411,7 +411,8 @@ extension SteelCPUSolver {
             }
             index = end
         }
-        return runs
+        return steelArticulatedContactsFirst(
+            runs, world: \.world, articulated: { model.contactSweepsWithArticulation($0.bodyA, $0.bodyB) })
     }
 
     func contactPoints(from stream: RigidContactStream) throws -> [ContactPoint] {

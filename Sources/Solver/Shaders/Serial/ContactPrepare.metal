@@ -164,6 +164,22 @@ inline void contact_assign_feature_slots(uint n, const device int* features, dev
     }
 }
 
+// Per-body flags of the `responds` buffer: the body responds to contact impulses; contacts
+// touching it are swept with the articulated rows (SteelModel.contactSweepsWithArticulation).
+constant constexpr uint PREP_RESPONDS = 1u, PREP_ARTICULATED = 2u;
+// Tag of a free-body pair's source while the serial owner sorts, placing it after every
+// articulated pair; the host keeps source indices below it.
+constant constexpr int PREP_FREE_TAG = 1 << 30;
+
+// The serial sweep visits a world's articulated pairs before its free-body pairs, each group in
+// producer order, as the reference solver sweeps its dense rows before its free-body rows.
+inline bool prep_articulated(constant PrepareParams& p, uint w, int2 key, const device int* bodyMap,
+                             const device uint* responds) {
+    int a = key.x >= 0 ? bodyMap[key.x] : -1, b = key.y >= 0 ? bodyMap[key.y] : -1;
+    return (a >= 0 && (responds[w * p.bodiesPerWorld + uint(a)] & PREP_ARTICULATED))
+        || (b >= 0 && (responds[w * p.bodiesPerWorld + uint(b)] & PREP_ARTICULATED));
+}
+
 kernel void contact_world_clear(device atomic_uint* counts [[buffer(0)]],
                                 const device uint* header [[buffer(1)]],
                                 device uint* dispatchArgs [[buffer(2)]],
@@ -224,8 +240,8 @@ kernel void contact_world_scatter(constant PrepareParams& p [[buffer(0)]],
                 atomic_fetch_or_explicit(errors, 8u, memory_order_relaxed);
                 return;
             }
-    if (!((a >= 0 && responds[uint(w) * p.bodiesPerWorld + uint(a)])
-          || (b >= 0 && responds[uint(w) * p.bodiesPerWorld + uint(b)])))
+    if (!((a >= 0 && (responds[uint(w) * p.bodiesPerWorld + uint(a)] & PREP_RESPONDS))
+          || (b >= 0 && (responds[uint(w) * p.bodiesPerWorld + uint(b)] & PREP_RESPONDS))))
         return;
     uint slot = atomic_fetch_add_explicit(counts + w, 1u, memory_order_relaxed);
     if (slot >= p.capacity) {
@@ -309,8 +325,12 @@ kernel void contact_world_validate(constant PrepareParams& p [[buffer(0)]],
         for (uint k = 0; k < 8; ++k)
             slots[(base + i) * 8 + k] = int(k);
     }
-    // Restore producer order independent of atomic scatter order. Heapsort
-    // bounds large single-world preparation by O(n log n), without a size path.
+    // Restore producer order independent of atomic scatter order, articulated pairs first.
+    // Heapsort bounds large single-world preparation by O(n log n), without a size path.
+    // Scattered sources passed contact_world_scatter, so their shapes are in range.
+    for (uint i = 0; i < count; ++i)
+        if (!prep_articulated(p, w, shapes[sources[base + i]], bodyMap, responds))
+            sources[base + i] |= PREP_FREE_TAG;
     for (uint start = count / 2; start > 0; --start)
         contact_sift(sources + base, start - 1, count);
     for (uint end = count; end > 1; --end) {
@@ -319,6 +339,8 @@ kernel void contact_world_validate(constant PrepareParams& p [[buffer(0)]],
         sources[base + end - 1] = v;
         contact_sift(sources + base, 0, end - 1);
     }
+    for (uint i = 0; i < count; ++i)
+        sources[base + i] &= ~PREP_FREE_TAG;
     bool valid = counts[w] <= p.capacity;
     for (uint i = 0; i < count; ++i) {
         uint src = uint(sources[base + i]);
@@ -408,7 +430,7 @@ kernel void contact_world_prepare(constant PrepareParams& p [[buffer(0)]],
     // Claim every surviving identity before assigning any new pair.
     for (uint i = 0; i < count; ++i) {
         int a = bodyA[base + i], b = bodyB[base + i];
-        if (!((a >= 0 && responds[a]) || (b >= 0 && responds[b]))) {
+        if (!((a >= 0 && (responds[a] & PREP_RESPONDS)) || (b >= 0 && (responds[b] & PREP_RESPONDS)))) {
             identity[base + i] = -1;
             continue;
         }
@@ -430,7 +452,7 @@ kernel void contact_world_prepare(constant PrepareParams& p [[buffer(0)]],
     uint nextFree = 0;
     for (uint i = 0; i < count; ++i) {
         int a = bodyA[base + i], b = bodyB[base + i];
-        if (!((a >= 0 && responds[a]) || (b >= 0 && responds[b]))) {
+        if (!((a >= 0 && (responds[a] & PREP_RESPONDS)) || (b >= 0 && (responds[b] & PREP_RESPONDS)))) {
             sources[base + i] = -1;
             continue;
         }
@@ -607,7 +629,8 @@ inline bool prep_accepts(constant PrepareParams& p,
                 atomic_fetch_or_explicit(errors, 8u, memory_order_relaxed);
                 return false;
             }
-    return (a >= 0 && responds[w * p.bodiesPerWorld + uint(a)]) || (b >= 0 && responds[w * p.bodiesPerWorld + uint(b)]);
+    return (a >= 0 && (responds[w * p.bodiesPerWorld + uint(a)] & PREP_RESPONDS))
+        || (b >= 0 && (responds[w * p.bodiesPerWorld + uint(b)] & PREP_RESPONDS));
 }
 
 kernel void contact_pairs_rank(constant PrepareParams& p [[buffer(0)]],
@@ -628,18 +651,26 @@ kernel void contact_pairs_rank(constant PrepareParams& p [[buffer(0)]],
     uint n = min(header[0], p.sourceCapacity);
     uint chunk = (n + PREP_THREADS - 1) / PREP_THREADS;
     uint begin = min(tid * chunk, n), end = min(begin + chunk, n);
-    uint mine = 0;
+    // Two stable scans: the articulated pairs take the first places, the free-body pairs follow.
+    uint mineArticulated = 0, mineFree = 0;
     for (uint s = begin; s < end; ++s)
-        mine += prep_accepts(p, s, w, contactCounts, worlds, shapes, bodyMap, responds, features, errors) ? 1u : 0u;
-    uint total;
-    uint offset = prep_exclusive_scan(mine, tid, partial, offsets, total);
+        if (prep_accepts(p, s, w, contactCounts, worlds, shapes, bodyMap, responds, features, errors)) {
+            if (prep_articulated(p, w, shapes[s], bodyMap, responds))
+                ++mineArticulated;
+            else
+                ++mineFree;
+        }
+    uint articulated, freeCount;
+    uint offsetArticulated = prep_exclusive_scan(mineArticulated, tid, partial, offsets, articulated);
+    uint offsetFree = prep_exclusive_scan(mineFree, tid, partial, offsets, freeCount) + articulated;
+    uint total = articulated + freeCount;
     uint base = w * p.capacity;
     for (uint s = begin; s < end; ++s) {
         if (!prep_accepts(p, s, w, contactCounts, worlds, shapes, bodyMap, responds, features, errors))
             continue;
+        uint offset = prep_articulated(p, w, shapes[s], bodyMap, responds) ? offsetArticulated++ : offsetFree++;
         if (offset < p.capacity)
             sources[base + offset] = int(s);
-        ++offset;
     }
     if (tid == 0) {
         counts[w] = total;

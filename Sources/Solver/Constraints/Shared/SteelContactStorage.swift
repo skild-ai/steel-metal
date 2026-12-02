@@ -15,7 +15,8 @@ public enum SteelContactStorage: Sendable {
     case externalOnly
 }
 
-/// Shared deterministic pair enumeration prevents CPU/Metal fixture drift.
+/// Shared deterministic pair enumeration prevents CPU/Metal fixture drift. Each world's pairs
+/// follow the serial sweep order (`steelArticulatedContactsFirst`).
 /// Bucket bodies once: scanning all replicas separately for each world made
 /// even one-body environment construction quadratic in environment count.
 func steelInternalPairs(
@@ -63,7 +64,34 @@ func steelInternalPairs(
                 b.append(Int32(bodies[j]))
             }
         }
+        let first = Int(starts[world])
+        let pairs = steelArticulatedContactsFirst(
+            Array(zip(a[first...], b[first...])), world: { _ in world },
+            articulated: { model.contactSweepsWithArticulation(Int($0.0), Int($0.1)) })
+        a.replaceSubrange(first..., with: pairs.map(\.0))
+        b.replaceSubrange(first..., with: pairs.map(\.1))
     }
     starts[model.worldCount] = Int32(a.count)
     return (a, b, starts)
+}
+
+/// The serial sweep's contact order: within each world, the contacts touching an articulation with
+/// DOFs (`SteelModel.contactSweepsWithArticulation`) come first and the free-body contacts after,
+/// each group in producer order, as the reference solver sweeps its dense rows before its
+/// free-body rows. `items` is grouped by world already; the partition is stable and O(n).
+func steelArticulatedContactsFirst<T>(_ items: [T], world: (T) -> Int, articulated: (T) -> Bool) -> [T] {
+    var ordered: [T] = []
+    ordered.reserveCapacity(items.count)
+    var start = 0
+    while start < items.count {
+        var end = start + 1
+        let w = world(items[start])
+        while end < items.count && world(items[end]) == w { end += 1 }
+        let segment = items[start..<end]
+        let flags = segment.map(articulated)
+        for (item, flag) in zip(segment, flags) where flag { ordered.append(item) }
+        for (item, flag) in zip(segment, flags) where !flag { ordered.append(item) }
+        start = end
+    }
+    return ordered
 }
