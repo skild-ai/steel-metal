@@ -744,7 +744,9 @@ struct MeshPairQuery {
             if (length_squared(center - clamp(center, lower, upper)) > cull * cull || midpoint > cull) return 0u;
         }
         // Endpoint ownership: an interior winner, an edge that owns no corner, or an owned corner.
-        if (!(endpoint == 0u || owned == 0u || (owned & endpoint) != 0u)) return 0u;
+        // An endpoint winner belongs to the edge that owns that corner; an edge owning no corner
+        // emits only interior winners.
+        if (endpoint != 0u && (owned & endpoint) == 0u) return 0u;
         if (!(gap <= reach)) return 0u;
         distance_on(targetSide, local, direction);
         edge_finish(side, local, gap, direction, pa[0], pb[0], pn[0]);

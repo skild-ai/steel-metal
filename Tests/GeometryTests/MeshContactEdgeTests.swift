@@ -87,4 +87,14 @@ final class MeshContactEdgeTests: XCTestCase {
         let sample = try XCTUnwrap(field.sample(probe))
         XCTAssertEqual(sample.distance, 0, accuracy: 0.05 * field.voxelSize)
     }
+
+    /// A flat mesh with no margin has a flat grid axis: no cells to divide, so cooking refuses it.
+    func testFlatMeshWithoutMarginThrows() {
+        let square = SurfaceMesh(vertices: [F3(0, 0, 0), F3(0.02, 0, 0), F3(0.02, 0.02, 0), F3(0, 0.02, 0)], normals: [],
+                                 triangles: [(0, 1, 2), (0, 2, 3)])
+        XCTAssertThrowsError(try MeshSDF(mesh: square, maxResolution: 32, margin: 0)) { error in
+            guard case MeshSDF.CookingError.invalidSettings = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertNoThrow(try MeshSDF(mesh: square, maxResolution: 32, margin: 0.002))
+    }
 }

@@ -133,8 +133,13 @@ public final class MeshSDF: Sendable, Equatable {
             guard target.isFinite, target > 0 else { throw CookingError.invalidSettings }
             let d = SIMD3<Int>(Int((extent.x / target).rounded(.up)) + 1, Int((extent.y / target).rounded(.up)) + 1,
                                Int((extent.z / target).rounded(.up)) + 1)
+            // A flat axis with no margin has no extent to divide into cells.
+            guard d.x >= 2, d.y >= 2, d.z >= 2 else { throw CookingError.invalidSettings }
             dims = d
             let cells = extent / SIMD3<Double>(Double(d.x - 1), Double(d.y - 1), Double(d.z - 1))
+            guard cells.x.isFinite, cells.y.isFinite, cells.z.isFinite, cells.min() > 0 else {
+                throw CookingError.invalidSettings
+            }
             cell = F3(cells)
             origin = F3(lower - SIMD3<Double>(center))
         }
