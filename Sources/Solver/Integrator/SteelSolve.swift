@@ -3274,16 +3274,37 @@ extension SteelCPUSolver {
                     return i + 1
                 }
 
-                func clampDrivenSpeeds() {
-                    guard options.fuseJointVelocityLimits, options.velocityLimitActivationFraction.isFinite,
-                          !speedLimitedArticulations.isEmpty else { return }
-                    for i in 0..<r.limitEnd where r.type[i] == .drive {
-                        let limit = r.depenetration[i]
-                        guard limit > 0, limit.isFinite else { continue }
-                        let speed = jv(i)
-                        if abs(speed) <= limit { continue }
-                        let diagonal = coupling(test: i, response: i) + options.cfm
-                        if diagonal > 0 { applyRow(i, delta: (min(max(speed, -limit), limit) - speed) / diagonal) }
+                func solveSpeedBox() {
+                    guard options.velocityLimitActivationFraction.isFinite, !speedLimitedArticulations.isEmpty else {
+                        return
+                    }
+                    var block = SteelSpeedLimitBlock()
+                    for _ in 0..<64 {
+                        var changed = false
+                        for i in 0..<m {
+                            let limit: Float, correction: Float, diagonal: Float
+                            if r.type[i] == .velocityLimit {
+                                limit = rhsArr[i]
+                                diagonal = r.diag[i]
+                                correction = max(-limit - jv(i), 0)
+                            } else if options.fuseJointVelocityLimits && r.type[i] == .drive {
+                                limit = r.depenetration[i]
+                                guard limit > 0, limit.isFinite else { continue }
+                                let speed = jv(i)
+                                correction = min(max(speed, -limit), limit) - speed
+                                diagonal = coupling(test: i, response: i) + options.cfm
+                            } else {
+                                continue
+                            }
+                            guard abs(correction) > 1e-5 * max(1, limit), diagonal > 0 else { continue }
+                            block.project(row: i, correction: correction, diagonal: diagonal, cross: coupling) {
+                                row, impulse in
+                                if r.type[row] == .velocityLimit { r.lambda[row] += impulse }
+                                applyRow(row, delta: impulse)
+                            }
+                            changed = true
+                        }
+                        if !changed { break }
                     }
                 }
                 if propagationWorld {
@@ -3328,7 +3349,7 @@ extension SteelCPUSolver {
                             applyRow(row, delta: r.lambda[row] - startLambda[row])
                         }
                         for row in 0..<m where r.type[row] == .velocityLimit { _ = solveRow(row) }
-                        clampDrivenSpeeds()
+                        solveSpeedBox()
                     }
                 } else {
                     let accelerate = options.nesterovMomentum && articulatedContactResponse == .immediate
@@ -3373,7 +3394,7 @@ extension SteelCPUSolver {
                         }
                         closureBlockSweep()
                         for _ in 0..<closureIterationsPerIteration { closureBlockSweep() }
-                        clampDrivenSpeeds()
+                        solveSpeedBox()
                     }
                 }
             }  // vOut.withUnsafeMutableBufferPointer

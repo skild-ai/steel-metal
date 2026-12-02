@@ -7726,23 +7726,98 @@ kernel void steel_solve_plan(constant Params& P [[buffer(0)]],
 #undef STEEL_UNIT_OUT
 }
 
-#if STEEL_DRIVE_VELOCITY_LIMITS
-// Clamp the driven coordinate through its exact response without changing motor impulse.
-template <int Lanes, typename Velocity, typename RM, typename RJ, typename RY, typename RI>
-inline void steel_clamp_driven_speeds(int m, uint w, int dofBase, uint lane,
-                                      constant Params& P, RM meta, RJ J, RY Y, RI type, Velocity v) {
-    if (!P.fuseVelocityLimits || !P.clampsDrivenVelocities) return;
-    for (int i = 0; i < m; ++i) {
-        const uint row = w * MAX_ROWS + i;
-        if (type[row] != ROW_DRIVE) continue;
-        float limit = as_type<float>(meta[row * 8 + 5]);
-        float diagonal = as_type<float>(meta[row * 8 + 6]);
-        if (!(limit > 0 && isfinite(limit) && diagonal > 0)) continue;
-        float speed = steel_row_dot<Lanes>(int(row), meta, J, dofBase, lane, v);
-        if (abs(speed) > limit) {
-            steel_row_add<Lanes>(int(row), (clamp(speed, -limit, limit) - speed) / diagonal, meta, Y, dofBase, lane, v);
-            if (Lanes > 1) simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+#if STEEL_PRESCALE_JOINT_VELOCITIES
+// Off-diagonal response between two speed rows, J_a M^-1 J_b^T.
+template <int Lanes, typename RM, typename RJ, typename RY>
+inline float steel_speed_cross(int a, int b, RM meta, RJ J, RY Y, uint lane) {
+    if (meta[8 * a] != meta[8 * b])
+        return 0.0f;
+    float partial = 0;
+#if STEEL_FACTOR_ROWS
+    for (int i = int(lane); i < meta[8 * a + 7]; i += Lanes) {
+        float2 x = steel_entry(J, a, i);
+        for (int j = 0; j < meta[8 * b + 7]; ++j) {
+            float2 y = steel_entry(Y, b, j);
+            if (as_type<uint>(x.y) == as_type<uint>(y.y))
+                partial += x.x * y.x;
         }
+    }
+#else
+    for (int i = int(lane); i < meta[8 * a + 1]; i += Lanes)
+        partial += J[a * ROW_STRIDE + i] * Y[b * ROW_STRIDE + i];
+#endif
+    return steel_lane_sum<Lanes>(partial);
+}
+
+// Treat the admitted joint speed bounds as a block. Each impulse uses the
+// articulated response and may undo a bound visited earlier in the pass.
+template <int Lanes,
+          typename Velocity,
+          typename RM,
+          typename RJ,
+          typename RY,
+          typename RI,
+          typename RF,
+          typename Lambdas>
+inline void steel_solve_speed_box(int m,
+                                  uint w,
+                                  int dofBase,
+                                  uint lane,
+                                  constant Params& P,
+                                  RM meta,
+                                  RJ J,
+                                  RY Y,
+                                  RI type,
+                                  RF diag,
+                                  RF rhs,
+                                  Lambdas lambda,
+                                  Velocity v) {
+    if (!P.prescalesJointVelocities || isinf(P.velLimitActivationFraction))
+        return;
+    SteelSpeedLimitBlock block;
+    for (int pass = 0; pass < 64; ++pass) {
+        bool changed = false;
+        for (int i = 0; i < m; ++i) {
+            const int row = int(w) * MAX_ROWS + i;
+            float correction, diagonal, limit;
+            if (type[row] == ROW_VELOCITY_LIMIT) {
+                limit = rhs[row];
+                diagonal = diag[row];
+                correction = max(-limit - steel_row_dot<Lanes>(row, meta, J, dofBase, lane, v), 0.0f);
+            }
+#if STEEL_DRIVE_VELOCITY_LIMITS
+            else if (P.fuseVelocityLimits && type[row] == ROW_DRIVE) {
+                limit = as_type<float>(meta[row * 8 + 5]);
+                if (!(limit > 0 && isfinite(limit)))
+                    continue;
+                diagonal = as_type<float>(meta[row * 8 + 6]);
+                const float speed = steel_row_dot<Lanes>(row, meta, J, dofBase, lane, v);
+                correction = clamp(speed, -limit, limit) - speed;
+            }
+#endif
+            else
+                continue;
+            if (abs(correction) <= 1e-5f * max(1.0f, limit) || !(diagonal > 0))
+                continue;
+            SteelSpeedStep step;
+            for (int k = 0; k < block.count; ++k)
+                step.column[k] = steel_speed_cross<Lanes>(block.rows[k], row, meta, J, Y, lane);
+            block.project(row, correction, diagonal, step);
+            for (int k = 0; k <= step.count; ++k) {
+                const int r = k == step.count ? row : step.rows[k];
+                const float impulse = k == step.count ? step.impulse : step.delta[k];
+                if (impulse == 0)
+                    continue;
+                if (type[r] == ROW_VELOCITY_LIMIT && lane == 0)
+                    lambda[r] += impulse;
+                steel_row_add<Lanes>(r, impulse, meta, Y, dofBase, lane, v);
+                if (Lanes > 1)
+                    simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            }
+            changed = true;
+        }
+        if (!changed)
+            break;
     }
 }
 #endif
@@ -7914,8 +7989,9 @@ inline void steel_gs_iterations(int m,
                 }
             }
         }
-#if STEEL_DRIVE_VELOCITY_LIMITS
-            steel_clamp_driven_speeds<Lanes>(m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowType, v);
+#if STEEL_PRESCALE_JOINT_VELOCITIES
+        steel_solve_speed_box<Lanes>(m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowType, rowDiag, rowRhs,
+                                     rowLambda, v);
 #endif
     }
 }

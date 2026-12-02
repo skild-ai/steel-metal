@@ -451,8 +451,9 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
                                 rowType, rowParent, rowMu, rowLambda, patchSupport, rowStaticMu, patchAnchors, v,
                                 record);
         }
-#if STEEL_DRIVE_VELOCITY_LIMITS
-        steel_clamp_driven_speeds<32>(m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowType, v);
+#if STEEL_PRESCALE_JOINT_VELOCITIES
+        steel_solve_speed_box<32>(m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowType, rowDiag, rowRhs, rowLambda,
+                                  v);
 #endif
         threadgroup_barrier(mem_flags::mem_device);
     }

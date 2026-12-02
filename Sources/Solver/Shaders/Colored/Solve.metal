@@ -1698,19 +1698,35 @@ struct Solve {
             for (uint i = 0; i < listed; i++) {
                 const uint d = uint(art[A_RL + info.z + i]);
                 const uint link = uint(links.dof_limit(d).w);
-                changed = solve_dof_rows(a, link, d - links.link_dof(link), d, false, true) || changed;
+                changed = solve_dof_rows(a, link, d - links.link_dof(link), d) || changed;
             }
         }
         if (velocity_limits && VLIM_ON == 1u && art[A_AVL + a] > 0.5f) {
-            for (uint k = 0; k < info.y; k++) {
-                const uint link = info.x + k;
-                const uint type = links.link_type(link);
-                if (type != JT_REVOLUTE && type != JT_PRISMATIC && type != JT_D6) {
-                    continue;
+            SteelSpeedLimitBlock block;
+            for (uint pass = 0; pass < 64; ++pass) {
+                bool adjusted = false;
+                for (uint d = info.z; d < info.z + info.w; ++d) {
+                    const float limit = links.dof_passive(d).z;
+                    if (!links.dof_is_scalar(d) || limit < 0 || art[A_VLG + d] <= 0.5f)
+                        continue;
+                    const float speed = joint_rate[d];
+                    const float correction = clamp(speed, -limit, limit) - speed;
+                    const float diagonal = art[A_HINV + d] + (links.dof_is_fused(d) ? 0.0f : F_CFM);
+                    if (abs(correction) <= 1e-5f * max(1.0f, limit) || !(diagonal > 0))
+                        continue;
+                    SteelSpeedStep step;
+                    for (int k = 0; k < block.count; ++k)
+                        step.column[k] = joint_response[d * NDA + block.rows[k] - info.z];
+                    block.project(d, correction, diagonal, step);
+                    for (int k = 0; k < step.count; ++k)
+                        if (step.delta[k] != 0)
+                            apply_dof_impulse(a, step.rows[k], step.delta[k]);
+                    apply_dof_impulse(a, d, step.impulse);
+                    adjusted = true;
                 }
-                for (uint r = 0; r < links.link_dof_count(link); r++) {
-                    changed = solve_dof_rows(a, link, r, links.link_dof(link) + r, true, false) || changed;
-                }
+                if (!adjusted)
+                    break;
+                changed = true;
             }
         }
         if (changed) {
@@ -1719,7 +1735,7 @@ struct Solve {
     }
 
     // Returns whether any row changed the joint rates.
-    bool solve_dof_rows(uint a, uint link, uint r, uint d, bool velocity_limits, bool joint_rows) {
+    bool solve_dof_rows(uint a, uint link, uint r, uint d) {
         bool changed = false;
         device float* art = links.art;
         const float dt = params.dt;
@@ -1728,11 +1744,11 @@ struct Solve {
         // Newton loads the effective mass of non-drive rows. Force drives use the raw response.
         const float diagonal = inverse_inertia + F_CFM;
         const float4 passive = links.dof_passive(d), drive = links.dof_drive(d);
-        const bool driven = joint_rows
+        const bool driven =
 #if FAMILY_STATUS
-            && (load(counters + family_dofs + d) & family_drive)
+            (load(counters + family_dofs + d) & family_drive) &&
 #endif
-            && links.dof_drives_as_row(d) && (drive.y > 0 || drive.z > 0);
+            links.dof_drives_as_row(d) && (drive.y > 0 || drive.z > 0);
         // Drives as rows: Steel's drive row, cold-started each step, with no relaxation.
         if (driven && !(velocity_pass && params.active_velocity_drives == 0u)) {
             const float q = art[A_Q + links.link_coordinate(link) + r];
@@ -1754,7 +1770,7 @@ struct Solve {
         if (JFL == 1u) {
             friction += art[A_JFL + d];
         }
-        if (joint_rows && friction > 0 && diagonal > 0
+        if (friction > 0 && diagonal > 0
 #if FAMILY_STATUS
             && (load(counters + family_dofs + d) & family_friction)
 #endif
@@ -1767,7 +1783,7 @@ struct Solve {
                 changed = true;
             }
         }
-        if (joint_rows && art[A_LG + d] > 0.5f && diagonal > 0) {
+        if (art[A_LG + d] > 0.5f && diagonal > 0) {
             const float q = art[A_Q + links.link_coordinate(link) + r];
             for (uint side = 0; side < 2u; side++) {
 #if FAMILY_STATUS
@@ -1788,16 +1804,6 @@ struct Solve {
                 }
                 art[A_LIM + 2u * d + side] = impulse;
                 apply_dof_impulse(a, d, sign * (impulse - old));
-                changed = true;
-            }
-        }
-        // Velocity limit: a stateless push back onto |rate| <= limit, with no bias. A driven dof
-        // with the fused clamp gets the same push without dedicated rows.
-        if (velocity_limits && passive.z >= 0 && art[A_VLG + d] > 0.5f) {
-            const float over = joint_rate[d] - clamp(joint_rate[d], -passive.z, passive.z);
-            const float response = links.dof_is_fused(d) ? inverse_inertia : diagonal;
-            if (over != 0 && response > 0) {
-                apply_dof_impulse(a, d, -over / response);
                 changed = true;
             }
         }

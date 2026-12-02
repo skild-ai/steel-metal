@@ -12,6 +12,24 @@ import pytest
 import steel_metal as sm
 
 
+@pytest.mark.parametrize("fused", [False, True])
+def test_colored_coupled_speed_limits(fused):
+    model = sm.Model(gravity=(0, 0, 0)).add_articulation([
+        sm.Link(joint="prismatic", parent=i - 1, axis=(1, 0, 0), mass=mass,
+                stiffness=1 if i < 2 else 0, effort_limit=1 if i < 2 else np.inf,
+                velocity_limit=1 if i < 2 else np.inf)
+        for i, mass in enumerate([1, 25, 1])
+    ])
+    dt = 1 / 60
+    expected = np.array([[1, 1, 2], [-23/26, -1, -3/26]], np.float32)
+    impulse = np.array([[106, 104, 4], [-50, -52, -2]], np.float32)
+    with sm.Sim(model, 2, solve_mode="colored", contact_response="propagation", preset="newton",
+                nesterov=False, sleeping=False, dt=dt, iterations=32, fuse_joint_velocity_limits=fused) as sim:
+        sim.step(joint_torque=impulse / dt, target_pos=expected * dt)
+        np.testing.assert_allclose(sim.joint_qd.numpy(), expected, atol=2e-4)
+        np.testing.assert_allclose(sim.joint_q.numpy(), expected * dt, atol=1e-5)
+
+
 @pytest.mark.parametrize("mode", ["serial", "colored"])
 def test_contact_supports_the_tip_of_a_160_joint_chain(mode):
     depth, dt, gravity = 160, .005, 9.81

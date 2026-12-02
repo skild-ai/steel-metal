@@ -232,7 +232,9 @@ public struct ColoredShaders {
             headers += ["Shared/SleepPolicy", "Shared/ContactReduction", "Shared/SupportPolygon"]
         }
         if stage.sourceFiles.contains("ReductionRuns.metal") { headers.append("Shared/ContactReduction") }
-        if stage.sourceFiles.contains("Solve.metal") { headers += ["Shared/ContactCone", "Shared/GyroscopicVelocity"] }
+        if stage.sourceFiles.contains("Solve.metal") {
+            headers += ["Shared/ContactCone", "Shared/GyroscopicVelocity", "Shared/SpeedLimitBlock"]
+        }
         if stage.sourceFiles.contains("FreeMotion.metal") { headers.append("Shared/GyroscopicVelocity") }
         var files = ["Common.metal"]
         if stage.sourceFiles.contains("Prepare.metal") || stage.sourceFiles.contains("ReductionRuns.metal") {
