@@ -19,8 +19,12 @@ public struct SteelScene: Sendable {
     /// Every distinct collision hull, in order of first use by `document.shapes`. Shapes that share a
     /// hull in the file (the same hull reference) share an entry here.
     public let hulls: [SceneConvexHull]
-    /// For each shape, its index into `hulls`; nil for planes.
+    /// For each shape, its index into `hulls`; nil for planes or mesh-only shapes.
     public let shapeHull: [Int?]
+    /// Every distinct collision triangle mesh, in order of first use by `document.shapes`.
+    public let meshes: [SceneTriangleMesh]
+    /// For each shape, its index into `meshes`; nil when the shape has no triangle collision mesh.
+    public let shapeMesh: [Int?]
     /// The baked drive targets.
     public let targets: SceneTargets
     /// Rendering-only content.
@@ -50,6 +54,7 @@ public struct SteelScene: Sendable {
     }
 
     public func hull(ofShape index: Int) -> SceneConvexHull? { shapeHull[index].map { hulls[$0] } }
+    public func mesh(ofShape index: Int) -> SceneTriangleMesh? { shapeMesh[index].map { meshes[$0] } }
 
     /// Loads a scene folder. `url` may also point at the folder's `scene.json`.
     public static func load(from url: URL) throws -> SteelScene {
@@ -90,6 +95,22 @@ public struct SteelScene: Sendable {
             hullOfRef[ref] = hulls.count - 1
             shapeHull.append(hulls.count - 1)
         }
+        var meshes: [SceneTriangleMesh] = []
+        var meshOfRef: [SceneMeshRef: Int] = [:]
+        var shapeMesh: [Int?] = []
+        for (i, shape) in document.shapes.enumerated() {
+            guard let ref = shape.mesh else {
+                shapeMesh.append(nil)
+                continue
+            }
+            if let known = meshOfRef[ref] {
+                shapeMesh.append(known)
+                continue
+            }
+            meshes.append(try SceneTriangleMesh(ref, in: binary, folder: folder, field: "shapes[\(i)].mesh"))
+            meshOfRef[ref] = meshes.count - 1
+            shapeMesh.append(meshes.count - 1)
+        }
         let targets = SceneTargets(
             frames: document.targetFrames, driven: document.driven,
             held: document.targetsHeld ?? false, integralCount: document.integralCount,
@@ -97,6 +118,7 @@ public struct SteelScene: Sendable {
         try SceneValidator.validate(render: render, bodyCount: document.bodies.count, binary: binary)
         return SteelScene(
             folder: folder, document: document, binary: binary, hulls: hulls, shapeHull: shapeHull,
+            meshes: meshes, shapeMesh: shapeMesh,
             targets: targets, rendering: SceneRendering(document: render, folder: folder, binary: binary))
     }
 

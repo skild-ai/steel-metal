@@ -3,6 +3,7 @@
 
 import Foundation
 import simd
+import Geometry
 import Scene
 import Solver
 
@@ -112,21 +113,33 @@ extension ColoredSceneInput {
                 facePlanes: hull.facePlanes.flatMap { [$0.x, $0.y, $0.z, $0.w] },
                 faceStart: hull.faceStart, faceVertices: hull.faceVertices)
         }
-        // The shapes that collide: planes, and everything with a hull.
+        // The shapes that collide: planes, and everything with a hull or triangle mesh.
+        var meshSDFs = NewtonMeshSDFCache()
         var collisionIndex: [Int: Range<Int>] = [:]
-        for (i, source) in scene.shapes.enumerated() where source.isPlane || scene.shapeHull[i] != nil {
-            guard let geometry = source.isPlane ? Geometry.plane : Geometry(rawValue: source.type) else {
-                throw ColoredSceneError.unsupported("shape \(i)'s geometry type \(source.type)")
-            }
+        for (i, source) in scene.shapes.enumerated() where source.isPlane || scene.shapeHull[i] != nil || scene.shapeMesh[i] != nil {
             let first = shapes.count
-            var shape = Shape(body: source.body, pose: pose(source.xf), geometry: geometry, friction: source.mu)
-            shape.hull = scene.shapeHull[i]
-            if let h = source.planeHalfExtents {
-                shape = box(body: source.body, pose: shape.pose, halfExtents: SIMD3(h, 0), friction: source.mu)
-            }
-            shape.curvedScale = scene.curvedScale(ofShape: i)
-            if let primitive = source.prim, primitive.kind == 1 || primitive.kind == 2 {
-                shape.round = Round(isCapsule: primitive.kind == 2, radius: primitive.r, halfHeight: primitive.h)
+            var shape: Shape
+            if source.geoType == .mesh, scene.shapeMesh[i] != nil {
+                let field: MeshSDF
+                do {
+                    field = try meshSDFs.field(forShape: i, in: scene)!
+                } catch {
+                    throw ColoredSceneError.unsupported("shape \(i)'s mesh SDF could not be cooked: \(error)")
+                }
+                shape = meshSDF(body: source.body, pose: pose(source.xf), field: field, friction: source.mu)
+            } else {
+                guard let geometry = source.isPlane ? Geometry.plane : Geometry(rawValue: source.type) else {
+                    throw ColoredSceneError.unsupported("shape \(i)'s geometry type \(source.type)")
+                }
+                shape = Shape(body: source.body, pose: pose(source.xf), geometry: geometry, friction: source.mu)
+                shape.hull = scene.shapeHull[i]
+                if let h = source.planeHalfExtents {
+                    shape = box(body: source.body, pose: shape.pose, halfExtents: SIMD3(h, 0), friction: source.mu)
+                }
+                shape.curvedScale = scene.curvedScale(ofShape: i)
+                if let primitive = source.prim, primitive.kind == 1 || primitive.kind == 2 {
+                    shape.round = Round(isCapsule: primitive.kind == 2, radius: primitive.r, halfHeight: primitive.h)
+                }
             }
             shape.gap = source.resolvedGap
             shape.surfaceMargin = source.margin ?? 0

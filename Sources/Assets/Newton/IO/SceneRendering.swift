@@ -84,8 +84,8 @@ public struct SceneVisual: Decodable, Sendable {
     public var hull: SceneHullRef?
 }
 
-/// Where a visual mesh's data lives.
-public enum SceneMeshRef: Decodable, Sendable, Equatable {
+/// Where a mesh's vertex and triangle data lives (`visuals[].mesh` or `shapes[].mesh`).
+public enum SceneMeshRef: Codable, Sendable, Equatable, Hashable {
     /// Positions (float32 xyz), triangle indices (uint32) and optional UVs (float32 uv) in `scene.bin`.
     case inline(positions: BinRange, indices: BinRange, uvs: BinRange?, texture: String?, crease: Bool)
     /// A shared, content-addressed file (path relative to the scene folder): `nv` float32 xyz
@@ -109,11 +109,31 @@ public enum SceneMeshRef: Decodable, Sendable, Equatable {
             self = .file(
                 path: path, vertexCount: try c.decode(Int.self, forKey: .nv),
                 indexCount: try c.decode(Int.self, forKey: .ni), index16: index == "u16",
-                hasUVs: try c.decode(Bool.self, forKey: .uv), texture: texture, crease: crease)
+                hasUVs: try c.decodeIfPresent(Bool.self, forKey: .uv) ?? false, texture: texture, crease: crease)
         } else {
             self = .inline(
                 positions: try c.decode(BinRange.self, forKey: .v), indices: try c.decode(BinRange.self, forKey: .i),
                 uvs: try c.decodeIfPresent(BinRange.self, forKey: .uv), texture: texture, crease: crease)
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case let .inline(positions, indices, uvs, texture, crease):
+            try c.encode(positions, forKey: .v)
+            try c.encode(indices, forKey: .i)
+            try c.encodeIfPresent(uvs, forKey: .uv)
+            try c.encodeIfPresent(texture, forKey: .texture)
+            if crease { try c.encode(true, forKey: .crease) }
+        case let .file(path, vertexCount, indexCount, index16, hasUVs, texture, crease):
+            try c.encode(path, forKey: .file)
+            try c.encode(vertexCount, forKey: .nv)
+            try c.encode(indexCount, forKey: .ni)
+            try c.encode(index16 ? "u16" : "u32", forKey: .index)
+            try c.encode(hasUVs, forKey: .uv)
+            try c.encodeIfPresent(texture, forKey: .texture)
+            if crease { try c.encode(true, forKey: .crease) }
         }
     }
 }

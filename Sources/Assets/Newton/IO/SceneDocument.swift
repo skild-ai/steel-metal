@@ -332,9 +332,15 @@ public struct SceneShape: Codable, Sendable {
     public var type: Int
     /// True for an infinite plane: the shape frame's XY plane, normal +Z of the frame.
     public var plane: Bool?
-    /// The collision geometry for every non-plane shape: boxes, cylinders, cones, meshes and convex
-    /// meshes are all convex hulls; spheres and capsules have a hull and a `prim`.
+    /// The convex-hull collision geometry for non-plane shapes (optional when a `MESH` shape carries `mesh`).
     public var hull: SceneHullRef?
+    /// Triangle mesh collision geometry for `MESH` shapes, in the shape's local frame (scale applied).
+    /// When present, conversion cooks a `MeshSDF` instead of falling back to `hull`.
+    public var mesh: SceneMeshRef?
+    /// Optional `MeshSDF` grid resolution along the longest unpadded axis (8...256; default 96).
+    public var sdfResolution: Int?
+    /// Optional `MeshSDF` outward padding, in metres (>= 0; default 0.01).
+    public var sdfPadding: Double?
     public var prim: ScenePrimitive?
     /// Coulomb friction coefficient.
     public var mu: Double
@@ -367,12 +373,17 @@ public struct SceneShape: Codable, Sendable {
     public var scale: SceneVec3?
 
     enum CodingKeys: String, CodingKey {
-        case sid, body, xf, type, plane, hull, prim, mu, gap, margin, adhesion, restitution, box, scale
+        case sid, body, xf, type, plane, hull, mesh, prim, mu, gap, margin, adhesion, restitution, box, scale
+        case sdfResolution = "sdf_resolution"
+        case sdfPadding = "sdf_padding"
         case muTorsional = "mu_torsional"
         case muRolling = "mu_rolling"
         case group, world, condim, ke, kd
         case torsionRadius = "torsion_radius"
     }
+
+    public static let defaultSDFResolution = 96
+    public static let defaultSDFPadding = 0.01
 
     public var isPlane: Bool { plane == true }
     public var planeHalfExtents: SIMD2<Double>? {
@@ -385,6 +396,8 @@ public struct SceneShape: Codable, Sendable {
     public var resolvedGroup: Int { group ?? -1 }
     public var resolvedWorld: Int { world ?? -1 }
     public var resolvedCondim: Int { condim ?? 3 }
+    public var resolvedSDFResolution: Int { sdfResolution ?? Self.defaultSDFResolution }
+    public var resolvedSDFPadding: Double { sdfPadding ?? Self.defaultSDFPadding }
 
     /// Newton's collision-group rule (`test_group_pair`), as sim.js applies it.
     public static func groupsCollide(_ a: Int, _ b: Int) -> Bool {

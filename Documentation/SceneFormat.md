@@ -7,7 +7,7 @@ A folder contains `scene.json` and `scene.bin`. The JSON describes bodies, joint
 | `fps`, `substeps`, `iterations` | Frame rate, substeps per frame and solver sweeps per substep. The nominal substep lasts `1 / (fps × substeps)` seconds. |
 | `bodies` | SI units. Pose is the world transform of the body origin, stored as xyz followed by a quaternion in xyzw order. Center of mass is in the body frame. Inertia is about that center. |
 | `joints` | Parent and child body indices, attachment frames, axes and coordinate/DOF ranges. The child transform is `worldFromParent × X_p × jointMotion(q) × inverse(X_c)`. D6 linear axes precede angular axes. |
-| `shapes`, `filters`, `visuals` | Collider geometry, material and local pose. Filters exclude pairs of shape indices. Visuals are separate rendering geometry. |
+| `shapes`, `filters`, `visuals` | Collider geometry, material and local pose. `MESH` shapes may carry triangle mesh data (`mesh`, with optional `sdf_resolution` and `sdf_padding`) to cook a `MeshSDF`, falling back to `hull` when absent. Filters exclude pairs of shape indices. Visuals are separate rendering geometry. |
 | `worlds` | Optional assignments of bodies, joints and articulations. World −1 denotes global entities. |
 | `solver` | Optional Newton settings. Import checks whether the chosen solve path can represent them. [Newton feature parity](NewtonFeatureParity.md) |
 

@@ -3,6 +3,7 @@
 
 import Foundation
 import simd
+import Geometry
 import Solver
 import Scene
 
@@ -71,11 +72,39 @@ extension CompiledScene {
     }
 }
 
+struct NewtonMeshSDFCache {
+    private struct Key: Hashable {
+        let meshIndex: Int
+        let resolution: Int
+        let paddingBits: UInt32
+    }
+
+    private var fields: [Key: MeshSDF] = [:]
+
+    mutating func field(forShape index: Int, in scene: SteelScene) throws -> MeshSDF? {
+        guard let meshIndex = scene.shapeMesh[index] else { return nil }
+        let shape = scene.shapes[index]
+        let resolution = shape.resolvedSDFResolution
+        let padding = Float(shape.resolvedSDFPadding)
+        let key = Key(meshIndex: meshIndex, resolution: resolution, paddingBits: padding.bitPattern)
+        if let cached = fields[key] { return cached }
+        let mesh = scene.meshes[meshIndex]
+        let soup = SurfaceMesh(
+            vertices: mesh.vertices,
+            normals: Array(repeating: .zero, count: mesh.vertices.count),
+            triangles: mesh.triangles.map { (Int($0.x), Int($0.y), Int($0.z)) })
+        let field = try MeshSDF(mesh: soup, resolution: resolution, padding: padding)
+        fields[key] = field
+        return field
+    }
+}
+
 struct NewtonSceneConverter {
     let scene: SteelScene
     let lenient: Bool
     let acceptsColoredSolveMode: Bool
     var issues: [SceneCompileIssue] = []
+    var meshSDFs = NewtonMeshSDFCache()
 
     var doc: SceneDocument { scene.document }
     var joints: SceneJoints { scene.joints }
@@ -313,8 +342,9 @@ struct NewtonSceneConverter {
     }
 
     /// Spheres and capsules from their analytic form, boxes from their extents (exported or the
-    /// centred hull's bounds), everything else as the exported hull.
-    func geometry(_ i: Int) throws -> SceneDescription.Geometry {
+    /// centred hull's bounds), triangle meshes with `mesh` data as cooked `MeshSDF`, and everything
+    /// else as the exported hull.
+    mutating func geometry(_ i: Int) throws -> SceneDescription.Geometry {
         let s = scene.shapes[i]
         let loc = "shapes[\(i)]"
         if let h = s.planeHalfExtents { return .rectangularPlane(halfExtents: h) }
@@ -336,9 +366,22 @@ struct NewtonSceneConverter {
                 throw fail(.malformed, "\(loc).prim", "capsule without its analytic form")
             }
             return .capsule(radius: p.r, halfLength: p.h)
+        case .mesh:
+            if scene.shapeMesh[i] != nil {
+                do {
+                    if let field = try meshSDFs.field(forShape: i, in: scene) {
+                        return .meshSDF(field)
+                    }
+                } catch {
+                    throw fail(.malformed, "\(loc).mesh", "could not cook collision mesh SDF: \(error)")
+                }
+            }
+            fallthrough
         case .box:
-            if let b = s.box { return .box(halfExtents: b.simd) }
-            if let half = hull.flatMap(centeredHalfExtents) { return .box(halfExtents: half) }
+            if geo == .box {
+                if let b = s.box { return .box(halfExtents: b.simd) }
+                if let half = hull.flatMap(centeredHalfExtents) { return .box(halfExtents: half) }
+            }
             fallthrough
         default:
             guard let hull else { throw fail(.malformed, loc, "a non-plane shape without a hull") }
