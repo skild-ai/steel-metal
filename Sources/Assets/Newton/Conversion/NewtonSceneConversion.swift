@@ -107,8 +107,6 @@ struct NewtonSceneConverter {
     let acceptsColoredSolveMode: Bool
     var issues: [SceneCompileIssue] = []
     var meshSDFs = NewtonMeshSDFCache()
-    /// MESH shapes that had no triangle data and became their convex hulls.
-    var hullOnlyMeshShapes: [Int] = []
 
     var doc: SceneDocument { scene.document }
     var joints: SceneJoints { scene.joints }
@@ -170,14 +168,7 @@ struct NewtonSceneConverter {
                 .init(follower: m.follower, leader: m.leader, offset: m.c0, scale: m.c1, enabled: m.enabled))
         }
         d.shapes = try (0..<scene.shapes.count).map { try convertShape($0, settings: settings) }
-        if !hullOnlyMeshShapes.isEmpty {
-            let n = hullOnlyMeshShapes.count
-            note(
-                .meshHull, "shapes",
-                "\(n) mesh collider\(n == 1 ? " has" : "s have") no triangle data and collide\(n == 1 ? "s" : "") "
-                    + "as \(n == 1 ? "its convex hull" : "their convex hulls"), which fills holes and cavities: "
-                    + "shapes \(indexRanges(hullOnlyMeshShapes))")
-        }
+        if let issue = scene.hullOnlyMeshIssue { note(issue.feature, issue.location, issue.detail) }
         d.excludedShapePairs = doc.filters.map { SceneDescription.ShapePair($0.a, $0.b) }
         d.visuals = try NewtonSceneVisuals.visuals(of: scene)
         d.camera = scene.rendering.document.camera.map { .init(eye: $0.eye.simd, target: $0.target.simd) }
@@ -361,8 +352,8 @@ struct NewtonSceneConverter {
 
     /// Spheres and capsules from their analytic form, boxes from their extents (exported or the
     /// centred hull's bounds), triangle meshes with `mesh` data as cooked `MeshSDF`, and everything
-    /// else as the exported hull. A triangle mesh without `mesh` data is collected in
-    /// `hullOnlyMeshShapes`: its hull is convex where the mesh may not be.
+    /// else as the exported hull. A triangle mesh without `mesh` data collides as its hull, which
+    /// `SteelScene.hullOnlyMeshIssue` reports.
     mutating func geometry(_ i: Int) throws -> SceneDescription.Geometry {
         let s = scene.shapes[i]
         let loc = "shapes[\(i)]"
@@ -399,7 +390,6 @@ struct NewtonSceneConverter {
                     throw fail(.malformed, "\(loc).mesh", "could not cook collision mesh SDF: \(error)")
                 }
             }
-            if geo == .mesh, hull != nil { hullOnlyMeshShapes.append(i) }
             fallthrough
         default:
             guard let hull else { throw fail(.malformed, loc, "a non-plane shape without a hull") }
@@ -408,19 +398,6 @@ struct NewtonSceneConverter {
                     vertices: hull.vertices, facePlanes: hull.facePlanes,
                     faceStart: hull.faceStart, faceVertices: hull.faceVertices))
         }
-    }
-
-    /// `[0, 3...7, 9]`: sorted indices with consecutive runs folded.
-    func indexRanges(_ indices: [Int]) -> String {
-        var parts: [String] = []
-        var k = 0
-        while k < indices.count {
-            var end = k
-            while end + 1 < indices.count && indices[end + 1] == indices[end] + 1 { end += 1 }
-            parts.append(end == k ? "\(indices[k])" : "\(indices[k])...\(indices[end])")
-            k = end + 1
-        }
-        return "[" + parts.joined(separator: ", ") + "]"
     }
 
     func centeredHalfExtents(_ hull: SceneConvexHull) -> SIMD3<Double>? {
@@ -449,3 +426,38 @@ func element<T>(_ array: [T]?, _ index: Int) -> T? {
 
 /// Newton's name for a description body state (`body_q` frame, COM velocity).
 public typealias NewtonBodyState = SceneBodyState
+
+extension SteelScene {
+    /// The triangle-mesh shapes with a hull but no triangle data: they collide as the hull, which
+    /// is convex where the reference engine's mesh may not be.
+    func hullOnlyMeshShapes() -> [Int] {
+        shapes.indices.filter { shapes[$0].geoType == .mesh && shapeMesh[$0] == nil && shapeHull[$0] != nil }
+    }
+
+    /// One `meshHull` issue naming every hull-only mesh shape, or nil when there is none. Both
+    /// importers record it in strict and lenient mode alike: the data cannot tell a deliberately
+    /// convex piece from a mesh whose triangles were lost.
+    var hullOnlyMeshIssue: SceneCompileIssue? {
+        let indices = hullOnlyMeshShapes()
+        guard !indices.isEmpty else { return nil }
+        let n = indices.count
+        return SceneCompileIssue(
+            .meshHull, "shapes",
+            "\(n) mesh collider\(n == 1 ? " has" : "s have") no triangle data and collide\(n == 1 ? "s" : "") "
+                + "as \(n == 1 ? "its convex hull" : "their convex hulls"), which fills holes and cavities: "
+                + "shapes \(Self.indexRanges(indices))")
+    }
+
+    /// `[0, 3...7, 9]`: sorted indices with consecutive runs folded.
+    static func indexRanges(_ indices: [Int]) -> String {
+        var parts: [String] = []
+        var k = 0
+        while k < indices.count {
+            var end = k
+            while end + 1 < indices.count && indices[end + 1] == indices[end] + 1 { end += 1 }
+            parts.append(end == k ? "\(indices[k])" : "\(indices[k])...\(indices[end])")
+            k = end + 1
+        }
+        return "[" + parts.joined(separator: ", ") + "]"
+    }
+}

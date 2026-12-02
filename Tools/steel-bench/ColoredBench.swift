@@ -120,6 +120,7 @@ func runColoredBench(_ commandLine: [String]) -> Never {
         do {
             let source = try SteelScene.load(from: URL(fileURLWithPath: folder))
             var input = try ColoredSceneInput(newtonScene: source)
+            for issue in input.issues { FileHandle.standardError.write(Data("note: \(issue)\n".utf8)) }
             if let reduction { input.options.contactReductionPolicy = reduction }
             let (scene, batch) = try ColoredScenePacker.packReplicas(
                 input, worlds: worlds, spacing: spacing,

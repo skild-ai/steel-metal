@@ -113,7 +113,9 @@ extension ColoredSceneInput {
                 facePlanes: hull.facePlanes.flatMap { [$0.x, $0.y, $0.z, $0.w] },
                 faceStart: hull.faceStart, faceVertices: hull.faceVertices)
         }
-        // The shapes that collide: planes, and everything with a hull or triangle mesh.
+        // The shapes that collide: planes, and everything with a hull or triangle mesh. A triangle
+        // mesh without its triangles collides as its hull, which is recorded.
+        if let issue = scene.hullOnlyMeshIssue { issues.append(issue) }
         var meshSDFs = NewtonMeshSDFCache()
         var collisionIndex: [Int: Range<Int>] = [:]
         for (i, source) in scene.shapes.enumerated() where source.isPlane || scene.shapeHull[i] != nil || scene.shapeMesh[i] != nil {

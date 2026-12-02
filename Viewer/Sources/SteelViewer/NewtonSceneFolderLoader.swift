@@ -71,6 +71,7 @@ enum NewtonSceneFolderLoader {
             visuals.camera = camera(authored: visuals.camera)
             collisionVisuals.camera = visuals.camera
             var input = try ColoredSceneInput(newtonScene: scene)
+            notes += input.issues.map(\.description)
             // Without its controller the scene's drives hold the targets it starts with.
             if !request.runsController { input.bakedTargets = nil }
             // Rebuild contacts at every substep during playback of exported scenes.

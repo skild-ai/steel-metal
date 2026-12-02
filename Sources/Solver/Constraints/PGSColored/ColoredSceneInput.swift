@@ -10,6 +10,10 @@ import simd
 /// for the kernels. Front ends build it: a scene description (`SceneCompiler`), or a Newton
 /// scene folder (`SteelNewtonScene`).
 public struct ColoredSceneInput: Sendable {
+    /// What the front end substituted while building this input (for example mesh colliders that
+    /// collide as their convex hulls). Never fails the build; callers surface it.
+    public var issues: [SceneCompileIssue] = []
+
     /// A rigid transform: `p_parent = rotation * p_child + position`.
     public struct Pose: Sendable, Equatable {
         public var position: SIMD3<Double>

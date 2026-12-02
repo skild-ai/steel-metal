@@ -389,7 +389,8 @@ final class NewtonMeshSDFTests: XCTestCase {
     }
 
     /// Two MESH shapes without triangle data (the sphere's box hull stands in for theirs) and one
-    /// CONVEX_MESH shape: one report entry names the two meshes, in strict and lenient mode alike.
+    /// CONVEX_MESH shape: one report entry names the two meshes, in strict and lenient mode alike,
+    /// and in the colored step's input.
     func testHullOnlyMeshCollidersAreReportedOnceInBothModes() throws {
         let dir = try makeTroughSceneFolder(duplicateTrough: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -437,5 +438,12 @@ final class NewtonMeshSDFTests: XCTestCase {
             let compiled = try SceneCompiler.compile(hullOnly, options: SceneCompileOptions(lenient: lenient))
             XCTAssertEqual(compiled.issues.filter { $0.feature == .meshHull }, reported)
         }
+
+        // The colored step's input records the same entry, and none when the mesh data is there.
+        XCTAssertEqual(try ColoredSceneInput(newtonScene: hullOnly).issues.filter { $0.feature == .meshHull }.count, 1)
+        XCTAssertEqual(
+            try ColoredSceneInput(newtonScene: hullOnly).issues,
+            try NewtonSceneConversion.description(of: hullOnly).issues.filter { $0.feature == .meshHull })
+        XCTAssertTrue(try ColoredSceneInput(newtonScene: withMesh).issues.isEmpty)
     }
 }

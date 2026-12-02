@@ -201,7 +201,8 @@ func load() throws -> Workload {
     let url = URL(fileURLWithPath: target)
     // The viewer's Newton folder path (NewtonSceneFolderLoader + SimulationContent.description).
     let scene = try SteelScene.load(from: url)
-    let (description, _) = try NewtonSceneConversion.description(of: scene, lenient: true)
+    let (description, conversionIssues) = try NewtonSceneConversion.description(of: scene, lenient: true)
+    for issue in conversionIssues { FileHandle.standardError.write(Data("note: \(issue)\n".utf8)) }
     let replicated = worlds > 1 ? try description.replicated(worlds: worlds) : description
     let compiled = try SceneCompiler.compile(
         replicated, options: SceneCompileOptions(lenient: true, contacts: contactSource, maxHullVertices: hullVertexBudget))
