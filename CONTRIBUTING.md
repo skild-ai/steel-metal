@@ -46,7 +46,7 @@ changed, why, and which checks you ran on which Mac.
 
 - Keep existing copyright and SPDX headers. A file ported from Newton keeps Newton's header.
 - Code or data ported from another project names its source in the file and gets an entry, with the
-  full license text, in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Add only material whose
+  full license text, in [Documentation/THIRD_PARTY_NOTICES.md](Documentation/THIRD_PARTY_NOTICES.md). Add only material whose
   license allows redistribution.
 - Prefer small hand-written or generated test fixtures over third-party robot models and meshes.
 
@@ -62,7 +62,7 @@ contribution. A new file you write starts with this header (in the comment style
 // SPDX-License-Identifier: Apache-2.0
 ```
 
-The project's authors are listed in [AUTHORS](AUTHORS).
+The project's authors are listed in [Documentation/AUTHORS](Documentation/AUTHORS).
 
 ## What is public
 

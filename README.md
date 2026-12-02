@@ -38,4 +38,4 @@ To simulate a robot, replace the pendulum with `sm.load("robot.urdf", fixed_base
 | C | The `SteelC` dynamic library. [Public header](Sources/SteelC/CSteel/include/steel.h) |
 | Viewer | An optional Swift package with a separate renderer dependency. [Viewer setup](Documentation/Viewer.md) |
 
-See [Contributing](CONTRIBUTING.md) for development checks. Licensed under [Apache-2.0](LICENSE). Third-party code and assets carry their own notices. [Notices](NOTICE) · [Third-party licenses](THIRD_PARTY_NOTICES.md)
+See [Contributing](CONTRIBUTING.md) for development checks. Licensed under [Apache-2.0](LICENSE). Third-party code and assets carry their own notices. [Notices](NOTICE) · [Third-party licenses](Documentation/THIRD_PARTY_NOTICES.md)

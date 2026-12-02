@@ -52,5 +52,5 @@ Provenance: everything here comes from avbd-metal's `Sources/PhysicsAVBD/Shaders
 (`00_common`, `10_scan`, `20_broadphase`, `21_hierarchy_broadphase`, `30_narrowphase`,
 `31_optimized_convex_narrowphase`, `35_contact_export`) with the AVBD solver state, cloth, soft-body
 and cable paths removed. `SupportMapping.metal` and `PackedNarrowPhase.metal` carry Newton's SPDX
-header (Apache-2.0, Jitter Physics 2 and XenoCollide lineage); see `THIRD_PARTY_NOTICES.md` and
+header (Apache-2.0, Jitter Physics 2 and XenoCollide lineage); see `Documentation/THIRD_PARTY_NOTICES.md` and
 `Documentation/Collision.md`.

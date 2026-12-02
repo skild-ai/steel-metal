@@ -6,7 +6,7 @@
 // 37b75a212112cebc35bdbfb521357b8a2900d6be and
 // 8e2f385a3d17f27152479e77c5472d14f95ae09f. Newton's implementations derive
 // from Jitter Physics 2 (MIT), with MPR based on XenoCollide (zlib).
-// See THIRD_PARTY_NOTICES.md.
+// See Documentation/THIRD_PARTY_NOTICES.md.
 
 #include <metal_stdlib>
 using namespace metal;

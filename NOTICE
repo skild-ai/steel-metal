@@ -1,6 +1,6 @@
 steel-metal
 Copyright 2026 Skild AI and the Steel contributors.
-The authors are listed in AUTHORS.
+The authors are listed in Documentation/AUTHORS.
 
 steel-metal is an implementation of Steel on Apple's Metal API. Steel was
 created by Skild AI in collaboration with NVIDIA. Its reference implementation
@@ -9,7 +9,7 @@ open-source physics engine hosted by the Linux Foundation.
 
 Some files are altered ports of Newton code, or of other third-party code, and
 keep their original copyright and SPDX notices. They are listed, with the full
-license texts, in THIRD_PARTY_NOTICES.md. The Apache-2.0 license applies to the
+license texts, in Documentation/THIRD_PARTY_NOTICES.md. The Apache-2.0 license applies to the
 project code and documentation, not automatically to third-party code, data or
 trademarks.
 

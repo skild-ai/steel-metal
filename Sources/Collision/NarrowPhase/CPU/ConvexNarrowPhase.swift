@@ -6,7 +6,7 @@
 // 37b75a212112cebc35bdbfb521357b8a2900d6be, plus centered-box MPR support from
 // commit 8e2f385a. The MPR, GJK simplex, and manifold algorithms in Newton are
 // derived from Jitter Physics 2 (MIT), and MPR is in turn based on XenoCollide
-// (zlib). See THIRD_PARTY_NOTICES.md.
+// (zlib). See Documentation/THIRD_PARTY_NOTICES.md.
 
 import Foundation
 import Scene

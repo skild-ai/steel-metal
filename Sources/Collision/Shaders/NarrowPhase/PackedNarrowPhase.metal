@@ -5,7 +5,7 @@
 // The generic convex path (MPR, GJK and the contact manifold) is an altered Metal implementation
 // inspired by Newton commits 37b75a212112cebc35bdbfb521357b8a2900d6be and
 // 8e2f385a3d17f27152479e77c5472d14f95ae09f. Newton's implementations derive from Jitter Physics 2
-// (MIT), with MPR based on XenoCollide (zlib). See THIRD_PARTY_NOTICES.md.
+// (MIT), with MPR based on XenoCollide (zlib). See Documentation/THIRD_PARTY_NOTICES.md.
 
 // The narrow phase of every ordinary pair (planes, boxes, spheres, capsules, cylinders, cones,
 // ellipsoids, hulls), shared by every solver: the colored step (ColoredPackedScene in

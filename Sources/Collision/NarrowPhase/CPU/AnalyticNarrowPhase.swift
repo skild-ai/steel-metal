@@ -9,7 +9,7 @@ import Scene
 //
 // OBB vs OBB SAT collision with face clipping and edge-edge closest points is
 // an altered port of avbd-demo3d/collide.cpp by Chris Giles (MIT; see
-// THIRD_PARTY_NOTICES.md). Sphere and capsule routines follow the same
+// Documentation/THIRD_PARTY_NOTICES.md). Sphere and capsule routines follow the same
 // conventions. Produces up to 8 contact points with stable feature keys that
 // a solver can use to warm-start.
 //
