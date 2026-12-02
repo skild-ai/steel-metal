@@ -50,6 +50,10 @@ public final class RigidContactCPUProducer {
         let shapeIndex: Int
         let collider: SceneCollider
         let geometry: CPUCollider
+        /// The collider's centre in its body frame and its bounding radius as the Metal producer
+        /// uploads them, which bound the pair's closing speed when contacts are predicted.
+        let predictionCenter: F3
+        let predictionRadius: Float
     }
 
     private struct Endpoint {
@@ -100,10 +104,15 @@ public final class RigidContactCPUProducer {
         exported.reserveCapacity(scene.colliders.count * 4)
         contacts.reserveCapacity(8)
 
+        let convex = scene.settings.speculativeContactGapMax == nil
+            ? nil : try ConvexGPUUploadBuilder.makeConvexGPUUpload(scene: scene)
         for (shapeIndex, collider) in scene.colliders.enumerated()
         where collider.collisionEnabled && policy.participates(shapeIndex) {
             let geometry = CPUCollider(index: shapeIndex, collider: collider, assets: scene.convexAssets)
-            proxies.append(Proxy(shapeIndex: shapeIndex, collider: collider, geometry: geometry))
+            proxies.append(Proxy(
+                shapeIndex: shapeIndex, collider: collider, geometry: geometry,
+                predictionCenter: convex?.colliderLocalPositions[shapeIndex] ?? collider.localPosition,
+                predictionRadius: convex.map { RigidContactGPUProducer.radius(collider, index: shapeIndex, convex: $0) } ?? 0))
         }
     }
 
@@ -304,7 +313,21 @@ public final class RigidContactCPUProducer {
                 let ownerB = b.collider.body
                 contacts.removeAll(keepingCapacity: true)
                 let baseGap = (a.collider.contactGap ?? contactMargin / 2) + (b.collider.contactGap ?? contactMargin / 2)
-                let margin = max(0, max(baseGap, cap ?? baseGap) + a.collider.surfaceMargin + b.collider.surfaceMargin)
+                var reach = baseGap
+                if let cap {
+                    // As the Metal pair margins: the colliders' relative speed plus each one's
+                    // spin times its bounding radius, over the step, capped, at least the gaps.
+                    let poseA = bodyPoses[ownerA], poseB = bodyPoses[ownerB]
+                    let va = bodyVelocities[ownerA], vb = bodyVelocities[ownerB]
+                    let centerA = poseA.position + poseA.rotation.act(a.predictionCenter)
+                    let centerB = poseB.position + poseB.rotation.act(b.predictionCenter)
+                    let velocityA = va.linear + simd_cross(va.angular, centerA - poseA.position)
+                    let velocityB = vb.linear + simd_cross(vb.angular, centerB - poseB.position)
+                    let speed = simd_length(velocityB - velocityA) + simd_length(va.angular) * a.predictionRadius
+                        + simd_length(vb.angular) * b.predictionRadius
+                    reach = max(baseGap, min(cap, speed * horizon)).nextUp
+                }
+                let margin = max(0, reach + a.collider.surfaceMargin + b.collider.surfaceMargin)
                 let count: Int
                 if a.geometry.meshSDF != nil || b.geometry.meshSDF != nil {
                     CPUNarrowPhase.collideMeshSDF(
@@ -350,8 +373,8 @@ public final class RigidContactCPUProducer {
                     if cap == nil && simd_dot(normal, worldB - worldA) > baseGap && baseGap + a.collider.surfaceMargin + b.collider.surfaceMargin < 0 { continue }
                     if let cap {
                         let va = bodyVelocities[ownerA], vb = bodyVelocities[ownerB]
-                        let velocityA = va.linear + simd_cross(va.angular, worldA-bodyPoses[ownerA].position)
-                        let velocityB = vb.linear + simd_cross(vb.angular, worldB-bodyPoses[ownerB].position)
+                        let velocityA = va.linear + simd_cross(va.angular, surfaceA-bodyPoses[ownerA].position)
+                        let velocityB = vb.linear + simd_cross(vb.angular, surfaceB-bodyPoses[ownerB].position)
                         let predicted = min(cap, max(0,simd_dot(normal,velocityA-velocityB))*horizon)
                         if simd_dot(normal,worldB-worldA) > max(baseGap,predicted) { continue }
                     }

@@ -352,10 +352,12 @@ extension ProducerParityTests {
     /// Two mesh colliders: `a` static at its pose, `b` dynamic at its pose.
     private static func meshPair(
         _ name: String, _ a: MeshSDF, _ poseA: (F3, Quat), _ b: MeshSDF, _ poseB: (F3, Quat),
-        surfaceMargin: Float = 0, margin: Float = 0.0005
+        surfaceMargin: Float = 0, margin: Float = 0.0005, velocityB: (linear: F3, angular: F3) = (.zero, .zero),
+        speculativeGapMax: Float? = nil
     ) -> PhysicsScene {
         var scene = PhysicsScene(name: name)
         scene.settings.collisionMargin = margin
+        scene.settings.speculativeContactGapMax = speculativeGapMax
         for (field, pose, density) in [(a, poseA, Float(0)), (b, poseB, Float(1))] {
             let body = scene.addBody(size: field.size, density: density, friction: 0.5, position: pose.0,
                                      rotation: pose.1, collisionEnabled: false)
@@ -363,6 +365,8 @@ extension ProducerParityTests {
             collider.surfaceMargin = surfaceMargin
             scene.colliders.append(collider)
         }
+        scene.bodies[1].velocity = velocityB.linear
+        scene.bodies[1].angularVelocity = velocityB.angular
         return scene
     }
 
@@ -378,6 +382,8 @@ extension ProducerParityTests {
         let peg = try MeshSDF(mesh: boxMesh(F3(0.0147, 0.0146, 0.03)), maxResolution: 48, margin: 0.002)
         let fineSlab = try MeshSDF(mesh: boxMesh(F3(0.05, 0.05, 0.005)), maxResolution: 128, margin: 0.003)
         let disc = try MeshSDF(mesh: discMesh(sides: 64, radius: 0.02, halfHeight: 0.004), maxResolution: 64, margin: 0.003)
+        let coarseSlab = try MeshSDF(mesh: boxMesh(F3(0.05, 0.05, 0.005)), maxResolution: 16, margin: 0.003)
+        let smallDisc = try MeshSDF(mesh: discMesh(sides: 64, radius: 0.005, halfHeight: 0.002), maxResolution: 32, margin: 0.002)
         let finePeg = try MeshSDF(mesh: boxMesh(F3(0.0147, 0.0146, 0.03)), maxResolution: 96, margin: 0.005)
         let identity = CollisionTestSupport.identity
         // A cube's diagonal points down: the corner sits 0.4 mm into the slab's top face (z = 0).
@@ -407,6 +413,20 @@ extension ProducerParityTests {
             meshPair("tilted disc on a slab", fineSlab, (F3(0, 0, -0.005), identity),
                      disc, (F3(0.0004, -0.0003, 0.004 - 0.0003 + 0.02 * sin(0.04)), rotation(0.04, F3(0.2, 1, 0))),
                      surfaceMargin: 0.00005, margin: 0.002),
+            // A small 64-sided disc 0.2 mm above the tube's top, across the rim of its hole. The rim
+            // edges (0.5 mm) are short against the search precision (the 2 mm surface margins, at
+            // most the tube's voxel radius), so they take the search without the golden pair, which
+            // would pick other points where they cross the hole's rim.
+            meshPair("small disc, short rim edges", tube, (.zero, identity),
+                     smallDisc, (F3(0.013, 0.0013, 0.022 + 0.0002 + 0.005 * sin(0.05)), rotation(0.05, F3(1, 0.3, 0))),
+                     surfaceMargin: 0.001),
+            // A predicted pair: the disc falls and spins, so the reach is its closing bound over the
+            // step (relative speed plus spin times bounding radius), between the gaps and the cap.
+            // On the slab's coarse field the rim edges within a wider reach would be inner and take
+            // spatial slots from the contacts kept, so the winners change with the reach.
+            meshPair("tilted disc, predicted", coarseSlab, (F3(0, 0, -0.005), identity),
+                     disc, (F3(0.0004, -0.0003, 0.004 - 0.0003 + 0.02 * sin(0.07)), rotation(0.07, F3(0.2, 1, 0))),
+                     velocityB: (F3(0.003, 0, -0.07), F3(0.3, -0.2, 0.1)), speculativeGapMax: 0.006),
             // A reach past the tube's voxel radius: candidates beyond it compete only for spatial slots.
             meshPair("peg in a hole, wide reach", tube, (.zero, identity),
                      finePeg, (F3(-0.0003, 0.0002, 0.011), rotation(0.009, F3(0.4, -1, 0))), margin: 0.004),
