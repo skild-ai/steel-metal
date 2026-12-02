@@ -1,6 +1,6 @@
 # Viewer
 
-The optional `Viewer/` Swift package depends on a separate local checkout of `metal-sim-renderer`. Place it beside `steel-metal`, or set `METAL_SIM_RENDERER_PATH` to its absolute path. The root simulation package builds independently. [Viewer package manifest](../Viewer/Package.swift)
+The optional `Viewer/` Swift package fetches [metal-sim-renderer](https://github.com/LuckyIYI/metal-sim-renderer) via SwiftPM (set `METAL_SIM_RENDERER_PATH` to use a local checkout instead). The root simulation package builds independently. [Viewer package manifest](../Viewer/Package.swift)
 
 Run this command from the repository root to open the included arm.
 

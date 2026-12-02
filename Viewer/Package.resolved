@@ -1,0 +1,15 @@
+{
+  "originHash" : "23219cdde979b0a1819b9d669548222446da369da4a894dacf0fed65c00e1f74",
+  "pins" : [
+    {
+      "identity" : "metal-sim-renderer",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/LuckyIYI/metal-sim-renderer.git",
+      "state" : {
+        "branch" : "main",
+        "revision" : "a80d38a2fd9d1d02ecf38f88950697fb6097a45d"
+      }
+    }
+  ],
+  "version" : 3
+}
