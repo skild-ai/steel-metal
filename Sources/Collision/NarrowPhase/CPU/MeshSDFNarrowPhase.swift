@@ -4,81 +4,141 @@
 import simd
 import Scene
 
-/// The CPU reference of `MeshContacts.metal` (Newton's mesh collision): a mesh and a
-/// plane collide through the mesh vertices, a mesh and a convex shape per nearby triangle
-/// (`meshTriangleConvexContacts`), two meshes through each feature edge's deepest point in the
-/// other's distance field. The candidates are reduced by Newton's contact slots.
+/// The CPU reference of `MeshContacts.metal`: a mesh and a plane collide through the mesh
+/// vertices, a mesh and a convex shape per nearby triangle (`meshTriangleConvexContacts`), two
+/// meshes through each contact edge's deepest point in the other's distance field. The candidates
+/// are reduced by the same slots and ranks as the Metal reduction, so both keep the same winners.
 extension CPUNarrowPhase {
     private struct MeshCandidate {
-        var pointA: F3, pointB: F3, normal: F3, gap: Float, id: Int
+        var pointA: F3, pointB: F3, normal: F3, id: Int
+        var point: F3 { 0.5 * (pointA + pointB) }
+        var gap: Float { dot(pointB - pointA, normal) }
     }
 
-    /// contact_reduction.py: twenty icosahedron bins with six spatial extremes and
-    /// the deepest contact each, and a hundred voxel cells of the reference mesh.
+    /// Twenty icosahedron bins with six spatial extremes and the deepest contact each, and a
+    /// hundred voxel cells of the reference mesh. A slot keeps the highest rank, then the lowest
+    /// candidate id; ranks are the Metal slot words' quantised scores.
     private struct MeshReduction {
         static let normals = meshReductionNormals
         static let directions = 6, voxels = 100
 
         let center: F3, orientation: Quat, size: F3, grid: SIMD3<Int>, beta: Float
-        var slots: [Int: (score: Float, candidate: MeshCandidate)] = [:]
+        var slots: [Int: (rank: UInt32, candidate: MeshCandidate)] = [:]
 
+        /// `size` is the reference mesh collider's authored size.
         init(center: F3, orientation: Quat, size: F3) {
             self.center = center
             self.orientation = orientation
             self.size = simd_max(size, F3(repeating: 1e-8))
             beta = 1e-4 * length(size)
-            let cell = pow(max(self.size.x * self.size.y * self.size.z, 1e-30) / Float(Self.voxels), 1 / 3)
-            var grid = SIMD3<Int>(simd_clamp((self.size / max(cell, 1e-30)).rounded(.toNearestOrEven), F3(repeating: 1),
-                                             F3(repeating: Float(Self.voxels))))
-            while grid.x * grid.y * grid.z > Self.voxels {
+            grid = Self.voxelGrid(self.size)
+        }
+
+        /// About `voxels` cells shaped like the box.
+        static func voxelGrid(_ size: F3) -> SIMD3<Int> {
+            let cell = pow(max(size.x * size.y * size.z, 1e-30) / Float(voxels), 1 / 3)
+            var grid = SIMD3<Int>(simd_clamp((size / max(cell, 1e-30)).rounded(.toNearestOrEven), F3(repeating: 1),
+                                             F3(repeating: Float(voxels))))
+            while grid.x * grid.y * grid.z > voxels {
                 let longest = grid.x >= max(grid.y, grid.z) ? 0 : grid.y >= grid.z ? 1 : 2
                 grid[longest] -= 1
             }
-            self.grid = grid
+            return grid
         }
 
-        mutating func offer(_ slot: Int, _ score: Float, _ c: MeshCandidate) {
-            if let old = slots[slot], old.score > score || (old.score == score && old.candidate.id <= c.id) { return }
-            slots[slot] = (score, c)
+        /// A float's bits in an order that compares like the float.
+        static func orderedScore(_ value: Float) -> UInt32 {
+            let bits = value.bitPattern
+            return bits ^ (bits >> 31 != 0 ? .max : 0x8000_0000)
         }
 
-        mutating func offer(_ c: MeshCandidate) {
-            let point = 0.5 * (c.pointA + c.pointB)
-            let bin = Self.normals.indices.max { dot(c.normal, Self.normals[$0]) < dot(c.normal, Self.normals[$1]) }!
-            let base = bin * (Self.directions + 1)
-            offer(base + Self.directions, -c.gap, c)
-            if c.gap < beta {
-                let pole = Self.normals[bin], seed = abs(pole.y) < 0.9 ? F3(0, 1, 0) : F3(1, 0, 0)
-                let u = normalize(seed - pole * dot(seed, pole)), v = cross(pole, u)
-                let offset = point - center
-                let position = SIMD2<Float>(dot(offset, u), dot(offset, v))
-                for i in 0..<Self.directions {
-                    let angle = Float(i) * 2 * .pi / Float(Self.directions)
-                    offer(base + i, dot(position, SIMD2(cos(angle), sin(angle))), c)
-                }
+        /// An ordinary slot's rank: the top 22 bits of the ordered score.
+        static func rank(_ score: Float) -> UInt32 { orderedScore(score) >> 10 }
+
+        mutating func offer(_ slot: Int, rank: UInt32, _ c: MeshCandidate) {
+            if let old = slots[slot], old.rank > rank || (old.rank == rank && old.candidate.id <= c.id) { return }
+            slots[slot] = (rank, c)
+        }
+
+        /// The first bin of the largest cosine.
+        static func bin(_ normal: F3) -> Int {
+            var bin = 0, best = -Float.greatestFiniteMagnitude
+            for (i, pole) in normals.enumerated() where dot(normal, pole) > best {
+                best = dot(normal, pole)
+                bin = i
             }
+            return bin
+        }
+
+        /// The point's projections on the six spatial directions of a bin's plane.
+        func spatialScores(_ point: F3, bin: Int) -> [Float] {
+            let pole = Self.normals[bin], seed = abs(pole.y) < 0.9 ? F3(0, 1, 0) : F3(1, 0, 0)
+            let u = normalize(seed - pole * dot(seed, pole)), v = cross(pole, u)
+            let offset = point - center
+            let position = SIMD2<Float>(dot(offset, u), dot(offset, v))
+            return (0..<Self.directions).map { i in
+                let angle = Float(i) * (2 * Float.pi / Float(Self.directions))
+                return dot(position, SIMD2(cos(angle), sin(angle)))
+            }
+        }
+
+        /// The voxel slot of a point in a box's frame.
+        static func voxelSlot(_ point: F3, center: F3, orientation: Quat, size: F3, grid: SIMD3<Int>) -> Int {
             let local = orientation.inverse.act(point - center)
             let cell = SIMD3<Int>(simd_clamp((local / size + 0.5) * F3(grid), .zero, F3(grid &- 1)))
-            let voxel = min(cell.x + grid.x * (cell.y + grid.y * cell.z), Self.voxels - 1)
-            offer(Self.normals.count * (Self.directions + 1) + voxel, -c.gap, c)
+            let voxel = min(cell.x + grid.x * (cell.y + grid.y * cell.z), voxels - 1)
+            return normals.count * (directions + 1) + voxel
         }
 
+        /// A plane or triangle candidate: the deepest slot of its normal bin, the spatial extremes
+        /// when within `beta`, and a voxel cell of the reference mesh.
+        mutating func offer(_ c: MeshCandidate) {
+            let point = c.point, gap = c.gap
+            let bin = Self.bin(c.normal), base = bin * (Self.directions + 1)
+            offer(base + Self.directions, rank: Self.rank(-gap), c)
+            if gap < beta {
+                for (i, score) in spatialScores(point, bin: bin).enumerated() { offer(base + i, rank: Self.rank(score), c) }
+            }
+            offer(Self.voxelSlot(point, center: center, orientation: orientation, size: size, grid: grid),
+                  rank: Self.rank(-gap), c)
+        }
+
+        /// A mesh-mesh edge candidate. Every candidate competes for the spatial slots, an inner one
+        /// outranking any outer one (rank: the inner flag over the top 21 ordered-score bits); only
+        /// inner candidates take the deepest slot of their bin and a voxel slot, the cell taken in
+        /// the frame and size of the mesh that owns the edge.
+        mutating func offerTiered(_ c: MeshCandidate, inner: Bool, owner: (position: F3, orientation: Quat), ownerSize: F3) {
+            let point = c.point, gap = c.gap
+            let bin = Self.bin(c.normal), base = bin * (Self.directions + 1)
+            for (i, score) in spatialScores(point, bin: bin).enumerated() {
+                offer(base + i, rank: (inner ? 1 << 21 : 0) | Self.orderedScore(score) >> 11, c)
+            }
+            guard inner else { return }
+            offer(base + Self.directions, rank: Self.rank(-gap), c)
+            let size = simd_max(ownerSize, F3(repeating: 1e-8))
+            offer(Self.voxelSlot(point, center: owner.position, orientation: owner.orientation, size: size,
+                                 grid: Self.voxelGrid(size)), rank: Self.rank(-gap), c)
+        }
+
+        /// Each winner once, at its first slot, in slot order.
         var winners: [MeshCandidate] {
             var seen = Set<Int>()
             return slots.keys.sorted().compactMap { slots[$0]!.candidate }.filter { seen.insert($0.id).inserted }
         }
     }
 
+    /// `margin` is the pair's contact reach; `surfaceMargins` the sum of the two surface margins,
+    /// which sets the edge search's precision and the inner reduction tier.
     static func collideMeshSDF(
         _ a: CPUCollider, _ bodyA: CollisionProxy, _ b: CPUCollider, _ bodyB: CollisionProxy,
-        margin: Float, assets: [ConvexHullAsset], contacts: inout [CPUContactPoint]
+        margin: Float, surfaceMargins: Float, assets: [ConvexHullAsset], contacts: inout [CPUContactPoint]
     ) {
         let poseA = a.worldPose(bodyA), poseB = b.worldPose(bodyB)
         let meshA = a.meshSDF != nil
         let mesh = meshA ? a : b, other = meshA ? b : a
         let meshPose = meshA ? poseA : poseB, otherPose = meshA ? poseB : poseA
         guard let field = mesh.meshSDF else { return }
-        var reduction = MeshReduction(center: meshPose.position, orientation: meshPose.orientation, size: field.size)
+        var reduction = MeshReduction(center: meshPose.position, orientation: meshPose.orientation, size: mesh.size)
 
         if other.isInfinitePlane {
             let n = otherPose.orientation.act(F3(0, 0, 1))
@@ -88,48 +148,33 @@ extension CPUNarrowPhase {
                 guard gap <= margin else { continue }
                 let onPlane = point - gap * n
                 reduction.offer(MeshCandidate(pointA: meshA ? point : onPlane, pointB: meshA ? onPlane : point,
-                                              normal: meshA ? -n : n, gap: gap, id: index))
+                                              normal: meshA ? -n : n, id: index))
             }
         } else if other.meshSDF != nil {
+            // Each contact edge of either mesh against the other's field: one candidate per edge,
+            // id (side << 28) | (edge << 2) | part, part 0 for an interior point, 1 for v0, 2 for v1.
             for side in 0..<2 {
-                let source = side == 0 ? a : b
+                let source = side == 0 ? a : b, target = side == 0 ? b : a
                 let sourcePose = side == 0 ? poseA : poseB, targetPose = side == 0 ? poseB : poseA
-                guard let targetField = (side == 0 ? b : a).meshSDF else { continue }
+                guard let targetField = target.meshSDF else { continue }
                 let inverse = targetPose.orientation.inverse
-                // As MeshContacts.metal: each edge's deepest interior point (part 0) and the
-                // endpoints it owns (parts 1 and 2), id (side << 28) | (edge << 2) | part.
-                func offer(_ local: F3, _ found: Float, _ id: Int) {
-                    var gap = found
-                    var direction = sampleClamped(targetField, local).direction
-                    if gap < 0, length_squared(direction) < 1e-6 {
-                        // Newton main's flat-interior recovery: the exact nearest surface point.
-                        let tolerance = 0.5 * simd_length(targetField.cellSize)
-                        if let closest = closestSurfacePoint(targetField, local, radius: (tolerance - gap) * 1.01) {
-                            let offset = closest - local, span = length(offset)
-                            if span > 0, abs(span + gap) <= tolerance { direction = offset; gap = -span }
-                        }
-                    }
-                    let magnitude = length(direction)
-                    direction = magnitude > 0 ? direction / magnitude : normalize(local + F3(0, 0, 1e-12))
-                    let outward = targetPose.orientation.act(direction)
-                    let point = targetPose.position + targetPose.orientation.act(local)
-                    let onTarget = point - gap * outward
-                    reduction.offer(MeshCandidate(
+                let rotation = inverse * sourcePose.orientation
+                let offset = inverse.act(sourcePose.position - targetPose.position)
+                // Inner tier: the margins plus the queried field's voxel radius, at most the reach.
+                let radius = 0.5 * length(targetField.cellSize)
+                let inner = surfaceMargins + min(radius, max(margin - surfaceMargins, 0))
+                for (index, edge) in source.meshEdges.prefix(0x03ff_ffff).enumerated() {
+                    let v0 = offset + rotation.act(edge.v0), v1 = offset + rotation.act(edge.v1)
+                    guard let found = edgeContact(targetField, v0, v1, owned: edge.owned, reach: margin,
+                                                  precision: surfaceMargins) else { continue }
+                    let outward = targetPose.orientation.act(found.direction)
+                    let point = targetPose.position + targetPose.orientation.act(found.local)
+                    let onTarget = point - found.gap * outward
+                    let candidate = MeshCandidate(
                         pointA: side == 0 ? point : onTarget, pointB: side == 0 ? onTarget : point,
-                        normal: side == 0 ? -outward : outward, gap: gap, id: id))
-                }
-                for (index, edge) in source.meshEdges.enumerated() {
-                    let v0 = inverse.act(sourcePose.position + sourcePose.orientation.act(edge.v0) - targetPose.position)
-                    let v1 = inverse.act(sourcePose.position + sourcePose.orientation.act(edge.v1) - targetPose.position)
-                    let midpoint = sampleClamped(targetField, 0.5 * (v0 + v1)).distance
-                    guard midpoint <= 0.5 * distance(v0, v1) + margin else { continue }
-                    let base = side << 28 | index << 2
-                    let (gap, local, endpoint) = edgeSearch(targetField, v0, v1, midpoint)
-                    if gap < margin, endpoint == 0 { offer(local, gap, base) }
-                    for (part, corner) in [(1, v0), (2, v1)] where edge.owned & UInt32(part) != 0 {
-                        let cornerGap = sampleClamped(targetField, corner).distance
-                        if cornerGap < margin { offer(corner, cornerGap, base | part) }
-                    }
+                        normal: side == 0 ? -outward : outward, id: side << 28 | index << 2 | Int(found.endpoint))
+                    reduction.offerTiered(candidate, inner: candidate.gap < inner, owner: sourcePose,
+                                          ownerSize: source.size)
                 }
             }
         } else {
@@ -148,7 +193,7 @@ extension CPUNarrowPhase {
                     reduction.offer(MeshCandidate(
                         pointA: meshA ? contact.onTriangle : contact.onConvex,
                         pointB: meshA ? contact.onConvex : contact.onTriangle,
-                        normal: meshA ? contact.normal : -contact.normal, gap: contact.gap, id: index << 3 | k))
+                        normal: meshA ? contact.normal : -contact.normal, id: index << 3 | k))
                 }
             }
         }
@@ -215,13 +260,33 @@ extension CPUNarrowPhase {
         return a + ab * (vb * denominator) + ac * (vc * denominator)
     }
 
+
     /// The field outside its grid: distance to the grid box plus the nearest grid value.
-    private static func sampleClamped(_ field: MeshSDF, _ point: F3) -> (distance: Float, direction: F3) {
+    private static func sampleClamped(_ field: MeshSDF, _ point: F3) -> Float {
         let upper = field.origin + F3(field.dimensions &- 1) * field.cellSize
         let clamped = simd_clamp(point, field.origin, upper)
-        guard let hit = field.sample(clamped) else { return (.greatestFiniteMagnitude, F3(0, 0, 1)) }
-        let outside = point - clamped, away = length(outside)
-        return (hit.distance + away, away > 0 ? outside / away : hit.gradient)
+        guard let hit = field.sample(clamped) else { return .greatestFiniteMagnitude }
+        return hit.distance + length(point - clamped)
+    }
+
+    /// A mesh-mesh contact normal (unnormalized): outside the grid box the unit vector from the
+    /// clamped point; inside, a centred difference with a half-cell step per axis of the clamped
+    /// field.
+    private static func contactGradient(_ field: MeshSDF, _ point: F3) -> F3 {
+        let upper = field.origin + F3(field.dimensions &- 1) * field.cellSize
+        let outside = point - simd_clamp(point, field.origin, upper)
+        if outside != .zero {
+            let away = length(outside)
+            if away > 0 { return outside / away }
+        }
+        var gradient = F3.zero
+        for axis in 0..<3 {
+            let h = 0.5 * field.cellSize[axis]
+            var step = F3.zero
+            step[axis] = h
+            gradient[axis] = (sampleClamped(field, point + step) - sampleClamped(field, point - step)) / (2 * h)
+        }
+        return gradient
     }
 
     /// The nearest point of a mesh's surface within `radius` of a point of its frame.
@@ -238,17 +303,71 @@ extension CPUNarrowPhase {
         return closest
     }
 
-    /// Newton's do_edge_sdf_collision_func: five Brent queries past the midpoint, then
-    /// both endpoints (endpoint 1 is v0, 2 is v1).
-    private static func edgeSearch(_ field: MeshSDF, _ v0: F3, _ v1: F3, _ midpoint: Float)
+    /// The contact of a contact edge (`v0`, `v1` in the field's frame) with the field, or nil:
+    /// the edge's deepest point, its gap and unit outward direction there, and which endpoint it
+    /// is (0 interior, 1 `v0`, 2 `v1`). An edge whose midpoint is past half its length plus the
+    /// reach has none, as a penetration that fails the inner cull of a 1-Lipschitz field, and an
+    /// endpoint the edge does not own (each corner is reported by its one owning edge).
+    private static func edgeContact(_ field: MeshSDF, _ v0: F3, _ v1: F3, owned: UInt32, reach: Float,
+                                    precision: Float) -> (local: F3, gap: Float, direction: F3, endpoint: UInt32)? {
+        let center = 0.5 * (v0 + v1)
+        let midpoint = sampleClamped(field, center)
+        let halfLength = 0.5 * distance(v0, v1)
+        guard midpoint <= halfLength + reach else { return nil }
+        var (gap, local, endpoint) = edgeSearch(field, v0, v1, midpoint, precision: precision)
+        if gap < precision {
+            let cull = halfLength + precision
+            let upper = field.origin + F3(field.dimensions &- 1) * field.cellSize
+            if length_squared(center - simd_clamp(center, field.origin, upper)) > cull * cull || midpoint > cull {
+                return nil
+            }
+        }
+        if endpoint != 0, owned & endpoint == 0 { return nil }
+        guard gap <= reach else { return nil }
+        var direction = contactGradient(field, local)
+        if gap < 0, length_squared(direction) < 1e-6 {
+            // Inside the mesh where the field has no usable gradient (a medial point): the exact
+            // nearest surface point gives the normal and depth, kept when it agrees with the field
+            // within the cell's half diagonal.
+            let tolerance = 0.5 * length(field.cellSize)
+            if let closest = closestSurfacePoint(field, local, radius: (tolerance - gap) * 1.01) {
+                let offset = closest - local, span = length(offset)
+                if span > 0, abs(span + gap) <= tolerance { direction = offset; gap = -span }
+            }
+        }
+        let magnitude = length(direction)
+        direction = magnitude > 0 ? direction / magnitude : normalize(local + F3(0, 0, 1e-12))
+        return (local, gap, direction, endpoint)
+    }
+
+    /// The deepest point of an edge in the field: a symmetric golden pair about the midpoint
+    /// narrows the bracket, then three Brent queries (five when the precision floor leaves no room
+    /// for the pair), then both endpoints, since a nonconvex field can have a deeper well at
+    /// either end. `endpoint` is 0 for an interior point, 1 for v0 and 2 for v1.
+    private static func edgeSearch(_ field: MeshSDF, _ v0: F3, _ v1: F3, _ midpoint: Float, precision: Float)
         -> (gap: Float, point: F3, endpoint: UInt32) {
         let golden: Float = 0.381966011
         let edge = v1 - v0
-        func f(_ t: Float) -> Float { sampleClamped(field, v0 + edge * t).distance }
+        let length2 = length_squared(edge)
+        let inverseLength: Float = length2 > 0 ? 1 / sqrt(length2) : 1e12
+        // Search precision: the margins, at most the field's voxel radius.
+        let floor = 0.5 * min(precision, 0.5 * length(field.cellSize)) * inverseLength
+        func f(_ t: Float) -> Float { sampleClamped(field, v0 + edge * t) }
         var a: Float = 0, b: Float = 1, x: Float = 0.5, w: Float = 0.5, v: Float = 0.5
         var fx = midpoint, fw = midpoint, fv = midpoint, d: Float = 0, e: Float = 0
-        for _ in 0..<5 {
-            let m = 0.5 * (a + b), tol: Float = 1e-2 * abs(x) + 1e-8, tol2 = 2 * tol
+        if floor < 0.25 {
+            let left = 0.5 - 0.5 * golden, right = 0.5 + 0.5 * golden
+            let fl = f(left), fr = f(right)
+            if fl < fx && fl <= fr {
+                (b, x, fx, w, fw, v, fv) = (0.5, left, fl, 0.5, midpoint, right, fr)
+            } else if fr < fx {
+                (a, x, fx, w, fw, v, fv) = (0.5, right, fr, 0.5, midpoint, left, fl)
+            } else {
+                (a, b, w, fw, v, fv) = (left, right, left, fl, right, fr)
+            }
+        }
+        for _ in 0..<(floor < 0.25 ? 3 : 5) {
+            let m = 0.5 * (a + b), tol = max(1e-2 * abs(x) + 1e-8, floor), tol2 = 2 * tol
             if abs(x - m) <= tol2 - 0.5 * (b - a) { break }
             var parabolic = false, trial: Float = 0
             if abs(e) > tol {
@@ -259,7 +378,8 @@ extension CPUNarrowPhase {
                 if q > 0 { p = -p } else { q = -q }
                 if abs(p) < 0.5 * abs(q * e) {
                     trial = p / q
-                    parabolic = x + trial - a >= tol2 && b - x - trial >= tol2
+                    let u = x + trial
+                    parabolic = u - a >= tol2 && b - u >= tol2
                 }
             }
             if parabolic {
@@ -283,8 +403,6 @@ extension CPUNarrowPhase {
                 }
             }
         }
-        // Brent's bracket only describes the local search: a nonconvex field can have a deeper
-        // well at either endpoint, so both are checked (Newton main).
         var bestT = x, best = fx, endpoint: UInt32 = 0
         let f0 = f(0)
         if f0 < best { (bestT, best, endpoint) = (0, f0, 1) }

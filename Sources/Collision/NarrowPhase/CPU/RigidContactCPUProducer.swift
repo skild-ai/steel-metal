@@ -309,7 +309,8 @@ public final class RigidContactCPUProducer {
                 if a.geometry.meshSDF != nil || b.geometry.meshSDF != nil {
                     CPUNarrowPhase.collideMeshSDF(
                         a.geometry, owner(ownerA), b.geometry, owner(ownerB),
-                        margin: margin, assets: scene.convexAssets, contacts: &contacts)
+                        margin: margin, surfaceMargins: a.collider.surfaceMargin + b.collider.surfaceMargin,
+                        assets: scene.convexAssets, contacts: &contacts)
                     count = contacts.count
                 } else {
                     switch CPUNarrowPhase.collideColliders(

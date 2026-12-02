@@ -3,6 +3,7 @@
 
 import XCTest
 import simd
+import Geometry
 import Scene
 @testable import Collision
 
@@ -281,5 +282,169 @@ final class ProducerParityTests: XCTestCase {
                 XCTAssertEqual(stream.materials[index].restitution, 0.5, accuracy: 1e-6)
             }
         }
+    }
+}
+
+/// Mesh-mesh pairs: the CPU and Metal narrow phases run the same contact rules (contact edges,
+/// edge search, endpoint ownership, two-tier reduction), so they must agree on every contact, not
+/// only the deepest: the same feature keys, and per key the same witnesses and normal.
+extension ProducerParityTests {
+    private struct EdgeFixture: Decodable {
+        struct Mesh: Decodable {
+            let name: String
+            let vertices: [[Float]]
+            let triangles: [[Int]]
+        }
+        let meshes: [Mesh]
+    }
+
+    /// The contact-edge reference meshes of the geometry tests (star prism, grooved bar, split box).
+    private static func edgeFixtureMeshes() throws -> [String: SurfaceMesh] {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("GeometryTests/Fixtures/contact-edges.json")
+        let fixture = try JSONDecoder().decode(EdgeFixture.self, from: Data(contentsOf: url))
+        return Dictionary(uniqueKeysWithValues: fixture.meshes.map { mesh in
+            (mesh.name, SurfaceMesh(vertices: mesh.vertices.map { F3($0[0], $0[1], $0[2]) }, normals: [],
+                                    triangles: mesh.triangles.map { ($0[0], $0[1], $0[2]) }))
+        })
+    }
+
+    private static func boxMesh(_ h: F3) -> SurfaceMesh {
+        let corners = (0..<8).map { i in F3(i & 1 == 0 ? -h.x : h.x, i & 2 == 0 ? -h.y : h.y, i & 4 == 0 ? -h.z : h.z) }
+        let quads = [(0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)]
+        return SurfaceMesh(vertices: corners, normals: [],
+                           triangles: quads.flatMap { [($0.0, $0.1, $0.2), ($0.0, $0.2, $0.3)] })
+    }
+
+    /// A square tube along z: outer half width 0.04, a 0.015 square hole, z in [-0.02, 0.02].
+    private static func tubeMesh() -> SurfaceMesh {
+        let rings: [[F3]] = [-0.02 as Float, 0.02].flatMap { z in
+            [0.04 as Float, 0.015].map { r in [F3(-r, -r, z), F3(r, -r, z), F3(r, r, z), F3(-r, r, z)] }
+        }
+        var triangles: [(Int, Int, Int)] = []
+        func quad(_ a: Int, _ b: Int, _ c: Int, _ d: Int) { triangles += [(a, b, c), (a, c, d)] }
+        for i in 0..<4 {
+            let j = (i + 1) % 4
+            quad(i, j, j + 8, i + 8)
+            quad(j + 4, i + 4, i + 12, j + 12)
+            quad(i + 8, j + 8, j + 12, i + 12)
+            quad(j, i, i + 4, j + 4)
+        }
+        return SurfaceMesh(vertices: rings.flatMap { $0 }, normals: [], triangles: triangles)
+    }
+
+    /// A closed n-sided prism along z (a disc for small heights): rim, caps fanned from their centres.
+    private static func discMesh(sides: Int, radius: Float, halfHeight: Float) -> SurfaceMesh {
+        var vertices = [F3(0, 0, -halfHeight), F3(0, 0, halfHeight)]
+        for i in 0..<sides {
+            let angle = Float(i) / Float(sides) * 2 * .pi
+            vertices += [F3(radius * cos(angle), radius * sin(angle), -halfHeight),
+                         F3(radius * cos(angle), radius * sin(angle), halfHeight)]
+        }
+        var triangles: [(Int, Int, Int)] = []
+        for i in 0..<sides {
+            let b0 = 2 + 2 * i, t0 = b0 + 1, b1 = 2 + 2 * ((i + 1) % sides), t1 = b1 + 1
+            triangles += [(b0, b1, t1), (b0, t1, t0), (0, b1, b0), (1, t0, t1)]
+        }
+        return SurfaceMesh(vertices: vertices, normals: [], triangles: triangles)
+    }
+
+    /// Two mesh colliders: `a` static at its pose, `b` dynamic at its pose.
+    private static func meshPair(
+        _ name: String, _ a: MeshSDF, _ poseA: (F3, Quat), _ b: MeshSDF, _ poseB: (F3, Quat),
+        surfaceMargin: Float = 0, margin: Float = 0.0005
+    ) -> PhysicsScene {
+        var scene = PhysicsScene(name: name)
+        scene.settings.collisionMargin = margin
+        for (field, pose, density) in [(a, poseA, Float(0)), (b, poseB, Float(1))] {
+            let body = scene.addBody(size: field.size, density: density, friction: 0.5, position: pose.0,
+                                     rotation: pose.1, collisionEnabled: false)
+            var collider = SceneCollider(body: body, meshSDF: field, friction: 0.5)
+            collider.surfaceMargin = surfaceMargin
+            scene.colliders.append(collider)
+        }
+        return scene
+    }
+
+    static func meshPairScenes() throws -> [PhysicsScene] {
+        let rotation: (Float, F3) -> Quat = CollisionTestSupport.rotation
+        let meshes = try edgeFixtureMeshes()
+        let star = try MeshSDF(mesh: XCTUnwrap(meshes["star_prism"]), maxResolution: 48, margin: 0.002)
+        let bar = try MeshSDF(mesh: XCTUnwrap(meshes["grooved_bar"]), maxResolution: 40, margin: 0.002)
+        let splitBox = try MeshSDF(mesh: XCTUnwrap(meshes["split_box"]), resolution: 32, padding: 0.003)
+        let slab = try MeshSDF(mesh: boxMesh(F3(0.05, 0.05, 0.005)), maxResolution: 64, margin: 0.003)
+        let cube = try MeshSDF(mesh: boxMesh(F3(repeating: 0.01)), maxResolution: 32, margin: 0.002)
+        let tube = try MeshSDF(mesh: tubeMesh(), resolution: 40, padding: 0.01)
+        let peg = try MeshSDF(mesh: boxMesh(F3(0.0147, 0.0146, 0.03)), maxResolution: 48, margin: 0.002)
+        let fineSlab = try MeshSDF(mesh: boxMesh(F3(0.05, 0.05, 0.005)), maxResolution: 128, margin: 0.003)
+        let disc = try MeshSDF(mesh: discMesh(sides: 64, radius: 0.02, halfHeight: 0.004), maxResolution: 64, margin: 0.003)
+        let finePeg = try MeshSDF(mesh: boxMesh(F3(0.0147, 0.0146, 0.03)), maxResolution: 96, margin: 0.005)
+        let identity = CollisionTestSupport.identity
+        // A cube's diagonal points down: the corner sits 0.4 mm into the slab's top face (z = 0).
+        let cornerDown = (rotation(0.031, F3(0.2, 1, 0.1)) * Quat(from: normalize(F3(1, 1, 1)), to: F3(0, 0, -1)))
+            .normalized
+        let lowest = (0..<8).map { i in
+            cornerDown.act(F3(i & 1 == 0 ? -0.01 : 0.01, i & 2 == 0 ? -0.01 : 0.01, i & 4 == 0 ? -0.01 : 0.01)).z
+        }.min()!
+        return [
+            // The star prism (z in [0, 0.01]) pressed 0.4 mm into the grooved bar's top (z = 0.03).
+            meshPair("star on grooved bar", bar, (F3(0, 0, -0.015), identity),
+                     star, (F3(0.0013, -0.0007, 0.0096 - 0.005), rotation(0.021, F3(1, 0.4, 0)))),
+            // The split box lying on the star prism's top face (z = 0.01) with a tilt, 0.3 mm deep.
+            meshPair("split box on star", star, (F3(0, 0, -0.005), identity),
+                     splitBox, (F3(0.0011, 0.0006, 0.015), rotation(0.043, F3(0.3, -1, 0))), surfaceMargin: 0.0002),
+            meshPair("tilted box on a corner", slab, (F3(0, 0, -0.005), identity),
+                     cube, (F3(0.0007, -0.0004, -0.0004 - lowest), cornerDown)),
+            // Two tubes crossed at a quarter turn: deep interpenetration on both sides of each opening.
+            meshPair("interpenetrating tubes", tube, (.zero, identity),
+                     tube, (F3(0.0009, -0.0012, 0.0004), (rotation(.pi / 2, F3(0, 1, 0)) * rotation(0.05, F3(1, 0, 1))).normalized),
+                     margin: 0.001),
+            // A square peg in the tube's hole, tilted against opposite walls.
+            meshPair("peg in a hole", tube, (.zero, identity),
+                     peg, (F3(0.0002, 0.0001, 0.012), rotation(0.012, F3(1, 0.3, 0))), surfaceMargin: 0.0001),
+            // A finely divided disc tilted on a finely cooked slab: many rim candidates in one normal
+            // bin, and a reach past the slab's voxel radius, so the slot ranks decide the winners.
+            meshPair("tilted disc on a slab", fineSlab, (F3(0, 0, -0.005), identity),
+                     disc, (F3(0.0004, -0.0003, 0.004 - 0.0003 + 0.02 * sin(0.04)), rotation(0.04, F3(0.2, 1, 0))),
+                     surfaceMargin: 0.00005, margin: 0.002),
+            // A reach past the tube's voxel radius: candidates beyond it compete only for spatial slots.
+            meshPair("peg in a hole, wide reach", tube, (.zero, identity),
+                     finePeg, (F3(-0.0003, 0.0002, 0.011), rotation(0.009, F3(0.4, -1, 0))), margin: 0.004),
+        ]
+    }
+
+    func testMeshPairsAgreeOnEveryContact() throws {
+        try CollisionTestSupport.requireMetal()
+        var failures: [String] = []
+        for authored in try Self.meshPairScenes() {
+            for reversed in [false, true] {
+                var scene = authored
+                if reversed { scene.colliders.reverse() }
+                let name = "\(scene.name)\(reversed ? " (reversed)" : "")"
+                let cpu = CollisionTestSupport.world(try CollisionTestSupport.cpuContacts(scene, capacity: 1024), scene: scene)
+                let gpu = CollisionTestSupport.world(try CollisionTestSupport.gpuContacts(scene, capacity: 1024), scene: scene)
+                func key(_ c: WorldContact) -> SIMD3<Int32> { SIMD3(c.shapeA, c.shapeB, c.feature) }
+                let cpuKeys = Dictionary(cpu.map { (key($0), $0) }, uniquingKeysWith: { a, _ in a })
+                let gpuKeys = Dictionary(gpu.map { (key($0), $0) }, uniquingKeysWith: { a, _ in a })
+                if gpu.isEmpty { failures.append("\(name): no Metal contacts") }
+                if cpuKeys.count != cpu.count || gpuKeys.count != gpu.count {
+                    failures.append("\(name): repeated feature keys (cpu \(cpu.count), metal \(gpu.count))")
+                }
+                let onlyCPU = Set(cpuKeys.keys).subtracting(gpuKeys.keys).map(\.z).sorted()
+                let onlyGPU = Set(gpuKeys.keys).subtracting(cpuKeys.keys).map(\.z).sorted()
+                if !onlyCPU.isEmpty || !onlyGPU.isEmpty {
+                    failures.append("\(name): \(cpu.count) cpu / \(gpu.count) metal contacts; only cpu \(onlyCPU), only metal \(onlyGPU)")
+                }
+                var point: Float = 0, normal: Float = 0
+                for (k, c) in cpuKeys {
+                    guard let g = gpuKeys[k] else { continue }
+                    point = max(point, simd_distance(c.pointA, g.pointA), simd_distance(c.pointB, g.pointB))
+                    normal = max(normal, simd_length(c.normal - g.normal))
+                }
+                if point > 2e-5 { failures.append("\(name): witnesses differ by \(point) m") }
+                if normal > 1e-3 { failures.append("\(name): normals differ by \(normal)") }
+            }
+        }
+        XCTAssertTrue(failures.isEmpty, "\n" + failures.joined(separator: "\n"))
     }
 }
