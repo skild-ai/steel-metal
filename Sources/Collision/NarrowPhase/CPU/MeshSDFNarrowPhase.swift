@@ -107,7 +107,10 @@ extension CPUNarrowPhase {
         /// outranking any outer one (rank: the inner flag over the top 21 ordered-score bits); only
         /// inner candidates take the deepest slot of their bin and a voxel slot, the cell taken in
         /// the frame and size of the mesh that owns the edge.
-        mutating func offerTiered(_ c: MeshCandidate, inner: Bool, owner: (position: F3, orientation: Quat), ownerSize: F3) {
+        mutating func offerTiered(
+            _ c: MeshCandidate, inner: Bool, owner: (position: F3, orientation: Quat),
+            ownerSize: F3, ownerGrid: SIMD3<Int>
+        ) {
             let point = c.point, gap = c.gap
             let bin = Self.bin(c.normal), base = bin * (Self.directions + 1)
             for (i, score) in spatialScores(point, bin: bin).enumerated() {
@@ -115,9 +118,8 @@ extension CPUNarrowPhase {
             }
             guard inner else { return }
             offer(base + Self.directions, rank: Self.rank(-gap), c)
-            let size = simd_max(ownerSize, F3(repeating: 1e-8))
-            offer(Self.voxelSlot(point, center: owner.position, orientation: owner.orientation, size: size,
-                                 grid: Self.voxelGrid(size)), rank: Self.rank(-gap), c)
+            offer(Self.voxelSlot(point, center: owner.position, orientation: owner.orientation, size: ownerSize,
+                                 grid: ownerGrid), rank: Self.rank(-gap), c)
         }
 
         /// Each winner once, at its first slot, in slot order.
@@ -163,6 +165,8 @@ extension CPUNarrowPhase {
                 // Inner tier: the margins plus the queried field's voxel radius, at most the reach.
                 let radius = 0.5 * length(targetField.cellSize)
                 let inner = surfaceMargins + min(radius, max(margin - surfaceMargins, 0))
+                let ownerSize = simd_max(source.size, F3(repeating: 1e-8))
+                let ownerGrid = MeshReduction.voxelGrid(ownerSize)
                 for (index, edge) in source.meshEdges.prefix(0x03ff_ffff).enumerated() {
                     let v0 = offset + rotation.act(edge.v0), v1 = offset + rotation.act(edge.v1)
                     guard let found = edgeContact(targetField, v0, v1, owned: edge.owned, reach: margin,
@@ -174,7 +178,7 @@ extension CPUNarrowPhase {
                         pointA: side == 0 ? point : onTarget, pointB: side == 0 ? onTarget : point,
                         normal: side == 0 ? -outward : outward, id: side << 28 | index << 2 | Int(found.endpoint))
                     reduction.offerTiered(candidate, inner: candidate.gap < inner, owner: sourcePose,
-                                          ownerSize: source.size)
+                                          ownerSize: ownerSize, ownerGrid: ownerGrid)
                 }
             }
         } else {
