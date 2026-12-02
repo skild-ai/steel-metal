@@ -56,9 +56,10 @@ final class ColoredOrderedScheduleTests: XCTestCase {
     }
 
     /// The budgets admit a world's joint rows first, then its contacts in contact order, greedily
-    /// (a later block that fits is admitted after an earlier one that did not). The expected drops
-    /// and overflow flags are the ones the single-thread reservation produced (035f800) before the
-    /// threadgroup shared it; the pile diverges from them within a frame if any admission differs.
+    /// (a later block that fits is admitted after an earlier one that did not). The drops and
+    /// overflow flags of the first frame are the ones the single-thread reservation produced
+    /// (035f800) before the threadgroup shared it. Later frames follow the pile's motion, which
+    /// the coloring shapes, so they are checked for repeating from run to run.
     func testFamilyBudgetsAdmitTheSameRowsAsTheSerialReservation() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         // Dropped contacts as ranges ("21,23-291"), then the overflow flags of each world.
@@ -73,29 +74,30 @@ final class ColoredOrderedScheduleTests: XCTestCase {
             }
             return parts.joined(separator: ",")
         }
-        var observed: [String] = []
         let input = try pile { $0.constraintFamilies = .init(articulation: 1, freeBody: 60) }
-        let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
-        for frames in [1, 9, 30] {
-            try advance(solver, frames)
-            observed.append(ranges(solver.contactFamilyDrops()) + " / " + solver.constraintOverflow().map(String.init).joined(separator: ","))
+        var runs: [[String]] = []
+        for _ in 0..<2 {
+            var observed: [String] = []
+            let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
+            for frames in [1, 9, 30] {
+                try advance(solver, frames)
+                observed.append(ranges(solver.contactFamilyDrops()) + " / " + solver.constraintOverflow().map(String.init).joined(separator: ","))
+            }
+            runs.append(observed)
         }
-        let expected: [String] = [
-            "20-21,23-291 / 5,0",
-            "27-28,31-36,41-42,45-63,65-171,173-271,273-316 / 5,0",
-            "23-315 / 5,0",
-        ]
-        XCTAssertEqual(observed, expected)
+        XCTAssertEqual(runs[0].first, "20-21,23-291 / 5,0")
+        XCTAssertEqual(runs[0], runs[1])
+        let expected = runs[0]
         // Contacts were dropped, and both the joint rows (1) and the contacts (4) overflowed.
         XCTAssertTrue(expected.allSatisfy { $0.hasSuffix(" / 5,0") && !$0.hasPrefix(" ") }, "\(expected)")
     }
 
-    /// The contact-order coloring colors in parallel rounds: no exact color may hold two contacts on
+    /// The coloring colors in parallel rounds: no exact color may hold two contacts on
     /// one moving body, and the poses repeat bit for bit from run to run.
     func testOrderedColorsShareNoBodyAndRepeatRunToRun() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        for order in [SteelPropagationColorOrder.contact] {
-            let input = try pile { $0.propagationColorOrder = order }
+        do {
+            let input = try pile { _ in }
             var runs: [[UInt32]] = []
             for run in 0..<3 {
                 let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device,
@@ -111,14 +113,14 @@ final class ColoredOrderedScheduleTests: XCTestCase {
                         colored += contacts.count
                         guard color < exact else { continue }
                         let bodies = contacts.flatMap { [pairs[$0].x, pairs[$0].y] }.filter { $0 >= 0 }
-                        XCTAssertEqual(Set(bodies).count, bodies.count, "\(order), frame \(frame), color \(color)")
+                        XCTAssertEqual(Set(bodies).count, bodies.count, "frame \(frame), color \(color)")
                     }
-                    XCTAssertGreaterThan(colored, 30, "\(order), frame \(frame)")
+                    XCTAssertGreaterThan(colored, 30, "frame \(frame)")
                 }
                 runs.append(solver.bodyPoses(world: 0).map(\.bitPattern))
             }
-            XCTAssertEqual(runs[0], runs[1], "\(order)")
-            XCTAssertEqual(runs[0], runs[2], "\(order)")
+            XCTAssertEqual(runs[0], runs[1])
+            XCTAssertEqual(runs[0], runs[2])
         }
     }
 }

@@ -173,6 +173,182 @@ final class ColoredRunToRunTests: XCTestCase {
         XCTAssertEqual(runs[0], runs[2])
     }
 
+    /// Sixteen boxes on a kinematic slab, sixteen more on top of them. The colors follow the
+    /// greedy first fit in the order of the bids (a fixed hash of a run's first contact): a
+    /// contact's exact color is the lowest one that no contact before it in that order holds on
+    /// one of its moving bodies, so every lower color holds such a contact. The kinematic slab
+    /// conflicts with nothing, so one exact color carries several of its contacts. Runs repeat
+    /// bit for bit.
+    func testColorsAreFirstFitInBidOrderAndSkipKinematicBodies() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let slab = SteelBody(mass: 0, inertia: F3(repeating: 0), shape: .box(F3(0.6, 0.6, 0.05)), friction: 0.6)
+        var articulations = [SteelArticulation(bodies: [slab], joints: [
+            SteelJoint(type: .free, parent: -1, child: 0,
+                       parentAnchor: Transform(position: F3(0, 0, 0.05), rotation: identity), armature: 0)])]
+        let box = SteelBody(mass: 0.4, inertia: F3(repeating: 0.0012), shape: .box(F3(repeating: 0.05)), friction: 0.6)
+        for k in 0..<32 {
+            let (i, j, layer) = (k % 4, (k / 4) % 4, k / 16)
+            let position = F3(Float(i) * 0.22 - 0.33, Float(j) * 0.22 - 0.33, 0.1 + 0.0505 + Float(layer) * 0.101)
+            articulations.append(SteelArticulation(bodies: [box], joints: [
+                SteelJoint(type: .free, parent: -1, child: 0, parentAnchor: Transform(position: position, rotation: identity),
+                           armature: 0)]))
+        }
+        var model = SteelModel(articulations: articulations, worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = false
+        var options = SteelOptions()
+        options.iterations = 6
+        let input = try ColoredSceneInput(name: "kinematic slab", model: model, state: SteelState(model: model),
+                                          options: options, frameDuration: 1.0 / 120, substeps: 2)
+        let scene = try ColoredScenePacker.pack(input)
+        var runs: [[UInt32]] = []
+        for run in 0..<2 {
+            let solver = try ColoredSolver(scene: scene, device: device, keepsGPUWarm: false)
+            var slabShared = false
+            for frame in 0..<120 {
+                try advance(solver, 1)
+                guard frame % 10 == 9 else { continue }
+                let (pairs, exact) = solver.contactBodies()
+                let colors = solver.propagationContactColors()
+                func moving(_ contact: Int) -> Set<Int> { Set([pairs[contact].x, pairs[contact].y].filter { $0 > 0 }) }
+                // Contacts with a color of their own (not waiting in the tail), and each one's run:
+                // the consecutive colored contacts of one pair, which bid as their first.
+                let tail = solver.tailColor()
+                let colored = Set(colors.enumerated().filter { $0.offset != tail }.flatMap(\.element))
+                func head(_ contact: Int) -> Int {
+                    var c = contact
+                    while c > 0 && colored.contains(c - 1) && pairs[c - 1] == pairs[c] { c -= 1 }
+                    return c
+                }
+                func bid(_ contact: Int) -> UInt32 { (UInt32(head(contact)) &* 0x9e37_79b1) & 0x7fff_ffff }
+                func before(_ other: Int, _ contact: Int) -> Bool {
+                    head(other) == head(contact) ? other < contact : bid(other) > bid(contact)
+                }
+                for (color, contacts) in colors.enumerated() where color < exact {
+                    XCTAssertEqual(contacts, contacts.sorted(), "run \(run), frame \(frame), color \(color)")
+                    let bodies = contacts.flatMap { moving($0) }
+                    XCTAssertEqual(Set(bodies).count, bodies.count, "run \(run), frame \(frame), color \(color) shares a body")
+                    slabShared = slabShared || contacts.filter { pairs[$0].x == 0 || pairs[$0].y == 0 }.count > 1
+                    for c in contacts {
+                        for lower in 0..<color {
+                            XCTAssertTrue(colors[lower].contains { before($0, c) && !moving($0).isDisjoint(with: moving(c)) },
+                                          "run \(run), frame \(frame): contact \(c) in color \(color) skipped free color \(lower)")
+                        }
+                    }
+                }
+            }
+            XCTAssertTrue(slabShared, "the kinematic slab must not conflict")
+            try solver.checkCapacity()
+            let poses = solver.bodyPoses(world: 0)
+            for body in 1..<33 { XCTAssertGreaterThan(poses[8 * body + 2], 0.12, "box \(body) stays on the slab") }
+            runs.append(poses.map(\.bitPattern))
+        }
+        XCTAssertEqual(runs[0], runs[1])
+    }
+
+    /// Balls thrown down onto a loaded tray land between detections: their contacts were not within
+    /// their gaps when the colors were chosen, so they wait in the tail, which shares the tray
+    /// with every ball and must be solved one row after another. The tray's own load overflows
+    /// into the batches, so the tail's rows are built beside shared bodies. The tail holds rows on
+    /// one body, the balls end above the tray, and runs (with and without the keep-warm kernel,
+    /// which changes how threads are scheduled) repeat bit for bit.
+    func testLateContactsInTheTailAreSolvedInOrder() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let tray = SteelBody(mass: 6, inertia: F3(0.6, 0.6, 1.1), shape: .box(F3(0.5, 0.5, 0.03)), friction: 0.7)
+        var articulations = [SteelArticulation(bodies: [tray], joints: [
+            SteelJoint(type: .free, parent: -1, child: 0,
+                       parentAnchor: Transform(position: F3(0, 0, 0.03), rotation: identity), armature: 0)])]
+        let box = SteelBody(mass: 0.4, inertia: F3(repeating: 0.0012), shape: .box(F3(repeating: 0.05)), friction: 0.6)
+        for k in 0..<16 {
+            let position = F3(Float(k % 4) * 0.21 - 0.315, Float(k / 4) * 0.21 - 0.315, 0.06 + 0.051)
+            articulations.append(SteelArticulation(bodies: [box], joints: [
+                SteelJoint(type: .free, parent: -1, child: 0, parentAnchor: Transform(position: position, rotation: identity),
+                           armature: 0)]))
+        }
+        let ball = SteelBody(mass: 0.1, inertia: F3(repeating: 0.0001), shape: .sphere(radius: 0.03), friction: 0.5)
+        for k in 0..<9 {
+            let position = F3(Float(k % 3) * 0.21 - 0.105 + 0.105, Float(k / 3) * 0.21 - 0.105 + 0.105, 0.36)
+            articulations.append(SteelArticulation(bodies: [ball], joints: [
+                SteelJoint(type: .free, parent: -1, child: 0, parentAnchor: Transform(position: position, rotation: identity),
+                           armature: 0)]))
+        }
+        var model = SteelModel(articulations: articulations, worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        var state = SteelState(model: model)
+        for k in 0..<9 { state.qd[6 * (17 + k) + 2] = -4 }
+        var options = SteelOptions()
+        options.contactWarmStart = true
+        options.iterations = 6
+        let input = try ColoredSceneInput(name: "thrown balls", model: model, state: state, options: options,
+                                          frameDuration: 1.0 / 60, substeps: 8)
+        let scene = try ColoredScenePacker.pack(input)
+        var runs: [[UInt32]] = [], longestTail = 0
+        for run in 0..<4 {
+            let solver = try ColoredSolver(scene: scene, device: device, keepsGPUWarm: run % 2 == 1)
+            for _ in 0..<60 {
+                try advance(solver, 1)
+                let colors = solver.propagationContactColors()
+                let tail = solver.tailColor()
+                if tail < colors.count { longestTail = max(longestTail, colors[tail].count) }
+            }
+            try solver.checkCapacity()
+            let poses = solver.bodyPoses(world: 0)
+            for k in 0..<9 { XCTAssertGreaterThan(poses[8 * (17 + k) + 2], 0.06, "ball \(k) stays above the tray") }
+            runs.append(poses.map(\.bitPattern))
+        }
+        XCTAssertGreaterThan(longestTail, 1, "the balls' landings must reach the tail")
+        for run in 1..<4 { XCTAssertEqual(runs[0], runs[run], "run \(run)") }
+    }
+
+    /// A frictionless box thrown down lands between detections, so its four corner contacts wait in
+    /// the tail, all on one body. One sweep (no velocity pass, no warm start) solved in order stops
+    /// the box: each corner sees what the corners before it did. Solved side by side, each corner
+    /// would take the whole approach and the box would leave the ground.
+    ///
+    /// A loaded tray beside it puts its surplus in the batches, so the rows are built with shares.
+    /// The tail has none: the tray stands where a lookup of the tail's color as a batch would read
+    /// its counts, which would make the box respond as if split and leave it falling.
+    func testTailRowsSeeTheRowsBeforeThem() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        func scene(trayIndex: Int) throws -> ColoredPackedScene {
+            let thrown = SteelBody(mass: 1, inertia: F3(repeating: 0.0067), shape: .box(F3(repeating: 0.1)), friction: 0)
+            let tray = SteelBody(mass: 6, inertia: F3(0.6, 0.6, 1.1), shape: .box(F3(0.5, 0.5, 0.03)), friction: 0.7)
+            let box = SteelBody(mass: 0.4, inertia: F3(repeating: 0.0012), shape: .box(F3(repeating: 0.05)), friction: 0.6)
+            func free(_ body: SteelBody, _ position: F3) -> SteelArticulation {
+                SteelArticulation(bodies: [body], joints: [
+                    SteelJoint(type: .free, parent: -1, child: 0, parentAnchor: Transform(position: position, rotation: identity),
+                               armature: 0)])
+            }
+            var loaded = (0..<16).map { k in free(box, F3(3 + Float(k % 4) * 0.21 - 0.315, Float(k / 4) * 0.21 - 0.315, 0.111)) }
+            loaded.insert(free(tray, F3(3, 0, 0.03)), at: trayIndex - 1)
+            var model = SteelModel(articulations: [free(thrown, F3(0, 0, 0.16))] + loaded, worlds: 1, gravity: F3(0, 0, -9.81))
+            model.groundEnabled = true
+            model.groundFriction = 0
+            var state = SteelState(model: model)
+            state.qd[2] = -3
+            var options = SteelOptions()
+            options.iterations = 1
+            options.velocityIterations = 0
+            options.contactWarmStart = false
+            return try ColoredScenePacker.pack(ColoredSceneInput(name: "thrown box", model: model, state: state,
+                                                                 options: options, frameDuration: 1.0 / 30, substeps: 8))
+        }
+        // With fewer than eight exact colors, a lookup of the tail's color (63) as a batch for
+        // body 0 reads the counts of body 7, the tray.
+        let solver = try ColoredSolver(scene: scene(trayIndex: 7), device: device, keepsGPUWarm: false)
+        var tailRows = 0
+        for _ in 0..<3 {
+            try advance(solver, 1)
+            let colors = solver.propagationContactColors(), tail = solver.tailColor()
+            if tail < colors.count { tailRows = max(tailRows, colors[tail].count) }
+        }
+        XCTAssertLessThan(solver.contactBodies().exactColors, 8, "the tray's surplus must go to the batches")
+        let twist = try solver.bodyTwists(world: 0)[0]
+        XCTAssertGreaterThan(tailRows, 1, "the landing must reach the tail")
+        XCTAssertLessThan(twist.linear.z, 0.2, "the box must not leave the ground")
+        XCTAssertGreaterThan(twist.linear.z, -0.5, "the box must stop")
+        XCTAssertGreaterThan(solver.bodyPoses(world: 0)[2], 0.09, "the box must stay on the ground")
+    }
+
     /// A scene of thousands of bodies, whose prepare, coloring and solve the host sequences over
     /// many threadgroups: two runs of close-packed spheres settling onto the ground repeat bit for bit.
     func testWideSceneRepeatsBitForBit() throws {

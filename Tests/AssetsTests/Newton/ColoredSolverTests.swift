@@ -90,11 +90,33 @@ final class ColoredSolverTests: XCTestCase {
         XCTAssertEqual(outcomes.count, 1, "the ragdoll ended in \(outcomes.count) different states over 8 runs")
     }
 
+    /// A colored scene folder may still carry `deterministic` (every run repeats now): either value
+    /// is accepted and changes nothing in the packed scene.
+    func testColoredSceneAcceptsAndIgnoresDeterministic() throws {
+        let source = ColoredFixtures.scene("kinematic")
+        let reference = try ColoredScenePacker.pack(ColoredSceneInput(newtonScene: SteelScene.load(from: source)))
+        for value in [0, 1] {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("deterministic-\(value)-\(UUID())")
+            try FileManager.default.copyItem(at: source, to: folder)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let file = folder.appendingPathComponent("scene.json")
+            var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+            var solver = json["solver"] as? [String: Any] ?? [:]
+            solver["deterministic"] = value
+            json["solver"] = solver
+            try JSONSerialization.data(withJSONObject: json).write(to: file)
+            let packed = try ColoredScenePacker.pack(ColoredSceneInput(newtonScene: SteelScene.load(from: folder)))
+            XCTAssertEqual(packed.constants, reference.constants, "deterministic = \(value)")
+        }
+    }
+
     /// A scene stepped in one threadgroup and the same scene with prepare and the solve sequenced
     /// over many threadgroups, as large scenes are, give the same poses bit for bit on these
     /// scenes. The two forms do the same arithmetic, but their kernels are compiled with fast
     /// math, which rounds some expressions differently in each: scenes with many contacts (a
-    /// pile, a tower) differ in a float's last bit, so they are not compared here.
+    /// pile, a tower) differ in a float's last bit, so they are not compared here. The kinematic
+    /// scene's contacts on its kinematic bodies conflict with nothing, so they take exact colors,
+    /// which the sequenced form solves in a kernel of their own: it agrees to rounding.
     func testBothFormsOfTheStepAgree() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         for folder in [
@@ -109,7 +131,12 @@ final class ColoredSolverTests: XCTestCase {
                 keepsGPUWarm: false)
             try step(one, frames: 90)
             try step(many, frames: 90)
-            XCTAssertEqual(poses(one), poses(many), "\(folder.lastPathComponent): the two forms differ")
+            if folder.lastPathComponent == "kinematic" {
+                let difference = zip(poses(one), poses(many)).map { abs($0 - $1) }.max() ?? 0
+                XCTAssertLessThan(difference, 1e-5, "kinematic: the two forms differ")
+            } else {
+                XCTAssertEqual(poses(one), poses(many), "\(folder.lastPathComponent): the two forms differ")
+            }
         }
     }
 

@@ -272,7 +272,7 @@ public struct ColoredSceneInput: Sendable {
         public var closureCompliance = 0.02
 
         public var momentum = false
-        /// Place contacts between links of one articulation in the colored propagation sweep.
+        /// Deprecated: has no effect (SteelPropagationColorOrder).
         public var propagationColorOrder: SteelPropagationColorOrder = .native
         public var contactsThenJoints = false
         public var velocityIterations = 0.0

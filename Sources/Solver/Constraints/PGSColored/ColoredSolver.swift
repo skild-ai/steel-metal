@@ -832,6 +832,14 @@ public final class ColoredSolver {
         }
     }
 
+    /// For tests: the color that holds the tail in the last finished substep (its rows wait from
+    /// the detection, and are solved one after another).
+    func tailColor(world: Int = 0) -> Int {
+        waitUntilIdle()
+        let s = worldContents(buffers[.schedule]!, world).assumingMemoryBound(to: UInt32.self)
+        return Int(s[observationConstant("S_META") + 8])
+    }
+
     /// For tests: the torsion rows of same-articulation contacts in the last finished substep, in
     /// the order the dense sweep meets them, as the dense slot of each row's contact.
     func denseTorsionContactSlots(world: Int = 0) -> [Int] {
@@ -856,7 +864,7 @@ public final class ColoredSolver {
     }
 
     /// For tests: the two bodies (-1 for the world) of each contact of the last finished substep,
-    /// and how many of its colors are exact.
+    /// and how many of its colors are exact (the batches and the tail follow them).
     func contactBodies(world: Int = 0) -> (pairs: [SIMD2<Int>], exactColors: Int) {
         waitUntilIdle()
         let c = worldContents(buffers[.contacts]!, world).assumingMemoryBound(to: SIMD4<Float>.self)

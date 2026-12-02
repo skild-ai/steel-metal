@@ -22,8 +22,8 @@
 // schedule[S_META + 4] tells prepare whether this substep's list is a new one.
 //
 // After a detection the candidates are also colored, once, for every substep until the next one
-// (Prepare.metal, "Colors and batches"). For the native torsion order this stage sizes the
-// palette and prepare assigns the colors from the active contacts in each substep.
+// (Prepare.metal, "Colors"): the candidates within their gaps take exact colors, greedy first fit
+// in a fixed hashed order of their indices; the rest wait in the tail (Common.metal, tail_color).
 //
 // A candidate is eight records: the five of a contact, the shapes' friction pair with the gap the
 // shapes allow in z and the contact's color in w, and the witness on body a and on body b. The
@@ -86,31 +86,25 @@ static inline bool holds_every_color(BODY_SCRATCH uint* body_colors, int body, u
     return true;
 }
 
-// A contact's bid in a coloring round: distinct for every contact and never zero. The contacts
-// within their gaps bid above the others. Below that the heavier pairs bid higher, in steps of
-// a factor of the square root of two in the pair's reduced mass (a body nothing can move counts
-// as infinitely heavy): when a body carries more contacts than there are exact colors, the ones
-// that bear its load keep them, and the surplus that goes to the batches is its lightest
-// partners. A carton held by a gripper keeps the finger contacts exact while the cereal in it
-// shares it. Among equals the bids are hashed, which keeps the chains of contacts waiting on
-// each other short.
-static inline uint priority(Bodies bodies, uint contact, int a, int b, bool within_gap) {
-    const float compliance =
-        (bodies.is_fixed(a) ? 0.0f : bodies.inverse_mass(a)) + (bodies.is_fixed(b) ? 0.0f : bodies.inverse_mass(b));
-    const uint heaviness = compliance > 0 ? uint(clamp(32.0f - floor(2.0f * log2(compliance)), 1.0f, 62.0f)) : 63u;
-    return (within_gap ? 0x80000000u : 0u) | (heaviness << 25) | ((contact * 0x9e3779b1u) & 0x1ffffffu);
-}
+// At most this many coloring rounds; the jobs still waiting then take batches (overflow_color),
+// so a coloring always ends. Hashed bids make long waiting chains rare.
+constant uint color_rounds = 256u;
 
-// The color of a candidate's work record while it waits for one, and of a candidate that gets none.
-enum : uint { uncolored = 0xffffffffu, no_color = 0xfffffffeu };
+// The color of a candidate's work record while it waits for one; of a candidate that gets none
+// (dropped by the reduction, or inside one articulation, whose rows are dense); and of one that
+// was not within its gap at the detection, which waits in the tail.
+enum : uint { uncolored = 0xffffffffu, no_color = 0xfffffffeu, late = 0xfffffffdu };
 
-// How many exact colors to use, from the number of bodies carrying each number of contacts (the
-// last bucket holds every body with NCOL or more). Batches trade exactness for a shorter sweep, so
-// only outliers go there: the palette is the smallest that all but one body in fifty (at least one
-// body) fit, and it is used only when it and the batches together are shorter than the palette
-// every body would fit. Otherwise every contact gets an exact color.
+// How many exact colors to use, from the number of bodies carrying each number of contacts
+// within their gaps (the last bucket holds every body with NCOL or more). The batches that follow
+// the exact colors trade exactness for a shorter sweep, so only outliers go there: the palette is
+// the smallest that all but one body in fifty (at least one body) fit, and it is used only when
+// it and the batches together are shorter than the palette every body would fit. Otherwise every
+// contact within its gap gets an exact color. The palette leaves room for the batches before the
+// tail: a body with more contacts than that (a pile on one body) shares the surplus in them, since
+// solving them one after another would cost a color, or a step of the tail, for each.
 static inline uint choose_palette(threadgroup atomic_uint* bodies_carrying) {
-    const uint limit = NCOL - NBATCH;
+    const uint limit = tail_color - NBATCH;
     uint largest = 0u, carrying = 0u;
     for (uint n = 1u; n <= NCOL; n++) {
         const uint bodies = atomic_load_explicit(&bodies_carrying[n], memory_order_relaxed);
@@ -134,6 +128,8 @@ static inline uint choose_palette(threadgroup atomic_uint* bodies_carrying) {
     return max(palette, 1u);
 }
 
+// The batch of a contact that finds no exact color: the palette always leaves room for the
+// batches before the tail (choose_palette).
 static inline uint overflow_color(uint exact, uint contact) {
     return exact + contact % NBATCH;
 }
@@ -207,64 +203,47 @@ struct Refresh {
             atomic_store_explicit(&contacts_of_body[i], 0u, memory_order_relaxed);
         }
     }
-    // The palette is sized by the contacts that are within their gaps now: the others are
-    // candidates only, and most never become rows. Contacts inside one articulation become dense
-    // rows, which are not colored.
-    void count_touching(uint first, uint stride, uint found) const {
-        const Bodies bodies{scene_f};
-        for (uint c = first; c < found; c += stride) {
-            const uint o = 1u + c * candidate_records;
-            const auto ids = ManifoldContactIDs::from_storage(candidates[o + 2u]);
-            if (bodies.dense_contact(ids.a(), ids.b()) || candidates[o].w > candidates[o + 5u].z) {
-                continue;
-            } // also the dropped ones
-            const int a = bodies.contact_conflict_body(ids.a()), b = bodies.contact_conflict_body(ids.b());
-            if (a >= 0) {
-                atomic_fetch_add_explicit(&contacts_of_body[uint(a)], 1u, memory_order_relaxed);
-            }
-            if (b >= 0) {
-                atomic_fetch_add_explicit(&contacts_of_body[uint(b)], 1u, memory_order_relaxed);
-            }
-        }
-    }
     // The coloring works on one small record per candidate, so that a round reads little: its two
-    // bodies (plus one, zero for the world), its bid, and its color, or `uncolored` while it waits,
-    // or `no_color` for a candidate that gets none (dropped by the reduction, or inside one
-    // articulation).
+    // conflict bodies (plus one, zero for none), its bid, and its color, or `uncolored` while it
+    // waits, `late` for a candidate not within its gap now and `no_color` for one with no row
+    // (dropped by the reduction, or inside one articulation).
+    //
+    // Only the candidates within their gaps take exact colors, greedy first fit in the order of
+    // their bids: of two jobs that conflict, the one with the higher bid takes its color first, so
+    // the parallel rounds give exactly the colors of the greedy first fit taken one job at a time
+    // in that order. A bid is a fixed hash of the candidate's index (distinct for every index), so
+    // the order is a function of the contacts alone, and a chain of jobs that conflict one after
+    // another (a row of touching spheres, a stack) waits a few rounds instead of one round per
+    // link, as an order by index would make it. A run of consecutive candidates with the same two
+    // bodies is one job (the head bids; the others bid zero), colored in order by the thread that
+    // holds it.
     void mark_uncolored(uint first, uint stride, uint found) const {
         const Bodies bodies{scene_f};
         for (uint c = first; c < found; c += stride) {
             const uint o = 1u + c * candidate_records;
             const auto ids = ManifoldContactIDs::from_storage(candidates[o + 2u]);
             const int a = bodies.contact_conflict_body(ids.a()), b = bodies.contact_conflict_body(ids.b());
-            const bool live = candidates[o].w <= candidates[o + 5u].z;
-            const bool colored = candidates[o + 5u].z != never && !bodies.dense_contact(ids.a(), ids.b());
-#if COLOR_ORDER == 1
-            uint bid = (live ? 0x80000000u : 0u) | (0x7fffffffu - c);
-#if COLOR_ORDER == 1
-            // Consecutive witnesses with identical conflicts and priority class can take their
-            // colors in one visit. No earlier conflicting job can occur between them.
-            if (colored && c > 0u) {
+            const bool rows = candidates[o + 5u].z != never && !bodies.dense_contact(ids.a(), ids.b());
+            const bool live = rows && candidates[o].w <= candidates[o + 5u].z;
+            // Multiplying by an odd number permutes the 31-bit indices: the bids are distinct.
+            uint bid = 0x80000000u | ((c * 0x9e3779b1u) & 0x7fffffffu);
+            if (live && c > 0u) {
                 const uint prev = o - candidate_records;
                 const auto old = ManifoldContactIDs::from_storage(candidates[prev + 2u]);
-                if (old.a() == ids.a() && old.b() == ids.b() && candidates[prev + 5u].z != never &&
-                    live == (candidates[prev].w <= candidates[prev + 5u].z)) { bid = 0u; }
+                if (old.a() == ids.a() && old.b() == ids.b() && candidates[prev + 5u].z != never
+                    && candidates[prev].w <= candidates[prev + 5u].z) {
+                    bid = 0u;
+                }
             }
-#endif
-#else
-            const uint bid = priority(bodies, c, a, b, live);
-#endif
-            work[c] =
-                uint4(uint(a + 1), uint(b + 1), bid, colored ? uint(uncolored) : uint(no_color));
+            work[c] = uint4(uint(a + 1), uint(b + 1), bid, live ? uint(uncolored) : rows ? uint(late) : uint(no_color));
         }
     }
-    // A coloring round, in three loops. Each uncolored contact bids its priority on its two bodies;
-    // the one that holds the highest bid on both takes the lowest color neither body holds, and
-    // the rest wait for the next round. A body's contacts are therefore colored one a round, by
-    // one thread each, and the result does not depend on how the threads are scheduled. A contact
-    // on a body that already holds every exact color takes the batch its index picks, without
-    // waiting, as does one whose two bodies hold them all between them: that deals a body's
-    // surplus evenly and keeps a pair's points in different batches.
+    // A coloring round, in three loops. Each uncolored job bids on its two bodies; the one that
+    // holds the highest bid on both takes the lowest exact color neither body holds, and the rest
+    // wait for the next round. A body's jobs are therefore colored one a round, by one thread
+    // each, and the result does not depend on how the threads are scheduled. A job on a body that
+    // already holds every exact color overflows without waiting (overflow_color), as does one
+    // whose two bodies hold them all between them.
     void reset_bids(uint first, uint stride) const {
         for (uint body = first; body < NB; body += stride) {
             atomic_store_explicit(&contacts_of_body[body], 0u, memory_order_relaxed);
@@ -272,9 +251,7 @@ struct Refresh {
     }
     uint run_end(uint first, uint found) const {
         uint end = first + 1u;
-#if COLOR_ORDER == 1
         while (end < found && work[end].z == 0u) { ++end; }
-#endif
         return end;
     }
     // Device rounds publish through work. Local rounds already hold the end of the run
@@ -285,7 +262,7 @@ struct Refresh {
         const uint end = publish ? bound : run_end(first, bound);
         for (uint c = first; c < end; ++c) {
             const uint next = saturated ? uint(NCOL) : first_free_color(body_colors, a, b, exact);
-            const uint color = next == NCOL ? overflow_color(exact, c) : next;
+            const uint color = next != NCOL ? next : overflow_color(exact, c);
             if (publish) { candidates[1u + c * candidate_records + 5u].w = float(color); }
             else         { work[c].w = color; }
         }
@@ -314,25 +291,23 @@ struct Refresh {
     }
     void bid(uint first, uint stride, uint found, uint exact) const {
         for (uint c = first; c < found; c += stride) {
-#if COLOR_ORDER == 1
-            if (work[c].z == 0u) { continue; }
-#endif
             const uint4 w = work[c];
-            if (w.w == uncolored) { bid_run<false>(w, c, found, exact); }
+            if (w.z != 0u && w.w == uncolored) { bid_run<false>(w, c, found, exact); }
         }
     }
     void take_colors(uint first, uint stride, uint found, uint exact) const {
         for (uint c = first; c < found; c += stride) {
-#if COLOR_ORDER == 1
-            if (work[c].z == 0u) { continue; }
-#endif
             const uint4 w = work[c];
-            if (w.w == uncolored && !take_run<false>(w, c, found, exact)) {
+            if (w.z != 0u && w.w == uncolored && !take_run<false>(w, c, found, exact)) {
                 atomic_fetch_add_explicit(&waiting[0], 1u, memory_order_relaxed);
             }
         }
     }
-#if COLOR_ORDER == 1 && !BIG && !WIDE
+    // A candidate's color as stored: a color, the tail, or zero for one with no row.
+    static float stored_color(uint color) {
+        return color == no_color ? 0.0f : color == late ? float(tail_color) : float(color);
+    }
+#if !BIG && !WIDE
     // Keep each lane's contact-order runs through the bidding rounds. Only its owner
     // can change the run, and the disjoint runs can publish their final colors directly.
     void color_local_runs(uint worker, uint found, uint exact, threadgroup atomic_uint& left) const {
@@ -341,13 +316,13 @@ struct Refresh {
             const uint c = worker + i * refresh_threads;
             if (c >= found) { continue; }
             const uint4 w = work[c];
-            if (w.w == no_color) {
-                candidates[1u + c * candidate_records + 5u].w = 0;
+            if (w.w != uncolored) {
+                candidates[1u + c * candidate_records + 5u].w = stored_color(w.w);
             } else if (w.z != 0u) {
                 jobs[i] = uint4(w.xyz, run_end(c, found));
             }
         }
-        while (true) {
+        for (uint round = 0; round < color_rounds; ++round) {
             reset_bids(worker, refresh_threads);
             if (worker == 0u) { atomic_store_explicit(&left, 0u, memory_order_relaxed); }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -368,19 +343,22 @@ struct Refresh {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (pending == 0u) { return; }
         }
+        for (uint i = 0; i < refresh_runs_per_thread; ++i) {
+            const uint4 w = jobs[i];
+            if (w.z != 0u) { finish_run<true, true>(w, worker + i * refresh_threads, w.w, exact); }
+        }
     }
 #endif
     // The colors go to the candidates, where each substep's contact list takes them from.
     void store_colors(uint first, uint stride, uint found) const {
         for (uint c = first; c < found; c += stride) {
-            const uint color = work[c].w;
-            candidates[1u + c * candidate_records + 5u].w = color == no_color ? 0.0f : float(color);
+            candidates[1u + c * candidate_records + 5u].w = stored_color(work[c].w);
         }
     }
     // Rounds until no contact waits, in one threadgroup.
 #if !BIG && !WIDE
     void color_remaining(uint worker, uint found, uint exact, threadgroup atomic_uint& tg_left) const {
-        while (true) {
+        for (uint round = 0; round < color_rounds; ++round) {
             reset_bids(worker, refresh_threads);
             if (worker == 0u) {
                 atomic_store_explicit(&tg_left, 0u, memory_order_relaxed);
@@ -389,11 +367,8 @@ struct Refresh {
             bid(worker, refresh_threads, found, exact);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint c = worker; c < found; c += refresh_threads) {
-#if COLOR_ORDER == 1
-                if (work[c].z == 0u) { continue; }
-#endif
                 const uint4 w = work[c];
-                if (w.w == uncolored && !take_run<false>(w, c, found, exact)) {
+                if (w.z != 0u && w.w == uncolored && !take_run<false>(w, c, found, exact)) {
                     atomic_fetch_add_explicit(&tg_left, 1u, memory_order_relaxed);
                 }
             }
@@ -404,11 +379,19 @@ struct Refresh {
                 break;
             }
         }
+        finish_waiting(worker, found, exact);
         threadgroup_barrier(mem_flags::mem_device);
+    }
+    // After the last round: the jobs still waiting take batches.
+    void finish_waiting(uint worker, uint found, uint exact) const {
+        for (uint c = worker; c < found; c += refresh_threads) {
+            const uint4 w = work[c];
+            if (w.z != 0u && w.w == uncolored) { finish_run<false, true>(w, c, found, exact); }
+        }
     }
 #else
     void color_remaining(uint worker, uint found, uint exact) const {
-        while (true) {
+        for (uint round = 0; round < color_rounds; ++round) {
             reset_bids(worker, refresh_threads);
             if (worker == 0u) {
                 atomic_store_explicit(&waiting[0], 0u, memory_order_relaxed);
@@ -429,10 +412,30 @@ struct Refresh {
                 break;
             }
         }
+        // After the last round: the jobs still waiting take batches.
+        for (uint c = worker; c < found; c += refresh_threads) {
+            const uint4 w = work[c];
+            if (w.z != 0u && w.w == uncolored) { finish_run<false, true>(w, c, found, exact); }
+        }
         threadgroup_barrier(mem_flags::mem_device);
     }
 #endif
-    // The palette, from the number of bodies carrying each number of touching contacts.
+    // How many contacts within their gaps each conflict body carries (contacts_of_body, cleared
+    // by clear_bodies), for the palette.
+    void count_live(uint first, uint stride, uint found) const {
+        const Bodies bodies{scene_f};
+        for (uint c = first; c < found; c += stride) {
+            const uint o = 1u + c * candidate_records;
+            const auto ids = ManifoldContactIDs::from_storage(candidates[o + 2u]);
+            // Dropped candidates have a gap they are never within.
+            if (bodies.dense_contact(ids.a(), ids.b()) || candidates[o].w > candidates[o + 5u].z) continue;
+            const int a = bodies.contact_conflict_body(ids.a()), b = bodies.contact_conflict_body(ids.b());
+            if (a >= 0) atomic_fetch_add_explicit(&contacts_of_body[uint(a)], 1u, memory_order_relaxed);
+            if (b >= 0) atomic_fetch_add_explicit(&contacts_of_body[uint(b)], 1u, memory_order_relaxed);
+        }
+    }
+    // The palette (S_META + 7: the exact colors; the batches follow them), from the number of bodies
+    // carrying each number of contacts within their gaps; the rounds start with nothing waiting.
     uint size_palette(uint worker, threadgroup atomic_uint* bodies_carrying, threadgroup uint& palette) const {
         for (uint i = worker; i <= NCOL; i += refresh_threads) {
             atomic_store_explicit(&bodies_carrying[i], 0u, memory_order_relaxed);
@@ -491,8 +494,8 @@ static inline void open_refresh(device atomic_uint* counters,
 #if WIDE
 
 // One threadgroup, on a scene of thousands of bodies, where the host sequences this stage
-// (PrepareStep): what every substep needs, then the palette once the touching contacts are
-// counted, then whatever the coloring rounds dispatched over many threadgroups left uncolored.
+// (PrepareStep): what every substep needs, then the coloring's start, then whatever the
+// coloring rounds dispatched over many threadgroups left uncolored.
 kernel void contact_refresh(REFRESH_ARGUMENTS,
                             constant PrepareStep& step [[buffer(16)]],
                             uint worker [[thread_index_in_threadgroup]],
@@ -525,7 +528,7 @@ kernel void contact_refresh(REFRESH_ARGUMENTS,
     }
     if (step.part == refresh_palette) {
         stage.size_palette(worker, bodies_carrying, palette);
-    } else if (!NATIVE_TORSION_ORDER) {
+    } else {
         stage.color_remaining(worker, uint(candidates[0].x), load(&schedule[S_META + 7u]));
     }
 }
@@ -562,9 +565,7 @@ kernel void refresh_wide(REFRESH_ARGUMENTS,
         stage.store_candidates(first, stride, found, params.detection_slack >= 0);
         stage.clear_bodies(first, stride);
     } else if (step.part == refresh_count) {
-        stage.count_touching(first, stride, found);
-    } else if (NATIVE_TORSION_ORDER) {
-        return;
+        stage.count_live(first, stride, found);
     } else if (step.part == refresh_mark) {
         stage.mark_uncolored(first, stride, found);
     } else if (step.part == refresh_store_colors) {
@@ -629,26 +630,22 @@ kernel void contact_refresh(REFRESH_ARGUMENTS, uint worker [[thread_index_in_thr
     stage.clear_bodies(worker, refresh_threads);
     threadgroup_barrier(mem_flags::mem_device);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    stage.count_touching(worker, refresh_threads, found);
+    stage.count_live(worker, refresh_threads, found);
     const uint exact = stage.size_palette(worker, bodies_carrying, palette);
-#if !NATIVE_TORSION_ORDER
     stage.mark_uncolored(worker, refresh_threads, found);
     threadgroup_barrier(mem_flags::mem_device);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 #if !BIG && !WIDE
     threadgroup atomic_uint local_left;
-#if COLOR_ORDER == 1
     if (found <= refresh_runs_per_thread * refresh_threads) {
         stage.color_local_runs(worker, found, exact, local_left);
         return;
     }
-#endif
     stage.color_remaining(worker, found, exact, local_left);
 #else
     stage.color_remaining(worker, found, exact);
 #endif
     stage.store_colors(worker, refresh_threads, found);
-#endif
 }
 
 #endif

@@ -1036,13 +1036,12 @@ public enum ColoredScenePacker {
             staticShapes: sparseFilters ? shapes.filter { $0.body < 0 }.count : 0, options: options)
         let maxContacts = capacity.contacts, maxUnits = capacity.units, palette = Capacity.colorWords * 32
         let anchorRecords = anchorBeta > 0 ? maxContacts : capacity.anchorHash
-        let colorsEveryStep = options.propagationColorOrder != .contact
         var scheduleOffsets: [(String, Int)] = []
         cursor = 0
         for (name, words) in [
             ("S_CSLOT", maxContacts), ("S_CLOCAL", maxContacts),
             ("S_UKEY", maxUnits), ("S_USIZE", maxUnits), ("S_USTART", maxUnits + 1), ("S_CSTART", palette + 2),
-            ("S_META", 8),
+            ("S_META", 9),
             ("S_CORDER", maxContacts), ("S_RK0", maxContacts), ("S_RK1", maxContacts), ("S_RK2", maxContacts),
             ("S_KEPT", maxContacts), ("S_OSTART", maxUnits),
             ("S_LEAD", maxContacts), ("S_SLOT", maxContacts * 26), ("S_ROWOF", maxContacts), ("S_RUNIT", maxContacts),
@@ -1051,23 +1050,14 @@ public enum ColoredScenePacker {
             ("S_UFF", bodyCount + articulationCount),
             ("S_RCON", maxContacts), ("S_WWIN", capacity.warmStartHash),
             ("S_WSLOT", maxContacts + capacity.articulationRows),
-            // Batches (see Prepare.metal, "Colors and batches"): the bodies shared in
+            // Batches (see Prepare.metal, "Colors"): the bodies shared in
             // some batch, the rows each body has per batch, and the
             // shared bodies' accumulators.
             ("S_SHLIST", bodyCount + 1), ("S_SHCNT", max(bodyCount, 1) * Capacity.batches),
             ("S_SHACC", max(bodyCount, 1) * 12),
-            // The ordered coloring's contact list (Prepare.metal, ordered_colors).
-            ("S_WALK", colorsEveryStep ? maxContacts : 0),
             // The constraint families' cached contact requests (Prepare.metal,
             // reserve_contact_families), live only within the reservation.
             ("S_FREQ", options.constraintFamilies != nil ? maxContacts : 0),
-            ("S_COLMASK", colorsEveryStep ? bodyCount * Capacity.colorWords : 0),
-            // Each body's highest bid in a round of the ordered coloring.
-            ("S_CBID", colorsEveryStep ? bodyCount : 0),
-            // Whether each row was active when the native torsion order last colored the rows
-            // (Prepare.metal, active_rows_changed). It outlives the substep, so it has its own
-            // region apart from S_WALK, which the ordered coloring rewrites.
-            ("S_ACTIVE", colorsEveryStep ? maxContacts : 0),
         ] {
             _ = reserve(name, words, in: &scheduleOffsets)
         }
@@ -1165,7 +1155,6 @@ public enum ColoredScenePacker {
             "F_GRID_CELL": grid.cell,
             "F_GRID_X": grid.origin[0], "F_GRID_Y": grid.origin[1], "F_GRID_Z": grid.origin[2],
             "F_VLIM_FRAC": options.velocityLimitActivationFraction,
-            "COLOR_ORDER": Double(options.propagationColorOrder.rawValue + 1),
             "F_JL_GAP": min(options.jointLimitActivationGap ?? (options.driveRows ? 1e30 : 0.05), 1e30),
             "F_JL_SPEED": options.jointLimitActivationSpeedScale ?? (options.jointLimitActivationGap == nil && !options.driveRows ? 2 : 0),
             "VLIM_FREE": input.bodies.contains { $0.maxLinearSpeed > 0 || $0.maxAngularSpeed > 0 } ? 1 : 0,

@@ -394,7 +394,6 @@ final class ColoredContactDetectionTests: XCTestCase {
             for sequenced in [false, true] {
                 input.options.sequenced = sequenced
                 let packed = try ColoredScenePacker.pack(input)
-                XCTAssertEqual(packed.constants["COLOR_ORDER"], 1)
                 XCTAssertEqual(packed.constants["WIDE"], sequenced ? 1 : 0)
                 XCTAssertEqual(packed.constants["BIG"], sequenced ? 1 : 0)
                 let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)

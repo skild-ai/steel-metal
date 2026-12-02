@@ -5,9 +5,6 @@
 #define CONTACT_REDUCTION 2
 #endif
 
-// Torsion shares a load budget across contact rows. The native sweep colors sorted
-// active rows in prepare, so inactive candidates cannot change the order of a grasp.
-#define NATIVE_TORSION_ORDER (TORS && COLOR_ORDER == 0)
 
 // Shared by every kernel of the colored step: the per-substep parameters, quaternion helpers and
 // the body table.
@@ -236,6 +233,13 @@ constant uint row_angular = 7u;
 
 enum BodyKind : uint { body_free = 1, body_link = 2, body_immovable = 3 };
 
+// Contact colors (ContactRefresh.metal colors them, Prepare.metal lays out their rows). The colors
+// below the palette are exact: no two of their rows share a moving body. The batches follow them
+// for the contacts that find no exact color free. A contact that was not within its gap when the
+// colors were chosen has tail_color: its rows are solved one after another by one thread, in row
+// order, after every other color.
+constant uint tail_color = NCOL - 1u;
+
 // Displacement of world point x under a body's pose change this substep: the SE(3) logarithm
 // evaluated at x (zero at a fixed pivot, and no chord error when rolling).
 static inline float3 anchor_motion(const device float4* poses, int body, float3 x) {
@@ -304,7 +308,14 @@ struct Bodies {
     bool dense_contact(int a, int b) const { return same_articulation(a, b); }
     // No contact can move it: world geometry, an immovable link or a kinematic body.
     bool is_fixed(int body) const { return body < 0 || kind(body) == body_immovable || (flags(body) & 1u) != 0u; }
+    // The body two contacts conflict on: rows of one color may not share one. A side nothing
+    // moves (the world, an immovable body, a kinematic free body, whose inverse mass and inertia
+    // are zero) takes no velocity change from a row, so it conflicts with nothing. A link always
+    // conflicts: its impulses move its articulation.
     int contact_conflict_body(int body) const {
+        if (body < 0 || kind(body) == body_immovable || (kind(body) == body_free && (flags(body) & 1u) != 0u)) {
+            return -1;
+        }
         return body;
     }
 };

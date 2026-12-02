@@ -909,26 +909,33 @@ struct Solve {
         int a, b;           // bodies, -1 for the world
         uint first, end;    // the unit's rows
         int link_a, link_b; // the same bodies where they are articulation links, otherwise -1
-        // In a batch (Prepare.metal, "Colors and batches"), for a body that carries several rows
+        // In a batch (Prepare.metal, "Colors"), for a body that carries several rows
         // of the batch: the body again, as the index of its accumulator, and one over that number
         // of rows. not_shared and 1 otherwise.
         uint share_a, share_b;
         float inverse_share_a, inverse_share_b;
         bool in_batch;
+        // Whether the row hands its twist back to the body: not to a side nothing moves, which
+        // conflicts with nothing (Common.metal, contact_conflict_body), so rows of one color may
+        // share it.
+        bool writes_a, writes_b;
     };
     enum : uint { not_shared = 0xffffffffu };
     // The slot table keeps three records per scheduled row; the unit index carries flags: whether
     // the row is in a batch, and whether the third record (the shares) has to be read. Units stay
     // below batch_flag.
     enum : uint { batch_flag = 1u << 20, shares_a = 1u << 21, shares_b = 1u << 22, slot_stride = 3u };
+    // A body the row does not write is stored as -(body + 2) (the world stays -1).
+    static int stored_side(int body, bool writes) { return writes || body < 0 ? body : -(body + 2); }
+    static int side_body(int stored) { return stored >= -1 ? stored : -stored - 2; }
     Slot slot_at(uint index) const {
         const uint o = MAXC * ROWS + slot_stride * index;
         const float4 left = rows[o], right = rows[o + 1u];
         const uint flags = uint(left.y);
         Slot slot{uint(left.x),
                   flags & (batch_flag - 1u),
-                  int(left.z),
-                  int(left.w),
+                  side_body(int(left.z)),
+                  side_body(int(left.w)),
                   uint(right.x),
                   uint(right.y),
                   int(right.z),
@@ -937,7 +944,9 @@ struct Solve {
                   not_shared,
                   1.0f,
                   1.0f,
-                  (flags & batch_flag) != 0u};
+                  (flags & batch_flag) != 0u,
+                  int(left.z) >= 0,
+                  int(left.w) >= 0};
         if (flags >= shares_a) {
             const float4 shares = rows[o + 2u];
             if ((flags & shares_a) != 0u) {
@@ -970,12 +979,14 @@ struct Solve {
                   not_shared,
                   1.0f,
                   1.0f,
-                  false};
+                  false,
+                  bodies().contact_conflict_body(a) >= 0,
+                  bodies().contact_conflict_body(b) >= 0};
         if (shared_bodies == 0u) {
             return slot;
         }
         const uint color = min(atomic_load_explicit(&schedule[S_PCOL + row], memory_order_relaxed), NCOL - 1u);
-        slot.in_batch = color >= exact_colors;
+        slot.in_batch = color >= exact_colors && color != tail_color;
         if (!slot.in_batch) {
             return slot;
         }
@@ -1042,7 +1053,7 @@ struct Solve {
     // Hands a row's twists back to its bodies. A shared body takes the row's change divided by
     // the rows it has in this color, through its accumulator, and moves at the end of the color.
     void finish_row(const thread Slot& slot, Twist ta, Twist tb, Twist start_a, Twist start_b) {
-        if (bodies().contact_conflict_body(slot.a) >= 0) {
+        if (slot.writes_a) {
             if (slot.share_a == not_shared) {
                 body_twist[uint(slot.a) * 2u] = float4(ta.linear, 0);
                 body_twist[uint(slot.a) * 2u + 1u] = float4(ta.angular, 0);
@@ -1051,7 +1062,7 @@ struct Solve {
                 accumulate(slot.share_a, 3u, (ta.angular - start_a.angular) * slot.inverse_share_a, velocity_quantum);
             }
         }
-        if (bodies().contact_conflict_body(slot.b) >= 0) {
+        if (slot.writes_b) {
             if (slot.share_b == not_shared) {
                 body_twist[uint(slot.b) * 2u] = float4(tb.linear, 0);
                 body_twist[uint(slot.b) * 2u + 1u] = float4(tb.angular, 0);
@@ -1866,8 +1877,12 @@ struct Solve {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float beta = momentum[0].y;
         const uint first_batch = exact_colors;
+        const uint tail = tail_index();
         for (uint color = 0; color < NCOL && color < colors; color++) {
-            for (uint slot = color_start[color] + worker; slot < color_start[color + 1u]; slot += solve_threads) {
+            // The tail's rows may share bodies: one thread takes them in order.
+            const uint step = color == tail ? 1u : solve_threads;
+            for (uint slot = color_start[color] + (color == tail ? 0u : worker);
+                 slot < color_start[color + 1u] && (color != tail || worker == 0u); slot += step) {
                 const uint row = row_in_order(slot);
                 extrapolate_row(unit_of_row(row), row, beta, iteration == 0u);
             }
@@ -2041,17 +2056,28 @@ struct Solve {
             }
         }
     }
-    // The colors from `first` on, one after another with a barrier between them.
+    // The color after the exact colors that holds the tail (Prepare.metal, place_tail).
+    uint tail_index() const { return atomic_load_explicit(&schedule[S_META + 8u], memory_order_relaxed); }
+    // The colors from `first` on, one after another with a barrier between them. The rows of an
+    // exact color share no moving body and run in parallel; the tail's may, so one thread takes
+    // them in order (Gauss-Seidel, never an average).
     void sweep_colors(uint worker, uint mode, uint first, uint color_count, uint iteration, uint phase) {
         const uint colors = phase == phase_joints ? 0u : color_count;
         const uint first_batch = exact_colors;
         const uint limit = colors;
+        const uint tail = tail_index();
         for (uint color = first; color < NCOL && color < limit; color++) {
             const uint begin = color_start[color], end = color_start[color + 1u];
             if (BIG == 0u && WIDE == 0u && TORS == 0u
                 && color > first && color < first_batch && begin == end) continue;
-            for (uint slot = begin + worker; slot < end; slot += solve_threads) {
-                solve_row(slot_at(slot), mode, iteration);
+            if (color == tail) {
+                if (worker == 0u) {
+                    for (uint slot = begin; slot < end; slot++) solve_row(slot_at(slot), mode, iteration);
+                }
+            } else {
+                for (uint slot = begin + worker; slot < end; slot += solve_threads) {
+                    solve_row(slot_at(slot), mode, iteration);
+                }
             }
             // Exact colors exchange twists/link impulses and cached unit loads through
             // TG memory. Torsion can read/rewrite another row's device impulses: fence
@@ -2306,7 +2332,8 @@ struct Solve {
             const uint flags = slot.unit + (slot.in_batch ? uint(batch_flag) : 0u)
                                + (slot.share_a != not_shared ? uint(shares_a) : 0u)
                                + (slot.share_b != not_shared ? uint(shares_b) : 0u);
-            rows[o] = float4(float(slot.row), float(flags), float(slot.a), float(slot.b));
+            rows[o] = float4(float(slot.row), float(flags), float(stored_side(slot.a, slot.writes_a)),
+                             float(stored_side(slot.b, slot.writes_b)));
             rows[o + 1u] = float4(float(slot.first), float(slot.end), float(slot.link_a), float(slot.link_b));
             rows[o + 2u] = float4(slot.inverse_share_a, slot.inverse_share_b,
                                   float(slot.share_a != not_shared ? slot.share_a : 0u),
@@ -3081,8 +3108,13 @@ kernel void solve_wide(const device float4* scene_f [[buffer(0)]],
         return;
     }
     const uint end = atomic_load_explicit(&schedule[S_CSTART + step.color + 1u], memory_order_relaxed);
-    for (uint slot = atomic_load_explicit(&schedule[S_CSTART + step.color], memory_order_relaxed) + first; slot < end;
-         slot += stride) {
+    // The tail's rows may share bodies: one thread of the dispatch takes them in order.
+    const bool tail = step.color == stage.tail_index();
+    if (tail && first != 0u) {
+        return;
+    }
+    for (uint slot = atomic_load_explicit(&schedule[S_CSTART + step.color], memory_order_relaxed) + (tail ? 0u : first);
+         slot < end; slot += tail ? 1u : stride) {
         stage.solve_row(stage.slot_at(slot), sweep_mode(step.next), step.next >> sweep_iteration_shift);
     }
 }
