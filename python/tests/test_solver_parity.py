@@ -717,7 +717,7 @@ def test_ordered_articulated_contact_repeats_across_anchored_steps():
 
     def replay():
         with sm.Sim(model, 1, solve_mode="colored", contact_response="propagation", preset="newton",
-                    deterministic="run_to_run", friction_anchor_beta=.2, contact_warmstart=True,
+                    friction_anchor_beta=.2, contact_warmstart=True,
                     observables=["contact_f"]) as sim:
             velocities = sim.joint_qd.numpy().copy()
             velocities[0, :3] = [.7, .15, -.3]
@@ -739,7 +739,7 @@ def test_ordered_articulated_contact_repeats_across_anchored_steps():
     ("serial", "immediate", "free_body"), ("serial", "propagation", "propagation"),
     ("colored", "propagation", "propagation"),
 ])
-def test_run_to_run_setting_keeps_first_contact_at_capacity(mode, response, family):
+def test_capacity_keeps_first_contact_run_to_run(mode, response, family):
     model = sm.Model(gravity=(0, 0, -10), ground=sm.Ground())
     for i in range(2):
         model.add_articulation([sm.Link(joint="free", parent_anchor=sm.Pose((i * 2., 0., .099)),
@@ -749,9 +749,7 @@ def test_run_to_run_setting_keeps_first_contact_at_capacity(mode, response, fami
 
     def step_at_capacity():
         with sm.Sim(model, 1, solve_mode=mode, contact_response=response, preset="newton",
-                    deterministic="run_to_run", friction_anchor_beta=0.,
-                    **{f"{family}_constraint_max": 3}) as sim:
-            assert sim.deterministic == "run_to_run"
+                    friction_anchor_beta=0., **{f"{family}_constraint_max": 3}) as sim:
             sim.set_state(sim.joint_q.numpy().copy(), velocity)
             sim.step()
             return sim.joint_qd.numpy().copy()

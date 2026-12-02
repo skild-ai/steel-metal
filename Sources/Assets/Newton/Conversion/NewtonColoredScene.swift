@@ -269,11 +269,7 @@ extension ColoredSceneInput.Options {
             constraintFamilies = SteelConstraintFamilyLimits(articulation: dense ?? 32, freeBody: free ?? 512,
                 propagation: propagation)
         }
-        let mode = try capacity("deterministic") ?? 0
-        guard let rawMode = Int32(exactly: mode), let mode = SteelDeterminism(rawValue: rawMode) else {
-            throw ColoredSceneError.unsupported("deterministic requires NOT_GUARANTEED (0) or RUN_TO_RUN (1)")
-        }
-        deterministic = mode
+        // `deterministic` is accepted and ignored: every run repeats bit for bit.
         massMatrixInterval = try capacity("update_mass_matrix_interval") ?? 1
         guard massMatrixInterval >= 1 else { throw ColoredSceneError.unsupported("update_mass_matrix_interval must be >= 1") }
         jointLimits = isOn("enable_joint_limits")

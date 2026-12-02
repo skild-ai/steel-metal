@@ -94,7 +94,6 @@ extension ColoredSceneInput.Options {
         propagationColorOrder = solver.propagationColorOrder
         momentum = solver.nesterovMomentum
         observables = solver.observables
-        deterministic = solver.deterministic
         massMatrixInterval = solver.massMatrixInterval
         constraintFamilies = solver.constraintFamilies
         fusedVelocityLimits = solver.fuseJointVelocityLimits

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .errors import raise_for_status
 
-ABI_VERSION = 1
+ABI_VERSION = 2
 
 
 class BackwardRecordFlag(IntFlag):
@@ -199,7 +199,6 @@ class SimDesc(ctypes.Structure):
         ("free_rigid_torsional_friction", ctypes.c_float),
         ("free_rigid_rolling_friction", ctypes.c_float),
         ("update_mass_matrix_interval", ctypes.c_int32),
-        ("deterministic", ctypes.c_int32),
         ("body_pair_reduction", ctypes.c_int32),
         ("body_pair_cell_size", ctypes.c_float),
         ("speculative_contact_gap_max", ctypes.c_float),
@@ -353,7 +352,6 @@ def _load() -> ctypes.CDLL:
     }
     sigs.update({
         "steel_sim_update_link_frames": ([vp, ctypes.c_int32, ctypes.c_uint32, P(Transform), P(Transform)], st),
-        "steel_sim_get_determinism": ([vp, P(ctypes.c_int32)], st),
         "steel_sim_get_indexed_contact_forces": ([vp, P(ctypes.c_int32), ctypes.c_uint64, P(ctypes.c_float)], st),
         "steel_model_load_world": ([ctypes.c_char_p, P(LoadOptions), ctypes.c_uint32, P(vp)], st),
         "steel_sim_set_world_gravity": ([vp, P(ctypes.c_float), ctypes.c_uint32], st),

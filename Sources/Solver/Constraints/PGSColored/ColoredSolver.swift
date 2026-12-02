@@ -832,6 +832,20 @@ public final class ColoredSolver {
         }
     }
 
+    /// For tests: the torsion rows of same-articulation contacts in the last finished substep, in
+    /// the order the dense sweep meets them, as the dense slot of each row's contact.
+    func denseTorsionContactSlots(world: Int = 0) -> [Int] {
+        waitUntilIdle()
+        let s = worldContents(buffers[.schedule]!, world).assumingMemoryBound(to: UInt32.self)
+        let art = worldContents(buffers[.articulations]!, world).assumingMemoryBound(to: Float.self)
+        let rows = min(Int(s[observationConstant("S_META") + 3]), observationConstant("MAXDENSE"))
+        let first = observationConstant("A_DENSE"), stride = observationConstant("DPS")
+        return (0..<rows).compactMap { i in
+            let o = first + i * stride
+            return art[o + 21] < -0.5 && Int(art[o]) < observationConstant("NA") ? Int(art[o + 23]) : nil
+        }
+    }
+
     /// For tests: whether the constraint family budgets dropped each contact of the last
     /// finished substep.
     func contactFamilyDrops(world: Int = 0) -> [Bool] {

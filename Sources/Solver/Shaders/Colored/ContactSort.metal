@@ -3,7 +3,9 @@
 
 // The contact sort: put the narrow phase's contacts in a canonical order, so the solve does not depend on
 // which thread wrote which contact. Keys order contacts by body pair, then feature, then a hash of
-// the contact point, then arrival index (so keys are distinct).
+// the contact point. Contacts equal in all three are ordered by their payloads, word by word, so
+// only exact copies are left to the arrival index (which keeps keys distinct), and the order of
+// exact copies does not matter. The payloads are read only on such a tie.
 //
 // A contact is five float4 in `raw` (and in `contacts` after the sort), followed in the same
 // buffers by one float4 of shape friction per contact at MAXC * 5.
@@ -32,7 +34,6 @@ static inline bool key_greater(uint4 a, uint4 b, const device float4* raw) {
     if (a.z != b.z) {
         return a.z > b.z;
     }
-#if RUN_TO_RUN
     // Narrow-phase threads append in arrival order. Resolve tied feature/point
     // hashes using every payload word before using the slot to order exact copies.
     if (a.w != b.w && a.w != 0xffffffffu && b.w != 0xffffffffu) {
@@ -43,7 +44,6 @@ static inline bool key_greater(uint4 a, uint4 b, const device float4* raw) {
                 if (x[i] != y[i]) return x[i] > y[i];
         }
     }
-#endif
     return a.w > b.w;
 }
 static inline void place(device float4* contacts, const device float4* raw, uint slot, uint contact) {

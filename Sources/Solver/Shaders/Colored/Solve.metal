@@ -2431,13 +2431,15 @@ struct Solve {
     // `first`: each row claims a slot for its key, then the row that won a slot writes its
     // impulses. Duplicate identities keep the largest normal impulse. The
     // earliest canonical row breaks a tie and writes all four impulse words.
+    //
+    // The claims run in parallel and need no order. Which slot a key lands in depends on which
+    // colliding key arrived first, but nothing reads a slot by position: the next substep finds a
+    // key by probing for its identity (ContactHistoryTable::find). Every key finds a slot: the
+    // rows that keep a warm start are contact rows, ordinary or dense (bilateral and torsion rows
+    // keep none), so there are at most MAXC of them, and the table has 2 MAXC slots. Duplicates of
+    // one identity share its slot, and the winner that writes the values is chosen by rank, then
+    // row: neither depends on arrival.
     void claim_warm_slots(uint first, uint stride, uint contact_rows) {
-#if RUN_TO_RUN
-        // Open-addressed tables reserve from the canonical row stream, including
-        // collisions between different keys and duplicate anchor identities.
-        if (first != 0u) return;
-        stride = 1u;
-#endif
         const uint dense = min(atomic_load_explicit(&schedule[S_META + 3u], memory_order_relaxed), uint(MAXDENSE));
         for (uint i = first; i < contact_rows + dense; i += stride) {
             atomic_store_explicit(&schedule[S_WSLOT + i], 0xffffffffu, memory_order_relaxed);

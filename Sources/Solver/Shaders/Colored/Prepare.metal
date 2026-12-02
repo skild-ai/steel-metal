@@ -1740,10 +1740,20 @@ struct Prepare {
         }
     }
 
-    // A worker's share of the sorted contacts, and where its same-articulation contacts go.
+    // A worker's share of the sorted contacts, where its same-articulation contacts go, and where
+    // their torsion rows go.
     struct Share {
-        uint first, end, dense_slot, dense_total;
+        uint first, end, dense_slot, dense_total, torsion_slot, torsion_total;
     };
+
+    // Whether a live same-articulation contact has a torsion row (build_dense_contact): touching,
+    // with friction and a torsion radius.
+    bool dense_torsion(uint c) const {
+        if (TORS != 1u) return false;
+        const float phi = contacts[c * 5u].w;
+        const float mu = phi <= params.friction_gap ? contacts[c * 5u + 1u].w * F_FSCALE : 0.0f;
+        return phi <= 1.0e-5f && mu > 0 && contacts[c * 5u + 3u].w > 0;
+    }
 
     // Contact classes written to S_CSLOT by the first pass over the contacts.
     enum : uint { class_no_rows = 0xfffffffeu, class_dense = 0xffffffffu, class_head = 1u };
@@ -1782,7 +1792,7 @@ struct Prepare {
         scan_values[worker] = dense;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         prefix_sum(worker);
-        const Share share{first, end, scan_values[worker] - dense, scan_values[PWG - 1u]};
+        const Share share{first, end, scan_values[worker] - dense, scan_values[PWG - 1u], 0u, 0u};
         threadgroup_barrier(mem_flags::mem_threadgroup);
         scan_values[worker] = heads;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1851,7 +1861,7 @@ struct Prepare {
         const Bodies table = bodies();
         const uint per_thread = (contact_count + PWG - 1u) / PWG;
         const uint first = min(worker * per_thread, contact_count), end = min(first + per_thread, contact_count);
-        uint dense = 0u;
+        uint dense = 0u, torsion = 0u;
         for (uint c = first; c < end; c++) {
             const uint contact_class = load(&schedule[S_CSLOT + c]);
             const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
@@ -1860,6 +1870,7 @@ struct Prepare {
                 const bool live = !links.node_solve_asleep(links.node_of(a)) && within_gap(c);
                 if (live) {
                     dense++;
+                    torsion += uint(dense_torsion(c));
                 }
                 store(&schedule[S_CLOCAL + c], live ? 1u : 0u);
             } else if (contact_class < class_no_rows && within_gap(c)) {
@@ -1871,10 +1882,25 @@ struct Prepare {
                 }
             }
         }
-        scan_values[worker] = dense;
+        // A prefix sum of the dense contacts gives each its slot. Their torsion rows follow the
+        // mimics in contact order, by a prefix sum of their own carried in the high half of the
+        // same words (both counts are below MAXC, which is below 2^16 when this applies).
+        const bool packed = TORS == 1u && MAXC < 65536u;
+        const uint mine = packed ? dense | (torsion << 16) : dense;
+        scan_values[worker] = mine;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         prefix_sum(worker);
-        const Share share{first, end, scan_values[worker] - dense, scan_values[PWG - 1u]};
+        const uint before = scan_values[worker] - mine, all = scan_values[PWG - 1u];
+        Share share{first, end, packed ? before & 0xffffu : before, packed ? all & 0xffffu : all,
+                    packed ? before >> 16 : 0u, packed ? all >> 16 : 0u};
+        if (TORS == 1u && !packed) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            scan_values[worker] = torsion;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            prefix_sum(worker);
+            share.torsion_slot = scan_values[worker] - torsion;
+            share.torsion_total = scan_values[PWG - 1u];
+        }
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         return share;
@@ -2468,8 +2494,8 @@ struct Prepare {
     }
 
 #endif
-#define ORDERED_CONTACT_COLORS (RUN_TO_RUN || NATIVE_TORSION_ORDER)
-#define REUSE_ACTIVE_COLORS (NATIVE_TORSION_ORDER && !RUN_TO_RUN)
+#define ORDERED_CONTACT_COLORS NATIVE_TORSION_ORDER
+#define REUSE_ACTIVE_COLORS NATIVE_TORSION_ORDER
 #if REUSE_ACTIVE_COLORS
     bool active_rows_changed(uint worker, uint row_total) {
         if (load(&schedule[S_META + 4u]) != 0u) return true;
@@ -2490,9 +2516,8 @@ struct Prepare {
     }
 #endif
 #if ORDERED_CONTACT_COLORS
-    // The ordered coloring, in parallel, in contact order (used for Newton contact order, under
-    // run-to-run determinism, or with articulated torsion whose shared load budget needs a sweep
-    // order that inactive candidates cannot change). Each contact takes the lowest exact color neither of its conflict bodies holds (the
+    // The ordered coloring, in parallel, in contact order (used with articulated torsion, whose
+    // shared load budget needs a sweep order that inactive candidates cannot change). Each contact takes the lowest exact color neither of its conflict bodies holds (the
     // same conflicts as the greedy coloring in ContactRefresh: a kinematic link whose rows still
     // move its articulation claims its color like any other link), or, when there is none, the
     // batch its index picks.
@@ -2660,6 +2685,9 @@ struct Prepare {
             for (uint i = worker; i < NCOL + 2u; i += PWG) {
                 atomic_store_explicit(&color_count[i], 0u, memory_order_relaxed);
             }
+            for (uint i = worker; i < fill_groups * fill_stride; i += PWG) {
+                scan_values[i] = 0u;
+            }
             for (uint unit = worker; unit < units; unit += PWG) {
                 store(&schedule[S_UTC + unit], 0u);
                 store(&schedule[S_UTP + unit], 0u);
@@ -2704,7 +2732,7 @@ struct Prepare {
                   packed != 0u ? load(&schedule[S_ROWOF + (packed & 0xffffffu)]) : 0xffffffffu);
         }
         if (worker == 0u) {
-            // Color starts, and the running fill position of each color.
+            // Color starts.
             uint start = 0u, used = 0u;
             for (uint color = 0; color <= NCOL; color++) {
                 const uint n = atomic_load_explicit(&color_count[color], memory_order_relaxed);
@@ -2718,22 +2746,76 @@ struct Prepare {
             store(&schedule[S_CSTART + NCOL + 1u], start);
             store(&schedule[S_META + 1u], used);
         }
+        // Meanwhile the fill groups count the rows of each color in their parts of the rows.
+        fill_order(worker, row_total, use_ordered, false);
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint row = worker; row < row_total; row += PWG) {
-            const uint pair = unit_pair(load(&schedule[S_RUNIT + row]));
-            if ((use_ordered && !within_gap(load(&schedule[S_RCON + row])))
-                || pair_asleep(int(pair & 0xffffu) - 1, int(pair >> 16) - 1)) {
-                continue;
-            }
-            const uint slot =
-                atomic_fetch_add_explicit(&color_count[load(&schedule[S_PCOL + row])], 1u, memory_order_relaxed);
-            if (slot < MAXC) {
-                store(&schedule[S_PORD + slot], row);
+        // Each fill group's first position in each color: the color's start, then the rows of
+        // that color in the parts before it.
+        for (uint color = worker; color <= NCOL; color += PWG) {
+            uint position = atomic_load_explicit(&color_count[color], memory_order_relaxed);
+            for (uint g = 0; g < fill_groups; g++) {
+                const uint n = scan_values[g * fill_stride + color];
+                scan_values[g * fill_stride + color] = position;
+                position += n;
             }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        fill_order(worker, row_total, use_ordered, true);
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // The rows in color order (S_PORD) are in row order within each color, so the order is a
+    // function of the colors alone and not of which thread placed a row first. The momentum
+    // step's sums run over the slots in this order.
+    //
+    // fill_groups SIMD groups (the second onwards: the first holds the worker that sizes the
+    // colors; up to eight, as many as scan_values holds counts for) each take a contiguous part of
+    // the rows, 32 at a time. A row's place among the rows of its color in those 32 is the number
+    // of lower lanes holding the same color. The first
+    // call counts each group's rows per color into scan_values; the second places the rows from
+    // each group's first position in their color (color_rows sets those in between).
+    enum : uint {
+        fill_stride = NCOL + 2u,
+        fill_room = PWG / 32u - 1u < PWG / fill_stride ? PWG / 32u - 1u : PWG / fill_stride,
+        fill_groups = fill_room < 8u ? fill_room : 8u,
+    };
+    static_assert(fill_groups >= 1u, "the fill groups' counts live in scan_values");
+    bool in_color_order(uint row, bool use_ordered) const {
+        const uint pair = unit_pair(load(&schedule[S_RUNIT + row]));
+        return !((use_ordered && !within_gap(load(&schedule[S_RCON + row])))
+                 || pair_asleep(int(pair & 0xffffu) - 1, int(pair >> 16) - 1));
+    }
+    void fill_order(uint worker, uint row_total, bool use_ordered, bool place) {
+        const uint group = worker / 32u, lane = worker % 32u;
+        if (group == 0u || group > fill_groups) return;
+        const uint g = group - 1u;
+        const uint part = (row_total + fill_groups * 32u - 1u) / (fill_groups * 32u) * 32u;
+        const uint begin = min(g * part, row_total), end = min(begin + part, row_total);
+        threadgroup uint* counts = scan_values + g * fill_stride;
+        for (uint base = begin; base < end; base += 32u) {
+            const uint row = base + lane;
+            const uint color = row < end && in_color_order(row, use_ordered) ? load(&schedule[S_PCOL + row]) : 0xffffffffu;
+            uint rank = 0u;
+            bool last = true;
+            for (ushort j = 0; j < 32; j++) {
+                const uint other = simd_shuffle(color, j);
+                rank += uint(other == color && j < lane);
+                last = last && !(other == color && j > lane);
+            }
+            if (place && color != 0xffffffffu) {
+                const uint slot = counts[color] + rank;
+                if (slot < MAXC) {
+                    store(&schedule[S_PORD + slot], row);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (color != 0xffffffffu && last) {
+                counts[color] += rank + 1u;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     // The rows in batches are built a second time, now that the batches' row counts, and so the
@@ -2847,8 +2929,9 @@ struct Prepare {
     }
 
     // A contact between two links of one articulation: normal and friction over the articulation's
-    // generalized coordinates.
-    void build_dense_contact(uint c, uint slot) {
+    // generalized coordinates at `slot`, and its torsion row at `torsion_slot` when it has one
+    // (dense_torsion; regroup_contacts places them).
+    void build_dense_contact(uint c, uint slot, uint torsion_slot) {
         device float* art = links.art;
         const Bodies table = bodies();
         const float4 c0 = contacts[c * 5u], c1 = contacts[c * 5u + 1u];
@@ -2949,7 +3032,8 @@ struct Prepare {
         art[o + 21u] = 0;
         art[o + 24u] = rebounds ? 1.0f : row_weight(phi);
         art[o + 22u] = rebounds ? 1e30f : phi;
-        if (TORS == 1u && phi <= 1.0e-5f && mu > 0 && torsion_radius > 0) {
+        if (dense_torsion(c) && torsion_slot < MAXDENSE) {
+            const uint to = A_DENSE + torsion_slot * DPS;
             float Jt[2u * NDA] = {};
             links.add_angular_jacobian(uint(table.link(b)), 1.0f, n, float3(0), info.z, Jt);
             links.add_angular_jacobian(uint(table.link(a)), -1.0f, n, float3(0), info.z, Jt);
@@ -2959,23 +3043,20 @@ struct Prepare {
             for (uint k = 0; k < info.w; k++) {
                 kt += Jt[k] * yt[k];
             }
+            // A torsion row the articulation cannot turn belongs to no articulation (NA).
+            art[to] = float(kt > 1e-12f ? articulation : uint(NA));
+            art[to + 9u] = 0.0f;
+            art[to + 10u] = 0.0f;
+            art[to + 11u] = 0.0f;
+            art[to + 21u] = -1.0f;
             if (kt > 1e-12f) {
-                const uint tslot = atomic_fetch_add_explicit(&schedule[S_META + 3u], 1u, memory_order_relaxed);
-                if (tslot < MAXDENSE) {
-                    const uint to = A_DENSE + tslot * DPS;
-                    art[to] = float(articulation);
-                    art[to + 3u] = mu;
-                    art[to + 5u] = 1.0f / (kt + F_CFM);
-                    art[to + 9u] = 0.0f;
-                    art[to + 10u] = 0.0f;
-                    art[to + 11u] = 0.0f;
-                    art[to + 21u] = -1.0f;
-                    art[to + 22u] = torsion_radius;
-                    art[to + 23u] = float(slot);
-                    for (uint k = 0; k < info.w; k++) {
-                        art[to + DHDR + k] = Jt[k];
-                        art[to + DHDR + 3u * NDA + k] = yt[k];
-                    }
+                art[to + 3u] = mu;
+                art[to + 5u] = 1.0f / (kt + F_CFM);
+                art[to + 22u] = torsion_radius;
+                art[to + 23u] = float(slot);
+                for (uint k = 0; k < info.w; k++) {
+                    art[to + DHDR + k] = Jt[k];
+                    art[to + DHDR + 3u * NDA + k] = yt[k];
                 }
             }
         }
@@ -3417,11 +3498,9 @@ struct Prepare {
     // order of priority: its joint rows (limits, drives and dry friction of each dof, then loop
     // closures, mimics and closures), then its contacts in contact order, then velocity limits.
     // Each of the three is a stream of requests: its items are numbered in that order, and an
-    // item asks for a width of rows from one family, or for nothing. An ordinary stream admits
-    // greedily: an item is taken while its width fits what is left of the cap, and a smaller
-    // later item may still fit after a larger one did not. Contacts under RUN_TO_RUN are admitted
-    // by the prefix of everything their family requested, so a rejection rejects every later
-    // contact of the family.
+    // item asks for a width of rows from one family, or for nothing. A stream admits greedily: an
+    // item is taken while its width fits what is left of the cap, and a smaller later item may
+    // still fit after a larger one did not.
     //
     // The threadgroup admits a stream together: each thread owns a contiguous run of its items.
     // A prefix sum of the widths gives each item its running total, and every item before the
@@ -3595,8 +3674,7 @@ struct Prepare {
 
     // Admits one stream of `world` (see above). `used` and `requested` carry the rows of each
     // family (A, F, P) the world's earlier streams took and asked for.
-    void admit_stream(uint worker, uint stream, uint world, thread uint3& used, thread uint3& requested,
-                      bool by_request) {
+    void admit_stream(uint worker, uint stream, uint world, thread uint3& used, thread uint3& requested) {
         const uint n = stream_length(stream);
         const uint per_thread = (n + PWG - 1u) / PWG;
         const uint first = min(worker * per_thread, n), end = min(first + per_thread, n);
@@ -3606,25 +3684,7 @@ struct Prepare {
             const uint r = stream_request(stream, i, world);
             if ((r & request_width) != 0u) mine[r >> 4] += r & request_width;
         }
-        const uint3 before = combine3<false>(worker, mine, total);
-        if (by_request) {
-            // Everything requested before an item, in its family, counts against it.
-            uint3 running = requested + before, admitted(0u);
-            for (uint i = first; i < end; ++i) {
-                const uint r = stream_request(stream, i, world);
-                const uint w = r & request_width, f = r >> 4;
-                if (w == 0u) continue;
-                running[f] += w;
-                const bool fits = running[f] <= cap[f];
-                if (fits) admitted[f] += w;
-                decide(stream, i, fits);
-            }
-            uint3 admitted_total;
-            combine3<false>(worker, admitted, admitted_total);
-            used += admitted_total;
-            requested += total;
-            return;
-        }
+        combine3<false>(worker, mine, total);
         requested += total;
         uint3 room = cap - used, start(0u);
         bool3 open = total != 0u;
@@ -3732,11 +3792,9 @@ struct Prepare {
             clear_joint_admissions(worker, world);
             threadgroup_barrier(mem_flags::mem_device);
             uint3 used(0u), requested(0u);
-            admit_stream(worker, stream_joints, world, used, requested, false);
-            // Ordered reservations use the prefix in contact-buffer order, including
-            // previously rejected blocks. A smaller later block cannot jump the queue.
-            admit_stream(worker, stream_contacts, world, used, requested, RUN_TO_RUN);
-            admit_stream(worker, stream_speeds, world, used, requested, false);
+            admit_stream(worker, stream_joints, world, used, requested);
+            admit_stream(worker, stream_contacts, world, used, requested);
+            admit_stream(worker, stream_speeds, world, used, requested);
             if (worker == 0u) {
                 for (uint f = 0; f < 3u; f++) {
                     if (used[f] != requested[f]) {
@@ -3779,11 +3837,13 @@ struct Prepare {
             rebuild_shared_rows(worker, units, min(unit_start(units), uint(MAXC)));
         }
 
-        // Dense rows keep fixed slots (contacts in contact order, then loop closures, then mimics),
-        // so the dense sweep order repeats from run to run.
+        // Dense rows keep fixed slots (contacts in contact order, then loop closures, then mimics,
+        // then the contacts' torsion rows in contact order), so the dense sweep order repeats from
+        // run to run.
         const uint loop_rows = loop_row_count();
+        const uint torsion_base = share.dense_total + loop_rows + NMIMIC;
         if (worker == 0u) {
-            store(&schedule[S_META + 3u], share.dense_total + loop_rows + NMIMIC);
+            store(&schedule[S_META + 3u], torsion_base + share.torsion_total);
         }
         threadgroup_barrier(mem_flags::mem_device);
         for (uint c = share.first; c < share.end; c++) {
@@ -3792,9 +3852,11 @@ struct Prepare {
             }
             const uint slot = share.dense_slot;
             share.dense_slot++;
+            const bool torsion = dense_torsion(c);
             if (slot < MAXDENSE) {
-                build_dense_contact(c, slot);
+                build_dense_contact(c, slot, torsion ? torsion_base + share.torsion_slot : 0xffffffffu);
             }
+            share.torsion_slot += uint(torsion);
         }
         for (uint i = worker; i < NLOOP; i += PWG) {
             build_loop_closure(i, share.dense_total);

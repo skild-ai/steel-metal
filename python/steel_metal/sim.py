@@ -266,7 +266,7 @@ class Sim:
                  fuse_joint_velocity_limits: Optional[bool] = None,
                  speculative_contact_gap_max: Optional[float] = None,
                  body_pair_reduction: Optional[bool] = None, body_pair_cell_size: Optional[float] = None,
-                 deterministic: Optional[str] = None, update_mass_matrix_interval: Optional[int] = None,
+                 update_mass_matrix_interval: Optional[int] = None,
                  contact_regularization: Optional[float] = None, observables=(), contact_probe_kernels: bool = False):
         if contact_response is None:
             contact_response = "scene" if preset == "scene" else "auto"
@@ -328,10 +328,6 @@ class Sim:
                 or not isinstance(update_mass_matrix_interval, (int, np.integer))
                 or not 1 <= update_mass_matrix_interval < 2**31):
             raise InvalidArgumentError("update_mass_matrix_interval requires a positive 32-bit integer")
-        # Selects the colored solver's repeatability; the serial solve is always run-to-run deterministic.
-        modes = {"not_guaranteed": 0, "run_to_run": 1}
-        if deterministic is not None and deterministic not in modes:
-            raise InvalidArgumentError("deterministic must be 'not_guaranteed' or 'run_to_run'")
         if contact_friction_position_iterations is not None and (
                 isinstance(contact_friction_position_iterations, bool)
                 or not isinstance(contact_friction_position_iterations, (int, np.integer))
@@ -365,7 +361,6 @@ class Sim:
             "contact_compliance": contact_compliance,
             "fuse_joint_velocity_limits": fuse_joint_velocity_limits,
             "update_mass_matrix_interval": update_mass_matrix_interval,
-            "deterministic": modes.get(deterministic),
             "body_pair_reduction": body_pair_reduction,
         }
         for name, value in int_overrides.items():
@@ -979,15 +974,6 @@ class Sim:
                                                       indices.size))
 
     # -- observables ------------------------------------------------------
-    @property
-    def deterministic(self) -> str:
-        """Selected same-GPU repeatability mode of the colored solver, including an inherited scene
-        setting. The serial solve is always run-to-run deterministic, whatever this reports."""
-        self._check_open()
-        mode = ctypes.c_int32()
-        native.check(native.lib.steel_sim_get_determinism(self._handle, ctypes.byref(mode)))
-        return ("not_guaranteed", "run_to_run")[mode.value]
-
     @property
     def contact_forces(self) -> np.ndarray:
         """Retained contact rows of the latest substep, as a structured array.

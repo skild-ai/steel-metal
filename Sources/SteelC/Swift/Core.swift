@@ -808,7 +808,6 @@ final class SteelSimulation {
         try resident.synchronize()
         return try producer.backwardCandidates(publish: detector.publish)
     }
-    let deterministic: SteelDeterminism
     let articulatedResponse: SteelArticulatedContactResponse
     private let observables: SteelObservables
 
@@ -876,7 +875,6 @@ final class SteelSimulation {
             guard !useColored else { throw Self.unsupportedColored("contact probe kernels") }
             options.contactProbeKernels = true
         }
-        deterministic = options.deterministic
         options.iterations = Int(desc.iterations)
         options.velocityIterations = Int(desc.velocity_iterations)
         func compileImported(_ imported: SteelImportedModel, worlds: Int, contacts: SceneContactSource) throws -> CompiledScene {

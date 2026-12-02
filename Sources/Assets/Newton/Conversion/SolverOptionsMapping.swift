@@ -202,12 +202,7 @@ extension SceneCompiler {
         o.restitutionVelocityThreshold = Float(number("restitution_velocity_threshold") ?? 0.5)
         o.contactSpeculativeScale = Float(number("contact_speculative_scale") ?? 1)  // Steel 1.5
         o.velocityLimitActivationFraction = Float(number("velocity_limit_activation_fraction") ?? 0)  // Steel 0.9
-        if let value = scene.solver.integer("deterministic"), let rawMode = Int32(exactly: value),
-           let mode = SteelDeterminism(rawValue: rawMode) {
-            o.deterministic = mode
-        } else if raw["deterministic"] != nil {
-            try reject("deterministic", "expected NOT_GUARANTEED (0) or RUN_TO_RUN (1)")
-        }
+        // `deterministic` is accepted and ignored: every run repeats bit for bit.
         if let interval = scene.solver.integer("update_mass_matrix_interval"), interval >= 1 {
             o.massMatrixInterval = interval
         } else if raw["update_mass_matrix_interval"] != nil {

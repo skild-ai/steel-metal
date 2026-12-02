@@ -628,18 +628,9 @@ public enum SteelPropagationColorOrder: Int32, Sendable, CaseIterable {
     case contact = 0
 }
 
-/// Repeatability for identical ordered inputs on the same GPU and software build. The serial
-/// solve is always run-to-run deterministic; this selects the colored solver's mode only.
-public enum SteelDeterminism: Int32, Sendable {
-    case notGuaranteed = 0
-    case runToRun = 1
-}
-
 public struct SteelOptions: Sendable {
     /// Compile the support-perturbation kernels for a dedicated serial contact probe batch.
     public var contactProbeKernels = false
-    /// The colored solver's repeatability. The serial solve is always run-to-run deterministic.
-    public var deterministic: SteelDeterminism = .notGuaranteed
     public var constraintFamilies: SteelConstraintFamilyLimits?
     public var propagationColorOrder: SteelPropagationColorOrder = .native
     /// Reuse the response of limited motor rows for the end-of-iteration speed clamp.

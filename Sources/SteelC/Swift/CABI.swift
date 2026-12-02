@@ -124,14 +124,6 @@ public func steelSimDestroy(_ sim: OpaquePointer?) {
     release(sim, SteelSimulation.self)
 }
 
-@_cdecl("steel_sim_get_determinism")
-public func steelSimGetDeterminism(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<Int32>?) -> steel_status {
-    steelCall {
-        guard let out else { throw SteelCError.invalid("determinism output is null") }
-        out.pointee = try unbox(sim, SteelSimulation.self).deterministic.rawValue
-    }
-}
-
 @_cdecl("steel_sim_get_info")
 public func steelSimGetInfo(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<steel_sim_info>?) -> steel_status {
     steelCall {

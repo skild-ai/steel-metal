@@ -111,12 +111,6 @@ extension steel_sim_desc {
             options.contactReductionCellSize = body_pair_cell_size
         }
         if let reason = options.contactPreparationError { throw SteelCError.invalid(reason) }
-        if deterministic != -1 {
-            guard let det = SteelDeterminism(rawValue: deterministic) else {
-                throw SteelCError.invalid("deterministic requires NOT_GUARANTEED (0) or RUN_TO_RUN (1)")
-            }
-            options.deterministic = det
-        }
         if update_mass_matrix_interval != -1 {
             guard update_mass_matrix_interval >= 1 else {
                 throw SteelCError.invalid("update_mass_matrix_interval must be >= 1")

@@ -799,6 +799,7 @@ final class SceneCompilerTests: XCTestCase {
             }
         }
         // row_watermark is accepted and ignored: it never switches to Newton's family budgets.
+        // deterministic is accepted and ignored: every run repeats bit for bit.
         XCTAssertNil(ignored.options.constraintFamilies)
     }
 

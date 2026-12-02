@@ -175,7 +175,7 @@ public enum ColoredScenePacker {
         constants: [
             "NBATCH", "BIG", "WIDE", "RSP", "SPARSE_FILTERS", "NATIVE_FILTER_GROUPS", "GRID_BUCKETS", "GRID_LEVELS", "F_GRID_CELL", "F_GRID_X", "F_GRID_Y",
             "F_GRID_Z", "PAIR_CELL_MASKS", "PACK_MANIFOLDS", "REDUCE_RUNS", "ADHESION", "ADHO", "DADH",
-            "RUN_TO_RUN", "MASS_INTERVAL", "A_MASS_DT", "A_MASS_AXES", "A_MASS_ARM", "A_MASS_DIAG",
+            "MASS_INTERVAL", "A_MASS_DT", "A_MASS_AXES", "A_MASS_ARM", "A_MASS_DIAG",
             "REFRESH_SPHERE_PLANE", "HAS_PREDICT_CONTACTS", "F_PREDICT_CAP", "HAS_LOCAL_GRAVITY", "SF_LOCAL_GRAVITY", "HAS_FREE_ARMATURE", "SF_FREE_ARMATURE", "HAS_CURVED", "CURVED_QUERY_STATUS", "GLOBAL_CONTACT_WORLDS", "SU_CONTACT_WORLD", "FAMILY_STATUS", "FAMILY_WORLDS", "FAMILY_FLAGS", "SU_FAMILY_OWNER", "FAMILY_RESPONDS_GLOBAL", "FAMILY_PROP", "FAMILY_A", "FAMILY_F", "FAMILY_P", "OBSERVE", "OBS_CONTACT", "DOBS", 
             "DENSE_CONE", "DCONE", "NEWTON_INTEGRATION", "CLIP_AUGMENTED_DRIVE", "STABLE_ABA",
             // Closures between bodies; a scene without any adds nothing to the tables.
@@ -1036,7 +1036,7 @@ public enum ColoredScenePacker {
             staticShapes: sparseFilters ? shapes.filter { $0.body < 0 }.count : 0, options: options)
         let maxContacts = capacity.contacts, maxUnits = capacity.units, palette = Capacity.colorWords * 32
         let anchorRecords = anchorBeta > 0 ? maxContacts : capacity.anchorHash
-        let colorsEveryStep = options.propagationColorOrder != .contact || options.deterministic == .runToRun
+        let colorsEveryStep = options.propagationColorOrder != .contact
         var scheduleOffsets: [(String, Int)] = []
         cursor = 0
         for (name, words) in [
@@ -1165,7 +1165,6 @@ public enum ColoredScenePacker {
             "F_GRID_CELL": grid.cell,
             "F_GRID_X": grid.origin[0], "F_GRID_Y": grid.origin[1], "F_GRID_Z": grid.origin[2],
             "F_VLIM_FRAC": options.velocityLimitActivationFraction,
-            "RUN_TO_RUN": options.deterministic == .runToRun ? 1 : 0,
             "COLOR_ORDER": Double(options.propagationColorOrder.rawValue + 1),
             "F_JL_GAP": min(options.jointLimitActivationGap ?? (options.driveRows ? 1e30 : 0.05), 1e30),
             "F_JL_SPEED": options.jointLimitActivationSpeedScale ?? (options.jointLimitActivationGap == nil && !options.driveRows ? 2 : 0),

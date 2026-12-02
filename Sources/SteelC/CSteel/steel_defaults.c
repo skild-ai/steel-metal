@@ -72,7 +72,6 @@ void steel_sim_desc_init(steel_sim_desc* desc) {
     desc->free_rigid_torsional_friction = NAN;
     desc->free_rigid_rolling_friction = NAN;
     desc->update_mass_matrix_interval = -1;
-    desc->deterministic = -1;
     desc->body_pair_reduction = -1;
     desc->body_pair_cell_size = NAN;
     desc->speculative_contact_gap_max = NAN;

@@ -79,8 +79,10 @@
 extern "C" {
 #endif
 
-/* Version 1: unified C ABI for Steel Metal. */
-#define STEEL_ABI_VERSION 1u
+/* Version 1: unified C ABI for Steel Metal.
+   Version 2: steel_sim_desc loses `deterministic` and steel_sim_get_determinism is gone; every
+   run repeats bit for bit. */
+#define STEEL_ABI_VERSION 2u
 
 typedef int32_t steel_status;
 enum {
@@ -400,8 +402,6 @@ typedef struct steel_sim_desc {
     int32_t fuse_joint_velocity_limits;                 /* -1 inherits */
     float free_rigid_torsional_friction, free_rigid_rolling_friction; /* NaN inherits */
     int32_t update_mass_matrix_interval; /* -1 inherits, otherwise at least 1 */
-    int32_t deterministic;               /* -1 inherits, 0 = not guaranteed, 1 = run to run; colored
-                                            solver only, the serial solve is always run to run */
     int32_t body_pair_reduction;         /* -1 inherits, 0 disables, 1 enables */
     float body_pair_cell_size;           /* NaN inherits; positive cell width in metres */
     float speculative_contact_gap_max;   /* NaN inherits; nonnegative prediction distance in metres */
@@ -443,7 +443,6 @@ typedef struct steel_sim_info {
 } steel_sim_info;
 
 steel_status steel_sim_get_info(const steel_sim* sim, steel_sim_info* out);
-steel_status steel_sim_get_determinism(const steel_sim* sim, int32_t* mode);
 
 /* Names and layout of one link (model-wide index) and its joint. Name
    pointers belong to the model or sim and live as long as it does; ""
