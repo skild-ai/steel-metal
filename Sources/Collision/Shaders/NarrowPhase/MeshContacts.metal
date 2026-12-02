@@ -767,7 +767,6 @@ struct MeshPairQuery {
             const float3 center = .5f * (v0 + v1);
             if (length_squared(center - clamp(center, lower, upper)) > cull * cull || midpoint > cull) return 0u;
         }
-        // Endpoint ownership: an interior winner, an edge that owns no corner, or an owned corner.
         // An endpoint winner belongs to the edge that owns that corner; an edge owning no corner
         // emits only interior winners.
         if (endpoint != 0u && (owned & endpoint) == 0u) return 0u;
