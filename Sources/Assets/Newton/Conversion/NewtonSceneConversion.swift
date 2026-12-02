@@ -85,7 +85,8 @@ struct NewtonMeshSDFCache {
         guard let meshIndex = scene.shapeMesh[index] else { return nil }
         let shape = scene.shapes[index]
         let resolution = shape.resolvedSDFResolution
-        let padding = Float(shape.resolvedSDFPadding)
+        let rawPadding = Float(shape.resolvedSDFPadding)
+        let padding = rawPadding == 0 ? Float(0) : rawPadding
         let key = Key(meshIndex: meshIndex, resolution: resolution, paddingBits: padding.bitPattern)
         if let cached = fields[key] { return cached }
         let mesh = scene.meshes[meshIndex]
@@ -366,8 +367,12 @@ struct NewtonSceneConverter {
                 throw fail(.malformed, "\(loc).prim", "capsule without its analytic form")
             }
             return .capsule(radius: p.r, halfLength: p.h)
+        case .box:
+            if let b = s.box { return .box(halfExtents: b.simd) }
+            if let half = hull.flatMap(centeredHalfExtents) { return .box(halfExtents: half) }
+            fallthrough
         case .mesh:
-            if scene.shapeMesh[i] != nil {
+            if geo == .mesh, scene.shapeMesh[i] != nil {
                 do {
                     if let field = try meshSDFs.field(forShape: i, in: scene) {
                         return .meshSDF(field)
@@ -375,12 +380,6 @@ struct NewtonSceneConverter {
                 } catch {
                     throw fail(.malformed, "\(loc).mesh", "could not cook collision mesh SDF: \(error)")
                 }
-            }
-            fallthrough
-        case .box:
-            if geo == .box {
-                if let b = s.box { return .box(halfExtents: b.simd) }
-                if let half = hull.flatMap(centeredHalfExtents) { return .box(halfExtents: half) }
             }
             fallthrough
         default:

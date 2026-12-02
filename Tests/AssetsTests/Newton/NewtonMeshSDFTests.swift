@@ -292,6 +292,71 @@ final class NewtonMeshSDFTests: XCTestCase {
                 o["shapes"] = shapes
             }
         }
+        assertSceneError(.invalidValue, file: "scene.json", field: "shapes[0].sdf_padding") {
+            try loadEdited { o in
+                var shapes = o["shapes"] as! [[String: Any]]
+                shapes[0]["sdf_padding"] = 1.0e40
+                o["shapes"] = shapes
+            }
+        }
+        assertSceneError(.invalidValue, file: "scene.json", field: "shapes[1].sdf_resolution") {
+            try loadEdited { o in
+                var shapes = o["shapes"] as! [[String: Any]]
+                shapes[1]["sdf_resolution"] = 32
+                o["shapes"] = shapes
+            }
+        }
+        assertSceneError(.invalidValue, file: "scene.json", field: "shapes[1].sdf_padding") {
+            try loadEdited { o in
+                var shapes = o["shapes"] as! [[String: Any]]
+                shapes[1]["sdf_padding"] = 0.01
+                o["shapes"] = shapes
+            }
+        }
+    }
+
+    func testNewtonSceneMeshOnlyShapeSupportsTorsionRadiusAndDistinctSDFSettings() throws {
+        let dir = try makeTroughSceneFolder(duplicateTrough: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let jsonURL = dir.appendingPathComponent("scene.json")
+        var obj = try JSONSerialization.jsonObject(with: Data(contentsOf: jsonURL)) as! [String: Any]
+        var shapes = obj["shapes"] as! [[String: Any]]
+        shapes[0]["torsion_radius"] = 0.01
+        shapes[2]["sdf_resolution"] = 16
+        obj["shapes"] = shapes
+        try JSONSerialization.data(withJSONObject: obj).write(to: jsonURL)
+
+        let scene = try SteelScene.load(from: dir)
+        let (description, _) = try NewtonSceneConversion.description(of: scene)
+        guard case let .meshSDF(first) = description.shapes[0].geometry,
+              case let .meshSDF(second) = description.shapes[2].geometry else {
+            return XCTFail("expected MeshSDF geometries")
+        }
+        XCTAssertFalse(first === second, "different sdf_resolution must cook distinct MeshSDFs")
+        XCTAssertEqual(description.shapes[0].minTorsionalPatchRadius, 0.01, accuracy: 1e-9)
+
+        let colored = try ColoredSceneInput(newtonScene: scene)
+        XCTAssertEqual(colored.shapes[0].geometry, .meshSDF)
+        XCTAssertEqual(colored.shapes[0].torsionRadius, 0.01, accuracy: 1e-9)
+        XCTAssertFalse(colored.shapes[0].meshSDF === colored.shapes[2].meshSDF)
+    }
+
+    func testSceneMeshRefCodableRoundTripAndSharedFileOverflowProtection() throws {
+        let inline = SceneMeshRef.inline(
+            positions: BinRange(off: 0, n: 9), indices: BinRange(off: 36, n: 3),
+            uvs: nil, texture: nil, crease: false)
+        let file = SceneMeshRef.file(
+            path: "shared/m.bin", vertexCount: 3, indexCount: 3, index16: false,
+            hasUVs: true, texture: "tex.png", crease: true)
+        for ref in [inline, file] {
+            let encoded = try JSONEncoder().encode(ref)
+            let decoded = try JSONDecoder().decode(SceneMeshRef.self, from: encoded)
+            XCTAssertEqual(decoded, ref)
+        }
+        XCTAssertNil(SceneMeshRef.sharedFileLayout(vertexCount: Int.max / 4, indexCount: 3, index16: false, hasUVs: false))
+        XCTAssertNil(SceneMeshRef.sharedFileLayout(vertexCount: 3, indexCount: Int.max / 2, index16: false, hasUVs: false))
+        XCTAssertNil(SceneMeshRef.sharedFileLayout(vertexCount: -1, indexCount: 3, index16: true, hasUVs: false))
     }
 
     func testNewtonSceneConcaveMeshSDFCollidesInSerialAndColoredSolvers() throws {

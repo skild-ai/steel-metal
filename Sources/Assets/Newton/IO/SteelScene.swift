@@ -65,7 +65,7 @@ public struct SteelScene: Sendable {
     }
 
     /// Decodes and validates a scene from its two files' contents. `folder` resolves shared visual
-    /// mesh paths.
+    /// and collision mesh paths.
     public static func load(json: Data, bin: Data, folder: URL) throws -> SteelScene {
         let decoder = JSONDecoder()
         let document: SceneDocument
@@ -96,19 +96,20 @@ public struct SteelScene: Sendable {
             shapeHull.append(hulls.count - 1)
         }
         var meshes: [SceneTriangleMesh] = []
-        var meshOfRef: [SceneMeshRef: Int] = [:]
+        var meshOfKey: [SceneMeshRef.CollisionKey: Int] = [:]
         var shapeMesh: [Int?] = []
         for (i, shape) in document.shapes.enumerated() {
             guard let ref = shape.mesh else {
                 shapeMesh.append(nil)
                 continue
             }
-            if let known = meshOfRef[ref] {
+            let key = ref.collisionKey
+            if let known = meshOfKey[key] {
                 shapeMesh.append(known)
                 continue
             }
             meshes.append(try SceneTriangleMesh(ref, in: binary, folder: folder, field: "shapes[\(i)].mesh"))
-            meshOfRef[ref] = meshes.count - 1
+            meshOfKey[key] = meshes.count - 1
             shapeMesh.append(meshes.count - 1)
         }
         let targets = SceneTargets(

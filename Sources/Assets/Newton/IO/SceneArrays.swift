@@ -76,10 +76,16 @@ public struct SceneTriangleMesh: Sendable, Equatable {
     public init(_ ref: SceneMeshRef, in binary: SceneBinary, folder: URL, field: String) throws {
         let positions: [Float]
         let indices: [UInt32]
+        let errorFile: String
+        let indexField: String
+        let vertexField: String
         switch ref {
         case let .inline(v, i, _, _, _):
             positions = try binary.floats(v, field: field + ".v")
             indices = try binary.uints(i, field: field + ".i")
+            errorFile = "scene.json"
+            vertexField = field + ".v"
+            indexField = field + ".i"
         case let .file(path, nv, ni, index16, hasUVs, _, _):
             let url = folder.appendingPathComponent(path).standardizedFileURL
             let data: Data
@@ -89,31 +95,39 @@ public struct SceneTriangleMesh: Sendable, Equatable {
                     "cannot read shared mesh file (\(error.localizedDescription))")
             }
             let file = SceneBinary(name: path, data: data)
-            let indexOffset = 12 * nv
-            let indexBytes = ni * (index16 ? 2 : 4)
-            let uvOffset = indexOffset + (indexBytes + 3) / 4 * 4
-            let needed = hasUVs ? uvOffset + 8 * nv : indexOffset + indexBytes
-            guard nv >= 0, ni >= 0, needed <= data.count else {
+            guard let layout = SceneMeshRef.sharedFileLayout(
+                vertexCount: nv, indexCount: ni, index16: index16, hasUVs: hasUVs),
+                layout.needed <= data.count
+            else {
                 throw SteelSceneError(
                     .binaryOutOfBounds, file: path, field: field,
-                    "\(nv) vertices and \(ni) \(index16 ? "u16" : "u32") indices\(hasUVs ? " with UVs" : "") need \(needed) bytes; the file has \(data.count)"
+                    "\(nv) vertices and \(ni) \(index16 ? "u16" : "u32") indices\(hasUVs ? " with UVs" : "") do not fit the file's \(data.count) bytes"
                 )
             }
             positions = file.read(byteOffset: 0, count: 3 * nv) { Float(bitPattern: $0) }
             indices =
                 index16
-                ? file.readU16(byteOffset: indexOffset, count: ni).map(UInt32.init)
-                : file.read(byteOffset: indexOffset, count: ni) { $0 }
+                ? file.readU16(byteOffset: layout.indexOffset, count: ni).map(UInt32.init)
+                : file.read(byteOffset: layout.indexOffset, count: ni) { $0 }
+            errorFile = path
+            vertexField = field + ".nv"
+            indexField = field + ".ni"
         }
         guard positions.count % 3 == 0 else {
-            throw SteelSceneError.invalid(field + ".v", "holds \(positions.count) floats, not a multiple of 3")
+            throw SteelSceneError(
+                .invalidValue, file: errorFile, field: vertexField,
+                "holds \(positions.count) floats, not a multiple of 3")
         }
         guard indices.count % 3 == 0, !indices.isEmpty else {
-            throw SteelSceneError.invalid(field + ".i", "holds \(indices.count) indices; expected a non-empty multiple of 3")
+            throw SteelSceneError(
+                .invalidValue, file: errorFile, field: indexField,
+                "holds \(indices.count) indices; expected a non-empty multiple of 3")
         }
         let nv = positions.count / 3
         if let bad = indices.first(where: { Int($0) >= nv }) {
-            throw SteelSceneError.invalid(field + ".i", "index \(bad) is out of range for \(nv) vertices")
+            throw SteelSceneError(
+                .invalidValue, file: errorFile, field: indexField,
+                "index \(bad) is out of range for \(nv) vertices")
         }
         vertices = (0..<nv).map { SIMD3(positions[3 * $0], positions[3 * $0 + 1], positions[3 * $0 + 2]) }
         triangles = stride(from: 0, to: indices.count, by: 3).map {

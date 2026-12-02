@@ -26,7 +26,7 @@ extension SteelScene {
             guard SteelContactTorsion.validRadius(shape.torsionRadius!) else {
                 throw SceneCompileError.unsupported(.init(.contactMaterial, "shapes[\(i)].torsion_radius", SteelContactTorsion.invalidRadius))
             }
-            guard shape.isPlane || shapeHull[i] != nil else {
+            guard shape.isPlane || shapeHull[i] != nil || shapeMesh[i] != nil else {
                 throw SceneCompileError.unsupported(.init(.contactMaterial, "shapes[\(i)].torsion_radius",
                     "torsional patch radius requires supported collision geometry"))
             }

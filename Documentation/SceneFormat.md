@@ -1,6 +1,6 @@
 # Newton scene folders
 
-A folder contains `scene.json` and `scene.bin`. The JSON describes bodies, joints, collision shapes, solver settings and playback. Large arrays live in the binary file. Visual meshes and textures may also refer to files shared between folders, so preserve the relative paths when moving scenes. [Example folder](../Tests/AssetsTests/Fixtures/d6) · [Swift reader](../Sources/Assets/Newton/IO)
+A folder contains `scene.json` and `scene.bin`. The JSON describes bodies, joints, collision shapes, solver settings and playback. Large arrays live in the binary file. Visual and collision meshes and textures may also refer to files shared between folders, so preserve the relative paths when moving scenes. [Example folder](../Tests/AssetsTests/Fixtures/d6) · [Swift reader](../Sources/Assets/Newton/IO)
 
 | Field | Convention |
 | --- | --- |
