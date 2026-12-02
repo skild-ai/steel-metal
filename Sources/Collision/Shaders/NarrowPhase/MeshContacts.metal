@@ -90,6 +90,30 @@ inline float sampleMeshSDFClamped(float3 point, MeshSDFCollider field, device co
     return value + away;
 }
 
+// The contact normal of a mesh-mesh candidate: outside the grid box the unit vector from the clamped
+// point; inside, a centred difference with a half-cell step per axis, each value sampled with the box
+// extrapolation (not the cell's trilinear derivative, which is piecewise constant across a curved
+// surface such as a thread).
+inline float3 meshSDFContactGradient(float3 point, MeshSDFCollider field, device const float* distances) {
+    const float3 lower = field.originVoxel.xyz;
+    const float3 upper = lower + float3(field.dimensionsOffset.xyz - 1u) * field.cell.xyz;
+    const float3 outside = point - clamp(point, lower, upper);
+    if (any(outside != 0.f)) {
+        const float away = length(outside);
+        if (away > 0.f) return outside / away;
+    }
+    float3 gradient, unused;
+    for (uint axis = 0; axis < 3u; ++axis) {
+        const float h = .5f * field.cell[axis];
+        float3 step = float3(0);
+        step[axis] = h;
+        const float plus = sampleMeshSDFClamped(point + step, field, distances, unused);
+        const float minus = sampleMeshSDFClamped(point - step, field, distances, unused);
+        gradient[axis] = (plus - minus) / (2.f * h);
+    }
+    return gradient;
+}
+
 inline float3 closestOnMaterialTriangle(float3 point, float3 a, float3 b, float3 c) {
     const float3 ab = b - a, ac = c - a, ap = point - a;
     const float d1 = dot(ab, ap), d2 = dot(ac, ap);
@@ -748,7 +772,7 @@ struct MeshPairQuery {
         // emits only interior winners.
         if (endpoint != 0u && (owned & endpoint) == 0u) return 0u;
         if (!(gap <= reach)) return 0u;
-        distance_on(targetSide, local, direction);
+        direction = meshSDFContactGradient(local, field(targetSide), data.distances);
         edge_finish(side, local, gap, direction, pa[0], pb[0], pn[0]);
         return 1u << endpoint;
     }
