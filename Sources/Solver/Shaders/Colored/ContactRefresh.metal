@@ -214,9 +214,8 @@ struct Refresh {
     // in that order. A bid is a fixed hash of the candidate's index (distinct for every index), so
     // the order is a function of the contacts alone, and a chain of jobs that conflict one after
     // another (a row of touching spheres, a stack) waits a few rounds instead of one round per
-    // link, as an order by index would make it. A run of consecutive candidates with the same two
-    // bodies is one job (the head bids; the others bid zero), colored in order by the thread that
-    // holds it.
+    // link, as an order by index would make it. Consecutive contacts from one patch can bid as a
+    // single job. The winning thread colors its rows in order.
     void mark_uncolored(uint first, uint stride, uint found) const {
         const Bodies bodies{scene_f};
         for (uint c = first; c < found; c += stride) {
@@ -230,7 +229,19 @@ struct Refresh {
             if (live && c > 0u) {
                 const uint prev = o - candidate_records;
                 const auto old = ManifoldContactIDs::from_storage(candidates[prev + 2u]);
-                if (old.a() == ids.a() && old.b() == ids.b() && candidates[prev + 5u].z != never
+                bool same_patch = old.a() == ids.a() && old.b() == ids.b();
+#if HAS_MESH_SDF
+                same_patch = same_patch && all(old.words.yz == ids.words.yz);
+                if (same_patch && a >= 0 && b >= 0) {
+                    // Mesh-convex contacts come from separate triangle manifolds. Let both sides
+                    // of a grip build load during the sweep by bidding each witness separately.
+                    const uint kind_a = uint(scene_f[SF_SHAPE + ids.words.y * 7u + 6u].x);
+                    const uint kind_b = uint(scene_f[SF_SHAPE + ids.words.z * 7u + 6u].x);
+                    // NarrowPhase orders the lower geometry kind first; a plane (1) has its own vertex path.
+                    if (kind_b == geometry_mesh_sdf && kind_a > 1u && kind_a != geometry_mesh_sdf) same_patch = false;
+                }
+#endif
+                if (same_patch && candidates[prev + 5u].z != never
                     && candidates[prev].w <= candidates[prev + 5u].z) {
                     bid = 0u;
                 }

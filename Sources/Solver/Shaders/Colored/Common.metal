@@ -17,6 +17,8 @@
 #include <metal_stdlib>
 using namespace metal;
 
+constant uint geometry_mesh_sdf = 11u;  // ColoredSceneInput.Geometry.meshSDF
+
 // Independent worlds occupy aligned buffer planes. Strides are bytes, indexed by
 // the kernel's buffer binding. Immutable scene tables use zero stride. Each
 // dispatch's z dimension is the world; the existing x/y indices remain local.
