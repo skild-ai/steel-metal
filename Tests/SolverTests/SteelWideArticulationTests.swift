@@ -79,6 +79,8 @@ final class SteelWideArticulationTests: XCTestCase {
                 model: model, options: options,
                 capacity: capacity)
             XCTAssertEqual(gpu.rowBlockDofs, 64)
+            XCTAssertTrue(gpu.assemblesMassInThreadgroup)
+            XCTAssertEqual(gpu.groupedMassFactorCount, worlds)
             gpu.upload(initial)
             cpu.resetHistory()
             var expected = initial, actual = initial

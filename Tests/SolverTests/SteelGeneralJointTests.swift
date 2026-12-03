@@ -90,7 +90,7 @@ final class SteelGeneralJointTests: XCTestCase {
         initial.appliedTau = (0..<n).map { Float(n - $0) }
         initial.appliedTau[0] += 1
         let (cpu, metal, gpu) = try runMatched(model, initial: initial, steps: 2, dt: 0.01)
-        XCTAssertEqual(gpu.wideMassFactorCount, 1)
+        XCTAssertEqual(gpu.groupedMassFactorCount, 1)
         let input = try ColoredSceneInput(name: "300 sliders", model: model, state: initial,
             options: .newtonSteel, frameDuration: 0.01, substeps: 1)
         let colored = try ColoredSolver(scene: ColoredScenePacker.pack(input),
@@ -145,7 +145,7 @@ final class SteelGeneralJointTests: XCTestCase {
         let (expected, actual, solver) = try runMatched(model, initial: initial, steps: 3, dt: 0.01) {
             $0.massMatrixInterval = 2
         }
-        XCTAssertEqual(solver.wideMassFactorCount, 2)
+        XCTAssertEqual(solver.groupedMassFactorCount, 2)
         XCTAssertEqual(actual.qd[count - 1], 0.04, accuracy: 0.0001)
         XCTAssertLessThan(actual.qd[2 * count - 1], -0.01)
         XCTAssertFalse(solver.rowCapacityUsage.contains(where: \.overflowed))

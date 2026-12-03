@@ -115,6 +115,29 @@ def test_warm_probe_columns_match_hard_signed_forces(dt, iterations, nesterov):
         np.testing.assert_allclose(np.asarray(probes.columns())[0, 1:], expected, rtol=.003, atol=.002)
 
 
+def test_probe_nominal_matches_grouped_articulated_mass_across_refreshes():
+    # The ordinary step assembles a 35-DOF mass in a threadgroup. The FD
+    # batch must finish the same factor before it is copied to its probe lanes.
+    links = [sm.Link(joint="prismatic", parent=i - 1, axis=(0, 0, 1), armature=.25,
+                     name=f"slider{i}", shape=sm.Sphere(.1) if i == 34 else None)
+             for i in range(35)]
+    model = scene(*links, ground=sm.Ground(), gravity=(0, 0, -9.81))
+    with (simulator(model, 9, update_mass_matrix_interval=2, contact_probe_kernels=True) as scratch,
+          simulator(model, 1, update_mass_matrix_interval=2) as hard):
+        probes = ContactProbeBatch(scratch, 1, ["slider34"])
+        pose = np.zeros((1, 35), "f")
+        pose[0, 0] = .099
+        torque = np.linspace(-1, 1, 35, dtype="f")[None]
+        for sim in (scratch, hard):
+            sim.set_state(np.tile(pose, (sim.worlds, 1)))
+        for _ in range(3):
+            for sim in (scratch, hard):
+                sim.step(1, joint_torque=np.tile(torque, (sim.worlds, 1)))
+            for actual, expected in zip(state(scratch), state(hard), strict=True):
+                np.testing.assert_array_equal(actual[:1].view("u4"), expected.view("u4"))
+            assert np.isfinite(np.asarray(probes.columns())).all()
+
+
 def test_probe_lanes_rebuild_after_edits_during_held_oblique_foot_segment(monkeypatch):
     monkeypatch.setenv("STEEL_LAYOUT", "simd")
     contacts = [sm.Collider(sm.Sphere(.05), sm.Pose((x, y, -.094)), friction=1)

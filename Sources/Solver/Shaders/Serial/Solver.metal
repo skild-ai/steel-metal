@@ -167,7 +167,7 @@ struct Params {
     float closureSingularDiag;
     uint closureExtraIters;
     float contactSpecScale;
-    uint refreshMass;
+    uint refreshMass; // 0 reuse, 1 refresh inline, 2 refresh with the group factor for marked trees.
     uint patchWrench;
     float contactRegularization;
     float groundContactGap;
@@ -483,6 +483,40 @@ static inline float3x3 steel_free_angular_mass(const device float* L) {
         mass -= transpose(crossMass) * steel_gyro_inverse(linearMass) * crossMass;
     }
     return mass;
+}
+
+// Builds the lower mass rows of one joint. Each joint writes disjoint rows.
+template<typename Matrix>
+inline void steel_assemble_joint_mass(constant Params& P, const device int* topo,
+                                      const device float* jointS, const device CompositeInertia* bodyIsBuf,
+                                      int j, int dofBase, int n, Matrix H) {
+    int childBody = T_JC(j);
+    int ds = T_JQD(j), de = T_JQD(j + 1);
+    for (int di = ds; di < de; di++) {
+        CompositeInertia inertia = bodyIsBuf[childBody];
+        const device float* Si = jointS + di * 6;
+        float3 angular = float3(Si[3], Si[4], Si[5]);
+        float3 linear = float3(Si[0], Si[1], Si[2]) + cross(angular, inertia.centerMass.xyz);
+        float3 force = inertia.centerMass.w * linear;
+        float3 torque = inertia.rotational * angular;
+        int liD = di - dofBase;
+        int a = j;
+        while (a >= 0) {
+            int as = T_JQD(a), ae = T_JQD(a + 1);
+            // Cholesky below reads only the lower triangle. For
+            // a multi-DOF joint, evaluate each pair once in that
+            // same lower-row order; mirrored stores are never read.
+            for (int dj = as; dj < min(ae, di + 1); dj++) {
+                const device float* Sj = jointS + dj * 6;
+                float3 angularJ = float3(Sj[3], Sj[4], Sj[5]);
+                float3 linearJ = float3(Sj[0], Sj[1], Sj[2]) + cross(angularJ, inertia.centerMass.xyz);
+                float s = dot(linearJ, force) + dot(angularJ, torque);
+                int ljD = dj - dofBase;
+                H[liD * n + ljD] = s;
+            }
+            a = T_JA(a);
+        }
+    }
 }
 
 kernel void steel_dynamics(constant Params& P [[buffer(0)]],
@@ -999,22 +1033,14 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
     // Skipped when the mass matrix is being reused: L persists in device
     // memory, and H(q) drifts slowly (Newton update_mass_matrix_interval).
     device float* L = Lbuf + T_ALS(art);
-#if STEEL_DYNAMICS_DOFS > 64
-    // Large trees assemble and factor directly in the final device buffer.
-    // This avoids O(D^2) per-thread private storage and a second matrix allocation.
+#if STEEL_DYNAMICS_DOFS > 64 || STEEL_SMALL_GROUP_MASS
+    // These specializations already have a device factor buffer. Using it
+    // for inline trees also avoids reserving a private matrix per lane.
     device float* H = L;
 #else
     float H[MAX_DOFS * MAX_DOFS];
 #endif
     if (P.refreshMass) {
-#if STEEL_DYNAMICS_DOFS > 64
-        for (int r = 0; r < n; ++r)
-            for (int c = 0; c <= r; ++c)
-                H[r * n + c] = 0;
-#else
-        for (int i = 0; i < n * n; i++)
-            H[i] = 0;
-#endif
         for (int j = jEnd - 1; j >= jStart; j--) {
             int anc = T_JA(j);
             if (anc >= 0) {
@@ -1023,41 +1049,31 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
                 bodyIsBuf[parentBody] = combineInertia(bodyIsBuf[parentBody], bodyIsBuf[childBody]);
             }
         }
-        for (int j = jStart; j < jEnd; j++) {
-            int childBody = T_JC(j);
-            int ds = T_JQD(j), de = T_JQD(j + 1);
-            for (int di = ds; di < de; di++) {
-                CompositeInertia inertia = bodyIsBuf[childBody];
-                const device float* Si = jointS + di * 6;
-                float3 angular = float3(Si[3], Si[4], Si[5]);
-                float3 linear = float3(Si[0], Si[1], Si[2]) + cross(angular, inertia.centerMass.xyz);
-                float3 force = inertia.centerMass.w * linear;
-                float3 torque = inertia.rotational * angular;
-                int liD = di - dofBase;
-                int a = j;
-                while (a >= 0) {
-                    int as = T_JQD(a), ae = T_JQD(a + 1);
-                    // Cholesky below reads only the lower triangle. For
-                    // a multi-DOF joint, evaluate each pair once in that
-                    // same lower-row order; mirrored stores are never read.
-                    for (int dj = as; dj < min(ae, di + 1); dj++) {
-                        const device float* Sj = jointS + dj * 6;
-                        float3 angularJ = float3(Sj[3], Sj[4], Sj[5]);
-                        float3 linearJ = float3(Sj[0], Sj[1], Sj[2]) + cross(angularJ, inertia.centerMass.xyz);
-                        float s = dot(linearJ, force) + dot(angularJ, torque);
-                        int ljD = dj - dofBase;
-                        H[liD * n + ljD] = s;
-                    }
-                    a = T_JA(a);
-                }
+#if STEEL_SMALL_GROUP_MASS
+        if (P.refreshMass == 2 && (T_ARF(art) & 32) != 0) {
+            for (int d = 0; d < n; ++d) {
+                L[d * n + d] = D_ARM(dofBase + d) + driveK[d];
+                vHat[dofBase + d] = tauLocal[d];
             }
+            return;
         }
+#endif
+#if STEEL_DYNAMICS_DOFS > 64 || STEEL_SMALL_GROUP_MASS
+        for (int r = 0; r < n; ++r)
+            for (int c = 0; c <= r; ++c)
+                H[r * n + c] = 0;
+#else
+        for (int i = 0; i < n * n; ++i)
+            H[i] = 0;
+#endif
+        for (int j = jStart; j < jEnd; ++j)
+            steel_assemble_joint_mass(P, topo, jointS, bodyIsBuf, j, dofBase, n, H);
         for (int d = 0; d < n; d++)
             H[d * n + d] += D_ARM(dofBase + d) + driveK[d];
 #if STEEL_DYNAMICS_DOFS > 64
         // The cooperative factor consumes the RHS here, then replaces it with
         // the predicted velocity before contact or response dispatches read it.
-        if ((T_ARF(art) & 32) != 0) {
+        if (P.refreshMass == 2 && (T_ARF(art) & 32) != 0) {
             for (int d = 0; d < n; ++d)
                 vHat[dofBase + d] = tauLocal[d];
             return;
@@ -1209,28 +1225,48 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
 
 }
 
-#if STEEL_DYNAMICS_DOFS > 64
-// Reverse Cholesky for long ancestor chains. A threadgroup keeps the current
-// pivot row in shared memory and visits contiguous columns of each Schur row.
+#if STEEL_DYNAMICS_DOFS > 64 || STEEL_SMALL_GROUP_MASS
+// One threadgroup factors one articulation. Small matrices are assembled here
+// in shared memory. Long chains enter with their lower triangle in device memory.
 // Each element still sees the descending pivots in the fused solver's order.
-kernel void steel_wide_mass_factor(constant Params& P [[buffer(0)]],
+kernel void steel_group_mass_factor(constant Params& P [[buffer(0)]],
                                   const device int* topo [[buffer(1)]],
 #if STEEL_HAS_KINEMATIC_BODIES
                                   const device float4* bodyCom [[buffer(8)]],
 #endif
+#if STEEL_SMALL_GROUP_MASS
+                                  const device float* jointS [[buffer(15)]],
+                                  const device CompositeInertia* bodyIsBuf [[buffer(16)]],
+#endif
                                   const device float* qdWork [[buffer(17)]],
                                   device float* vHat [[buffer(18)]],
                                   device float* factors [[buffer(19)]],
-                                  const device uint* wideArticulations [[buffer(24)]],
+                                  const device uint* groupedArticulations [[buffer(24)]],
 #if STEEL_DEVICE_DYNAMICS_SCRATCH
                                   device float* scratch [[buffer(28)]],
 #endif
                                   uint group [[threadgroup_position_in_grid]],
                                   uint lane [[thread_index_in_threadgroup]],
                                   uint threads [[threads_per_threadgroup]]) {
-    const uint art = wideArticulations[group];
+    const uint art = groupedArticulations[group];
     const int n = T_ADC(art), base = T_ADS(art);
-    device float* H = factors + T_ALS(art);
+    device float* L = factors + T_ALS(art);
+#if STEEL_SMALL_GROUP_MASS
+    threadgroup float H[MAX_DOFS * MAX_DOFS];
+    for (int i = int(lane); i < n * n; i += int(threads))
+        H[i] = 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int j = T_AJS(art) + int(lane); j < T_AJS(art + 1); j += int(threads))
+        steel_assemble_joint_mass(P, topo, jointS, bodyIsBuf, j, base, n, H);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int d = int(lane); d < n; d += int(threads))
+        H[d * n + d] += L[d * n + d];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr mem_flags matrix_memory = mem_flags::mem_threadgroup;
+#else
+    device float* H = L;
+    constexpr mem_flags matrix_memory = mem_flags::mem_device;
+#endif
 #if STEEL_DEVICE_DYNAMICS_SCRATCH
     device float* scale = scratch + 24u * P.jointCount + base;
     device float* pivot = scale + P.dofCount;
@@ -1249,7 +1285,7 @@ kernel void steel_wide_mass_factor(constant Params& P [[buffer(0)]],
         if (lane == 0)
             H[r * n + r] = 1.0f + P.massLoad;
     }
-    threadgroup_barrier(mem_flags::mem_device);
+    threadgroup_barrier(matrix_memory);
     constexpr float normalizedFloor = 1.0e-5f;
     for (int k = n - 1; k >= 0; --k) {
         const float root = sqrt(max(H[k * n + k], normalizedFloor));
@@ -1259,7 +1295,7 @@ kernel void steel_wide_mass_factor(constant Params& P [[buffer(0)]],
             H[k * n + c] = value;
             pivot[c] = value;
         }
-        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        threadgroup_barrier(matrix_memory | factor_memory);
         if (lane == 0)
             H[k * n + k] = root;
         for (int r = 0; r < k; ++r) {
@@ -1269,11 +1305,11 @@ kernel void steel_wide_mass_factor(constant Params& P [[buffer(0)]],
             for (int c = int(lane); c <= r; c += int(threads))
                 H[r * n + c] -= entry * pivot[c];
         }
-        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        threadgroup_barrier(matrix_memory | factor_memory);
     }
     for (int r = 0; r < n; ++r)
         for (int c = int(lane); c <= r; c += int(threads))
-            H[r * n + c] *= scale[c];
+            L[r * n + c] = H[r * n + c] * scale[c];
     threadgroup_barrier(mem_flags::mem_device);
     if (lane == 0) {
 #if STEEL_DEVICE_DYNAMICS_SCRATCH
@@ -1284,15 +1320,15 @@ kernel void steel_wide_mass_factor(constant Params& P [[buffer(0)]],
             x[d] = vHat[base + d];
 #endif
         for (int k = n - 1; k >= 0; --k) {
-            x[k] /= H[k * n + k];
+            x[k] /= L[k * n + k];
             for (int i = 0; i < k; ++i)
-                x[i] -= H[k * n + i] * x[k];
+                x[i] -= L[k * n + i] * x[k];
         }
         for (int k = 0; k < n; ++k) {
             float value = x[k];
             for (int i = 0; i < k; ++i)
-                value -= H[k * n + i] * x[i];
-            x[k] = value / H[k * n + k];
+                value -= L[k * n + i] * x[i];
+            x[k] = value / L[k * n + k];
         }
         for (int d = 0; d < n; ++d)
             vHat[base + d] = qdWork[base + d] + x[d] * P.dt;

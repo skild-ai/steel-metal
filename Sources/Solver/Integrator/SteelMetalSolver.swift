@@ -171,8 +171,9 @@ public final class SteelMetalSolver {
     let publishMotion: MTLComputePipelineState
     let publishPrescribedMotion: MTLComputePipelineState?
     let dynamics: MTLComputePipelineState
-    let wideMassFactor: MTLComputePipelineState?
-    let wideMassFactorCount: Int
+    let groupedMassFactor: MTLComputePipelineState?
+    let groupedMassFactorCount: Int
+    let assemblesMassInThreadgroup: Bool
     var contacts: MTLComputePipelineState
     /// Built-in contact reuse across substeps (`contactCadence`).
     let contactsCaptureLocal: MTLComputePipelineState
@@ -680,25 +681,35 @@ public final class SteelMetalSolver {
         usesBodyCorrectionLimits = model.bodyMotionParameters.contains { $0.z > 0 }
         let hasBodyDepenetration = options.integrator == .semiImplicitEuler || usesBodyCorrectionLimits
         let hasJointFrictionLoad = model.jointFrictionLoadCoefficient.contains { $0 > 0 }
-        // Reverse Cholesky work grows with ancestor depth. Keep the fused
-        // lane for shallow and small trees, and for predictors that also
-        // recover transmitted joint loads or correct free-root translation.
-        var wideArticulations: [UInt32] = []
-        if widest > 64 && !hasJointFrictionLoad {
+        // In a small batch the fused dynamics launch has few independent lanes.
+        // Build one tree's mass rows and factor in one threadgroup when the
+        // matrix fits local memory. Long chains use the device-backed group
+        // factor. Predictors with extra joint loads or root corrections stay fused.
+        let minGroupDofs = 24
+        let localMatrixBytes = (dynamicsDofs * dynamicsDofs + 2 * dynamicsDofs) * MemoryLayout<Float>.stride
+        let smallTrees = model.articulationCount <= 128 && (minGroupDofs...64).contains(widest)
+            && localMatrixBytes <= dev.maxThreadgroupMemoryLength
+        var groupedArticulations: [UInt32] = []
+        if (smallTrees || widest > 64) && !hasJointFrictionLoad {
             let parents = model.dofParentLocal
-            for a in 0..<model.articulationCount where model.articulationDofCount[a] > 64
-                && (!linkedEligibility[a] || model.articulationRootIsFree[a] == 0) && !prescribed[a]
-            {
-                let first = Int(model.articulationDofStart[a]), count = Int(model.articulationDofCount[a])
-                var depth = [Int](repeating: 0, count: count)
-                for d in depth.indices {
-                    let parent = Int(parents[first + d])
-                    depth[d] = 1 + (parent >= 0 ? depth[parent] : 0)
+            for a in 0..<model.articulationCount where !prescribed[a]
+                && (!linkedEligibility[a] || model.articulationRootIsFree[a] == 0) {
+                let count = Int(model.articulationDofCount[a])
+                if smallTrees {
+                    if count >= minGroupDofs { groupedArticulations.append(UInt32(a)) }
+                } else if count > 64 {
+                    let first = Int(model.articulationDofStart[a])
+                    var depth = [Int](repeating: 0, count: count)
+                    for d in depth.indices {
+                        let parent = Int(parents[first + d])
+                        depth[d] = 1 + (parent >= 0 ? depth[parent] : 0)
+                    }
+                    if (depth.max() ?? 0) > 64 { groupedArticulations.append(UInt32(a)) }
                 }
-                if (depth.max() ?? 0) > 64 { wideArticulations.append(UInt32(a)) }
             }
         }
-        wideMassFactorCount = wideArticulations.count
+        groupedMassFactorCount = groupedArticulations.count
+        assemblesMassInThreadgroup = smallTrees && !groupedArticulations.isEmpty
         let hasGeneralJoints = model.jointType.contains(SteelJointType.d6.rawValue)
         // Live drive gains and effort bounds can activate a velocity-limited drive.
         let liveScalarDOFs = options.integrator == .semiImplicitEuler
@@ -720,6 +731,7 @@ public final class SteelMetalSolver {
             device: dev, maxRows: capacity.maxRowsPerWorld,
             blockDofs: dynamicsBlockDofs, serialWorldDofs: dynamicsWorldDofs,
             dynamicsDofs: dynamicsDofs, dynamicsJoints: dynamicsJoints,
+            smallGroupMass: assemblesMassInThreadgroup,
             hasGeneralJoints: hasGeneralJoints, hasJointFrictionLoad: hasJointFrictionLoad,
             hasBodyDamping: hasBodyDamping, hasBodyDepenetration: hasBodyDepenetration,
             hasKinematicBodies: supportsPrescription, constraintFamilies: capacity.constraintFamilies,
@@ -751,7 +763,7 @@ public final class SteelMetalSolver {
         updateSleep = try pipeline("steel_update_sleep")
         publishPrescribedMotion = model.kinematicRotations.isEmpty ? nil : try pipeline("steel_publish_prescribed_motion")
         dynamics = try pipeline("steel_dynamics")
-        wideMassFactor = wideArticulations.isEmpty ? nil : try pipeline("steel_wide_mass_factor")
+        groupedMassFactor = groupedArticulations.isEmpty ? nil : try pipeline("steel_group_mass_factor")
         contacts = try pipeline("steel_contacts")
         contactsCaptureLocal = try pipeline("steel_contacts_capture_local")
         contactsRefresh = try pipeline("steel_contacts_refresh")
@@ -845,14 +857,14 @@ public final class SteelMetalSolver {
             : makeZeros(count: model.articulationCount, stride: MemoryLayout<SIMD4<Float>>.stride)
         let freeFlow = model.freeRotationFlows
         let centroidalFlow = model.centroidalTranslationFlows
-        let wideSet = Set(wideArticulations)
+        let groupedSet = Set(groupedArticulations)
         let rootFlags = model.articulationRootIsFree.enumerated().map {
             $0.element | (freeFlow[$0.offset] ? 2 : 0) | (centroidalFlow[$0.offset] ? 4 : 0)
                 | (linkedEligibility[$0.offset] ? 8 : 0) | (prescribed[$0.offset] ? 16 : 0)
-                | (wideSet.contains(UInt32($0.offset)) ? 32 : 0)
+                | (groupedSet.contains(UInt32($0.offset)) ? 32 : 0)
         }
         bModel["artRootIsFree"] = makeBuf(rootFlags)
-        if !wideArticulations.isEmpty { bModel["wideMassFactorArticulations"] = makeBuf(wideArticulations) }
+        if !groupedArticulations.isEmpty { bModel["groupedMassFactorArticulations"] = makeBuf(groupedArticulations) }
         bModel["jointType"] = makeBuf(model.jointType)
         bModel["jointParent"] = makeBuf(model.jointParent)
         bModel["jointChild"] = makeBuf(model.jointChild)
@@ -1327,7 +1339,7 @@ public final class SteelMetalSolver {
     static func makeLibrary(
         device: MTLDevice, maxRows: Int = 64,
         blockDofs: Int = 32, serialWorldDofs: Int = 0,
-        dynamicsDofs: Int? = nil, dynamicsJoints: Int = 32,
+        dynamicsDofs: Int? = nil, dynamicsJoints: Int = 32, smallGroupMass: Bool = false,
         hasGeneralJoints: Bool = false, hasJointFrictionLoad: Bool = false,
         hasBodyDamping: Bool = false, hasBodyDepenetration: Bool = false, hasKinematicBodies: Bool = false,
         constraintFamilies: SteelConstraintFamilyLimits? = nil,
@@ -1372,6 +1384,7 @@ public final class SteelMetalSolver {
             + "#define STEEL_BLOCK_DOFS \(blockDofs)\n"
             + "#define STEEL_DYNAMICS_DOFS \(dynamicsDofs ?? max(blockDofs, 32))\n"
             + "#define STEEL_DYNAMICS_JOINTS \(dynamicsJoints)\n"
+            + "#define STEEL_SMALL_GROUP_MASS \(smallGroupMass ? 1 : 0)\n"
             + "#define STEEL_DEVICE_DYNAMICS_SCRATCH \(max(dynamicsDofs ?? max(blockDofs, 32), dynamicsJoints) > privateDynamicsWidth ? 1 : 0)\n"
             + "#define STEEL_HAS_GENERAL_JOINTS \(hasGeneralJoints ? 1 : 0)\n"
             + "#define STEEL_HAS_JOINT_FRICTION_LOAD \(hasJointFrictionLoad ? 1 : 0)\n"
@@ -2683,7 +2696,10 @@ public final class SteelMetalSolver {
         var pVel = params(
             dt: dt, velocityPass: true,
             pairCount: activePairCount)
-        p.refreshMass = refreshMass ? 1 : 0
+        // Probe replicas share the nominal dynamics. Their nominal solver must
+        // complete the factor inline before shareDynamics copies it.
+        let runGroupFactor = refreshMass && groupedMassFactor != nil && contactProbeBatch == nil
+        p.refreshMass = runGroupFactor ? 2 : (refreshMass ? 1 : 0)
         pVel.refreshMass = p.refreshMass
         let compound = useExternalContacts && p.newtonFriction == 2 ? compoundPatches : nil
         if compound != nil {
@@ -2793,12 +2809,11 @@ public final class SteelMetalSolver {
         enc.setBuffer(M("worldGravity"), offset: 0, index: 27)
         if let scratch = bModel["largeDynamicsScratch"] { enc.setBuffer(scratch, offset: 0, index: 28) }
         let dynamicsCount = contactProbeBatch?.nominalArticulations ?? model.articulationCount
-        dispatch(enc, dynamics, threads: dynamicsCount)
-        // FD scratch worlds are limited to 64 DOFs and borrow the nominal factors.
-        if refreshMass, contactProbeBatch == nil, let wideMassFactor {
-            enc.setBuffer(M("wideMassFactorArticulations"), offset: 0, index: 24)
-            enc.setComputePipelineState(wideMassFactor)
-            enc.dispatchThreadgroups(MTLSize(width: wideMassFactorCount, height: 1, depth: 1),
+        dispatch(enc, dynamics, threads: dynamicsCount, threadgroup: assemblesMassInThreadgroup ? 1 : 0)
+        if runGroupFactor, let groupedMassFactor {
+            enc.setBuffer(M("groupedMassFactorArticulations"), offset: 0, index: 24)
+            enc.setComputePipelineState(groupedMassFactor)
+            enc.dispatchThreadgroups(MTLSize(width: groupedMassFactorCount, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
         }
         contactProbeBatch?.shareDynamics(self, enc)
