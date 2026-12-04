@@ -24,6 +24,12 @@ class _RecordedBuffer:
             )
         )
 
+    @classmethod
+    def owned(cls, pointer, shape):
+        buffer = cls.__new__(cls)
+        buffer.ptr, buffer.shape = pointer, shape
+        return buffer
+
     def __dlpack_device__(self):
         return _dlpack.KDL_METAL, 0
 
@@ -154,9 +160,6 @@ class MLXRecording:
             if flag.value:
                 indices.append(BackwardBuffer.CONSTRAINT_RESPONSE)
                 shapes.append((w, 2, n, n, 4))
-        if executed.value:
-            indices.append(BackwardBuffer.EXECUTED_RESPONSE)
-            shapes.append((w, 2, n, 5, n))
         self.buffers = [
             mx.zeros(shape)
             if 0 in shape
@@ -166,7 +169,9 @@ class MLXRecording:
         by_kind = dict(zip(indices, self.buffers, strict=True))
         self.rigid_rotations = by_kind.get(BackwardBuffer.RIGID_DRIFT)
         self.constraint_response = by_kind.get(BackwardBuffer.CONSTRAINT_RESPONSE)
-        self.executed_response = by_kind.get(BackwardBuffer.EXECUTED_RESPONSE)
+        self._executed = bool(executed.value)
+        self._executed_response = None
+        self._sequence_key = self._sequence_response = None
         self.impulse_history = [
             mx.from_dlpack(_RecordedBuffer(tape, kind, shape), copy=False)
             for kind, shape in tape._impulse_history_layout()
@@ -185,8 +190,46 @@ class MLXRecording:
             [] if _single else [MLXRecording(t, _single=True) for t in steps[1:]]
         )
         self._sim = tape._sim
+        self._tape = tape
         dt = tape._sim.dt
         self.params = mx.array([dt, dt, tape._band, tape._friction, w, p])
+
+    @property
+    def executed_response(self):
+        """Materialize full endpoint columns only if an MLX graph requests them."""
+        if self._executed and self._executed_response is None:
+            shape = (self.w, 2, self.n, 5, self.n)
+            self._executed_response = mx.from_dlpack(
+                _RecordedBuffer(self._tape, BackwardBuffer.EXECUTED_RESPONSE, shape), copy=False)
+        return self._executed_response
+
+    @staticmethod
+    def _apply_endpoint_seeds(records, seeds):
+        first = records[0]
+        seeds = mx.contiguous(seeds)
+        mx.eval(seeds)
+        mx.synchronize()
+        pointer, offset, _, _ = _dlpack.metal_span(seeds)
+        out = ctypes.c_void_p()
+        handles = (ctypes.c_void_p * len(records))(*(r._tape._handle for r in records))
+        _native.check(_native.lib.steel_backward_apply_endpoint_sequence_metal(
+            handles, len(records), pointer, offset, first.w * first.n, ctypes.byref(out)))
+        shape = (len(records), 5, first.w, first.n)
+        return mx.from_dlpack(_RecordedBuffer.owned(out, shape), copy=False)
+
+    @staticmethod
+    def _sequence_columns(records):
+        # Worlds are independent, so one basis direction serves every world.
+        # The resulting constant operator also works under grad, compile and vmap.
+        first = records[0]
+        key = tuple(r._tape for r in records)
+        if first._sequence_key != key:
+            basis = mx.eye(2 * first.n).reshape(2 * first.n, 2, 1, first.n)
+            columns = [MLXRecording._apply_endpoint_seeds(
+                records, mx.broadcast_to(axis, (2, first.w, first.n))) for axis in basis]
+            first._sequence_response = mx.stack(columns)
+            first._sequence_key = key
+        return first._sequence_response
 
     @staticmethod
     def backward_sequence(
@@ -197,11 +240,13 @@ class MLXRecording:
         support_differences=None,
         normal_seed=None,
         impulse_seed=None,
+        matrix_free=False,
     ):
         """Per-physics-step MLX VJPs, including cotangents through anchor creation.
 
         A shared normal_seed and impulse_seed are applied at each substep, as
-        for a loss on impulses summed over the sequence.
+        for a loss on impulses summed over the sequence. Set matrix_free=True
+        for an eager hard endpoint VJP with one reverse sweep per physics step.
         """
         from .backward_tape import _AnchorAdjoint, _pull_impulse_history
 
@@ -214,6 +259,24 @@ class MLXRecording:
             else list(support_differences)
         )
         pairs = list(zip(records, differences, strict=True))
+        if all(r._tape._endpoint for r in records) and hasattr(_native.lib, "steel_backward_apply_endpoint_sequence_metal"):
+            first = records[0]
+            if any(d is not None for _, d in pairs):
+                raise ValueError("an endpoint recording has no finite-difference probe correction")
+            if normal_seed is not None and normal_seed.shape != (first.w, 0):
+                raise ValueError("expected an empty normal probe seed")
+            if impulse_seed is not None and impulse_seed.shape != (first.w, 0, 3):
+                raise ValueError("expected an empty impulse probe seed")
+            seeds = mx.stack([pose_seed, velocity_seed])
+            if seeds.shape != (2, first.w, first.n) or seeds.dtype != mx.float32:
+                raise ValueError("expected float32 tangent seeds shaped (worlds, DOFs)")
+            if matrix_free:
+                gradients = MLXRecording._apply_endpoint_seeds(records, seeds)
+            else:
+                columns = MLXRecording._sequence_columns(records)
+                by_world = seeds.transpose(1, 0, 2).reshape(first.w, 2 * first.n)
+                gradients = mx.einsum("wi,itcwj->tcwj", by_world, columns)
+            return [gradients[i] for i in range(len(records))]
         history = _AnchorAdjoint([r.anchor_layout for r in records], mx)
         result = []
         stored_seed = None
@@ -293,8 +356,9 @@ class MLXRecording:
         impulse_seed,
         *,
         support_difference=None,
+        matrix_free=False,
     ):
-        if self._following:
+        if self._following or (matrix_free and self._tape._endpoint):
             if support_difference is not None:
                 raise ValueError(
                     "use one FD correction per physics substep with backward_sequence"
@@ -305,6 +369,7 @@ class MLXRecording:
                 velocity_seed,
                 normal_seed=normal_seed,
                 impulse_seed=impulse_seed,
+                matrix_free=matrix_free,
             )
             return mx.concatenate([grads[0][:2], sum(g[2:] for g in grads)])
         return self._step_vjp(

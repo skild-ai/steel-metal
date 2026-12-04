@@ -68,6 +68,7 @@ struct CompoundAnchorHistory {
     thread CompoundWitnesses* data;
     uint seed;
     FrictionAnchorRecord at(int i) const { return saved[i / SLOTS_PER_PAIR].history.records[i % SLOTS_PER_PAIR]; }
+    bool wasFlipped(int i) const { return saved[i / SLOTS_PER_PAIR].history.meta.z != 0; }
     bool valid(int i) const { return at(i).meta.x != 0; }
     bool available(int i) const {
         const device SavedCompoundPair& prev = saved[i / SLOTS_PER_PAIR];

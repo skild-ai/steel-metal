@@ -3444,20 +3444,40 @@ public final class SteelMetalSolver {
             enc.setBuffer(bRowJ, offset: 0, index: 12)
             enc.setBuffer(bRowRhs, offset: 0, index: 13)
         }
-        dispatch(enc, warmSeed, threads: model.worldCount * maxRows)
+        let warmTransfer =
+            constraintSweepTape?.includesKineticResponse == true
+            ? try constraintSweepTape?.recordWarmTransfer(self) : nil
+        if let warmTransfer, let sweepLibrary {
+            var enabled = UInt32(options.contactWarmStart ? 1 : 0)
+            enc.setBuffer(warmTransfer, offset: 0, index: 14)
+            enc.setBytes(&enabled, length: 4, index: 15)
+            dispatch(
+                enc, try SteelShaderResources.backwardPipeline("steel_warm_seed", in: sweepLibrary),
+                threads: model.worldCount * maxRows)
+        } else {
+            dispatch(enc, warmSeed, threads: model.worldCount * maxRows)
+        }
         if options.contactWarmStart, options.frictionModel != .steelMetal, let newtonWarmSeed, let bNewtonWarmNormals {
             bindPositionParameters()
             let buffers = [bStaged, pairWorld, pairIdentity, pairContactSlot, bPairRowOffset, bPairRowCount,
                            bRowBlockMeta, bRowType, bRowMu, bRowLambda, bFrictionPatches, bNewtonWarmNormals]
             for (i, b) in buffers.enumerated() { enc.setBuffer(b, offset: 0, index: i + 1) }
+            let seedPipeline: MTLComputePipelineState
+            if let warmTransfer, let sweepLibrary {
+                enc.setBuffer(warmTransfer, offset: 0, index: 14)
+                enc.setBuffer(anchorInputs ?? warmTransfer, offset: 0, index: 15)
+                seedPipeline = try SteelShaderResources.backwardPipeline("steel_newton_warm_seed", in: sweepLibrary)
+            } else {
+                seedPipeline = newtonWarmSeed
+            }
             var stage: UInt32 = compound == nil ? 0 : 1
             enc.setBytes(&stage, length: 4, index: 13)
-            dispatchPairs(newtonWarmSeed)
+            dispatchPairs(seedPipeline)
             if compound != nil {
                 // Every leaf normal must be seeded before another leaf can sum the region load.
                 stage = 2
                 enc.setBytes(&stage, length: 4, index: 13)
-                dispatchPairs(newtonWarmSeed)
+                dispatchPairs(seedPipeline)
             }
         }
         if linkedFlow != nil {

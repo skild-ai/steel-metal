@@ -126,6 +126,11 @@ class BackwardTape:
         )
         self.support_modes = finite_difference
         self._subtapes = []
+        self._endpoint = False
+        if not probes and hasattr(native.lib, "steel_backward_apply_endpoint_sequence"):
+            flag = ctypes.c_uint32()
+            native.check(native.lib.steel_backward_has_executed_response(self._handle, ctypes.byref(flag)))
+            self._endpoint = bool(flag.value)
         self._batch = None
         self._constructor = (list(probes), plane_height, box, band, friction)
         self._barrier_energy = contact_barrier_energy
@@ -328,6 +333,19 @@ class BackwardTape:
         q, v = (np.ascontiguousarray(seed, dtype=np.float32) for seed in (grad_q, grad_qd))
         if q.shape != shape or v.shape != shape:
             raise InvalidArgumentError(f"expected a pair of tangent seeds shaped {shape}")
+        if all(s._endpoint for s in steps):
+            if grad_normal_impulse is not None and np.shape(grad_normal_impulse) != (shape[0], 0):
+                raise InvalidArgumentError("expected an empty probe seed")
+            handles = (ctypes.c_void_p * len(steps))(*(s._handle for s in steps))
+            stacked = np.ascontiguousarray(np.stack([q, v]))
+            output = np.empty((len(steps), 5, *shape), dtype=np.float32)
+            elapsed = (ctypes.c_double * len(steps))()
+            native.check(native.lib.steel_backward_apply_endpoint_sequence(
+                handles, len(steps), _ptr(stacked), q.size, _ptr(output), elapsed))
+            for step, seconds in zip(steps, elapsed):
+                step.backward_gpu_seconds = seconds
+            names = ("q_tangent", "qd", "target_pos", "target_vel", "joint_torque")
+            return [dict(zip(names, step)) for step in output]
         layouts = [s._anchor_layout() for s in steps]
         history = _AnchorAdjoint(layouts, np)
         gradients = []

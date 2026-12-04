@@ -578,7 +578,8 @@ def test_executed_linked_joint_stop(steps, effort_limit):
             np.testing.assert_allclose(native[:, 0], expected, rtol=.007, atol=.00007)
 
 @pytest.mark.parametrize("constraint", ["ball", "revolute", "fixed", "mimic"])
-def test_linked_constraint_pose_and_rate_against_hard_steps(constraint):
+@pytest.mark.parametrize("warm", [False, True])
+def test_linked_constraint_pose_and_rate_against_hard_steps(constraint, warm):
     model = scene(sm.Link(joint="revolute", axis=(0, 1, 0), inertia=(.08, .11, .06),
                           com=(.08, .02, 0), armature=.03),
                   sm.Link(parent=0, joint="revolute", axis=(0, 0, 1), mass=.8,
@@ -589,7 +590,7 @@ def test_linked_constraint_pose_and_rate_against_hard_steps(constraint):
     else:
         model.add_constraint(sm.Closure(constraint, -1, 1, sm.Pose((.36, .03, .08)), sm.Pose((.08, .03, .02))))
     with serial(model, 9, preset="default", dt=.005, iterations=8, nesterov=True,
-                contact_warmstart=False) as sim:
+                contact_warmstart=warm) as sim:
         q, v = state(sim)
         q[:] = [.04, -.06]
         v[:] = [.45, -.3]
@@ -612,7 +613,8 @@ def test_linked_constraint_pose_and_rate_against_hard_steps(constraint):
             np.testing.assert_allclose(native[:2, 0], slope, rtol=.012, atol=.0012)
 
 
-def test_linked_contact_tape_uses_the_recorded_solver_rows():
+@pytest.mark.parametrize("steps", [1, 2])
+def test_linked_contact_tape_uses_the_recorded_solver_rows(steps):
     model = scene(
         sm.Link(joint="revolute", axis=(0, 1, 0), inertia=(.02, .04, .08),
                 parent_anchor=sm.Pose((0, 0, .28)), com=(.07, -.02, .04), armature=.015),
@@ -634,7 +636,7 @@ def test_linked_contact_tape_uses_the_recorded_solver_rows():
         for d in range(2):
             torque[1 + 2*d, d] = width
             torque[2 + 2*d, d] = -width
-        tape = record(sim, joint_torque=torque)
+        tape = record(sim, steps, joint_torque=torque)
         seed = np.broadcast_to([.7, -.3], v.shape).astype("f").copy()
         velocity = state(sim)[1]
         native = tape.backward(0 * seed, seed)
@@ -643,3 +645,43 @@ def test_linked_contact_tape_uses_the_recorded_solver_rows():
         fd = signed(velocity @ seed[0], width)
         assert np.linalg.norm(fd) > .01
         np.testing.assert_allclose(native["joint_torque"][0], fd, rtol=.01, atol=.0001)
+
+
+def test_warm_contact_sequence_transfers_load_to_an_articulated_joint():
+    model = scene(
+        sm.Link(joint="free", shape=sm.Box((.15, .08, .05)), inertia=(.015, .025, .03), friction=.8),
+        sm.Link(parent=0, joint="revolute", axis=(0, 1, 0), parent_anchor=sm.Pose((.13, 0, 0)),
+                child_anchor=sm.Pose((-.08, 0, 0)), shape=sm.Sphere(.05), mass=.6,
+                inertia=(.003, .006, .007), armature=.008, friction=.8),
+        gravity=(0, 0, -9.81), ground=sm.Ground(friction=.8),
+    )
+    with serial(model, 5, preset="default", contacts="pipeline", dt=.005, iterations=4,
+                nesterov=True, friction_law="fixed_normal", contact_warmstart=True) as sim:
+        q, v = state(sim)
+        q[:, 2] = .0495
+        sim.set_state(q, v)
+        sim.step(6)
+        width = .01
+        torque = np.zeros_like(v)
+        for i, dof in enumerate([4, 6]):
+            torque[1 + 2*i, dof] = width
+            torque[2 + 2*i, dof] = -width
+        tape = record(sim, 2, joint_torque=torque)
+        seed = np.broadcast_to([.4, .31, .7, .2, .6, .7, -.9], v.shape).astype("f").copy()
+        realized = signed(state(sim)[1] @ seed[0], width)
+        native = tape.backward(0*seed, seed)
+        np.testing.assert_allclose(native["joint_torque"][0, [4, 6]], realized, rtol=.065, atol=2e-5)
+        assert all(step.backward_gpu_seconds > 0 for step in tape.substeps)
+        expected = np.stack(list(native.values()))
+        np.testing.assert_allclose(mlx_vjp(tape, 0*seed, seed, matrix_free=True), expected,
+                                   atol=2e-5, rtol=1e-4)
+
+        import mlx.core as mx
+        from steel_metal.backward_mlx import MLXRecording
+        recording = MLXRecording(tape)
+        def pull(vseed):
+            return recording.backward(mx.zeros_like(vseed), vseed, mx.zeros((5, 0)), mx.zeros((5, 0, 3)))
+        np.testing.assert_allclose(mx.compile(pull)(mx.array(seed)), expected, atol=2e-5, rtol=1e-4)
+        # The recorded map is linear in its seed, also inside an MLX gradient graph.
+        gradient = mx.grad(lambda v: mx.sum(pull(v)[4]))(mx.array(seed))
+        np.testing.assert_allclose(mx.sum(gradient * mx.array(seed)), expected[4].sum(), atol=2e-5)

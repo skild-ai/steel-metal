@@ -846,7 +846,9 @@ kernel void steel_linked_warm_rows(constant Params& P [[buffer(0)]],
             bar += Y[r * ROW_STRIDE + slot] * v;
             responseBar[i * ROW_STRIDE + slot] += initial[r] * v;
         }
-    impulse[i] += bar;
+    // The scalar position sweep transposes its own seed application.
+    if (terminal || P.positionPhase != 0)
+        impulse[i] += bar;
 }
 
 kernel void steel_terminal_warm_velocity(constant Params& P [[buffer(0)]],
@@ -1050,4 +1052,55 @@ kernel void steel_endpoint_gather(constant int4& layout [[buffer(0)]],
         else
             result[index] = x;
     }
+}
+
+// Transpose the two disk projections before transferring the old impulses.
+// One lane per world preserves the accumulation order of shared patch loads.
+kernel void steel_pull_warm_loads(constant Params& p [[buffer(0)]],
+                                  const device int* count [[buffer(1)]],
+                                  const device int* meta [[buffer(2)]],
+                                  const device int* type [[buffer(3)]],
+                                  const device int* parent [[buffer(4)]],
+                                  const device float* initial [[buffer(5)]],
+                                  const device SteelWarmTransfer* transfer [[buffer(6)]],
+                                  device float* bar [[buffer(7)]],
+                                  uint w [[thread_position_in_grid]]) {
+    const uint base = w * MAX_ROWS;
+    for (int i = 0; i < count[w]; ++i) {
+        uint g = base + i;
+        if (type[g] != ROW_FRICTION)
+            continue;
+        float4 slopes = transfer[g].weights;
+        if (slopes.z != 0)
+            bar[base + parent[g]] += bar[g] * slopes.z;
+        if (slopes.w != 0)
+            sweep_load_pull(p, w, parent[g], meta[8 * g + 5], bar[g] * slopes.w, meta, initial, bar);
+    }
+}
+
+// Gather by the stable warm-store slot, or by the exact prior row when
+// the material anchor crossed leaves. Each thread owns one previous row.
+kernel void steel_pull_warm_impulses(const device int* previousCount [[buffer(0)]],
+                                     const device int* previousMeta [[buffer(1)]],
+                                     const device int* currentCount [[buffer(2)]],
+                                     const device SteelWarmTransfer* transfer [[buffer(3)]],
+                                     const device float* incoming [[buffer(4)]],
+                                     device float* position [[buffer(5)]],
+                                     device float* terminal [[buffer(6)]],
+                                     uint g [[thread_position_in_grid]]) {
+    uint w = g / MAX_ROWS, row = g % MAX_ROWS, base = w * MAX_ROWS;
+    float2 result = 0;
+    if (row < uint(previousCount[w])) {
+        int id = previousMeta[8 * g + 4];
+        for (int i = 0; i < currentCount[w]; ++i) {
+            SteelWarmTransfer t = transfer[base + i];
+            int key = t.source.z ? int(row) : id;
+            if (key < 0)
+                continue;
+            float slope = (t.source.x == key ? t.weights.x : 0.f) + (t.source.y == key ? t.weights.y : 0.f);
+            result[t.source.w] += slope * incoming[base + i];
+        }
+    }
+    position[g] = result.x;
+    terminal[g] = result.y;
 }

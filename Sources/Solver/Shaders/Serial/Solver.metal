@@ -4389,6 +4389,8 @@ struct LocalAnchorHistory {
     thread bool* used;
     FrictionAnchorRecord at(int i) const { return records[i]; }
     bool available(int i) const { return !used[i]; }
+    bool flipped;
+    bool wasFlipped(int i) const { return flipped; }
     bool valid(int i) const { return true; }
     void consume(int i) const { used[i] = true; }
 };
@@ -4402,9 +4404,10 @@ struct SteelAnchorInput {
     XForm previous[2];
     SteelAnchorSample sample[2];
     float4 location; // xyz world location, w footprint radius
+    int4 origins;    // previous solved tangent row and orientation for each sample
     int4 selection;  // sample count, canonical flip, canonical body A and B
 };
-static_assert(sizeof(SteelAnchorInput) == 14 * 16, "friction anchor tape layout");
+static_assert(sizeof(SteelAnchorInput) == 15 * 16, "friction anchor tape layout");
 
 template <typename Previous>
 inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
@@ -4506,6 +4509,8 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
             for (int i = 0; i < samples; ++i) {
                 FrictionAnchorRecord old = previous.at(i == 0 ? chosen : secondary);
                 tape->sample[i] = {old.normal, old.displacement, old.anchorA, old.anchorB};
+                tape->origins[i] = old.meta.z;
+                tape->origins[2 + i] = previous.wasFlipped(i == 0 ? chosen : secondary);
             }
         }
     }
@@ -4620,7 +4625,7 @@ kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
             used[previousCount++] = false;
         }
     }
-    LocalAnchorHistory localHistory = {previous, used};
+    LocalAnchorHistory localHistory = {previous, used, history.meta.z != 0};
     XForm previousA = history.poseA, previousB = history.poseB;
     int a = p.a, b = p.b;
     float r = p.radius;
@@ -4826,15 +4831,48 @@ inline void steel_warm_tangents(float3 n, thread float3& u, thread float3& v) {
     v = cross(n, u);
 }
 
+#if STEEL_RECORD_SWEEPS
+// xy map the two stored impulses, z maps this point's normal, and w maps
+// the linked patch load. The source may be a stable slot or a matched row.
+struct SteelWarmTransfer {
+    float4 weights;
+    int4 source; // x/y identifiers, z: direct row indices, w: terminal pass
+};
+
+inline void
+steel_project_warm_derivatives(float2 seed, float radius, float2 loadSlope, thread float4& dx, thread float4& dy) {
+    float mag = length(seed);
+    if (mag <= radius)
+        return;
+    float2 unit = seed / mag;
+    float4 radial = dx * unit.x + dy * unit.y;
+    float4 dr = float4(0, 0, loadSlope);
+    dx = (radius / mag) * (dx - unit.x * radial) + unit.x * dr;
+    dy = (radius / mag) * (dy - unit.y * radial) + unit.y * dr;
+}
+#endif
+
 // The row seed pass has loaded the contact-matched impulses. Transport each point to
 // its new tangent basis, then override persistent friction anchors from patch history.
-kernel void steel_newton_warm_seed(constant Params& P [[buffer(0)]], const device StagedPair* staged [[buffer(1)]],
-                                   const device int* pairWorld [[buffer(2)]], const device int* pairIdentity [[buffer(3)]],
-                                   const device int* slots [[buffer(4)]], const device int* offsets [[buffer(5)]],
-                                   const device int* counts [[buffer(6)]], const device int* meta [[buffer(7)]],
-                                   const device int* type [[buffer(8)]], const device float* mu [[buffer(9)]],
-                                   device float* lambda [[buffer(10)]], const device FrictionPatchPair* patches [[buffer(11)]],
-                                   device float4* oldNormals [[buffer(12)]], constant uint& stage [[buffer(13)]], uint pair [[thread_position_in_grid]]) {
+kernel void steel_newton_warm_seed(constant Params& P [[buffer(0)]],
+                                   const device StagedPair* staged [[buffer(1)]],
+                                   const device int* pairWorld [[buffer(2)]],
+                                   const device int* pairIdentity [[buffer(3)]],
+                                   const device int* slots [[buffer(4)]],
+                                   const device int* offsets [[buffer(5)]],
+                                   const device int* counts [[buffer(6)]],
+                                   const device int* meta [[buffer(7)]],
+                                   const device int* type [[buffer(8)]],
+                                   const device float* mu [[buffer(9)]],
+                                   device float* lambda [[buffer(10)]],
+                                   const device FrictionPatchPair* patches [[buffer(11)]],
+                                   device float4* oldNormals [[buffer(12)]],
+                                   constant uint& stage [[buffer(13)]],
+#if STEEL_RECORD_SWEEPS
+                                   device SteelWarmTransfer* transfer [[buffer(14)]],
+                                   const device SteelAnchorInput* anchorTape [[buffer(15)]],
+#endif
+                                   uint pair [[thread_position_in_grid]]) {
     if (pair >= P.pairCount || offsets[pair] < 0) return;
     const int w = pairWorld[pair], key = pairIdentity[pair];
     // Store the timestep with the pair, so restored or branched worlds use
@@ -4853,9 +4891,15 @@ kernel void steel_newton_warm_seed(constant Params& P [[buffer(0)]], const devic
         oldNormals[index].xyz = n;
         bool valid = dot(n, old) > 0;
         float pull = steel_contact_pull(g, meta);
+#if STEEL_RECORD_SWEEPS
+        transfer[g].weights.x = valid && lambda[g] * scale > -pull ? scale : 0;
+#endif
         lambda[g] = valid ? max(lambda[g] * scale, -pull) : 0;
         if (g + 2 >= end || type[g + 1] != ROW_FRICTION || type[g + 2] != ROW_FRICTION) continue;
         float2 seed = 0;
+#if STEEL_RECORD_SWEEPS
+        float4 dx = 0, dy = 0;
+#endif
         if (valid) {
             float3 oldU, oldV, u, v;
             steel_warm_tangents(old, oldU, oldV);
@@ -4863,8 +4907,18 @@ kernel void steel_newton_warm_seed(constant Params& P [[buffer(0)]], const devic
             float3 impulse = scale * (oldU * lambda[g + 1] + oldV * lambda[g + 2]);
             seed = float2(dot(u, impulse), dot(v, impulse));
             float radius = max(0.0f, mu[g + 1] * (lambda[g] + pull)), mag = length(seed);
+#if STEEL_RECORD_SWEEPS
+            dx.xy = scale * float2(dot(u, oldU), dot(u, oldV));
+            dy.xy = scale * float2(dot(v, oldU), dot(v, oldV));
+            steel_project_warm_derivatives(seed, radius, float2(mu[g + 1], 0), dx, dy);
+#endif
             if (mag > radius) seed *= radius / mag;
         }
+#if STEEL_RECORD_SWEEPS
+        int4 source = int4(meta[8 * (g + 1) + 4], meta[8 * (g + 2) + 4], 0, 1);
+        transfer[g + 1] = {dx, source};
+        transfer[g + 2] = {dy, source};
+#endif
         lambda[g + 1] = seed.x;
         lambda[g + 2] = seed.y;
     }
@@ -4877,6 +4931,10 @@ kernel void steel_newton_warm_seed(constant Params& P [[buffer(0)]], const devic
         if (!record.meta.x || record.meta.z < 0) continue;
         const uint g = base + record.meta.z;
         float2 seed = float2(lambda[g], lambda[g + 1]);
+#if STEEL_RECORD_SWEEPS
+        float4 dx = transfer[g].weights, dy = transfer[g + 1].weights;
+        int4 src = transfer[g].source;
+#endif
         if (record.meta.w) {
             float sign = history.meta.z ? -1.0f : 1.0f;
             float3 n = sign * qrot(history.poseA.q, record.normal.xyz), u, v;
@@ -4885,10 +4943,31 @@ kernel void steel_newton_warm_seed(constant Params& P [[buffer(0)]], const devic
             const float anchorScale = record.normal.w != 0 && history.extra.w > 0
                 ? P.warmDecay * (P.dt / history.extra.w) : scale;
             float3 impulse = sign * anchorScale * qrot(history.poseA.q, float3(record.anchorB.w, record.surfaceA.w, record.surfaceB.w));
+#if STEEL_RECORD_SWEEPS
+            // The observed normal identifies the staged witness even when the
+            // pair's history was compacted or matched across collision leaves.
+            const int stagedSlot = steel_observed_rows(P, const_cast<device int*>(meta))[g - 1].ids.z;
+            const device SteelAnchorInput& a = anchorTape[stagedSlot];
+            float4 oldQ = a.previous[0].q;
+            float oldSign = a.origins.z ? -1.f : 1.f;
+            float3 oldU, oldV;
+            steel_warm_tangents(oldSign * qrot(oldQ, a.sample[0].normal.xyz), oldU, oldV);
+            float4 transport = qmul(history.poseA.q, qconj(oldQ));
+            float3 fromU = qrot(transport, oldU) * (sign * oldSign * anchorScale);
+            float3 fromV = qrot(transport, oldV) * (sign * oldSign * anchorScale);
+            dx = float4(dot(u, fromU), dot(u, fromV), 0, 0);
+            dy = float4(dot(v, fromU), dot(v, fromV), 0, 0);
+            src = int4(a.origins.x, a.origins.x < 0 ? -1 : a.origins.x + 1, 1, 1);
+#endif
             seed = float2(dot(u, impulse), dot(v, impulse));
         }
         float radius = max(0.0f, mu[g] * steel_friction_load(P, w, record.meta.z - 1, meta[g * 8 + 5], lambda, meta));
         float mag = length(seed);
+#if STEEL_RECORD_SWEEPS
+        steel_project_warm_derivatives(seed, radius, float2(0, mu[g]), dx, dy);
+        transfer[g] = {dx, src};
+        transfer[g + 1] = {dy, src};
+#endif
         if (mag > radius) seed *= radius / mag;
         lambda[g] = seed.x;
         lambda[g + 1] = seed.y;
@@ -8882,6 +8961,10 @@ kernel void steel_warm_seed(constant Params& P [[buffer(0)]],
                             const device float* rowJ [[buffer(12)]],
                             device float* positionRhs [[buffer(13)]],
 #endif
+#if STEEL_RECORD_SWEEPS
+                            device SteelWarmTransfer* transfer [[buffer(14)]],
+                            constant uint& warmEnabled [[buffer(15)]],
+#endif
                             uint tid [[thread_position_in_grid]]) {
     uint w = tid / MAX_ROWS;
     uint i = tid % MAX_ROWS;
@@ -8952,6 +9035,13 @@ kernel void steel_warm_seed(constant Params& P [[buffer(0)]],
         if (magnitude > limit)
             lambda *= limit / magnitude;
     }
+#endif
+#if STEEL_RECORD_SWEEPS
+    bool drive = type == ROW_DRIVE;
+    bool terminal = P.newtonFriction && (type == ROW_CONTACT || type == ROW_FRICTION);
+    bool fromDrive = drive && abs(positionLambda[gi]) < rowRest[gi];
+    float slope = drive ? float(fromDrive) : float(warmEnabled && !(invalidHistory && P.newtonFriction == 0));
+    transfer[gi] = {float4(slope, 0, 0, 0), int4(drive ? int(i) : id, -1, int(drive), int(terminal))};
 #endif
     rowLambda[gi] = lambda;
 }

@@ -1270,6 +1270,50 @@ public final class SteelBackwardTape {
         return buffer
     }
 
+    /// Transpose a contiguous hard rollout, including the finite position and
+    /// terminal impulses that the next substep actually accepted. Completing
+    /// each command lets long rollouts reuse a single reverse workspace.
+    package static func pullEndpoints(
+        _ tapes: [SteelBackwardTape], seeds: MTLBuffer, results: [MTLBuffer]
+    ) throws -> [Double] {
+        guard let first = tapes.first, tapes.count == results.count,
+            tapes.allSatisfy({ $0.recorded && !$0.requiresContactBlocks && $0.resident === first.resident }),
+            zip(tapes, tapes.dropFirst()).allSatisfy({ $1.endpointGeneration == $0.endpointGeneration + 1 })
+        else { throw SteelConfigurationError.unsupported("expected consecutive endpoint tapes from one simulator") }
+        let solver = first.solver
+        var stored: SteelConstraintSweepTape.StoredImpulses?
+        var elapsed = [Double](repeating: 0, count: tapes.count)
+        for i in tapes.indices.reversed() {
+            let t = tapes[i]
+            guard let response = t.executedResponse, let sweeps = t.executedSweeps,
+                let command = solver.queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder()
+            else { throw SteelMetalRunError.commandEncoderUnavailable }
+            do {
+                let initial = try response.encode(
+                    solver, sweeps, encoder: encoder,
+                    inputs: i + 1 == tapes.count ? seeds : results[i + 1], output: results[i], command: command,
+                    stored: stored)
+                if i > 0, let old = tapes[i - 1].executedSweeps {
+                    stored = try sweeps.transferWarmImpulses(solver, to: old, encoder: encoder, incoming: initial)
+                }
+            } catch {
+                encoder.endEncoding()
+                throw error
+            }
+            encoder.endEncoding()
+            command.commit()
+            command.waitUntilCompleted()
+            guard command.status == .completed else {
+                throw SteelMetalRunError.executionFailed(
+                    status: Int(command.status.rawValue),
+                    message: command.error?.localizedDescription ?? "endpoint sequence pullback failed")
+            }
+            try response.validate()
+            elapsed[i] = command.gpuEndTime - command.gpuStartTime
+        }
+        return elapsed
+    }
+
     /// World-major float32 within each plane. Seeds are (tangent pose, velocity)
     /// and optional normal impulses per probe. Outputs are (tangent pose, velocity,
     /// position target, velocity target, torque). Caller owns the command and buffers.

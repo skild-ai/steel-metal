@@ -29,16 +29,17 @@ final class SteelExecutedStepResponse {
         return b
     }
 
+    @discardableResult
     func encode(
         _ solver: SteelMetalSolver, _ tape: SteelConstraintSweepTape, encoder: MTLComputeCommandEncoder,
         inputs: MTLBuffer, output: MTLBuffer, first: Int? = nil, seeds: Int = 1, add: Bool = false,
-        command: MTLCommandBuffer? = nil
-    ) throws {
+        command: MTLCommandBuffer? = nil, stored: SteelConstraintSweepTape.StoredImpulses? = nil
+    ) throws -> MTLBuffer {
         let total = solver.model.dofCount, worlds = solver.model.worldCount
         let motion = try tape.encodeMotionPullback(
             solver, encoder: encoder, poseSeed: inputs, speedSeed: inputs,
             seeds: seeds, speedSeedOffset: 4 * total * seeds,
-            workspace: command.map { solver.sweepWorkspace.acquire(until: $0) })
+            workspace: command.map { solver.sweepWorkspace.acquire(until: $0) }, stored: stored)
         let controls = try tape.encodeActuationPullback(solver, encoder: encoder, motion: motion, seeds: seeds)
         try tape.accumulateKickPullback(solver, encoder: encoder, motion: motion, controls: controls, seeds: seeds)
         var spec = SIMD4(Int32(worlds), Int32(total / worlds), Int32(first ?? -1), Int32(add ? 1 : 0))
@@ -48,6 +49,7 @@ final class SteelExecutedStepResponse {
         }
         solver.dispatch(encoder, gather, threads: total * seeds)
         lastStatus = motion.status
+        return motion.initialImpulses
     }
 
     func validate() throws {

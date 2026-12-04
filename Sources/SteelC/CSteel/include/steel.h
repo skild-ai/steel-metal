@@ -662,6 +662,13 @@ steel_status steel_backward_finish_batch(steel_backward_tape* const* tapes, uint
 /* Drop recordings and deferred contact solves without submitting GPU work. */
 steel_status steel_backward_discard_batch(steel_backward_tape* const* tapes, uint32_t count);
 steel_status steel_backward_step(steel_backward_tape* tape, uint32_t substeps, double* gpu_seconds);
+/* Hard endpoints in chronological order. Output shape [count,5,worlds,dofs].
+ * gpu_seconds, if provided, receives one duration per step. */
+steel_status steel_backward_apply_endpoint_sequence(steel_backward_tape* const* tapes, uint32_t count,
+    const float* seeds, uint64_t total_dofs, float* output, double* gpu_seconds);
+/* Same VJP with caller-synchronized Metal seeds; release the result with steel_backward_release_buffer. */
+steel_status steel_backward_apply_endpoint_sequence_metal(steel_backward_tape* const* tapes, uint32_t count,
+    void* seeds, uint64_t byte_offset, uint64_t total_dofs, void** result);
 /* World-major arrays within each plane. state_seeds: 2*dofs (pose tangent, velocity);
  * normal_seeds: sites or NULL; output: 5*dofs (pose tangent, velocity, pos/vel target, torque). */
 steel_status steel_backward_apply(steel_backward_tape* tape,

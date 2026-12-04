@@ -215,6 +215,82 @@ public func steelBackwardDiscardBatch(_ handles: UnsafePointer<OpaquePointer?>?,
     }
 }
 
+@_cdecl("steel_backward_apply_endpoint_sequence")
+public func steelBackwardApplyEndpointSequence(
+    _ handles: UnsafePointer<OpaquePointer?>?, _ count: UInt32, _ seeds: UnsafePointer<Float>?, _ dofs: UInt64,
+    _ output: UnsafeMutablePointer<Float>?, _ seconds: UnsafeMutablePointer<Double>?
+) -> steel_status {
+    steelCall {
+        guard count > 0, let handles, let seeds, let output else {
+            throw SteelCError.invalid("missing endpoint sequence")
+        }
+        let steps = try (0..<Int(count)).map { try unbox(handles[$0], BackwardTapeHandle.self) }
+        let first = steps[0]
+        guard dofs == first.tape.dofCount else { throw SteelCError.invalid("incorrect endpoint seed shape") }
+        memcpy(first.seeds.contents(), seeds, 8 * Int(dofs))
+        let elapsed = try SteelBackwardTape.pullEndpoints(
+            steps.map(\.tape), seeds: first.seeds, results: steps.map(\.result))
+        for (i, s) in steps.enumerated() {
+            memcpy(output.advanced(by: i * 5 * Int(dofs)), s.result.contents(), 20 * Int(dofs))
+            seconds?[i] = elapsed[i]
+        }
+    }
+}
+
+/// Metal inputs and output are resident on the caller's device. The caller
+/// retains the input through this synchronous call and owns the returned buffer.
+@_cdecl("steel_backward_apply_endpoint_sequence_metal")
+public func steelBackwardApplyEndpointSequenceMetal(
+    _ handles: UnsafePointer<OpaquePointer?>?, _ count: UInt32, _ input: UnsafeMutableRawPointer?,
+    _ offset: UInt64, _ dofs: UInt64, _ out: UnsafeMutablePointer<UnsafeMutableRawPointer?>?
+) -> steel_status {
+    steelCall {
+        guard count > 0, let handles, let input, let out,
+            let seeds = Unmanaged<AnyObject>.fromOpaque(input).takeUnretainedValue() as? MTLBuffer
+        else { throw SteelCError.invalid("missing Metal endpoint seeds") }
+        out.pointee = nil
+        let steps = try (0..<Int(count)).map { try unbox(handles[$0], BackwardTapeHandle.self) }
+        let first = steps[0], width = first.tape.dofCount
+        guard UInt64(width) == dofs, seeds.device.registryID == first.sim.device.registryID,
+            offset % 4 == 0, seeds.length >= width * 8, offset <= UInt64(seeds.length - width * 8),
+            Int(count) <= first.sim.device.maxBufferLength / (20 * width)
+        else { throw SteelCError.invalid("incorrect Metal endpoint seed span") }
+        func copy(_ encode: (MTLBlitCommandEncoder) -> Void) throws {
+            guard let command = first.queue.makeCommandBuffer(), let blit = command.makeBlitCommandEncoder()
+            else { throw SteelMetalRunError.commandEncoderUnavailable }
+            encode(blit)
+            blit.endEncoding()
+            command.commit()
+            command.waitUntilCompleted()
+            guard command.status == .completed else {
+                throw SteelMetalRunError.executionFailed(
+                    status: Int(command.status.rawValue),
+                    message: command.error?.localizedDescription ?? "endpoint buffer copy failed")
+            }
+        }
+        let packedSeeds: MTLBuffer
+        if offset == 0 {
+            packedSeeds = seeds
+        } else {
+            try copy {
+                $0.copy(from: seeds, sourceOffset: Int(offset), to: first.seeds, destinationOffset: 0, size: width * 8)
+            }
+            packedSeeds = first.seeds
+        }
+        _ = try SteelBackwardTape.pullEndpoints(steps.map(\.tape), seeds: packedSeeds, results: steps.map(\.result))
+        let bytes = 20 * width * Int(count)
+        guard let result = first.sim.device.makeBuffer(length: bytes, options: .storageModeShared)
+        else { throw SteelMetalRunError.scratchAllocationFailed(name: "sequence gradients", bytes: bytes) }
+        try copy { blit in
+            for (i, step) in steps.enumerated() {
+                blit.copy(
+                    from: step.result, sourceOffset: 0, to: result, destinationOffset: i * 20 * width, size: 20 * width)
+            }
+        }
+        out.pointee = Unmanaged.passRetained(result as AnyObject).toOpaque()
+    }
+}
+
 @_cdecl("steel_backward_apply")
 public func steelBackwardApply(
     _ handle: OpaquePointer?, _ seeds: UnsafePointer<Float>?, _ dofs: UInt64,

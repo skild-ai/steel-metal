@@ -12,10 +12,18 @@ final class SteelConstraintSweepTape {
     var positionWarmRejection, terminalWarmRejection: MTLBuffer?
     private var actuation: SteelActuationDifferential?
     private(set) var mass: SteelConstraintMassDifferential?
+    private(set) var warmTransfer: MTLBuffer?
+    func recordWarmTransfer(_ solver: SteelMetalSolver) throws -> MTLBuffer {
+        let bytes = solver.model.worldCount * solver.maxRows * 32
+        guard let buffer = solver.device.makeBuffer(length: bytes, options: .storageModePrivate)
+        else { throw SteelMetalRunError.scratchAllocationFailed(name: "warm impulse transfer", bytes: bytes) }
+        warmTransfer = buffer
+        return buffer
+    }
     private var anchorInputs: MTLBuffer?
     func recordAnchors(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, pairs: Int) throws -> MTLBuffer {
         let slots = max(pairs, 1) * SteelMetalSolver.slotsPerPair
-        let bytes = slots * 14 * 16
+        let bytes = slots * 15 * 16
         guard bytes <= solver.device.maxBufferLength,
             let buffer = solver.device.makeBuffer(length: bytes, options: .storageModePrivate)
         else { throw SteelMetalRunError.scratchAllocationFailed(name: "matched friction anchors", bytes: bytes) }
@@ -351,6 +359,45 @@ final class SteelConstraintSweepTape {
 }
 
 extension SteelConstraintSweepTape {
+    struct StoredImpulses {
+        let position, terminal: MTLBuffer
+    }
+
+    func transferWarmImpulses(
+        _ solver: SteelMetalSolver, to earlier: SteelConstraintSweepTape,
+        encoder: MTLComputeCommandEncoder, incoming: MTLBuffer
+    ) throws -> StoredImpulses {
+        guard let first = passes.first, let old = earlier.passes.first, let warmTransfer, let lib = solver.sweepLibrary
+        else { throw SteelConfigurationError.unsupported("incomplete warm impulse recording") }
+        let rows = first.rows * first.worlds
+        func allocate() throws -> MTLBuffer {
+            guard let b = solver.device.makeBuffer(length: rows * 4, options: .storageModePrivate)
+            else {
+                throw SteelMetalRunError.scratchAllocationFailed(name: "persisted impulse adjoint", bytes: rows * 4)
+            }
+            return b
+        }
+        let stored = try StoredImpulses(position: allocate(), terminal: allocate())
+        var params = first.params
+        encoder.setBytes(&params, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
+        for (i, b) in [
+            first.inputs[1], first.inputs[0], first.inputs[5], first.inputs[6], first.inputs[12], warmTransfer,
+            incoming,
+        ].enumerated() {
+            encoder.setBuffer(b, offset: 0, index: i + 1)
+        }
+        solver.dispatch(
+            encoder, try SteelShaderResources.backwardPipeline("steel_pull_warm_loads", in: lib), threads: first.worlds)
+        for (i, b) in [
+            old.inputs[1], old.inputs[0], first.inputs[1], warmTransfer, incoming, stored.position, stored.terminal,
+        ].enumerated() {
+            encoder.setBuffer(b, offset: 0, index: i)
+        }
+        solver.dispatch(
+            encoder, try SteelShaderResources.backwardPipeline("steel_pull_warm_impulses", in: lib), threads: rows)
+        return stored
+    }
+
     /// Conditional on the entering row geometry and warm impulses. The returned
     /// target cotangents retain the signed-gap and authored-target contributions
     /// for their producers. The force cotangent is complete at fixed q and v.
@@ -362,7 +409,7 @@ extension SteelConstraintSweepTape {
     func encodeMotionPullback(
         _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder,
         poseSeed: MTLBuffer, speedSeed: MTLBuffer, seeds: Int = 1, speedSeedOffset: Int = 0,
-        workspace: SteelSweepWorkspace? = nil
+        workspace: SteelSweepWorkspace? = nil, stored: StoredImpulses? = nil
     ) throws -> MotionInputs {
         guard let first = passes.first, let physicalJ = first.physicalJacobian, let lib = solver.sweepLibrary
         else {
@@ -423,7 +470,16 @@ extension SteelConstraintSweepTape {
             encoder.setBuffer(speedSeed, offset: speedSeedOffset, index: 3)
             try run("steel_scalar_clock_pull", n)
         }
+        let storedPosition = stored == nil ? nil : passes.last { $0.params.velocityPass == 0 }
+        if let stored {
+            bind([stored.terminal, impulse], at: 0)
+            try run("steel_add_speed_cotangent", capacity)
+        }
         for pass in passes.reversed() {
+            if let stored, pass === storedPosition {
+                bind([stored.position, impulse], at: 0)
+                try run("steel_add_speed_cotangent", capacity)
+            }
             try pass.encodePullback(
                 solver: solver, encoder: encoder, velocity: work, impulse: impulse, rhs: rhs,
                 status: status, incoming: slip, seeds: seeds, response: response, jacobian: jacobian)
