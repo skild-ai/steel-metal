@@ -5,6 +5,7 @@ import Foundation
 import Metal
 import simd
 import Scene
+import Collision
 
 /// When the resident loop runs collision detection (external producer only).
 public enum SteelContactCadence: Equatable, Sendable {
@@ -250,6 +251,7 @@ public final class SteelResidentSolver {
             model: model, options: options, capacity: capacity, device: device,
             contactStorage: producer == nil ? .compatible : .externalOnly,
             articulatedContactResponse: articulatedContactResponse)
+        solver.sweepCollisionProducer = producer as? RigidContactGPUProducer
         try solver.validateSolveSchedule()
         try solver.uploadChecked(initialState, resetSolverHistory: true)
         func zeros(_ bytes: Int, _ name: String) throws -> MTLBuffer {

@@ -174,8 +174,13 @@ kernel void steel_record_contact_geometry(constant Params& P [[buffer(0)]],
                                           device SweepContact* contacts [[buffer(14)]],
                                           const device XForm* bodyPose [[buffer(15)]],
                                           const device XForm* staticPose [[buffer(16)]],
+                                          constant uint& capturePortals [[buffer(17)]],
+                                          device int2* portalRequests [[buffer(18)]],
+                                          const device int* sourcePair [[buffer(19)]],
                                           uint i [[thread_position_in_grid]]) {
     uint w = i / MAX_ROWS;
+    if (capturePortals)
+        portalRequests[i] = int2(-1);
     if (i % MAX_ROWS >= uint(counts[w]))
         return;
     SweepContact site = {};
@@ -189,6 +194,8 @@ kernel void steel_record_contact_geometry(constant Params& P [[buffer(0)]],
         if (index >= 0 && (types[i] == ROW_CONTACT || (i > uint(normalRow) && i <= uint(normalRow + 2)))) {
             StagedContact c = staged[uint(index) / SLOTS_PER_PAIR].contacts[uint(index) % SLOTS_PER_PAIR];
             int4 key = features[index];
+            if (capturePortals && int(i) == normalRow && key.z >= 0)
+                portalRequests[i] = int2(sourcePair[uint(index) / SLOTS_PER_PAIR], key.w);
             int2 bodies = observed[normalRow].ids.xy;
             float2 radius = 0, margin = 0;
             bool plane[2] = {false, false}, sphere[2] = {false, false};
@@ -253,6 +260,43 @@ kernel void steel_record_contact_geometry(constant Params& P [[buffer(0)]],
     contacts[i] = site;
 }
 
+inline float steel_contact_row_differential(constant Params& P,
+                                            SweepContact site,
+                                            bool moving,
+                                            thread const SteelRowEndpointJet* ends,
+                                            thread const float3* witness,
+                                            float3 dn,
+                                            float target) {
+    int axis = site.bodies.z;
+    float3 n = site.normal.xyz;
+    float result = 0;
+    if (!axis)
+        result += target * (dot(n, witness[0] - witness[1]) + dot(dn, site.a.xyz - site.b.xyz));
+    float3 direction = n, change = dn;
+    if (axis) {
+        float3 ref = abs(n.z) < .9f ? float3(0, 0, 1) : float3(1, 0, 0);
+        float3 basis = cross(ref, n), t = normalize(basis), dt = cross(ref, dn);
+        dt = (dt - t * dot(dt, t)) / length(basis);
+        direction = axis == 1 ? t : cross(n, t);
+        change = axis == 1 ? dt : cross(dn, t) + cross(n, dt);
+    }
+    for (int side = 0; side < 2; ++side) {
+        if (site.bodies[side] < 0)
+            continue;
+        SteelRowEndpointJet e = ends[side];
+        float3 motion = e.dLinear;
+        if (moving) {
+            bool shared =
+                P.newtonFriction > 0
+                && (P.contactSharedAnchor || (axis && (P.contactFrictionSharedAnchor || P.newtonFriction == 2)));
+            float3 actual = shared ? .5f * (witness[0] + witness[1]) : witness[side];
+            motion += cross(e.angular, actual - e.point);
+        }
+        result += (side == 0 ? 1.f : -1.f) * (dot(direction, motion) + dot(change, e.linear));
+    }
+    return result;
+}
+
 kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
                                         const device int* topo [[buffer(1)]],
                                         const device int* counts [[buffer(2)]],
@@ -269,18 +313,24 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
                                         const device float* jacobian [[buffer(13)]],
                                         const device float4* targets [[buffer(14)]],
                                         device float* pose [[buffer(15)]],
+                                        constant uint& hasPortals [[buffer(16)]],
+                                        const device PortalGeometryRecord* portals [[buffer(17)]],
+                                        const device float* velocity [[buffer(18)]],
+                                        device float* velocityBar [[buffer(19)]],
                                         uint i [[thread_position_in_grid]]) {
     uint d = i % P.dofCount, seed = i / P.dofCount, w = d / (P.dofCount / P.worldCount);
     int inputJoint = T_AJS(dofArt[d]);
     while (T_JQD(inputJoint + 1) <= int(d))
         ++inputJoint;
-    float total = 0;
+    float total = 0, totalSpeed = 0;
     for (uint r = w * MAX_ROWS; r < w * MAX_ROWS + uint(counts[w]); ++r) {
         SweepContact site = contacts[r];
         int feature = site.bodies.w, axis = site.bodies.z;
         if (feature < 0)
             continue;
         int kind = feature & ~CONTACT_BOX_IS_B;
+        const device PortalGeometryRecord* portal = hasPortals ? portals + r - uint(axis) : nullptr;
+        bool isPortal = portal && portal->center[0].w != 0;
         uint row = seed * P.worldCount * MAX_ROWS + r;
         float3 n = site.normal.xyz, dn = 0;
         float3 at[2] = {site.rowA.xyz, site.rowB.xyz};
@@ -301,7 +351,46 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
             witness[side] = ends[side].point + cross(ends[side].rotation, lever);
         }
         float3 core[2] = {surface[0].xyz + surface[0].w * n, surface[1].xyz - surface[1].w * n};
-        if (kind == CONTACT_SPHERES) {
+        float speedReach = 0;
+        if (isPortal) {
+            int base = int(portal->center[0].w < 0), other = 1 - base;
+            float3 center = portal->center[other].xyz;
+            float3 relative = ends[other].point + cross(ends[other].rotation, center - at[other]) - ends[base].point
+                              - cross(ends[base].rotation, center - at[base]);
+            float3 spin = ends[other].rotation - ends[base].rotation;
+            float reach = 0;
+            for (int side = 0; side < 2; ++side) {
+                int body = site.bodies[side];
+                if (body < 0)
+                    continue;
+                int joint = bodyJoint[body], art = jointArt[joint];
+                float3 atCenter = portal->center[side].xyz, linGain = (side ? 1.f : -1.f) * portal->linearReach.xyz;
+                float3 angGain = portal->angularReach[side].xyz;
+                if (!any(linGain != 0) && !any(angGain != 0))
+                    continue;
+                SteelRowEndpointJet field =
+                    steel_row_endpoint_jet(P, topo, axes, centers, poses, com, childFrames, joint, art, inputJoint, d,
+                                           atCenter, velocity + T_ADS(art));
+                reach += dot(linGain, field.dLinear) + dot(angGain, field.dAngular);
+                int ancestor = joint;
+                while (ancestor > inputJoint)
+                    ancestor = T_JA(ancestor);
+                if (ancestor == inputJoint) {
+                    int rootBody = T_JC(T_AJS(art));
+                    speedReach += dot(linGain, steel_screw_linear(axes, d, atCenter - centers[rootBody].xyz))
+                                  + dot(angGain, float3(axes[2 * d + 1]));
+                }
+            }
+            dn = cross(ends[base].rotation, n);
+            for (int side = 0; side < 2; ++side)
+                witness[side] = ends[base].point + cross(ends[base].rotation, core[side] - at[base]);
+            for (int col = 0; col < 7; ++col) {
+                float change = col < 3 ? relative[col] : (col < 6 ? spin[col - 3] : reach);
+                dn += change * portal->column[col].normal.xyz;
+                witness[0] += change * portal->column[col].witnessA.xyz;
+                witness[1] += change * portal->column[col].witnessB.xyz;
+            }
+        } else if (kind == CONTACT_SPHERES) {
             float distance = dot(core[0] - core[1], n);
             float3 relative = witness[0] - witness[1];
             if (distance > 0)
@@ -329,30 +418,20 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
         }
         witness[0] -= surface[0].w * dn;
         witness[1] += surface[1].w * dn;
-        if (!axis)
-            total += targets[row].x * (dot(n, witness[0] - witness[1]) + dot(dn, surface[0].xyz - surface[1].xyz));
-        float3 direction = n, change = dn;
-        if (axis) {
-            float3 ref = abs(n.z) < .9f ? float3(0, 0, 1) : float3(1, 0, 0);
-            float3 basis = cross(ref, n), t = normalize(basis), dt = cross(ref, dn);
-            dt = (dt - t * dot(dt, t)) / length(basis);
-            direction = axis == 1 ? t : cross(n, t);
-            change = axis == 1 ? dt : cross(dn, t) + cross(n, dt);
-        }
-        for (int side = 0; side < 2; ++side) {
-            if (site.bodies[side] < 0)
-                continue;
-            SteelRowEndpointJet e = ends[side];
-            float3 motion = e.dLinear;
-            if (kind > 0) {
-                bool shared =
-                    P.newtonFriction > 0
-                    && (P.contactSharedAnchor || (axis && (P.contactFrictionSharedAnchor || P.newtonFriction == 2)));
-                float3 actual = shared ? .5f * (witness[0] + witness[1]) : witness[side];
-                motion += cross(e.angular, actual - e.point);
+        total += steel_contact_row_differential(P, site, kind > 0 || isPortal, ends, witness, dn, targets[row].x);
+        if (isPortal && speedReach != 0) {
+            float3 rangeNormal = portal->column[6].normal.xyz;
+            float3 rangePoints[2] = {portal->column[6].witnessA.xyz - surface[0].w * rangeNormal,
+                                     portal->column[6].witnessB.xyz + surface[1].w * rangeNormal};
+            for (int side = 0; side < 2; ++side) {
+                ends[side].dLinear = 0;
+                ends[side].point = 0;
             }
-            total += (side == 0 ? 1.f : -1.f) * (dot(direction, motion) + dot(change, e.linear));
+            totalSpeed +=
+                speedReach
+                * steel_contact_row_differential(P, site, true, ends, rangePoints, rangeNormal, targets[row].x);
         }
     }
     pose[i] += total;
+    velocityBar[i] += totalSpeed;
 }

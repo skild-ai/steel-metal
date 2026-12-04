@@ -92,7 +92,8 @@ final class SteelConstraintSweepTape {
         private(set) var inputs: [MTLBuffer] = []
         let storage: MTLBuffer
         private(set) var targetSlopes: MTLBuffer?
-        private var incomingSpeed, forceSpeed: MTLBuffer?
+        private(set) var incomingSpeed: MTLBuffer?
+        private var forceSpeed: MTLBuffer?
         private var endSpeed: MTLBuffer?
 
         init(solver: SteelMetalSolver, params: SteelMetalSolver.Params) throws {
@@ -324,7 +325,7 @@ final class SteelConstraintSweepTape {
                 pose: motion.directPose, seeds: seeds)
             try mass.pullContacts(
                 solver, encoder: encoder, pass: first, jacobian: jacobian, targets: motion.targets,
-                pose: motion.directPose, seeds: seeds)
+                pose: motion.directPose, speed: motion.incoming, seeds: seeds)
         }
     }
 

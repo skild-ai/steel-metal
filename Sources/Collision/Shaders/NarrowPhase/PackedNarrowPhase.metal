@@ -139,6 +139,7 @@ struct Manifold {
     float3 point[5];
     float depth[5];
     uint count;
+    uint deepestSlot; // one-based, zero when all emitted points came from clipping
 };
 struct ManifoldJob {
     bool pending;
@@ -150,6 +151,7 @@ struct ManifoldJob {
     float3 relative_position;
     float3 witness_a, witness_b, normal;
     float threshold;
+    bool portal = false;
 };
 
 static inline PointPair closest_on_segments(float3 a0, float3 a1, float3 b0, float3 b1) {
@@ -683,168 +685,28 @@ struct PackedNarrowPhase {
         return best;
     }
 
-    // Hull support point along d (hull frame), computed across the SIMD group.
-    float3 support_lanes(uint hull, float3 d, uint lane) const {
-        float best = -1e30f;
-        float3 point = float3(0);
-        for (uint v = lane; v < vertex_count(hull); v += (SOLO ? 1u : lanes)) {
-            const float3 x = hull_vertex(hull, v);
-            const float s = dot(d, x);
-            if (s > best) {
-                best = s;
-                point = x;
-            }
+    struct HullPortalSupport {
+        thread const PackedNarrowPhase* narrow;
+        uint ha, hb, lane;
+        float4 rotation;
+        float3 translation;
+        float r;
+        steel_portal::Vertex<float3> operator()(float3 d) const {
+            const float3 sb = rotate(rotation, steel_portal::support_vertex<SOLO>(narrow->scene, hb,
+                                                                                  rotate_inverse(rotation, d), lane))
+                              + translation;
+            const float3 sa = steel_portal::support_vertex<SOLO>(narrow->scene, ha, -d, lane);
+            return {sb - sa + (2.0f * r) * normalize(d), {sa, sb}};
         }
-        if (SOLO) {
-            return point;
-        }
-        const float m = simd_max(best);
-        const uint winner = simd_min(best == m ? lane : 0xffffffffu);
-        return simd_shuffle(point, ushort(winner));
-    }
-    struct PortalVertex {
-        float3 point;
-        PointPair support;
     };
 
-    // Keep the two uninflated material points together with their inflated Minkowski vertex.
-    PortalVertex support_difference(uint ha, uint hb, float4 rotation, float3 translation,
-                                    float r, float3 d, uint lane) const {
-        const float3 sb = rotate(rotation, support_lanes(hb, rotate_inverse(rotation, d), lane)) + translation;
-        const float3 sa = support_lanes(ha, -d, lane);
-        return PortalVertex{sb - sa + (2.0f * r) * normalize(d), {sa, sb}};
-    }
-
-    // The closest point of the final portal to the origin determines the material
-    // witness on both hulls, even when the support plane contains an entire edge.
-    static PointPair portal_witness(PortalVertex a, PortalVertex b, PortalVertex c) {
-        const float3 ab = b.point - a.point, ac = c.point - a.point;
-        const float3 normal = cross(ab, ac);
-        const float area2 = dot(normal, normal);
-        float3 weights = float3(-1);
-        if (area2 > 0) {
-            const float3 origin = -a.point;
-            const float wb = dot(cross(origin, ac), normal) / area2;
-            const float wc = dot(cross(ab, origin), normal) / area2;
-            weights = float3(1 - wb - wc, wb, wc);
-        }
-        if (min(weights.x, min(weights.y, weights.z)) < 0) {
-            const float3 points[3] = {a.point, b.point, c.point};
-            float best = INFINITY;
-            for (int i = 0; i < 3; ++i) {
-                const int j = (i + 1) % 3;
-                const float3 edge = points[j] - points[i];
-                const float t = clamp(-dot(points[i], edge) / max(dot(edge, edge), FLT_MIN), 0.0f, 1.0f);
-                const float3 point = points[i] + t * edge;
-                const float distance2 = dot(point, point);
-                if (distance2 < best) {
-                    best = distance2;
-                    weights = float3(0);
-                    weights[i] = 1 - t;
-                    weights[j] = t;
-                }
-            }
-        }
-        return PointPair{a.support.a * weights.x + b.support.a * weights.y + c.support.a * weights.z,
-                         a.support.b * weights.x + b.support.b * weights.y + c.support.b * weights.z};
-    }
-    // Minkowski portal refinement (XenoCollide) on the shapes inflated by r. Returns the outward
-    // Minkowski normal and the inflated depth; w < 0 when the inflated shapes miss.
     float4 portal_refinement(uint ha, uint hb, float4 rotation, float3 translation, float r, uint lane,
                              thread PointPair& material) const {
-        const float4 none = float4(0, 0, 1, -1);
-        float3 v0 = rotate(rotation, hull_centre(hb)) + translation - hull_centre(ha);
-        if (dot(v0, v0) < 1e-14f) {
-            v0 = float3(1e-5f, 0, 0);
-        }
-        float3 n = -v0;
-        PortalVertex v1 = support_difference(ha, hb, rotation, translation, r, n, lane);
-        if (dot(v1.point, n) <= 0) {
-            return none;
-        }
-        n = cross(v1.point, v0);
-        if (dot(n, n) < 1e-14f) {
-            const float3 nn = normalize(v1.point - v0);
-            material = v1.support;
-            return float4(nn, dot(v1.point, nn));
-        }
-        PortalVertex v2 = support_difference(ha, hb, rotation, translation, r, n, lane);
-        if (dot(v2.point, n) <= 0) {
-            return none;
-        }
-        n = cross(v1.point - v0, v2.point - v0);
-        if (dot(n, v0) > 0) {
-            const PortalVertex tmp = v1;
-            v1 = v2;
-            v2 = tmp;
-            n = -n;
-        }
-        PortalVertex v3 = {};
-        bool found = false;
-        for (uint i = 0; i < 32u; i++) {
-            v3 = support_difference(ha, hb, rotation, translation, r, n, lane);
-            if (dot(v3.point, n) <= 0) {
-                return none;
-            }
-            if (dot(cross(v1.point, v3.point), v0) < 0) {
-                v2 = v3;
-                n = cross(v1.point - v0, v3.point - v0);
-                continue;
-            }
-            if (dot(cross(v3.point, v2.point), v0) < 0) {
-                v1 = v3;
-                n = cross(v3.point - v0, v2.point - v0);
-                continue;
-            }
-            found = true;
-            break;
-        }
-        if (!found) {
-            return none;
-        }
-        for (uint i = 0; i < 32u; i++) {
-            n = cross(v2.point - v1.point, v3.point - v1.point);
-            const float ln = length(n);
-            if (ln < 1e-12f) {
-                break;
-            }
-            n = n / ln;
-            if (dot(n, v1.point - v0) < 0) {
-                n = -n;
-            }
-            const PortalVertex v4 = support_difference(ha, hb, rotation, translation, r, n, lane);
-            const float d1 = dot(n, v1.point);
-            if (dot(v4.point, n) - d1 < 1e-6f || i == 31u) {
-                if (d1 < 0) {
-                    return none;
-                }
-                material = portal_witness(v1, v2, v3);
-                return float4(n, d1);
-            }
-            if (dot(v4.point, n) < 0) {
-                return none;
-            }
-            const float3 c = cross(v4.point, v0);
-            if (dot(v1.point, c) > 0) {
-                if (dot(v2.point, c) > 0) {
-                    v1 = v4;
-                } else {
-                    v3 = v4;
-                }
-            } else {
-                if (dot(v3.point, c) > 0) {
-                    v2 = v4;
-                } else {
-                    v1 = v4;
-                }
-            }
-        }
-        const float d1 = dot(n, v1.point);
-        if (d1 < 0) {
-            return none;
-        }
-        material = portal_witness(v1, v2, v3);
-        return float4(n, d1);
+        const HullPortalSupport support{this, ha, hb, lane, rotation, translation, r};
+        const float3 center = rotate(rotation, hull_centre(hb)) + translation - hull_centre(ha);
+        const auto result = steel_portal::refine<float>(center, support);
+        material = {result.material.a, result.material.b};
+        return float4(result.normal, result.depth);
     }
 
     // Sphere and capsule pairs (sphere first). A shared capsule contact line can support both ends.
@@ -1349,6 +1211,7 @@ struct PackedNarrowPhase {
             }
         }
         if (ndot < cos_deep || count == 0u) {
+            out.deepestSlot = count + 1;
             out.point[count] = 0.5f * (wa + wb);
             out.depth[count] = dot(wb - wa, n);
             count++;
@@ -1374,7 +1237,7 @@ struct PackedNarrowPhase {
         job = ManifoldJob{true, sa, sb, ga, gb, pa, qa, rq, rt, wa, wb, n, threshold};
     }
     // Build, post-process (Minkowski radius, axial rolling) and emit the queued manifold.
-    void run_manifold() {
+    uint run_manifold() {
         const ManifoldJob j = job;
         const Manifold m =
             build_manifold(j.a, j.b, j.relative_rotation, j.relative_position, j.witness_a, j.witness_b, j.normal);
@@ -1416,6 +1279,7 @@ struct PackedNarrowPhase {
             }
             emit(j.shape_a, j.shape_b, p, nw, d, hash(base ^ (i * 0x9e3779b1u + 0x51u)));
         }
+        return j.portal ? m.deepestSlot : 0;
     }
 
     // How far x lies outside the hull (negative inside).
@@ -1865,6 +1729,7 @@ struct PackedNarrowPhase {
                 } else {
                     queue_manifold(sa, sb, geometry(sa), geometry(sb), pa, qa, rBA, tBA,
                                    material.a, material.b, n, threshold);
+                    job.portal = true;
                 }
             }
             return;

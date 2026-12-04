@@ -9,7 +9,7 @@ struct SteelConstraintMassDifferential {
     let frames, centers, axes: MTLBuffer
     let closures: MTLBuffer?
     let hasMovingRows: Bool
-    let contacts: MTLBuffer?
+    let contacts, portals: MTLBuffer?
 
     init(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, params: SteelMetalSolver.Params) throws {
         func snapshot(_ source: MTLBuffer) throws -> MTLBuffer {
@@ -23,16 +23,17 @@ struct SteelConstraintMassDifferential {
             !model.closureBodyA.isEmpty || !model.contactBodyOfShape.isEmpty || model.bodyShape.contains { $0 != .none }
         closures = model.closureBodyA.isEmpty ? nil : try snapshot(solver.bModel["closures"]!)
         if !model.contactBodyOfShape.isEmpty || model.bodyShape.contains(where: { $0 != .none }) {
-            contacts = try Self.recordContacts(solver, encoder: encoder, params: params)
+            (contacts, portals) = try Self.recordContacts(solver, encoder: encoder, params: params)
         } else {
             contacts = nil
+            portals = nil
         }
 
     }
 
     private static func recordContacts(
         _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, params: SteelMetalSolver.Params
-    ) throws -> MTLBuffer {
+    ) throws -> (MTLBuffer, MTLBuffer?) {
         let m = solver.model, count = m.worldCount * solver.maxRows
         let bytes = 6 * 16 * count
         guard let lib = solver.sweepLibrary,
@@ -75,9 +76,20 @@ struct SteelConstraintMassDifferential {
         encoder.setBuffer(values, offset: 0, index: 14)
         encoder.setBuffer(solver.bBodyQ, offset: 0, index: 15)
         encoder.setBuffer(model["staticPose"]!, offset: 0, index: 16)
+        let producer = solver.sweepCollisionProducer
+        var capturePortals: UInt32 = producer?.hasPortalHulls == true ? 1 : 0
+        let requests =
+            capturePortals == 0 ? nil : solver.device.makeBuffer(length: count * 8, options: .storageModePrivate)
+        if capturePortals != 0 && requests == nil {
+            throw SteelMetalRunError.scratchAllocationFailed(name: "convex contact requests", bytes: count * 8)
+        }
+        encoder.setBytes(&capturePortals, length: 4, index: 17)
+        encoder.setBuffer(requests ?? values, offset: 0, index: 18)
+        encoder.setBuffer(solver.bExternalSourcePair, offset: 0, index: 19)
         let kernel = try SteelShaderResources.backwardPipeline("steel_record_contact_geometry", in: lib)
         solver.dispatch(encoder, kernel, threads: count)
-        return values
+        let portals = try requests.flatMap { try producer?.recordPortalDifferentials($0, rows: count, into: encoder) }
+        return (values, portals)
     }
 
     func pull(
@@ -153,7 +165,7 @@ struct SteelConstraintMassDifferential {
 
     func pullContacts(
         _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, pass: SteelConstraintSweepTape.Pass,
-        jacobian: MTLBuffer, targets: MTLBuffer, pose: MTLBuffer, seeds: Int
+        jacobian: MTLBuffer, targets: MTLBuffer, pose: MTLBuffer, speed: MTLBuffer, seeds: Int
     ) throws {
         guard let contacts, let lib = solver.sweepLibrary else { return }
         var p = pass.params
@@ -164,6 +176,11 @@ struct SteelConstraintMassDifferential {
             m["dofArticulation"]!, frames, centers, axes, m["bodyCom"]!, m["jointXc"]!, jacobian, targets, pose,
         ]
         for (i, b) in buffers.enumerated() { encoder.setBuffer(b, offset: 0, index: i + 1) }
+        var captured: UInt32 = portals == nil ? 0 : 1
+        encoder.setBytes(&captured, length: 4, index: 16)
+        encoder.setBuffer(portals ?? contacts, offset: 0, index: 17)
+        encoder.setBuffer(pass.incomingSpeed ?? speed, offset: 0, index: 18)
+        encoder.setBuffer(speed, offset: 0, index: 19)
         let pipeline = try SteelShaderResources.backwardPipeline("steel_contact_geometry_pull", in: lib)
         solver.dispatch(encoder, pipeline, threads: seeds * solver.model.dofCount)
     }

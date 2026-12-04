@@ -5,6 +5,7 @@ import Foundation
 import Metal
 import simd
 import Scene
+import Collision
 
 /// A valid Steel model that exceeds a fixed Metal kernel resource limit.
 /// Such a model may require `SteelCPUSolver`; runtime/compilation
@@ -111,6 +112,7 @@ public final class SteelMetalSolver {
     private var makeSweepLibrary: ((Bool) throws -> MTLLibrary)?
     private var physicalReverse: MTLComputePipelineState?
     private var sweepSolvePipeline, sweepResponsePipeline, sweepVelocityRhsPipeline: MTLComputePipelineState?
+    weak var sweepCollisionProducer: RigidContactGPUProducer?
     private(set) var sweepLibrary: MTLLibrary?
     private(set) var sweepTargetPullback: MTLComputePipelineState?
     private(set) var reverseSweepPipeline: MTLComputePipelineState?
@@ -1498,6 +1500,7 @@ public final class SteelMetalSolver {
                 ? "#define STEEL_COOPERATIVE_SWEEP \(cooperativeSweeps ? 1 : 0)\n"
                     + (try SteelShaderResources.source("Serial/ConstraintSweepBackward")) + "\n"
                     + (try SteelShaderResources.source("Serial/ConstraintMassBackward")) + "\n"
+                    + (try portalGeometryRecordMetalSource()) + "\n"
                     + (try SteelShaderResources.source("Serial/ConstraintGeometryBackward"))
                 : ""
             return try SteelShaderResources.library(
