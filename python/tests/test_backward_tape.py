@@ -610,3 +610,36 @@ def test_linked_constraint_pose_and_rate_against_hard_steps(constraint):
             slope = ((signals[1::2] - signals[2::2]).reshape(2, 2)
                      / (2*np.asarray(widths)[:, None]))
             np.testing.assert_allclose(native[:2, 0], slope, rtol=.012, atol=.0012)
+
+
+def test_linked_contact_tape_uses_the_recorded_solver_rows():
+    model = scene(
+        sm.Link(joint="revolute", axis=(0, 1, 0), inertia=(.02, .04, .08),
+                parent_anchor=sm.Pose((0, 0, .28)), com=(.07, -.02, .04), armature=.015),
+        sm.Link(joint="revolute", parent=0, axis=(0, 1, 0), mass=.7,
+                inertia=(.01, .02, .03), com=(.02, -.015, .04), armature=.009,
+                parent_anchor=sm.Pose((.32, 0, 0)), child_anchor=sm.Pose((-.15, 0, 0)),
+                shape=sm.Sphere(.12), friction=.55),
+        ground=sm.Ground(friction=.55),
+    )
+    with serial(model, 5, preset="default", contacts="pipeline", dt=.005, iterations=8,
+                nesterov=True, friction_law="fixed_normal") as sim:
+        q, v = state(sim)
+        q[:] = [.39, -.08]
+        v[:] = [.8, -.3]
+        sim.set_state(q, v)
+        sim.step(1)
+        torque = np.zeros_like(v)
+        width = .005
+        for d in range(2):
+            torque[1 + 2*d, d] = width
+            torque[2 + 2*d, d] = -width
+        tape = record(sim, joint_torque=torque)
+        seed = np.broadcast_to([.7, -.3], v.shape).astype("f").copy()
+        velocity = state(sim)[1]
+        native = tape.backward(0 * seed, seed)
+        np.testing.assert_allclose(mlx_vjp(tape, 0 * seed, seed), np.stack(list(native.values())),
+                                   rtol=2e-4, atol=2e-5)
+        fd = signed(velocity @ seed[0], width)
+        assert np.linalg.norm(fd) > .01
+        np.testing.assert_allclose(native["joint_torque"][0], fd, rtol=.01, atol=.0001)

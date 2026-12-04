@@ -1501,6 +1501,8 @@ public final class SteelMetalSolver {
                     + (try SteelShaderResources.source("Serial/ConstraintSweepBackward")) + "\n"
                     + (try SteelShaderResources.source("Serial/ConstraintMassBackward")) + "\n"
                     + (try portalGeometryRecordMetalSource()) + "\n"
+                    + (try SteelShaderResources.source("Shared/KineticDifferential")) + "\n"
+                    + (try SteelShaderResources.source("Serial/FrictionAnchorBackward")) + "\n"
                     + (try SteelShaderResources.source("Serial/ConstraintGeometryBackward"))
                 : ""
             return try SteelShaderResources.library(
@@ -1509,7 +1511,7 @@ public final class SteelMetalSolver {
                     "#define STEEL_FACTOR_ROWS \(factorRows && !physicalRows ? 1 : 0)\n#define STEEL_OBSERVE \(observed ? 1 : 0)\n#define STEEL_RECORD_SWEEPS \(captureSweeps ? 1 : 0)\n"
                     + source + "\n" + adjoint, options: options)
         }
-        sweepCapture?({ physical in try compile(!observables.isEmpty, captureSweeps: true, physicalRows: physical) })
+        sweepCapture?({ physical in try compile(true, captureSweeps: true, physicalRows: physical) })
         if observables.isEmpty { capture?({ try compile(true) }) }
         return try compile(!observables.isEmpty)
     }
@@ -2827,6 +2829,10 @@ public final class SteelMetalSolver {
         p.refreshMass = runGroupFactor ? 2 : (refreshMass ? 1 : 0)
         pVel.refreshMass = p.refreshMass
         let compound = useExternalContacts && p.newtonFriction == 2 ? compoundPatches : nil
+        let constraintSweepTape = self.constraintSweepTape ?? recordingTape?.executedSweeps
+        let anchorInputs =
+            p.newtonFriction == 2 && constraintSweepTape?.includesKineticResponse == true
+            ? try constraintSweepTape?.recordAnchors(self, encoder: enc, pairs: activePairCount) : nil
         if compound != nil {
             p.compoundPatchCapacity = UInt32(capacity.maxContactPairsPerWorld)
             pVel.compoundPatchCapacity = p.compoundPatchCapacity
@@ -2992,7 +2998,12 @@ public final class SteelMetalSolver {
                            pairIdentity, leaves].enumerated() { enc.setBuffer(b, offset: 0, index: i + 1) }
             enc.setBytes(&stride, length: 4, index: 9)
             for (i, b) in [bBodyQ, bFrictionPatches, compound.history].enumerated() { enc.setBuffer(b, offset: 0, index: i + 10) }
-            dispatchPairs(compound.build)
+            if let anchorInputs, let sweepLibrary {
+                enc.setBuffer(anchorInputs, offset: 0, index: 13)
+                dispatchPairs(try SteelShaderResources.backwardPipeline("steel_compound_build", in: sweepLibrary))
+            } else {
+                dispatchPairs(compound.build)
+            }
         }
         try splitStage("Steel row assembly")
 
@@ -3092,7 +3103,7 @@ public final class SteelMetalSolver {
             for (index, buffer) in [
                 bStaged, pairBodyA, pairBodyB, bPairRowOffset, M("bodyJoint"),
                 M("jointArticulation"), M("jointQdStart"), M("jointAncestor"),
-                M("artDofStart"), M("artDofCount"), bArtOrigin, bJointS,
+                M("topo"), anchorInputs ?? M("topo"), bArtOrigin, bJointS,
                 bRowBlockMeta, bRowJ, bRowPhi, bRowMu, bRowRest,
                 bRowTargetVel, bRowType, bRowParent, pairWorld, pairIdentity,
                 pairContactSlot, bBodyQ, bRowBodies, frictionBodyRadius,
@@ -3102,7 +3113,11 @@ public final class SteelMetalSolver {
                 enc.setBuffer(buffer, offset: 0, index: index + 1)
             }
             enc.setBuffer(bModel["bodyMotionParams"], offset: 0, index: 30)
-            dispatchPairs(frictionPatchFillK)
+            if anchorInputs != nil, let sweepLibrary {
+                dispatchPairs(try SteelShaderResources.backwardPipeline("steel_friction_patch_fill", in: sweepLibrary))
+            } else {
+                dispatchPairs(frictionPatchFillK)
+            }
             if let compound {
                 for (i, b) in [bStaged, compound.indices, pairWorld, worldPairStart, pairIdentity, bFrictionPatches,
                                bRowBlockMeta, bRowType, bRowParent, bRowMu, bRowRest].enumerated() {
@@ -3187,7 +3202,6 @@ public final class SteelMetalSolver {
         enc.setBuffer(bRowRhsU, offset: 0, index: 20)
         enc.setBuffer(M("artRootIsFree"), offset: 0, index: 22)
         if let scratch = bModel["largeResponseScratch"] { enc.setBuffer(scratch, offset: 0, index: 23) }
-        let constraintSweepTape = self.constraintSweepTape ?? recordingTape?.executedSweeps
         let targetSlopes: MTLBuffer?
         if let constraintSweepTape {
             let count = model.worldCount * maxRows

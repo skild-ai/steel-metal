@@ -188,6 +188,9 @@ inline Vector4 operator/(Vector4 a, Scalar b) {
 inline void operator+=(thread Vector4& a, Vector4 b) {
     a = a + b;
 }
+inline Scalar dot(Vector4 a, Vector4 b) {
+    return dot(a.xyz, b.xyz) + a.w * b.w;
+}
 inline Vector4 normalize(Vector4 a) {
     return a / sqrt(dot(a.xyz, a.xyz) + a.w * a.w);
 }

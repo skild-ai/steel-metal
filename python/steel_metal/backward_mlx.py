@@ -133,8 +133,13 @@ class MLXRecording:
                 tape._handle, ctypes.byref(capacity)
             )
         )
-        indices.extend([BackwardBuffer.CONTACT_BASIS, BackwardBuffer.CONTACT_GEOMETRY])
-        shapes.extend([(w, capacity.value * (n + 1) + 1, 2), (w, capacity.value, n)])
+        has_executed = getattr(_native.lib, "steel_backward_has_executed_response", None)
+        executed = ctypes.c_uint32()
+        if has_executed is not None:
+            _native.check(has_executed(tape._handle, ctypes.byref(executed)))
+        if not executed.value or p:
+            indices.extend([BackwardBuffer.CONTACT_BASIS, BackwardBuffer.CONTACT_GEOMETRY])
+            shapes.extend([(w, capacity.value * (n + 1) + 1, 2), (w, capacity.value, n)])
         count_rotations = getattr(_native.lib, "steel_backward_rigid_rotation_count", None)
         if count_rotations is not None:
             count = ctypes.c_uint32()
@@ -149,13 +154,9 @@ class MLXRecording:
             if flag.value:
                 indices.append(BackwardBuffer.CONSTRAINT_RESPONSE)
                 shapes.append((w, 2, n, n, 4))
-        has_executed = getattr(_native.lib, "steel_backward_has_executed_response", None)
-        if has_executed is not None:
-            flag = ctypes.c_uint32()
-            _native.check(has_executed(tape._handle, ctypes.byref(flag)))
-            if flag.value:
-                indices.append(BackwardBuffer.EXECUTED_RESPONSE)
-                shapes.append((w, 2, n, 5, n))
+        if executed.value:
+            indices.append(BackwardBuffer.EXECUTED_RESPONSE)
+            shapes.append((w, 2, n, 5, n))
         self.buffers = [
             mx.zeros(shape)
             if 0 in shape
@@ -173,7 +174,7 @@ class MLXRecording:
         self.anchor_layout = tape._anchor_layout()
         p_anchor = self.anchor_layout[1].shape[1]
         self.anchor_buffers = [
-            mx.from_dlpack(_RecordedBuffer(tape, i, shape), copy=False)
+            mx.from_dlpack(_RecordedBuffer(tape, i, shape), copy=False) if p_anchor else mx.zeros(shape)
             for i, shape in [
                 (BackwardBuffer.ANCHOR_BIRTH, (w, p_anchor, 6, n)),
                 (BackwardBuffer.ANCHOR_RESPONSE, (w, p_anchor, 6, 2, n)),
@@ -333,6 +334,10 @@ class MLXRecording:
             if seeds.shape != (2, self.w, self.n) or seeds.dtype != mx.float32:
                 raise ValueError("expected float32 tangent seeds shaped (worlds, DOFs)")
             endpoint = mx.einsum("swi,wsicj->cwj", seeds, self.executed_response)
+            if self.p == 0:
+                if normal_seed.shape != (self.w, 0) or impulse_seed.shape != (self.w, 0, 3):
+                    raise ValueError("invalid probe seed shape")
+                return endpoint
             pose_seed, velocity_seed = mx.zeros_like(pose_seed), mx.zeros_like(velocity_seed)
         measured = recorded_vjp(
             self.buffers[:9],

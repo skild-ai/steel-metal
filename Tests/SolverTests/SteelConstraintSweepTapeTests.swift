@@ -558,6 +558,62 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
         }
     }
 
+    func testMatchedFrictionAnchorTargetDifferentiatesCurrentPose() throws {
+        let sphere = SteelBody(mass: 1, inertia: F3(repeating: 0.01), shape: .sphere(radius: 0.1), friction: 0.8)
+        let slider = SteelArticulation(
+            bodies: [SteelBody(mass: 0.1, inertia: F3(repeating: 0.01)), sphere],
+            joints: [
+                SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(1, 0, 0)),
+                SteelJoint(type: .prismatic, parent: 0, child: 1, axis: F3(0, 0, 1)),
+            ])
+        var model = SteelModel(articulations: [slider], worlds: 3, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        var options = SteelOptions.newtonSteel
+        options.integrator = SteelOptions().integrator
+        options.iterations = 8
+        options.velocityIterations = 8
+        let solver = try SteelMetalSolver(model: model, options: options)
+        let dt: Float = 0.005, h: Float = 0.00005
+        var state = SteelState(model: model)
+        for w in 0..<3 { state.q[2 * w + 1] = 0.099 }
+        solver.upload(state)
+        try solver.run(steps: 1, dt: dt)
+        solver.download(into: &state)
+        // All three worlds start with the same material anchor. Only the
+        // incoming tangential displacement differs on the recorded step.
+        state.q[2] += h
+        state.q[4] -= h
+        solver.upload(state)
+        let tape = try solver.recordConstraintSweeps(includingKineticResponse: true) {
+            try solver.run(steps: 1, dt: dt)
+        }
+        let pass = try XCTUnwrap(tape.passes.first), geometry = try XCTUnwrap(tape.mass)
+        let rows = pass.rows
+        XCTAssertEqual(solver.bRowCount.contents().load(as: Int32.self), 3)
+        func zeros(_ words: Int) throws -> MTLBuffer {
+            let b = try XCTUnwrap(solver.device.makeBuffer(length: 4 * words, options: .storageModeShared))
+            memset(b.contents(), 0, b.length)
+            return b
+        }
+        let j = try zeros(3 * rows * solver.rowStride), targets = try zeros(3 * rows * 4)
+        let q = try zeros(model.dofCount), v = try zeros(model.dofCount)
+        // For a plane with +Z normal, the second friction row is along X.
+        let row = 2
+        targets.contents().assumingMemoryBound(to: SIMD4<Float>.self)[row].w = 1
+        let cb = try XCTUnwrap(solver.queue.makeCommandBuffer()), enc = try XCTUnwrap(cb.makeComputeCommandEncoder())
+        try geometry.pullContacts(
+            solver, encoder: enc, pass: pass, jacobian: j, targets: targets,
+            pose: q, speed: v, seeds: 1)
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        XCTAssertNil(cb.error)
+        let bias = solver.bRowTargetVel.contents().assumingMemoryBound(to: Float.self)
+        let fd = (bias[rows + row] - bias[2 * rows + row]) / (2 * h)
+        XCTAssertEqual(abs(fd), options.frictionAnchorBeta / dt, accuracy: 0.001)
+        XCTAssertEqual(q.contents().load(as: Float.self), fd, accuracy: 0.001)
+    }
+
     func testConstrainedKineticPoseAtSphereContacts() throws {
         let dt: Float = 0.005, h: Float = 0.0001
         let box: SteelShape = .box(F3(0.07, 0.045, 0.07))

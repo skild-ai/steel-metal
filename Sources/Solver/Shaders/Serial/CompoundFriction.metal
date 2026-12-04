@@ -146,12 +146,23 @@ kernel void steel_compound_order(constant Params& p [[buffer(0)]], device Staged
     if (input != order) for (uint i = 0; i < n; ++i) order[i] = input[i];
 }
 
-kernel void steel_compound_build(constant Params& p [[buffer(0)]], device StagedPair* staged [[buffer(1)]],
-    const device uint* work [[buffer(2)]], const device int* world [[buffer(3)]], const device int* starts [[buffer(4)]],
-    const device int* bodyA [[buffer(5)]], const device int* bodyB [[buffer(6)]], const device int* identity [[buffer(7)]],
-    const device float4* shapes [[buffer(8)]], constant uint& stride [[buffer(9)]], const device XForm* bodyQ [[buffer(10)]],
-    device FrictionPatchPair* patches [[buffer(11)]], device SavedCompoundPair* saved [[buffer(12)]],
-    uint threadIndex [[thread_position_in_grid]]) {
+kernel void steel_compound_build(constant Params& p [[buffer(0)]],
+                                 device StagedPair* staged [[buffer(1)]],
+                                 const device uint* work [[buffer(2)]],
+                                 const device int* world [[buffer(3)]],
+                                 const device int* starts [[buffer(4)]],
+                                 const device int* bodyA [[buffer(5)]],
+                                 const device int* bodyB [[buffer(6)]],
+                                 const device int* identity [[buffer(7)]],
+                                 const device float4* shapes [[buffer(8)]],
+                                 constant uint& stride [[buffer(9)]],
+                                 const device XForm* bodyQ [[buffer(10)]],
+                                 device FrictionPatchPair* patches [[buffer(11)]],
+                                 device SavedCompoundPair* saved [[buffer(12)]],
+#if STEEL_RECORD_SWEEPS
+                                 device SteelAnchorInput* anchorTape [[buffer(13)]],
+#endif
+                                 uint threadIndex [[thread_position_in_grid]]) {
     if (threadIndex >= p.pairCount) return;
     const uint w = world[threadIndex], cap = p.compoundPatchCapacity;
     const device uint* count = work + w * (2 * cap + 1);
@@ -231,10 +242,15 @@ kernel void steel_compound_build(constant Params& p [[buffer(0)]], device Staged
             point.a = a; point.b = b; point.radius = r; point.flipped = staged[pair].patchOrientation > 0;
             point.normal[0] = data.normal(c);
             device FrictionAnchorRecord& record = patches[identity[pair]].records[slot];
-            steel_friction_anchor(point,0,location,int(seed),data.contact(c),bodyQ,previous,
-                int(oldEnd - lo) * SLOTS_PER_PAIR,hasPrevious,
-                hasPrevious ? saved[lo].history.poseA : unit,hasPrevious ? saved[lo].history.poseB : unit,
-                max(p.contactMargin,0.0f),footprint.carry_only,record);
+            steel_friction_anchor(
+                point, 0, location, int(seed), data.contact(c), bodyQ, previous, int(oldEnd - lo) * SLOTS_PER_PAIR,
+                hasPrevious, hasPrevious ? saved[lo].history.poseA : unit, hasPrevious ? saved[lo].history.poseB : unit,
+                max(p.contactMargin, 0.0f), footprint.carry_only, record
+#if STEEL_RECORD_SWEEPS
+                ,
+                anchorTape + pair * SLOTS_PER_PAIR + slot
+#endif
+            );
             record.normal.w = 1; // filtered compound anchors look up the linked load by their allocated normal row
             if (footprint.carry_only && !record.meta.w) record.meta.x = 0;
         }

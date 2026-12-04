@@ -256,35 +256,42 @@ inline Footprint footprint(thread Data& data, uint seed, uint end, float radius,
     return {first,second,2u,false,location0,location1};
 }
 
-inline float3 motion(float3 old_position, float4 old_q, float3 position, float4 q, float3 point) {
-    if (all(old_position == position) && all(old_q == q)) return 0;
-    float3 v = old_q.w * q.xyz - q.w * old_q.xyz - cross(q.xyz, old_q.xyz);
-    float w = dot(q, old_q);
+template <typename V, typename Q> inline V pose_increment(V old_position, Q old_q, V position, Q q, V point) {
+    V v = old_q.w * q.xyz - q.w * old_q.xyz - cross(q.xyz, old_q.xyz);
+    auto w = dot(q, old_q);
     if (w < 0) { v = -v; w = -w; }
-    const float sine = length(v);
-    float3 angular = 2.0f * v;
-    const float3 translation = position - old_position;
-    float3 linear = translation;
+    const auto sine = length(v);
+    V angular = 2.0f * v;
+    const V translation = position - old_position;
+    V linear = translation;
     if (sine > 1.0e-6f) {
-        const float half_angle = atan2(sine, w);
-        const float3 axis = v / sine;
+        const auto half_angle = atan2(sine, w);
+        const V axis = v / sine;
         angular = (2.0f * half_angle) * axis;
-        const float scale = half_angle * w / sine;
+        const auto scale = half_angle * w / sine;
         linear = scale * translation + (1.0f - scale) * dot(axis, translation) * axis;
     }
     return linear + cross(angular, point - 0.5f * (old_position + position));
 }
 
-inline float3 transport(float3 error, float3 old_normal, float3 normal) {
-    const float cosine = dot(old_normal, normal);
+inline float3 motion(float3 old_position, float4 old_q, float3 position, float4 q, float3 point) {
+    if (all(old_position == position) && all(old_q == q))
+        return 0;
+    return pose_increment(old_position, old_q, position, q, point);
+}
+
+template <typename V> inline V transport(V error, V old_normal, V normal) {
+    const auto cosine = dot(old_normal, normal);
     if (cosine > 0) {
-        const float3 axis = cross(old_normal, normal), turn = cross(axis, error);
+        const V axis = cross(old_normal, normal), turn = cross(axis, error);
         error += turn + cross(axis, turn) / (1.0f + cosine);
     }
     return error;
 }
 
-inline float3 tangent(float3 v, float3 n) { return v - n * dot(n, v); }
+template <typename V> inline V tangent(V v, V n) {
+    return v - n * dot(n, v);
+}
 
 inline bool within_support(float gap, float current_gap, float support_limit, float r, bool carry_only) {
     const float slack = support_gap_slack * r;
@@ -303,12 +310,12 @@ inline bool carries(float3 error, float3 motion, float3 n, float r) {
 
 // Two samples define the translation and twist of a planar rigid spring field.
 // Evaluate it at the new contact location when the footprint changes.
-inline float3 resample(float3 error, float3 other_error, float3 center, float3 other_center,
-                       float3 location, float3 normal, float r) {
-    const float3 span = tangent(other_center - center, normal);
-    const float span_sq = length_squared(span);
+template <typename V>
+inline V resample(V error, V other_error, V center, V other_center, V location, V normal, float r) {
+    const V span = tangent(other_center - center, normal);
+    const auto span_sq = dot(span, span);
     if (span_sq <= two_anchor_span_squared * r * r) return error;
-    const float spin = dot(other_error - error, cross(normal, span)) / span_sq;
+    const auto spin = dot(other_error - error, cross(normal, span)) / span_sq;
     return 0.5f * (error + other_error) + spin * cross(normal, location - 0.5f * (center + other_center));
 }
 

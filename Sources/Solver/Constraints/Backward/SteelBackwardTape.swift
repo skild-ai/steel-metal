@@ -60,6 +60,8 @@ public final class SteelBackwardTape {
     private var affineConstraints: SteelAffineConstraintResponse?
     private var executedResponse: SteelExecutedStepResponse?
     package var hasExecutedResponse: Bool { executedResponse != nil }
+    package var requiresContactBlocks: Bool { !hasExecutedResponse || siteCount > 0 }
+    private var endpointGeneration: UInt64 = 0
     private var linkedDrift: (SteelLinkedFlowDifferential, MTLBuffer)?
     private var stepResponse: MTLBuffer? { linkedDrift?.1 ?? affineConstraints?.columns }
     func captureLinkedDrift(_ encoder: MTLComputeCommandEncoder, params: SteelMetalSolver.Params) {
@@ -214,9 +216,11 @@ public final class SteelBackwardTape {
         jacobian = try buffer(siteCount * n * 16)
         samples = try buffer(siteCount * 64)
         try enableFreeMotion()
-        try enableContactRows()
-        try enableContactGeometry(supportModes: finiteDifference)
-        if SteelAffineConstraintResponse.applies(to: solver) {
+        if requiresContactBlocks || finiteDifference {
+            try enableContactRows()
+            try enableContactGeometry(supportModes: finiteDifference)
+        }
+        if executedResponse == nil && SteelAffineConstraintResponse.applies(to: solver) {
             affineConstraints = try SteelAffineConstraintResponse(solver: solver)
             config.hasConstraintResponse = 1
         }
@@ -302,8 +306,7 @@ public final class SteelBackwardTape {
         let scalarSolve = solver.options.integrator != .semiImplicitEuler && !supportedDrift && scalarIntegration
         if (solver.linkedFlow != nil || scalarSolve) && linkedDrift == nil
             && solver.articulatedContactResponse == .immediate
-            && m.bodyShape.allSatisfy({ $0 == .none }) && m.contactBodyOfShape.isEmpty
-            && (m.closureBodyA.isEmpty || !solver.options.contactWarmStart) && !solver.options.sleepEnabled
+            && !solver.options.sleepEnabled
         {
             executedResponse = try SteelExecutedStepResponse(solver)
         }
@@ -486,8 +489,12 @@ public final class SteelBackwardTape {
         advance: () throws -> Void
     ) throws {
         try resident.synchronize()
-        try prepareContactBlocks(
-            candidates, shapeBodies: shapeBodies, shapes: shapes, history: history, step: step, dt: dt)
+        if requiresContactBlocks {
+            try prepareContactBlocks(
+                candidates, shapeBodies: shapeBodies, shapes: shapes, history: history, step: step, dt: dt)
+        } else {
+            prepareEndpoint(history: history, step: step)
+        }
         try record(substeps: 1, dt: dt, advance: advance)
         try finishContactBlocks(step: step + 1)
     }
@@ -815,6 +822,15 @@ public final class SteelBackwardTape {
             enc.setBuffer(b, offset: 0, index: 3 + i)
         }
         solver.dispatch(enc, accumulateLoad, threads: siteCount)
+    }
+
+    /// Endpoint-only hard tapes consume the solver's own contact stream. Advance
+    /// the recording generation even though no auxiliary probe anchors are born.
+    package func prepareEndpoint(history: SteelContactAnchorHistory, step: UInt64) {
+        if history.expectedStep != step { history.invalidate() }
+        history.invalidate()
+        history.expectNext(step + 1)
+        endpointGeneration = history.generation
     }
 
     package func prepareContactBlocks(
@@ -1172,6 +1188,10 @@ public final class SteelBackwardTape {
         _ generation: inout UInt64, _ origins: UnsafeMutableBufferPointer<UInt64>,
         _ indices: UnsafeMutableBufferPointer<Int32>
     ) throws {
+        if recorded, !requiresContactBlocks, origins.isEmpty, indices.isEmpty {
+            generation = endpointGeneration
+            return
+        }
         guard recorded, let b = blocks, origins.count == Int(config.worlds * b.layout.points),
             indices.count == origins.count
         else {
@@ -1203,9 +1223,14 @@ public final class SteelBackwardTape {
     }
 
     package var anchorPointCount: UInt32 { blocks?.layout.points ?? 0 }
-    public var contactRowCapacity: UInt32 { blocks?.layout.slots ?? config.maxRows }
+    public var contactRowCapacity: UInt32 { requiresContactBlocks ? (blocks?.layout.slots ?? config.maxRows) : 0 }
 
     package func copyContactResiduals(to output: UnsafeMutableBufferPointer<Float>) throws {
+        if recorded, !requiresContactBlocks, output.count == Int(config.worlds) {
+            // No auxiliary nonlinear contact solve was requested.
+            output.initialize(repeating: 0)
+            return
+        }
         guard recorded, let b = blocks, output.count == Int(config.worlds) else {
             throw SteelConfigurationError.unsupported("expected one residual per world on a completed contact tape")
         }

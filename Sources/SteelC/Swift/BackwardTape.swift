@@ -11,7 +11,14 @@ private final class BackwardTapeHandle {
     let sim: SteelSimulation
     let tape: SteelBackwardTape
     let band: Float
-    func prepare(_ detector: SteelSimulation.BackwardContactDetector, step: UInt64, batch: Bool = false) throws {
+    func detector() throws -> SteelSimulation.BackwardContactDetector? {
+        try tape.requiresContactBlocks ? sim.backwardContactDetector(gap: band) : nil
+    }
+    func prepare(_ detector: SteelSimulation.BackwardContactDetector?, step: UInt64, batch: Bool = false) throws {
+        guard let detector else {
+            tape.prepareEndpoint(history: sim.backwardAnchors, step: step)
+            return
+        }
         if let device = detector.deviceTape {
             try tape.prepareDeviceContactBlocks(
                 points: device.points, history: sim.backwardAnchors, step: step, dt: sim.dt, batch: batch)
@@ -100,10 +107,11 @@ public func steelBackwardStep(
         guard substeps == 1 else {
             throw SteelCError.invalid("a native tape records one physics substep; use a sequence for held controls")
         }
-        let detector = try p.sim.backwardContactDetector(gap: p.band)
+        let detector = try p.detector()
         try p.prepare(detector, step: p.sim.substepCount)
         try p.tape.record(substeps: Int(substeps), dt: p.sim.dt, blockingStep: true) {
-            try p.sim.step(Int(substeps), recordContacts: detector.deviceTape == nil ? [] : [(detector, p.tape)])
+            try p.sim.step(
+                Int(substeps), recordContacts: detector.flatMap { $0.deviceTape == nil ? nil : [($0, p.tape)] } ?? [])
         }
         try p.tape.finishContactBlocks(step: p.sim.substepCount)
         gpuSeconds?.pointee = p.tape.forwardGPUTime
@@ -134,8 +142,8 @@ public func steelBackwardStepSequence(
             let refresh = flags & heldInterval == 0
             // Cache at most the two detector variants that can be held by one command.
             if sequence.count > 1, Set(sequence.map(\.band)).count <= 2 {
-                let detectors = try sequence.map { try first.sim.backwardContactDetector(gap: $0.band) }
-                if detectors.allSatisfy({ $0.deviceTape != nil }) {
+                let detectors = try sequence.map { try $0.detector() }
+                if detectors.allSatisfy({ $0 == nil }) || detectors.allSatisfy({ $0?.deviceTape != nil }) {
                     let start = first.sim.substepCount
                     var tapes: [SteelBackwardTape] = []
                     do {
@@ -147,7 +155,10 @@ public func steelBackwardStepSequence(
                         }
                         try SteelBackwardTape.recordSequence(tapes, dt: first.sim.dt, everySubstep: refresh,
                                                               blockingStep: true) {
-                            try first.sim.step(sequence.count, recordContacts: Array(zip(detectors, tapes)))
+                            let contacts = zip(detectors, tapes).compactMap { detector, tape in
+                                detector.map { ($0, tape) }
+                            }
+                            try first.sim.step(sequence.count, recordContacts: contacts)
                         }
                         for (i, tape) in tapes.enumerated() {
                             try tape.finishContactBlocks(step: start + UInt64(i + 1))
@@ -162,16 +173,16 @@ public func steelBackwardStepSequence(
                 }
             }
             for (index, p) in sequence.enumerated() {
-                let detector = try p.sim.backwardContactDetector(gap: p.band)
+                let detector = try p.detector()
                 try p.prepare(detector, step: p.sim.substepCount, batch: batched)
                 let next = index + 1 < sequence.count
-                    ? try p.sim.backwardContactDetector(gap: sequence[index + 1].band)
+                    ? try sequence[index + 1].detector()
                     : batched ? detector : nil
                 try SteelBackwardTape.recordSequence(
                     [p.tape], dt: p.sim.dt, everySubstep: refresh, blockingStep: true
                 ) {
                     try p.sim.step(
-                        1, recordContacts: detector.deviceTape == nil ? [] : [(detector, p.tape)],
+                        1, recordContacts: detector.flatMap { $0.deviceTape == nil ? nil : [($0, p.tape)] } ?? [],
                         prefetchBackwardCandidates: next?.deviceTape == nil ? next : nil)
                 }
                 try p.tape.finishContactBlocks(step: p.sim.substepCount)

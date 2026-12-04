@@ -4393,7 +4393,20 @@ struct LocalAnchorHistory {
     void consume(int i) const { used[i] = true; }
 };
 
-template<typename Previous>
+// Only the recording pipeline stores the material samples selected by the
+// forward match. The ordinary patch, including its warm state, keeps its ABI.
+struct SteelAnchorSample {
+    float4 normal, displacement, localA, localB;
+};
+struct SteelAnchorInput {
+    XForm previous[2];
+    SteelAnchorSample sample[2];
+    float4 location; // xyz world location, w footprint radius
+    int4 selection;  // sample count, canonical flip, canonical body A and B
+};
+static_assert(sizeof(SteelAnchorInput) == 14 * 16, "friction anchor tape layout");
+
+template <typename Previous>
 inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
                                     int c,
                                     float3 location,
@@ -4405,8 +4418,14 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
                                     bool hasPrevious,
                                     XForm previousA,
                                     XForm previousB,
-                                    float supportGapLimit, bool carryOnly,
-                                    device FrictionAnchorRecord& record) {
+                                    float supportGapLimit,
+                                    bool carryOnly,
+                                    device FrictionAnchorRecord& record
+#if STEEL_RECORD_SWEEPS
+                                    ,
+                                    device SteelAnchorInput* tape = nullptr
+#endif
+) {
     int a = p.a, b = p.b;
     float r = p.radius;
     float3 n = p.normal[c];
@@ -4446,6 +4465,7 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
         nearest = distance;
     }
     float3 error = 0;
+    int secondary = -1;
     if (chosen >= 0) {
         previous.consume(chosen);
         error = friction_anchor::transport(steel_world_vector(a, bodyQ, previous.at(chosen).displacement.xyz),
@@ -4469,11 +4489,27 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
                                     + steel_world_point(b, bodyQ, previous.at(q).anchorB.xyz));
             const float3 otherError = friction_anchor::transport(
                 steel_world_vector(a, bodyQ, previous.at(q).displacement.xyz), otherNormal, n);
+            secondary = q;
             error = friction_anchor::resample(error, otherError, oldCenter, otherCenter, location, n, r);
             break;
         }
         error = friction_anchor::tangent(error + motion, n);
     }
+#if STEEL_RECORD_SWEEPS
+    if (tape) {
+        int samples = chosen < 0 ? 0 : (secondary < 0 ? 1 : 2);
+        tape->selection = int4(samples, int(p.flipped), a, b);
+        if (samples) {
+            tape->previous[0] = previousA;
+            tape->previous[1] = previousB;
+            tape->location = float4(location, r);
+            for (int i = 0; i < samples; ++i) {
+                FrictionAnchorRecord old = previous.at(i == 0 ? chosen : secondary);
+                tape->sample[i] = {old.normal, old.displacement, old.anchorA, old.anchorB};
+            }
+        }
+    }
+#endif
     FrictionAnchorRecord next;
     next.anchorA = float4(steel_local_point(a, bodyQ, location), sc.material.x);
     // The unused w components hold the previous solved tangent in canonical body A's frame.
@@ -4514,8 +4550,10 @@ kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
                                       const device int* jointArticulation [[buffer(6)]],
                                       const device int* jointQdStart [[buffer(7)]],
                                       const device int* jointAncestor [[buffer(8)]],
-                                      const device int* artDofStart [[buffer(9)]],
-                                      const device int* artDofCount [[buffer(10)]],
+                                      const device int* topo [[buffer(9)]],
+#if STEEL_RECORD_SWEEPS
+                                      device SteelAnchorInput* anchorTape [[buffer(10)]],
+#endif
                                       const device float4* artOrigin [[buffer(11)]],
                                       const device float* jointS [[buffer(12)]],
                                       device int* rowBlockMeta [[buffer(13)]],
@@ -4541,6 +4579,8 @@ kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
                                       uint pair [[thread_position_in_grid]]) {
     if (pair >= P.pairCount)
         return;
+    const device int* artDofStart = topo + P.articulationCount + 1;
+    const device int* artDofCount = artDofStart + P.articulationCount + 1;
     int w = pairWorld[pair];
     int count = pairRowOffset[pair];
     const bool withPatches = P.newtonFriction == 2;
@@ -4604,10 +4644,15 @@ kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
         if (withPatches) {
             for (int k = 0; k < regions.historyAnchors[region]; k++) {
                 int c = regions.anchorContact[2 * region + k];
-                anchorError[k] =
-                    steel_friction_anchor(p, c, regions.location[2 * region + k], regions.order[regions.start[region]],
-                                          staged[pair].contacts[p.slot[c]], bodyQ, localHistory, previousCount, hasPrevious,
-                                          previousA, previousB, supportGapLimit, regions.anchors[region] == 0, history.records[c]);
+                anchorError[k] = steel_friction_anchor(
+                    p, c, regions.location[2 * region + k], regions.order[regions.start[region]],
+                    staged[pair].contacts[p.slot[c]], bodyQ, localHistory, previousCount, hasPrevious, previousA,
+                    previousB, supportGapLimit, regions.anchors[region] == 0, history.records[c]
+#if STEEL_RECORD_SWEEPS
+                    ,
+                    anchorTape + pair * SLOTS_PER_PAIR + p.slot[c]
+#endif
+                );
                 if (regions.anchors[region] == 0 && history.records[c].meta.w == 0)
                     history.records[c].meta.x = 0;
             }

@@ -177,8 +177,12 @@ kernel void steel_record_contact_geometry(constant Params& P [[buffer(0)]],
                                           constant uint& capturePortals [[buffer(17)]],
                                           device int2* portalRequests [[buffer(18)]],
                                           const device int* sourcePair [[buffer(19)]],
+                                          constant uint& captureAnchors [[buffer(20)]],
+                                          device int* anchorRows [[buffer(21)]],
                                           uint i [[thread_position_in_grid]]) {
     uint w = i / MAX_ROWS;
+    if (captureAnchors)
+        anchorRows[i] = -1;
     if (capturePortals)
         portalRequests[i] = int2(-1);
     if (i % MAX_ROWS >= uint(counts[w]))
@@ -194,6 +198,8 @@ kernel void steel_record_contact_geometry(constant Params& P [[buffer(0)]],
         if (index >= 0 && (types[i] == ROW_CONTACT || (i > uint(normalRow) && i <= uint(normalRow + 2)))) {
             StagedContact c = staged[uint(index) / SLOTS_PER_PAIR].contacts[uint(index) % SLOTS_PER_PAIR];
             int4 key = features[index];
+            if (captureAnchors && types[i] == ROW_FRICTION)
+                anchorRows[i] = index;
             if (capturePortals && int(i) == normalRow && key.z >= 0)
                 portalRequests[i] = int2(sourcePair[uint(index) / SLOTS_PER_PAIR], key.w);
             int2 bodies = observed[normalRow].ids.xy;
@@ -317,6 +323,9 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
                                         const device PortalGeometryRecord* portals [[buffer(17)]],
                                         const device float* velocity [[buffer(18)]],
                                         device float* velocityBar [[buffer(19)]],
+                                        constant uint& hasAnchors [[buffer(20)]],
+                                        const device int* anchorRows [[buffer(21)]],
+                                        const device SteelAnchorInput* anchors [[buffer(22)]],
                                         uint i [[thread_position_in_grid]]) {
     uint d = i % P.dofCount, seed = i / P.dofCount, w = d / (P.dofCount / P.worldCount);
     int inputJoint = T_AJS(dofArt[d]);
@@ -418,6 +427,33 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
         }
         witness[0] -= surface[0].w * dn;
         witness[1] += surface[1].w * dn;
+        if (hasAnchors && axis && anchorRows[r] >= 0 && anchors[anchorRows[r]].selection.x) {
+            const device SteelAnchorInput& anchor = anchors[anchorRows[r]];
+            float3 rotation[2] = {ends[0].rotation, ends[1].rotation};
+            float3 translation[2] = {};
+            for (int side = 0; side < 2; ++side) {
+                int body = site.bodies[side];
+                if (body >= 0)
+                    translation[side] = ends[side].point + cross(rotation[side], poses[body].p.xyz - at[side]);
+            }
+            float3 dLocation = .5f * (witness[0] + witness[1]);
+            float gain = P.frictionAnchorBeta / P.dt;
+#if STEEL_HAS_KINEMATIC_ROTATION
+            gain *= targets[row].x;
+#else
+            gain *= -targets[row].w;
+#endif
+            total += gain * steel_anchor_bias_tangent(anchor, poses, axis, n, dn, dLocation, rotation, translation);
+            if (isPortal && speedReach != 0) {
+                float3 dz = portal->column[6].normal.xyz;
+                float3 location = .5f
+                                  * (portal->column[6].witnessA.xyz + portal->column[6].witnessB.xyz
+                                     + (surface[1].w - surface[0].w) * dz);
+                float3 zero[2] = {};
+                totalSpeed +=
+                    gain * speedReach * steel_anchor_bias_tangent(anchor, poses, axis, n, dz, location, zero, zero);
+            }
+        }
         total += steel_contact_row_differential(P, site, kind > 0 || isPortal, ends, witness, dn, targets[row].x);
         if (isPortal && speedReach != 0) {
             float3 rangeNormal = portal->column[6].normal.xyz;

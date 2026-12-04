@@ -12,6 +12,20 @@ final class SteelConstraintSweepTape {
     var positionWarmRejection, terminalWarmRejection: MTLBuffer?
     private var actuation: SteelActuationDifferential?
     private(set) var mass: SteelConstraintMassDifferential?
+    private var anchorInputs: MTLBuffer?
+    func recordAnchors(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, pairs: Int) throws -> MTLBuffer {
+        let slots = max(pairs, 1) * SteelMetalSolver.slotsPerPair
+        let bytes = slots * 14 * 16
+        guard bytes <= solver.device.maxBufferLength,
+            let buffer = solver.device.makeBuffer(length: bytes, options: .storageModePrivate)
+        else { throw SteelMetalRunError.scratchAllocationFailed(name: "matched friction anchors", bytes: bytes) }
+        guard let lib = solver.sweepLibrary else { throw SteelMetalRunError.commandBufferUnavailable }
+        let clear = try SteelShaderResources.backwardPipeline("steel_clear_anchor_matches", in: lib)
+        encoder.setBuffer(buffer, offset: 0, index: 0)
+        solver.dispatch(encoder, clear, threads: slots)
+        anchorInputs = buffer
+        return buffer
+    }
     var finalClocks: SteelLinkedFlowDifferential.ClockResponse?
     let includesKineticResponse: Bool
     init(includingKineticResponse: Bool = false) { self.includesKineticResponse = includingKineticResponse }
@@ -294,7 +308,7 @@ final class SteelConstraintSweepTape {
 
     func captureActuation(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, rows: RowSystem,
                           params: SteelMetalSolver.Params) throws {
-        mass = try SteelConstraintMassDifferential(solver, encoder: encoder, params: params)
+        mass = try SteelConstraintMassDifferential(solver, encoder: encoder, params: params, anchors: anchorInputs)
         actuation = try SteelActuationDifferential(solver, encoder: encoder, rows: rows, params: params)
     }
 
