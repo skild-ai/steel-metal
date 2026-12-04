@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+import Scene
 
 // The simulation part of `scene.json`, mirroring the keys Newton's exporter
 // (steel-webgpu/tools/newton_export.py) writes and the loader (sim.js) reads. Keys keep their JSON
@@ -33,6 +34,8 @@ public struct SceneDocument: Codable, Sendable {
     public var mimics: [SceneMimic]?
     /// Original MuJoCo rows and their Newton projection links, when the exporter provides them.
     public var equalities: [SceneEquality]?
+    /// Optional Metal authoring metadata. The actual drive parameters remain in the standard joint arrays.
+    public var metalActuators: [SceneDescription.Actuator]?
     /// Baked drive targets, float32 in `scene.bin`: `target_frames` rows of `driven` values.
     public var targets: BinRange
     public var targetFrames: Int
@@ -61,6 +64,7 @@ public struct SceneDocument: Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case gravity, fps, substeps, iterations, bodies, joints, shapes, filters, mimics, equalities, targets, worlds
+        case metalActuators = "steel_metal_actuators"
         case targetFrames = "target_frames"
         case driven
         case targetsHeld = "targets_held"
@@ -321,6 +325,9 @@ public struct SceneHullRef: Codable, Hashable, Sendable {
 
 /// One collision shape (or a plane).
 public struct SceneShape: Codable, Sendable {
+    public var label: String?
+    public var color: SceneVec3?
+    public var visible: Bool?
     /// Newton's shape index (the exporter drops non-colliding shapes, so it differs from the array
     /// index in general).
     public var sid: Int?
@@ -373,7 +380,8 @@ public struct SceneShape: Codable, Sendable {
     public var scale: SceneVec3?
 
     enum CodingKeys: String, CodingKey {
-        case sid, body, xf, type, plane, hull, mesh, prim, mu, gap, margin, adhesion, restitution, box, scale
+        case label, color, visible, sid, body, xf, type, plane, hull, mesh, prim, mu, gap, margin, adhesion,
+            restitution, box, scale
         case sdfResolution = "sdf_resolution"
         case sdfPadding = "sdf_padding"
         case muTorsional = "mu_torsional"
