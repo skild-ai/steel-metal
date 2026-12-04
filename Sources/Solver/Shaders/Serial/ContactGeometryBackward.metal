@@ -115,7 +115,7 @@ kernel void contact_wrenches(constant Config& c [[buffer(0)]],
 }
 
 struct WitnessMotion {
-    float3 theta;
+    float3 theta, displacement;
     MotionDual angular, linear;
 };
 
@@ -139,12 +139,14 @@ inline void contact_motion(constant Config& c,
         MotionDual wp = t.parent < 0 ? zero : links[t.parent].angular,
                    vp = t.parent < 0 ? zero : links[t.parent].linear;
         MotionDual ja = zero, slide = zero;
-        float3 shift = 0;
+        float3 shift = 0, displacement = t.parent < 0 ? float3(0) : links[t.parent].displacement;
         MotionDual axis = zero;
         if (t.type == 3) {
             for (int k = 0; k < 3; ++k) {
                 float3 lin = S[2 * (base + k)], ang = S[2 * (base + 3 + k) + 1];
                 vp.x += lin * vel[base + k];
+                if (int(col) == t.dof + k)
+                    displacement += lin;
                 ja.x += ang * vel[base + 3 + k];
                 if (int(col) == t.dof + 3 + k)
                     theta += ang;
@@ -162,16 +164,19 @@ inline void contact_motion(constant Config& c,
                 slide = vel[base] * axis;
         }
         MotionDual vc = vp;
+        MotionDual arm = moving_vector(frotate(poses[body].q, com[body].xyz - xc[start + j].p.xyz), theta);
         if (t.type != 3) {
-            MotionDual arm = moving_vector(frotate(poses[body].q, com[body].xyz - xc[start + j].p.xyz), theta);
             float3 r =
                 comWorld[body].xyz - (t.parent < 0 ? float3(0) : comWorld[w * c.bodies + tree[t.parent].child].xyz);
             MotionDual sep = {r, cross(tp, r - arm.x) + arm.d + shift};
             if (t.type == 0 && int(col) == t.dof)
                 sep.d += axis.x;
+            displacement += sep.d;
             vc = vp + mcross(wp, sep) + slide + mcross(ja, arm);
+        } else {
+            displacement += arm.d;
         }
-        links[j] = {theta, wp + ja, vc};
+        links[j] = {theta, displacement, wp + ja, vc};
     }
 }
 

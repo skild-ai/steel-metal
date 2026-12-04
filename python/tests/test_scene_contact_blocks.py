@@ -578,3 +578,77 @@ def test_d6_passive_spring_uses_each_axis():
             seed = basis(v, d)
             grad = tape.backward(0 * seed, seed)
             np.testing.assert_allclose(grad["q_tangent"][0], expected[:, d], atol=.00003)
+
+
+@pytest.mark.parametrize("preset,angle,fixed_first", [
+    ("newton", 0., False), ("default", 0., True),
+    ("newton", .4, True), ("default", -.6, False),
+])
+def test_turning_sphere_contact_normal(preset, angle, fixed_first):
+    radius, separation = .1, .198
+    normal = np.array([np.cos(angle), np.sin(angle)])
+    transverse = np.array([-normal[1], normal[0]])
+    moving = [
+        sm.Link(joint="prismatic", axis=(1, 0, 0), mass=.5, inertia=(.01,) * 3,
+                parent_anchor=sm.Pose((*(separation * normal), 0))),
+        sm.Link(parent=0, joint="prismatic", axis=(0, 1, 0), mass=1., inertia=(.01,) * 3,
+                shape=sm.Sphere(radius), friction=0, restitution=0),
+    ]
+    fixed = [sm.Link(joint="fixed", mass=0, inertia=(0,) * 3,
+                     shape=sm.Sphere(radius), friction=0, restitution=0)]
+    first, second = (fixed, moving) if fixed_first else (moving, fixed)
+    model = scene(*first).add_articulation(second)
+    widths = np.array([.001, .0003])
+    with serial(model, 5, preset=preset, dt=1/120, iterations=8, nesterov=False,
+                contact_warmstart=False, friction_anchor_beta=0) as sim:
+        q, v = state(sim)
+        q[1::2] += widths[:, None] * transverse
+        q[2::2] -= widths[:, None] * transverse
+        v[:] = -.5 * normal
+        sim.set_state(q, v)
+        tape = record(sim)
+        pose, rate = state(sim)
+        # A purely transverse displacement preserves gap to first order.
+        # For a frictionless pair the whole outgoing impulse turns with n.
+        # Test the projected impulse in coordinates with unequal effective masses.
+        output_seed = np.broadcast_to(transverse * [1.5, 1.], v.shape).astype("f").copy()
+        fd = ((rate[1::2] - rate[2::2]) @ output_seed[0]) / (2 * widths)
+        expected = ((rate[0] - v[0]) * [1.5, 1.]) @ normal / separation
+        assert expected > 1
+        np.testing.assert_allclose(fd, expected, rtol=.001, atol=.0004)
+        for derivative in (tape.backward(0*v, output_seed)["q_tangent"][0],
+                           mlx_vjp(tape, 0*v, output_seed)[0, 0]):
+            np.testing.assert_allclose(derivative @ transverse, expected, rtol=.0005, atol=.0003)
+        for axis in range(2):
+            seed = basis(v, axis)
+            for endpoint, qseed, vseed in [(rate, 0*v, seed), (pose, seed, 0*v)]:
+                realized = (endpoint[1::2, axis] - endpoint[2::2, axis]) / (2 * widths)
+                for derivative in (tape.backward(qseed, vseed)["q_tangent"][0],
+                                   mlx_vjp(tape, qseed, vseed)[0, 0]):
+                    np.testing.assert_allclose(derivative @ transverse, realized, rtol=.005, atol=.0002)
+
+
+def test_sphere_pair_uses_relative_center_motion():
+    sphere_link = dict(shape=sm.Sphere(.1), friction=0, restitution=0, inertia=(.02,) * 3)
+    model = scene(sm.Link(joint="prismatic", axis=(1, 0, 0), mass=.5,
+                          parent_anchor=sm.Pose((.198, 0, 0))),
+                  sm.Link(parent=0, joint="prismatic", axis=(0, 1, 0), mass=1., **sphere_link))
+    model.add_articulation([sm.Link(joint="prismatic", axis=(0, 1, 0), mass=2., **sphere_link)])
+    with serial(model, 7, dt=1/120, iterations=8, nesterov=False,
+                contact_warmstart=False, friction_anchor_beta=0) as sim:
+        q, v = state(sim)
+        directions = np.array([[0,1,0], [0,0,1], [0,1,1]], dtype="f")
+        h = .0005
+        q[1::2] += h * directions
+        q[2::2] -= h * directions
+        v[:, 0] = -.5
+        sim.set_state(q, v)
+        tape = record(sim)
+        rate = state(sim)[1]
+        relative_speed = rate[:, 1] - rate[:, 2]
+        fd = (relative_speed[1::2] - relative_speed[2::2]) / (2*h)
+        expected = 1.5 * (rate[0, 0] - v[0, 0]) / .198 * (1/1. + 1/2.)
+        np.testing.assert_allclose(fd, [expected, -expected, 0], atol=.001)
+        seed = basis(v, 1) - basis(v, 2)
+        for qbar in (tape.backward(0*v, seed)["q_tangent"][0], mlx_vjp(tape, 0*v, seed)[0,0]):
+            np.testing.assert_allclose(directions @ qbar, fd, atol=.001)

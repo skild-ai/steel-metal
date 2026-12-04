@@ -1105,6 +1105,8 @@ public final class SteelBackwardTape {
         }
         if let geo = geometry {
             enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 12)
+            enc.setBuffer(free.columns, offset: 0, index: 13)
+            enc.setBuffer(geo.radius, offset: 0, index: 14)
             bind(
                 enc, b.kernels.velocityColumns,
                 [

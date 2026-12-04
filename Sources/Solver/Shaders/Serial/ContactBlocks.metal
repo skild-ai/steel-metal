@@ -197,8 +197,12 @@ kernel void block_retain_anchors(constant Config& c [[buffer(0)]],
     anchors[id] = next;
 }
 
+inline float3 block_basis_reference(float3 normal) {
+    return abs(normal.z) < .9f ? float3(0, 0, 1) : float3(1, 0, 0);
+}
+
 inline float3 block_axis(float3 normal, int axis) {
-    float3 t = normalize(cross(abs(normal.z) < .9f ? float3(0, 0, 1) : float3(1, 0, 0), normal));
+    float3 t = normalize(cross(block_basis_reference(normal), normal));
     return axis == 0 ? normal : (axis == 1 ? t : cross(normal, t));
 }
 kernel void block_witnesses(constant Config& c [[buffer(0)]],
@@ -1109,6 +1113,45 @@ kernel void block_support_modes(constant Config& c [[buffer(0)]],
         output[id * N + d] = v[d];
 }
 
+// Differentiate the frame chosen by block_axis on its active basis branch.
+inline float3 block_axis_tangent(float3 n, float3 dn, int k) {
+    if (k == 0)
+        return dn;
+    float3 ref = block_basis_reference(n);
+    float3 crossAxis = cross(ref, n), t = normalize(crossAxis);
+    float3 change = cross(ref, dn);
+    float3 dt = (change - t * dot(t, change)) / length(crossAxis);
+    return k == 1 ? dt : cross(dn, t) + cross(n, dt);
+}
+
+// A sphere witness lies on the line between centers, even when the material spins.
+struct SpherePairTangent {
+    float3 normal;
+    float3 witness[2];
+};
+
+inline SpherePairTangent block_sphere_pair_tangent(BlockSite s,
+                                                   thread const float3* witness,
+                                                   uint bodyBase,
+                                                   device const int* joints,
+                                                   device const float4* comWorld,
+                                                   thread const WitnessMotion* links) {
+    float3 n = s.normal.xyz;
+    float3 center[2], motion[2] = {};
+    for (int side = 0; side < 2; ++side) {
+        center[side] = witness[side] + (side == 0 ? 1.f : -1.f) * s.radii[side] * n;
+        int body = s.ids[side];
+        if (body >= 0 && joints[body] >= 0) {
+            WitnessMotion m = links[joints[body]];
+            motion[side] = m.displacement + cross(m.theta, center[side] - comWorld[bodyBase + body].xyz);
+        }
+    }
+    float dist = dot(center[0] - center[1], n);
+    float3 relative = motion[0] - motion[1];
+    float3 dn = dist > 0 ? (relative - n * dot(n, relative)) / dist : float3(0);
+    return {dn, {motion[0] - s.radii.x * dn, motion[1] + s.radii.y * dn}};
+}
+
 kernel void block_velocity_columns(constant Config& c [[buffer(0)]],
                                    device const FreeLink* tree [[buffer(1)]],
                                    device const Pose* poses [[buffer(2)]],
@@ -1122,6 +1165,8 @@ kernel void block_velocity_columns(constant Config& c [[buffer(0)]],
                                    device float* columns [[buffer(10)]],
                                    device const float2* basis [[buffer(11)]],
                                    constant BlockLayout& l [[buffer(12)]],
+                                   device float* forceColumns [[buffer(13)]],
+                                   device const float* bodyRadii [[buffer(14)]],
                                    uint id [[thread_position_in_grid]]) {
     uint w = id / N, col = id % N;
     if (w >= c.worlds)
@@ -1136,16 +1181,20 @@ kernel void block_velocity_columns(constant Config& c [[buffer(0)]],
         float3 relative = 0, relativeMid = 0;
         int a = s.ids.x < 0 ? -1 : int(w * c.bodies) + s.ids.x;
         int b = s.ids.y < 0 ? -1 : int(w * c.bodies) + s.ids.y;
-        float3 mid =
-            .5f * (block_point(a, s.a.xyz, poses) + block_point(b, s.b.xyz, poses) + (s.b.w - s.a.w) * s.normal.xyz);
+        float3 n = s.normal.xyz;
+        float3 witness[2] = {block_point(a, s.a.xyz, poses) - s.a.w * n, block_point(b, s.b.xyz, poses) + s.b.w * n};
+        float3 mid = 0.5f * (witness[0] + witness[1]);
+        bool roundPair = s.radii.x > 0 && s.radii.y > 0;
+        SpherePairTangent tangent = {};
+        if (roundPair)
+            tangent = block_sphere_pair_tangent(s, witness, w * c.bodies, joints, comWorld, links);
         for (int side = 0; side < 2; side++) {
             int body = s.ids[side];
             if (body < 0 || joints[body] < 0)
                 continue;
             int b = w * c.bodies + body;
             float sign = side == 0 ? 1.f : -1.f;
-            float4 point = side == 0 ? s.a : s.b;
-            float3 lever = block_point(b, point.xyz, poses) - sign * point.w * s.normal.xyz - comWorld[b].xyz;
+            float3 lever = witness[side] - comWorld[b].xyz;
             float3 material = contact_material_lever(lever, sign * s.normal.xyz, s.radii[side]);
             WitnessMotion m = links[joints[body]];
             relative += sign * (m.linear.d + cross(m.angular.d, lever) + cross(m.angular.x, cross(m.theta, material)));
@@ -1153,6 +1202,42 @@ kernel void block_velocity_columns(constant Config& c [[buffer(0)]],
             relativeMid += sign
                            * (m.linear.d + cross(m.angular.d, centerLever)
                               + cross(m.angular.x, cross(m.theta, centerLever + sign * s.radii[side] * s.normal.xyz)));
+            if (roundPair) {
+                int tip = joints[body], root = tip;
+                while (tree[root].parent >= 0)
+                    root = tree[root].parent;
+                float3 origin = comWorld[w * c.bodies + tree[root].child].xyz;
+                for (int k = 0; k < 3; ++k) {
+                    bool shared = k == 0 ? l.sharedNormal : l.sharedTangent;
+                    float3 direction = block_axis(n, k), directionChange = block_axis_tangent(n, tangent.normal, k);
+                    float3 at = shared ? mid : witness[side];
+                    float3 arm = at - comWorld[b].xyz;
+                    float3 actual = shared ? .5f * (tangent.witness[0] + tangent.witness[1]) : tangent.witness[side];
+                    // The material-lever rotation is already in the base wrench
+                    // and velocity columns. Add the motion of the contact feature.
+                    float3 armCorrection = actual - m.displacement - cross(m.theta, arm + sign * s.radii[side] * n);
+                    float3 velocity = m.linear.x + cross(m.angular.x, arm);
+                    float rowChange =
+                        dot(directionChange, velocity) + dot(direction, cross(m.angular.x, armCorrection));
+                    columns[((w * l.slots + 3 * p + k) * N) + col] += sign * rowChange;
+                    float load = sign * s.warm[k] / c.dt;
+                    if (!load)
+                        continue;
+                    // contact_wrenches stores its material moment per body. Mixed-shape
+                    // bodies can have a different reference radius from this leaf.
+                    float3 forceArmCorrection =
+                        armCorrection + cross(m.theta, sign * (s.radii[side] - bodyRadii[body]) * n);
+                    for (int j = tip; j >= 0; j = tree[j].parent) {
+                        int end = j + 1 == BACKWARD_JOINTS ? N : tree[j + 1].dof;
+                        for (int d = tree[j].dof; d < end; ++d) {
+                            float3 omega = S[2 * (w * N + d) + 1];
+                            float3 jac = float3(S[2 * (w * N + d)]) + cross(omega, at - origin);
+                            forceColumns[(2 * w * N + col) * N + d] -=
+                                load * (dot(directionChange, jac) + dot(direction, cross(omega, forceArmCorrection)));
+                        }
+                    }
+                }
+            }
         }
         for (int k = 0; k < 3; k++)
             columns[((w * l.slots + 3 * p + k) * N) + col] +=
