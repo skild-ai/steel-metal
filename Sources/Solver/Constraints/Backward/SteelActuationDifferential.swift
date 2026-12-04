@@ -7,13 +7,16 @@ import Metal
 /// contribute to the kick. Bounded implicit PD contributes a target to a row.
 /// Both share the immutable mass factor used by the recorded forward step.
 final class SteelActuationDifferential {
-    private let factors, slopes: MTLBuffer
+    private let factors, slopes, biasColumns: MTLBuffer
     private let transposeMass, transposeDrive: MTLComputePipelineState
 
     init(
         _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, rows: SteelConstraintSweepTape.RowSystem,
         params: SteelMetalSolver.Params
     ) throws {
+        let kick = try solver.kickDifferential ?? SteelKickDifferential(solver)
+        solver.kickDifferential = kick
+        biasColumns = try kick.capture(solver, encoder: encoder, params: params)
         factors = rows.mass
         let n = solver.model.dofCount
         guard let library = solver.sweepLibrary, n <= solver.device.maxBufferLength / 16,
@@ -62,4 +65,20 @@ final class SteelActuationDifferential {
         solver.dispatch(encoder, transposeDrive, threads: n * seeds)
         return output
     }
+    /// Adds derivatives through the mass solve and PD targets to the independent
+    /// clock covectors. Geometry derivatives of the constraint rows are separate.
+    func pullState(
+        _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, motion: SteelConstraintSweepTape.MotionInputs,
+        controls: MTLBuffer, params: SteelMetalSolver.Params, seeds: Int
+    ) throws {
+        guard let library = solver.sweepLibrary else { throw SteelMetalRunError.commandBufferUnavailable }
+        let pipeline = try SteelShaderResources.backwardPipeline("steel_kick_state_pull", in: library)
+        var p = params
+        encoder.setBytes(&p, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
+        for (i, b) in [biasColumns, slopes, controls, motion.force, motion.directPose, motion.incoming].enumerated() {
+            encoder.setBuffer(b, offset: 0, index: i + 1)
+        }
+        solver.dispatch(encoder, pipeline, threads: seeds * solver.model.dofCount)
+    }
+
 }

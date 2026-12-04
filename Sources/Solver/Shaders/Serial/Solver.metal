@@ -1937,7 +1937,8 @@ inline void steel_centroidal_reconstruct(constant Params& P,
 }
 #endif
 
-
+// The recorded mass pullback reads the same packed articulation topology.
+#if !STEEL_RECORD_SWEEPS
 #undef T_AJS
 #undef T_ADS
 #undef T_ADC
@@ -1949,6 +1950,7 @@ inline void steel_centroidal_reconstruct(constant Params& P,
 #undef T_JQS
 #undef T_JQD
 #undef T_ALS
+#endif
 #undef D_ARM
 #undef D_KE
 #undef D_PK
@@ -8333,7 +8335,8 @@ inline void steel_gs_iterations(int m,
 #endif
 #if STEEL_RECORD_SWEEPS
     const uint impulseWords = MAX_ROWS * (P.fuseVelocityLimits && P.clampsDrivenVelocities ? 2u : 1u);
-    const uint sweepPitch = 1 + impulseWords + MAX_ROWS + (MAX_ROWS + 7) / 8;
+    const uint closureOffset = 1 + impulseWords + MAX_ROWS + (MAX_ROWS + 7) / 8;
+    const uint sweepPitch = closureOffset + P.closureExtraIters * MAX_ROWS;
     if (lane == 0)
         sweepLog[w] = float(iterations);
 #endif
@@ -8443,6 +8446,11 @@ inline void steel_gs_iterations(int m,
                     int end = clamp(rowParent[gi], i + 1, bilEnd);
                     steel_solve_closure_block<Lanes>(i, end, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag,
                                                      rowRhs, rowMu, rowLambda, closureFactors, v, closureScratch);
+#if STEEL_RECORD_SWEEPS
+                    if (e < P.closureExtraIters)
+                        for (int r = i + int(lane); r < end; r += Lanes)
+                            sweep[closureOffset + e * MAX_ROWS + r] = rowLambda[w * MAX_ROWS + r];
+#endif
                     i = end;
                 }
             }

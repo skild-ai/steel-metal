@@ -244,6 +244,7 @@ public final class SteelMetalSolver {
     static let packedRowIndices = [2, 17, 27, 28, 29, 30]
     let copyDofs: MTLComputePipelineState
     var linkedFlow: SteelLinkedFlow?
+    var kickDifferential: SteelKickDifferential?
     let integrate: MTLComputePipelineState
     let warmSeed: MTLComputePipelineState
     let warmApplyGeneralized: MTLComputePipelineState
@@ -1492,7 +1493,9 @@ public final class SteelMetalSolver {
         }
         func compile(_ observed: Bool, captureSweeps: Bool = false) throws -> MTLLibrary {
             let adjoint = captureSweeps
-                ? "#define STEEL_COOPERATIVE_SWEEP \(cooperativeSweeps ? 1 : 0)\n" + (try SteelShaderResources.source("Serial/ConstraintSweepBackward"))
+                ? "#define STEEL_COOPERATIVE_SWEEP \(cooperativeSweeps ? 1 : 0)\n"
+                    + (try SteelShaderResources.source("Serial/ConstraintSweepBackward")) + "\n"
+                    + (try SteelShaderResources.source("Serial/ConstraintMassBackward"))
                 : ""
             return try SteelShaderResources.library(
                 device: device, source: "#define STEEL_OBSERVE \(observed ? 1 : 0)\n#define STEEL_RECORD_SWEEPS \(captureSweeps ? 1 : 0)\n" + source + "\n" + adjoint, options: options)

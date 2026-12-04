@@ -32,7 +32,7 @@ package enum SteelBackwardBuffer: UInt32 {
 /// Reusable tape for a single synchronous serial control interval. Use separate
 /// tapes for successive steps in a rollout. Ordinary steps never write this tape.
 public final class SteelBackwardTape {
-    private struct Config {
+    struct Config {
         var worlds, bodies, probes, maxRows: UInt32
         var duration, dt, band, friction: Float
         var center, halfSize: SIMD4<Float>
@@ -258,17 +258,20 @@ public final class SteelBackwardTape {
         return true
     }
 
-    /// Analytic one-substep inverse-dynamics differential for Newton joint trees.
-    private func enableFreeMotion() throws {
-        let m = solver.model, w = Int(config.worlds), n = dofCount / w
-        let joints = m.jointCount / w
-        let tree = (0..<joints).map { j in
+    static func jointTree(_ m: SteelModel) -> [SIMD4<Int32>] {
+        (0..<(m.jointCount / m.worldCount)).map { j in
             var kind = m.jointType[j]
             if kind == SteelJointType.d6.rawValue {
                 kind += 16 * m.jointD6LinearDofCount[j] + 128 * (m.jointQdStart[j + 1] - m.jointQdStart[j])
             }
             return SIMD4(m.jointAncestor[j], m.jointChild[j], kind, m.jointQdStart[j])
         }
+    }
+
+    /// Analytic one-substep inverse-dynamics differential for Newton joint trees.
+    private func enableFreeMotion() throws {
+        let m = solver.model, w = Int(config.worlds), n = dofCount / w
+        let tree = Self.jointTree(m)
         let isolated = m.freeRotationFlows
         let supportedDrift = (0..<m.articulationCount).allSatisfy { a in
             if isolated[a] { return true }
@@ -573,19 +576,7 @@ public final class SteelBackwardTape {
 
     private func captureInverseDynamics(_ enc: MTLComputeCommandEncoder, _ free: FreeMotion) {
         let m = solver.bModel
-        struct FreeParameters {
-            var gravity: SIMD4<Float>
-            var counts: SIMD4<UInt32>
-            var stops: SIMD4<Float>
-            var rootAngularDamping: Float
-            var newtonIntegrator: UInt32
-        }
-        let params = solver.params(dt: config.dt, velocityPass: false)
-        var properties = FreeParameters(
-            gravity: SIMD4(params.gravityX, params.gravityY, params.gravityZ, Float(params.hasWorldGravity)),
-            counts: SIMD4(params.bodyCount, params.dofCount, params.hasBodyWrenches, params.iterations),
-            stops: SIMD4(params.beta, params.limitGap, params.limitSpeedScale, params.cfm),
-            rootAngularDamping: params.angularDamping, newtonIntegrator: params.newtonIntegrator)
+        var properties = FreeParameters(solver.params(dt: config.dt, velocityPass: false))
         if let geo = geometry {
             var stride = UInt32(solver.rowStride)
             enc.setBytes(&stride, length: 4, index: 16)
@@ -617,21 +608,49 @@ public final class SteelBackwardTape {
         bind(
             enc, free.factorize, [factors, m["dofParams"]!, free.active, free.effective],
             Int(config.worlds) * free.factorLanes, threadgroup: free.factorLanes == 1 ? 0 : free.factorLanes)
+        Self.encodeInverseDynamics(
+            solver, encoder: enc, config: &config, properties: &properties, tree: free.tree,
+            acceleration: free.acceleration, columns: free.columns, loads: geometry?.loads,
+            pipeline: geometry?.differentiate ?? free.differentiate)
+    }
+
+    struct FreeParameters {
+        var gravity: SIMD4<Float>
+        var counts: SIMD4<UInt32>
+        var stops: SIMD4<Float>
+        var rootAngularDamping: Float
+        var newtonIntegrator: UInt32
+        init(_ p: SteelMetalSolver.Params) {
+            gravity = SIMD4(p.gravityX, p.gravityY, p.gravityZ, Float(p.hasWorldGravity))
+            counts = SIMD4(p.bodyCount, p.dofCount, p.hasBodyWrenches, p.iterations)
+            stops = SIMD4(p.beta, p.limitGap, p.limitSpeedScale, p.cfm)
+            rootAngularDamping = p.angularDamping
+            newtonIntegrator = p.newtonIntegrator
+        }
+    }
+
+    static func encodeInverseDynamics(
+        _ solver: SteelMetalSolver, encoder enc: MTLComputeCommandEncoder,
+        config: inout Config, properties: inout FreeParameters, tree: MTLBuffer,
+        acceleration: MTLBuffer, columns: MTLBuffer, loads: MTLBuffer?,
+        pipeline: MTLComputePipelineState
+    ) {
+        let m = solver.bModel
         enc.setBytes(&config, length: MemoryLayout<Config>.stride, index: 0)
         let inputs = [
-            free.tree, solver.bBodyQ, solver.bBodyComWorld, m["jointXc"]!, m["bodyCom"]!,
-            m["bodyMass"]!, m["bodyInertia"]!, solver.bJointS, solver.bQdWork, free.acceleration, solver.bControls,
+            tree, solver.bBodyQ, solver.bBodyComWorld, m["jointXc"]!, m["bodyCom"]!,
+            m["bodyMass"]!, m["bodyInertia"]!, solver.bJointS, solver.bQdWork, acceleration, solver.bControls,
         ]
         for (i, b) in inputs.enumerated() { enc.setBuffer(b, offset: 0, index: i + 1) }
         enc.setBytes(&properties, length: MemoryLayout<FreeParameters>.stride, index: 12)
-        for (i, b) in [m["worldGravity"]!, m["jointArticulation"]!, free.columns].enumerated() {
+        for (i, b) in [m["worldGravity"]!, m["jointArticulation"]!, columns].enumerated() {
             enc.setBuffer(b, offset: 0, index: 13 + i)
         }
-        if let geo = geometry { enc.setBuffer(geo.loads, offset: 0, index: 16) }
+        if let loads { enc.setBuffer(loads, offset: 0, index: 16) }
         enc.setBuffer(m["dofParams"]!, offset: 0, index: 17)
         enc.setBuffer(m["jointXp"]!, offset: 0, index: 18)
         enc.setBuffer(m["artRootIsFree"]!, offset: 0, index: 19)
-        solver.dispatch(enc, geometry?.differentiate ?? free.differentiate, threads: 2 * dofCount, threadgroup: 32)
+        solver.dispatch(enc, pipeline, threads: 2 * solver.model.dofCount, threadgroup: 32)
     }
 
     func capture(_ enc: MTLComputeCommandEncoder, dt: Float) throws {

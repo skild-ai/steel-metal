@@ -11,6 +11,7 @@ final class SteelConstraintSweepTape {
     // A new physics step gets its own copy even in a multi-step recording.
     var positionWarmRejection, terminalWarmRejection: MTLBuffer?
     private var actuation: SteelActuationDifferential?
+    private(set) var mass: SteelConstraintMassDifferential?
     var finalClocks: SteelLinkedFlowDifferential.ClockResponse?
     let includesKineticResponse: Bool
     init(includingKineticResponse: Bool = false) { self.includesKineticResponse = includingKineticResponse }
@@ -44,7 +45,7 @@ final class SteelConstraintSweepTape {
         }
     }
 
-    private static func snapshot(
+    static func snapshot(
         _ source: MTLBuffer, length: Int? = nil, solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder
     ) throws -> MTLBuffer {
         let bytes = length ?? source.length
@@ -74,7 +75,7 @@ final class SteelConstraintSweepTape {
             maxIterations = Int(max(params.iterations, params.velocityIterations))
             self.params = params
             let impulseWords = rows * (params.fuseVelocityLimits != 0 && params.clampsDrivenVelocities != 0 ? 2 : 1)
-            sweepPitch = 1 + impulseWords + rows + (rows + 7) / 8
+            sweepPitch = 1 + impulseWords + rows + (rows + 7) / 8 + Int(params.closureExtraIters) * rows
             // The first region is the regular solve plan (int2 per row).
             // Then one actual iteration count per world and, for each
             // sweep/world, its restart coefficient, impulses, optional motor projections,
@@ -121,7 +122,8 @@ final class SteelConstraintSweepTape {
         /// Incoming receives the extra derivative through a within-step slip event.
         func encodePullback(
             solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, velocity: MTLBuffer,
-            impulse: MTLBuffer, rhs: MTLBuffer, status: MTLBuffer, incoming: MTLBuffer, seeds: Int = 1
+            impulse: MTLBuffer, rhs: MTLBuffer, status: MTLBuffer, incoming: MTLBuffer, seeds: Int = 1,
+            response: MTLBuffer? = nil
         ) throws {
             guard inputs.count == 14, let pipeline = solver.reverseSweepPipeline else {
                 throw SteelConfigurationError.unsupported("constraint sweep capture is incomplete")
@@ -144,6 +146,9 @@ final class SteelConstraintSweepTape {
                     model["artLStart"]!, velocity, impulse, rhs, scratch, status, incoming,
                 ]
             for (i, buffer) in buffers.enumerated() { encoder.setBuffer(buffer, offset: 0, index: i + 1) }
+            var geometry: UInt32 = response == nil ? 0 : 1
+            encoder.setBuffer(response ?? rhs, offset: 0, index: 25)
+            encoder.setBytes(&geometry, length: 4, index: 26)
             if solver.sweepThreadgroupBytes > 0 {
                 encoder.setThreadgroupMemoryLength(solver.sweepThreadgroupBytes, index: 0)
                 solver.dispatch(encoder, pipeline, threads: 32 * worlds * seeds, threadgroup: 32)
@@ -221,6 +226,7 @@ final class SteelConstraintSweepTape {
 
     func captureActuation(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, rows: RowSystem,
                           params: SteelMetalSolver.Params) throws {
+        mass = try SteelConstraintMassDifferential(solver, encoder: encoder)
         actuation = try SteelActuationDifferential(solver, encoder: encoder, rows: rows, params: params)
     }
 
@@ -231,6 +237,19 @@ final class SteelConstraintSweepTape {
         }
         return try actuation.pullback(solver, encoder: encoder, first: first, jacobian: jacobian,
                                       motion: motion, seeds: seeds)
+    }
+
+    func accumulateKickPullback(
+        _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder,
+        motion: MotionInputs, controls: MTLBuffer, seeds: Int = 1
+    ) throws {
+        guard let actuation, let first = passes.first, let mass else {
+            throw SteelConfigurationError.unsupported("missing step dynamics")
+        }
+        try actuation.pullState(
+            solver, encoder: encoder, motion: motion, controls: controls, params: first.params, seeds: seeds)
+        try mass.pull(
+            solver, encoder: encoder, pass: first, response: motion.response, pose: motion.directPose, seeds: seeds)
     }
 
     func append(solver: SteelMetalSolver, params: SteelMetalSolver.Params) throws -> Pass {
@@ -245,7 +264,7 @@ extension SteelConstraintSweepTape {
     /// target cotangents retain the signed-gap and authored-target contributions
     /// for their producers. The force cotangent is complete at fixed q and v.
     struct MotionInputs {
-        let directPose, incoming, force, targets, initialImpulses, status: MTLBuffer
+        let directPose, incoming, force, targets, initialImpulses, status, response: MTLBuffer
     }
 
     func encodeMotionPullback(
@@ -266,6 +285,7 @@ extension SteelConstraintSweepTape {
             return b
         }
         let pose = try buffer(n), incoming = try buffer(n), force = try buffer(n)
+        let response = try buffer(solver.bRowY.length / 4, zero: true)
         let positional = try buffer(n), work = try buffer(n), slip = try buffer(n)
         let impulse = try buffer(capacity, zero: true), rhs = try buffer(capacity)
         let targets = try buffer(4 * capacity, zero: true), status = try buffer(w, zero: true)
@@ -291,14 +311,18 @@ extension SteelConstraintSweepTape {
         for pass in passes.reversed() {
             try pass.encodePullback(
                 solver: solver, encoder: encoder, velocity: work, impulse: impulse, rhs: rhs,
-                status: status, incoming: slip, seeds: seeds)
+                status: status, incoming: slip, seeds: seeds, response: response)
             try pass.encodeTargetPullback(solver: solver, encoder: encoder, rhs: rhs, rowInputs: targets, seeds: seeds)
             bind([slip, incoming], at: 0)
             try run("steel_add_speed_cotangent", n)
             if pass.params.velocityPass != 0 {
                 p = pass.params
                 parameters()
-                bind([pass.inputs[1], pass.inputs[0], pass.inputs[5], pass.inputs[3], rejected, work, impulse], at: 1)
+                bind(
+                    [
+                        pass.inputs[1], pass.inputs[0], pass.inputs[5], pass.inputs[3], rejected, work, impulse,
+                        pass.inputs[12], response,
+                    ], at: 1)
                 try run("steel_linked_warm_rows", capacity)
                 parameters()
                 bind([rejected, positional, force, work], at: 1)
@@ -311,13 +335,18 @@ extension SteelConstraintSweepTape {
         }
         p = first.params
         parameters()
-        bind([first.inputs[1], first.inputs[0], first.inputs[5], first.inputs[3], positionRejected, work, impulse], at: 1)
+        bind(
+            [
+                first.inputs[1], first.inputs[0], first.inputs[5], first.inputs[3], positionRejected, work, impulse,
+                first.inputs[12], response,
+            ], at: 1)
         try run("steel_linked_warm_rows", capacity)
         parameters()
-        bind([first.inputs[0], first.inputs[1], physicalJ, targets, work, incoming, force], at: 1)
+        bind(
+            [first.inputs[0], first.inputs[1], physicalJ, targets, work, incoming, force, first.inputs[5], pose], at: 1)
         try run("steel_contact_input_cotangent", n)
         return MotionInputs(
             directPose: pose, incoming: incoming, force: force, targets: targets, initialImpulses: impulse,
-            status: status)
+            status: status, response: response)
     }
 }
