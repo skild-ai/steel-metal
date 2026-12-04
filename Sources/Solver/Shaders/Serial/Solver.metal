@@ -473,6 +473,112 @@ inline float steel_drag_time(float rate, float dt) {
     return x < 0.01f ? dt * (0.5f + x * (1.0f / 12 - x * x / 720)) : (x / (1 - exp(-x)) - 1) / rate;
 }
 
+// Both the ordinary reconstruction and the kinetic tangent use these frame
+// and spatial momentum recurrences. Poses may reside in private or device
+// scratch depending on the compiled articulation width.
+template <typename V, typename Q, typename F, typename S, typename Poses, typename Nodes>
+inline V steel_centroidal_frames(constant Params& P,
+                                 const device int* topo,
+                                 const device XForm* xp,
+                                 const device XForm* xc,
+                                 const device float4* axes,
+                                 const device float4* com,
+                                 const device float* mass,
+                                 const device S* q,
+                                 int start,
+                                 int end,
+                                 Poses poses,
+                                 Nodes subtree) {
+    V origin(0);
+    for (int j = start; j < end; ++j) {
+        int ancestor = T_JA(j), body = T_JC(j), type = T_JT(j), cs = T_JQS(j);
+        F anchor = ancestor >= 0 ? xmul(poses[ancestor - start], xp[j]) : F(xp[j]);
+        F joint;
+        joint.p = Q(0);
+        joint.q = Q(0, 0, 0, 1);
+        if (type == JOINT_PRISMATIC)
+            joint.p = Q(axes[j].xyz * q[cs], 0);
+        else if (type == JOINT_REVOLUTE)
+            joint.q = Q(axes[j].xyz * sin(q[cs] * 0.5f), cos(q[cs] * 0.5f));
+        else if (type == JOINT_BALL)
+            joint.q = normalize(Q(q[cs], q[cs + 1], q[cs + 2], q[cs + 3]));
+        else if (type == JOINT_FREE) {
+            joint.p = Q(q[cs], q[cs + 1], q[cs + 2], 0);
+            joint.q = normalize(Q(q[cs + 3], q[cs + 4], q[cs + 5], q[cs + 6]));
+        }
+        poses[j - start] = xmul(xmul(anchor, joint), xinv(xc[j]));
+        V center = xpoint(poses[j - start], com[body].xyz);
+        if (j == start)
+            origin = center;
+        subtree[j - start] = Q(mass[body] * (center - origin), mass[body]);
+    }
+    for (int j = end - 1; j > start; --j)
+        subtree[T_JA(j) - start] += subtree[j - start];
+    return origin;
+}
+
+template <typename V, typename F>
+inline void
+steel_centroidal_axis(int type, int k, F anchor, float3 authoredAxis, V origin, thread V& linear, thread V& angular) {
+    linear = V(0);
+    angular = V(0);
+    if (type == JOINT_PRISMATIC)
+        linear = qrot(anchor.q, authoredAxis);
+    else if (type == JOINT_REVOLUTE)
+        angular = qrot(anchor.q, authoredAxis);
+    else {
+        V axis = qrot(anchor.q, V(k % 3 == 0, k % 3 == 1, k % 3 == 2));
+        if (type == JOINT_FREE && k < 3)
+            linear = axis;
+        else
+            angular = axis;
+    }
+    if (type == JOINT_REVOLUTE || type == JOINT_BALL)
+        linear = cross(angular, origin - anchor.p.xyz);
+}
+
+template <typename V, typename Q, typename F, typename S, typename Poses, typename Nodes>
+inline void steel_reconstruct_root(constant Params& P,
+                                   const device int* topo,
+                                   const device XForm* xp,
+                                   const device XForm* xc,
+                                   const device float4* axes,
+                                   const device float4* com,
+                                   const device float* mass,
+                                   device S* q,
+                                   device S* qd,
+                                   int start,
+                                   int end,
+                                   V targetCenter,
+                                   V targetMomentum,
+                                   Poses poses,
+                                   Nodes subtree) {
+    V origin = steel_centroidal_frames<V, Q, F>(P, topo, xp, xc, axes, com, mass, q, start, end, poses, subtree);
+    // Retain the completed aggregate before the Jacobian traversal. Reading
+    // the private array again afterward loses its mass in the optimized M5
+    // release shader; validation instrumentation masks that failure.
+    const Q centerMass = subtree[0];
+    V momentum(0);
+    for (int j = start; j < end; ++j) {
+        int ancestor = T_JA(j), type = T_JT(j), ds = T_JQD(j);
+        F anchor = ancestor >= 0 ? xmul(poses[ancestor - start], xp[j]) : F(xp[j]);
+        Q aggregate = subtree[j - start];
+        for (int d = ds; d < T_JQD(j + 1); ++d) {
+            V linear, angular;
+            steel_centroidal_axis(type, d - ds, anchor, axes[j].xyz, origin, linear, angular);
+            momentum += (aggregate.w * linear + cross(angular, aggregate.xyz)) * qd[d];
+        }
+    }
+    V center = origin + centerMass.xyz / centerMass.w;
+    V dp = qrot(qconj(xp[start].q), targetCenter - center);
+    V dv = qrot(qconj(xp[start].q), (targetMomentum - momentum) / centerMass.w);
+    int cs = T_JQS(start), ds = T_JQD(start);
+    for (int k = 0; k < 3; ++k) {
+        q[cs + k] += dp[k];
+        qd[ds + k] += dv[k];
+    }
+}
+
 #ifndef STEEL_LINKED_FLOW_LIBRARY
 // The solver stores H = LᵀL. Eliminate translation from its 6×6 factor
 // to obtain Newton's effective angular mass, including armature and pivot floors.
@@ -1812,67 +1918,8 @@ inline void steel_centroidal_reconstruct(constant Params& P,
     XForm poses[STEEL_DYNAMICS_JOINTS];
     float4 subtree[STEEL_DYNAMICS_JOINTS];
 #endif
-    float3 origin = 0;
-    for (int j = start; j < end; ++j) {
-        int ancestor = T_JA(j), body = T_JC(j), type = T_JT(j), cs = T_JQS(j);
-        XForm anchor = ancestor >= 0 ? xmul(poses[ancestor - start], xp[j]) : xp[j];
-        XForm joint;
-        joint.p = 0;
-        joint.q = float4(0, 0, 0, 1);
-        if (type == JOINT_PRISMATIC)
-            joint.p = float4(axes[j].xyz * q[cs], 0);
-        else if (type == JOINT_REVOLUTE)
-            joint.q = float4(axes[j].xyz * sin(q[cs] * 0.5f), cos(q[cs] * 0.5f));
-        else if (type == JOINT_BALL)
-            joint.q = normalize(float4(q[cs], q[cs + 1], q[cs + 2], q[cs + 3]));
-        else if (type == JOINT_FREE) {
-            joint.p = float4(q[cs], q[cs + 1], q[cs + 2], 0);
-            joint.q = normalize(float4(q[cs + 3], q[cs + 4], q[cs + 5], q[cs + 6]));
-        }
-        poses[j - start] = xmul(xmul(anchor, joint), xinv(xc[j]));
-        float3 center = xpoint(poses[j - start], com[body].xyz);
-        if (j == start)
-            origin = center;
-        subtree[j - start] = float4(mass[body] * (center - origin), mass[body]);
-    }
-    for (int j = end - 1; j > start; --j)
-        subtree[T_JA(j) - start] += subtree[j - start];
-    // Retain the completed aggregate before the Jacobian traversal. Reading
-    // the private array again afterward loses its mass in the optimized M5
-    // release shader; validation instrumentation masks that failure.
-    const float4 centerMass = subtree[0];
-    float3 momentum = 0;
-    for (int j = start; j < end; ++j) {
-        int ancestor = T_JA(j), type = T_JT(j), ds = T_JQD(j);
-        XForm anchor = ancestor >= 0 ? xmul(poses[ancestor - start], xp[j]) : xp[j];
-        float4 aggregate = subtree[j - start];
-        for (int d = ds; d < T_JQD(j + 1); ++d) {
-            float3 linear = 0, angular = 0;
-            if (type == JOINT_PRISMATIC)
-                linear = qrot(anchor.q, axes[j].xyz);
-            else if (type == JOINT_REVOLUTE)
-                angular = qrot(anchor.q, axes[j].xyz);
-            else {
-                int k = (d - ds) % 3;
-                float3 axis = qrot(anchor.q, float3(k == 0, k == 1, k == 2));
-                if (type == JOINT_FREE && d - ds < 3)
-                    linear = axis;
-                else
-                    angular = axis;
-            }
-            if (type == JOINT_REVOLUTE || type == JOINT_BALL)
-                linear = cross(angular, origin - anchor.p.xyz);
-            momentum += (aggregate.w * linear + cross(angular, aggregate.xyz)) * qd[d];
-        }
-    }
-    float3 center = origin + centerMass.xyz / centerMass.w;
-    float3 dp = qrot(qconj(xp[start].q), targetCenter - center);
-    float3 dv = qrot(qconj(xp[start].q), (targetMomentum - momentum) / centerMass.w);
-    int cs = T_JQS(start), ds = T_JQD(start);
-    for (int k = 0; k < 3; ++k) {
-        q[cs + k] += dp[k];
-        qd[ds + k] += dv[k];
-    }
+    steel_reconstruct_root<float3,float4,XForm>(P, topo, xp, xc, axes, com, mass, q, qd, start, end,
+                                                targetCenter, targetMomentum, poses, subtree);
 }
 #endif
 

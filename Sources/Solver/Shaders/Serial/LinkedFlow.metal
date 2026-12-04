@@ -128,6 +128,8 @@ kernel void steel_adaptive_flow(constant Params& P [[buffer(0)]],
     forceVelocity += vOffset;
 #endif
     uint art = active[2 * index];
+    if (art >= P.articulationCount)
+        return;
 #if STEEL_FLOW_DIFFERENTIAL
     if (T_JT(T_AJS(art)) == JOINT_FREE) {
         worldCom += seed * P.bodyCount;
@@ -135,8 +137,6 @@ kernel void steel_adaptive_flow(constant Params& P [[buffer(0)]],
         centroidalTargets += seed * P.articulationCount * 2;
     }
 #endif
-    if (art >= P.articulationCount)
-        return;
     int js = T_AJS(art), je = T_AJS(art + 1), ds = T_ADS(art), n = T_ADC(art);
     int cs = T_JQS(js), nc = T_JQS(je) - cs;
     bool predicting = FLOW_PREDICT;

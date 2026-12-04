@@ -101,6 +101,7 @@ final class SteelLinkedFlow {
             Int(model.jointQdStart[$0 + 1] - model.jointQdStart[$0])
         }.max()!
         let parameters = [
+            "STEEL_HAS_BODY_DAMPING": gpu.hasBodyDamping ? 1 : 0,
             "STEEL_LINKED_FLOW_LIBRARY": 1, "STEEL_LINKED_DOFS": width,
             "STEEL_BLOCK_DOFS": gpu.rowBlockDofs, "STEEL_MAX_ROWS": gpu.maxRows,
             "STEEL_ABA_MAX_JOINTS": jointCount, "STEEL_ABA_MAX_JOINT_DOF": jointWidth,

@@ -373,12 +373,16 @@ inline void backward_vjp(thread const Config& c,
                                     ? constraintResponse + w * 2 * N * N : nullptr;
     bool executed = solved && solved[0].w != 0;
     if (executed) {
+        // A kinetic response includes final pose reconstruction in public
+        // tangent coordinates. A bilateral response records solved speeds.
+        bool finalPose = solved[0].w == 2;
+        float scale = finalPose ? 1.f : c.dt;
         for (int d = 0; d < N; ++d) {
             float3 bar = 0;
             for (int k = 0; k < N; ++k)
-                bar += c.dt * seeds[base+k] * solved[k*N+d].xyz
+                bar += scale * seeds[base+k] * solved[k*N+d].xyz
                        + seeds[total+base+k] * solved[(N+k)*N+d].xyz;
-            position[d] += bar.x;
+            position[d] = (finalPose ? 0.f : position[d]) + bar.x;
             kick[d] = bar.z;
             out[total + base + d] = bar.y;
         }

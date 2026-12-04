@@ -8,21 +8,24 @@ import Scene
 /// directions share the model and run in parallel. The reusable scratch is
 /// independent of how many consecutive steps are held by a public tape.
 final class SteelLinkedFlowDifferential {
-    private let seedState, seedSchedule, integrate, pack: MTLComputePipelineState
+    private let seedState, seedSchedule, integrate, seedCentroidal, finish, pack: MTLComputePipelineState
     private let scratch: MTLBuffer
-    private let batch: Int
+    private let batch, directions: Int
+    private let offsets: [Int]
 
-    // In a free scalar tree, q1 = q0 + h * positionVelocity and the two entering
-    // velocities are the same force kick. With contact their cotangents must
-    // pass through different solves; a floating base also has centroidal outputs.
-    static func isUnconstrainedScalarTree(_ m: SteelModel) -> Bool {
-        m.jointType.allSatisfy {
-            $0 == SteelJointType.fixed.rawValue || $0 == SteelJointType.revolute.rawValue || $0 == SteelJointType.prismatic.rawValue
+    static func isUnconstrainedTree(_ m: SteelModel) -> Bool {
+        let active = SteelLinkedFlow.eligibility(m)
+        return (0..<m.jointCount).allSatisfy { j in
+            let k = m.jointType[j]
+            return k == SteelJointType.fixed.rawValue || k == SteelJointType.revolute.rawValue
+                || k == SteelJointType.prismatic.rawValue || active[Int(m.jointArticulation[j])]
         } && m.bodyShape.allSatisfy { $0 == .none } && m.contactBodyOfShape.isEmpty
             && m.closureBodyA.isEmpty && m.mimicConstraints.isEmpty
             && m.limitLower.allSatisfy { !$0.isFinite } && m.limitUpper.allSatisfy { !$0.isFinite }
             && m.velocityLimit.allSatisfy { !$0.isFinite } && m.jointFriction.allSatisfy { $0 == 0 }
-            && m.effortLimit.indices.allSatisfy { !m.effortLimit[$0].isFinite || m.targetKe[$0] == 0 && m.targetKd[$0] == 0 }
+            && m.effortLimit.indices.allSatisfy {
+                !m.effortLimit[$0].isFinite || m.targetKe[$0] == 0 && m.targetKd[$0] == 0
+            }
     }
 
     init(solver: SteelMetalSolver, library: MTLLibrary) throws {
@@ -32,19 +35,31 @@ final class SteelLinkedFlowDifferential {
         seedState = try pipeline("kinetic_seed_state")
         seedSchedule = try pipeline("kinetic_seed_schedule")
         pack = try pipeline("kinetic_pack_response")
+        seedCentroidal = try pipeline("kinetic_seed_centroidal")
+        finish = try pipeline("kinetic_finish_state")
         let constants = MTLFunctionConstantValues()
         var predicting = false
         constants.setConstantValue(&predicting, type: .bool, index: 0)
         integrate = try solver.device.makeLabeledPipeline(
             library.makeFunction(name: "steel_adaptive_flow", constantValues: constants),
             variant: "tangent", maxTotalThreadsPerThreadgroup: 32)
-        let total = solver.model.dofCount, arts = solver.model.articulationCount
-        // Eight value/tangent state arrays, proposed intervals and failure flags.
-        let stride = total * 8 * 8 + arts * 12
-        batch = min(total / solver.model.worldCount, max(1, (4 * 1024 * 1024) / (2 * stride)))
-        let bytes = 2 * batch * stride
+        let m = solver.model
+        let v = m.dofCount * 8, q = m.coordCount * 8, arts = m.articulationCount
+        let floating = m.jointType.contains(SteelJointType.free.rawValue)
+        directions = floating ? 3 : 2
+        // Every seed owns the same fields. Only floating trees use the spatial
+        // momentum workspace. Tiling bounds temporary memory across replicas.
+        let sizes = [
+            q, q, v, v, v, v, q, v, v, arts * 8, arts * 4,
+            floating ? m.bodyCount * 32 : 0, floating ? 6 * v : 0, floating ? arts * 64 : 0,
+        ]
+        let perSeed = sizes.reduce(0, +)
+        batch = min(m.dofCount / m.worldCount, max(1, (4 * 1024 * 1024) / (directions * perSeed)))
+        let capacity = batch * directions
+        offsets = sizes.reduce(into: [0]) { $0.append($0.last! + $1 * capacity) }
+        let bytes = offsets.last!
         guard bytes <= solver.device.maxBufferLength,
-              let buffer = solver.device.makeBuffer(length: bytes, options: .storageModePrivate)
+            let buffer = solver.device.makeBuffer(length: bytes, options: .storageModePrivate)
         else { throw SteelMetalRunError.scratchAllocationFailed(name: "linked flow tangent", bytes: bytes) }
         scratch = buffer
     }
@@ -52,55 +67,88 @@ final class SteelLinkedFlowDifferential {
     func makeColumns(for solver: SteelMetalSolver) throws -> MTLBuffer {
         let total = solver.model.dofCount, n = total / solver.model.worldCount
         guard total <= min(Int(UInt32.max), solver.device.maxBufferLength / 16) / 2 / n,
-              let buffer = solver.device.makeBuffer(length: total * n * 32, options: .storageModeShared)
+            let buffer = solver.device.makeBuffer(length: total * n * 32, options: .storageModeShared)
         else { throw SteelConfigurationError.unsupported("linked flow response exceeds Metal buffer capacity") }
         return buffer
     }
 
-    func encode(_ solver: SteelMetalSolver, flow: SteelLinkedFlow, encoder: MTLComputeCommandEncoder,
-                params: SteelMetalSolver.Params, columns: MTLBuffer) {
-        let m = solver.model, total = m.dofCount, n = total / m.worldCount, arts = m.articulationCount
-        let pitch = 2 * batch * total * 8
-        let schedule = 8 * pitch, failed = schedule + 2 * batch * arts * 8
-        func field(_ i: Int, _ slot: Int) { encoder.setBuffer(scratch, offset: i * pitch, index: slot) }
+    func encode(
+        _ solver: SteelMetalSolver, flow: SteelLinkedFlow, encoder: MTLComputeCommandEncoder,
+        params: SteelMetalSolver.Params, columns: MTLBuffer
+    ) {
+        let m = solver.model, n = m.dofCount / m.worldCount, arts = m.articulationCount
+        func field(_ i: Int, _ slot: Int) {
+            encoder.setBuffer(scratch, offset: offsets[i] < scratch.length ? offsets[i] : 0, index: slot)
+        }
+        var p = params, tolerance: Float = 5e-4
+        var topology = SIMD2(UInt32(flow.activeCount), UInt32(m.coordCount))
+        func paramsAt(_ slot: Int) {
+            encoder.setBytes(&p, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: slot)
+        }
+        func model(_ names: [String], at slot: Int) {
+            for (i, key) in names.enumerated() { encoder.setBuffer(solver.bModel[key]!, offset: 0, index: slot + i) }
+        }
         for start in stride(from: 0, to: n, by: batch) {
-            let count = min(n - start, batch), seeds = 2 * count
-            var layout = SIMD4(UInt32(total), UInt32(n), UInt32(start), 0)
+            let count = min(n - start, batch), seeds = directions * count
+            var layout = SIMD4(UInt32(m.coordCount), UInt32(n), UInt32(start), UInt32(directions))
             encoder.setBytes(&layout, length: 16, index: 0)
-            for (i, b) in [solver.bQ, solver.bQd, solver.bVOut].enumerated() { encoder.setBuffer(b, offset: 0, index: i+1) }
-            for i in 0..<6 { field(i, i+4) }
-            solver.dispatch(encoder, seedState, threads: seeds * total)
+            paramsAt(1)
+            model(["topo"], at: 2)
+            for (i, b) in [solver.bQ, solver.bQd, solver.bVOut].enumerated() {
+                encoder.setBuffer(b, offset: 0, index: 3 + i)
+            }
+            for i in 0..<6 { field(i, 6 + i) }
+            field(8, 12)
+            solver.dispatch(encoder, seedState, threads: seeds * m.jointCount)
             var artCount = UInt32(arts)
             encoder.setBytes(&artCount, length: 4, index: 0)
             encoder.setBuffer(flow.suggested, offset: 0, index: 1)
             encoder.setBuffer(flow.failed, offset: 0, index: 2)
-            encoder.setBuffer(scratch, offset: schedule, index: 3)
-            encoder.setBuffer(scratch, offset: failed, index: 4)
+            field(9, 3)
+            field(10, 4)
             solver.dispatch(encoder, seedSchedule, threads: seeds * arts)
-            var p = params, tolerance: Float = 5e-4
-            encoder.setBytes(&p, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
-            for (i, key) in ["topo", "dofParams", "jointXp", "jointXc", "jointAxis", "bodyMass", "bodyInertia", "bodyCom"].enumerated() {
-                encoder.setBuffer(solver.bModel[key]!, offset: 0, index: i+1)
+            if directions == 3 {
+                paramsAt(0)
+                encoder.setBytes(&topology, length: 8, index: 1)
+                model(["topo"], at: 2)
+                encoder.setBuffer(flow.activeArticulations, offset: 0, index: 3)
+                model(["jointXp", "jointXc", "jointAxis", "bodyCom", "bodyMass"], at: 4)
+                field(0, 9)
+                field(11, 10)
+                field(12, 11)
+                encoder.setBuffer(solver.bBodyComWorld, offset: 0, index: 12)
+                encoder.setBuffer(solver.bJointS, offset: 0, index: 13)
+                solver.dispatch(encoder, seedCentroidal, threads: seeds * flow.activeCount)
             }
-            // q0, q-work, incoming, kicked, position, terminal, stage-q, stage-v.
-            for (i, slot) in [(2,9),(1,10),(3,11),(5,12),(6,13),(7,14),(0,18),(4,19),(3,21)] { field(i,slot) }
-            encoder.setBuffer(scratch, offset: failed, index: 15)
-            encoder.setBuffer(scratch, offset: schedule, index: 16)
+            paramsAt(0)
+            model(
+                ["topo", "dofParams", "jointXp", "jointXc", "jointAxis", "bodyMass", "bodyInertia", "bodyCom"], at: 1)
+            for (i, slot) in [
+                (2, 9), (1, 10), (3, 11), (5, 12), (6, 13), (7, 14), (10, 15), (9, 16), (0, 18), (4, 19), (8, 21),
+            ] {
+                field(i, slot)
+            }
             encoder.setBytes(&tolerance, length: 4, index: 17)
             encoder.setBuffer(flow.activeArticulations, offset: 0, index: 20)
             encoder.setBuffer(solver.bRowCount, offset: 0, index: 22)
             encoder.setBuffer(solver.bRowBlockMeta, offset: 0, index: 23)
-            // Only free roots access centroidal state.
-            for i in 24...26 { encoder.setBuffer(scratch, offset: 0, index: i) }
-            var topology = SIMD2(UInt32(flow.activeCount), UInt32(m.coordCount))
+            for i in 0..<3 { field(11 + i, 24 + i) }
             encoder.setBytes(&topology, length: 8, index: 27)
             encoder.setBuffer(solver.bRowType, offset: 0, index: 28)
             solver.dispatch(encoder, integrate, threads: seeds * flow.activeCount, threadgroup: 32)
+            paramsAt(0)
+            encoder.setBytes(&topology, length: 8, index: 1)
+            model(["topo", "jointXp", "jointXc", "jointAxis", "bodyCom", "bodyMass"], at: 2)
+            for (i, slot) in [(0, 8), (1, 9), (4, 10), (5, 11), (13, 12)] { field(i, slot) }
+            encoder.setBuffer(solver.bArtAsleep, offset: 0, index: 13)
+            solver.dispatch(encoder, finish, threads: seeds * arts)
             encoder.setBytes(&layout, length: 16, index: 0)
-            field(4,1)
-            field(5,2)
-            encoder.setBuffer(columns, offset: 0, index: 3)
-            solver.dispatch(encoder, pack, threads: total * count)
+            paramsAt(1)
+            model(["topo"], at: 2)
+            field(1, 3)
+            field(5, 4)
+            encoder.setBuffer(columns, offset: 0, index: 5)
+            solver.dispatch(encoder, pack, threads: count * m.jointCount)
         }
     }
 }

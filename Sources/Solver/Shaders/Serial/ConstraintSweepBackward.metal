@@ -150,8 +150,11 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
     scratch += 2 * rowOffset;
 #endif
     status += seed * P.worldCount;
-    if (status[w] != 0)
+    if (status[w] != 0) {
+        for (int i = int(lane); i < counts[w]; i += SWEEP_LANES)
+            rhsOutput[w * MAX_ROWS + i] = 0;
         return;
+    }
     int m = counts[w], n = P.dofCount / P.worldCount, base = int(w) * MAX_ROWS, dofs = int(w) * n;
     const int capacity = int(P.worldCount) * MAX_ROWS;
     for (int d = int(lane); d < n; d += SWEEP_LANES)

@@ -283,7 +283,7 @@ public final class SteelBackwardTape {
                     || (m.articulationDofCount[a] == 1 && k == SteelJointType.revolute.rawValue)
             }
         }
-        if let flow = solver.linkedFlow, SteelLinkedFlowDifferential.isUnconstrainedScalarTree(solver.model) {
+        if let flow = solver.linkedFlow, SteelLinkedFlowDifferential.isUnconstrainedTree(solver.model) {
             let tangent = try flow.differential(for: solver)
             linkedDrift = try (tangent, tangent.makeColumns(for: solver))
             config.hasConstraintResponse = 1

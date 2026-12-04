@@ -232,15 +232,16 @@ def test_distal_torque_through_floating_branched_tree():
                                        slope, atol=6e-5, rtol=.003)
 
 
+def quaternion_product(a, b):
+    return np.concatenate((
+        a[..., 3:] * b[..., :3] + b[..., 3:] * a[..., :3] + np.cross(a[..., :3], b[..., :3]),
+        a[..., 3:] * b[..., 3:] - np.sum(a[..., :3] * b[..., :3], axis=-1, keepdims=True),
+    ), axis=-1)
+
+
 @pytest.mark.parametrize("speed,sign,angular_drag", [(0., 1., 0.), (4., -1., 0.4), (22., 1., None)])
 def test_asymmetric_free_body_drift_vjp(speed, sign, angular_drag):
     """All state/effort columns of the physical kick, midpoint drift and momentum transport."""
-    def product(a, b):
-        return np.concatenate((
-            a[..., 3:] * b[..., :3] + b[..., 3:] * a[..., :3] + np.cross(a[..., :3], b[..., :3]),
-            a[..., 3:] * b[..., 3:] - np.sum(a[..., :3] * b[..., :3], axis=-1, keepdims=True),
-        ), axis=-1)
-
     options = {} if angular_drag is None else {"angular_damping": angular_drag}
     link = sm.Link(name="rotor", joint="free", mass=1.8, inertia=(.12, .29, .37),
                    com=(.04, -.06, .09),
@@ -264,14 +265,14 @@ def test_asymmetric_free_body_drift_vjp(speed, sign, angular_drag):
                     if group == 0 and axis >= 3:
                         inc = np.zeros(4)
                         inc[axis - 3], inc[3] = np.sin(delta / 2), np.cos(delta / 2)
-                        q[row, 3:] = product(inc, q[row, 3:])
+                        q[row, 3:] = quaternion_product(inc, q[row, 3:])
                     else:
                         (q, v, effort)[group][row, axis] += delta
         sim.set_state(q, v)
         tape = record(sim, joint_torque=effort)
         q1, v1 = state(sim)
         a, b = q1[1::2, 3:].astype("d"), q1[2::2, 3:].astype("d")
-        delta = product(a, b * [-1, -1, -1, 1])
+        delta = quaternion_product(a, b * [-1, -1, -1, 1])
         angle = 2 * np.arctan2(np.linalg.norm(delta[:, :3], axis=1), delta[:, 3])
         rotvec = delta[:, :3] * np.divide(angle, np.linalg.norm(delta[:, :3], axis=1),
                                            out=np.full_like(angle, 2.), where=angle != 0)[:, None]
@@ -386,3 +387,48 @@ def test_linked_kinetic_state_and_effort_vjp(dt, rate):
                     w = 1 + 4*j
                     fd = (output[w:w+4:2, k] - output[w+1:w+4:2, k]) / (2*widths[j])
                     np.testing.assert_allclose(g[key][0], fd, atol=.0015, rtol=.01)
+
+
+@pytest.mark.parametrize("speed", [1., 12.])
+def test_floating_tree_kinetic_centroidal_pullback(speed):
+    model = scene(sm.Link(name="base", joint="free", mass=1.3, com=(.12,-.08,.09), inertia=(.18,.29,.36),
+                          angular_damping=.3, parent_anchor=sm.Pose((.3,-.1,.05), (0,0,.6,.8))),
+                  sm.Link(parent=0, joint="revolute", axis=(0,1,0), parent_anchor=sm.Pose((.3,.1,-.2)),
+                          mass=.8, com=(.19,.06,-.04), inertia=(.07,.12,.16), armature=.012),
+                  gravity=(.3,-2.,-7.))
+    n = 7
+    direction = np.array([.2,-.3,.1,.4,-.5,.2,.6])
+    with serial(model, 6*n+1, dt=.013, iterations=8, preset="default") as sim:
+        q, v = state(sim)
+        q[:] = [.1,.12,-.2, .12,-.52,.24,.81, .62]
+        q[:, 3:7] /= np.linalg.norm(q[0,3:7])
+        v[:] = speed*direction
+        u = np.empty_like(v)
+        u[:] = direction[::-1]
+        widths = [.002, .002*speed, .06]
+        for family, (array, h) in enumerate(zip((q,v,u), widths)):
+            for k in range(n):
+                first = 1+2*(family*n+k)
+                for w, delta in [(first,h),(first+1,-h)]:
+                    if family == 0 and 3 <= k < 6:
+                        inc = np.zeros(4)
+                        inc[k-3], inc[3] = np.sin(delta/2), np.cos(delta/2)
+                        q[w,3:7] = quaternion_product(inc, q[w,3:7])
+                    else:
+                        array[w,k+int(family==0 and k>=6)] += delta
+        sim.set_state(q, v)
+        tape = record(sim, joint_torque=u)
+        pose, vel = state(sim)
+        a, b = pose[1::2,3:7].astype("d"), pose[2::2,3:7].astype("d")
+        delta = quaternion_product(a, b*[-1,-1,-1,1])
+        sine = np.linalg.norm(delta[:,:3],axis=1)
+        ratio = np.divide(2*np.arctan2(sine, delta[:,3]), sine, out=np.full_like(sine,2), where=sine!=0)
+        dq = np.column_stack((pose[1::2,:3]-pose[2::2,:3],delta[:,:3]*ratio[:,None],pose[1::2,7]-pose[2::2,7]))
+        for k in range(n):
+            e = basis(v,k)
+            for qp,vp,measured in [(e,0*e,dq),(0*e,e,vel[1::2]-vel[2::2])]:
+                g = tape.backward(qp,vp)
+                np.testing.assert_allclose(mlx_vjp(tape, qp,vp), np.stack(list(g.values())), rtol=2e-5,atol=2e-5)
+                for f,key in enumerate(("q_tangent","qd","joint_torque")):
+                    fd = measured[f*n:(f+1)*n,k]/(2*widths[f])
+                    np.testing.assert_allclose(g[key][0], fd, rtol=.012,atol=.0015,err_msg=f"out {k} {key}")
