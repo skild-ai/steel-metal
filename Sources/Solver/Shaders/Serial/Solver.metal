@@ -3641,12 +3641,19 @@ inline bool steel_rebound(
     return fires;
 }
 
+#ifndef STEEL_RECORD_SWEEPS
+#define STEEL_RECORD_SWEEPS 0
+#endif
 struct SteelImpactTarget {
     float2 velocity;
     bool hasRebound;
 };
+template <bool Differentiate = false>
 inline bool steel_impact_targets(
-    float gap, float start, float predicted, float e, float dt, float threshold, thread SteelImpactTarget& targets) {
+    float gap, float start, float predicted, float e, float dt, float threshold, thread SteelImpactTarget& targets,
+    thread float3* slopes = nullptr) {
+    // Differentiate gap and the two incoming speeds at fixed material and timestep.
+    // The ordinary response specializes away the derivative arithmetic.
     float phi = gap;
     if (phi < 0 && start >= 0)
         return false;
@@ -3667,30 +3674,60 @@ inline bool steel_impact_targets(
         return false;
     if (!(impactTime >= -dt && impactTime <= dt && start + a * impactTime < 0))
         return false;
+    float3 dGap(1, 0, 0), dStart(0, 1, 0), dA(0, -1 / dt, 1 / dt);
+    float3 dSpeed, dRemaining, dBounce;
+    if (Differentiate) {
+        // Implicit derivative of gap + start*t + a*t²/2 = 0 on the approaching root.
+        float3 dTime = -(dGap + impactTime * dStart + (0.5f * impactTime * impactTime) * dA)
+                       / (start + a * impactTime);
+        dSpeed = -(dStart + impactTime * dA + a * dTime);
+        dRemaining = -dTime;
+    }
     e = speed > threshold ? e : 0;
     if (e == 0 && impactTime < 0)
         return false;
     targets.hasRebound = e > 0;
     float remaining = dt - impactTime;
     float bounce = e * speed;
+    if (Differentiate)
+        dBounce = e * dSpeed;
     if (a < 0 && remaining > -2 * bounce / a) {
         float flight = -2 * bounce / a;
-        if (e >= 1)
+        float3 dFlight;
+        if (Differentiate)
+            dFlight = (-2 * dBounce - flight * dA) / a;
+        if (e >= 1) {
+            if (Differentiate)
+                dRemaining -= floor(remaining / flight) * dFlight;
             remaining = fmod(remaining, flight);
-        else {
+        } else {
             float total = flight / (1 - e);
             if (remaining >= total) {
                 targets.velocity = float2(-phi / dt, 0);
+                if (Differentiate) {
+                    slopes[0] = -dGap / dt;
+                    slopes[1] = 0;
+                }
                 return true;
             }
             float n = max(0.0f, floor(log(1 - remaining / total) / log(e)));
             float scale = pow(e, n);
+            if (Differentiate) {
+                // The integer count of completed flights is constant within this event branch.
+                dRemaining -= ((1 - scale) / (1 - e)) * dFlight;
+                dBounce *= scale;
+            }
             remaining -= total * (1 - scale);
             bounce *= scale;
         }
     }
     float endGap = max(0.0f, bounce * remaining + 0.5f * a * remaining * remaining);
     targets.velocity = float2((endGap - phi) / dt, bounce + a * remaining);
+    if (Differentiate) {
+        float3 dEndGap = remaining * dBounce + targets.velocity.y * dRemaining + (0.5f * remaining * remaining) * dA;
+        slopes[0] = ((endGap > 0 ? dEndGap : float3(0)) - dGap) / dt;
+        slopes[1] = dBounce + remaining * dA + a * dRemaining;
+    }
     return true;
 }
 
@@ -5950,6 +5987,104 @@ kernel void steel_pair_fill(constant Params& P [[buffer(0)]],
 }
 
 
+struct SteelRowTargets {
+    float position, terminal;
+    uint flags;
+    bool arrival;
+};
+
+template <bool Differentiate>
+inline SteelRowTargets steel_row_targets(constant Params& P, int t, float phi, float initial, float incident,
+                                         float target, float restitution, float depenetration, thread float4* slopes) {
+    float rhs = -target;
+#if STEEL_HAS_KINEMATIC_ROTATION
+    float velocityRhs = rhs;
+    if (t == ROW_FRICTION)
+        rhs += phi;
+#else
+    float velocityRhs = t == ROW_FRICTION ? 0.0f : rhs;
+#endif
+    // (signed gap, initial row speed, force-updated row speed, surface/drive target).
+    float4 dp(0, 0, 0, -1), dv(0, 0, 0, -1);
+#if STEEL_HAS_KINEMATIC_ROTATION
+    if (t == ROW_FRICTION) dp.x = 1;
+#else
+    if (t == ROW_FRICTION) dv.w = 0;
+#endif
+    uint contactFlags = 0;
+    bool arrival = false;
+    float rebound = 0;
+    if (t == ROW_CONTACT || t == ROW_JOINT_LIMIT) {
+        if (t == ROW_CONTACT && phi > 0)
+            contactFlags |= CONTACT_HARD_TARGET;
+        if (t == ROW_CONTACT && phi > END_GAP_SLOP)
+            contactFlags |= CONTACT_INVALID_HISTORY;
+        if (phi < 0) {
+            float recovery = P.beta * phi / P.dt;
+            rhs += t == ROW_CONTACT ? max(recovery, -depenetration) : recovery;
+            dp.x = t != ROW_CONTACT || recovery > -depenetration ? P.beta / P.dt : 0;
+        } else {
+            float scale = P.impactTargets == 0 && t == ROW_CONTACT ? P.contactSpecScale : 1.0f;
+            rhs += scale * phi / P.dt;
+            dp.x = scale / P.dt;
+        }
+        if (P.impactTargets == 0 && t == ROW_CONTACT
+            && steel_rebound(phi, initial - target, incident - target, restitution, P.dt,
+                             P.restitutionThreshold, rebound)) {
+            // Newton's rebound replaces the bias in both passes, solved rigidly.
+            rhs = -target - rebound;
+            velocityRhs = rhs;
+            dp = dv = float4(0, restitution, 0, -1 - restitution);
+            contactFlags |= CONTACT_HARD_TARGET | CONTACT_TIMED_TARGET;
+        }
+        float e = t == ROW_CONTACT ? restitution : 0;
+        SteelImpactTarget targets;
+        float3 motion[2];
+        if (P.impactTargets != 0
+            && steel_impact_targets<Differentiate>(phi, initial - target, incident - target, e, P.dt,
+                                    P.restitutionThreshold, targets, motion)) {
+            // Both targets use the same frozen incoming velocity/acceleration.
+            // Keep the terminal result instead of reconstructing it after GS.
+            velocityRhs -= targets.velocity.y;
+            if (Differentiate)
+                dv = float4(-motion[1], -1 + motion[1].y + motion[1].z);
+            contactFlags |= CONTACT_TIMED_TARGET;
+            if (targets.hasRebound
+                || max(fabs(phi + P.dt * targets.velocity.x), fabs(P.dt * (targets.velocity.x - targets.velocity.y)))
+                       > END_GAP_SLOP) {
+                // Ordinary zero-gap support keeps its history and schedule.
+                rhs = -target - targets.velocity.x;
+                if (Differentiate)
+                    dp = float4(-motion[0], -1 + motion[0].y + motion[0].z);
+                contactFlags |= CONTACT_HARD_TARGET | CONTACT_INVALID_HISTORY;
+                arrival = true;
+            }
+        }
+#if STEEL_HAS_MIMICS
+    } else if (t == ROW_MIMIC) {
+        rhs += P.beta * phi / P.dt;
+        dp.x = P.beta / P.dt;
+#endif
+    } else if (t == ROW_BILATERAL) {
+        // Velocity-aware recovery clamp — see SteelOptions.
+        float cap = P.closureMaxRecovery + fabs(incident);
+        float recovery = P.beta * phi / P.dt;
+        rhs += clamp(recovery, -cap, cap);
+        if (fabs(recovery) < cap)
+            dp.x = P.beta / P.dt;
+        else
+            dp.z = sign(recovery) * sign(incident);
+    } else if (t == ROW_PATCH_MOMENT || t == ROW_PATCH_TIPPING) {
+        rhs += P.beta * phi / P.dt;
+        dp.x = P.beta / P.dt;
+    }
+    if (Differentiate) {
+        slopes[0] = dp;
+        slopes[1] = dv;
+    }
+    return {rhs, velocityRhs, contactFlags, arrival};
+}
+
 kernel void steel_response(constant Params& P [[buffer(0)]],
                            device int* rowBlockMeta [[buffer(1)]],
                            const device int* dofArticulation [[buffer(2)]],
@@ -5975,6 +6110,9 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
 #endif
 #if STEEL_DEVICE_DYNAMICS_SCRATCH
                            device float* responseScratch [[buffer(23)]],
+#endif
+#if STEEL_RECORD_SWEEPS
+                           device float4* targetSlopes [[buffer(24)]],
 #endif
                            uint tid [[thread_position_in_grid]]) {
     uint w = tid / MAX_ROWS;
@@ -6128,66 +6266,17 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
         entries[k] = float2(0.0f);
 #endif
 
-    int t = rowType[gi];
-    float phi = rowPhi[gi];
-    float rhs = -rowTargetVel[gi];
-#if STEEL_HAS_KINEMATIC_ROTATION
-    float velocityRhs = rhs;
-    if (t == ROW_FRICTION)
-        rhs += phi;
-#else
-    float velocityRhs = t == ROW_FRICTION ? 0.0f : rhs;
+    float4 slopes[2];
+    SteelRowTargets targets = steel_row_targets<(STEEL_RECORD_SWEEPS != 0)>(
+        P, rowType[gi], rowPhi[gi], initial, incident, rowTargetVel[gi], rowRest[gi], depenetration, slopes);
+#if STEEL_RECORD_SWEEPS
+    targetSlopes[2 * gi] = slopes[0];
+    targetSlopes[2 * gi + 1] = slopes[1];
 #endif
-    uint contactFlags = 0;
-    float rebound = 0;
-    if (t == ROW_CONTACT || t == ROW_JOINT_LIMIT) {
-        if (t == ROW_CONTACT && phi > 0)
-            contactFlags |= CONTACT_HARD_TARGET;
-        if (t == ROW_CONTACT && phi > END_GAP_SLOP)
-            contactFlags |= CONTACT_INVALID_HISTORY;
-        if (phi < 0) {
-            float recovery = P.beta * phi / P.dt;
-            rhs += t == ROW_CONTACT ? max(recovery, -depenetration) : recovery;
-        } else {
-            rhs += (P.impactTargets == 0 && t == ROW_CONTACT ? P.contactSpecScale : 1.0f) * phi / P.dt;
-        }
-        if (P.impactTargets == 0 && t == ROW_CONTACT
-            && steel_rebound(phi, initial - rowTargetVel[gi], incident - rowTargetVel[gi], rowRest[gi], P.dt,
-                             P.restitutionThreshold, rebound)) {
-            // Newton's rebound replaces the bias in both passes, solved rigidly.
-            rhs = -rowTargetVel[gi] - rebound;
-            velocityRhs = rhs;
-            contactFlags |= CONTACT_HARD_TARGET | CONTACT_TIMED_TARGET;
-        }
-        float e = t == ROW_CONTACT ? rowRest[gi] : 0;
-        SteelImpactTarget targets;
-        if (P.impactTargets != 0
-            && steel_impact_targets(phi, initial - rowTargetVel[gi], incident - rowTargetVel[gi], e, P.dt,
-                                    P.restitutionThreshold, targets)) {
-            // Both targets use the same frozen incoming velocity/acceleration.
-            // Keep the terminal result instead of reconstructing it after GS.
-            velocityRhs -= targets.velocity.y;
-            contactFlags |= CONTACT_TIMED_TARGET;
-            if (targets.hasRebound
-                || max(fabs(phi + P.dt * targets.velocity.x), fabs(P.dt * (targets.velocity.x - targets.velocity.y)))
-                       > END_GAP_SLOP) {
-                // Ordinary zero-gap support keeps its history and schedule.
-                rhs = -rowTargetVel[gi] - targets.velocity.x;
-                contactFlags |= CONTACT_HARD_TARGET | CONTACT_INVALID_HISTORY;
-                atomic_store_explicit((device atomic_int*)(rowCount + 2 * P.worldCount + w), 1, memory_order_relaxed);
-            }
-        }
-#if STEEL_HAS_MIMICS
-    } else if (t == ROW_MIMIC) {
-        rhs += P.beta * phi / P.dt;
-#endif
-    } else if (t == ROW_BILATERAL) {
-        // Velocity-aware recovery clamp — see SteelOptions.
-        float cap = P.closureMaxRecovery + fabs(incident);
-        rhs += clamp(P.beta * phi / P.dt, -cap, cap);
-    } else if (t == ROW_PATCH_MOMENT || t == ROW_PATCH_TIPPING) {
-        rhs += P.beta * phi / P.dt;
-    }
+    if (targets.arrival)
+        atomic_store_explicit((device atomic_int*)(rowCount + 2 * P.worldCount + w), 1, memory_order_relaxed);
+    float rhs = targets.position, velocityRhs = targets.terminal;
+    uint contactFlags = targets.flags;
     if (classifySlip) {
 #if STEEL_HAS_KINEMATIC_ROTATION
         incomingSlip.xy -= float2(rowTargetVel[gi - 1], rowTargetVel[gi]);
@@ -6263,6 +6352,9 @@ kernel void steel_velocity_rhs(constant Params& P [[buffer(0)]],
                                const device int* rowType [[buffer(10)]],
                                device float* rowRhsU [[buffer(11)]],
                                const device float* rowContactFlags [[buffer(12)]],
+#if STEEL_RECORD_SWEEPS
+                               device float4* targetSlopes [[buffer(24)]],
+#endif
                                uint tid [[thread_position_in_grid]]) {
     uint w = tid / MAX_ROWS;
     uint i = tid % MAX_ROWS;
@@ -6293,13 +6385,19 @@ kernel void steel_velocity_rhs(constant Params& P [[buffer(0)]],
     // compute_world_contact_velocity_bias).
     if (P.impactTargets == 0 && rowType[gi] == ROW_JOINT_LIMIT) {
         rowRhsU[gi] += phi / P.dt;
+#if STEEL_RECORD_SWEEPS
+        targetSlopes[2 * gi + 1].x += 1 / P.dt;
+#endif
         return;
     }
     float velocity = steel_snapshot_row_velocity(gi, rowBlockMeta, rowJ, vSnap);
     float endGap = phi + P.dt * (velocity - rowTargetVel[gi]);
-    if (endGap > END_GAP_SLOP)
+    if (endGap > END_GAP_SLOP) {
         rowRhsU[gi] += phi / P.dt;
-    else if (phi > END_GAP_SLOP) {
+#if STEEL_RECORD_SWEEPS
+        targetSlopes[2 * gi + 1].x += 1 / P.dt;
+#endif
+    } else if (phi > END_GAP_SLOP) {
         // Drives and other constraints can create an arrival absent from
         // the free-flight predictor. Complete its terminal velocity too.
         atomic_store_explicit((device atomic_int*)(rowCount + 2 * P.worldCount + w), 1, memory_order_relaxed);

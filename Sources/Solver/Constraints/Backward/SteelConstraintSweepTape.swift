@@ -12,7 +12,10 @@ final class SteelConstraintSweepTape {
     struct RowSystem {
         let jacobian, response, diagonal, types, parents, friction, bounds, flags, closure, mass: MTLBuffer
 
-        init(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder) throws {
+        let targetSlopes: MTLBuffer
+
+        init(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, targetSlopes: MTLBuffer) throws {
+            self.targetSlopes = targetSlopes
             func snapshot(_ source: MTLBuffer) throws -> MTLBuffer {
                 try SteelConstraintSweepTape.snapshot(source, solver: solver, encoder: encoder)
             }
@@ -50,6 +53,7 @@ final class SteelConstraintSweepTape {
         let params: SteelMetalSolver.Params
         private(set) var inputs: [MTLBuffer] = []
         let storage: MTLBuffer
+        private(set) var targetSlopes: MTLBuffer?
 
         init(solver: SteelMetalSolver, params: SteelMetalSolver.Params) throws {
             worlds = solver.model.worldCount
@@ -79,6 +83,7 @@ final class SteelConstraintSweepTape {
             solver: SteelMetalSolver, system: RowSystem, encoder: MTLComputeCommandEncoder
         ) throws {
             // The velocity pass can edit torsion metadata. The observation tail is unrelated to the solve.
+            targetSlopes = system.targetSlopes
             let capacity = worlds * rows
             let metaWords =
                 8 * capacity + (solver.compoundPatches == nil ? 0 : SteelMetalSolver.compoundLinkWords(rows: capacity))
@@ -121,6 +126,23 @@ final class SteelConstraintSweepTape {
                 ]
             for (i, buffer) in buffers.enumerated() { encoder.setBuffer(buffer, offset: 0, index: i + 1) }
             solver.dispatch(encoder, pipeline, threads: worlds)
+        }
+
+        /// Accumulate this pass's RHS cotangent on gap, incoming speed, free speed and target.
+        /// A position refinement uses the original position targets. The derivative of its
+        /// additional curvature projection belongs to the kinetic predictor.
+        func encodeTargetPullback(
+            solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, rhs: MTLBuffer, rowInputs: MTLBuffer
+        ) throws {
+            guard let targetSlopes, let pipeline = solver.sweepTargetPullback,
+                rhs.length >= worlds * rows * 4, rowInputs.length >= worlds * rows * 16
+            else { throw SteelConfigurationError.unsupported("incomplete constraint target pullback") }
+            var args = SIMD2(UInt32(rows), UInt32(params.velocityPass != 0 ? 1 : 0))
+            encoder.setBytes(&args, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 0)
+            for (i, value) in [inputs[1], targetSlopes, rhs, rowInputs].enumerated() {
+                encoder.setBuffer(value, offset: 0, index: i + 1)
+            }
+            solver.dispatch(encoder, pipeline, threads: worlds * rows)
         }
 
         /// Access only after the recorded command buffer completes.

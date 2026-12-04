@@ -42,4 +42,6 @@ with sm.Sim(sm.free_box(), worlds=1, preset="newton", contacts="pipeline") as si
     gradients = tape.backward(np.zeros_like(seed), seed)
 ```
 
-Contact feature switches, changing normals, impacts and closure or mimic sensitivities have incomplete derivatives. Inspect `tape.contact_solve_diagnostics` for per-world residuals and damping. [Tape API](../python/steel_metal/backward_tape.py) · [MLX pullback](../python/steel_metal/backward_mlx.py)
+The native and MLX tapes include the analytic midpoint rotation of an isolated free body with asymmetric inertia, including rotated joint frames, COM offset and angular drag. Passive scalar and ball-joint spring, damping and constant dry-friction terms are differentiated on the active branch. For a quaternion, supply the pose seed in the three-dimensional left tangent frame.
+
+The public contact pullback uses a regularized contact model. Weld and mimic force transfer, impact timing, changing contact features and normals, and stateful solver warm starts have incomplete derivatives. In particular, a weld can transmit a nonzero impulse in forward simulation while the public tape returns zero sensitivity across the weld. The linked articulated kinetic integrator also requires a derivative of its adaptive drift. The public tape reports an unsupported model for that path. Inspect `tape.contact_solve_diagnostics` for per-world residuals and damping. [Tape API](../python/steel_metal/backward_tape.py) · [MLX pullback](../python/steel_metal/backward_mlx.py)

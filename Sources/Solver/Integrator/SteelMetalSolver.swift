@@ -109,7 +109,8 @@ public final class SteelMetalSolver {
     var bObservationTime: MTLBuffer?
     private var observationLibrary: (() throws -> MTLLibrary)?
     private var makeSweepLibrary: (() throws -> MTLLibrary)?
-    private var sweepSolvePipeline: MTLComputePipelineState?
+    private var sweepSolvePipeline, sweepResponsePipeline, sweepVelocityRhsPipeline: MTLComputePipelineState?
+    private(set) var sweepTargetPullback: MTLComputePipelineState?
     private(set) var reverseSweepPipeline: MTLComputePipelineState?
     private(set) var constraintSweepTape: SteelConstraintSweepTape?
 
@@ -1508,6 +1509,9 @@ public final class SteelMetalSolver {
                 throw SteelConfigurationError.unsupported("missing constraint sweep recording pipeline")
             }
             reverseSweepPipeline = try SteelShaderResources.backwardPipeline("steel_reverse_sweeps", in: library)
+            sweepResponsePipeline = try SteelShaderResources.backwardPipeline("steel_response", in: library)
+            sweepVelocityRhsPipeline = try SteelShaderResources.backwardPipeline("steel_velocity_rhs", in: library)
+            sweepTargetPullback = try SteelShaderResources.backwardPipeline("steel_reverse_row_targets", in: library)
             sweepSolvePipeline = try device.makeLabeledPipeline(function, variant: "record")
             makeSweepLibrary = nil
         }
@@ -3144,7 +3148,19 @@ public final class SteelMetalSolver {
         enc.setBuffer(bRowRhsU, offset: 0, index: 20)
         enc.setBuffer(M("artRootIsFree"), offset: 0, index: 22)
         if let scratch = bModel["largeResponseScratch"] { enc.setBuffer(scratch, offset: 0, index: 23) }
-        dispatch(enc, response, threads: model.worldCount * maxRows)
+        let targetSlopes: MTLBuffer?
+        if constraintSweepTape != nil {
+            let count = model.worldCount * maxRows
+            let stride = MemoryLayout<SIMD4<Float>>.stride * 2
+            guard count <= device.maxBufferLength / stride, count <= Int(UInt32.max) / 2,
+                let slopes = device.makeBuffer(length: count * stride, options: .storageModePrivate)
+            else { throw SteelConfigurationError.unsupported("constraint target tape exceeds Metal buffer capacity") }
+            targetSlopes = slopes
+            enc.setBuffer(slopes, offset: 0, index: 24)
+        } else {
+            targetSlopes = nil
+        }
+        dispatch(enc, targetSlopes == nil ? response : sweepResponsePipeline!, threads: model.worldCount * maxRows)
         if !model.closureBodyA.isEmpty {
             enc.setComputePipelineState(prepareClosures)
             enc.setBuffer(bRowJ, offset: 0, index: 4)
@@ -3199,12 +3215,12 @@ public final class SteelMetalSolver {
             }
             let pass = try constraintSweepTape?.append(solver: self, params: pp)
             let solveUnits = pass?.storage ?? bSolveUnits
-            if let pass {
+            if let pass, let targetSlopes {
                 let system: SteelConstraintSweepTape.RowSystem
                 if let recordedRows {
                     system = recordedRows
                 } else {
-                    system = try SteelConstraintSweepTape.RowSystem(self, encoder: enc)
+                    system = try SteelConstraintSweepTape.RowSystem(self, encoder: enc, targetSlopes: targetSlopes)
                     recordedRows = system
                 }
                 try pass.captureInputs(solver: self, system: system, encoder: enc)
@@ -3531,7 +3547,8 @@ public final class SteelMetalSolver {
             enc.setBuffer(bRowType, offset: 0, index: 10)
             enc.setBuffer(bRowRhsU, offset: 0, index: 11)
             enc.setBuffer(bRowSolveAux, offset: 0, index: 12)
-            dispatch(enc, velocityRhs, threads: model.worldCount * maxRows)
+            if let targetSlopes { enc.setBuffer(targetSlopes, offset: 0, index: 24) }
+            dispatch(enc, targetSlopes == nil ? velocityRhs : sweepVelocityRhsPipeline!, threads: model.worldCount * maxRows)
 
             linkedFlow?.acceptWarmStart(self, enc, pVel)
             encodeContactTrees(&pVel, rhs: bRowRhsU)

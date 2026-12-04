@@ -113,30 +113,142 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
         }
     }
 
-    func testWeldTransfersForceThroughTheRecordedBlock() throws {
+    // For affine scalar sliders d(gap)/dq is exactly the generated J and mass is
+    // constant. This isolates the complete position/terminal solve, including the
+    // targets and warm impulse shared by the passes, against ordinary simulation.
+    private func checkAffineStep(
+        model: SteelModel, initial: SteelState, options: SteelOptions, step: Float,
+        output: Int, widths: [Float]
+    ) throws -> SteelState {
+        let solver = try SteelMetalSolver(model: model, options: options)
+        let worlds = model.worldCount, n = model.dofCount / worlds
+        XCTAssertEqual(worlds, 1 + 6 * n)
+        var state = initial
+        for j in 0..<(3 * n) {
+            for side in 0..<2 {
+                let w = 1 + 2 * j + side, i = w * n + j % n
+                let delta = (side == 0 ? 1 : -1) * widths[j / n]
+                switch j / n {
+                case 0: state.q[i] += delta
+                case 1: state.qd[i] += delta
+                default: state.appliedTau[i] += delta
+                }
+            }
+        }
+        var ordinary = state
+        solver.upload(state, resetSolverHistory: true)
+        try solver.run(steps: 1, dt: step)
+        solver.download(into: &ordinary)
+        solver.upload(state, resetSolverHistory: true)
+        let tape = try solver.recordConstraintSweeps { try solver.run(steps: 1, dt: step) }
+        solver.download(into: &state)
+        XCTAssertEqual(state.q, ordinary.q)
+        XCTAssertEqual(state.qd, ordinary.qd)
+        let pass = try XCTUnwrap(tape.passes.first)
+        XCTAssertEqual(pass.params.velocityPass, 0)
+        XCTAssertGreaterThan(solver.bRowCount.contents().load(as: Int32.self), 0)
+        let count = Int(solver.bRowCount.contents().load(as: Int32.self))
+        let stride = solver.rowStride, capacity = worlds * pass.rows
+        let meta = solver.bRowBlockMeta.contents().assumingMemoryBound(to: Int32.self)
+        let jacobian = solver.bRowJ.contents().assumingMemoryBound(to: Float.self)
+        func zero(_ words: Int) throws -> MTLBuffer {
+            let b = try XCTUnwrap(solver.device.makeBuffer(length: words * 4, options: .storageModeShared))
+            memset(b.contents(), 0, b.length)
+            return b
+        }
+        for position in [true, false] {
+            let velocity = try zero(worlds * n), impulses = try zero(capacity), rhs = try zero(capacity)
+            let inputs = try zero(4 * capacity), status = try zero(worlds)
+            let v = velocity.contents().assumingMemoryBound(to: Float.self)
+            if !position { v[output] = 1 }
+            var incoming: [MTLBuffer] = []
+            for phase in tape.passes.reversed() {
+                // q1 uses the position velocity, before the terminal relaxation.
+                if position && phase.params.velocityPass == 0 { v[output] += step }
+                let start = try zero(worlds * n)
+                incoming.append(start)
+                let command = try XCTUnwrap(solver.queue.makeCommandBuffer())
+                let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
+                try phase.encodePullback(
+                    solver: solver, encoder: encoder, velocity: velocity, impulse: impulses, rhs: rhs,
+                    status: status, incoming: start)
+                try phase.encodeTargetPullback(solver: solver, encoder: encoder, rhs: rhs, rowInputs: inputs)
+                encoder.endEncoding()
+                command.commit()
+                command.waitUntilCompleted()
+                XCTAssertNil(command.error)
+                XCTAssertEqual(status.contents().load(as: Int32.self), 0)
+            }
+            let rowBar = inputs.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+            for d in 0..<n {
+                var q: Float = position && d == output ? 1 : 0
+                var vin = incoming.reduce(Float.zero) { $0 + $1.contents().assumingMemoryBound(to: Float.self)[d] }
+                var forceVelocity = v[d]
+                for row in 0..<count {
+                    for slot in 0..<2 {
+                        let start = Int(meta[8 * row + 2 * slot]), width = Int(meta[8 * row + 2 * slot + 1])
+                        guard start <= d, d - start < width else { continue }
+                        let J = jacobian[stride * row + slot * (stride / 2) + d - start]
+                        q += J * rowBar[row].x
+                        vin += J * rowBar[row].y
+                        forceVelocity += J * rowBar[row].z
+                    }
+                }
+                let art = Int(model.jointArticulation[Int(model.dofJoint[d])])
+                let l = solver.bL.contents().assumingMemoryBound(to: Float.self)[Int(solver.artLStartHost[art])]
+                let derivatives = [q, vin + forceVelocity, step * forceVelocity / (l * l)]
+                let actual = position ? ordinary.q : ordinary.qd
+                for channel in 0..<3 {
+                    let world = 1 + 2 * (channel * n + d)
+                    let fd = (actual[world * n + output] - actual[(world + 1) * n + output]) / (2 * widths[channel])
+                    XCTAssertEqual(derivatives[channel], fd, accuracy: max(3e-4, abs(fd) * 0.003),
+                                   "position=\(position) channel=\(channel) coordinate=\(d)")
+                }
+            }
+        }
+        return ordinary
+    }
+
+    func testWeldTransfersPoseVelocityAndForceThroughBothPasses() throws {
         let body = SteelBody(mass: 1, inertia: F3(repeating: 1), shape: .none)
-        let joint = SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(1, 0, 0))
+        let joint = SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(1, 0, 0), armature: 0)
         let moving = SteelArticulation(bodies: [body], joints: [joint])
         let weld = SteelLoopClosure(bodyA: 0, bodyB: 1, rA: .zero, rB: .zero, lockRotation: true)
-        var model = SteelModel(articulations: [moving, moving], worlds: 3, gravity: .zero, closures: [weld])
+        var model = SteelModel(articulations: [moving, moving], worlds: 13, gravity: .zero, closures: [weld])
         model.groundEnabled = false
         var options = SteelOptions.newtonSteel
         options.iterations = 8
-        options.velocityIterations = 0
         options.nesterovMomentum = true
-        let solver = try SteelMetalSolver(model: model, options: options)
-        var state = SteelState(model: model)
-        let dt: Float = 0.01, epsilon: Float = 0.01
-        state.appliedTau[2] = epsilon
-        state.appliedTau[4] = -epsilon
-        solver.upload(state)
-        let tape = try solver.recordConstraintSweeps { try solver.run(steps: 1, dt: dt) }
-        solver.download(into: &state)
-        let pass = try XCTUnwrap(tape.passes.first)
-        let gradient = try velocityPullback(pass, solver: solver, output: 1)
-        let fd = (state.qd[3] - state.qd[5]) / (2 * epsilon)
-        XCTAssertGreaterThan(fd, 0.004)
-        XCTAssertEqual(gradient[0] * dt, fd, accuracy: 2e-6)
+        for terminal in [0, 8] {
+            options.velocityIterations = terminal
+            let result = try checkAffineStep(model: model, initial: SteelState(model: model), options: options,
+                                             step: 0.01, output: 1, widths: [0.0002, 0.002, 0.1])
+            // Input velocity of the first slider couples to the second in either solve configuration.
+            let fd = (result.qd[2 * 5 + 1] - result.qd[2 * 6 + 1]) / 0.004
+            XCTAssertGreaterThan(fd, 0.45)
+        }
+    }
+
+    func testImpactArrivalSeparatesDisplacementFromTerminalVelocity() throws {
+        let body = SteelBody(mass: 1, inertia: F3(repeating: 1), shape: .sphere(radius: 0.05),
+                             friction: 0, restitution: 0.65)
+        let joint = SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(0, 0, 1), armature: 0)
+        let moving = SteelArticulation(bodies: [body], joints: [joint])
+        var model = SteelModel(articulations: [moving], worlds: 7, gravity: F3(0, 0, -10))
+        model.groundRestitution = 0.65
+        var options = SteelOptions()
+        options.iterations = 8
+        options.velocityIterations = 8
+        options.nesterovMomentum = true
+        var initial = SteelState(model: model)
+        for i in initial.q.indices {
+            initial.q[i] = 0.053
+            initial.qd[i] = -1.7
+        }
+        let result = try checkAffineStep(model: model, initial: initial, options: options, step: 0.005,
+                                         output: 0, widths: [0.0001, 0.003, 0.2])
+        XCTAssertGreaterThan(result.qd[0], 0.9)
+        XCTAssertGreaterThan(result.q[0], 0.05)
     }
 
     func testSlidingFrictionTransfersANormalForceToTangentialSpeed() throws {

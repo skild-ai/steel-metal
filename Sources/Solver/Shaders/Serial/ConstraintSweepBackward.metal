@@ -330,3 +330,14 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
     sweep_factor_covector(false, dofs, n, v, articulation, width, Lstart, L);
     sweep_factor_covector(false, dofs, n, startBar, articulation, width, Lstart, L);
 }
+
+kernel void steel_reverse_row_targets(constant uint2& layout [[buffer(0)]],
+                                      device const int* counts [[buffer(1)]],
+                                      device const float4* slopes [[buffer(2)]],
+                                      device const float* rhs [[buffer(3)]],
+                                      device float4* inputBar [[buffer(4)]],
+                                      uint row [[thread_position_in_grid]]) {
+    uint world = row / layout.x;
+    if (row % layout.x < uint(counts[world]))
+        inputBar[row] += rhs[row] * slopes[2 * row + layout.y];
+}
