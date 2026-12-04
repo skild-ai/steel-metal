@@ -411,3 +411,51 @@ def test_anisotropic_box_against_signed_motion_and_torque(height):
         measured = signed(state(sim)[1] @ seed[0], .002)
         np.testing.assert_allclose([grad[name][0] @ direction for name in ("qd", "joint_torque")],
                                    measured, atol=8e-5, rtol=.015)
+
+
+@pytest.mark.parametrize("preset", ["default", "newton"])
+@pytest.mark.parametrize("speed", [0., -.5, .5])
+def test_passive_damping_and_dry_friction_vjp(speed, preset):
+    # Moving the parent accelerates the child, including while the relative
+    # coordinate sticks. Test the coupled response on both friction branches.
+    model = scene(sm.Link(joint="prismatic", mass=1., axis=(1., 0., 0.)),
+                  sm.Link(parent=0, joint="prismatic", mass=.5, axis=(1., 0., 0.),
+                          passive_damping=8., joint_friction=.8))
+    width = .0002
+    with serial(model, 9, dt=.02, contacts="auto", preset=preset) as sim:
+        q, v = state(sim)
+        v[:, 1] = speed
+        force = np.zeros_like(v)
+        for d in range(2):
+            v[1 + 2 * d, d] += width
+            v[2 + 2 * d, d] -= width
+            force[5 + 2 * d, d] += width
+            force[6 + 2 * d, d] -= width
+        sim.set_state(q, v)
+        tape = record(sim, joint_torque=force)
+        velocity = state(sim)[1]
+        for d in range(2):
+            seed = basis(v, d)
+            grad = tape.backward(0 * seed, seed)
+            fd = signed(velocity[:, d], width)
+            np.testing.assert_allclose(grad["qd"][0], fd[:2], atol=.0005, rtol=.01)
+            np.testing.assert_allclose(grad["joint_torque"][0], fd[2:], atol=.0004, rtol=.02)
+
+
+@pytest.mark.parametrize("initial_rate", [0., .7])
+def test_damped_hinge_target_vjp(initial_rate):
+    hinge = sm.Link(joint="revolute", axis=(0., 0., 1.), mass=1., inertia=(.2,) * 3,
+                    stiffness=10., damping=1., effort_limit=3.,
+                    passive_damping=.8, joint_friction=.2)
+    with serial(scene(hinge), 3, dt=.01, contacts="auto") as sim:
+        q, v = state(sim)
+        v[:] = initial_rate
+        sim.set_state(q, v)
+        width = .0005
+        target = np.array([[0.], [width], [-width]], dtype=np.float32)
+        tape = record(sim, target_pos=target)
+        velocity = state(sim)[1]
+        seed = basis(v, 0)
+        grad = tape.backward(0 * seed, seed)
+        np.testing.assert_allclose(grad["target_pos"][0], signed(velocity[:, 0], width),
+                                   atol=.0002, rtol=.01)

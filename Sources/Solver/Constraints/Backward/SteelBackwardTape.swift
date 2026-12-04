@@ -260,12 +260,21 @@ public final class SteelBackwardTape {
         guard solver.options.integrator == .semiImplicitEuler || constantScalarMass,
             tree.allSatisfy({ ($0.z != 3 || $0.x < 0) }),
             !solver.hasPrescribedMotion, m.authoredLinearDamping == 0, m.authoredAngularDamping == 0,
-            m.jointFriction.allSatisfy({ $0 <= 0 }), m.jointFrictionLoadCoefficient.allSatisfy({ $0 == 0 }),
-            m.passiveStiffness.allSatisfy({ $0 == 0 }), m.passiveDamping.allSatisfy({ $0 == 0 }),
             w <= Int(UInt32.max) / 2 / n / n
         else {
             throw SteelConfigurationError.unsupported(
                 "free-motion VJP requires a Newton rigid joint tree with scalar joints and optional moving root")
+        }
+        if m.passiveStiffness.contains(where: { $0 != 0 }) {
+            throw SteelConfigurationError.unsupported("free-motion VJP does not support passive joint springs")
+        }
+        if m.jointFrictionLoadCoefficient.contains(where: { $0 != 0 }) {
+            throw SteelConfigurationError.unsupported("free-motion VJP does not support load-dependent joint friction")
+        }
+        if m.jointFriction.indices.contains(where: { d in
+            m.jointFriction[d] > 0 && m.jointType[Int(m.dofJoint[d])] == SteelJointType.ball.rawValue
+        }) {
+            throw SteelConfigurationError.unsupported("free-motion VJP does not support ball-joint dry friction")
         }
         let compile = MTLCompileOptions()
         compile.preprocessorMacros = ["BACKWARD_DOFS": NSNumber(value: n), "BACKWARD_JOINTS": NSNumber(value: tree.count)]
@@ -572,6 +581,7 @@ public final class SteelBackwardTape {
             enc.setBuffer(b, offset: 0, index: 13 + i)
         }
         if let geo = geometry { enc.setBuffer(geo.loads, offset: 0, index: 16) }
+        enc.setBuffer(m["dofParams"]!, offset: 0, index: 17)
         solver.dispatch(enc, geometry?.differentiate ?? free.differentiate, threads: 2 * dofCount, threadgroup: 32)
     }
 

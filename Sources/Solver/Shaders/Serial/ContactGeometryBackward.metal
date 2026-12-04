@@ -36,11 +36,17 @@ kernel void contact_realized_drives(constant Config& c [[buffer(0)]],
         for (int j = 0; j < counts[w]; ++j) {
             uint r = w * c.maxRows + j;
             int kind = types[r];
-            if ((kind != 3 && kind != 4 && kind != 8) || joint_row(jac, meta, r, d, w * N, stride) == 0)
+            if ((kind != 3 && kind != 4 && kind != 8 && kind != 10) || joint_row(jac, meta, r, d, w * N, stride) == 0)
                 continue;
             if (kind == 8)
                 motor = int(r);
-            else if (lambda[r] > 1e-8f) {
+            else if (kind == 10) {
+                // An interior dry-friction impulse constrains the rate to zero.
+                // At the bound the impulse is locally constant. Preserve any
+                // position-limit slope already recorded on this coordinate.
+                if (abs(lambda[r]) < c.dt * params[9 * size + i])
+                    stopMode = 1;
+            } else if (lambda[r] > 1e-8f) {
                 jointVelocitySlope = kind == 4 ? 0.f : -(phi[r] < 0 ? settings.beta : 1.f) / c.dt;
                 stopMode = 1;
             }

@@ -334,6 +334,7 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
 #if CONTACT_GEOMETRY
                                       device const float4* applied [[buffer(16)]],
 #endif
+                                      device const float* dofParams [[buffer(17)]],
                                       uint id [[thread_position_in_grid]]) {
     const uint w = id / (2 * N), col = id % (2 * N);
     if (w >= c.worlds)
@@ -442,6 +443,10 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
             b[t.parent].moment = b[t.parent].moment + s.moment + mcross(s.separation, s.force);
         }
     }
+    // The recorded factor already contains dt*C. The passive torque on the
+    // right-hand side is -C*v, whose inverse-dynamics derivative is +C.
+    if (dv >= 0)
+        result[dv] += dofParams[8 * p.totalDofs + w * N + dv];
 }
 
 // Negative coordinates encode a free root's body and axis. Its angular
