@@ -471,7 +471,8 @@ kernel void bp_plane_schedule(device const uint4* schedule [[buffer(0)]],
             total = next;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (keep) pairs[offsets[group] + prefix] = candidate.zw;
+        uint slot = offsets[group] + prefix;
+        if (keep && slot < P.maxPairs) pairs[slot] = candidate.zw;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (tid == 0) bpWritePairCount(total, P, counters, dispatchArgs);

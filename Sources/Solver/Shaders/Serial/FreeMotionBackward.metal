@@ -201,10 +201,9 @@ inline void factor_group(thread const Config& c,
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int i = N - 1; i >= 0; --i) {
+        float diagonal = simd_broadcast(lane == 0 ? sqrt(max(H[i * N + i], 1e-12f)) : 0.0f, 0);
         if (lane == 0)
-            result[i * N + i] = sqrt(max(H[i * N + i], 1e-12f));
-        threadgroup_barrier(mem_flags::mem_device);
-        float diagonal = result[i * N + i];
+            result[i * N + i] = diagonal;
         for (int j = int(lane); j < i; j += 32) {
             float x = H[i * N + j] / diagonal;
             H[i * N + j] = x;

@@ -106,6 +106,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     private let meshSDFBuffers: [MTLBuffer]
     // Broad phase.
     private var fixedPairHeader: MTLBuffer?
+    // bp_plane_schedule compacts 128 candidates per tile in a single threadgroup.
+    // Limit it to 32 tiles before falling back to the spatial grid.
+    private static let maxPlaneSchedulePairs = 4096
     private var planeSchedule: (pairs: MTLBuffer, count: Int)?
     /// Number of topology-allowed pairs sent to the narrow phase when the
     /// configured replica layout fits the requested precomputed schedule.
@@ -504,7 +507,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     /// Within each plane pair the compound BVH visits leaves left to right.
     /// Preserve both orders because they determine the serial constraint order.
     private func orderedPlaneCandidates(_ pairs: [SIMD2<UInt32>]) -> [SIMD4<UInt32>]? {
-        guard !pairs.isEmpty, pairs.count <= 4096 else { return nil }
+        guard !pairs.isEmpty else { return nil }
         let hashed = UnsafeBufferPointer(start: hashedIdx.contents().assumingMemoryBound(to: UInt32.self), count: numHashed)
         let globals = UnsafeBufferPointer(start: globalIdx.contents().assumingMemoryBound(to: UInt32.self), count: numGlobals)
         let producers = Array(hashed) + Array(globals)
@@ -550,6 +553,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         }
         // Large per-world shape sets use the spatial broad phase.
         guard locals.allSatisfy({ $0.count + shared.count <= 64 }) else { return nil }
+        let pairLimit = planesOnly ? min(pairCapacity, Self.maxPlaneSchedulePairs) : pairCapacity
         var schedule: [SIMD2<UInt32>] = []
         for local in locals {
             let start = schedule.count
@@ -564,7 +568,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
                             return nil
                         }
                         // Dense worlds benefit from spatial culling as bodies move.
-                        guard schedule.count < pairCapacity,
+                        guard schedule.count < pairLimit,
                             !limitDensity || schedule.count - start < 4 * all.count
                         else { return nil }
                         schedule.append(SIMD2(UInt32(min(a, b)), UInt32(max(a, b))))
