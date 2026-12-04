@@ -295,9 +295,15 @@ public final class SteelBackwardTape {
             linkedDrift = try (tangent, tangent.makeColumns(for: solver))
             config.hasConstraintResponse = 1
         }
-        if solver.linkedFlow != nil && linkedDrift == nil && solver.articulatedContactResponse == .immediate
+        let scalarIntegration = m.jointType.allSatisfy {
+            $0 == SteelJointType.fixed.rawValue || $0 == SteelJointType.prismatic.rawValue
+                || $0 == SteelJointType.revolute.rawValue
+        }
+        let scalarSolve = solver.options.integrator != .semiImplicitEuler && !supportedDrift && scalarIntegration
+        if (solver.linkedFlow != nil || scalarSolve) && linkedDrift == nil
+            && solver.articulatedContactResponse == .immediate
             && m.bodyShape.allSatisfy({ $0 == .none }) && m.contactBodyOfShape.isEmpty
-            && m.closureBodyA.isEmpty && m.mimicConstraints.isEmpty && !solver.options.sleepEnabled
+            && (m.closureBodyA.isEmpty || !solver.options.contactWarmStart) && !solver.options.sleepEnabled
         {
             executedResponse = try SteelExecutedStepResponse(solver)
         }
@@ -695,11 +701,14 @@ public final class SteelBackwardTape {
         }
     }
 
-    func collectLoad(_ enc: MTLComputeCommandEncoder, positionVelocity: MTLBuffer) throws {
+    func finishConstraintCapture(_ enc: MTLComputeCommandEncoder) throws {
         if let affineConstraints, let executedSweeps {
             try affineConstraints.capture(solver, encoder: enc, sweeps: executedSweeps)
             self.executedSweeps = nil
         }
+    }
+
+    func collectLoad(_ enc: MTLComputeCommandEncoder, positionVelocity: MTLBuffer) {
         // The solver may integrate pose from a distinct pre-impact velocity.
         // Record its normalized quaternion increment after active rows are finalized.
         defer {
@@ -1243,6 +1252,15 @@ public final class SteelBackwardTape {
         into enc: MTLComputeCommandEncoder, stateSeeds: MTLBuffer,
         normalImpulseSeeds: MTLBuffer, gradients: MTLBuffer
     ) throws {
+        try encodeBackward(
+            into: enc, stateSeeds: stateSeeds, normalImpulseSeeds: normalImpulseSeeds,
+            gradients: gradients, command: nil)
+    }
+
+    package func encodeBackward(
+        into enc: MTLComputeCommandEncoder, stateSeeds: MTLBuffer, normalImpulseSeeds: MTLBuffer,
+        gradients: MTLBuffer, command: MTLCommandBuffer?
+    ) throws {
         guard recorded, stateSeeds.length >= 8 * dofCount, gradients.length >= 20 * dofCount,
             normalImpulseSeeds.length >= 4 * siteCount,
             [stateSeeds, normalImpulseSeeds, gradients].allSatisfy({ $0.device.registryID == solver.device.registryID }
@@ -1255,7 +1273,8 @@ public final class SteelBackwardTape {
         var geometrySeeds = stateSeeds
         if let executedResponse, let executedSweeps {
             if siteCount == 0 {
-                try executedResponse.encode(solver, executedSweeps, encoder: enc, inputs: stateSeeds, output: gradients)
+                try executedResponse.encode(
+                    solver, executedSweeps, encoder: enc, inputs: stateSeeds, output: gradients, command: command)
                 return
             }
             guard let zero = solver.device.makeBuffer(length: 8 * dofCount, options: .storageModeShared)
@@ -1275,7 +1294,8 @@ public final class SteelBackwardTape {
             Int(config.worlds))
         if let executedResponse, let executedSweeps {
             try executedResponse.encode(
-                solver, executedSweeps, encoder: enc, inputs: stateSeeds, output: gradients, add: true)
+                solver, executedSweeps, encoder: enc, inputs: stateSeeds, output: gradients, add: true, command: command
+            )
         }
     }
 }

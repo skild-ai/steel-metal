@@ -8,6 +8,29 @@ import XCTest
 @testable import Solver
 
 final class SteelConstraintSweepTapeTests: XCTestCase {
+    func testSweepWorkspaceWaitsForItsOwningCommand() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let firstQueue = try XCTUnwrap(device.makeCommandQueue()),
+            secondQueue = try XCTUnwrap(device.makeCommandQueue())
+        let first = try XCTUnwrap(firstQueue.makeCommandBuffer()),
+            second = try XCTUnwrap(secondQueue.makeCommandBuffer())
+        let pool = SteelSweepWorkspacePool()
+        let a = try pool.acquire(until: first).buffer(device, bytes: 64)
+        let b = try pool.acquire(until: second).buffer(device, bytes: 64)
+        XCTAssertFalse(a === b)
+        let released = expectation(description: "first workspace returned")
+        first.addCompletedHandler { _ in released.fulfill() }
+        first.commit()
+        wait(for: [released], timeout: 10)
+        let third = try XCTUnwrap(firstQueue.makeCommandBuffer())
+        let c = try pool.acquire(until: third).buffer(device, bytes: 64)
+        XCTAssertTrue(a === c)
+        second.commit()
+        third.commit()
+        second.waitUntilCompleted()
+        third.waitUntilCompleted()
+    }
+
     func testCurvatureTargetIncludesPoseAndEnteringVelocity() throws {
         let bodies = [SteelBody(mass: 1, inertia: F3(repeating: 0.1)),
                       SteelBody(mass: 0.6, inertia: F3(repeating: 0.05), com: F3(0.3, 0, 0))]

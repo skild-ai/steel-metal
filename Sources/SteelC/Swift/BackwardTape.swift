@@ -226,7 +226,7 @@ public func steelBackwardApply(
         }
         do {
             try p.tape.encodeBackward(
-                into: enc, stateSeeds: p.seeds, normalImpulseSeeds: p.impulseSeeds, gradients: p.result)
+                into: enc, stateSeeds: p.seeds, normalImpulseSeeds: p.impulseSeeds, gradients: p.result, command: cb)
         } catch {
             enc.endEncoding()
             throw error

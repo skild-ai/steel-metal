@@ -771,6 +771,25 @@ kernel void steel_curvature_input_cotangent(constant Params& P [[buffer(0)]],con
     speed[id]+=bar.y;
 }
 
+// The ordinary scalar integrator advances q by dt times position speed
+// and publishes terminal speed. A position-only solve supplies both.
+kernel void steel_scalar_clock_pull(constant Params& P [[buffer(0)]],
+                                    constant uint& separate [[buffer(1)]],
+                                    const device float* q [[buffer(2)]],
+                                    const device float* v [[buffer(3)]],
+                                    device float* pose [[buffer(4)]],
+                                    device float* incoming [[buffer(5)]],
+                                    device float* force [[buffer(6)]],
+                                    device float* positional [[buffer(7)]],
+                                    device float* terminal [[buffer(8)]],
+                                    uint i [[thread_position_in_grid]]) {
+    pose[i] = q[i];
+    incoming[i] = force[i] = 0;
+    float position = P.dt * q[i];
+    positional[i] = separate ? position : 0;
+    terminal[i] = v[i] + (separate ? 0 : position);
+}
+
 kernel void steel_split_clock_pull(constant Params& P [[buffer(0)]],
                                    constant uint& width [[buffer(1)]],
                                    const device int* owners [[buffer(2)]],

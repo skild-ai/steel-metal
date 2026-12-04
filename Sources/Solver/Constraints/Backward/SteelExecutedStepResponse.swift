@@ -31,12 +31,14 @@ final class SteelExecutedStepResponse {
 
     func encode(
         _ solver: SteelMetalSolver, _ tape: SteelConstraintSweepTape, encoder: MTLComputeCommandEncoder,
-        inputs: MTLBuffer, output: MTLBuffer, first: Int? = nil, seeds: Int = 1, add: Bool = false
+        inputs: MTLBuffer, output: MTLBuffer, first: Int? = nil, seeds: Int = 1, add: Bool = false,
+        command: MTLCommandBuffer? = nil
     ) throws {
         let total = solver.model.dofCount, worlds = solver.model.worldCount
         let motion = try tape.encodeMotionPullback(
             solver, encoder: encoder, poseSeed: inputs, speedSeed: inputs,
-            seeds: seeds, speedSeedOffset: 4 * total * seeds)
+            seeds: seeds, speedSeedOffset: 4 * total * seeds,
+            workspace: command.map { solver.sweepWorkspace.acquire(until: $0) })
         let controls = try tape.encodeActuationPullback(solver, encoder: encoder, motion: motion, seeds: seeds)
         try tape.accumulateKickPullback(solver, encoder: encoder, motion: motion, controls: controls, seeds: seeds)
         var spec = SIMD4(Int32(worlds), Int32(total / worlds), Int32(first ?? -1), Int32(add ? 1 : 0))
@@ -75,7 +77,9 @@ final class SteelExecutedStepResponse {
                 encoder.setBytes(&layout, length: 16, index: 0)
                 encoder.setBuffer(inputs, offset: 0, index: 1)
                 solver.dispatch(encoder, seed, threads: count * total)
-                try encode(solver, tape, encoder: encoder, inputs: inputs, output: result, first: first, seeds: count)
+                try encode(
+                    solver, tape, encoder: encoder, inputs: inputs, output: result, first: first, seeds: count,
+                    command: command)
             } catch {
                 encoder.endEncoding()
                 throw error

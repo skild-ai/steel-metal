@@ -576,3 +576,37 @@ def test_executed_linked_joint_stop(steps, effort_limit):
             values = endpoint @ seed[0]
             expected = (values[1::2] - values[2::2]).reshape(5, 2) / (2*np.array(widths)[:,None])
             np.testing.assert_allclose(native[:, 0], expected, rtol=.007, atol=.00007)
+
+@pytest.mark.parametrize("constraint", ["ball", "revolute", "fixed", "mimic"])
+def test_linked_constraint_pose_and_rate_against_hard_steps(constraint):
+    model = scene(sm.Link(joint="revolute", axis=(0, 1, 0), inertia=(.08, .11, .06),
+                          com=(.08, .02, 0), armature=.03),
+                  sm.Link(parent=0, joint="revolute", axis=(0, 0, 1), mass=.8,
+                          parent_anchor=sm.Pose((.28, 0, .06)),
+                          com=(.07, .01, .02), inertia=(.03, .05, .04), armature=.01))
+    if constraint == "mimic":
+        model.add_constraint(sm.Mimic(1, 0, .05, -.7))
+    else:
+        model.add_constraint(sm.Closure(constraint, -1, 1, sm.Pose((.36, .03, .08)), sm.Pose((.08, .03, .02))))
+    with serial(model, 9, preset="default", dt=.005, iterations=8, nesterov=True,
+                contact_warmstart=False) as sim:
+        q, v = state(sim)
+        q[:] = [.04, -.06]
+        v[:] = [.45, -.3]
+        widths = [.0006, .003]
+        for channel, values in enumerate((q, v)):
+            for axis in range(2):
+                plus = 1 + 4*channel + 2*axis
+                values[plus, axis] += widths[channel]
+                values[plus+1, axis] -= widths[channel]
+        sim.set_state(q, v)
+        tape = record(sim, 2)
+        q1, v1 = state(sim)
+        seed = np.broadcast_to([.7, -.3], v.shape).astype("f").copy()
+        for endpoint, qs, vs in [(q1, seed, v*0), (v1, v*0, seed)]:
+            native = np.stack(list(tape.backward(qs, vs).values()))
+            np.testing.assert_allclose(mlx_vjp(tape, qs, vs), native, rtol=2e-4, atol=2e-5)
+            signals = endpoint @ seed[0]
+            slope = ((signals[1::2] - signals[2::2]).reshape(2, 2)
+                     / (2*np.asarray(widths)[:, None]))
+            np.testing.assert_allclose(native[:2, 0], slope, rtol=.012, atol=.0012)

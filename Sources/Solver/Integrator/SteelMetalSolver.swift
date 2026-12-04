@@ -108,13 +108,15 @@ public final class SteelMetalSolver {
     public let observables: SteelObservables
     var bObservationTime: MTLBuffer?
     private var observationLibrary: (() throws -> MTLLibrary)?
-    private var makeSweepLibrary: (() throws -> MTLLibrary)?
+    private var makeSweepLibrary: ((Bool) throws -> MTLLibrary)?
+    private var physicalReverse: MTLComputePipelineState?
     private var sweepSolvePipeline, sweepResponsePipeline, sweepVelocityRhsPipeline: MTLComputePipelineState?
     private(set) var sweepLibrary: MTLLibrary?
     private(set) var sweepTargetPullback: MTLComputePipelineState?
     private(set) var reverseSweepPipeline: MTLComputePipelineState?
     let sweepThreadgroupBytes: Int
     var sweepContactShapes: MTLBuffer?
+    let sweepWorkspace = SteelSweepWorkspacePool()
     private(set) var constraintSweepTape: SteelConstraintSweepTape?
     var affineScratch: SteelAffineConstraintResponse.Scratch?
 
@@ -765,7 +767,7 @@ public final class SteelMetalSolver {
         let compounds = hasExternalCompoundShapes && options.frictionModel == .newtonFixedNormal
             && options.frictionEnabled && options.frictionAnchorBeta > 0
         var compileObservations: (() throws -> MTLLibrary)?
-        var compileSweeps: (() throws -> MTLLibrary)?
+        var compileSweeps: ((Bool) throws -> MTLLibrary)?
         let library = try Self.makeLibrary(
             device: dev, maxRows: capacity.maxRowsPerWorld,
             blockDofs: dynamicsBlockDofs, serialWorldDofs: dynamicsWorldDofs,
@@ -1420,7 +1422,7 @@ public final class SteelMetalSolver {
         factorRows: Bool = false,
         worldLanes: Int = 32, deviceSolveLambdas: Bool = false,
         longestFactorRow: Int = Int.max, cooperativeSweeps: Bool = false, capture: ((@escaping () throws -> MTLLibrary) -> Void)? = nil,
-        sweepCapture: ((@escaping () throws -> MTLLibrary) -> Void)? = nil
+        sweepCapture: ((@escaping (Bool) throws -> MTLLibrary) -> Void)? = nil
     ) throws -> MTLLibrary {
         // Compile the production entry point explicitly. Standalone research
         // kernels in the resource bundle have their own function constants
@@ -1476,7 +1478,6 @@ public final class SteelMetalSolver {
             + (hasCentroidalTranslation ? "1\n" : "0\n")
             + "#define STEEL_HAS_LINKED_FLOW " + (hasLinkedFlow ? "1\n" : "0\n")
             + "#define STEEL_HAS_CONTACT_TREE " + (hasContactTree ? "1\n" : "0\n")
-            + "#define STEEL_FACTOR_ROWS " + (factorRows ? "1\n" : "0\n")
             + "#define STEEL_WORLD_LANES \(worldLanes)\n"
             // Rows longer than the solve's straight-line batch need a tail (steel_row_dot).
             + "#define STEEL_ROW_TAIL " + (longestFactorRow > min(blockDofs, 16) ? "1\n" : "0\n")
@@ -1492,7 +1493,7 @@ public final class SteelMetalSolver {
         } else {
             options.fastMathEnabled = true
         }
-        func compile(_ observed: Bool, captureSweeps: Bool = false) throws -> MTLLibrary {
+        func compile(_ observed: Bool, captureSweeps: Bool = false, physicalRows: Bool = false) throws -> MTLLibrary {
             let adjoint = captureSweeps
                 ? "#define STEEL_COOPERATIVE_SWEEP \(cooperativeSweeps ? 1 : 0)\n"
                     + (try SteelShaderResources.source("Serial/ConstraintSweepBackward")) + "\n"
@@ -1500,9 +1501,12 @@ public final class SteelMetalSolver {
                     + (try SteelShaderResources.source("Serial/ConstraintGeometryBackward"))
                 : ""
             return try SteelShaderResources.library(
-                device: device, source: "#define STEEL_OBSERVE \(observed ? 1 : 0)\n#define STEEL_RECORD_SWEEPS \(captureSweeps ? 1 : 0)\n" + source + "\n" + adjoint, options: options)
+                device: device,
+                source:
+                    "#define STEEL_FACTOR_ROWS \(factorRows && !physicalRows ? 1 : 0)\n#define STEEL_OBSERVE \(observed ? 1 : 0)\n#define STEEL_RECORD_SWEEPS \(captureSweeps ? 1 : 0)\n"
+                    + source + "\n" + adjoint, options: options)
         }
-        sweepCapture?({ try compile(!observables.isEmpty, captureSweeps: true) })
+        sweepCapture?({ physical in try compile(!observables.isEmpty, captureSweeps: true, physicalRows: physical) })
         if observables.isEmpty { capture?({ try compile(true) }) }
         return try compile(!observables.isEmpty)
     }
@@ -1527,9 +1531,20 @@ public final class SteelMetalSolver {
         return tape
     }
 
+    /// The forward solver may use L v coordinates. Its finite-sweep pullback
+    /// uses the equivalent physical J and inverse-mass response when geometry moves.
+    func physicalSweepPullback() throws -> MTLComputePipelineState {
+        if let physicalReverse { return physicalReverse }
+        guard let compile = makeSweepLibrary else { throw SteelMetalRunError.commandBufferUnavailable }
+        let pipeline = try SteelShaderResources.backwardPipeline("steel_reverse_sweeps", in: compile(true))
+        physicalReverse = pipeline
+        makeSweepLibrary = nil
+        return pipeline
+    }
+
     func enableSweepPipelines() throws {
-        if let compile = makeSweepLibrary {
-            let library = try compile()
+        if sweepLibrary == nil, let compile = makeSweepLibrary {
+            let library = try compile(false)
             guard let function = library.makeFunction(name: "steel_gs_solve") else {
                 throw SteelConfigurationError.unsupported("missing constraint sweep recording pipeline")
             }
@@ -1539,7 +1554,7 @@ public final class SteelMetalSolver {
             sweepTargetPullback = try SteelShaderResources.backwardPipeline("steel_reverse_row_targets", in: library)
             sweepSolvePipeline = try device.makeLabeledPipeline(function, variant: "record")
             sweepLibrary = library
-            makeSweepLibrary = nil
+            if !factorRows { makeSweepLibrary = nil }
         }
     }
 
@@ -3274,10 +3289,11 @@ public final class SteelMetalSolver {
                 if let recordedRows {
                     system = recordedRows
                 } else {
+                    let motion = constraintSweepTape?.includesKineticResponse == true
                     system = try SteelConstraintSweepTape.RowSystem(
-                        self, encoder: enc, targetSlopes: targetSlopes, kinetic: currentPrediction != nil,
-                        recordVelocities: constraintSweepTape?.includesKineticResponse == true)
-                    if currentPrediction != nil {
+                        self, encoder: enc, targetSlopes: targetSlopes, params: pp, kinetic: motion,
+                        recordVelocities: motion)
+                    if motion {
                         try constraintSweepTape?.captureActuation(self, encoder: enc, rows: system, params: pp)
                     }
                     recordedRows = system
@@ -3629,6 +3645,7 @@ public final class SteelMetalSolver {
                 recordingTape?.captureLinkedDrift(enc, params: p)
                 linkedFlow.encode(self, enc, p)
             }
+            try recordingTape?.finishConstraintCapture(enc)
             try splitStage("Steel integration")
             encodeFrictionPatchFinish()
 
@@ -3637,13 +3654,14 @@ public final class SteelMetalSolver {
                 positionVelocity: bVSnap,
                 finalVelocity: bVOut)
         } else {
+            try recordingTape?.finishConstraintCapture(enc)
             try splitStage("Steel integration")
             encodeFrictionPatchFinish()
             encodeIntegrate(
                 positionVelocity: bVOut,
                 finalVelocity: bVOut)
         }
-        try recordingTape?.collectLoad(enc, positionVelocity: needsVelocitySolve ? bVSnap : bVOut)
+        recordingTape?.collectLoad(enc, positionVelocity: needsVelocitySolve ? bVSnap : bVOut)
         if debugGroups { enc.popDebugGroup() }
         return enc
     }
