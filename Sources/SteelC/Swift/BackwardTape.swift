@@ -12,6 +12,7 @@ private final class BackwardTapeHandle {
     let tape: SteelBackwardTape
     let band: Float
     func prepare(_ detector: SteelSimulation.BackwardContactDetector, step: UInt64, batch: Bool = false) throws {
+        try followLinkFrames()
         if let device = detector.deviceTape {
             try tape.prepareDeviceContactBlocks(
                 points: device.points, history: sim.backwardAnchors, step: step, dt: sim.dt, batch: batch)
@@ -24,13 +25,18 @@ private final class BackwardTapeHandle {
     }
     let queue: MTLCommandQueue
     let seeds, impulseSeeds, result: MTLBuffer
+    /// Each probe's link and point in the authored link frame, and the link's principal rotation
+    /// its compiled point was computed with.
+    private var authored: [(link: Int, point: SIMD3<Float>, frame: Quat)]
 
     init(
         sim: SteelSimulation, probes: [SteelFootProbe], terrain: SteelProbeTerrain,
-        band: Float, friction: Float, barrierEnergy: Float, finiteDifference: Bool
+        band: Float, friction: Float, barrierEnergy: Float, finiteDifference: Bool,
+        authored: [(link: Int, point: SIMD3<Float>, frame: Quat)]
     ) throws {
         self.sim = sim
         self.band = band
+        self.authored = authored
         tape = try SteelBackwardTape(
             resident: sim.resident, probes: probes, terrain: terrain, band: band, friction: friction,
             barrierEnergy: barrierEnergy, finiteDifference: finiteDifference)
@@ -45,6 +51,17 @@ private final class BackwardTapeHandle {
         seeds = s
         impulseSeeds = p
         result = r
+    }
+
+    /// Re-express the probe points in their links' compiled frames when a mass property edit has
+    /// turned a frame since they were last placed. Call before each recording.
+    func followLinkFrames() throws {
+        for (i, probe) in authored.enumerated() {
+            let frame = try sim.linkPrincipalRotation(probe.link)
+            guard frame.vector != probe.frame.vector else { continue }
+            try tape.moveProbe(i, to: frame.inverse.act(probe.point))
+            authored[i].frame = frame
+        }
     }
 }
 
@@ -68,14 +85,16 @@ public func steelBackwardCreateWithBarrier(
         out.pointee = nil
         let simulation = try unbox(sim, SteelSimulation.self)
         var sites: [SteelFootProbe] = []
+        var authored: [(link: Int, point: SIMD3<Float>, frame: Quat)] = []
         if count > 0 {
             guard let links, let points else { throw SteelCError.invalid("missing probe data") }
             for i in 0..<Int(count) {
                 let p = points + 4 * i
                 let link = Int(links[i])
                 let principal = try simulation.linkPrincipalRotation(link)
-                sites.append(
-                    SteelFootProbe(link: link, point: principal.inverse.act(SIMD3(p[0], p[1], p[2])), radius: p[3]))
+                let point = SIMD3(p[0], p[1], p[2])
+                sites.append(SteelFootProbe(link: link, point: principal.inverse.act(point), radius: p[3]))
+                authored.append((link, point, principal))
             }
         }
         let geometry: SteelProbeTerrain =
@@ -86,7 +105,7 @@ public func steelBackwardCreateWithBarrier(
                 halfExtents: SIMD3(terrain[3], terrain[4], terrain[5]))
         let tape = try BackwardTapeHandle(
             sim: simulation, probes: sites, terrain: geometry, band: band, friction: friction,
-            barrierEnergy: barrierEnergy, finiteDifference: finiteDifference != 0)
+            barrierEnergy: barrierEnergy, finiteDifference: finiteDifference != 0, authored: authored)
         out.pointee = OpaquePointer(Unmanaged.passRetained(tape).toOpaque())
     }
 }

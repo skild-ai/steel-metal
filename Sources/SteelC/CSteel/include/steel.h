@@ -559,6 +559,20 @@ steel_status steel_sim_update_joint_dof(steel_sim* sim, int32_t world, uint32_t 
  * world = -1 applies the edit to every independent replica. Keeps live state and time. */
 steel_status steel_sim_set_body_inertia(steel_sim* sim, int32_t world, uint32_t link,
                                         float mass, const float principal_inertia[3]);
+/* Replace one link's mass [kg] (> 0), centre of mass [m] in its link frame, and inertia [kg m²]: a
+ * symmetric positive-definite 3x3 tensor about the COM in its link frame, row-major. NULL keeps the
+ * current value; at least one is required. The link frame is the one the model was authored in
+ * (steel_link_desc, or the file a model was loaded from). Like loading a model with these values, a
+ * tensor turns the link's compiled body frame onto its principal axes: when they change, the link's
+ * joint frames and COM follow, STEEL_BUFFER_BODY_ROTATION then reports the new frame, and the link
+ * may carry a sphere, a capsule turned about its axis or no shape (UNSUPPORTED otherwise, and with
+ * loop closures). world = -1 edits every replica. Keeps live state (joint_q, joint_qd; a free root's
+ * linear velocity is its COM's) and time; clears the edited worlds' contact warm starts. With
+ * update_mass_matrix_interval > 1 the serial solver refreshes every world's mass factor at the next
+ * step, so untouched worlds can step slightly differently. The colored solver refreshes only the
+ * edited worlds, accepts a tensor with the link's current principal axes and keeps the COM. */
+steel_status steel_sim_set_body_mass_properties(steel_sim* sim, int32_t world, uint32_t link, const float* mass,
+                                                const float com[3], const float inertia[9]);
 steel_status steel_sim_set_gravity_at_world(steel_sim* sim, uint32_t world, const float gravity_xyz[3]);
 
 /* Restore the masked worlds (mask; NULL = every world) to their reset state

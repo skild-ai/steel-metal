@@ -616,6 +616,39 @@ class Sim:
             self._handle, -1 if world is None else int(world), int(link), float(mass),
             moments.ctypes.data_as(ctypes.POINTER(ctypes.c_float))))
 
+    def set_body_mass_properties(self, link: int, *, mass: Optional[float] = None, com=None, inertia=None,
+                                 world: Optional[int] = None) -> None:
+        """Set a link's mass [kg], centre of mass [m] and inertia tensor [kg m²] between steps.
+
+        ``com`` (3,) is in the link frame the model was authored in, and ``inertia`` (3, 3) is the
+        symmetric positive-definite tensor about the COM in that frame. Omitted values persist.
+        As when loading a model with these values, the tensor's principal axes become the link's
+        body frame: when they change, its joint frames and COM follow and ``body_rotation`` then
+        reports the new frame. ``set_body_inertia`` instead sets moments along the current axes.
+        With no world index every replica receives the change. Joint state, controls and time
+        persist; contact warm starts of the edited worlds are cleared. With
+        ``update_mass_matrix_interval`` > 1 the serial solver refreshes the mass factor of every
+        world at the next step, so untouched worlds can step slightly differently than without
+        the edit; the colored solver refreshes only the edited worlds.
+        """
+        self._check_open()
+        if not isinstance(link, (int, np.integer)) or not 0 <= link < self.links_per_world:
+            raise InvalidArgumentError("invalid link")
+        if world is not None and (not isinstance(world, (int, np.integer)) or not 0 <= world < self.worlds):
+            raise InvalidArgumentError("invalid world for inertial update")
+        if mass is None and com is None and inertia is None:
+            raise InvalidArgumentError("supply mass, com or inertia")
+        arrays = []
+        for value, shape, name in ((com, (3,), "com"), (inertia, (3, 3), "inertia")):
+            array = None if value is None else np.ascontiguousarray(value, dtype=np.float32)
+            if array is not None and array.shape != shape:
+                raise InvalidArgumentError(f"{name} must have shape {shape}")
+            arrays.append(array)
+        pointers = [None if mass is None else ctypes.pointer(ctypes.c_float(mass))] + [
+            None if array is None else array.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) for array in arrays]
+        native.check(native.lib.steel_sim_set_body_mass_properties(
+            self._handle, -1 if world is None else int(world), int(link), *pointers))
+
     def set_gravity(self, gravity, *, world: Optional[int] = None) -> None:
         """Set acceleration in m/s². Accepts xyz or [worlds, 3], or one xyz for a selected local world."""
         self._check_open()
@@ -993,7 +1026,12 @@ class Sim:
         """Copy the complete state of world `source` (joint_q, joint_qd and all
         solver history) to `targets` on the GPU. Under identical controls the
         targets then step bitwise as the source does. A target equal to the
-        source is ignored; controls and reset templates are not copied."""
+        source is ignored; controls and reset templates are not copied. After
+        per-world model edits (e.g. ``set_body_mass_properties``), a target whose
+        mass properties differ from the source's refreshes its mass factor at the
+        next step (with ``update_mass_matrix_interval`` > 1, every world does),
+        and one whose link frames differ starts with cleared contact history;
+        ``restore`` does the same against the snapshot's worlds."""
         self._check_open()
         indices = self._indices(targets)
         if not 0 <= int(source) < self.worlds:

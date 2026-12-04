@@ -358,6 +358,7 @@ def _load() -> ctypes.CDLL:
         "steel_sim_set_world_gravity": ([vp, P(ctypes.c_float), ctypes.c_uint32], st),
         "steel_sim_set_gravity_at_world": ([vp, ctypes.c_uint32, P(ctypes.c_float)], st),
         "steel_sim_set_body_inertia": ([vp, ctypes.c_int32, ctypes.c_uint32, ctypes.c_float, P(ctypes.c_float)], st),
+        "steel_sim_set_body_mass_properties": ([vp, ctypes.c_int32, ctypes.c_uint32] + [P(ctypes.c_float)] * 3, st),
         "steel_sim_update_joint_dof": ([vp, ctypes.c_int32, ctypes.c_uint32] + [P(ctypes.c_float)] * 5, st),
         "steel_sim_update_shape_material": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_uint32, P(ctypes.c_float), P(ctypes.c_float)], st),
         "steel_sim_set_iterations": ([vp, ctypes.c_uint32], st),
