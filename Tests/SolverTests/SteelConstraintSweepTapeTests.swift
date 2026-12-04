@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Metal
+import Collision
 import Scene
 import simd
 import XCTest
@@ -555,6 +556,78 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
                     pose.contents().assumingMemoryBound(to: Float.self)[d], fd, accuracy: 0.0004 + 0.001 * abs(fd),
                     "direction \(d), signed gap \(useGap)")
             }
+        }
+    }
+
+    func testWarmFrictionBasisTracksTheChangingContactNormal() throws {
+        let body = SteelBody(mass: 1, inertia: F3(repeating: 0.01), shape: .sphere(radius: 0.1), friction: 0.8)
+        let art = SteelArticulation(bodies: [body], joints: [.init(type: .free, parent: -1, child: 0)])
+        var model = SteelModel(articulations: [art], worlds: 1, gravity: F3(2, 0.5, -9.81))
+        model.contactBodyOfShape = [0, -1]
+        model.contactPatchLeaves = [
+            .init(center: .zero, radius: 0.1, dynamicFriction: 0.8),
+            .init(center: .zero, radius: 1e6, dynamicFriction: 0.8),
+        ]
+        let dt: Float = 0.005, h: Float = 0.001
+        let normal = simd_normalize(F3(0.18, 0.10, 1))
+        let tilt = simd_normalize(simd_cross(normal, F3(1, 0.4, 0)))
+        func stream(_ n: F3) -> RigidContactStream {
+            var contacts = RigidContactStream(capacity: 1)
+            contacts.append(
+                .init(
+                    shapeA: 0, shapeB: 1, worldIndex: 0, feature: 0,
+                    pointA: F3(0, 0, -0.1), thicknessA: 0, pointB: .zero, thicknessB: 0,
+                    normal: -n, friction: 0.8), material: .init(restitution: 0, staticFriction: 0.8))
+            return contacts
+        }
+        for beta: Float in [0, 0.2] {
+            func sample(_ change: Float, turn: Float = 0) throws -> (Float, Float, Float) {
+                var options = SteelOptions.newtonSteel
+                options.frictionAnchorBeta = beta
+                options.iterations = 4
+                options.contactWarmStart = true
+                options.observables = [.contactForce]
+                let solver = try SteelMetalSolver(model: model, options: options, contactStorage: .externalOnly)
+                var state = SteelState(model: model)
+                state.q[2] = 0.099
+                solver.upload(state)
+                try solver.run(steps: 1, dt: dt, contacts: stream(simd_normalize(F3(0.12, 0.05, 1))))
+                solver.download(into: &state)
+                let before = simd_quatf(vector: SIMD4(state.q[3], state.q[4], state.q[5], state.q[6]))
+                let rotation = (simd_quatf(angle: turn, axis: normal) * before).vector
+                for j in 0..<4 { state.q[3 + j] = rotation[j] }
+                solver.upload(state)
+                let tape = try solver.recordConstraintSweeps(includingKineticResponse: true) {
+                    try solver.run(steps: 1, dt: dt, contacts: stream(simd_normalize(normal + change * tilt)))
+                }
+                let pass = try XCTUnwrap(tape.passes.first)
+                XCTAssertEqual(solver.bRowCount.contents().load(as: Int32.self), 3)
+                let transfer = try XCTUnwrap(tape.warmTransfer)
+                let values = try XCTUnwrap(solver.device.makeBuffer(length: 3 * 96, options: .storageModeShared))
+                let seeds = try XCTUnwrap(solver.device.makeBuffer(length: 12, options: .storageModeShared))
+                let cmd = try XCTUnwrap(solver.queue.makeCommandBuffer()),
+                    blit = try XCTUnwrap(cmd.makeBlitCommandEncoder())
+                blit.copy(from: transfer, sourceOffset: 0, to: values, destinationOffset: 0, size: values.length)
+                blit.copy(from: pass.inputs[12], sourceOffset: 0, to: seeds, destinationOffset: 0, size: seeds.length)
+                blit.endEncoding(); cmd.commit(); cmd.waitUntilCompleted()
+                XCTAssertNil(cmd.error)
+                let fields = values.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+                let lambda = seeds.contents().assumingMemoryBound(to: Float.self)
+                let bar = fields[6 + 2] - 0.35 * fields[12 + 2]
+                let angular = fields[6 + 3] - 0.35 * fields[12 + 3]
+                return (
+                    lambda[1] - 0.35 * lambda[2], simd_dot(F3(bar.x, bar.y, bar.z), tilt),
+                    simd_dot(F3(angular.x, angular.y, angular.z), normal)
+                )
+            }
+            let nominal = try sample(0), plus = try sample(h), minus = try sample(-h)
+            let fd = (plus.0 - minus.0) / (2 * h)
+            XCTAssertGreaterThan(abs(fd), 1e-5)
+            XCTAssertEqual(nominal.1, fd, accuracy: 2e-5)
+            let forward = try sample(0, turn: h), backward = try sample(0, turn: -h)
+            let spinFD = (forward.0 - backward.0) / (2 * h)
+            XCTAssertEqual(nominal.2, spinFD, accuracy: 2e-5)
+            if beta > 0 { XCTAssertGreaterThan(abs(spinFD), 1e-5) }
         }
     }
 

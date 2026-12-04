@@ -14,7 +14,7 @@ final class SteelConstraintSweepTape {
     private(set) var mass: SteelConstraintMassDifferential?
     private(set) var warmTransfer: MTLBuffer?
     func recordWarmTransfer(_ solver: SteelMetalSolver) throws -> MTLBuffer {
-        let bytes = solver.model.worldCount * solver.maxRows * 32
+        let bytes = solver.model.worldCount * solver.maxRows * 96
         guard let buffer = solver.device.makeBuffer(length: bytes, options: .storageModePrivate)
         else { throw SteelMetalRunError.scratchAllocationFailed(name: "warm impulse transfer", bytes: bytes) }
         warmTransfer = buffer
@@ -331,7 +331,7 @@ final class SteelConstraintSweepTape {
 
     func accumulateKickPullback(
         _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder,
-        motion: MotionInputs, controls: MTLBuffer, seeds: Int = 1, stored: MTLBuffer? = nil
+        motion: MotionInputs, controls: MTLBuffer, seeds: Int = 1, stored: StoredContactState? = nil
     ) throws {
         guard let actuation, let first = passes.first, let mass else {
             throw SteelConfigurationError.unsupported("missing step dynamics")
@@ -347,7 +347,8 @@ final class SteelConstraintSweepTape {
                 pose: motion.directPose, seeds: seeds)
             try mass.pullContacts(
                 solver, encoder: encoder, pass: first, jacobian: jacobian, targets: motion.targets,
-                pose: motion.directPose, speed: motion.incoming, seeds: seeds, stored: stored)
+                pose: motion.directPose, speed: motion.incoming, seeds: seeds, stored: stored?.anchors,
+                warm: warmTransfer, impulses: motion.initialImpulses, priorFrame: stored?.frame)
         }
     }
 
@@ -360,7 +361,7 @@ final class SteelConstraintSweepTape {
 
 extension SteelConstraintSweepTape {
     struct StoredContactState {
-        let position, terminal: MTLBuffer
+        let position, terminal, frame: MTLBuffer
         let anchors: MTLBuffer?
     }
 
@@ -371,8 +372,8 @@ extension SteelConstraintSweepTape {
         guard let first = passes.first, let old = earlier.passes.first, let warmTransfer, let lib = solver.sweepLibrary
         else { throw SteelConfigurationError.unsupported("incomplete warm impulse recording") }
         let rows = first.rows * first.worlds
-        func allocate() throws -> MTLBuffer {
-            guard let b = solver.device.makeBuffer(length: rows * 4, options: .storageModePrivate)
+        func allocate(_ words: Int = 1) throws -> MTLBuffer {
+            guard let b = solver.device.makeBuffer(length: rows * 4 * words, options: .storageModePrivate)
             else {
                 throw SteelMetalRunError.scratchAllocationFailed(name: "persisted impulse adjoint", bytes: rows * 4)
             }
@@ -380,7 +381,8 @@ extension SteelConstraintSweepTape {
         }
         let anchors = try mass?.transferAnchorHistory(
             solver, encoder: encoder, pass: first, old: old, targets: targets, future: future)
-        let stored = try StoredContactState(position: allocate(), terminal: allocate(), anchors: anchors)
+        let stored = try StoredContactState(
+            position: allocate(), terminal: allocate(), frame: allocate(8), anchors: anchors)
         var params = first.params
         encoder.setBytes(&params, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
         for (i, b) in [
@@ -393,6 +395,7 @@ extension SteelConstraintSweepTape {
             encoder, try SteelShaderResources.backwardPipeline("steel_pull_warm_loads", in: lib), threads: first.worlds)
         for (i, b) in [
             old.inputs[1], old.inputs[0], first.inputs[1], warmTransfer, incoming, stored.position, stored.terminal,
+            stored.frame,
         ].enumerated() {
             encoder.setBuffer(b, offset: 0, index: i)
         }

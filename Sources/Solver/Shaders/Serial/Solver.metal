@@ -4834,10 +4834,50 @@ inline void steel_warm_tangents(float3 n, thread float3& u, thread float3& v) {
 #if STEEL_RECORD_SWEEPS
 // xy map the two stored impulses, z maps this point's normal, and w maps
 // the linked patch load. The source may be a stable slot or a matched row.
+struct SteelWarmFrame {
+    float4 normal, angular, oldNormal, oldAngular;
+};
 struct SteelWarmTransfer {
     float4 weights;
     int4 source; // x/y identifiers, z: direct row indices, w: terminal pass
+    SteelWarmFrame frame;
 };
+static_assert(sizeof(SteelWarmTransfer) == 96, "warm transfer recording ABI");
+
+inline float3 steel_warm_basis_pull(float3 n, float3 u, float3 bu, float3 bv) {
+    float3 ref = abs(n.z) < .9f ? float3(0, 0, 1) : float3(1, 0, 0);
+    bu += cross(bv, n);
+    return cross(u, bv) + cross((bu - u * dot(u, bu)) / length(cross(ref, n)), ref);
+}
+inline SteelWarmFrame steel_warm_frame_pull(float3 n,
+                                            float3 u,
+                                            float3 basis,
+                                            bool vAxis,
+                                            float3 impulse,
+                                            float3 oldN,
+                                            float3 oldU,
+                                            float2 oldLambda,
+                                            float4 transport,
+                                            float gain,
+                                            bool moving) {
+    float3 oldBasis = qrot(qconj(transport), basis) * gain;
+    float3 normal = steel_warm_basis_pull(n, u, vAxis ? float3(0) : impulse, vAxis ? impulse : float3(0));
+    float3 prior = steel_warm_basis_pull(oldN, oldU, oldLambda.x * oldBasis, oldLambda.y * oldBasis);
+    float3 angular = moving ? cross(impulse, basis) : float3(0);
+    return {float4(normal, 0), float4(angular, 0), float4(prior, 0), float4(-qrot(qconj(transport), angular), 0)};
+}
+inline void steel_project_warm_frame(float2 seed, float radius, thread SteelWarmFrame& x, thread SteelWarmFrame& y) {
+    float m = length(seed);
+    if (m <= radius)
+        return;
+    float2 u = seed / m;
+    float2x2 A = (radius / m) * float2x2(float2(1 - u.x * u.x, -u.x * u.y), float2(-u.x * u.y, 1 - u.y * u.y));
+    SteelWarmFrame oldX = x, oldY = y;
+    x = {A[0].x * oldX.normal + A[1].x * oldY.normal, A[0].x * oldX.angular + A[1].x * oldY.angular,
+         A[0].x * oldX.oldNormal + A[1].x * oldY.oldNormal, A[0].x * oldX.oldAngular + A[1].x * oldY.oldAngular};
+    y = {A[0].y * oldX.normal + A[1].y * oldY.normal, A[0].y * oldX.angular + A[1].y * oldY.angular,
+         A[0].y * oldX.oldNormal + A[1].y * oldY.oldNormal, A[0].y * oldX.oldAngular + A[1].y * oldY.oldAngular};
+}
 
 inline void
 steel_project_warm_derivatives(float2 seed, float radius, float2 loadSlope, thread float4& dx, thread float4& dy) {
@@ -4899,6 +4939,7 @@ kernel void steel_newton_warm_seed(constant Params& P [[buffer(0)]],
         float2 seed = 0;
 #if STEEL_RECORD_SWEEPS
         float4 dx = 0, dy = 0;
+        SteelWarmFrame fx = {}, fy = {};
 #endif
         if (valid) {
             float3 oldU, oldV, u, v;
@@ -4908,6 +4949,11 @@ kernel void steel_newton_warm_seed(constant Params& P [[buffer(0)]],
             seed = float2(dot(u, impulse), dot(v, impulse));
             float radius = max(0.0f, mu[g + 1] * (lambda[g] + pull)), mag = length(seed);
 #if STEEL_RECORD_SWEEPS
+            float2 previous(lambda[g + 1], lambda[g + 2]);
+            float4 identity = float4(0, 0, 0, 1);
+            fx = steel_warm_frame_pull(n, u, u, false, impulse, old, oldU, previous, identity, scale, false);
+            fy = steel_warm_frame_pull(n, u, v, true, impulse, old, oldU, previous, identity, scale, false);
+            steel_project_warm_frame(seed, radius, fx, fy);
             dx.xy = scale * float2(dot(u, oldU), dot(u, oldV));
             dy.xy = scale * float2(dot(v, oldU), dot(v, oldV));
             steel_project_warm_derivatives(seed, radius, float2(mu[g + 1], 0), dx, dy);
@@ -4916,8 +4962,8 @@ kernel void steel_newton_warm_seed(constant Params& P [[buffer(0)]],
         }
 #if STEEL_RECORD_SWEEPS
         int4 source = int4(meta[8 * (g + 1) + 4], meta[8 * (g + 2) + 4], 0, 1);
-        transfer[g + 1] = {dx, source};
-        transfer[g + 2] = {dy, source};
+        transfer[g + 1] = {dx, source, fx};
+        transfer[g + 2] = {dy, source, fy};
 #endif
         lambda[g + 1] = seed.x;
         lambda[g + 2] = seed.y;
@@ -4934,6 +4980,7 @@ kernel void steel_newton_warm_seed(constant Params& P [[buffer(0)]],
 #if STEEL_RECORD_SWEEPS
         float4 dx = transfer[g].weights, dy = transfer[g + 1].weights;
         int4 src = transfer[g].source;
+        SteelWarmFrame fx = transfer[g].frame, fy = transfer[g + 1].frame;
 #endif
         if (record.meta.w) {
             float sign = history.meta.z ? -1.0f : 1.0f;
@@ -4955,6 +5002,13 @@ kernel void steel_newton_warm_seed(constant Params& P [[buffer(0)]],
             float4 transport = qmul(history.poseA.q, qconj(oldQ));
             float3 fromU = qrot(transport, oldU) * (sign * oldSign * anchorScale);
             float3 fromV = qrot(transport, oldV) * (sign * oldSign * anchorScale);
+            float3 oldN = oldSign * qrot(oldQ, a.sample[0].normal.xyz);
+            float3 local = float3(record.anchorB.w, record.surfaceA.w, record.surfaceB.w);
+            float3 prior = oldSign * qrot(oldQ, local);
+            float2 previous = float2(dot(oldU, prior), dot(oldV, prior));
+            float gain = sign * oldSign * anchorScale;
+            fx = steel_warm_frame_pull(n, u, u, false, impulse, oldN, oldU, previous, transport, gain, true);
+            fy = steel_warm_frame_pull(n, u, v, true, impulse, oldN, oldU, previous, transport, gain, true);
             dx = float4(dot(u, fromU), dot(u, fromV), 0, 0);
             dy = float4(dot(v, fromU), dot(v, fromV), 0, 0);
             src = int4(a.origins.x, a.origins.x < 0 ? -1 : a.origins.x + 1, 1, 1);
@@ -4965,8 +5019,9 @@ kernel void steel_newton_warm_seed(constant Params& P [[buffer(0)]],
         float mag = length(seed);
 #if STEEL_RECORD_SWEEPS
         steel_project_warm_derivatives(seed, radius, float2(0, mu[g]), dx, dy);
-        transfer[g] = {dx, src};
-        transfer[g + 1] = {dy, src};
+        steel_project_warm_frame(seed, radius, fx, fy);
+        transfer[g] = {dx, src, fx};
+        transfer[g + 1] = {dy, src, fy};
 #endif
         if (mag > radius) seed *= radius / mag;
         lambda[g] = seed.x;

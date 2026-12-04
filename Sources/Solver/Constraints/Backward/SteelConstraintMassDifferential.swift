@@ -211,7 +211,8 @@ struct SteelConstraintMassDifferential {
 
     func pullContacts(
         _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, pass: SteelConstraintSweepTape.Pass,
-        jacobian: MTLBuffer, targets: MTLBuffer, pose: MTLBuffer, speed: MTLBuffer, seeds: Int, stored: MTLBuffer? = nil
+        jacobian: MTLBuffer, targets: MTLBuffer, pose: MTLBuffer, speed: MTLBuffer, seeds: Int,
+        stored: MTLBuffer? = nil, warm: MTLBuffer? = nil, impulses: MTLBuffer? = nil, priorFrame: MTLBuffer? = nil
     ) throws {
         guard let contacts, let lib = solver.sweepLibrary else { return }
         var p = pass.params
@@ -234,6 +235,11 @@ struct SteelConstraintMassDifferential {
         var hasStored: UInt32 = stored == nil ? 0 : 1
         encoder.setBuffer(stored ?? contacts, offset: 0, index: 23)
         encoder.setBytes(&hasStored, length: 4, index: 24)
+        var warmFlags = SIMD2<UInt32>(warm == nil ? 0 : 1, priorFrame == nil ? 0 : 1)
+        encoder.setBytes(&warmFlags, length: 8, index: 25)
+        encoder.setBuffer(warm ?? contacts, offset: 0, index: 26)
+        encoder.setBuffer(impulses ?? contacts, offset: 0, index: 27)
+        encoder.setBuffer(priorFrame ?? contacts, offset: 0, index: 28)
         let pipeline = try SteelShaderResources.backwardPipeline("steel_contact_geometry_pull", in: lib)
         solver.dispatch(encoder, pipeline, threads: seeds * solver.model.dofCount)
     }

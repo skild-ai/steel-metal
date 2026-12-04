@@ -398,6 +398,10 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
                                         const device SteelAnchorInput* anchors [[buffer(22)]],
                                         const device SteelAnchorAdjoint* stored [[buffer(23)]],
                                         constant uint& hasStored [[buffer(24)]],
+                                        constant uint2& warmFlags [[buffer(25)]],
+                                        const device SteelWarmTransfer* warm [[buffer(26)]],
+                                        const device float* impulses [[buffer(27)]],
+                                        const device float4* priorFrame [[buffer(28)]],
                                         uint i [[thread_position_in_grid]]) {
     uint d = i % P.dofCount, seed = i / P.dofCount, w = d / (P.dofCount / P.worldCount);
     int inputJoint = T_AJS(dofArt[d]);
@@ -499,6 +503,21 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
         }
         witness[0] -= surface[0].w * dn;
         witness[1] += surface[1].w * dn;
+        if (axis && warmFlags.x) {
+            float3 normalBar = impulses[row] * warm[r].frame.normal.xyz;
+            float3 angularBar = impulses[row] * warm[r].frame.angular.xyz;
+            if (warmFlags.y) {
+                normalBar += priorFrame[2 * r].xyz;
+                angularBar += priorFrame[2 * r + 1].xyz;
+            }
+            total += dot(normalBar, dn);
+            if (hasAnchors && anchorRows[r] >= 0) {
+                int side = anchors[anchorRows[r]].selection.y ? 1 : 0;
+                total += dot(angularBar, ends[side].rotation);
+            }
+            if (isPortal)
+                totalSpeed += speedReach * dot(normalBar, portal->column[6].normal.xyz);
+        }
         if (hasAnchors && axis && anchorRows[r] >= 0 && (anchors[anchorRows[r]].selection.x || hasStored)) {
             const device SteelAnchorInput& anchor = anchors[anchorRows[r]];
             float3 rotation[2] = {ends[0].rotation, ends[1].rotation};
