@@ -155,6 +155,9 @@ class MLXRecording:
             else mx.from_dlpack(_RecordedBuffer(tape, i, shape), copy=False)
             for i, shape in zip(indices, shapes, strict=True)
         ]
+        by_kind = dict(zip(indices, self.buffers, strict=True))
+        self.rigid_rotations = by_kind.get(BackwardBuffer.RIGID_DRIFT)
+        self.constraint_response = by_kind.get(BackwardBuffer.CONSTRAINT_RESPONSE)
         self.impulse_history = [
             mx.from_dlpack(_RecordedBuffer(tape, kind, shape), copy=False)
             for kind, shape in tape._impulse_history_layout()
@@ -317,14 +320,15 @@ class MLXRecording:
                 "support_difference requires a recording with finite_difference=True"
             )
         return recorded_vjp(
-            self.buffers
-            if support_difference is None
-            else [*self.buffers, support_difference],
+            self.buffers[:9],
             self.params,
             pose_seed,
             velocity_seed,
             normal_seed,
             impulse_seed,
+            rigid_rotations=self.rigid_rotations,
+            constraint_response=self.constraint_response,
+            support_difference=support_difference,
         )
 
 
@@ -335,8 +339,27 @@ def recorded_vjp(
     velocity_seed,
     normal_seed,
     impulse_seed,
+    *,
+    rigid_rotations=None,
+    constraint_response=None,
+    support_difference=None,
 ):
-    """Apply the scene VJP, optionally replacing the two support responses with signed differences."""
+    """Apply a scene VJP. Optional recorded responses can be supplied by name."""
+    if len(buffers) < 9:
+        raise ValueError("expected nine base recording buffers")
+    if len(buffers) > 9:
+        # Older callers append optional arrays to the base list in this order.
+        if any(x is not None for x in (rigid_rotations, constraint_response, support_difference)):
+            raise ValueError("supply optional buffers either by name or in the recording")
+        tail = iter(buffers[9:])
+        item = next(tail)
+        if item.ndim == 4:
+            rigid_rotations, item = item, next(tail, None)
+        if item is not None and item.ndim == 5:
+            constraint_response, item = item, next(tail, None)
+        support_difference = item
+        if next(tail, None) is not None:
+            raise ValueError("unexpected trailing recording buffers")
     w, p, n, _ = buffers[1].shape
     seeds = mx.stack((pose_seed, velocity_seed))
     if (
@@ -361,25 +384,19 @@ def recorded_vjp(
 
     arrays = [device_array(a) for a in [*buffers[:4], *inputs]]
     arguments = [*arrays, params]
-    rigid_rotations = buffers[9] if len(buffers) > 9 and buffers[9].ndim == 4 else None
-    base_count = 9 + int(rigid_rotations is not None)
-    response = buffers[base_count] if len(buffers) > base_count and buffers[base_count].ndim == 5 else None
-    base_count += int(response is not None)
-    if len(buffers) not in (base_count, base_count + 1):
-        raise ValueError("expected a scene recording with optional rigid drift and finite-difference columns")
-    support_fd = len(buffers) == base_count + 1
+    support_fd = support_difference is not None
     if support_fd and (
         p < 2
         or p % 2
-        or buffers[-1].shape not in ((w, 8, n), (w, 12, n))
-        or buffers[-1].dtype != mx.float32
+        or support_difference.shape not in ((w, 8, n), (w, 12, n))
+        or support_difference.dtype != mx.float32
     ):
         raise ValueError(
             "expected two equally sampled supports with four or six float32 contact columns each"
         )
     arguments.extend(device_array(a) for a in buffers[4:9])
     if support_fd:
-        difference = buffers[-1]
+        difference = support_difference
         if difference.shape == (w, 8, n):
             # Four-column callers supply a vertical gap derivative.
             modes = difference.reshape(w, 2, 4, n)
@@ -393,11 +410,11 @@ def recorded_vjp(
         if rigid_rotations.ndim != 4 or rigid_rotations.shape[0] != w or rigid_rotations.shape[2:] != (16, 4):
             raise ValueError("invalid rigid drift tape shape")
         arguments.append(rigid_rotations)
-    if response is not None:
-        if response.shape != (w, 2, n, n, 4):
+    if constraint_response is not None:
+        if constraint_response.shape != (w, 2, n, n, 4):
             raise ValueError("invalid executed constraint response shape")
-        arguments.append(response)
-    compiled = kernel(n, support_fd, parallel_columns, rigid_rotations is not None, response is not None)
+        arguments.append(constraint_response)
+    compiled = kernel(n, support_fd, parallel_columns, rigid_rotations is not None, constraint_response is not None)
     return compiled(
         inputs=arguments,
         output_shapes=[(5, w, n)],

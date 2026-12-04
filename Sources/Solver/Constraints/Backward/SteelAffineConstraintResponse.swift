@@ -17,6 +17,35 @@ final class SteelAffineConstraintResponse {
     private let seedStored, gatherStored: MTLComputePipelineState
     private let seedWorlds, seedRows, seedVelocity, pack: MTLComputePipelineState
 
+    /// Temporary buffers used only while encoding a step on the solver queue.
+    /// Response columns and impulse history belong to the individual tape.
+    struct Scratch {
+        let batch: Int
+        let velocity, incoming, impulses, targets, rhs, status, slopes: MTLBuffer
+
+        init(_ solver: SteelMetalSolver, batch: Int) throws {
+            self.batch = batch
+            let worlds = solver.model.worldCount, total = solver.model.dofCount
+            let rows = worlds * solver.maxRows
+            func allocate(_ words: Int) throws -> MTLBuffer {
+                let bytes = 4 * words
+                guard words <= Int(UInt32.max), bytes <= solver.device.maxBufferLength,
+                    let buffer = solver.device.makeBuffer(length: bytes, options: .storageModePrivate)
+                else { throw SteelMetalRunError.scratchAllocationFailed(name: "constraint response", bytes: bytes) }
+                return buffer
+            }
+            velocity = try allocate(total * batch)
+            incoming = try allocate(total * batch)
+            impulses = try allocate(rows * batch)
+            targets = try allocate(4 * rows * batch)
+            rhs = try allocate(rows * batch)
+            status = try allocate(worlds * batch)
+            slopes = try allocate(8 * rows)
+        }
+    }
+
+    let scratch: Scratch
+
     static func applies(to solver: SteelMetalSolver) -> Bool {
         let m = solver.model
         return solver.articulatedContactResponse == .immediate
@@ -44,6 +73,15 @@ final class SteelAffineConstraintResponse {
         else { throw SteelConfigurationError.unsupported("bilateral response exceeds Metal buffer capacity") }
         columns = buffer
         let slots = solver.options.contactWarmStart ? 6 * solver.model.closureBodyA.count / solver.model.worldCount : 0
+        let worlds = solver.model.worldCount, capacity = worlds * solver.maxRows
+        let bytesPerSeed = 4 * (worlds + 2 * total + 8 * capacity)
+        let batch = min(2 * n + slots, max(1, (4 * 1024 * 1024) / bytesPerSeed))
+        if let existing = solver.affineScratch, existing.batch >= batch {
+            scratch = existing
+        } else {
+            scratch = try Scratch(solver, batch: batch)
+            solver.affineScratch = scratch
+        }
         if slots > 0 {
             func allocate(_ words: Int, _ mode: MTLResourceOptions) throws -> MTLBuffer {
                 guard words <= min(Int(UInt32.max), solver.device.maxBufferLength / 4),
@@ -67,21 +105,11 @@ final class SteelAffineConstraintResponse {
         }
         let worlds = first.worlds, rows = first.rows, total = solver.model.dofCount, n = total / worlds
         let capacity = worlds * rows
-        // Bound temporary storage independently of the number of differentiated coordinates.
-        let bytesPerSeed = 4 * (worlds + 2 * total + 8 * capacity)
         let outputs = 2 * n + (history?.slots ?? 0)
         var identities = SIMD2(
             UInt32(history?.slots ?? 0), UInt32(solver.warmPairCapacity * SteelWarmLayout.rowsPerPair))
-        let batch = min(outputs, max(1, (4 * 1024 * 1024) / bytesPerSeed))
-        func buffer(_ words: Int) throws -> MTLBuffer {
-            let bytes = words * batch * 4
-            guard bytes <= solver.device.maxBufferLength,
-                let b = solver.device.makeBuffer(length: bytes, options: .storageModePrivate)
-            else { throw SteelMetalRunError.scratchAllocationFailed(name: "constraint response", bytes: bytes) }
-            return b
-        }
-        let velocity = try buffer(total), incoming = try buffer(total), impulses = try buffer(capacity)
-        let targets = try buffer(4 * capacity), rhs = try buffer(capacity), status = try buffer(worlds)
+        let batch = scratch.batch, velocity = scratch.velocity, incoming = scratch.incoming
+        let impulses = scratch.impulses, targets = scratch.targets, rhs = scratch.rhs, status = scratch.status
         for offset in stride(from: 0, to: outputs, by: batch) {
             let seeds = min(batch, outputs - offset)
             var p = SIMD4(UInt32(worlds), UInt32(n), UInt32(rows), UInt32(offset))

@@ -102,9 +102,10 @@ final class SteelLinkedFlow {
             Int(model.jointQdStart[$0 + 1] - model.jointQdStart[$0])
         }.max()!
         let centroidal = model.centroidalTranslationFlows
-        let centroidalWidth = centroidal.indices.filter {centroidal[$0]}.map {
-            Int(model.articulationJointStart[$0+1]-model.articulationJointStart[$0])
-        }.max() ?? 1
+        let centroidalWidth =
+            centroidal.indices.filter { centroidal[$0] }.map {
+                Int(model.articulationJointStart[$0 + 1] - model.articulationJointStart[$0])
+            }.max() ?? 1
         let parameters = [
             "STEEL_CENTROIDAL_JOINTS": centroidalWidth,
             "STEEL_HAS_BODY_DAMPING": gpu.hasBodyDamping ? 1 : 0,
@@ -213,11 +214,12 @@ final class SteelLinkedFlow {
 
     func acceptWarmStart(
         _ gpu: SteelMetalSolver, _ encoder: MTLComputeCommandEncoder,
-        _ parameters: SteelMetalSolver.Params, rhs: MTLBuffer? = nil, recorded: (MTLComputePipelineState, MTLBuffer)? = nil
+        _ parameters: SteelMetalSolver.Params, rhs: MTLBuffer? = nil,
+        recorded: (MTLComputePipelineState, MTLBuffer)? = nil
     ) {
         var parameters = parameters
         encoder.setComputePipelineState(recorded?.0 ?? warmAcceptancePipeline)
-        if let recorded {encoder.setBuffer(recorded.1,offset:0,index:13)}
+        if let recorded { encoder.setBuffer(recorded.1, offset: 0, index: 13) }
         encoder.setBytes(&parameters, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
         for (i, b) in [
             gpu.bRowBlockMeta, gpu.bRowCount, gpu.bRowJ, gpu.bRowLambda, gpu.bRowType,

@@ -669,9 +669,14 @@ public final class SteelBackwardTape {
                 bind(enc, free.rotation, [coordinates, positionVelocity, free.active], dofCount)
                 if let drift = rigidDrift {
                     let m = solver.bModel
-                    bind(enc, drift.pipeline, [drift.ids, solver.bBodyQ, m["jointXp"]!, m["jointXc"]!, m["bodyCom"]!,
-                         m["bodyInertia"]!, m["dofParams"]!, positionVelocity, solver.bVOut, drift.columns, free.active],
-                         Int(config.worlds * config.rigidRotations))
+                    bind(
+                        enc, drift.pipeline,
+                        [
+                            drift.ids, solver.bBodyQ, m["jointXp"]!, m["jointXc"]!, m["bodyCom"]!,
+                            m["bodyInertia"]!, m["dofParams"]!, positionVelocity, solver.bVOut, drift.columns,
+                            free.active,
+                        ],
+                        Int(config.worlds * config.rigidRotations))
                 }
                 if let b = blocks, let geo = geometry {
                     enc.setBuffer(geo.sources, offset: 0, index: 7)

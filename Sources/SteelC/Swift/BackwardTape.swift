@@ -292,7 +292,9 @@ public func steelBackwardGetContactRowCapacity(_ handle: OpaquePointer?, _ out: 
 }
 
 @_cdecl("steel_backward_impulse_history_slots")
-public func steelBackwardImpulseHistorySlots(_ handle: OpaquePointer?, _ out: UnsafeMutablePointer<UInt32>?) -> steel_status {
+public func steelBackwardImpulseHistorySlots(
+    _ handle: OpaquePointer?, _ out: UnsafeMutablePointer<UInt32>?
+) -> steel_status {
     steelCall {
         guard let out else { throw SteelCError.invalid("missing persisted impulse slot count") }
         out.pointee = try UInt32(unbox(handle, BackwardTapeHandle.self).tape.impulseHistorySlots)
@@ -300,16 +302,21 @@ public func steelBackwardImpulseHistorySlots(_ handle: OpaquePointer?, _ out: Un
 }
 
 @_cdecl("steel_backward_copy_impulse_history")
-public func steelBackwardCopyImpulseHistory(_ handle: OpaquePointer?, _ index: UInt32, _ out: UnsafeMutablePointer<Float>?,
-                                           _ count: UInt64) -> steel_status {
+public func steelBackwardCopyImpulseHistory(
+    _ handle: OpaquePointer?, _ index: UInt32, _ out: UnsafeMutablePointer<Float>?,
+    _ count: UInt64
+) -> steel_status {
     steelCall {
-        guard let out, let kind = SteelBackwardBuffer(rawValue:index),
-              kind == .impulseHistoryTransport || kind == .impulseHistoryInputs else {
+        guard let out, let kind = SteelBackwardBuffer(rawValue: index),
+            kind == .impulseHistoryTransport || kind == .impulseHistoryInputs
+        else {
             throw SteelCError.invalid("invalid persisted impulse buffer")
         }
-        let b = try unbox(handle,BackwardTapeHandle.self).tape.recordedBuffer(kind)
-        guard count == UInt64(b.length/4) else { throw SteelCError.invalid("incorrect persisted impulse buffer shape") }
-        memcpy(out,b.contents(),b.length)
+        let b = try unbox(handle, BackwardTapeHandle.self).tape.recordedBuffer(kind)
+        guard count == UInt64(b.length / 4) else {
+            throw SteelCError.invalid("incorrect persisted impulse buffer shape")
+        }
+        memcpy(out, b.contents(), b.length)
     }
 }
 

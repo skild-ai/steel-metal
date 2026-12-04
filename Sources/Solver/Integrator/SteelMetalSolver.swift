@@ -115,6 +115,7 @@ public final class SteelMetalSolver {
     private(set) var reverseSweepPipeline: MTLComputePipelineState?
     let sweepThreadgroupBytes: Int
     private(set) var constraintSweepTape: SteelConstraintSweepTape?
+    var affineScratch: SteelAffineConstraintResponse.Scratch?
 
     private var tapeRowBytes = 0
     var hasObservedRows: Bool { !observables.isEmpty || observationLibrary == nil }
@@ -1503,7 +1504,9 @@ public final class SteelMetalSolver {
 
     /// Record the selected branch of each immediate contact sweep during a synchronous step.
     /// Recording the same solver recursively would overwrite its live row workspaces.
-    func recordConstraintSweeps(includingKineticResponse: Bool = false, _ advance: () throws -> Void) throws -> SteelConstraintSweepTape {
+    func recordConstraintSweeps(
+        includingKineticResponse: Bool = false, _ advance: () throws -> Void
+    ) throws -> SteelConstraintSweepTape {
         guard propagation == nil else {
             throw SteelConfigurationError.unsupported("constraint sweep recording requires the immediate solver")
         }
@@ -1511,7 +1514,7 @@ public final class SteelMetalSolver {
             throw SteelConfigurationError.unsupported("nested constraint sweep recording")
         }
         try enableSweepPipelines()
-        let tape = SteelConstraintSweepTape(includingKineticResponse:includingKineticResponse)
+        let tape = SteelConstraintSweepTape(includingKineticResponse: includingKineticResponse)
         constraintSweepTape = tape
         defer { constraintSweepTape = nil }
         try advance()
@@ -3162,11 +3165,14 @@ public final class SteelMetalSolver {
         if let scratch = bModel["largeResponseScratch"] { enc.setBuffer(scratch, offset: 0, index: 23) }
         let constraintSweepTape = self.constraintSweepTape ?? recordingTape?.executedSweeps
         let targetSlopes: MTLBuffer?
-        if constraintSweepTape != nil {
+        if let constraintSweepTape {
             let count = model.worldCount * maxRows
             let stride = MemoryLayout<SIMD4<Float>>.stride * 2
+            // Affine sweeps are consumed on this queue before the next step. A
+            // retained native recording owns its slopes for later pullbacks.
+            let reusable = constraintSweepTape === recordingTape?.executedSweeps ? affineScratch?.slopes : nil
             guard count <= device.maxBufferLength / stride, count <= Int(UInt32.max) / 2,
-                let slopes = device.makeBuffer(length: count * stride, options: .storageModePrivate)
+                let slopes = reusable ?? device.makeBuffer(length: count * stride, options: .storageModePrivate)
             else { throw SteelConfigurationError.unsupported("constraint target tape exceeds Metal buffer capacity") }
             targetSlopes = slopes
             enc.setBuffer(slopes, offset: 0, index: 24)
@@ -3223,23 +3229,30 @@ public final class SteelMetalSolver {
         var currentPrediction: SteelLinkedFlowDifferential.Prediction?
         func predictCurvature(_ parameters: Params, velocity: MTLBuffer? = nil) throws {
             guard let linkedFlow else { return }
-            linkedFlow.predict(self,enc,parameters,velocity:velocity)
+            linkedFlow.predict(self, enc, parameters, velocity: velocity)
             if constraintSweepTape?.includesKineticResponse == true {
-                currentPrediction = try linkedFlow.differential(for:self).prediction(self,flow:linkedFlow,encoder:enc,
-                    params:parameters,velocity:velocity ?? bQd)
+                currentPrediction = try linkedFlow.differential(for: self).prediction(
+                    self, flow: linkedFlow, encoder: enc,
+                    params: parameters, velocity: velocity ?? bQd)
             }
         }
-        func acceptWarm(_ parameters:Params, rhs:MTLBuffer?=nil) throws {
-            guard let linkedFlow else {return}
-            var record:(MTLComputePipelineState,MTLBuffer)?
+        func acceptWarm(_ parameters: Params, rhs: MTLBuffer? = nil) throws {
+            guard let linkedFlow else { return }
+            var record: (MTLComputePipelineState, MTLBuffer)?
             if let constraintSweepTape, constraintSweepTape.includesKineticResponse {
-                guard let buffer=device.makeBuffer(length:4*model.worldCount,options:.storageModeShared)
-                else {throw SteelMetalRunError.scratchAllocationFailed(name:"warm acceptance",bytes:4*model.worldCount)}
-                record=try (linkedFlow.differential(for:self).warmAcceptance,buffer)
-                if parameters.velocityPass==0 {constraintSweepTape.positionWarmRejection=buffer}
-                else {constraintSweepTape.terminalWarmRejection=buffer}
+                guard let buffer = device.makeBuffer(length: 4 * model.worldCount, options: .storageModeShared)
+                else {
+                    throw SteelMetalRunError.scratchAllocationFailed(
+                        name: "warm acceptance", bytes: 4 * model.worldCount)
+                }
+                record = try (linkedFlow.differential(for: self).warmAcceptance, buffer)
+                if parameters.velocityPass == 0 {
+                    constraintSweepTape.positionWarmRejection = buffer
+                } else {
+                    constraintSweepTape.terminalWarmRejection = buffer
+                }
             }
-            linkedFlow.acceptWarmStart(self,enc,parameters,rhs:rhs,recorded:record)
+            linkedFlow.acceptWarmStart(self, enc, parameters, rhs: rhs, recorded: record)
         }
         var recordedRows: SteelConstraintSweepTape.RowSystem?
         func encodeGS(_ pp: inout Params, rhs: MTLBuffer) throws {
