@@ -142,6 +142,34 @@ inline void sweep_metric_pull(int yrow,
         }
 }
 
+// Undo a primal velocity update to recover the input to the row residual.
+// Reversing on one velocity vector per seed avoids recording a vector per row/iteration.
+inline void sweep_undo_velocity(
+    int row, float delta, const device int* meta, const device float* Y, int base, uint lane, device float* velocity) {
+    steel_row_add<SWEEP_LANES>(row, -delta, meta, Y, base, lane, velocity);
+#if STEEL_COOPERATIVE_SWEEP
+    simdgroup_barrier(mem_flags::mem_device);
+#endif
+}
+
+inline void sweep_jacobian_pull(int row,
+                                float rhs,
+                                float metric,
+                                const device int* meta,
+                                const device float* Y,
+                                int base,
+                                uint lane,
+                                const device float* velocity,
+                                device float* jacobian) {
+    for (int side = 0; side < 2; ++side) {
+        int first = meta[8 * row + 2 * side] - base, width = meta[8 * row + 2 * side + 1];
+        for (int k = int(lane); k < width; k += SWEEP_LANES) {
+            int entry = row * ROW_STRIDE + side * BLOCK_DOFS + k;
+            jacobian[entry] += rhs * velocity[first + k] + metric * Y[entry];
+        }
+    }
+}
+
 kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
                                  const device int* meta [[buffer(1)]],
                                  const device int* counts [[buffer(2)]],
@@ -169,6 +197,10 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
                                  device float* incomingBar [[buffer(24)]],
                                  device float* responseBar [[buffer(25)]],
                                  constant uint& geometry [[buffer(26)]],
+                                 device float* jacobianBar [[buffer(27)]],
+                                 const device float* passEnd [[buffer(28)]],
+                                 device float* primal [[buffer(29)]],
+                                 const device float* initialSpeed [[buffer(30)]],
 #if STEEL_COOPERATIVE_SWEEP
                                  threadgroup float* cache [[threadgroup(0)]],
                                  uint w [[threadgroup_position_in_grid]],
@@ -198,6 +230,16 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
         return;
     }
     int m = counts[w], n = P.dofCount / P.worldCount, base = int(w) * MAX_ROWS, dofs = int(w) * n;
+    bool movingRows = geometry == 3;
+    if (movingRows) {
+        jacobianBar += rowOffset * ROW_STRIDE;
+        primal += seed * P.dofCount + dofs;
+        for (int d = int(lane); d < n; d += SWEEP_LANES)
+            primal[d] = passEnd[dofs + d];
+#if STEEL_COOPERATIVE_SWEEP
+        simdgroup_barrier(mem_flags::mem_device);
+#endif
+    }
     const int capacity = int(P.worldCount) * MAX_ROWS;
     for (int d = int(lane); d < n; d += SWEEP_LANES)
         incomingBar[dofs + d] = 0;
@@ -281,6 +323,10 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
                 float pull = -steel_row_dot<SWEEP_LANES>(row, meta, Y, dofs, lane, v) / mobility;
                 if (geometry)
                     sweep_response_pull(row, delta, pull * delta, meta, rawJ, dofs, lane, v, responseBar);
+                if (movingRows) {
+                    sweep_undo_velocity(row, delta, meta, Y, dofs, lane, primal);
+                    sweep_jacobian_pull(row, pull, pull * delta, meta, Y, dofs, lane, primal, jacobianBar);
+                }
                 sweep_row_add(row, pull, meta, J, dofs, lane, v);
             }
         }
@@ -317,6 +363,8 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
                         float next = pass == P.closureExtraIters ? record[1 + local]
                                                                  : record[closureOffset + pass * MAX_ROWS + local];
                         increment[i] = next - previous[i];
+                        if (movingRows)
+                            sweep_undo_velocity(row, increment[i], meta, Y, dofs, lane, primal);
                         sweep_response_pull(row, increment[i], 0, meta, rawJ, dofs, lane, v, responseBar);
                     }
                     for (int i = 0; i < len; ++i) {
@@ -333,12 +381,16 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
                                 a += slope * (a - P.omega * delta[i] * previous[i]);
                             }
                             sweep_metric_pull(g + j, row, a, meta, rawJ, lane, responseBar);
+                            if (movingRows)
+                                sweep_metric_pull(row, g + j, a, meta, Y, lane, jacobianBar);
                         }
                     }
                 }
                 for (int i = 0; i < len; ++i) {
                     int row = g + i, local = start + i;
                     float r = -P.omega * delta[i];
+                    if (movingRows)
+                        sweep_jacobian_pull(row, r, 0, meta, Y, dofs, lane, primal, jacobianBar);
                     if (lane == 0) {
                         rhsBar[row] += r;
                         impulseBar[row] += mu[row] * r;
@@ -377,6 +429,9 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
                 if (lane == 0) lambda[row + j] = old[j];
             }
             sweep_fence();
+            if (movingRows)
+                for (int j = unitWidth - 1; j >= 0; --j)
+                    sweep_undo_velocity(row + j, newValue[j] - old[j], meta, Y, dofs, lane, primal);
             if (kind == UNIT_TANGENTS) {
                 const device float* pairs = record + 1 + impulseWords;
                 float2 b(pairs[i], pairs[i + 1]);
@@ -410,6 +465,10 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
                     float2 axis = normalize(start);
                     float2 prior = -pull.xy - fractionSeed * change / square
                                    - (dynamicMu * normal / length(start)) * (rayBar - axis * dot(axis, rayBar));
+                    if (movingRows)
+                        for (int j = 0; j < 2; ++j)
+                            sweep_jacobian_pull(row + j, prior[j], 0, meta, Y, dofs, lane, initialSpeed + dofs,
+                                                jacobianBar);
                     sweep_row_add(row, prior.x, meta, J, dofs, lane, startBar);
                     sweep_row_add(row + 1, prior.y, meta, J, dofs, lane, startBar);
                     if (geometry) {
@@ -431,6 +490,12 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
                                         responseBar);
                     // Forward builds k01 as J1.Y0 in the tangent-pair response.
                     sweep_metric_pull(row, row + 1, metric.z, meta, rawJ, lane, responseBar);
+                    if (movingRows) {
+                        for (int j = 0; j < 2; ++j)
+                            sweep_jacobian_pull(row + j, relaxation * pull[j], metric[j], meta, Y, dofs, lane, primal,
+                                                jacobianBar);
+                        sweep_metric_pull(row + 1, row, metric.z, meta, Y, lane, jacobianBar);
+                    }
                 }
                 float2 previous = -seed - K * pull.xy;
                 if (lane == 0) {
@@ -473,6 +538,8 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
                     float diagonalBar = active ? -g[0] * dl / denominator : 0;
                     if (reg > 0 && t == ROW_CONTACT)
                         diagonalBar += P.contactRegularization * (diagonalBar + r * old[0]);
+                    if (movingRows)
+                        sweep_jacobian_pull(row, r, diagonalBar, meta, Y, dofs, lane, primal, jacobianBar);
                     sweep_response_pull(row, dl, diagonalBar, meta, rawJ, dofs, lane, v, responseBar);
                 }
                 if (lane == 0) {
@@ -486,9 +553,12 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
         if (geometry && beta != 0) {
             for (int i = 0; i < m; ++i) {
                 int row = base + i;
-                if (type[row] != ROW_VELOCITY_LIMIT)
-                    sweep_response_pull(row, beta * (before[i] - earlier[i]), 0, meta, rawJ, dofs, lane, v,
-                                        responseBar);
+                if (type[row] != ROW_VELOCITY_LIMIT) {
+                    float increment = beta * (before[i] - earlier[i]);
+                    sweep_response_pull(row, increment, 0, meta, rawJ, dofs, lane, v, responseBar);
+                    if (movingRows)
+                        sweep_undo_velocity(row, increment, meta, Y, dofs, lane, primal);
+                }
             }
         }
         if (k && P.nesterovMomentum)
@@ -649,6 +719,36 @@ kernel void steel_curvature_row_cotangent(constant Params& P [[buffer(0)]], cons
         }
     }
     result[id]=bar;
+}
+
+// Row targets depend on projected incoming speed, free speed and (for
+// position passes) the articulated curvature prediction. The speed
+// derivatives are pulled separately; these are the three dJ terms.
+kernel void steel_target_jacobian_pull(constant Params& P [[buffer(0)]],
+                                       const device int* meta [[buffer(1)]],
+                                       const device int* counts [[buffer(2)]],
+                                       const device int* types [[buffer(3)]],
+                                       const device float4* slopes [[buffer(4)]],
+                                       const device float* initial [[buffer(5)]],
+                                       const device float* force [[buffer(6)]],
+                                       const device float* curve [[buffer(7)]],
+                                       const device float* rhs [[buffer(8)]],
+                                       device float* jacobian [[buffer(9)]],
+                                       constant uint& prediction [[buffer(10)]],
+                                       uint i [[thread_position_in_grid]]) {
+    uint row = i % (P.worldCount * MAX_ROWS);
+    if (row % MAX_ROWS >= uint(counts[row / MAX_ROWS]) || rhs[i] == 0)
+        return;
+    float2 speeds = slopes[2 * row + uint(P.velocityPass != 0)].yz;
+    bool curved = prediction && steel_curvature_row(types[row]);
+    for (int side = 0; side < 2; ++side) {
+        int start = meta[8 * row + 2 * side];
+        for (int k = 0; k < meta[8 * row + 2 * side + 1]; ++k) {
+            int d = start + k;
+            float v = speeds.x * initial[d] + speeds.y * force[d] + (curved ? curve[d] : 0.f);
+            jacobian[i * ROW_STRIDE + side * BLOCK_DOFS + k] += rhs[i] * v;
+        }
+    }
 }
 
 kernel void steel_curvature_input_cotangent(constant Params& P [[buffer(0)]],constant uint& width [[buffer(1)]],

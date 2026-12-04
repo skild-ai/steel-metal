@@ -7,6 +7,7 @@ import Metal
 /// articulated mass. No dense third-order mass derivative is materialized.
 struct SteelConstraintMassDifferential {
     let frames, centers, axes: MTLBuffer
+    let closures: MTLBuffer?
 
     init(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder) throws {
         func snapshot(_ source: MTLBuffer) throws -> MTLBuffer {
@@ -15,14 +16,15 @@ struct SteelConstraintMassDifferential {
         frames = try snapshot(solver.bBodyQ)
         centers = try snapshot(solver.bBodyComWorld)
         axes = try snapshot(solver.bJointS)
+        closures = solver.model.closureBodyA.isEmpty ? nil : try snapshot(solver.bModel["closures"]!)
     }
 
     func pull(
         _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, pass: SteelConstraintSweepTape.Pass,
-        response: MTLBuffer, pose: MTLBuffer, seeds: Int
+        response: MTLBuffer, pose: MTLBuffer, seeds: Int, jacobian: MTLBuffer? = nil
     ) throws {
         var p = pass.params
-        guard p.refreshMass != 0 else { return }
+        guard p.refreshMass != 0 || jacobian != nil else { return }
         guard let lib = solver.sweepLibrary else { throw SteelMetalRunError.commandBufferUnavailable }
         let m = solver.model, model = solver.bModel, topology = model["topo"]!
         let width = Int(m.articulationDofCount.max()!), words = pass.inputs[11].length / 4
@@ -40,14 +42,17 @@ struct SteelConstraintMassDifferential {
             solver.dispatch(encoder, pipe, threads: count * seeds)
         }
         let solved = try buffer(response.length)
-        let matrix = try buffer(words * seeds * 4)
-        let momenta = try buffer(width * m.jointCount * seeds * 32)
+        var accumulate: UInt32 = jacobian != nil ? 1 : 0
+        encoder.setBytes(&accumulate, length: 4, index: 9)
         try run(
             "steel_mass_response_solve",
             [
                 topology, pass.inputs[1], pass.inputs[0], model["dofArticulation"]!,
-                pass.inputs[11], response, solved,
+                pass.inputs[11], response, solved, jacobian ?? solved,
             ], count: 2 * pass.worlds * pass.rows)
+        guard p.refreshMass != 0 else { return }
+        let matrix = try buffer(words * seeds * 4)
+        let momenta = try buffer(width * m.jointCount * seeds * 32)
         encoder.setBytes(&layout, length: 8, index: 8)
         try run(
             "steel_mass_response_matrix",
@@ -67,4 +72,22 @@ struct SteelConstraintMassDifferential {
         try run(
             "steel_mass_pose_pull", [topology, model["dofArticulation"]!, centers, axes, momenta], count: m.dofCount)
     }
+    func pullClosures(
+        _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, pass: SteelConstraintSweepTape.Pass,
+        jacobian: MTLBuffer, targets: MTLBuffer, pose: MTLBuffer, seeds: Int
+    ) throws {
+        guard let closures, let library = solver.sweepLibrary else { return }
+        var p = pass.params
+        let model = solver.bModel
+        encoder.setBytes(&p, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
+        let buffers = [
+            model["topo"]!, pass.inputs[1], pass.inputs[0], pass.inputs[5], model["bodyJoint"]!,
+            model["jointArticulation"]!, model["dofArticulation"]!, closures, frames, centers, axes,
+            model["bodyCom"]!, model["jointXc"]!, jacobian, targets, pose,
+        ]
+        for (i, b) in buffers.enumerated() { encoder.setBuffer(b, offset: 0, index: i + 1) }
+        let pipeline = try SteelShaderResources.backwardPipeline("steel_closure_geometry_pull", in: library)
+        solver.dispatch(encoder, pipeline, threads: seeds * solver.model.dofCount)
+    }
+
 }

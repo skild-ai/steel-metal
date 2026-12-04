@@ -1495,7 +1495,8 @@ public final class SteelMetalSolver {
             let adjoint = captureSweeps
                 ? "#define STEEL_COOPERATIVE_SWEEP \(cooperativeSweeps ? 1 : 0)\n"
                     + (try SteelShaderResources.source("Serial/ConstraintSweepBackward")) + "\n"
-                    + (try SteelShaderResources.source("Serial/ConstraintMassBackward"))
+                    + (try SteelShaderResources.source("Serial/ConstraintMassBackward")) + "\n"
+                    + (try SteelShaderResources.source("Serial/ConstraintGeometryBackward"))
                 : ""
             return try SteelShaderResources.library(
                 device: device, source: "#define STEEL_OBSERVE \(observed ? 1 : 0)\n#define STEEL_RECORD_SWEEPS \(captureSweeps ? 1 : 0)\n" + source + "\n" + adjoint, options: options)
@@ -3271,7 +3272,9 @@ public final class SteelMetalSolver {
                 if let recordedRows {
                     system = recordedRows
                 } else {
-                    system = try SteelConstraintSweepTape.RowSystem(self, encoder: enc, targetSlopes: targetSlopes, kinetic: currentPrediction != nil)
+                    system = try SteelConstraintSweepTape.RowSystem(
+                        self, encoder: enc, targetSlopes: targetSlopes, kinetic: currentPrediction != nil,
+                        recordVelocities: constraintSweepTape?.includesKineticResponse == true)
                     if currentPrediction != nil {
                         try constraintSweepTape?.captureActuation(self, encoder: enc, rows: system, params: pp)
                     }
@@ -3335,6 +3338,7 @@ public final class SteelMetalSolver {
                 enc.setBuffer(bRowLambda, offset: 0, index: 3)
                 dispatch(enc, unpackImpulses, threads: model.worldCount * maxRows)
             }
+            try pass?.captureEnd(self, encoder: enc)
         }
         func dispatchSolve(_ gsSolve: MTLComputePipelineState) {
             enc.setComputePipelineState(gsSolve)

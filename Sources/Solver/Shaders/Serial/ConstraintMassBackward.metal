@@ -11,6 +11,8 @@ kernel void steel_mass_response_solve(constant Params& P [[buffer(0)]],
                                       const device float* factors [[buffer(5)]],
                                       const device float* cotangent [[buffer(6)]],
                                       device float* solved [[buffer(7)]],
+                                      device float* jacobian [[buffer(8)]],
+                                      constant uint& accumulate [[buffer(9)]],
                                       uint i [[thread_position_in_grid]]) {
     uint slot = i % 2, row = i / 2 % (P.worldCount * MAX_ROWS);
     if (row % MAX_ROWS >= uint(counts[row / MAX_ROWS]))
@@ -36,6 +38,8 @@ kernel void steel_mass_response_solve(constant Params& P [[buffer(0)]],
         for (int k = 0; k < d; ++k)
             z -= L[d * width + k] * x[k];
         x[d] = z / L[d * width + d];
+        if (accumulate)
+            jacobian[offset + d] += x[d];
     }
 }
 
@@ -68,7 +72,7 @@ kernel void steel_mass_response_matrix(constant Params& P [[buffer(0)]],
     matrix[seed * layout.y + T_ALS(art) + j * n + k] = sum * (j == int(k) ? 1.f + P.massLoad : 1.f);
 }
 
-inline float3 mass_linear(const device packed_float3* axes, int d, float3 center) {
+inline float3 steel_screw_linear(const device packed_float3* axes, int d, float3 center) {
     return float3(axes[2 * d]) + cross(float3(axes[2 * d + 1]), center);
 }
 
@@ -95,7 +99,7 @@ kernel void steel_mass_body_momenta(constant Params& P [[buffer(0)]],
     for (int j = int(joint); j >= 0; j = T_JA(j))
         for (int d = T_JQD(j); d < T_JQD(j + 1); ++d) {
             float factor = row[d - start];
-            lin += factor * mass_linear(axes, d, center);
+            lin += factor * steel_screw_linear(axes, d, center);
             ang += factor * float3(axes[2 * d + 1]);
         }
     float rootRate = P.newtonIntegrator ? 0.f : P.angularDamping;
@@ -138,14 +142,14 @@ kernel void steel_mass_pose_pull(constant Params& P [[buffer(0)]],
         if (ancestor != joint)
             continue;
         float3 center = centers[T_JC(leaf)].xyz - centers[T_JC(root)].xyz;
-        float3 lin = mass_linear(axes, int(d), center);
+        float3 lin = steel_screw_linear(axes, int(d), center);
         for (int j = joint; j >= 0; j = T_JA(j)) {
             int last = T_JQD(j + 1);
             if (j == joint && T_JT(j) == JOINT_D6)
                 last = min(last, int(d) + 1);
             for (int k = T_JQD(j); k < last; ++k) {
                 float3 omega = axes[2 * k + 1];
-                float3 dl = cross(omega, lin) - cross(angular, mass_linear(axes, k, center));
+                float3 dl = cross(omega, lin) - cross(angular, steel_screw_linear(axes, k, center));
                 float3 da = cross(omega, angular);
                 uint offset = 2 * ((seed * P.jointCount + leaf) * width + uint(k - start));
                 bar += dot(dl, momenta[offset].xyz) + dot(da, momenta[offset + 1].xyz);

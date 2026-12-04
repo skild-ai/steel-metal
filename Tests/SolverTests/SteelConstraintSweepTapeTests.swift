@@ -243,7 +243,7 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
 
     private func velocityPullback(
         _ pass: SteelConstraintSweepTape.Pass, solver: SteelMetalSolver, output: Int, world: Int = 0,
-        includeIncoming: Bool = false, response: MTLBuffer? = nil
+        includeIncoming: Bool = false, response: MTLBuffer? = nil, jacobian: MTLBuffer? = nil, target: MTLBuffer? = nil
     ) throws -> [Float] {
         func buffer(_ count: Int) throws -> MTLBuffer {
             let value = try XCTUnwrap(solver.device.makeBuffer(length: count * 4, options: .storageModeShared))
@@ -253,7 +253,7 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
         let velocity = try buffer(solver.model.dofCount)
         let impulse = try buffer(pass.worlds * pass.rows)
         let incoming = try buffer(solver.model.dofCount)
-        let rhs = try buffer(pass.worlds * pass.rows), status = try buffer(pass.worlds)
+        let rhs = try target ?? buffer(pass.worlds * pass.rows), status = try buffer(pass.worlds)
         let seed = velocity.contents().assumingMemoryBound(to: Float.self)
         let n = solver.model.dofCount / pass.worlds
         seed[world * n + output] = 1
@@ -261,7 +261,7 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
         let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
         try pass.encodePullback(
             solver: solver, encoder: encoder, velocity: velocity, impulse: impulse, rhs: rhs, status: status,
-            incoming: incoming, response: response)
+            incoming: incoming, response: response, jacobian: jacobian)
         encoder.endEncoding()
         command.commit()
         command.waitUntilCompleted()
@@ -339,6 +339,199 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
             }
             XCTAssertGreaterThan(abs(fd), 0.001)
             XCTAssertEqual(predicted, fd, accuracy: 0.0001 + abs(fd) * 0.003)
+        }
+    }
+
+    func testMovingJacobianAcrossFrictionAndClosureRows() throws {
+        let axes = [F3(1, 0, 0), F3(0, 1, 0), F3(0, 0, 1)]
+        let slider = SteelArticulation(
+            bodies: [SteelBody(mass: 0.9, inertia: F3(repeating: 0.1))],
+            joints: [SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(0, 0, 1))])
+        // A separate resting tree keeps the physical row layout for both solver configurations.
+        let chain = SteelArticulation(
+            bodies: (0..<2).map { _ in SteelBody(mass: 0.5, inertia: F3(repeating: 0.1)) },
+            joints: (0..<2).map { SteelJoint(type: .revolute, parent: $0 - 1, child: $0) })
+        for weld in [false, true] {
+            let rail = SteelArticulation(
+                bodies: (0..<3).map { i in
+                    SteelBody(
+                        mass: 1, inertia: F3(repeating: 0.02),
+                        shape: i == 2 && !weld ? .sphere(radius: 0.05) : .none, friction: 0.6)
+                },
+                joints: axes.enumerated().map { i, axis in
+                    SteelJoint(
+                        type: .prismatic, parent: Int32(i - 1), child: Int32(i),
+                        parentAnchor: Transform(
+                            position: F3(0, 0, i == 0 ? 0.049 : 0), rotation: Quat(real: 1, imag: .zero)),
+                        axis: axis, armature: 0.1)
+                })
+            var model = SteelModel(
+                articulations: [rail, slider, chain], worlds: 3, gravity: .zero,
+                closures: weld
+                    ? [SteelLoopClosure(bodyA: 2, bodyB: 3, rA: .zero, rB: F3(0, 0, 0.049), lockRotation: false)] : [])
+            model.groundEnabled = !weld
+            let h: Float = 0.001, dt: Float = 0.005
+            let n = model.dofCount / 3, joints = model.jointCount / 3
+            for (w, delta) in [Float(0), h, -h].enumerated() {
+                model.jointAxis[w * joints] = simd_normalize(F3(1, 0, 0.2 + delta))
+            }
+            var options = SteelOptions.newtonSteel
+            options.integrator = SteelOptions().integrator
+            options.iterations = 4
+            options.velocityIterations = 0
+            options.nesterovMomentum = true
+            options.closureExtraIterations = weld ? 2 : 0
+            let solver = try SteelMetalSolver(model: model, options: options)
+            XCTAssertFalse(solver.factorRows)
+            var state = SteelState(model: model)
+            for w in 0..<3 {
+                state.qd[w * n] = 0.65
+                state.qd[w * n + 1] = -0.24
+                state.qd[w * n + 2] = -0.72
+            }
+            solver.upload(state)
+            try solver.run(steps: 1, dt: dt)
+            var ordinary = state
+            solver.download(into: &ordinary)
+            solver.upload(state, resetSolverHistory: true)
+            let tape = try solver.recordConstraintSweeps(includingKineticResponse: true) {
+                try solver.run(steps: 1, dt: dt)
+            }
+            solver.download(into: &state)
+            XCTAssertEqual(state.q, ordinary.q)
+            let pass = try XCTUnwrap(tape.passes.first)
+            func zero(_ size: Int) throws -> MTLBuffer {
+                let b = try XCTUnwrap(solver.device.makeBuffer(length: size, options: .storageModeShared))
+                memset(b.contents(), 0, size)
+                return b
+            }
+            let out = weld ? 3 : 2
+            let jbar = try zero(solver.bRowJ.length), ybar = try zero(solver.bRowY.length)
+            let target = try zero(pass.worlds * pass.rows * 4)
+            _ = try velocityPullback(pass, solver: solver, output: out, response: ybar, jacobian: jbar, target: target)
+            func contract(_ bar: MTLBuffer, _ primal: MTLBuffer, _ perWorld: Int) -> Float {
+                let b = bar.contents().assumingMemoryBound(to: Float.self)
+                let v = primal.contents().assumingMemoryBound(to: Float.self)
+                return (0..<perWorld).reduce(Float.zero) { sum, i in
+                    b[i] == 0 ? sum : sum + b[i] * (v[perWorld + i] - v[2 * perWorld + i]) / (2 * h)
+                }
+            }
+            let entries = solver.rowStride * pass.rows
+            let fromJ = contract(jbar, solver.bRowJ, entries)
+            let prediction = fromJ + contract(ybar, solver.bRowY, entries) + contract(target, solver.bRowRhs, pass.rows)
+            let fd = (ordinary.q[n + out] - ordinary.q[2 * n + out]) / (2 * h * dt)
+            XCTAssertGreaterThan(
+                abs(prediction - fromJ - fd), 0.0003 + 0.005 * abs(fd), "holding J fixed must fail the same check")
+            XCTAssertEqual(prediction, fd, accuracy: 0.0003 + 0.005 * abs(fd), "weld=\(weld)")
+        }
+    }
+
+    func testClosureGeometryMatchesEachEnteringPoseCoordinate() throws {
+        let body = SteelBody(mass: 1.1, inertia: F3(0.1, 0.14, 0.18), com: F3(0.07, -0.02, 0.14))
+        let floating = SteelArticulation(
+            bodies: [body, body],
+            joints: [
+                SteelJoint(
+                    type: .free, parent: -1, child: 0,
+                    childAnchor: Transform(
+                        position: F3(0.03, 0.05, -0.03), rotation: Quat(angle: 0.2, axis: F3(0, 1, 0)))),
+                SteelJoint(
+                    type: .revolute, parent: 0, child: 1,
+                    parentAnchor: Transform(
+                        position: F3(0.21, -0.32, 0.14), rotation: Quat(angle: -0.2, axis: F3(0, 1, 0))),
+                    axis: F3(0, 0, 1)),
+            ])
+        let fixed = SteelArticulation(
+            bodies: [body], joints: [SteelJoint(type: .revolute, parent: -1, child: 0, axis: F3(1, 0, 0))])
+        let kinetic = SteelArticulation(
+            bodies: [body, body],
+            joints: [
+                SteelJoint(type: .revolute, parent: -1, child: 0), SteelJoint(type: .revolute, parent: 0, child: 1),
+            ])
+        // First and second closures share an articulation or connect two articulations.
+        // The third has one stationary world endpoint. Capture all three geometry types.
+        let closures = [
+            SteelLoopClosure(
+                bodyA: 0, bodyB: 1, rA: F3(0.13, 0.09, -0.07), rB: F3(-0.04, 0.21, 0.11), lockRotation: false),
+            SteelLoopClosure(
+                bodyA: 1, bodyB: 2, rA: F3(0.1, -0.05, 0.07), rB: F3(-0.2, 0.03, 0.09), lockRotation: false,
+                hingeAxes: (F3(0, 0, 1), F3(0, 1, 0))),
+            SteelLoopClosure(
+                bodyA: -1, bodyB: 1, rA: F3(0.1, 0.5, -0.3), rB: F3(0.17, -0.05, 0.13), lockRotation: true,
+                restRotation: Quat(angle: -0.15, axis: F3(0, 1, 0))),
+        ]
+        let active = 8, worlds = 2 * active + 1, h: Float = 0.002
+        var model = SteelModel(
+            articulations: [floating, fixed, kinetic], worlds: worlds, gravity: .zero, closures: closures)
+        model.groundEnabled = false
+        let solver = try SteelMetalSolver(model: model, options: SteelOptions())
+        var state = SteelState(model: model)
+        let coords = model.coordCount / worlds
+        for w in 0..<worlds {
+            let base = w * coords, d = (w - 1) / 2, shift = w.isMultiple(of: 2) ? -h : h
+            var rotation = Quat(angle: 0.47, axis: simd_normalize(F3(1, 2, -1)))
+            state.q[base + 7] = 0.43
+            state.q[base + 8] = -0.28
+            if w > 0 {
+                if d < 3 {
+                    state.q[base + d] += shift
+                } else if d < 6 {
+                    var axis = F3.zero
+                    axis[d - 3] = 1
+                    rotation = Quat(angle: shift, axis: axis) * rotation
+                } else {
+                    state.q[base + d + 1] += shift
+                }
+            }
+            for i in 0..<4 { state.q[base + 3 + i] = rotation.vector[i] }
+        }
+        solver.upload(state)
+        let tape = try solver.recordConstraintSweeps(includingKineticResponse: true) {
+            try solver.run(steps: 1, dt: 0.005)
+        }
+        let pass = try XCTUnwrap(tape.passes.first), geometry = try XCTUnwrap(tape.mass)
+        func zero(_ words: Int) throws -> MTLBuffer {
+            let b = try XCTUnwrap(solver.device.makeBuffer(length: words * 4, options: .storageModeShared))
+            memset(b.contents(), 0, b.length)
+            return b
+        }
+        let rows = pass.rows, stride = solver.rowStride, count = Int(solver.bRowCount.contents().load(as: Int32.self))
+        XCTAssertEqual(count, 14)
+        let jac = solver.bRowJ.contents().assumingMemoryBound(to: Float.self)
+        let gaps = solver.bRowPhi.contents().assumingMemoryBound(to: Float.self)
+        for useGap in [false, true] {
+            let jbar = try zero(worlds * rows * stride), target = try zero(worlds * rows * 4),
+                pose = try zero(model.dofCount)
+            let weights = jbar.contents().assumingMemoryBound(to: Float.self)
+            let gapsBar = target.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+            for r in 0..<count {
+                if useGap {
+                    gapsBar[r].x = cos(Float(r + 1) * 0.73)
+                } else {
+                    for k in 0..<stride { weights[r * stride + k] = sin(Float(1 + r * stride + k) * 0.71) }
+                }
+            }
+            let cb = try XCTUnwrap(solver.queue.makeCommandBuffer()),
+                enc = try XCTUnwrap(cb.makeComputeCommandEncoder())
+            try geometry.pullClosures(
+                solver, encoder: enc, pass: pass, jacobian: jbar, targets: target, pose: pose, seeds: 1)
+            enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+            XCTAssertNil(cb.error)
+            for d in 0..<active {
+                let plus = (1 + 2 * d) * rows, minus = plus + rows
+                var fd: Float = 0
+                for r in 0..<count {
+                    fd += gapsBar[r].x * (gaps[plus + r] - gaps[minus + r]) / (2 * h)
+                    for k in 0..<stride {
+                        fd +=
+                            weights[r * stride + k] * (jac[(plus + r) * stride + k] - jac[(minus + r) * stride + k])
+                            / (2 * h)
+                    }
+                }
+                XCTAssertEqual(
+                    pose.contents().assumingMemoryBound(to: Float.self)[d], fd, accuracy: 0.0004 + 0.001 * abs(fd),
+                    "direction \(d), signed gap \(useGap)")
+            }
         }
     }
 
