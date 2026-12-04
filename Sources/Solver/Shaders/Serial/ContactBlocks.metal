@@ -985,6 +985,31 @@ kernel void block_anchor_status(constant Config& c [[buffer(0)]],
 // Transpose coefficients for the two body-local material points that were
 // localized at anchor birth. The free-root increment matches
 // free_root_rotation.
+// Apply the same kinetic drift tangent used by the state VJP to an anchor
+// velocity response. q currently holds dt * du in generalized coordinates.
+inline void block_rigid_anchor(device float* q, device float* v, float dt, uint world,
+                               uint rotations, device const float4* records) {
+    for (uint root = 0; root < rotations; ++root) {
+        const device float4* record = records + 16 * (world * rotations + root);
+        int d = int(record[0].x);
+        if (d < 0) continue;
+        float3 u = float3(q[d], q[d + 1], q[d + 2]) / dt;
+        float3 turn = 0, rate = 0;
+        for (int k = 0; k < 3; ++k) {
+            device const float4* a = record + 1 + 5 * k;
+            turn += u[k] * a[2].xyz;
+            rate += u[k] * (a[3].xyz + a[4].xyz);
+        }
+        float3 arm(record[2].w, record[7].w, record[12].w);
+        float3 translation = cross(arm, turn);
+        for (int k = 0; k < 3; ++k) {
+            q[d - 3 + k] += translation[k];
+            q[d + k] = turn[k];
+            v[d + k] = rate[k];
+        }
+    }
+}
+
 kernel void block_anchor_response(constant Config& c [[buffer(0)]],
                                   device const BlockSite* sites [[buffer(1)]],
                                   device const float2* basis [[buffer(2)]],
@@ -995,6 +1020,7 @@ kernel void block_anchor_response(constant Config& c [[buffer(0)]],
                                   device const float4* sources [[buffer(7)]],
                                   device const Observed* obs [[buffer(8)]],
                                   constant uint& deferred [[buffer(9)]],
+                                  device const float4* rigid [[buffer(10)]],
                                   uint id [[thread_position_in_grid]]) {
     uint i = id / 6, side = (id % 6) / 3, component = id % 3, w = i / l.points;
     if (w >= c.worlds)
@@ -1054,6 +1080,7 @@ kernel void block_anchor_response(constant Config& c [[buffer(0)]],
             for (int k = 0; k < 3; k++)
                 q[d + k] = delta[k];
         }
+    block_rigid_anchor(q, v, c.dt, w, c.rigidRotations, rigid);
 }
 
 kernel void block_support_modes(constant Config& c [[buffer(0)]],
@@ -1177,7 +1204,9 @@ struct ContactBatchEntry {
     device float* errors;
     device float* anchors;
     device const float4* active;
+    device const float4* rigid;
     BlockLayout layout;
+    uint rigidRotations;
 };
 kernel void block_headers(constant Config& c [[buffer(0)]],
                           device const BlockSite* sites [[buffer(1)]],
@@ -1227,5 +1256,6 @@ kernel void block_batch_anchors(device const ContactBatchEntry* entries [[buffer
                 for (int k = 0; k < 3; k++)
                     q[d + k] = z[k];
             }
+        block_rigid_anchor(q, v, t.layout.dt, w, t.rigidRotations, t.rigid);
     }
 }

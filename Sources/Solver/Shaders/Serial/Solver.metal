@@ -8829,57 +8829,7 @@ kernel void steel_copy_dofs(const device float* src [[buffer(0)]],
 // K7 — integrate: one thread per articulation (few joints each).
 // ════════════════════════════════════════════════════════════════════════
 
-#if STEEL_HAS_FREE_ROTATION_FLOW
-// Impulse kick followed by a torque-free Lie-Poisson midpoint drift. Matching
-// Cayley reconstruction preserves world momentum, not just kinetic energy.
-inline float3x3 free_rotation_cross(float3 v) {
-    return float3x3(float3(0, v.z, -v.y), float3(-v.z, 0, v.x), float3(v.y, -v.x, 0));
-}
-inline float4 free_rotation_drift(float3 physical, float3 velocity, float dt) {
-    if (all(velocity == float3(0)))
-        return float4(0, 0, 0, 1);
-    float3 inertia = physical / max(max(physical.x, physical.y), physical.z), inverse = 1 / inertia;
-    float3 initialMomentum = inertia * velocity;
-    float speedBound = sqrt(max(dot(initialMomentum, velocity) * (inverse.x + inverse.y + inverse.z), 0.0f));
-    float intervals = ceil(dt * speedBound * 2);
-    if (!isfinite(intervals) || intervals > 128)
-        return float4(NAN);
-    uint count = max(uint(intervals), 1u);
-    float h = dt / float(count);
-    float4 rotation = float4(0, 0, 0, 1);
-    for (uint interval = 0; interval < count; ++interval) {
-        float3 m0 = qrot(qconj(rotation), initialMomentum), m = m0, midpoint = m0;
-        bool converged = false;
-        float tolerance = 2e-7f * max(length(m0), 1e-6f);
-        for (uint iteration = 0; iteration < 12; ++iteration) {
-            midpoint = (m0 + m) * 0.5f;
-            float3 omega = inverse * midpoint;
-            float3 residual = m - m0 - h * cross(midpoint, omega);
-            if (length(residual) <= tolerance) {
-                converged = true;
-                break;
-            }
-            float3x3 crossM = free_rotation_cross(midpoint);
-            float3x3 derivative = (-1.0f) * free_rotation_cross(omega)
-                                  + float3x3(crossM[0] * inverse.x, crossM[1] * inverse.y, crossM[2] * inverse.z);
-            float3x3 jacobian = float3x3(1) - (h * 0.5f) * derivative;
-            float3 a = jacobian[0], b = jacobian[1], c = jacobian[2];
-            float determinant = dot(a, cross(b, c));
-            float3 correction =
-                float3(dot(residual, cross(b, c)), dot(a, cross(residual, c)), dot(a, cross(b, residual)))
-                / determinant;
-            if (!all(isfinite(correction)))
-                return float4(NAN);
-            m -= correction;
-        }
-        if (!converged)
-            return float4(NAN);
-        float4 delta = normalize(float4((h * 0.5f) * (inverse * midpoint), 1));
-        rotation = normalize(qmul(rotation, delta));
-    }
-    return rotation;
-}
-#endif
+
 
 // Rotation by the world angular velocity w over dt (SteelIntegrate.swift
 // steelRotationStep): the exact exponential, or Newton's first-order update
@@ -9043,7 +8993,8 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
             float3 effectiveInertia = bodyInertia[child].xyz + dofParams[ds + 3];
             if (useFreeFlow) {
                 float3 bodyOmega = qrot(qconj(initialBodyRotation), w);
-                float4 drift = free_rotation_drift(effectiveInertia, bodyOmega, dt);
+                float3x3 unused;
+                float4 drift = rigid_drift::drift<false>(effectiveInertia, bodyOmega, dt, unused);
                 rNew = normalize(qmul(qmul(initialBodyRotation, drift), jointXc[j].q));
             }
 #endif

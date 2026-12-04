@@ -43,7 +43,7 @@ class _RecordedBuffer:
 
 
 @lru_cache(maxsize=32)
-def kernel(n, support_fd, parallel_columns=False):
+def kernel(n, support_fd, parallel_columns=False, rigid=False):
     shader = (
         Path(_native.shader_directory()) / "Serial/BackwardTape.metal"
     ).read_text()
@@ -64,14 +64,17 @@ def kernel(n, support_fd, parallel_columns=False):
     ]
     if support_fd:
         inputs.append("supportDifference")
+    if rigid:
+        inputs.append("rigidDrift")
     return mx.fast.metal_kernel(
-        name=f"steel_scene_vjp_{n}" + ("_fd" if support_fd else "") + ("_columns" if parallel_columns else ""),
+        name=f"steel_scene_vjp_{n}" + ("_fd" if support_fd else "") + ("_columns" if parallel_columns else "") + ("_drift" if rigid else ""),
         input_names=inputs,
         output_names=["out"],
         header=f"#define BACKWARD_DOFS {n}\n#define BACKWARD_CONTACT_FD {int(support_fd)}\n"
         + shader,
         source=f"""
         Config c = {{}};
+        {"c.rigidRotations = rigidDrift_shape[1];" if rigid else ""}
         c.worlds = uint(params[4]);
         c.probes = uint(params[5]);
         c.maxRows = (rows_shape[1] - 1) / (N + 1);
@@ -84,7 +87,7 @@ def kernel(n, support_fd, parallel_columns=False):
                          columns, effective, (device const float4*)active, (device const float2*)rows,
                          geometry{", supportDifference" if support_fd else ""}
             #if STEEL_BACKWARD_SPLIT_COLUMNS
-                         , !cooperative
+                         , !cooperative{", (device const float4*)rigidDrift" if rigid else ""}
             #endif
                          );
         }}
@@ -129,6 +132,13 @@ class MLXRecording:
         )
         indices.extend([BackwardBuffer.CONTACT_BASIS, BackwardBuffer.CONTACT_GEOMETRY])
         shapes.extend([(w, capacity.value * (n + 1) + 1, 2), (w, capacity.value, n)])
+        count_rotations = getattr(_native.lib, "steel_backward_rigid_rotation_count", None)
+        if count_rotations is not None:
+            count = ctypes.c_uint32()
+            _native.check(count_rotations(tape._handle, ctypes.byref(count)))
+            if count.value:
+                indices.append(BackwardBuffer.RIGID_DRIFT)
+                shapes.append((w, count.value, 16, 4))
         self.buffers = [
             mx.zeros(shape)
             if 0 in shape
@@ -333,11 +343,11 @@ def recorded_vjp(
 
     arrays = [device_array(a) for a in [*buffers[:4], *inputs]]
     arguments = [*arrays, params]
-    if len(buffers) not in (9, 10):
-        raise ValueError(
-            "expected a scene recording with optional finite-difference columns"
-        )
-    support_fd = len(buffers) == 10
+    rigid_rotations = buffers[9] if len(buffers) > 9 and buffers[9].ndim == 4 else None
+    base_count = 9 + int(rigid_rotations is not None)
+    if len(buffers) not in (base_count, base_count + 1):
+        raise ValueError("expected a scene recording with optional rigid drift and finite-difference columns")
+    support_fd = len(buffers) == base_count + 1
     if support_fd and (
         p < 2
         or p % 2
@@ -359,7 +369,11 @@ def recorded_vjp(
     # Small batches have too few independent worlds to occupy the GPU. Assign
     # one SIMD group to each world and share its column contractions across lanes.
     parallel_columns = 16 <= n <= 64 and w <= 128
-    compiled = kernel(n, support_fd, parallel_columns)
+    if rigid_rotations is not None:
+        if rigid_rotations.ndim != 4 or rigid_rotations.shape[0] != w or rigid_rotations.shape[2:] != (16, 4):
+            raise ValueError("invalid rigid drift tape shape")
+        arguments.append(rigid_rotations)
+    compiled = kernel(n, support_fd, parallel_columns, rigid_rotations is not None)
     return compiled(
         inputs=arguments,
         output_shapes=[(5, w, n)],

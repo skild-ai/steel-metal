@@ -34,6 +34,7 @@ class BackwardBuffer(IntEnum):
     CONTACT_GEOMETRY = 12
     ANCHOR_BIRTH = 13
     ANCHOR_RESPONSE = 14
+    RIGID_DRIFT = 15
 
 FRICTION_LAW = {"preset": 0, "material": 1, "fixed_normal": 2, "bisection": 3,
                 "bisection_desaxce": 4, "bisection_de_saxce": 4, "coulomb_newton": 5}
@@ -438,6 +439,7 @@ def _load() -> ctypes.CDLL:
             ctypes.c_int32,
             P(ctypes.c_double),
         ],
+        "steel_backward_rigid_rotation_count": [vp, P(ctypes.c_uint32)],
         "steel_backward_get_contact_row_capacity": [vp, P(ctypes.c_uint32)],
         "steel_backward_recorded_buffer": [vp, ctypes.c_uint32, P(vp)],
         "steel_backward_get_contact_residuals": [vp, P(ctypes.c_float), ctypes.c_uint32],

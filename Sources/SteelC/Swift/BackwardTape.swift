@@ -291,6 +291,14 @@ public func steelBackwardGetContactRowCapacity(_ handle: OpaquePointer?, _ out: 
     }
 }
 
+@_cdecl("steel_backward_rigid_rotation_count")
+public func steelBackwardRigidRotationCount(_ handle: OpaquePointer?, _ out: UnsafeMutablePointer<UInt32>?) -> steel_status {
+    steelCall {
+        guard let out else { throw SteelCError.invalid("missing rotation count") }
+        out.pointee = try unbox(handle, BackwardTapeHandle.self).tape.rigidRotationCount
+    }
+}
+
 @_cdecl("steel_backward_recorded_buffer")
 public func steelBackwardRecordedBuffer(
     _ handle: OpaquePointer?, _ index: UInt32, _ output: UnsafeMutablePointer<UnsafeMutableRawPointer?>?

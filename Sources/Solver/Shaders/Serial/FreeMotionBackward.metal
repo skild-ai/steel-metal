@@ -85,8 +85,8 @@ kernel void free_joint_solve(constant Config& c [[buffer(0)]],
             slopes[i] = float4(0, 0, 1, -1);
         } else if (coord <= -2) {
             // The pose uses the undamped velocity. Newton damps the stored root velocity afterwards.
-            float4 material = bodyCom[settings.totalBodies + w * c.bodies + (-2 - coord) / 6];
-            float angular = material.x >= 0 ? material.x : settings.rootAngularDamping;
+            float4 material = c.hasBodyDamping ? bodyCom[settings.totalBodies + w * c.bodies + (-2 - coord) / 6] : float4(-1, 0, 0, 0);
+            float angular = material.x >= 0 ? material.x : (settings.newtonIntegrator ? settings.rootAngularDamping : 0.f);
             float rate = (-2 - coord) % 6 < 3 ? material.y : angular;
             slopes[i] = float4(0, 0, max(1 - rate * c.dt, 0.0f), -1);
         }
@@ -340,6 +340,7 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
 #endif
                                       device const float* dofParams [[buffer(17)]],
                                       device const Pose* xp [[buffer(18)]],
+                                      device const int* rootFlags [[buffer(19)]],
                                       uint id [[thread_position_in_grid]]) {
     const uint w = id / (2 * N), col = id % (2 * N);
     if (w >= c.worlds)
@@ -404,7 +405,18 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
         if (t.type == 3)
             ac = aP; // free coordinates use the root COM velocity
         MotionDual momentum = inertia_dual(rot, principal[body].xyz, theta, wBody);
-        MotionDual moment = inertia_dual(rot, principal[body].xyz, theta, alpha) + mcross(wBody, momentum);
+        MotionDual moment = inertia_dual(rot, principal[body].xyz, theta, alpha);
+        if ((rootFlags[jointArt[first + j]] & 2) != 0) {
+            // Gyroscopic transport is in the Lie-Poisson drift. Only physical
+            // drag and the drag-augmented inertia enter the preceding kick.
+            float rate = c.hasBodyDamping && com[p.totalBodies + body].x >= 0 ? 0.f : p.rootAngularDamping;
+            float x = c.dt * rate;
+            float h = x < .01f ? c.dt * (.5f + x * (1.f / 12 - x*x / 720))
+                               : (x / (1 - exp(-x)) - 1) / rate;
+            moment = (1 + h * rate) * moment + rate * momentum;
+        } else {
+            moment = moment + mcross(wBody, momentum);
+        }
         MotionDual force = mass[body] * ac;
         float3 g = p.gravity.w != 0 ? gravity[jointArt[first + j]].xyz : p.gravity.xyz;
         force.x -= mass[body] * principal[body].w * g;

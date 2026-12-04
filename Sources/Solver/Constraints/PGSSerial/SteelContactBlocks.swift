@@ -118,8 +118,9 @@ struct SteelBlockLayout {
 
 // Matches ContactBatchEntry in ContactBlocks.metal. Every address refers to one immutable substep tape.
 struct SteelContactBatchEntry {
-    let basis, sites, bias, scratch, errors, anchors, active: UInt64
+    let basis, sites, bias, scratch, errors, anchors, active, rigid: UInt64
     let layout: SteelBlockLayout
+    let rigidRotations: UInt32
 }
 
 struct SteelContactBlockKernels {

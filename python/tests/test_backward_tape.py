@@ -230,3 +230,85 @@ def test_distal_torque_through_floating_branched_tree():
             seed = basis(v, axis)
             np.testing.assert_allclose(tape.backward(0 * seed, seed)["joint_torque"][0, -1],
                                        slope, atol=6e-5, rtol=.003)
+
+
+@pytest.mark.parametrize("speed,sign,angular_drag", [(0., 1., 0.), (4., -1., 0.4), (22., 1., None)])
+def test_asymmetric_free_body_drift_vjp(speed, sign, angular_drag):
+    """All state/effort columns of the physical kick, midpoint drift and momentum transport."""
+    def product(a, b):
+        return np.concatenate((
+            a[..., 3:] * b[..., :3] + b[..., 3:] * a[..., :3] + np.cross(a[..., :3], b[..., :3]),
+            a[..., 3:] * b[..., 3:] - np.sum(a[..., :3] * b[..., :3], axis=-1, keepdims=True),
+        ), axis=-1)
+
+    options = {} if angular_drag is None else {"angular_damping": angular_drag}
+    link = sm.Link(name="rotor", joint="free", mass=1.8, inertia=(.12, .29, .37),
+                   com=(.04, -.06, .09),
+                   parent_anchor=sm.Pose(rotation=(0., .6, 0., .8)),
+                   child_anchor=sm.Pose(position=(.02, .035, -.05), rotation=(.6, 0., 0., .8)), **options)
+    dt = .025
+    with serial(scene(link), 37, dt=dt, preset="default") as sim:
+        q, v = state(sim)
+        rotation = sign * np.array([.25, -.36, .11, .81])
+        q[:, 3:7] = rotation / np.linalg.norm(rotation)
+        v[:, :3] = [.5, -.3, .2]
+        v[:, 3:] = speed * np.array([.42, -.67, .61])
+        effort = np.zeros_like(v)
+        if speed:
+            effort[:] = [.4, -.2, .7, .8, .4, -.5]
+        widths = [.001, .003, .015]
+        for group, h in enumerate(widths):
+            for axis in range(6):
+                plus = 1 + 2 * (group * 6 + axis)
+                for row, delta in [(plus, h), (plus + 1, -h)]:
+                    if group == 0 and axis >= 3:
+                        inc = np.zeros(4)
+                        inc[axis - 3], inc[3] = np.sin(delta / 2), np.cos(delta / 2)
+                        q[row, 3:] = product(inc, q[row, 3:])
+                    else:
+                        (q, v, effort)[group][row, axis] += delta
+        sim.set_state(q, v)
+        tape = record(sim, joint_torque=effort)
+        q1, v1 = state(sim)
+        a, b = q1[1::2, 3:].astype("d"), q1[2::2, 3:].astype("d")
+        delta = product(a, b * [-1, -1, -1, 1])
+        angle = 2 * np.arctan2(np.linalg.norm(delta[:, :3], axis=1), delta[:, 3])
+        rotvec = delta[:, :3] * np.divide(angle, np.linalg.norm(delta[:, :3], axis=1),
+                                           out=np.full_like(angle, 2.), where=angle != 0)[:, None]
+        pose_delta = np.column_stack((q1[1::2, :3] - q1[2::2, :3], rotvec))
+        rate_delta = v1[1::2] - v1[2::2]
+        for i in range(12):
+            pose = basis(v, i % 6) if i < 6 else 0 * v
+            rate = basis(v, i % 6) if i >= 6 else 0 * v
+            gradients = tape.backward(pose, rate)
+            measured = (pose_delta @ pose[0] + rate_delta @ rate[0]) / np.repeat(2 * np.array(widths), 6)
+            actual = np.concatenate([gradients[field][0] for field in ("q_tangent", "qd", "joint_torque")])
+            np.testing.assert_allclose(actual, measured, atol=.004, rtol=.012, err_msg=f"output {i}")
+        seed = np.broadcast_to(np.arange(1, 7, dtype="f"), v.shape).copy()
+        np.testing.assert_allclose(mlx_vjp(tape, seed, -seed), np.stack(list(tape.backward(seed, -seed).values())),
+                                   atol=5e-5, rtol=3e-5)
+
+
+def test_two_rigid_drifts_in_a_held_control_interval():
+    link = sm.Link(name="first", joint="free", mass=1.1, inertia=(.12, .29, .37), angular_damping=.1)
+    model = scene(link)
+    model.add_articulation([sm.Link(name="second", joint="free", mass=.8, inertia=(.1, .18, .24))])
+    with serial(model, 3, dt=.02, preset="default") as sim:
+        q, v = state(sim)
+        v[:, 3:6] = [-7, 3, 4]
+        v[:, 9:12] = [4, -5, 8]
+        sim.set_state(q, v)
+        direction = np.zeros(12, dtype="f")
+        direction[9:] = [.5, -1, .7]
+        h = .025
+        tau = np.stack([0 * direction, h * direction, -h * direction])
+        tape = record(sim, steps=3, joint_torque=tau)
+        seed = np.zeros_like(v)
+        seed[:, 9:] = [1, -.3, .4]
+        rate = state(sim)[1]
+        grad = tape.backward(0 * v, seed)["joint_torque"][0]
+        fd = (rate[1] - rate[2]) @ seed[0] / (2 * h)
+        assert abs(fd) > .05
+        np.testing.assert_allclose(grad @ direction, fd, atol=.001, rtol=.003)
+        np.testing.assert_array_equal(grad[:6], 0)
+        np.testing.assert_allclose(mlx_vjp(tape, 0 * v, seed)[4, 0], grad, atol=5e-5, rtol=3e-5)

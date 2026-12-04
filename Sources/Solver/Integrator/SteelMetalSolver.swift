@@ -97,7 +97,7 @@ public final class SteelMetalSolver {
     public let contactStorage: SteelContactStorage
     var hasJointPositionLimits: Bool
     let hasCompiledVelocityPrescale: Bool
-    let hasCompiledPassiveMaterial, hasCompiledLimitedDrive: Bool
+    let hasBodyDamping, hasCompiledPassiveMaterial, hasCompiledLimitedDrive: Bool
     var usesBodyCorrectionLimits: Bool
     var usesPassiveMaterial: Bool
     var prescalesJointVelocities: Bool
@@ -685,7 +685,7 @@ public final class SteelMetalSolver {
         let dynamicsBlockDofs = rowBlockDofs
         let dynamicsWorldDofs = serialWorldDofs
         let dynamicsCentroidal = hasCentroidalTranslation
-        let hasBodyDamping = options.integrator == .semiImplicitEuler || model.bodyMotionParameters.contains { $0.x >= 0 || $0.y > 0 }
+        hasBodyDamping = options.integrator == .semiImplicitEuler || model.bodyMotionParameters.contains { $0.x >= 0 || $0.y > 0 }
         usesBodyCorrectionLimits = model.bodyMotionParameters.contains { $0.z > 0 }
         let hasBodyDepenetration = options.integrator == .semiImplicitEuler || usesBodyCorrectionLimits
         let hasJointFrictionLoad = model.jointFrictionLoadCoefficient.contains { $0 > 0 }

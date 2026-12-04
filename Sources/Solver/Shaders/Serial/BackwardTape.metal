@@ -11,6 +11,7 @@ struct Config {
     uint worlds, bodies, probes, maxRows;
     float duration, dt, band, friction;
     float4 center, halfSize; // halfSize.w = 0 for a horizontal plane
+    uint rigidRotations, hasBodyDamping;
 };
 struct Probe {
     float4 pointRadius;
@@ -298,7 +299,7 @@ inline void backward_vjp(thread const Config& c,
 #if BACKWARD_CONTACT_FD
                       device const float* supportDifference = nullptr,
 #endif
-                      bool contractColumns = true) {
+                      bool contractColumns = true, device const float4* rigid = nullptr) {
     if (w >= c.worlds)
         return;
     uint base = w * N, total = c.worlds * N;
@@ -330,6 +331,25 @@ inline void backward_vjp(thread const Config& c,
                 kick[d + axis] = freeGains[i + axis].z * seeds[total + i + axis] + rate[axis];
             }
         }
+    for (uint r = 0; rigid && r < c.rigidRotations; ++r) {
+        device const float4* record = rigid + 16 * (w * c.rigidRotations + r);
+        int d = int(record[0].x);
+        if (d < 0) continue;
+        uint i = base + d;
+        float3 translation(seeds[i-3], seeds[i-2], seeds[i-1]);
+        float3 pose(seeds[i], seeds[i+1], seeds[i+2]);
+        float3 rate(seeds[total+i], seeds[total+i+1], seeds[total+i+2]);
+        float3 oldArm(record[1].w, record[6].w, record[11].w);
+        float3 newArm(record[2].w, record[7].w, record[12].w);
+        // Advance the COM and reconstruct the free joint's translation.
+        pose -= cross(newArm, translation);
+        float3 prior = cross(oldArm, translation);
+        for (int k = 0; k < 3; ++k) {
+            device const float4* a = record + 1 + 5*k;
+            position[d+k] = prior[k] + dot(pose, a[0].xyz) + dot(rate, a[1].xyz);
+            kick[d+k] = dot(pose, a[2].xyz) + dot(rate, a[3].xyz + a[4].xyz);
+        }
+    }
 #if BACKWARD_CONTACT_FD
     // Contract with the post-solve velocity cotangent before any contact pullback.
     float supportSeeds[12] = {};
@@ -497,8 +517,13 @@ kernel void backward_backward_geometry(constant Config& c [[buffer(0)]],
                                     device const float4* active [[buffer(10)]],
                                     device const float2* rows [[buffer(11)]],
                                     device const float* geometry [[buffer(12)]],
+                                    device const float4* rigid [[buffer(13)]],
                                     uint w [[thread_position_in_grid]]) {
     Config local = c;
     backward_vjp(local, factors, jac, samples, gains, seeds, normal, nullptr, out, w, columns, effective, active, rows,
-              geometry);
+              geometry,
+#if BACKWARD_CONTACT_FD
+              nullptr,
+#endif
+              true, rigid);
 }

@@ -28,8 +28,8 @@ kernel void contact_realized_drives(constant Config& c [[buffer(0)]],
     float jointVelocitySlope = 0, stopMode = 0;
     bool ball = coord[i] <= INT_MIN + 2;
     if (!ball && coord[i] <= -2) {
-        float4 material = com[settings.totalBodies + w * c.bodies + (-2 - coord[i]) / 6];
-        float angular = material.x >= 0 ? material.x : settings.rootAngularDamping;
+        float4 material = c.hasBodyDamping ? com[settings.totalBodies + w * c.bodies + (-2 - coord[i]) / 6] : float4(-1, 0, 0, 0);
+        float angular = material.x >= 0 ? material.x : (settings.newtonIntegrator ? settings.rootAngularDamping : 0.f);
         active[i] = float4(0, 0, max(1 - c.dt * ((-2 - coord[i]) % 6 < 3 ? material.y : angular), 0.f), -1);
     } else {
         for (int j = 0; j < counts[w]; ++j) {

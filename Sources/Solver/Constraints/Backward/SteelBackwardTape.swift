@@ -26,7 +26,7 @@ public enum SteelProbeTerrain {
 package enum SteelBackwardBuffer: UInt32 {
     case factors, probeJacobian, probeSamples, driveGains, freeColumns, effectiveMass, activeDrives
     case rootQuaternions = 9
-    case supportModes, contactBasis, contactGeometry, anchorBirth, anchorResponse
+    case supportModes, contactBasis, contactGeometry, anchorBirth, anchorResponse, rigidDrift
 }
 
 /// Reusable tape for a single synchronous serial control interval. Use separate
@@ -36,6 +36,8 @@ public final class SteelBackwardTape {
         var worlds, bodies, probes, maxRows: UInt32
         var duration, dt, band, friction: Float
         var center, halfSize: SIMD4<Float>
+        var rigidRotations: UInt32 = 0
+        var hasBodyDamping: UInt32 = 0
     }
     private struct Site {
         var pointRadius: SIMD4<Float>
@@ -53,6 +55,8 @@ public final class SteelBackwardTape {
         let tree, columns, effective, active, acceleration: MTLBuffer
     }
     private var freeMotion: FreeMotion?
+    private var rigidDrift: (pipeline: MTLComputePipelineState, ids: MTLBuffer, columns: MTLBuffer)?
+    package var rigidRotationCount: UInt32 { config.rigidRotations }
     private struct ContactRows {
         let capture, backward: MTLComputePipelineState
         let basis: MTLBuffer
@@ -157,7 +161,7 @@ public final class SteelBackwardTape {
         siteCount = w * probes.count
         config = Config(
             worlds: UInt32(w), bodies: UInt32(b), probes: UInt32(probes.count), maxRows: UInt32(solver.maxRows),
-            duration: 0, dt: 0, band: band, friction: friction, center: center, halfSize: size)
+            duration: 0, dt: 0, band: band, friction: friction, center: center, halfSize: size, hasBodyDamping: solver.hasBodyDamping ? 1 : 0)
         let options = MTLCompileOptions()
         options.preprocessorMacros = ["BACKWARD_DOFS": NSNumber(value: n)]
         let library = try SteelShaderResources.library(
@@ -249,7 +253,9 @@ public final class SteelBackwardTape {
             }
             return SIMD4(m.jointAncestor[j], m.jointChild[j], kind, m.jointQdStart[j])
         }
-        let constantMass = (0..<m.articulationCount).allSatisfy { a in
+        let isolated = m.freeRotationFlows
+        let supportedDrift = (0..<m.articulationCount).allSatisfy { a in
+            if isolated[a] { return true }
             let begin = Int(m.articulationJointStart[a]), end = Int(m.articulationJointStart[a + 1])
             return (begin..<end).allSatisfy { j in
                 let k = m.jointType[j]
@@ -262,7 +268,7 @@ public final class SteelBackwardTape {
                     || (m.articulationDofCount[a] == 1 && k == SteelJointType.revolute.rawValue)
             }
         }
-        guard solver.options.integrator == .semiImplicitEuler || constantMass,
+        guard solver.options.integrator == .semiImplicitEuler || supportedDrift,
             tree.allSatisfy({ ($0.z != 3 || $0.x < 0) }),
             !solver.hasPrescribedMotion, m.authoredLinearDamping == 0, m.authoredAngularDamping == 0,
             w <= Int(UInt32.max) / 2 / n / n
@@ -309,6 +315,25 @@ public final class SteelBackwardTape {
             backward: pipeline("backward_backward_free"), factorLanes: lanes, tree: packed,
             columns: buffer(w * 2 * n * n * 4),
             effective: buffer(w * n * n * 4), active: buffer(w * n * 16), acceleration: buffer(w * n * 4))
+        let arts = m.articulationCount / w
+        let rootSlots = (0..<arts).filter { art in (0..<w).contains { isolated[$0 * arts + art] } }
+        if !rootSlots.isEmpty {
+            config.rigidRotations = UInt32(rootSlots.count)
+            let entries: [SIMD4<UInt32>] = (0..<w).flatMap { world in
+                rootSlots.map { local in
+                    let art = world * arts + local
+                    let j = Int(m.articulationJointStart[art])
+                    return SIMD4(UInt32(j), UInt32(m.jointChild[j]), UInt32(m.jointQdStart[j] + 3), isolated[art] ? 1 : 0)
+                }
+            }
+            let ids = try buffer(entries.count * MemoryLayout<SIMD4<UInt32>>.stride)
+            entries.withUnsafeBytes { raw in _ = memcpy(ids.contents(), raw.baseAddress!, raw.count) }
+            let driftSource = try ["Shared/GyroscopicVelocity", "Shared/FreeRotation", "Serial/BackwardTape",
+                                   "Serial/RigidDriftBackward"].map { try SteelShaderResources.source($0) }.joined(separator: "\n")
+            let lib = try SteelShaderResources.library(device: solver.device, source: driftSource, options: compile)
+            rigidDrift = try (SteelShaderResources.backwardPipeline("capture_rigid_drift", in: lib),
+                              ids, buffer(entries.count * 16 * 16))
+        }
         recorded = false
     }
 
@@ -581,6 +606,7 @@ public final class SteelBackwardTape {
         if let geo = geometry { enc.setBuffer(geo.loads, offset: 0, index: 16) }
         enc.setBuffer(m["dofParams"]!, offset: 0, index: 17)
         enc.setBuffer(m["jointXp"]!, offset: 0, index: 18)
+        enc.setBuffer(m["artRootIsFree"]!, offset: 0, index: 19)
         solver.dispatch(enc, geometry?.differentiate ?? free.differentiate, threads: 2 * dofCount, threadgroup: 32)
     }
 
@@ -613,6 +639,12 @@ public final class SteelBackwardTape {
                 var newton: UInt32 = solver.options.integrator == .semiImplicitEuler ? 1 : 0
                 enc.setBytes(&newton, length: 4, index: 4)
                 bind(enc, free.rotation, [coordinates, positionVelocity, free.active], dofCount)
+                if let drift = rigidDrift {
+                    let m = solver.bModel
+                    bind(enc, drift.pipeline, [drift.ids, solver.bBodyQ, m["jointXp"]!, m["jointXc"]!, m["bodyCom"]!,
+                         m["bodyInertia"]!, m["dofParams"]!, positionVelocity, solver.bVOut, drift.columns, free.active],
+                         Int(config.worlds * config.rigidRotations))
+                }
                 if let b = blocks, let geo = geometry {
                     enc.setBuffer(geo.sources, offset: 0, index: 7)
                     observedRows(enc, at: 8)
@@ -620,6 +652,7 @@ public final class SteelBackwardTape {
                     enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 6)
                     var deferAnchors: UInt32 = deferContactSolve ? 1 : 0
                     enc.setBytes(&deferAnchors, length: 4, index: 9)
+                    enc.setBuffer(rigidDrift?.columns ?? gains, offset: 0, index: 10)
                     bind(
                         enc, b.kernels.historyKernel, [b.sites, b.basis, solver.bBodyQ, free.active, b.anchorResponse],
                         Int(config.worlds * l.points) * 6)
@@ -929,7 +962,9 @@ public final class SteelBackwardTape {
                 SteelContactBatchEntry(
                     basis: b.basis.gpuAddress, sites: b.sites.gpuAddress, bias: b.bias.gpuAddress,
                     scratch: scratch.gpuAddress, errors: b.errors.gpuAddress, anchors: b.anchorResponse.gpuAddress,
-                    active: active.gpuAddress, layout: b.layout))
+                    active: active.gpuAddress, rigid: t.rigidDrift?.columns.gpuAddress ?? 0,
+                    layout: b.layout, rigidRotations: t.rigidRotationCount))
+            if let rigid = t.rigidDrift { resources.append(rigid.columns) }
             resources.append(contentsOf: [b.basis, b.sites, b.bias, scratch, b.errors, b.anchorResponse, active])
         }
         guard
@@ -1105,6 +1140,7 @@ public final class SteelBackwardTape {
         case .contactGeometry: blocks?.geometry
         case .anchorBirth: blocks?.birth
         case .anchorResponse: blocks?.anchorResponse
+        case .rigidDrift: rigidDrift?.columns
         }
         guard recorded, let buffer else {
             throw SteelConfigurationError.unsupported("expected a recorded tape buffer: \(kind)")
@@ -1136,7 +1172,7 @@ public final class SteelBackwardTape {
             [factors, jacobian, samples, gains, stateSeeds, normalImpulseSeeds, gradients]
                 + (freeMotion.map { [$0.columns, $0.effective, $0.active] } ?? [])
                 + (contactRows.map { [blocks?.basis ?? $0.basis] } ?? [])
-                + (geometry.map { [blocks?.geometry ?? $0.slopes] } ?? []),
+                + (geometry.map { [blocks?.geometry ?? $0.slopes, rigidDrift?.columns ?? gains] } ?? []),
             Int(config.worlds))
     }
 }
