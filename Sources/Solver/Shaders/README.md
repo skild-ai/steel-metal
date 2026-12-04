@@ -6,12 +6,16 @@ velocities in bounded threadgroup storage, one SIMD group per world, or in
 private storage, one lane per world, for packed narrow worlds. The propagation
 sweep (`Serial/Propagation.metal`) keeps them in device memory.
 
-In small batches, eligible 24–64 DOF articulations run kinematics and inverse
-dynamics on one lane each. On a mass refresh, `steel_group_mass_factor` assigns
-one threadgroup to each such tree to assemble its mass rows and factor the
-matrix in shared memory. Deep chains use the same factor kernel with a
-device-backed matrix. A finite-difference probe batch finishes its nominal
-factor inline before sharing it with its probe lanes.
+Eligible 24–64 DOF articulations with a homogeneous tree topology run kinematics
+and inverse dynamics on one lane each, and on a mass refresh
+`steel_sparse_mass_factor` assigns one 32-lane SIMD group per articulation (up
+to four SIMD groups per threadgroup) to assemble only the ancestor nonzeros,
+equilibrate, run left-looking level-parallel fill-free reverse Cholesky, and
+solve the triangular system in shared memory across any batch size.
+Heterogeneous small batches (`articulationCount <= 128`) fall back to the dense
+threadgroup `steel_group_mass_factor` kernel, and deep chains (`> 64` DOFs) use
+it with a device-backed matrix. A finite-difference probe batch finishes its
+nominal factor inline before sharing it with its probe lanes.
 
 External contact slots hold the persistent feature slot of each witness (0–7).
 Geometry decides on the GPU whether to emit wrench rows or all point witnesses.

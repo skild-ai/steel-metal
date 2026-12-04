@@ -1033,7 +1033,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
     // Skipped when the mass matrix is being reused: L persists in device
     // memory, and H(q) drifts slowly (Newton update_mass_matrix_interval).
     device float* L = Lbuf + T_ALS(art);
-#if STEEL_DYNAMICS_DOFS > 64 || STEEL_SMALL_GROUP_MASS
+#if STEEL_DYNAMICS_DOFS > 64 || STEEL_SMALL_GROUP_MASS || STEEL_SPARSE_GROUP_MASS
     // These specializations already have a device factor buffer. Using it
     // for inline trees also avoids reserving a private matrix per lane.
     device float* H = L;
@@ -1049,7 +1049,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
                 bodyIsBuf[parentBody] = combineInertia(bodyIsBuf[parentBody], bodyIsBuf[childBody]);
             }
         }
-#if STEEL_SMALL_GROUP_MASS
+#if STEEL_SMALL_GROUP_MASS || STEEL_SPARSE_GROUP_MASS
         if (P.refreshMass == 2 && (T_ARF(art) & 32) != 0) {
             for (int d = 0; d < n; ++d) {
                 L[d * n + d] = D_ARM(dofBase + d) + driveK[d];
@@ -1058,7 +1058,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
             return;
         }
 #endif
-#if STEEL_DYNAMICS_DOFS > 64 || STEEL_SMALL_GROUP_MASS
+#if STEEL_DYNAMICS_DOFS > 64 || STEEL_SMALL_GROUP_MASS || STEEL_SPARSE_GROUP_MASS
         for (int r = 0; r < n; ++r)
             for (int c = 0; c <= r; ++c)
                 H[r * n + c] = 0;
@@ -1338,6 +1338,212 @@ kernel void steel_group_mass_factor(constant Params& P [[buffer(0)]],
                 for (int d = T_JQD(j); d < T_JQD(j + 1); ++d) vHat[d] = qdWork[d];
 #endif
     }
+}
+#endif
+
+#if STEEL_SPARSE_GROUP_MASS
+// One 32-lane SIMD group per articulation (up to STEEL_SPARSE_WARPS per
+// threadgroup): sparse CRBA assembly, diagonal equilibration, left-looking
+// level-parallel fill-free reverse Cholesky (H = L^T L), and level-parallel
+// triangular solve in threadgroup memory. Works at any batch size.
+kernel void steel_sparse_mass_factor(constant Params& P [[buffer(0)]],
+                                     const device int* topo [[buffer(1)]],
+#if STEEL_HAS_KINEMATIC_BODIES
+                                     const device float4* bodyCom [[buffer(8)]],
+#endif
+                                     const device float* jointS [[buffer(15)]],
+                                     const device CompositeInertia* bodyIsBuf [[buffer(16)]],
+                                     const device float* qdWork [[buffer(17)]],
+                                     device float* vHat [[buffer(18)]],
+                                     device float* factors [[buffer(19)]],
+                                     const device uint* groupedArticulations [[buffer(24)]],
+                                     const device int* plan [[buffer(29)]],
+                                     constant uint& groupCount [[buffer(30)]],
+                                     uint groupIdx [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint threads [[threads_per_threadgroup]]) {
+    constexpr int n = STEEL_SPARSE_DOFS;
+    constexpr int nnz = STEEL_SPARSE_NNZ;
+    constexpr int levelCount = STEEL_SPARSE_LEVELS;
+    constexpr int warps = STEEL_SPARSE_WARPS;
+
+    const uint globalGroup = (groupIdx * threads + tid) >> 5;
+    if (globalGroup >= groupCount)
+        return;
+    const uint warp = tid >> 5;
+    const uint lane = tid & 31;
+
+    threadgroup float factorsMem[warps * nnz];
+    threadgroup float forcesMem[warps * n * 6];
+    threadgroup float motionsMem[warps * n * 6];
+    threadgroup float scalesMem[warps * n];
+    threadgroup float rhsMem[warps * n];
+
+    threadgroup float* factor = factorsMem + warp * nnz;
+    threadgroup float* forces = forcesMem + warp * (n * 6);
+    threadgroup float* motions = motionsMem + warp * (n * 6);
+    threadgroup float* scales = scalesMem + warp * n;
+    threadgroup float* rhs = rhsMem + warp * n;
+
+    // Unpack compile-time offsets inside the read-only sparsity plan.
+    const device int* dofJoint = plan;
+    const device int* rowStart = dofJoint + n;
+    const device int* entryRow = rowStart + (n + 1);
+    const device int* entryCol = entryRow + nnz;
+    const device int* colStart = entryCol + nnz;
+    const device int* colEntries = colStart + (n + 1);
+    const device int* levelColStart = colEntries + nnz;
+    const device int* levelCols = levelColStart + (levelCount + 1);
+    const device int* levelEntryStart = levelCols + n;
+    const device int* levelEntries = levelEntryStart + (levelCount + 1);
+
+    const uint art = groupedArticulations[globalGroup];
+    const int base = T_ADS(art);
+    const int jStart = T_AJS(art);
+    device float* L = factors + T_ALS(art);
+
+    // 1. Cache motion subspaces S[d] and precompute I_c * S[d] in shared memory.
+    for (int d = int(lane); d < n; d += 32) {
+        const int childBody = T_JC(jStart + dofJoint[d]);
+        const CompositeInertia inertia = bodyIsBuf[childBody];
+        const device float* Si = jointS + (base + d) * 6;
+        const float3 lin = float3(Si[0], Si[1], Si[2]);
+        const float3 ang = float3(Si[3], Si[4], Si[5]);
+        const float3 linear = lin + cross(ang, inertia.centerMass.xyz);
+        const float3 f = inertia.centerMass.w * linear;
+        const float3 t = inertia.rotational * ang + cross(inertia.centerMass.xyz, f);
+        motions[d * 6 + 0] = lin.x;
+        motions[d * 6 + 1] = lin.y;
+        motions[d * 6 + 2] = lin.z;
+        motions[d * 6 + 3] = ang.x;
+        motions[d * 6 + 4] = ang.y;
+        motions[d * 6 + 5] = ang.z;
+        forces[d * 6 + 0] = f.x;
+        forces[d * 6 + 1] = f.y;
+        forces[d * 6 + 2] = f.z;
+        forces[d * 6 + 3] = t.x;
+        forces[d * 6 + 4] = t.y;
+        forces[d * 6 + 5] = t.z;
+        rhs[d] = vHat[base + d];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. Assemble only the nnz lower-triangle ancestor entries of H.
+    for (int e = int(lane); e < nnz; e += 32) {
+        const int r = entryRow[e];
+        const int c = entryCol[e];
+        float s = motions[c * 6 + 0] * forces[r * 6 + 0]
+                + motions[c * 6 + 1] * forces[r * 6 + 1]
+                + motions[c * 6 + 2] * forces[r * 6 + 2]
+                + motions[c * 6 + 3] * forces[r * 6 + 3]
+                + motions[c * 6 + 4] * forces[r * 6 + 4]
+                + motions[c * 6 + 5] * forces[r * 6 + 5];
+        if (r == c)
+            s += L[r * n + r];
+        factor[e] = s;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. Diagonal equilibration.
+    for (int d = int(lane); d < n; d += 32) {
+        const int diag = rowStart[d + 1] - 1;
+        scales[d] = sqrt(max(factor[diag], 1.0e-30f));
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int e = int(lane); e < nnz; e += 32) {
+        const int r = entryRow[e];
+        const int c = entryCol[e];
+        if (r == c) {
+            factor[e] = 1.0f + P.massLoad;
+        } else {
+            factor[e] *= (1.0f / scales[r]) / scales[c];
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4. Left-looking, level-parallel fill-free reverse Cholesky (H = L^T L).
+    constexpr float normalizedFloor = 1.0e-5f;
+    for (int lv = 0; lv < levelCount; ++lv) {
+        const int cb = levelColStart[lv], ce = levelColStart[lv + 1];
+        for (int p = cb + int(lane); p < ce; p += 32) {
+            const int k = levelCols[p];
+            const int cs = colStart[k], cend = colStart[k + 1];
+            const int diag = colEntries[cs];
+            float val = factor[diag];
+            for (int q = cs + 1; q < cend; ++q) {
+                const float ldk = factor[colEntries[q]];
+                val -= ldk * ldk;
+            }
+            factor[diag] = sqrt(max(val, normalizedFloor));
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const int eb = levelEntryStart[lv], ee = levelEntryStart[lv + 1];
+        for (int p = eb + int(lane); p < ee; p += 32) {
+            const int target = levelEntries[p];
+            const int k = entryRow[target];
+            const int cs = colStart[k], cend = colStart[k + 1];
+            const int diag = colEntries[cs];
+            const int delta = diag - target;
+            float val = factor[target];
+            for (int q = cs + 1; q < cend; ++q) {
+                const int e_dk = colEntries[q];
+                val -= factor[e_dk] * factor[e_dk - delta];
+            }
+            factor[target] = val / factor[diag];
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 5. Rescale factor and write only the nnz ancestor entries to device L.
+    for (int e = int(lane); e < nnz; e += 32) {
+        const int r = entryRow[e];
+        const int c = entryCol[e];
+        const float v = factor[e] * scales[c];
+        factor[e] = v;
+        L[r * n + c] = v;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 6. Level-parallel triangular solve x = L^-1 L^-T tau in shared memory.
+    for (int lv = 0; lv < levelCount; ++lv) {
+        const int cb = levelColStart[lv], ce = levelColStart[lv + 1];
+        for (int p = cb + int(lane); p < ce; p += 32) {
+            const int k = levelCols[p];
+            const int cs = colStart[k], cend = colStart[k + 1];
+            const int diag = colEntries[cs];
+            float val = rhs[k];
+            for (int q = cs + 1; q < cend; ++q) {
+                const int e_dk = colEntries[q];
+                val -= factor[e_dk] * rhs[entryRow[e_dk]];
+            }
+            rhs[k] = val / factor[diag];
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int lv = levelCount - 1; lv >= 0; --lv) {
+        const int cb = levelColStart[lv], ce = levelColStart[lv + 1];
+        for (int p = cb + int(lane); p < ce; p += 32) {
+            const int k = levelCols[p];
+            const int rb = rowStart[k], re = rowStart[k + 1] - 1;
+            float val = rhs[k];
+            for (int e = rb; e < re; ++e) {
+                val -= factor[e] * rhs[entryCol[e]];
+            }
+            rhs[k] = val / factor[re];
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (int d = int(lane); d < n; d += 32)
+        vHat[base + d] = qdWork[base + d] + rhs[d] * P.dt;
+#if STEEL_HAS_KINEMATIC_BODIES
+    if (P.hasPrescribedMotion) {
+        for (int j = jStart + int(lane); j < T_AJS(art + 1); j += 32) {
+            if (bodyCom[T_JC(j)].w != 0)
+                for (int d = T_JQD(j); d < T_JQD(j + 1); ++d) vHat[d] = qdWork[d];
+        }
+    }
+#endif
 }
 #endif
 

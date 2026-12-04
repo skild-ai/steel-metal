@@ -174,6 +174,8 @@ public final class SteelMetalSolver {
     let groupedMassFactor: MTLComputePipelineState?
     let groupedMassFactorCount: Int
     let assemblesMassInThreadgroup: Bool
+    let sparseMassWarpsPerGroup: Int
+    let dynamicsSingleThreadgroup: Bool
     var contacts: MTLComputePipelineState
     /// Built-in contact reuse across substeps (`contactCadence`).
     let contactsCaptureLocal: MTLComputePipelineState
@@ -681,35 +683,49 @@ public final class SteelMetalSolver {
         usesBodyCorrectionLimits = model.bodyMotionParameters.contains { $0.z > 0 }
         let hasBodyDepenetration = options.integrator == .semiImplicitEuler || usesBodyCorrectionLimits
         let hasJointFrictionLoad = model.jointFrictionLoadCoefficient.contains { $0 > 0 }
-        // In a small batch the fused dynamics launch has few independent lanes.
-        // Build one tree's mass rows and factor in one threadgroup when the
-        // matrix fits local memory. Long chains use the device-backed group
-        // factor. Predictors with extra joint loads or root corrections stay fused.
+        // Eligible 24-64 DOF articulations with a homogeneous tree topology use a
+        // sparse SIMD-group-per-articulation factor in shared memory at any batch
+        // size. Heterogeneous small batches fall back to the dense threadgroup
+        // factor; long chains (>64 DOFs) use the device-backed group factor.
         let minGroupDofs = 24
         let localMatrixBytes = (dynamicsDofs * dynamicsDofs + 2 * dynamicsDofs) * MemoryLayout<Float>.stride
         let smallTrees = model.articulationCount <= 128 && (minGroupDofs...64).contains(widest)
             && localMatrixBytes <= dev.maxThreadgroupMemoryLength
         var groupedArticulations: [UInt32] = []
-        if (smallTrees || widest > 64) && !hasJointFrictionLoad {
+        var sparseMassPlan: SparseMassPlan?
+        if (minGroupDofs...64).contains(widest) && !hasJointFrictionLoad {
+            var candidates: [UInt32] = []
+            for a in 0..<model.articulationCount where !prescribed[a]
+                && (!linkedEligibility[a] || model.articulationRootIsFree[a] == 0)
+                && Int(model.articulationDofCount[a]) >= minGroupDofs {
+                candidates.append(UInt32(a))
+            }
+            if let plan = SparseMassPlan.build(
+                model: model, articulations: candidates,
+                maxThreadgroupBytes: dev.maxThreadgroupMemoryLength) {
+                sparseMassPlan = plan
+                groupedArticulations = candidates
+            } else if smallTrees {
+                groupedArticulations = candidates
+            }
+        } else if widest > 64 && !hasJointFrictionLoad {
             let parents = model.dofParentLocal
             for a in 0..<model.articulationCount where !prescribed[a]
-                && (!linkedEligibility[a] || model.articulationRootIsFree[a] == 0) {
-                let count = Int(model.articulationDofCount[a])
-                if smallTrees {
-                    if count >= minGroupDofs { groupedArticulations.append(UInt32(a)) }
-                } else if count > 64 {
-                    let first = Int(model.articulationDofStart[a])
-                    var depth = [Int](repeating: 0, count: count)
-                    for d in depth.indices {
-                        let parent = Int(parents[first + d])
-                        depth[d] = 1 + (parent >= 0 ? depth[parent] : 0)
-                    }
-                    if (depth.max() ?? 0) > 64 { groupedArticulations.append(UInt32(a)) }
+                && (!linkedEligibility[a] || model.articulationRootIsFree[a] == 0)
+                && Int(model.articulationDofCount[a]) > 64 {
+                let first = Int(model.articulationDofStart[a]), count = Int(model.articulationDofCount[a])
+                var depth = [Int](repeating: 0, count: count)
+                for d in depth.indices {
+                    let parent = Int(parents[first + d])
+                    depth[d] = 1 + (parent >= 0 ? depth[parent] : 0)
                 }
+                if (depth.max() ?? 0) > 64 { groupedArticulations.append(UInt32(a)) }
             }
         }
         groupedMassFactorCount = groupedArticulations.count
-        assemblesMassInThreadgroup = smallTrees && !groupedArticulations.isEmpty
+        sparseMassWarpsPerGroup = sparseMassPlan?.warpsPerGroup ?? 0
+        assemblesMassInThreadgroup = (sparseMassPlan != nil || smallTrees) && !groupedArticulations.isEmpty
+        dynamicsSingleThreadgroup = assemblesMassInThreadgroup && model.articulationCount <= 128
         let hasGeneralJoints = model.jointType.contains(SteelJointType.d6.rawValue)
         // Live drive gains and effort bounds can activate a velocity-limited drive.
         let liveScalarDOFs = options.integrator == .semiImplicitEuler
@@ -731,7 +747,8 @@ public final class SteelMetalSolver {
             device: dev, maxRows: capacity.maxRowsPerWorld,
             blockDofs: dynamicsBlockDofs, serialWorldDofs: dynamicsWorldDofs,
             dynamicsDofs: dynamicsDofs, dynamicsJoints: dynamicsJoints,
-            smallGroupMass: assemblesMassInThreadgroup,
+            smallGroupMass: assemblesMassInThreadgroup && sparseMassPlan == nil,
+            sparseGroupMass: sparseMassPlan,
             hasGeneralJoints: hasGeneralJoints, hasJointFrictionLoad: hasJointFrictionLoad,
             hasBodyDamping: hasBodyDamping, hasBodyDepenetration: hasBodyDepenetration,
             hasKinematicBodies: supportsPrescription, constraintFamilies: capacity.constraintFamilies,
@@ -763,7 +780,8 @@ public final class SteelMetalSolver {
         updateSleep = try pipeline("steel_update_sleep")
         publishPrescribedMotion = model.kinematicRotations.isEmpty ? nil : try pipeline("steel_publish_prescribed_motion")
         dynamics = try pipeline("steel_dynamics")
-        groupedMassFactor = groupedArticulations.isEmpty ? nil : try pipeline("steel_group_mass_factor")
+        groupedMassFactor = groupedArticulations.isEmpty ? nil
+            : try pipeline(sparseMassPlan != nil ? "steel_sparse_mass_factor" : "steel_group_mass_factor")
         contacts = try pipeline("steel_contacts")
         contactsCaptureLocal = try pipeline("steel_contacts_capture_local")
         contactsRefresh = try pipeline("steel_contacts_refresh")
@@ -865,6 +883,7 @@ public final class SteelMetalSolver {
         }
         bModel["artRootIsFree"] = makeBuf(rootFlags)
         if !groupedArticulations.isEmpty { bModel["groupedMassFactorArticulations"] = makeBuf(groupedArticulations) }
+        if let sparseMassPlan { bModel["sparseMassPlan"] = makeBuf(sparseMassPlan.data) }
         bModel["jointType"] = makeBuf(model.jointType)
         bModel["jointParent"] = makeBuf(model.jointParent)
         bModel["jointChild"] = makeBuf(model.jointChild)
@@ -1340,6 +1359,7 @@ public final class SteelMetalSolver {
         device: MTLDevice, maxRows: Int = 64,
         blockDofs: Int = 32, serialWorldDofs: Int = 0,
         dynamicsDofs: Int? = nil, dynamicsJoints: Int = 32, smallGroupMass: Bool = false,
+        sparseGroupMass: SparseMassPlan? = nil,
         hasGeneralJoints: Bool = false, hasJointFrictionLoad: Bool = false,
         hasBodyDamping: Bool = false, hasBodyDepenetration: Bool = false, hasKinematicBodies: Bool = false,
         constraintFamilies: SteelConstraintFamilyLimits? = nil,
@@ -1385,6 +1405,11 @@ public final class SteelMetalSolver {
             + "#define STEEL_DYNAMICS_DOFS \(dynamicsDofs ?? max(blockDofs, 32))\n"
             + "#define STEEL_DYNAMICS_JOINTS \(dynamicsJoints)\n"
             + "#define STEEL_SMALL_GROUP_MASS \(smallGroupMass ? 1 : 0)\n"
+            + "#define STEEL_SPARSE_GROUP_MASS \(sparseGroupMass != nil ? 1 : 0)\n"
+            + "#define STEEL_SPARSE_DOFS \(sparseGroupMass?.dofCount ?? 1)\n"
+            + "#define STEEL_SPARSE_NNZ \(sparseGroupMass?.nonzeroCount ?? 1)\n"
+            + "#define STEEL_SPARSE_LEVELS \(sparseGroupMass?.levelCount ?? 1)\n"
+            + "#define STEEL_SPARSE_WARPS \(sparseGroupMass?.warpsPerGroup ?? 1)\n"
             + "#define STEEL_DEVICE_DYNAMICS_SCRATCH \(max(dynamicsDofs ?? max(blockDofs, 32), dynamicsJoints) > privateDynamicsWidth ? 1 : 0)\n"
             + "#define STEEL_HAS_GENERAL_JOINTS \(hasGeneralJoints ? 1 : 0)\n"
             + "#define STEEL_HAS_JOINT_FRICTION_LOAD \(hasJointFrictionLoad ? 1 : 0)\n"
@@ -2809,12 +2834,21 @@ public final class SteelMetalSolver {
         enc.setBuffer(M("worldGravity"), offset: 0, index: 27)
         if let scratch = bModel["largeDynamicsScratch"] { enc.setBuffer(scratch, offset: 0, index: 28) }
         let dynamicsCount = contactProbeBatch?.nominalArticulations ?? model.articulationCount
-        dispatch(enc, dynamics, threads: dynamicsCount, threadgroup: assemblesMassInThreadgroup ? 1 : 0)
+        dispatch(enc, dynamics, threads: dynamicsCount, threadgroup: dynamicsSingleThreadgroup ? 1 : 0)
         if runGroupFactor, let groupedMassFactor {
             enc.setBuffer(M("groupedMassFactorArticulations"), offset: 0, index: 24)
             enc.setComputePipelineState(groupedMassFactor)
-            enc.dispatchThreadgroups(MTLSize(width: groupedMassFactorCount, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+            if sparseMassWarpsPerGroup > 0 {
+                var groupCount = UInt32(groupedMassFactorCount)
+                enc.setBuffer(M("sparseMassPlan"), offset: 0, index: 29)
+                enc.setBytes(&groupCount, length: MemoryLayout<UInt32>.stride, index: 30)
+                let groups = (groupedMassFactorCount + sparseMassWarpsPerGroup - 1) / sparseMassWarpsPerGroup
+                enc.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: sparseMassWarpsPerGroup * 32, height: 1, depth: 1))
+            } else {
+                enc.dispatchThreadgroups(MTLSize(width: groupedMassFactorCount, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+            }
         }
         contactProbeBatch?.shareDynamics(self, enc)
         try recordingTape?.capture(enc, dt: dt)
@@ -3456,5 +3490,159 @@ public final class SteelMetalSolver {
         recordingTape?.collectLoad(enc, positionVelocity: needsVelocitySolve ? bVSnap : bVOut)
         if debugGroups { enc.popDebugGroup() }
         return enc
+    }
+}
+
+/// Topology-derived fill-free sparsity plan for homogeneous 24-64 DOF trees.
+/// Packed as a single read-only `Int32` buffer consumed by `steel_sparse_mass_factor`,
+/// one 32-lane SIMD group per articulation.
+struct SparseMassPlan {
+    let dofCount: Int
+    let nonzeroCount: Int
+    let levelCount: Int
+    let warpsPerGroup: Int
+    let data: [Int32]
+
+    static func build(
+        model: SteelModel, articulations: [UInt32], maxThreadgroupBytes: Int
+    ) -> SparseMassPlan? {
+        guard let firstArt = articulations.first else { return nil }
+        let a0 = Int(firstArt)
+        let n = Int(model.articulationDofCount[a0])
+        guard (1...64).contains(n) else { return nil }
+        let jStart0 = Int(model.articulationJointStart[a0])
+        let jEnd0 = Int(model.articulationJointStart[a0 + 1])
+        let jCount = jEnd0 - jStart0
+        guard jCount > 0 else { return nil }
+
+        var localParents = [Int](repeating: -1, count: jCount)
+        var localDofCounts = [Int](repeating: 0, count: jCount)
+        for lj in 0..<jCount {
+            let j = jStart0 + lj
+            let anc = Int(model.jointAncestor[j])
+            localParents[lj] = anc >= 0 ? anc - jStart0 : -1
+            localDofCounts[lj] = Int(model.jointQdStart[j + 1] - model.jointQdStart[j])
+            if localParents[lj] >= lj || localParents[lj] < -1 { return nil }
+        }
+        // Require homogeneous topology across all eligible articulations.
+        for raw in articulations.dropFirst() {
+            let a = Int(raw)
+            if Int(model.articulationDofCount[a]) != n { return nil }
+            let js = Int(model.articulationJointStart[a])
+            let je = Int(model.articulationJointStart[a + 1])
+            if je - js != jCount { return nil }
+            for lj in 0..<jCount {
+                let j = js + lj
+                let anc = Int(model.jointAncestor[j])
+                let lp = anc >= 0 ? anc - js : -1
+                let dc = Int(model.jointQdStart[j + 1] - model.jointQdStart[j])
+                if lp != localParents[lj] || dc != localDofCounts[lj] { return nil }
+            }
+        }
+
+        var dofJoint = [Int32](repeating: 0, count: n)
+        var jointDofStart = [Int](repeating: 0, count: jCount + 1)
+        var cursor = 0
+        for lj in 0..<jCount {
+            jointDofStart[lj] = cursor
+            for _ in 0..<localDofCounts[lj] {
+                dofJoint[cursor] = Int32(lj)
+                cursor += 1
+            }
+        }
+        jointDofStart[jCount] = cursor
+        guard cursor == n else { return nil }
+
+        // CSR lower-triangle ancestor pattern in original parent-first DOF order.
+        var rowStart = [Int32](repeating: 0, count: n + 1)
+        var entryRow: [Int32] = []
+        var entryCol: [Int32] = []
+        var lookup = [Int32](repeating: -1, count: n * n)
+        for r in 0..<n {
+            var cols: [Int] = []
+            var j = Int(dofJoint[r])
+            while j >= 0 {
+                let ds = jointDofStart[j], de = jointDofStart[j + 1]
+                for c in ds..<min(de, r + 1) { cols.append(c) }
+                j = localParents[j]
+            }
+            cols.sort()
+            guard cols.last == r else { return nil }
+            for c in cols {
+                lookup[r * n + c] = Int32(entryCol.count)
+                entryRow.append(Int32(r))
+                entryCol.append(Int32(c))
+            }
+            rowStart[r + 1] = Int32(entryCol.count)
+        }
+        let nnz = entryCol.count
+
+        // CSC column entries: diagonal first, then descendants in descending row
+        // order so left-looking reverse Cholesky matches right-looking order.
+        var colStart = [Int32](repeating: 0, count: n + 1)
+        var colEntries: [Int32] = []
+        colEntries.reserveCapacity(nnz)
+        for k in 0..<n {
+            colStart[k] = Int32(colEntries.count)
+            colEntries.append(rowStart[k + 1] - 1)
+            for d in stride(from: n - 1, through: k + 1, by: -1) {
+                let e = lookup[d * n + k]
+                if e >= 0 { colEntries.append(e) }
+            }
+            colStart[k + 1] = Int32(colEntries.count)
+        }
+
+        // Bottom-up dependency levels: level 0 = leaves, levelCount-1 = root.
+        var level = [Int](repeating: 0, count: n)
+        for k in stride(from: n - 1, through: 0, by: -1) {
+            var maxChild = -1
+            let cs = Int(colStart[k]), ce = Int(colStart[k + 1])
+            for q in (cs + 1)..<ce {
+                let d = Int(entryRow[Int(colEntries[q])])
+                if level[d] > maxChild { maxChild = level[d] }
+            }
+            level[k] = maxChild + 1
+        }
+        let levelCount = (level.max() ?? 0) + 1
+        var levelColStart = [Int32](repeating: 0, count: levelCount + 1)
+        var levelCols: [Int32] = []
+        levelCols.reserveCapacity(n)
+        var levelEntryStart = [Int32](repeating: 0, count: levelCount + 1)
+        var levelEntries: [Int32] = []
+        levelEntries.reserveCapacity(nnz - n)
+        for lv in 0..<levelCount {
+            levelColStart[lv] = Int32(levelCols.count)
+            for k in 0..<n where level[k] == lv { levelCols.append(Int32(k)) }
+            levelColStart[lv + 1] = Int32(levelCols.count)
+
+            levelEntryStart[lv] = Int32(levelEntries.count)
+            for e in 0..<nnz where entryRow[e] != entryCol[e] && level[Int(entryRow[e])] == lv {
+                levelEntries.append(Int32(e))
+            }
+            levelEntryStart[lv + 1] = Int32(levelEntries.count)
+        }
+
+        // Threadgroup budget per SIMD group: factor[nnz], forces[6n], motions[6n], scale[n], rhs[n].
+        let bytesPerWarp = (nnz + n * 14) * MemoryLayout<Float>.stride
+        let maxWarps = min(4, maxThreadgroupBytes / bytesPerWarp)
+        guard maxWarps >= 1 else { return nil }
+        let warpsPerGroup = min(maxWarps, articulations.count)
+
+        var data: [Int32] = []
+        data.reserveCapacity(n + (n + 1) + nnz + nnz + (n + 1) + nnz + (levelCount + 1) + n + (levelCount + 1) + (nnz - n))
+        data += dofJoint
+        data += rowStart
+        data += entryRow
+        data += entryCol
+        data += colStart
+        data += colEntries
+        data += levelColStart
+        data += levelCols
+        data += levelEntryStart
+        data += levelEntries
+
+        return SparseMassPlan(
+            dofCount: n, nonzeroCount: nnz, levelCount: levelCount,
+            warpsPerGroup: warpsPerGroup, data: data)
     }
 }
