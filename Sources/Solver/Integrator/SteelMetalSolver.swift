@@ -171,10 +171,16 @@ public final class SteelMetalSolver {
     let publishMotion: MTLComputePipelineState
     let publishPrescribedMotion: MTLComputePipelineState?
     let dynamics: MTLComputePipelineState
-    let groupedMassFactor: MTLComputePipelineState?
-    let groupedMassFactorCount: Int
+    struct MassFactorDispatch {
+        let pipeline: MTLComputePipelineState
+        var count: Int
+        let sparseWarps: Int
+    }
+    static let denseMassBatchLimit = 128
+    let groupedMassFactor: MassFactorDispatch?
+    let probeDenseChainFactor: MTLComputePipelineState?
+    var groupedMassFactorCount: Int { groupedMassFactor?.count ?? 0 }
     let assemblesMassInThreadgroup: Bool
-    let sparseMassWarpsPerGroup: Int
     let dynamicsSingleThreadgroup: Bool
     var contacts: MTLComputePipelineState
     /// Built-in contact reuse across substeps (`contactCadence`).
@@ -685,12 +691,13 @@ public final class SteelMetalSolver {
         let hasJointFrictionLoad = model.jointFrictionLoadCoefficient.contains { $0 > 0 }
         // Eligible 24-64 DOF articulations with a homogeneous tree topology use a
         // sparse SIMD-group-per-articulation factor in shared memory at any batch
-        // size. Heterogeneous small batches fall back to the dense threadgroup
+        // size. Small batches of chains or heterogeneous trees use the dense threadgroup
         // factor; long chains (>64 DOFs) use the device-backed group factor.
         let minGroupDofs = 24
         let localMatrixBytes = (dynamicsDofs * dynamicsDofs + 2 * dynamicsDofs) * MemoryLayout<Float>.stride
-        let smallTrees = model.articulationCount <= 128 && (minGroupDofs...64).contains(widest)
-            && localMatrixBytes <= dev.maxThreadgroupMemoryLength
+        let denseMatrixFits = localMatrixBytes <= dev.maxThreadgroupMemoryLength
+        let smallTrees = model.articulationCount <= Self.denseMassBatchLimit
+            && (minGroupDofs...64).contains(widest) && denseMatrixFits
         var groupedArticulations: [UInt32] = []
         var sparseMassPlan: SparseMassPlan?
         if (minGroupDofs...64).contains(widest) && !hasJointFrictionLoad {
@@ -702,7 +709,7 @@ public final class SteelMetalSolver {
             }
             if let plan = SparseMassPlan.build(
                 model: model, articulations: candidates,
-                maxThreadgroupBytes: dev.maxThreadgroupMemoryLength) {
+                maxThreadgroupBytes: dev.maxThreadgroupMemoryLength), !(smallTrees && plan.isDenseChain) {
                 sparseMassPlan = plan
                 groupedArticulations = candidates
             } else if smallTrees {
@@ -722,10 +729,11 @@ public final class SteelMetalSolver {
                 if (depth.max() ?? 0) > 64 { groupedArticulations.append(UInt32(a)) }
             }
         }
-        groupedMassFactorCount = groupedArticulations.count
-        sparseMassWarpsPerGroup = sparseMassPlan?.warpsPerGroup ?? 0
+        // A large FD scratch batch can represent a small nominal batch of chains.
+        // In that case the nominal worlds use the same dense factor as the ordinary step.
+        let needsProbeDenseFactor = contactProbeLibrary && denseMatrixFits && sparseMassPlan?.isDenseChain == true
         assemblesMassInThreadgroup = (sparseMassPlan != nil || smallTrees) && !groupedArticulations.isEmpty
-        dynamicsSingleThreadgroup = assemblesMassInThreadgroup && model.articulationCount <= 128
+        dynamicsSingleThreadgroup = assemblesMassInThreadgroup && model.articulationCount <= Self.denseMassBatchLimit
         let hasGeneralJoints = model.jointType.contains(SteelJointType.d6.rawValue)
         // Live drive gains and effort bounds can activate a velocity-limited drive.
         let liveScalarDOFs = options.integrator == .semiImplicitEuler
@@ -747,7 +755,7 @@ public final class SteelMetalSolver {
             device: dev, maxRows: capacity.maxRowsPerWorld,
             blockDofs: dynamicsBlockDofs, serialWorldDofs: dynamicsWorldDofs,
             dynamicsDofs: dynamicsDofs, dynamicsJoints: dynamicsJoints,
-            smallGroupMass: assemblesMassInThreadgroup && sparseMassPlan == nil,
+            smallGroupMass: (assemblesMassInThreadgroup && sparseMassPlan == nil) || needsProbeDenseFactor,
             sparseGroupMass: sparseMassPlan,
             hasGeneralJoints: hasGeneralJoints, hasJointFrictionLoad: hasJointFrictionLoad,
             hasBodyDamping: hasBodyDamping, hasBodyDepenetration: hasBodyDepenetration,
@@ -780,8 +788,10 @@ public final class SteelMetalSolver {
         updateSleep = try pipeline("steel_update_sleep")
         publishPrescribedMotion = model.kinematicRotations.isEmpty ? nil : try pipeline("steel_publish_prescribed_motion")
         dynamics = try pipeline("steel_dynamics")
-        groupedMassFactor = groupedArticulations.isEmpty ? nil
-            : try pipeline(sparseMassPlan != nil ? "steel_sparse_mass_factor" : "steel_group_mass_factor")
+        groupedMassFactor = groupedArticulations.isEmpty ? nil : try MassFactorDispatch(
+            pipeline: pipeline(sparseMassPlan == nil ? "steel_group_mass_factor" : "steel_sparse_mass_factor"),
+            count: groupedArticulations.count, sparseWarps: sparseMassPlan?.warpsPerGroup ?? 0)
+        probeDenseChainFactor = needsProbeDenseFactor ? try pipeline("steel_group_mass_factor") : nil
         contacts = try pipeline("steel_contacts")
         contactsCaptureLocal = try pipeline("steel_contacts_capture_local")
         contactsRefresh = try pipeline("steel_contacts_refresh")
@@ -2721,9 +2731,8 @@ public final class SteelMetalSolver {
         var pVel = params(
             dt: dt, velocityPass: true,
             pairCount: activePairCount)
-        // Probe replicas share the nominal dynamics. Their nominal solver must
-        // complete the factor inline before shareDynamics copies it.
-        let runGroupFactor = refreshMass && groupedMassFactor != nil && contactProbeBatch == nil
+        let massFactor = contactProbeBatch?.nominalMassFactor ?? groupedMassFactor
+        let runGroupFactor = refreshMass && (massFactor?.count ?? 0) > 0
         p.refreshMass = runGroupFactor ? 2 : (refreshMass ? 1 : 0)
         pVel.refreshMass = p.refreshMass
         let compound = useExternalContacts && p.newtonFriction == 2 ? compoundPatches : nil
@@ -2835,18 +2844,18 @@ public final class SteelMetalSolver {
         if let scratch = bModel["largeDynamicsScratch"] { enc.setBuffer(scratch, offset: 0, index: 28) }
         let dynamicsCount = contactProbeBatch?.nominalArticulations ?? model.articulationCount
         dispatch(enc, dynamics, threads: dynamicsCount, threadgroup: dynamicsSingleThreadgroup ? 1 : 0)
-        if runGroupFactor, let groupedMassFactor {
+        if runGroupFactor, let massFactor {
             enc.setBuffer(M("groupedMassFactorArticulations"), offset: 0, index: 24)
-            enc.setComputePipelineState(groupedMassFactor)
-            if sparseMassWarpsPerGroup > 0 {
-                var groupCount = UInt32(groupedMassFactorCount)
+            enc.setComputePipelineState(massFactor.pipeline)
+            if massFactor.sparseWarps > 0 {
+                var groupCount = UInt32(massFactor.count)
                 enc.setBuffer(M("sparseMassPlan"), offset: 0, index: 29)
                 enc.setBytes(&groupCount, length: MemoryLayout<UInt32>.stride, index: 30)
-                let groups = (groupedMassFactorCount + sparseMassWarpsPerGroup - 1) / sparseMassWarpsPerGroup
+                let groups = (massFactor.count + massFactor.sparseWarps - 1) / massFactor.sparseWarps
                 enc.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: sparseMassWarpsPerGroup * 32, height: 1, depth: 1))
+                    threadsPerThreadgroup: MTLSize(width: massFactor.sparseWarps * 32, height: 1, depth: 1))
             } else {
-                enc.dispatchThreadgroups(MTLSize(width: groupedMassFactorCount, height: 1, depth: 1),
+                enc.dispatchThreadgroups(MTLSize(width: massFactor.count, height: 1, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
             }
         }
@@ -3502,6 +3511,9 @@ struct SparseMassPlan {
     let levelCount: Int
     let warpsPerGroup: Int
     let data: [Int32]
+
+    // A fully populated triangle has only one pivot per dependency level.
+    var isDenseChain: Bool { levelCount == dofCount }
 
     static func build(
         model: SteelModel, articulations: [UInt32], maxThreadgroupBytes: Int

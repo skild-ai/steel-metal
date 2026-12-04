@@ -15,6 +15,7 @@ final class SteelContactProbeBatch {
     let base: Int
     let sources, targets, bodies, perturbations, stationaryLinks, articulationOrder: MTLBuffer
     private let sharedDynamics: [(buffer: MTLBuffer, wordsPerWorld: Int)]
+    let nominalMassFactor: SteelMetalSolver.MassFactorDispatch?
     let nominalArticulations: Int
     let historyTable: [SteelResidentSegmentGPU]
     let historyBuffers: [MTLBuffer]
@@ -89,6 +90,19 @@ final class SteelContactProbeBatch {
         }
         nominalArticulations = nominal.count
         articulationOrder = try buffer(nominal)
+        if var factor = solver.groupedMassFactor {
+            // The grouped IDs are in model order. The validated world-major
+            // layout puts all nominal IDs first, including in scenes with fixed terrain.
+            let ids = solver.bModel["groupedMassFactorArticulations"]!.contents().assumingMemoryBound(to: UInt32.self)
+            let ordered = UnsafeBufferPointer(start: ids, count: factor.count)
+            factor.count = ordered.prefix { Int($0) < nominal.count }.count
+            if nominal.count <= SteelMetalSolver.denseMassBatchLimit, let dense = solver.probeDenseChainFactor {
+                factor = .init(pipeline: dense, count: factor.count, sparseWarps: 0)
+            }
+            nominalMassFactor = factor
+        } else {
+            nominalMassFactor = nil
+        }
         stationaryLinks = try buffer(
             (0..<n).map { body -> UInt32 in
                 let articulation = Int(model.jointArticulation[body])

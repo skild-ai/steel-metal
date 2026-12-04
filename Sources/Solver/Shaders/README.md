@@ -12,10 +12,10 @@ and inverse dynamics on one lane each, and on a mass refresh
 to four SIMD groups per threadgroup) to assemble only the ancestor nonzeros,
 equilibrate, run left-looking level-parallel fill-free reverse Cholesky, and
 solve the triangular system in shared memory across any batch size.
-Heterogeneous small batches (`articulationCount <= 128`) fall back to the dense
-threadgroup `steel_group_mass_factor` kernel, and deep chains (`> 64` DOFs) use
-it with a device-backed matrix. A finite-difference probe batch finishes its
-nominal factor inline before sharing it with its probe lanes.
+Fully dense chains and heterogeneous trees use the dense threadgroup kernel in
+small batches (at most 128 articulations). Deep chains (over 64 DOFs) use it
+with a device-backed matrix. Finite-difference probes factor only the nominal
+worlds with the ordinary step’s kernel, then share the result with the probe lanes.
 
 External contact slots hold the persistent feature slot of each witness (0–7).
 Geometry decides on the GPU whether to emit wrench rows or all point witnesses.
