@@ -505,3 +505,76 @@ def test_ball_friction_sticking_and_sliding_axes():
                                          (0 * seed, seed, signed(v1[:, axis], width))]:
                 grad = tape.backward(pose, rate)
                 np.testing.assert_allclose(grad["qd"][0], expected, rtol=.01, atol=.0003)
+
+
+@pytest.mark.parametrize("preset", ["default", "newton"])
+@pytest.mark.parametrize("scalar", [1., .64, -.64])
+def test_ball_spring_in_left_rotation_tangents(preset, scalar):
+    joint = sm.Link(joint="ball", inertia=(.4,) * 3, passive_stiffness=18., passive_damping=.2)
+    with serial(scene(joint), 7, dt=.025, preset=preset, contacts="auto") as sim:
+        q, v = state(sim)
+        axis = np.array([.3, -.4, np.sqrt(.75)])
+        xyz = np.sqrt(1 - scalar**2) * axis
+        q[:] = [*xyz, scalar]
+        v[:] = [1.3, -.8, 2.1]
+        width = .001
+        for d, unit in enumerate(np.eye(3)):
+            for j, sign in enumerate((1, -1)):
+                a = sign * np.sin(width / 2) * unit
+                b = np.cos(width / 2)
+                q[1 + 2*d + j] = [*(b * xyz + scalar * a + np.cross(a, xyz)), b * scalar - a @ xyz]
+        sim.set_state(q, v)
+        seed = np.tile([-.2, .7, .3], (len(q), 1)).astype("f")
+        start = sim.snapshot()
+        sim.step(1)
+        measured = signed(state(sim)[1] @ seed[0], width)
+        sim.restore(start)
+        tape = record(sim)
+        grad = tape.backward(0 * seed, seed)
+        np.testing.assert_allclose(grad["q_tangent"][0], measured, rtol=.004, atol=.00035)
+
+
+def test_exponential_rotation_rate_pullback():
+    ball = sm.Link(joint="ball", inertia=(.4,) * 3)
+    with serial(scene(ball), 7, dt=.025, preset="default", contacts="auto") as sim:
+        q, v = state(sim)
+        v[:] = [8., -6., 4.]
+        width = .005
+        for axis in range(3):
+            v[1 + 2 * axis, axis] += width
+            v[2 + 2 * axis, axis] -= width
+        sim.set_state(q, v)
+        start = sim.snapshot()
+        sim.step(1)
+        q1, _ = state(sim)
+        xyz, w = q1[:, :3], q1[:, 3:]
+        tangent = (xyz[1::2] * w[2::2] - w[1::2] * xyz[2::2] - np.cross(xyz[1::2], xyz[2::2])) / width
+        sim.restore(start)
+        tape = record(sim)
+        for axis in range(3):
+            seed = basis(v, axis)
+            grad = tape.backward(seed, 0 * seed)
+            np.testing.assert_allclose(grad["qd"][0], tangent[:, axis], rtol=.005, atol=.00003)
+
+
+def test_d6_passive_spring_uses_each_axis():
+    joint = sm.Link(joint="d6", mass=2., inertia=(.4,) * 3,
+                    linear_axes=[sm.JointAxis((1, 0, 0), passive_stiffness=13.)],
+                    angular_axes=[sm.JointAxis((0, 1, 0), passive_stiffness=7.)])
+    with serial(scene(joint), 5, dt=.02, contacts="auto") as sim:
+        q, v = state(sim)
+        q[:] = [.2, -.3]
+        width = .001
+        for d in range(2):
+            q[1 + 2 * d, d] += width
+            q[2 + 2 * d, d] -= width
+        sim.set_state(q, v)
+        start = sim.snapshot()
+        sim.step(1)
+        expected = signed(state(sim)[1], width)
+        sim.restore(start)
+        tape = record(sim)
+        for d in range(2):
+            seed = basis(v, d)
+            grad = tape.backward(0 * seed, seed)
+            np.testing.assert_allclose(grad["q_tangent"][0], expected[:, d], atol=.00003)

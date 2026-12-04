@@ -43,7 +43,9 @@ kernel void contact_realized_drives(constant Config& c [[buffer(0)]],
                 // An interior dry-friction impulse constrains the rate to zero.
                 // At the bound the impulse is locally constant. Preserve any
                 // position-limit slope already recorded on this coordinate.
-                if (abs(lambda[r]) < c.dt * params[9 * size + i])
+                float bound = c.dt * params[9 * size + i];
+                // Accumulating a saturated impulse can round one ULP inside the box.
+                if (abs(lambda[r]) < nextafter(bound, 0.f))
                     stopMode = 1;
             } else if (lambda[r] > 1e-8f) {
                 jointVelocitySlope = kind == 4 ? 0.f : -(phi[r] < 0 ? settings.beta : 1.f) / c.dt;

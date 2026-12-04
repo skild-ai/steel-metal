@@ -249,15 +249,20 @@ public final class SteelBackwardTape {
             }
             return SIMD4(m.jointAncestor[j], m.jointChild[j], kind, m.jointQdStart[j])
         }
-        let constantScalarMass = (0..<m.articulationCount).allSatisfy { a in
+        let constantMass = (0..<m.articulationCount).allSatisfy { a in
             let begin = Int(m.articulationJointStart[a]), end = Int(m.articulationJointStart[a + 1])
             return (begin..<end).allSatisfy { j in
                 let k = m.jointType[j]
+                if k == SteelJointType.ball.rawValue && end == begin + 1 {
+                    let body = Int(m.jointChild[j]), inertia = m.bodyInertia[body]
+                    return m.jointXc[j].position == m.bodyCom[body]
+                        && inertia.x == inertia.y && inertia.x == inertia.z
+                }
                 return k == SteelJointType.fixed.rawValue || k == SteelJointType.prismatic.rawValue
                     || (m.articulationDofCount[a] == 1 && k == SteelJointType.revolute.rawValue)
             }
         }
-        guard solver.options.integrator == .semiImplicitEuler || constantScalarMass,
+        guard solver.options.integrator == .semiImplicitEuler || constantMass,
             tree.allSatisfy({ ($0.z != 3 || $0.x < 0) }),
             !solver.hasPrescribedMotion, m.authoredLinearDamping == 0, m.authoredAngularDamping == 0,
             w <= Int(UInt32.max) / 2 / n / n
@@ -575,6 +580,7 @@ public final class SteelBackwardTape {
         }
         if let geo = geometry { enc.setBuffer(geo.loads, offset: 0, index: 16) }
         enc.setBuffer(m["dofParams"]!, offset: 0, index: 17)
+        enc.setBuffer(m["jointXp"]!, offset: 0, index: 18)
         solver.dispatch(enc, geometry?.differentiate ?? free.differentiate, threads: 2 * dofCount, threadgroup: 32)
     }
 
@@ -604,6 +610,8 @@ public final class SteelBackwardTape {
         // Record its normalized quaternion increment after active rows are finalized.
         defer {
             if let free = freeMotion {
+                var newton: UInt32 = solver.options.integrator == .semiImplicitEuler ? 1 : 0
+                enc.setBytes(&newton, length: 4, index: 4)
                 bind(enc, free.rotation, [coordinates, positionVelocity, free.active], dofCount)
                 if let b = blocks, let geo = geometry {
                     enc.setBuffer(geo.sources, offset: 0, index: 7)

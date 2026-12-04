@@ -254,6 +254,9 @@ inline float mdot(MotionDual a, MotionDual b) {
 inline float3 frotate(float4 q, float3 x) {
     return x + 2 * cross(q.xyz, cross(q.xyz, x) + q.w * x);
 }
+inline float4 compose_rotation(float4 a, float4 b) {
+    return float4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
 inline MotionDual moving_vector(float3 x, float3 theta) {
     return {x, cross(theta, x)};
 }
@@ -336,6 +339,7 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
                                       device const float4* applied [[buffer(16)]],
 #endif
                                       device const float* dofParams [[buffer(17)]],
+                                      device const Pose* xp [[buffer(18)]],
                                       uint id [[thread_position_in_grid]]) {
     const uint w = id / (2 * N), col = id % (2 * N);
     if (w >= c.worlds)
@@ -445,6 +449,30 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
             result[d] += dofParams[7 * p.totalDofs + w * N + d];
         if (t.type >= 128 && dq >= d && dq < d + general_count(t))
             result[dq] += dofParams[7 * p.totalDofs + w * N + dq];
+        if (t.type == 4 && !p.newtonIntegrator && dq >= d && dq < d + 3) {
+            float stiffness = dofParams[7 * p.totalDofs + w * N + d];
+            if (stiffness > 0) {
+                // Differentiate the principal rotation vector in the joint's left tangent frame.
+                // The FK buffers retain the pre-step frames. The coordinate buffer
+                // already holds the integrated state when contact capture runs.
+                float4 parent = xp[first + j].q;
+                if (t.parent >= 0)
+                    parent = compose_rotation(poses[w * c.bodies + tree[t.parent].child].q, parent);
+                float4 child = compose_rotation(poses[w * c.bodies + t.child].q, xc[first + j].q);
+                float4 r = normalize(compose_rotation(float4(-parent.xyz, parent.w), child));
+                if (r.w < 0) r = -r;
+                float s = length(r.xyz);
+                float halfAngle = atan2(s, r.w);
+                float3 phi = s > 1e-7f ? r.xyz * (2 * halfAngle / s) : 2 * r.xyz;
+                float3 axis = 0;
+                axis[dq - d] = 1;
+                float a = halfAngle < .01f ? 1.f / 12.f + halfAngle * halfAngle / 180.f
+                    : (1 - halfAngle * r.w / s) / (4 * halfAngle * halfAngle);
+                float3 firstCross = cross(phi, axis);
+                float3 column = axis - .5f * firstCross + a * cross(phi, firstCross);
+                for (int k = 0; k < 3; ++k) result[d + k] += stiffness * column[k];
+            }
+        }
         if (t.parent >= 0) {
             b[t.parent].force = b[t.parent].force + s.force;
             b[t.parent].moment = b[t.parent].moment + s.moment + mcross(s.separation, s.force);
@@ -455,7 +483,7 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
     if (dv >= 0) {
         uint index = w * N + dv;
         float stiffness = dofParams[7 * p.totalDofs + index];
-        result[dv] += dofParams[8 * p.totalDofs + index] + (p.newtonIntegrator ? 0.f : c.dt * stiffness);
+        result[dv] += max(dofParams[8 * p.totalDofs + index], 0.f) + (p.newtonIntegrator ? 0.f : c.dt * stiffness);
     }
 }
 
@@ -466,6 +494,7 @@ kernel void free_root_rotation(constant Config& c [[buffer(0)]],
                                device const int* coord [[buffer(1)]],
                                device const float* velocity [[buffer(2)]],
                                device float4* active [[buffer(3)]],
+                               constant uint& newton [[buffer(4)]],
                                uint i [[thread_position_in_grid]]) {
     if (i >= c.worlds * N
         || (coord[i] != INT_MIN && (coord[i] <= INT_MIN + 2 || coord[i] > -2 || (-2 - coord[i]) % 6 != 3)))
@@ -473,8 +502,9 @@ kernel void free_root_rotation(constant Config& c [[buffer(0)]],
     float3 omega = float3(velocity[i], velocity[i + 1], velocity[i + 2]);
     float4 delta = normalize(float4(0.5f * c.dt * omega, 1));
     for (int axis = 0; axis < 3; ++axis) {
-        active[i + axis].xy = float2(delta[axis], delta.w);
+        active[i + axis].xy = newton ? float2(delta[axis], delta.w) : float2(c.dt * omega[axis], 0);
         // Preserve a sticking angular coordinate through rotation capture.
-        active[i + axis].w = active[i + axis].w > 0 ? 2 + axis : -2 - axis;
+        int tag = (newton ? 2 : 5) + axis;
+        active[i + axis].w = active[i + axis].w > 0 ? tag : -tag;
     }
 }

@@ -247,6 +247,39 @@ inline void contract_free_motion_column(uint w, int d, uint total, device const 
 }
 
 // Shared by the serial command encoder and the MLX Metal stream.
+// The sign records a sticking (+) or free (-) axis. The magnitude identifies
+// a scalar stop (1), the three normalized-Euler axes (2..4), or exponential axes (5..7).
+inline bool rotation_start(float tag) {
+    return abs(tag) == 2 || abs(tag) == 5;
+}
+struct TapeRotation {
+    float4 delta;
+    float3 axisAngle;
+    bool exponential;
+};
+inline TapeRotation tape_rotation(device const float4* axes) {
+    float3 x = float3(axes[0].x, axes[1].x, axes[2].x);
+    if (abs(axes[0].w) == 2) return {float4(x, axes[0].y), float3(0), false};
+    float angle = length(x);
+    float halfAngle = .5f * angle;
+    float scale = angle > 1e-4f ? sin(halfAngle) / angle : .5f - angle * angle / 48;
+    return {float4(x * scale, cos(halfAngle)), x, true};
+}
+// Jacobian of a left rotation increment wrt dt * angular velocity, or its transpose.
+inline float3 rotation_rate(TapeRotation r, float3 x, bool transpose) {
+    float sign = transpose ? -1.f : 1.f;
+    if (!r.exponential) return r.delta.w * (r.delta.w * x + sign * cross(r.delta.xyz, x));
+    float theta2 = dot(r.axisAngle, r.axisAngle);
+    float a = .5f - theta2 / 24, b = 1.f / 6 - theta2 / 120;
+    if (theta2 > .0025f) {
+        float theta = sqrt(theta2);
+        a = 2 * dot(r.delta.xyz, r.delta.xyz) / theta2;
+        b = (1 - sin(theta) / theta) / theta2;
+    }
+    float3 first = cross(r.axisAngle, x);
+    return x + sign * a * first + b * cross(r.axisAngle, first);
+}
+
 inline void backward_vjp(thread const Config& c,
                       device const float* factors,
                       device const float4* jac,
@@ -279,18 +312,19 @@ inline void backward_vjp(thread const Config& c,
         if (freeGains && freeGains[base + d].w < 0)
             kick[d] = freeGains[base + d].z * seeds[total + base + d] + drift * position[d];
     }
-    // Transpose of q' = normalize([dt*omega/2, 1]) * q in world left tangents.
+    // Pull rotation seeds back in world-left tangents.
     if (freeGains)
         for (int d = 0; d + 2 < N; ++d) {
             uint i = base + d;
-            if (abs(freeGains[i].w) != 2)
+            if (!rotation_start(freeGains[i].w))
                 continue;
-            float3 v = float3(freeGains[i].x, freeGains[i + 1].x, freeGains[i + 2].x);
-            float s = freeGains[i].y;
+            TapeRotation r = tape_rotation(freeGains + i);
+            float3 v = r.delta.xyz;
+            float s = r.delta.w;
             float3 g = float3(position[d], position[d + 1], position[d + 2]);
             float3 crossed = cross(v, g);
             float3 prior = g + 2 * (cross(v, crossed) - s * crossed);
-            float3 rate = c.dt * s * (s * g - crossed);
+            float3 rate = c.dt * rotation_rate(r, g, true);
             for (int axis = 0; axis < 3; ++axis) {
                 position[d + axis] = prior[axis];
                 kick[d + axis] = freeGains[i + axis].z * seeds[total + i + axis] + rate[axis];
