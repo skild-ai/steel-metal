@@ -19,6 +19,11 @@ public struct SteelContactPatchLeaf: Sendable, Equatable {
     public var dynamicFriction: Float
     /// A spherical collision witness has a world-normal surface offset on a plane.
     public var isSphere: Bool = false
+    package var isInfinitePlane = false
+    package var surfaceMargin: Float = 0
+    /// Analytic box dimensions and orientation in the same frame as the center.
+    package var boxHalfExtents: F3 = .zero
+    package var boxRotation = SIMD4<Float>(0, 0, 0, 1)
 
     public init(center: F3, radius: Float, dynamicFriction: Float) {
         self.center = center

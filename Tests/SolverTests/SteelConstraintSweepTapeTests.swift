@@ -537,13 +537,23 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
 
     func testConstrainedKineticPoseAtSphereContacts() throws {
         let dt: Float = 0.005, h: Float = 0.0001
-        for (plane, friction) in [(true, Float.zero), (true, 0.55), (false, 0.35)] {
+        let box: SteelShape = .box(F3(0.07, 0.045, 0.07))
+        let cases: [(SteelShape, F3, Float, Bool)] = [
+            (.none, .zero, 0, false), (.none, .zero, 0.55, false),
+            (.sphere(radius: 0.09), F3(0.43, 0.012, -0.087), 0.35, false),
+            (box, F3(0.43, 0.01, -0.064), 0.35, false),  // face
+            (box, F3(0.335, 0.01, -0.055), 0.35, false),  // edge
+            (box, F3(0.335, -0.07, -0.055), 0.35, false),  // vertex
+            (box, F3(0.34, -0.07, -0.055), 0.35, true),  // the moving endpoint carries the support frame
+        ]
+        for (shape, position, friction, movingBox) in cases {
+            let plane = shape == .none
             let roots = SteelArticulation(
                 bodies: [
                     SteelBody(mass: 1.1, inertia: F3(0.02, 0.04, 0.08), com: F3(0.07, -0.02, 0.04)),
                     SteelBody(
                         mass: 0.7, inertia: F3(0.01, 0.02, 0.03), com: F3(0.02, -0.015, 0.04),
-                        shape: .sphere(radius: 0.12), friction: friction),
+                        shape: movingBox ? shape : .sphere(radius: 0.12), friction: friction),
                 ],
                 joints: [
                     SteelJoint(
@@ -557,11 +567,14 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
                         axis: F3(0, 1, 0), armature: 0.009),
                 ])
             let obstacle = SteelArticulation(
-                bodies: [SteelBody(mass: 0, inertia: .zero, shape: .sphere(radius: 0.09), friction: friction)],
+                bodies: [
+                    SteelBody(
+                        mass: 0, inertia: .zero, shape: movingBox ? .sphere(radius: 0.12) : shape, friction: friction)
+                ],
                 joints: [
                     SteelJoint(
                         type: .fixed, parent: -1, child: 0,
-                        parentAnchor: Transform(position: F3(0.43, 0.012, -0.087), rotation: Quat(real: 1, imag: .zero))
+                        parentAnchor: Transform(position: position, rotation: Quat(angle: 0.06, axis: F3(0, 0, 1)))
                     )
                 ])
             var model = SteelModel(articulations: plane ? [roots] : [roots, obstacle], worlds: 5, gravity: .zero)
@@ -619,7 +632,7 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
                     let ad = motion.directPose.contents().assumingMemoryBound(to: Float.self)[out * total + d]
                     XCTAssertEqual(
                         ad, fd, accuracy: 0.0008 + 0.004 * abs(fd),
-                        "plane \(plane), friction \(friction), output \(out), pose \(d)")
+                        "support \(shape) at \(position), friction \(friction), output \(out), pose \(d)")
                 }
             }
         }

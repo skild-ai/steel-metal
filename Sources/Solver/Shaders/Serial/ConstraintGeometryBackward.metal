@@ -140,6 +140,16 @@ kernel void steel_closure_geometry_pull(constant Params& P [[buffer(0)]],
 
 // Row construction can use the material surface or a shared midpoint. Keep
 // the unshifted collision witnesses as well as the actual force application points.
+enum SweepContactFeature {
+    CONTACT_MATERIAL = 0,
+    CONTACT_PLANE_A,
+    CONTACT_PLANE_B,
+    CONTACT_SPHERES,
+    CONTACT_BOX_FACE,
+    CONTACT_BOX_EDGE,
+    CONTACT_BOX_VERTEX,
+    CONTACT_BOX_IS_B = 16
+};
 struct SweepContact {
     int4 bodies;       // A, B, normal/tangent axis, analytic feature kind
     float4 rowA, rowB; // xyz application point
@@ -159,9 +169,11 @@ kernel void steel_record_contact_geometry(constant Params& P [[buffer(0)]],
                                           const device float4* size [[buffer(9)]],
                                           const device int* staticType [[buffer(10)]],
                                           const device float4* staticSize [[buffer(11)]],
-                                          const device float* leafRadius [[buffer(12)]],
+                                          const device float4* shapes [[buffer(12)]],
                                           constant uint2& leaves [[buffer(13)]],
                                           device SweepContact* contacts [[buffer(14)]],
+                                          const device XForm* bodyPose [[buffer(15)]],
+                                          const device XForm* staticPose [[buffer(16)]],
                                           uint i [[thread_position_in_grid]]) {
     uint w = i / MAX_ROWS;
     if (i % MAX_ROWS >= uint(counts[w]))
@@ -178,40 +190,64 @@ kernel void steel_record_contact_geometry(constant Params& P [[buffer(0)]],
             StagedContact c = staged[uint(index) / SLOTS_PER_PAIR].contacts[uint(index) % SLOTS_PER_PAIR];
             int4 key = features[index];
             int2 bodies = observed[normalRow].ids.xy;
-            float2 radius = 0;
-            bool plane[2] = {false, false};
+            float2 radius = 0, margin = 0;
+            bool plane[2] = {false, false}, sphere[2] = {false, false};
+            float3 halfBox[2] = {};
+            XForm frame[2] = {};
             for (int end = 0; end < 2; ++end) {
                 int body = bodies[end];
                 if (key.z >= 0) {
                     int shape = key[end];
                     plane[end] = shape < 0;
-                    if (shape >= 0 && uint(shape) < leaves.x)
-                        radius[end] = leafRadius[w * leaves.y + shape];
-                } else if (body >= 0) {
-                    int kind = type[body];
-                    if (kind == SHAPE_SPHERE || kind == SHAPE_CAPSULE)
-                        radius[end] = size[body].x;
-                } else if (body < -1) {
-                    int shape = -2 - body;
-                    if (staticType[shape] == SHAPE_SPHERE)
-                        radius[end] = staticSize[shape].x;
+                    if (shape >= 0 && uint(shape) < leaves.x) {
+                        uint offset = 3 * (w * leaves.y + shape);
+                        float4 center = shapes[offset], size = shapes[offset + 1];
+                        plane[end] = center.w < 0;
+                        sphere[end] = center.w > 0;
+                        radius[end] = max(0.f, center.w);
+                        margin[end] = size.w;
+                        halfBox[end] = size.xyz;
+                        frame[end] = XForm{center, shapes[offset + 2]};
+                        if (body >= 0)
+                            frame[end] = xmul(bodyPose[body], frame[end]);
+                    }
+                } else if (body >= 0 || body < -1) {
+                    bool dynamic = body >= 0;
+                    int idx = dynamic ? body : -2 - body;
+                    int kind = dynamic ? type[idx] : staticType[idx];
+                    float4 dimensions = dynamic ? size[idx] : staticSize[idx];
+                    sphere[end] = kind == SHAPE_SPHERE;
+                    if (sphere[end] || kind == SHAPE_CAPSULE)
+                        radius[end] = dimensions.x;
+                    if (kind == SHAPE_BOX)
+                        halfBox[end] = dimensions.xyz;
+                    frame[end] = dynamic ? bodyPose[idx] : staticPose[idx];
                 } else
                     plane[end] = true;
             }
-            int geometry = plane[0] ? 1 : (plane[1] ? 2 : 0);
-            // The rounded tip of a capsule has the same plane witness as a sphere.
-            // Two finite capsules can instead have an interior segment witness.
-            if (!geometry && all(radius > 0)
-                && (key.z >= 0
-                    || ((bodies.x < 0 || type[bodies.x] == SHAPE_SPHERE)
-                        && (bodies.y < 0 || type[bodies.y] == SHAPE_SPHERE))))
-                geometry = 3;
+            int geometry = plane[0] ? CONTACT_PLANE_A : (plane[1] ? CONTACT_PLANE_B : CONTACT_MATERIAL);
+            float3 edge = 0;
+            int box = sphere[0] ? 1 : 0, ball = 1 - box;
+            if (sphere[0] && sphere[1])
+                geometry = CONTACT_SPHERES;
+            else if (sphere[ball] && all(halfBox[box] > 0)) {
+                // The closest point on an oriented box clamps each coordinate
+                // separately. An interior center projects to the selected exit face.
+                float3 local = xpoint(xinv(frame[box]), frame[ball].p.xyz);
+                bool3 free = abs(local) < halfBox[box];
+                int dimensions = int(free.x) + int(free.y) + int(free.z);
+                geometry = dimensions >= 2 ? CONTACT_BOX_FACE : (dimensions ? CONTACT_BOX_EDGE : CONTACT_BOX_VERTEX);
+                if (dimensions == 1)
+                    edge = qrot(frame[box].q, float3(free));
+            }
+            if (geometry >= CONTACT_BOX_FACE && box == 1)
+                geometry |= CONTACT_BOX_IS_B;
             site.bodies = int4(bodies, int(i) - normalRow, geometry);
-            site.rowA = observed[i].pointA;
-            site.rowB = observed[i].pointB;
-            site.normal = observed[normalRow].direction;
-            site.a = float4(c.pointA.xyz, radius.x);
-            site.b = float4(c.pointB.xyz, radius.y);
+            site.rowA = float4(observed[i].pointA.xyz, edge.x);
+            site.rowB = float4(observed[i].pointB.xyz, edge.y);
+            site.normal = float4(observed[normalRow].direction.xyz, edge.z);
+            site.a = float4(c.pointA.xyz, radius.x + margin.x);
+            site.b = float4(c.pointB.xyz, radius.y + margin.y);
         }
     }
     contacts[i] = site;
@@ -241,9 +277,10 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
     float total = 0;
     for (uint r = w * MAX_ROWS; r < w * MAX_ROWS + uint(counts[w]); ++r) {
         SweepContact site = contacts[r];
-        int kind = site.bodies.w, axis = site.bodies.z;
-        if (kind < 0)
+        int feature = site.bodies.w, axis = site.bodies.z;
+        if (feature < 0)
             continue;
+        int kind = feature & ~CONTACT_BOX_IS_B;
         uint row = seed * P.worldCount * MAX_ROWS + r;
         float3 n = site.normal.xyz, dn = 0;
         float3 at[2] = {site.rowA.xyz, site.rowB.xyz};
@@ -263,17 +300,35 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
                 lever += (side == 0 ? 1.f : -1.f) * surface[side].w * n;
             witness[side] = ends[side].point + cross(ends[side].rotation, lever);
         }
-        if (kind == 3) {
-            float distance = dot(surface[0].xyz - surface[1].xyz, n) + surface[0].w + surface[1].w;
+        float3 core[2] = {surface[0].xyz + surface[0].w * n, surface[1].xyz - surface[1].w * n};
+        if (kind == CONTACT_SPHERES) {
+            float distance = dot(core[0] - core[1], n);
             float3 relative = witness[0] - witness[1];
             if (distance > 0)
                 dn = (relative - n * dot(n, relative)) / distance;
-            witness[0] -= surface[0].w * dn;
-            witness[1] += surface[1].w * dn;
-        } else if (kind > 0) {
-            int plane = kind - 1, other = 1 - plane;
-            witness[plane] = witness[other] - n * dot(n, witness[other]);
+        } else if (kind > CONTACT_MATERIAL) {
+            int support =
+                kind == CONTACT_PLANE_A ? 0 : (kind == CONTACT_PLANE_B ? 1 : int((feature & CONTACT_BOX_IS_B) != 0));
+            int other = 1 - support;
+            float3 omega = ends[support].rotation;
+            // Express the relative velocity in the moving support frame before
+            // projecting onto the active face, line or vertex.
+            float3 relative = witness[other] - witness[support] - cross(omega, core[other] - core[support]);
+            float3 slide = relative - n * dot(n, relative);
+            dn = cross(omega, n);
+            if (kind == CONTACT_BOX_EDGE || kind == CONTACT_BOX_VERTEX) {
+                float3 e = float3(site.rowA.w, site.rowB.w, site.normal.w);
+                slide = e * dot(e, relative); // zero for a vertex
+                float signedDistance = dot(core[other] - core[support], n);
+                if (abs(signedDistance) > 1e-9f) {
+                    float3 radial = relative - slide;
+                    dn += (radial - n * dot(n, radial)) / signedDistance;
+                }
+            }
+            witness[support] += slide;
         }
+        witness[0] -= surface[0].w * dn;
+        witness[1] += surface[1].w * dn;
         if (!axis)
             total += targets[row].x * (dot(n, witness[0] - witness[1]) + dot(dn, surface[0].xyz - surface[1].xyz));
         float3 direction = n, change = dn;

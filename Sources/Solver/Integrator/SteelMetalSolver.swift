@@ -114,7 +114,7 @@ public final class SteelMetalSolver {
     private(set) var sweepTargetPullback: MTLComputePipelineState?
     private(set) var reverseSweepPipeline: MTLComputePipelineState?
     let sweepThreadgroupBytes: Int
-    var sweepLeafRadii: MTLBuffer?
+    var sweepContactShapes: MTLBuffer?
     private(set) var constraintSweepTape: SteelConstraintSweepTape?
     var affineScratch: SteelAffineConstraintResponse.Scratch?
 

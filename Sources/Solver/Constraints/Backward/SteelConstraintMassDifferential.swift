@@ -38,16 +38,19 @@ struct SteelConstraintMassDifferential {
         guard let lib = solver.sweepLibrary,
             let values = solver.device.makeBuffer(length: bytes, options: .storageModePrivate)
         else { throw SteelMetalRunError.scratchAllocationFailed(name: "recorded contact rows", bytes: bytes) }
-        if solver.sweepLeafRadii == nil {
-            var radii = m.contactPatchLeaves.map { $0.isSphere ? $0.radius : 0 }
-            if radii.isEmpty { radii = [0] }
-            guard
-                let buffer = solver.device.makeBuffer(
-                    bytes: radii, length: 4 * radii.count, options: .storageModeShared)
-            else {
-                throw SteelMetalRunError.scratchAllocationFailed(name: "contact leaf radii", bytes: 4 * radii.count)
+        if solver.sweepContactShapes == nil {
+            // Center and dimensions use the owner frame for moving leaves and world space for static leaves.
+            var shapes = m.contactPatchLeaves.flatMap { leaf in
+                [
+                    SIMD4(leaf.center, leaf.isInfinitePlane ? -1 : (leaf.isSphere ? leaf.radius : 0)),
+                    SIMD4(leaf.boxHalfExtents, leaf.surfaceMargin), leaf.boxRotation,
+                ]
             }
-            solver.sweepLeafRadii = buffer
+            if shapes.isEmpty { shapes = [.zero, .zero, .zero] }
+            let bytes = MemoryLayout<SIMD4<Float>>.stride * shapes.count
+            guard let buffer = solver.device.makeBuffer(bytes: shapes, length: bytes, options: .storageModeShared)
+            else { throw SteelMetalRunError.scratchAllocationFailed(name: "contact leaf geometry", bytes: bytes) }
+            solver.sweepContactShapes = buffer
         }
         let offset =
             4 * (8 * count + (solver.compoundPatches == nil ? 0 : SteelMetalSolver.compoundLinkWords(rows: count)))
@@ -64,12 +67,14 @@ struct SteelConstraintMassDifferential {
         let model = solver.bModel
         for (i, b) in [
             solver.bStaged, model["bodyShapeType"]!, model["bodyShapeSize"]!,
-            model["staticShapeType"]!, model["staticShapeSize"]!, solver.sweepLeafRadii!,
+            model["staticShapeType"]!, model["staticShapeSize"]!, solver.sweepContactShapes!,
         ].enumerated() {
             encoder.setBuffer(b, offset: 0, index: i + 7)
         }
         encoder.setBytes(&layout, length: 8, index: 13)
         encoder.setBuffer(values, offset: 0, index: 14)
+        encoder.setBuffer(solver.bBodyQ, offset: 0, index: 15)
+        encoder.setBuffer(model["staticPose"]!, offset: 0, index: 16)
         let kernel = try SteelShaderResources.backwardPipeline("steel_record_contact_geometry", in: lib)
         solver.dispatch(encoder, kernel, threads: count)
         return values
