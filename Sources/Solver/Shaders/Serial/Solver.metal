@@ -7156,7 +7156,11 @@ inline void steel_solve_tangents(int first,
                                  Lambdas rowLambda,
                                  device PatchFrictionAnchor* patchAnchors,
                                  Velocity v,
-                                 bool recordPointHistory = true) {
+                                 bool recordPointHistory = true
+#if STEEL_RECORD_SWEEPS
+                                 , device float* savedTangents = nullptr
+#endif
+                                 ) {
     int g0 = int(w) * MAX_ROWS + first;
     int g1 = g0 + 1;
     float dynamicMu = max(rowMu[g0], 0.0f);
@@ -7234,17 +7238,41 @@ inline void steel_solve_tangents(int first,
     float2 residualToSolve = sliding ? float2(velocity[0], velocity[1]) : solveResidual;
     float2 b = P.omega * residualToSolve - float2(k00 * old[0] + k01 * old[1], k01 * old[0] + k11 * old[1]);
     float2 candidate = steel_friction_disk(k00, k11, k01, b, radius);
+#if STEEL_RECORD_SWEEPS
+    float2 diskInput = b;
+    uint branch = !sliding && hasStaticBand ? 1u : 0u;
+    bool physicalRhs = false;
+#if STEEL_HAS_KINEMATIC_ROTATION
+    physicalRhs = physicalWarmId < 0
+               || (physicalWarmId % WARM_ROWS_PER_PAIR < POINT_WARM_ROWS_PER_PAIR
+                   && !(patchAnchors[physicalWarmId / WARM_ROWS_PER_PAIR].meta.w & ANCHOR_POINT_POSITION));
+#endif
+    if (!sliding || physicalRhs) branch |= 2u;
+#endif
     if ((as_type<uint>(rowContactFlags[g1]) & CONTACT_STARTED_SLIDING) != 0) {
         int base = P.worldCount * MAX_ROWS + normalGlobal;
         float2 start = float2(rowContactFlags[base], rowContactFlags[base + 1]);
         float2 free =
             float2(velocity[0], velocity[1]) - float2(k00 * old[0] + k01 * old[1], k01 * old[0] + k11 * old[1]);
         bool sticking;
-        if (steel_friction_disk_event(k00, k11, k01, free, start, normal, dynamicMu, staticMu, candidate, sticking))
+        if (steel_friction_disk_event(k00, k11, k01, free, start, normal, dynamicMu, staticMu, candidate, sticking)) {
             sliding = !sticking;
+#if STEEL_RECORD_SWEEPS
+            diskInput = free;
+            branch = 4u | uint(sticking) | (physicalRhs ? 2u : 0u);
+#endif
+        }
     }
 
     if (lane == 0) {
+#if STEEL_RECORD_SWEEPS
+        if (savedTangents) {
+            savedTangents[first] = diskInput.x;
+            savedTangents[first + 1] = diskInput.y;
+            // Consecutive pairs are disjoint, so their start indices / 2 are distinct.
+            reinterpret_cast<device uchar*>(savedTangents + MAX_ROWS)[first / 2] = uchar(branch);
+        }
+#endif
         rowLambda[g0] = candidate[0];
         rowLambda[g1] = candidate[1];
         if (materialAnchor) {
@@ -8048,17 +8076,28 @@ kernel void steel_solve_plan(constant Params& P [[buffer(0)]],
 // Clamp the driven coordinate through its exact response without changing motor impulse.
 template <int Lanes, typename Velocity, typename RM, typename RJ, typename RY, typename RI>
 inline void steel_clamp_driven_speeds(int m, uint w, int dofBase, uint lane,
-                                      constant Params& P, RM meta, RJ J, RY Y, RI type, Velocity v) {
+                                      constant Params& P, RM meta, RJ J, RY Y, RI type, Velocity v
+#if STEEL_RECORD_SWEEPS
+                                      , device float* recordedDeltas = nullptr
+#endif
+                                      ) {
     if (!P.fuseVelocityLimits || !P.clampsDrivenVelocities) return;
     for (int i = 0; i < m; ++i) {
         const uint row = w * MAX_ROWS + i;
         if (type[row] != ROW_DRIVE) continue;
+#if STEEL_RECORD_SWEEPS
+        if (recordedDeltas && lane == 0) recordedDeltas[i] = 0;
+#endif
         float limit = as_type<float>(meta[row * 8 + 5]);
         float diagonal = as_type<float>(meta[row * 8 + 6]);
         if (!(limit > 0 && isfinite(limit) && diagonal > 0)) continue;
         float speed = steel_row_dot<Lanes>(int(row), meta, J, dofBase, lane, v);
         if (abs(speed) > limit) {
-            steel_row_add<Lanes>(int(row), (clamp(speed, -limit, limit) - speed) / diagonal, meta, Y, dofBase, lane, v);
+            float delta = (clamp(speed, -limit, limit) - speed) / diagonal;
+#if STEEL_RECORD_SWEEPS
+            if (recordedDeltas && lane == 0) recordedDeltas[i] = delta;
+#endif
+            steel_row_add<Lanes>(int(row), delta, meta, Y, dofBase, lane, v);
             if (Lanes > 1) simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         }
     }
@@ -8090,7 +8129,7 @@ inline void steel_gs_iterations(int m,
                                 Units units,
                                 int unitCount,
                                 Velocity v,
-                                Scratch closureScratch
+                                Scratch closureScratch, device float* sweepLog
 #if STEEL_HAS_NESTEROV
                                 , device float* history
 #endif
@@ -8133,7 +8172,17 @@ inline void steel_gs_iterations(int m,
             simdgroup_barrier(mem_flags::mem_device);
     }
 #endif
+#if STEEL_RECORD_SWEEPS
+    const uint impulseWords = MAX_ROWS * (P.fuseVelocityLimits && P.clampsDrivenVelocities ? 2u : 1u);
+    const uint sweepPitch = 1 + impulseWords + MAX_ROWS + (MAX_ROWS + 7) / 8;
+    if (lane == 0)
+        sweepLog[w] = float(iterations);
+#endif
     for (uint iter = 0; iter < iterations; iter++) {
+#if STEEL_RECORD_SWEEPS
+        device float* sweep = sweepLog + P.worldCount + (iter * P.worldCount + w) * sweepPitch;
+        float appliedMomentum = 0;
+#endif
 #if STEEL_HAS_NESTEROV
         if (P.nesterovMomentum != 0 && iter > 0) {
             float alignment = 0;
@@ -8143,6 +8192,9 @@ inline void steel_gs_iterations(int m,
             }
             momentumStep = steel_lane_sum<Lanes>(alignment) < 0 || (!P.velocityPass && iter == P.frictionStart) ? 0 : momentumStep + 1;
             float momentum = momentumStep > 1 ? float(momentumStep - 1) / float(momentumStep + 2) : 0.0f;
+#if STEEL_RECORD_SWEEPS
+            appliedMomentum = momentum;
+#endif
             for (int i = int(lane); i < m; i += Lanes) {
                 uint gi = w * MAX_ROWS + i;
                 float impulse = rowLambda[gi];
@@ -8190,7 +8242,11 @@ inline void steel_gs_iterations(int m,
             if (kind == UNIT_TANGENTS) {
                 steel_solve_tangents<Lanes>(i, parent, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs,
                                             rowMu, rowStaticMu, rowContactFlags, rowLambda, patchAnchors, v,
-                                            lastSweep);
+                                            lastSweep
+#if STEEL_RECORD_SWEEPS
+                                            , sweep + 1 + impulseWords
+#endif
+                                            );
             } else if (kind == UNIT_SCALAR) {
                 steel_solve_scalar_row<Lanes>(i, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs,
                                               rowContactFlags, rowType, rowParent, rowMu, rowLambda, rowStaticMu,
@@ -8233,7 +8289,17 @@ inline void steel_gs_iterations(int m,
             }
         }
 #if STEEL_DRIVE_VELOCITY_LIMITS
-            steel_clamp_driven_speeds<Lanes>(m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowType, v);
+        steel_clamp_driven_speeds<Lanes>(m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowType, v
+#if STEEL_RECORD_SWEEPS
+                                        , sweep + 1 + MAX_ROWS
+#endif
+                                        );
+#endif
+#if STEEL_RECORD_SWEEPS
+        if (lane == 0)
+            sweep[0] = appliedMomentum;
+        for (int i = int(lane); i < m; i += Lanes)
+            sweep[i + 1] = rowLambda[w * MAX_ROWS + i];
 #endif
     }
 }
@@ -8321,7 +8387,7 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
                            const device int* artDofCount [[buffer(22)]],
                            const device int* artLStart [[buffer(23)]],
                            const device float* Lbuf [[buffer(24)]],
-                           const device int2* units [[buffer(25)]],
+                           device int2* units [[buffer(25)]],
                            const device int* unitCount [[buffer(26)]],
 #if STEEL_MINOR_ROWS
                            // steel_pack_rows' world-minor copies.
@@ -8456,6 +8522,11 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
         if (lanes > 1)
             simdgroup_barrier(STEEL_SOLVE_FENCE);
     }
+    // Only the recording pipeline appends sweep storage after the solve-unit descriptors.
+    device float* sweepLog = nullptr;
+#if STEEL_RECORD_SWEEPS
+    sweepLog = reinterpret_cast<device float*>(units + P.worldCount * MAX_ROWS);
+#endif
     const uint iterations = P.velocityPass
                                 ? max(P.velocityIterations, rowCount[2 * P.worldCount + w] != 0 ? P.iterations : 0u)
                                 : P.iterations;
@@ -8464,7 +8535,7 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
     steel_gs_iterations<lanes>(m, w, dofBase, lane, iterations, P, solveMeta, solveRows, solveRows, solveDiag,
                                solveRhs, solveFlags, solveType, solveParent, solveMu, lambdas, patchSupport,
                                solveStaticMu, patchAnchors, closureFactors, treeRows, solveUnits, unitCount[w], v,
-                               closureScratch
+                               closureScratch, sweepLog
 #if STEEL_HAS_NESTEROV
                                , momentumHistory
 #endif
@@ -8472,7 +8543,7 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
 #else
     steel_gs_iterations<lanes>(m, w, dofBase, lane, iterations, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs,
                                rowContactFlags, rowType, rowParent, rowMu, lambdas, patchSupport, rowStaticMu,
-                               patchAnchors, closureFactors, treeRows, units, unitCount[w], v, closureScratch
+                               patchAnchors, closureFactors, treeRows, units, unitCount[w], v, closureScratch, sweepLog
 #if STEEL_HAS_NESTEROV
                                , momentumHistory
 #endif

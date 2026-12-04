@@ -1,0 +1,146 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
+import Metal
+import Scene
+
+/// Branch data for differentiating the finite sequence of immediate projected
+/// sweeps. Each pass has independent warm impulses and a restart schedule.
+final class SteelConstraintSweepTape {
+    // The forward step builds these once, before either position or velocity solves.
+    // A new physics step gets its own copy even in a multi-step recording.
+    struct RowSystem {
+        let jacobian, response, diagonal, types, parents, friction, bounds, flags, closure, mass: MTLBuffer
+
+        init(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder) throws {
+            func snapshot(_ source: MTLBuffer) throws -> MTLBuffer {
+                try SteelConstraintSweepTape.snapshot(source, solver: solver, encoder: encoder)
+            }
+            response = try snapshot(solver.bRowY)
+            jacobian = solver.factorRows ? response : try snapshot(solver.bRowJ)
+            diagonal = try snapshot(solver.bRowDiag)
+            types = try snapshot(solver.bRowType)
+            parents = try snapshot(solver.bRowParent)
+            friction = try snapshot(solver.bRowMu)
+            bounds = try snapshot(solver.bRowRest)
+            flags = try snapshot(solver.bRowSolveAux)
+            closure = try snapshot(solver.bClosureFactors)
+            // The unfactored variant never dereferences this binding.
+            mass = solver.factorRows ? try snapshot(solver.bL) : diagonal
+        }
+    }
+
+    private static func snapshot(
+        _ source: MTLBuffer, length: Int? = nil, solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder
+    ) throws -> MTLBuffer {
+        let bytes = length ?? source.length
+        guard let out = solver.device.makeBuffer(length: bytes, options: .storageModePrivate) else {
+            throw SteelConfigurationError.unsupported("constraint sweep input exceeds Metal buffer capacity")
+        }
+        encoder.setBuffer(source, offset: 0, index: 0)
+        encoder.setBuffer(out, offset: 0, index: 1)
+        var count = UInt32(bytes / 4)
+        encoder.setBytes(&count, length: 4, index: 2)
+        solver.dispatch(encoder, solver.copyDofs, threads: Int(count))
+        return out
+    }
+
+    final class Pass {
+        let worlds, rows, maxIterations, sweepPitch: Int
+        let params: SteelMetalSolver.Params
+        private(set) var inputs: [MTLBuffer] = []
+        let storage: MTLBuffer
+
+        init(solver: SteelMetalSolver, params: SteelMetalSolver.Params) throws {
+            worlds = solver.model.worldCount
+            rows = solver.maxRows
+            maxIterations = Int(max(params.iterations, params.velocityIterations))
+            self.params = params
+            let impulseWords = rows * (params.fuseVelocityLimits != 0 && params.clampsDrivenVelocities != 0 ? 2 : 1)
+            sweepPitch = 1 + impulseWords + rows + (rows + 7) / 8
+            // The first region is the regular solve plan (int2 per row).
+            // Then one actual iteration count per world and, for each
+            // sweep/world, its restart coefficient, impulses, optional motor projections,
+            // tangent residuals and one branch byte per disjoint tangent pair.
+            let limit = min(solver.device.maxBufferLength / 4, Int(UInt32.max))
+            let prefix = 2 * worlds * rows
+            guard prefix <= limit - worlds, sweepPitch <= limit / worlds,
+                maxIterations <= (limit - prefix - worlds) / (worlds * sweepPitch),
+                let storage = solver.device.makeBuffer(
+                    length: 4 * (prefix + worlds + maxIterations * worlds * sweepPitch), options: .storageModeShared)
+            else { throw SteelConfigurationError.unsupported("constraint sweep tape exceeds Metal buffer capacity") }
+            // Empty worlds and skipped refinement passes exit before writing their count.
+            memset(storage.contents().advanced(by: 4 * prefix), 0, worlds * 4)
+            self.storage = storage
+            storage.label = "Steel recorded solve plan and sweeps"
+        }
+
+        func captureInputs(
+            solver: SteelMetalSolver, system: RowSystem, encoder: MTLComputeCommandEncoder
+        ) throws {
+            // The velocity pass can edit torsion metadata. The observation tail is unrelated to the solve.
+            let capacity = worlds * rows
+            let metaWords =
+                8 * capacity + (solver.compoundPatches == nil ? 0 : SteelMetalSolver.compoundLinkWords(rows: capacity))
+            inputs = try [
+                SteelConstraintSweepTape.snapshot(
+                    solver.bRowBlockMeta, length: 4 * metaWords, solver: solver, encoder: encoder),
+                SteelConstraintSweepTape.snapshot(solver.bRowCount, solver: solver, encoder: encoder),
+                system.jacobian, system.response, system.diagonal,
+                system.types, system.parents, system.friction, system.bounds, system.flags, system.closure, system.mass,
+                SteelConstraintSweepTape.snapshot(solver.bRowLambda, solver: solver, encoder: encoder),
+            ]
+        }
+
+        func copy(solver: SteelMetalSolver, input: MTLBuffer, encoder: MTLComputeCommandEncoder) throws {
+            inputs.append(try SteelConstraintSweepTape.snapshot(input, solver: solver, encoder: encoder))
+        }
+
+        /// Transpose the executed sweeps at fixed geometry and mass. The input
+        /// velocity and impulse seeds are overwritten with their cotangents. Zero
+        /// status once per chain so a later reverse pass preserves its first failure.
+        /// Incoming receives the extra derivative through a within-step slip event.
+        func encodePullback(
+            solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, velocity: MTLBuffer,
+            impulse: MTLBuffer, rhs: MTLBuffer, status: MTLBuffer, incoming: MTLBuffer
+        ) throws {
+            guard inputs.count == 14, let pipeline = solver.reverseSweepPipeline else {
+                throw SteelConfigurationError.unsupported("constraint sweep capture is incomplete")
+            }
+            let scratchWords = worlds * rows * 2
+            guard let scratch = solver.device.makeBuffer(length: scratchWords * 4, options: .storageModePrivate) else {
+                throw SteelConfigurationError.unsupported("constraint sweep pullback exceeds Metal buffer capacity")
+            }
+            var pp = params
+            encoder.setBytes(&pp, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
+            let model = solver.bModel
+            let buffers =
+                inputs + [
+                    storage, model["dofArticulation"]!, model["artDofCount"]!,
+                    model["artLStart"]!, velocity, impulse, rhs, scratch, status, incoming,
+                ]
+            for (i, buffer) in buffers.enumerated() { encoder.setBuffer(buffer, offset: 0, index: i + 1) }
+            solver.dispatch(encoder, pipeline, threads: worlds)
+        }
+
+        /// Access only after the recorded command buffer completes.
+        func iterationCount(world: Int) -> Int {
+            let log = storage.contents().assumingMemoryBound(to: Float.self)
+            return Int(log[2 * worlds * rows + world])
+        }
+
+        func sweep(world: Int, iteration: Int) -> UnsafeBufferPointer<Float> {
+            let log = storage.contents().assumingMemoryBound(to: Float.self)
+            let start = 2 * worlds * rows + worlds + (iteration * worlds + world) * sweepPitch
+            return UnsafeBufferPointer(start: log + start, count: rows + 1)
+        }
+    }
+
+    private(set) var passes: [Pass] = []
+
+    func append(solver: SteelMetalSolver, params: SteelMetalSolver.Params) throws -> Pass {
+        let pass = try Pass(solver: solver, params: params)
+        passes.append(pass)
+        return pass
+    }
+}
