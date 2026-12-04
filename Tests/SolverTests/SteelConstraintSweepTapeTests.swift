@@ -535,6 +535,96 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
         }
     }
 
+    func testConstrainedKineticPoseAtSphereContacts() throws {
+        let dt: Float = 0.005, h: Float = 0.0001
+        for (plane, friction) in [(true, Float.zero), (true, 0.55), (false, 0.35)] {
+            let roots = SteelArticulation(
+                bodies: [
+                    SteelBody(mass: 1.1, inertia: F3(0.02, 0.04, 0.08), com: F3(0.07, -0.02, 0.04)),
+                    SteelBody(
+                        mass: 0.7, inertia: F3(0.01, 0.02, 0.03), com: F3(0.02, -0.015, 0.04),
+                        shape: .sphere(radius: 0.12), friction: friction),
+                ],
+                joints: [
+                    SteelJoint(
+                        type: .revolute, parent: -1, child: 0,
+                        parentAnchor: Transform(position: F3(0, 0, 0.28), rotation: Quat(real: 1, imag: .zero)),
+                        axis: F3(0, 1, 0), armature: 0.015),
+                    SteelJoint(
+                        type: .revolute, parent: 0, child: 1,
+                        parentAnchor: Transform(position: F3(0.32, 0, 0), rotation: Quat(real: 1, imag: .zero)),
+                        childAnchor: Transform(position: F3(-0.15, 0, 0), rotation: Quat(real: 1, imag: .zero)),
+                        axis: F3(0, 1, 0), armature: 0.009),
+                ])
+            let obstacle = SteelArticulation(
+                bodies: [SteelBody(mass: 0, inertia: .zero, shape: .sphere(radius: 0.09), friction: friction)],
+                joints: [
+                    SteelJoint(
+                        type: .fixed, parent: -1, child: 0,
+                        parentAnchor: Transform(position: F3(0.43, 0.012, -0.087), rotation: Quat(real: 1, imag: .zero))
+                    )
+                ])
+            var model = SteelModel(articulations: plane ? [roots] : [roots, obstacle], worlds: 5, gravity: .zero)
+            model.groundEnabled = plane
+            var options = SteelOptions.newtonSteel
+            options.integrator = SteelOptions().integrator
+            options.iterations = 8
+            options.velocityIterations = 8
+            options.nesterovMomentum = true
+            let solver = try SteelMetalSolver(model: model, options: options)
+            var state = SteelState(model: model)
+            for w in 0..<5 {
+                state.q[2 * w] = 0.39; state.q[2 * w + 1] = -0.08
+                state.qd[2 * w] = 0.8; state.qd[2 * w + 1] = -0.3
+                if w > 0 { state.q[2 * w + (w - 1) / 2] += w.isMultiple(of: 2) ? -h : h }
+            }
+            solver.upload(state)
+            try solver.run(steps: 1, dt: dt)
+            var ordinary = state
+            solver.download(into: &ordinary)
+            solver.upload(state, resetSolverHistory: true)
+            let tape = try solver.recordConstraintSweeps(includingKineticResponse: true) {
+                try solver.run(steps: 1, dt: dt)
+            }
+            solver.download(into: &state)
+            XCTAssertEqual(state.q, ordinary.q)
+            XCTAssertEqual(state.qd, ordinary.qd)
+            XCTAssertGreaterThan(solver.bRowCount.contents().load(as: Int32.self), 0)
+            let total = model.dofCount
+            func seed(_ pos: Bool) throws -> MTLBuffer {
+                var x = Array(repeating: Float.zero, count: 2 * total)
+                x[pos ? 0 : total] = 0.7; x[(pos ? 0 : total) + 1] = -0.3
+                return try XCTUnwrap(
+                    solver.device.makeBuffer(bytes: x, length: 4 * x.count, options: .storageModeShared))
+            }
+            let cb = try XCTUnwrap(solver.queue.makeCommandBuffer()),
+                enc = try XCTUnwrap(cb.makeComputeCommandEncoder())
+            let motion = try tape.encodeMotionPullback(
+                solver, encoder: enc, poseSeed: seed(true), speedSeed: seed(false), seeds: 2)
+            let controls = try tape.encodeActuationPullback(solver, encoder: enc, motion: motion, seeds: 2)
+            try tape.accumulateKickPullback(solver, encoder: enc, motion: motion, controls: controls, seeds: 2)
+            enc.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+            XCTAssertNil(cb.error)
+            let branch = try XCTUnwrap(tape.terminalWarmRejection).contents().assumingMemoryBound(to: Int32.self)
+            for w in 1..<5 {
+                XCTAssertEqual(branch[0], branch[w], "finite differences must stay on the same warm-start branch")
+            }
+            for (out, values) in [ordinary.q, ordinary.qd].enumerated() {
+                for d in 0..<2 {
+                    let plus = 2 * (1 + 2 * d), minus = plus + 2
+                    let fd =
+                        (0.7 * (values[plus] - values[minus]) - 0.3 * (values[plus + 1] - values[minus + 1])) / (2 * h)
+                    let ad = motion.directPose.contents().assumingMemoryBound(to: Float.self)[out * total + d]
+                    XCTAssertEqual(
+                        ad, fd, accuracy: 0.0008 + 0.004 * abs(fd),
+                        "plane \(plane), friction \(friction), output \(out), pose \(d)")
+                }
+            }
+        }
+    }
+
     func testRecordedRestartAndImpulsesPreserveTheOrdinaryStep() throws {
         let body = SteelBody(mass: 1, inertia: F3(repeating: 0.1), shape: .sphere(radius: 0.1), friction: 0)
         let joint = SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(0, 0, 1))

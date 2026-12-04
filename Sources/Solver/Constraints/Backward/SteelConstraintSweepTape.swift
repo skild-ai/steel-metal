@@ -272,7 +272,7 @@ final class SteelConstraintSweepTape {
 
     func captureActuation(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, rows: RowSystem,
                           params: SteelMetalSolver.Params) throws {
-        mass = try SteelConstraintMassDifferential(solver, encoder: encoder)
+        mass = try SteelConstraintMassDifferential(solver, encoder: encoder, params: params)
         actuation = try SteelActuationDifferential(solver, encoder: encoder, rows: rows, params: params)
     }
 
@@ -299,6 +299,9 @@ final class SteelConstraintSweepTape {
             jacobian: motion.jacobian)
         if let jacobian = motion.jacobian {
             try mass.pullClosures(
+                solver, encoder: encoder, pass: first, jacobian: jacobian, targets: motion.targets,
+                pose: motion.directPose, seeds: seeds)
+            try mass.pullContacts(
                 solver, encoder: encoder, pass: first, jacobian: jacobian, targets: motion.targets,
                 pose: motion.directPose, seeds: seeds)
         }

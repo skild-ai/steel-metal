@@ -42,10 +42,14 @@ inline float3 sweep_disk_pull(float2x2 K, float2 b, float2 x, float radius, floa
         return 0;
     const float2 freeResidual = -b - K * x;
     float eta = dot(freeResidual, x) / max(dot(x, x), FLT_MIN);
-    const bool boundary = length(x) >= radius * (1.f - 2e-5f) && eta > 0;
+    float2 interior;
+    const float determinant = max(0.f, K[0][0] * K[1][1] - K[0][1] * K[0][1]);
+    const bool boundary = !steel_friction_disk_interior(K[0][0], K[1][1], K[0][1], determinant, b, radius, interior);
+    if (boundary && dot(x, x) == 0)
+        return 0;
     if (!boundary)
         eta = 0;
-    const float det = max(0.f, determinant(K)) + eta * (K[0][0] + K[1][1] + eta);
+    const float det = determinant + eta * (K[0][0] + K[1][1] + eta);
     const float2x2 H = float2x2(float2(K[1][1] + eta, -K[1][0]), float2(-K[0][1], K[0][0] + eta)) / det;
     float2 db = -(H * seed);
     float dr = 0;

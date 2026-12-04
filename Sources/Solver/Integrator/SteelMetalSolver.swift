@@ -114,6 +114,7 @@ public final class SteelMetalSolver {
     private(set) var sweepTargetPullback: MTLComputePipelineState?
     private(set) var reverseSweepPipeline: MTLComputePipelineState?
     let sweepThreadgroupBytes: Int
+    var sweepLeafRadii: MTLBuffer?
     private(set) var constraintSweepTape: SteelConstraintSweepTape?
     var affineScratch: SteelAffineConstraintResponse.Scratch?
 
@@ -1518,6 +1519,7 @@ public final class SteelMetalSolver {
             throw SteelConfigurationError.unsupported("nested constraint sweep recording")
         }
         try enableSweepPipelines()
+        if includingKineticResponse { try enableTapeObservations() }
         let tape = SteelConstraintSweepTape(includingKineticResponse: includingKineticResponse)
         constraintSweepTape = tape
         defer { constraintSweepTape = nil }

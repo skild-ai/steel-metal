@@ -212,11 +212,11 @@ struct Params {
     uint usesBodyCorrectionLimits, usesPassiveMaterial, prescalesJointVelocities, clampsDrivenVelocities;
 };
 
-#if STEEL_OBSERVE
 struct SteelObservedRow {
     int4 ids; // bodies A and B, staged witness index, angular-only
     float4 direction, pointA, pointB;
 };
+#if STEEL_OBSERVE
 // Append diagnostics after the existing row metadata without shifting its fast layout.
 inline device SteelObservedRow* steel_observed_rows(constant Params& P, device int* meta) {
     const uint rows = P.worldCount * MAX_ROWS;
@@ -6897,15 +6897,21 @@ inline void steel_solve_closure_block(int first,
 
 // Conditional tangent maximum dissipation; same equation as SteelFriction.swift.
 // eta enforces the Coulomb disk, not physical softness or a normal penalty.
+inline bool steel_friction_disk_interior(
+    float k00, float k11, float k01, float determinant, float2 b, float radius, thread float2& free) {
+    if (!(determinant > 0))
+        return false;
+    free = float2(-k11 * b.x + k01 * b.y, k01 * b.x - k00 * b.y) / determinant;
+    return dot(free, free) <= radius * radius;
+}
+
 inline float2 steel_friction_disk(float k00, float k11, float k01, float2 b, float radius) {
     if (!(radius > 0))
         return 0;
     float determinant = max(0.0f, k00 * k11 - k01 * k01);
-    if (determinant > 0) {
-        float2 free = float2(-k11 * b.x + k01 * b.y, k01 * b.x - k00 * b.y) / determinant;
-        if (dot(free, free) <= radius * radius)
-            return free;
-    }
+    float2 free;
+    if (steel_friction_disk_interior(k00, k11, k01, determinant, b, radius, free))
+        return free;
     float speed = length(b);
     if (!(speed > 0))
         return 0;
