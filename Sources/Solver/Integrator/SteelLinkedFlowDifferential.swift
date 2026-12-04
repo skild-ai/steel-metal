@@ -9,7 +9,8 @@ import Scene
 /// independent of how many consecutive steps are held by a public tape.
 final class SteelLinkedFlowDifferential {
     private let seedState, seedSchedule, integrate, seedCentroidal, finish, pack: MTLComputePipelineState
-    private let predict, packPrediction: MTLComputePipelineState
+    private let predict, packPrediction, packClocks: MTLComputePipelineState
+    let warmAcceptance: MTLComputePipelineState
     private let scratch: MTLBuffer
     private let batch, directions: Int
     private let offsets: [Int]
@@ -29,13 +30,15 @@ final class SteelLinkedFlowDifferential {
             }
     }
 
-    init(solver: SteelMetalSolver, library: MTLLibrary) throws {
+    init(solver: SteelMetalSolver, library: MTLLibrary, separateClocks: Bool) throws {
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try SteelShaderResources.backwardPipeline(name, in: library)
         }
+        warmAcceptance = try pipeline("steel_accept_warm_start")
         seedState = try pipeline("kinetic_seed_state")
         seedSchedule = try pipeline("kinetic_seed_schedule")
         pack = try pipeline("kinetic_pack_response")
+        packClocks = try pipeline("kinetic_pack_clocks")
         seedCentroidal = try pipeline("kinetic_seed_centroidal")
         finish = try pipeline("kinetic_finish_state")
         let constants = MTLFunctionConstantValues()
@@ -53,7 +56,7 @@ final class SteelLinkedFlowDifferential {
         let m = solver.model
         let v = m.dofCount * 8, q = m.coordCount * 8, arts = m.articulationCount
         let floating = m.jointType.contains(SteelJointType.free.rawValue)
-        directions = floating ? 3 : 2
+        directions = separateClocks ? 5 : (floating ? 3 : 2)
         // Every seed owns the same fields. Only floating trees use the spatial
         // momentum workspace. Tiling bounds temporary memory across replicas.
         let sizes = [
@@ -103,6 +106,25 @@ final class SteelLinkedFlowDifferential {
         return Prediction(width: width, columns: columns, values: values)
     }
 
+    /// A local block maps pose, incoming speed, force kick, solved position
+    /// speed and solved terminal speed to the published pose and speed.
+    struct ClockResponse {
+        let width: Int
+        let columns: MTLBuffer
+    }
+
+    func clocks(
+        _ solver: SteelMetalSolver, flow: SteelLinkedFlow, encoder: MTLComputeCommandEncoder,
+        params: SteelMetalSolver.Params
+    ) throws -> ClockResponse {
+        let n = solver.model.dofCount, width = Int(solver.model.articulationDofCount.max()!)
+        guard directions == 5, n <= min(Int(UInt32.max), solver.device.maxBufferLength / 8) / 5 / width,
+            let b = solver.device.makeBuffer(length: n * width * 5 * 8, options: .storageModeShared)
+        else { throw SteelConfigurationError.unsupported("kinetic clock response exceeds Metal buffer capacity") }
+        encode(solver, flow: flow, encoder: encoder, params: params, columns: b)
+        return ClockResponse(width: width, columns: b)
+    }
+
     func encode(
         _ solver: SteelMetalSolver, flow: SteelLinkedFlow, encoder: MTLComputeCommandEncoder,
         params: SteelMetalSolver.Params, columns: MTLBuffer, predictionVelocity: MTLBuffer? = nil
@@ -120,7 +142,8 @@ final class SteelLinkedFlowDifferential {
             for (i, key) in names.enumerated() { encoder.setBuffer(solver.bModel[key]!, offset: 0, index: slot + i) }
         }
         let predicting = predictionVelocity != nil
-        let width = predicting ? flow.responseWidth : n
+        let split = !predicting && directions == 5
+        let width = predicting ? flow.responseWidth : split ? Int(m.articulationDofCount.max()!) : n
         let families = predicting ? 2 : directions
         if predicting { p.velocityPass = 3 }
         for start in stride(from: 0, to: width, by: batch) {
@@ -134,10 +157,12 @@ final class SteelLinkedFlowDifferential {
             }
             for i in 0..<6 { field(i, 6 + i) }
             field(8, 12)
-            var localBasis = UInt32(predicting ? 1 : 0)
+            var localBasis = UInt32(predicting || split ? 1 : 0)
             encoder.setBytes(&localBasis, length: 4, index: 13)
             model(["jointArticulation"], at: 14)
             field(7, 15)
+            encoder.setBuffer(solver.bVSnap, offset: 0, index: 16)
+            encoder.setBuffer(solver.bVHat, offset: 0, index: 17)
             solver.dispatch(encoder, seedState, threads: seeds * m.jointCount)
             var artCount = UInt32(arts)
             encoder.setBytes(&artCount, length: 4, index: 0)
@@ -146,18 +171,19 @@ final class SteelLinkedFlowDifferential {
             field(9, 3)
             field(10, 4)
             solver.dispatch(encoder, seedSchedule, threads: seeds * arts)
-            if !predicting && directions == 3 {
+            if !predicting && (directions == 3 || split && solver.hasCentroidalTranslation) {
                 paramsAt(0)
                 encoder.setBytes(&topology, length: 8, index: 1)
                 model(["topo"], at: 2)
-                encoder.setBuffer(flow.activeArticulations, offset: 0, index: 3)
                 model(["jointXp", "jointXc", "jointAxis", "bodyCom", "bodyMass"], at: 4)
                 field(0, 9)
                 field(11, 10)
                 field(12, 11)
                 encoder.setBuffer(solver.bBodyComWorld, offset: 0, index: 12)
                 encoder.setBuffer(solver.bJointS, offset: 0, index: 13)
-                solver.dispatch(encoder, seedCentroidal, threads: seeds * flow.activeCount)
+                for (i, slot) in [(2, 14), (8, 15), (4, 16), (3, 17), (13, 18)] { field(i, slot) }
+                encoder.setBuffer(solver.bCentroidalBias, offset: 0, index: 19)
+                solver.dispatch(encoder, seedCentroidal, threads: seeds * arts)
             }
             paramsAt(0)
             model(
@@ -189,6 +215,7 @@ final class SteelLinkedFlowDifferential {
             model(["topo", "jointXp", "jointXc", "jointAxis", "bodyCom", "bodyMass"], at: 2)
             for (i, slot) in [(0, 8), (1, 9), (4, 10), (5, 11), (13, 12)] { field(i, slot) }
             encoder.setBuffer(solver.bArtAsleep, offset: 0, index: 13)
+            model(["bodyInertia", "dofParams"], at: 14)
             solver.dispatch(encoder, finish, threads: seeds * arts)
             encoder.setBytes(&layout, length: 16, index: 0)
             paramsAt(1)
@@ -196,7 +223,7 @@ final class SteelLinkedFlowDifferential {
             field(1, 3)
             field(5, 4)
             encoder.setBuffer(columns, offset: 0, index: 5)
-            solver.dispatch(encoder, pack, threads: count * m.jointCount)
+            solver.dispatch(encoder, split ? packClocks : pack, threads: count * m.jointCount)
         }
     }
 }

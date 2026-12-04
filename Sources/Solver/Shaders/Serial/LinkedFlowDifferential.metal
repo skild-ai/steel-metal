@@ -19,6 +19,8 @@ kernel void kinetic_seed_state(constant uint4& layout [[buffer(0)]],
                                constant uint& localBasis [[buffer(13)]],
                                const device int* owners [[buffer(14)]],
                                device FlowScalar* stage [[buffer(15)]],
+                               const device float* positional [[buffer(16)]],
+                               const device float* force [[buffer(17)]],
                                uint id [[thread_position_in_grid]]) {
     uint j = id % P.jointCount, seed = id / P.jointCount, column = layout.z + seed / layout.w;
     int kind = T_JT(j), c = T_JQS(j), d = T_JQD(j);
@@ -43,9 +45,12 @@ kernel void kinetic_seed_state(constant uint4& layout [[buffer(0)]],
     for (int i = d; i < T_JQD(j + 1); ++i) {
         bool unit = uint(i - base) == column;
         stage[vo + i] = FlowScalar(0);
+        bool independent = layout.w == 5;
         FlowScalar v(kicked[i], float(speed && unit));
-        v0[vo + i] = FlowScalar(incoming[i], float(!pose && !speed && unit));
-        u[vo + i] = position[vo + i] = terminal[vo + i] = forces[vo + i] = v;
+        v0[vo + i] = FlowScalar(incoming[i], float(direction == 1 && layout.w > 2 && unit));
+        u[vo + i] = terminal[vo + i] = v;
+        position[vo + i] = independent ? FlowScalar(positional[i], float(direction == 3 && unit)) : v;
+        forces[vo + i] = independent ? FlowScalar(force[i], float(direction == 2 && unit)) : v;
     }
 }
 
@@ -57,6 +62,33 @@ kernel void kinetic_seed_schedule(constant uint& articulations [[buffer(0)]],
                                   uint id [[thread_position_in_grid]]) {
     proposals[id] = FlowScalar(suggested[id % articulations]);
     failures[id] = failed[id % articulations];
+}
+
+inline float kinetic_pose_tangent(const device FlowScalar* q, int kind, int k) {
+    int rot = kind == JOINT_FREE ? k - 3 : kind == JOINT_BALL ? k : -1;
+    if (rot < 0)
+        return q[k].tangent;
+    q += kind == JOINT_FREE ? 3 : 0;
+    float4 value(q[0].value, q[1].value, q[2].value, q[3].value);
+    float4 delta(q[0].tangent, q[1].tangent, q[2].tangent, q[3].tangent);
+    return 2 * qmul(delta, qconj(value))[rot];
+}
+
+kernel void kinetic_pack_clocks(constant uint4& layout [[buffer(0)]],
+                                constant Params& P [[buffer(1)]],
+                                const device int* topo [[buffer(2)]],
+                                const device FlowScalar* pose [[buffer(3)]],
+                                const device FlowScalar* terminal [[buffer(4)]],
+                                device float2* columns [[buffer(5)]],
+                                uint id [[thread_position_in_grid]]) {
+    uint j = id % P.jointCount, col = id / P.jointCount, d = T_JQD(j), c = T_JQS(j), width = layout.y;
+    for (int k = 0; k < T_JQD(j + 1) - int(d); ++k)
+        for (uint a = 0; a < 5; ++a) {
+            uint seed = col * 5 + a;
+            columns[((d + k) * width + layout.z + col) * 5 + a] =
+                float2(kinetic_pose_tangent(pose + seed * layout.x + c, T_JT(j), k),
+                       terminal[seed * P.dofCount + d + k].tangent);
+        }
 }
 
 // Pack derivatives of the public pose in its tangent frame. For floating
@@ -75,15 +107,7 @@ kernel void kinetic_pack_response(constant uint4& layout [[buffer(0)]],
         for (uint a = 0; a < layout.w; ++a) {
             uint seed = col * layout.w + a, axis = (a + 1 == layout.w) ? 2 : a;
             const device FlowScalar* q = pose + seed * layout.x + c;
-            int rot = kind == JOINT_FREE ? k - 3 : kind == JOINT_BALL ? k : -1;
-            if (rot < 0)
-                qBar[axis] = q[k].tangent;
-            else {
-                q += kind == JOINT_FREE ? 3 : 0;
-                float4 value(q[0].value, q[1].value, q[2].value, q[3].value);
-                float4 delta(q[0].tangent, q[1].tangent, q[2].tangent, q[3].tangent);
-                qBar[axis] = 2 * qmul(delta, qconj(value))[rot];
-            }
+            qBar[axis] = kinetic_pose_tangent(q, kind, k);
             vBar[axis] = terminal[seed * P.dofCount + d + k].tangent;
         }
         uint i = ((uint(d + k) / n) * 2 * n + (d + k) % n) * n + layout.z + col;
@@ -96,7 +120,6 @@ kernel void kinetic_pack_response(constant uint4& layout [[buffer(0)]],
 kernel void kinetic_seed_centroidal(constant Params& P [[buffer(0)]],
                                     constant uint2& sizes [[buffer(1)]],
                                     const device int* topo [[buffer(2)]],
-                                    const device uint* active [[buffer(3)]],
                                     const device XForm* xp [[buffer(4)]],
                                     const device XForm* xc [[buffer(5)]],
                                     const device float4* axes [[buffer(6)]],
@@ -107,13 +130,19 @@ kernel void kinetic_seed_centroidal(constant Params& P [[buffer(0)]],
                                     device FlowScalar* motion [[buffer(11)]],
                                     const device float4* centerValue [[buffer(12)]],
                                     const device float* motionValue [[buffer(13)]],
+                                    const device FlowScalar* incoming [[buffer(14)]],
+                                    const device FlowScalar* force [[buffer(15)]],
+                                    const device FlowScalar* position [[buffer(16)]],
+                                    const device FlowScalar* terminal [[buffer(17)]],
+                                    device FlowVector4* targets [[buffer(18)]],
+                                    const device float4* biasValue [[buffer(19)]],
                                     uint id [[thread_position_in_grid]]) {
-    uint seed = id / sizes.x, art = active[2 * (id % sizes.x)];
+    uint seed = id / P.articulationCount, art = id % P.articulationCount;
     int start = T_AJS(art), end = T_AJS(art + 1);
-    if (T_JT(start) != JOINT_FREE)
+    if ((T_ARF(art) & 4) == 0)
         return;
-    FlowFrame poses[STEEL_ABA_MAX_JOINTS];
-    FlowVector4 subtree[STEEL_ABA_MAX_JOINTS];
+    FlowFrame poses[STEEL_CENTROIDAL_JOINTS];
+    FlowVector4 subtree[STEEL_CENTROIDAL_JOINTS];
     FlowVector origin = steel_centroidal_frames<FlowVector, FlowVector4, FlowFrame>(
         P, topo, xp, xc, axes, com, mass, q0 + seed * sizes.y, start, end, poses, subtree);
     for (int j = start; j < end; ++j) {
@@ -131,6 +160,55 @@ kernel void kinetic_seed_centroidal(constant Params& P [[buffer(0)]],
                     FlowScalar(motionValue[6 * i + k], k < 3 ? v[k].tangent : w[k - 3].tangent);
         }
     }
+    if (T_ARF(art) & 8)
+        return;
+    incoming += seed * P.dofCount;
+    force += seed * P.dofCount;
+    position += seed * P.dofCount;
+    terminal += seed * P.dofCount;
+    FlowVector wp[STEEL_CENTROIDAL_JOINTS], ap[STEEL_CENTROIDAL_JOINTS], alpha[STEEL_CENTROIDAL_JOINTS];
+    FlowVector oldMomentum(0), positionMomentum(0), terminalMomentum(0), bias(0);
+    bool unconstrained = true;
+    for (int j = start; j < end; ++j) {
+        int i = j - start, kind = T_JT(j), parent = T_JA(j) - start, body = T_JC(j);
+        FlowVector jLinear(0), jAngular(0);
+        for (int d = T_JQD(j); d < T_JQD(j + 1); ++d) {
+            const device FlowScalar* axis = motion + 6 * (seed * P.dofCount + d);
+            FlowVector v(axis[0], axis[1], axis[2]), w(axis[3], axis[4], axis[5]);
+            FlowVector jac = subtree[i].w * v + cross(w, subtree[i].xyz);
+            oldMomentum += jac * incoming[d];
+            positionMomentum += jac * position[d];
+            terminalMomentum += jac * terminal[d];
+            jLinear += v * incoming[d];
+            jAngular += w * incoming[d];
+            unconstrained = unconstrained && position[d] == force[d] && terminal[d] == force[d];
+        }
+        wp[i] = jAngular;
+        ap[i] = FlowVector(0);
+        alpha[i] = FlowVector(0);
+        if (parent >= 0) {
+            FlowVector parentOmega = wp[parent];
+            wp[i] += parentOmega;
+            FlowVector r = centers[seed * P.bodyCount + body].xyz - centers[seed * P.bodyCount + T_JP(j)].xyz;
+            FlowVector arm = qrot(poses[i].q, com[body].xyz - xc[j].p.xyz);
+            FlowVector relative = kind == JOINT_PRISMATIC ? jLinear : cross(jAngular, arm);
+            ap[i] = ap[parent] + cross(alpha[parent], r) + cross(parentOmega, cross(parentOmega, r))
+                    + 2 * cross(parentOmega, relative) + cross(jAngular, cross(jAngular, arm));
+            alpha[i] = alpha[parent] + cross(parentOmega, jAngular);
+        }
+        bias += mass[body] * ap[i];
+    }
+    for (int k = 0; k < 3; ++k)
+        bias[k].value = biasValue[art][k];
+    float theta = steel_drag_time(max(max(P.linearDamping, P.jointAngularDamping), P.angularDamping), P.dt);
+    bias = bias * (P.dt / (1 + theta * P.linearDamping));
+    FlowVector displacement =
+        unconstrained
+            ? (P.dt * oldMomentum + steel_drag_time(P.linearDamping, P.dt) * (positionMomentum + bias - oldMomentum))
+                  / subtree[0].w
+            : P.dt * (positionMomentum + bias) / subtree[0].w;
+    targets[2 * id] = FlowVector4(origin + subtree[0].xyz / subtree[0].w + displacement, subtree[0].w);
+    targets[2 * id + 1] = FlowVector4(terminalMomentum + bias, 0);
 }
 
 // Differentiate the public integration, including the short-travel branch
@@ -149,6 +227,8 @@ kernel void kinetic_finish_state(constant Params& P [[buffer(0)]],
                                  device FlowScalar* terminal [[buffer(11)]],
                                  const device FlowVector4* targets [[buffer(12)]],
                                  const device uint* asleep [[buffer(13)]],
+                                 const device float4* principal [[buffer(14)]],
+                                 const device float* dofParams [[buffer(15)]],
                                  uint id [[thread_position_in_grid]]) {
     uint art = id % P.articulationCount, seed = id / P.articulationCount;
     int start = T_AJS(art), end = T_AJS(art + 1);
@@ -167,8 +247,9 @@ kernel void kinetic_finish_state(constant Params& P [[buffer(0)]],
         int kind = T_JT(j), c = T_JQS(j), d = T_JQD(j);
         if (kind == JOINT_FIXED)
             continue;
-        if (kind == JOINT_PRISMATIC || kind == JOINT_REVOLUTE) {
-            after[c] = before[c] + P.dt * position[d];
+        if (kind == JOINT_PRISMATIC || kind == JOINT_REVOLUTE || kind == JOINT_D6) {
+            for (int k = 0; k < T_JQD(j + 1) - d; ++k)
+                after[c + k] = before[c + k] + P.dt * position[d + k];
             continue;
         }
         int skip = kind == JOINT_FREE ? 3 : 0, qc = c + skip, vd = d + skip;
@@ -178,6 +259,21 @@ kernel void kinetic_finish_state(constant Params& P [[buffer(0)]],
         FlowVector4 next = r;
         if (angle > 1e-9f)
             next = normalize(qmul(FlowVector4(w / length(w) * sin(.5f * angle), cos(.5f * angle)), r));
+        bool rigid = (T_ARF(art) & 2) && kind == JOINT_FREE;
+        FlowVector4 initialBody = normalize(qmul(r, qconj(xc[j].q)));
+        float3 inertia;
+        if (rigid) {
+            inertia = principal[T_JC(j)].xyz + dofParams[d + 3];
+            FlowVector wb = qrot(qconj(initialBody), w);
+            float3x3 derivative;
+            float4 delta =
+                rigid_drift::drift<true>(inertia, float3(wb.x.value, wb.y.value, wb.z.value), P.dt, derivative);
+            float3 omega = derivative * float3(wb.x.tangent, wb.y.tangent, wb.z.tangent);
+            float4 dq = 0.5f * qmul(float4(omega, 0), delta);
+            FlowVector4 increment(FlowScalar(delta.x, dq.x), FlowScalar(delta.y, dq.y), FlowScalar(delta.z, dq.z),
+                                  FlowScalar(delta.w, dq.w));
+            next = normalize(qmul(qmul(initialBody, increment), xc[j].q));
+        }
         if (kind == JOINT_FREE) {
             FlowVector arm = xpoint(xinv(xc[j]), com[T_JC(j)].xyz);
             FlowVector shift = qrot(r, arm) - qrot(next, arm);
@@ -191,14 +287,22 @@ kernel void kinetic_finish_state(constant Params& P [[buffer(0)]],
                     terminal[vd + k] = terminal[vd + k] * max(1.f - P.dt * material.x, 0.f);
             }
 #endif
+            if (rigid) {
+                FlowVector finalW(terminal[vd], terminal[vd + 1], terminal[vd + 2]);
+                FlowVector momentum = qrot(initialBody, FlowVector(inertia) * qrot(qconj(initialBody), finalW));
+                FlowVector4 finalBody = normalize(qmul(next, qconj(xc[j].q)));
+                finalW = qrot(finalBody, FlowVector(1 / inertia) * qrot(qconj(finalBody), momentum));
+                for (int k = 0; k < 3; ++k)
+                    terminal[vd + k] = finalW[k];
+            }
         }
         for (int k = 0; k < 4; ++k)
             after[qc + k] = next[k];
     }
-    if (T_JT(start) != JOINT_FREE || (T_ARF(art) & 8) == 0)
+    if ((T_ARF(art) & 4) == 0)
         return;
-    FlowFrame poses[STEEL_ABA_MAX_JOINTS];
-    FlowVector4 subtree[STEEL_ABA_MAX_JOINTS];
+    FlowFrame poses[STEEL_CENTROIDAL_JOINTS];
+    FlowVector4 subtree[STEEL_CENTROIDAL_JOINTS];
     targets += 2 * (seed * P.articulationCount + art);
     steel_reconstruct_root<FlowVector, FlowVector4, FlowFrame>(P, topo, xp, xc, axes, com, mass, after, terminal, start,
                                                                end, targets[0].xyz, targets[1].xyz, poses, subtree);

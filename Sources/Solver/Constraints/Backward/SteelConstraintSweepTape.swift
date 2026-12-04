@@ -9,6 +9,8 @@ import Scene
 final class SteelConstraintSweepTape {
     // The forward step builds these once, before either position or velocity solves.
     // A new physics step gets its own copy even in a multi-step recording.
+    var positionWarmRejection, terminalWarmRejection: MTLBuffer?
+    var finalClocks: SteelLinkedFlowDifferential.ClockResponse?
     let includesKineticResponse: Bool
     init(includingKineticResponse: Bool = false) { self.includesKineticResponse = includingKineticResponse }
 
@@ -18,7 +20,10 @@ final class SteelConstraintSweepTape {
         let physicalJacobian: MTLBuffer?
         let targetSlopes: MTLBuffer
 
-        init(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, targetSlopes: MTLBuffer, kinetic: Bool = false) throws {
+        init(
+            _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, targetSlopes: MTLBuffer,
+            kinetic: Bool = false
+        ) throws {
             self.targetSlopes = targetSlopes
             func snapshot(_ source: MTLBuffer) throws -> MTLBuffer {
                 try SteelConstraintSweepTape.snapshot(source, solver: solver, encoder: encoder)
@@ -123,7 +128,7 @@ final class SteelConstraintSweepTape {
             let scratchWords = seeds * worlds * rows * 2
             let scratch: MTLBuffer
             if solver.sweepThreadgroupBytes > 0 {
-                scratch = rhs // The cooperative variant keeps all its scratch in threadgroup memory.
+                scratch = rhs  // The cooperative variant keeps all its scratch in threadgroup memory.
             } else if let buffer = solver.device.makeBuffer(length: scratchWords * 4, options: .storageModePrivate) {
                 scratch = buffer
             } else {
@@ -150,7 +155,8 @@ final class SteelConstraintSweepTape {
         /// A position refinement uses the original position targets. The derivative of its
         /// additional curvature projection belongs to the kinetic predictor.
         func encodeTargetPullback(
-            solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, rhs: MTLBuffer, rowInputs: MTLBuffer, seeds: Int = 1
+            solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, rhs: MTLBuffer, rowInputs: MTLBuffer,
+            seeds: Int = 1
         ) throws {
             guard let targetSlopes, let pipeline = solver.sweepTargetPullback,
                 rhs.length >= seeds * worlds * rows * 4, rowInputs.length >= seeds * worlds * rows * 16
@@ -166,26 +172,35 @@ final class SteelConstraintSweepTape {
         /// Pull the recorded curvature-projection RHS through the *entering*
         /// velocity of this predictor. The first projection reads the incoming
         /// state, subsequent projections read the preceding position solve.
-        func encodeCurvaturePullback(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder,
-                                     rhs: MTLBuffer, pose: MTLBuffer, speed: MTLBuffer, seeds: Int = 1) throws {
+        func encodeCurvaturePullback(
+            _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder,
+            rhs: MTLBuffer, pose: MTLBuffer, speed: MTLBuffer, seeds: Int = 1
+        ) throws {
             guard let curve = kineticPrediction, let j = physicalJacobian else { return }
             let n = solver.model.dofCount
-            guard let library = solver.sweepLibrary, let projected = solver.device.makeBuffer(length: 4*n*seeds,
-                    options:.storageModePrivate) else { throw SteelMetalRunError.scratchAllocationFailed(
-                    name:"curvature cotangent", bytes:4*n*seeds) }
-            let project = try SteelShaderResources.backwardPipeline("steel_curvature_row_cotangent",in:library)
-            let pull = try SteelShaderResources.backwardPipeline("steel_curvature_input_cotangent",in:library)
-            var p = params
-            encoder.setBytes(&p,length:MemoryLayout<SteelMetalSolver.Params>.stride,index:0)
-            for (i,b) in [inputs[0],inputs[1],inputs[5],j,rhs,projected].enumerated() {
-                encoder.setBuffer(b,offset:0,index:i+1)
+            guard let library = solver.sweepLibrary,
+                let projected = solver.device.makeBuffer(
+                    length: 4 * n * seeds,
+                    options: .storageModePrivate)
+            else {
+                throw SteelMetalRunError.scratchAllocationFailed(
+                    name: "curvature cotangent", bytes: 4 * n * seeds)
             }
-            solver.dispatch(encoder,project,threads:seeds*n)
+            let project = try SteelShaderResources.backwardPipeline("steel_curvature_row_cotangent", in: library)
+            let pull = try SteelShaderResources.backwardPipeline("steel_curvature_input_cotangent", in: library)
+            var p = params
+            encoder.setBytes(&p, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
+            for (i, b) in [inputs[0], inputs[1], inputs[5], j, rhs, projected].enumerated() {
+                encoder.setBuffer(b, offset: 0, index: i + 1)
+            }
+            solver.dispatch(encoder, project, threads: seeds * n)
             var width = UInt32(curve.width)
-            encoder.setBytes(&width,length:4,index:1)
-            for (i,b) in [solver.bModel["dofArticulation"]!,solver.bModel["artDofStart"]!,curve.columns,
-                          projected,pose,speed].enumerated() { encoder.setBuffer(b,offset:0,index:i+2) }
-            solver.dispatch(encoder,pull,threads:seeds*n)
+            encoder.setBytes(&width, length: 4, index: 1)
+            for (i, b) in [
+                solver.bModel["dofArticulation"]!, solver.bModel["artDofStart"]!, curve.columns,
+                projected, pose, speed,
+            ].enumerated() { encoder.setBuffer(b, offset: 0, index: i + 2) }
+            solver.dispatch(encoder, pull, threads: seeds * n)
         }
 
         /// Access only after the recorded command buffer completes.
@@ -207,5 +222,87 @@ final class SteelConstraintSweepTape {
         let pass = try Pass(solver: solver, params: params)
         passes.append(pass)
         return pass
+    }
+}
+
+extension SteelConstraintSweepTape {
+    /// Conditional on the entering row geometry and warm impulses. The returned
+    /// target cotangents retain the signed-gap and authored-target contributions
+    /// for their producers. The force cotangent is complete at fixed q and v.
+    struct MotionInputs {
+        let directPose, incoming, force, targets, initialImpulses, status: MTLBuffer
+    }
+
+    func encodeMotionPullback(
+        _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder,
+        poseSeed: MTLBuffer, speedSeed: MTLBuffer, seeds: Int = 1
+    ) throws -> MotionInputs {
+        guard let clocks = finalClocks, let first = passes.first, let physicalJ = first.physicalJacobian,
+            let positionRejected = positionWarmRejection, let rejected = terminalWarmRejection, let lib = solver.sweepLibrary
+        else {
+            throw SteelConfigurationError.unsupported("a recorded step with independent kinetic clocks is required")
+        }
+        let n = solver.model.dofCount, w = first.worlds, capacity = w * first.rows
+        func buffer(_ words: Int, zero: Bool = false) throws -> MTLBuffer {
+            guard seeds > 0, words <= solver.device.maxBufferLength / 4 / seeds,
+                let b = solver.device.makeBuffer(length: words * seeds * 4, options: .storageModeShared)
+            else { throw SteelConfigurationError.unsupported("motion cotangent exceeds device capacity") }
+            if zero { memset(b.contents(), 0, b.length) }
+            return b
+        }
+        let pose = try buffer(n), incoming = try buffer(n), force = try buffer(n)
+        let positional = try buffer(n), work = try buffer(n), slip = try buffer(n)
+        let impulse = try buffer(capacity, zero: true), rhs = try buffer(capacity)
+        let targets = try buffer(4 * capacity, zero: true), status = try buffer(w, zero: true)
+        func bind(_ values: [MTLBuffer], at first: Int) {
+            for (i, b) in values.enumerated() { encoder.setBuffer(b, offset: 0, index: first + i) }
+        }
+        func run(_ name: String, _ count: Int) throws {
+            let pipeline = try SteelShaderResources.backwardPipeline(name, in: lib)
+            solver.dispatch(encoder, pipeline, threads: count * seeds)
+        }
+        var p = first.params, width = UInt32(clocks.width)
+        func parameters() {
+            encoder.setBytes(&p, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
+        }
+        parameters()
+        encoder.setBytes(&width, length: 4, index: 1)
+        bind(
+            [
+                solver.bModel["dofArticulation"]!, solver.bModel["artDofStart"]!, clocks.columns, poseSeed, speedSeed,
+                pose, incoming, force, positional, work,
+            ], at: 2)
+        try run("steel_split_clock_pull", n)
+        for pass in passes.reversed() {
+            try pass.encodePullback(
+                solver: solver, encoder: encoder, velocity: work, impulse: impulse, rhs: rhs,
+                status: status, incoming: slip, seeds: seeds)
+            try pass.encodeTargetPullback(solver: solver, encoder: encoder, rhs: rhs, rowInputs: targets, seeds: seeds)
+            bind([slip, incoming], at: 0)
+            try run("steel_add_speed_cotangent", n)
+            if pass.params.velocityPass != 0 {
+                p = pass.params
+                parameters()
+                bind([pass.inputs[1], pass.inputs[0], pass.inputs[5], pass.inputs[3], rejected, work, impulse], at: 1)
+                try run("steel_linked_warm_rows", capacity)
+                parameters()
+                bind([rejected, positional, force, work], at: 1)
+                try run("steel_terminal_warm_velocity", n)
+            } else {
+                try pass.encodeCurvaturePullback(
+                    solver, encoder: encoder, rhs: rhs, pose: pose,
+                    speed: pass === first ? incoming : work, seeds: seeds)
+            }
+        }
+        p = first.params
+        parameters()
+        bind([first.inputs[1], first.inputs[0], first.inputs[5], first.inputs[3], positionRejected, work, impulse], at: 1)
+        try run("steel_linked_warm_rows", capacity)
+        parameters()
+        bind([first.inputs[0], first.inputs[1], physicalJ, targets, work, incoming, force], at: 1)
+        try run("steel_contact_input_cotangent", n)
+        return MotionInputs(
+            directPose: pose, incoming: incoming, force: force, targets: targets, initialImpulses: impulse,
+            status: status)
     }
 }

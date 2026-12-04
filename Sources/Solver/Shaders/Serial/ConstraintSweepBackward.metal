@@ -560,3 +560,99 @@ kernel void steel_curvature_input_cotangent(constant Params& P [[buffer(0)]],con
     pose[id]+=bar.x;
     speed[id]+=bar.y;
 }
+
+kernel void steel_split_clock_pull(constant Params& P [[buffer(0)]],
+                                   constant uint& width [[buffer(1)]],
+                                   const device int* owners [[buffer(2)]],
+                                   const device int* starts [[buffer(3)]],
+                                   const device float2* columns [[buffer(4)]],
+                                   const device float* poseSeed [[buffer(5)]],
+                                   const device float* speedSeed [[buffer(6)]],
+                                   device float* pose [[buffer(7)]],
+                                   device float* incoming [[buffer(8)]],
+                                   device float* force [[buffer(9)]],
+                                   device float* positional [[buffer(10)]],
+                                   device float* terminal [[buffer(11)]],
+                                   uint i [[thread_position_in_grid]]) {
+    uint d = i % P.dofCount, seed = i / P.dofCount, a = owners[d], start = starts[a], end = starts[a + 1];
+    float inputs[5] = {};
+    for (uint j = start; j < end; ++j) {
+        float2 loss(poseSeed[seed * P.dofCount + j], speedSeed[seed * P.dofCount + j]);
+        for (uint f = 0; f < 5; ++f)
+            inputs[f] += dot(loss, columns[(j * width + d - start) * 5 + f]);
+    }
+    pose[i] = inputs[0];
+    incoming[i] = inputs[1];
+    force[i] = inputs[2];
+    positional[i] = inputs[3];
+    terminal[i] = inputs[4];
+}
+
+kernel void steel_linked_warm_rows(constant Params& P [[buffer(0)]],
+                                   const device int* counts [[buffer(1)]],
+                                   const device int* meta [[buffer(2)]],
+                                   const device int* type [[buffer(3)]],
+                                   const device float* Y [[buffer(4)]],
+                                   const device uint* rejected [[buffer(5)]],
+                                   const device float* speed [[buffer(6)]],
+                                   device float* impulse [[buffer(7)]],
+                                   uint i [[thread_position_in_grid]]) {
+    uint r = i % (P.worldCount * MAX_ROWS), w = r / MAX_ROWS, seed = i / (P.worldCount * MAX_ROWS);
+    if (r % MAX_ROWS >= uint(counts[w]))
+        return;
+    bool terminal = P.velocityPass != 0;
+    if (terminal && !rejected[w])
+        return;
+    if (rejected[w] && (!terminal || type[r] != ROW_DRIVE)) {
+        impulse[i] = 0;
+        return;
+    }
+    float bar = 0;
+    for (int side = 0; side < 2; ++side)
+        for (int k = 0; k < meta[8 * r + 2 * side + 1]; ++k)
+            bar += Y[r * ROW_STRIDE + side * BLOCK_DOFS + k] * speed[seed * P.dofCount + meta[8 * r + 2 * side] + k];
+    impulse[i] += bar;
+}
+
+kernel void steel_terminal_warm_velocity(constant Params& P [[buffer(0)]],
+                                         const device uint* rejected [[buffer(1)]],
+                                         const device float* positional [[buffer(2)]],
+                                         device float* force [[buffer(3)]],
+                                         device float* velocity [[buffer(4)]],
+                                         uint i [[thread_position_in_grid]]) {
+    uint w = (i % P.dofCount) / (P.dofCount / P.worldCount);
+    if (rejected[w]) {
+        force[i] += velocity[i];
+        velocity[i] = positional[i];
+    } else
+        velocity[i] += positional[i];
+}
+
+kernel void steel_add_speed_cotangent(const device float* source [[buffer(0)]],
+                                      device float* dest [[buffer(1)]],
+                                      uint i [[thread_position_in_grid]]) {
+    dest[i] += source[i];
+}
+
+kernel void steel_contact_input_cotangent(constant Params& P [[buffer(0)]],
+                                          const device int* meta [[buffer(1)]],
+                                          const device int* counts [[buffer(2)]],
+                                          const device float* J [[buffer(3)]],
+                                          const device float4* targets [[buffer(4)]],
+                                          const device float* velocity [[buffer(5)]],
+                                          device float* incoming [[buffer(6)]],
+                                          device float* force [[buffer(7)]],
+                                          uint i [[thread_position_in_grid]]) {
+    uint d = i % P.dofCount, w = d / (P.dofCount / P.worldCount), seed = i / P.dofCount;
+    float2 bar = 0;
+    for (int k = 0; k < counts[w]; ++k) {
+        uint r = w * MAX_ROWS + k;
+        for (int side = 0; side < 2; ++side) {
+            int j = int(d) - meta[8 * r + 2 * side];
+            if (j >= 0 && j < meta[8 * r + 2 * side + 1])
+                bar += J[r * ROW_STRIDE + side * BLOCK_DOFS + j] * targets[seed * P.worldCount * MAX_ROWS + r].yz;
+        }
+    }
+    incoming[i] += bar.x;
+    force[i] += bar.y + velocity[i];
+}

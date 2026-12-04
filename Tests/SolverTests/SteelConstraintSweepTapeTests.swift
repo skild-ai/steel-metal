@@ -57,6 +57,77 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
         }
     }
 
+    func testConstrainedKineticStepTransposesPoseAndTerminalSpeed() throws {
+        let proximal = SteelBody(mass: 1, inertia: F3(repeating: 0.1))
+        let distal = SteelBody(mass: 0.6, inertia: F3(repeating: 0.05), com: F3(0.3, 0, 0))
+        let hinge = SteelJoint(type: .revolute, parent: -1, child: 0, axis: F3(0, 0, 1), armature: 0.006)
+        let stop = SteelJoint(
+            type: .revolute, parent: 0, child: 1,
+            parentAnchor: Transform(position: F3(0.5, 0, 0), rotation: Quat(real: 1, imag: .zero)),
+            axis: F3(0, 0, 1), armature: 0.013, limitLower: -0.6)
+        var model = SteelModel(articulations: [SteelArticulation(bodies: [proximal, distal], joints: [hinge, stop])],
+                               worlds: 5, gravity: .zero)
+        model.groundEnabled = false
+        var options = SteelOptions()
+        options.iterations = 8
+        options.velocityIterations = 8
+        options.nesterovMomentum = true
+        let ordinary = try SteelMetalSolver(model: model, options: options)
+        let recorded = try SteelMetalSolver(model: model, options: options)
+        var state = SteelState(model: model)
+        let width: Float = 0.08, dt: Float = 0.01
+        for world in 0..<model.worldCount {
+            let d = 2 * world
+            state.q[d] = 0.41
+            state.q[d + 1] = -0.67
+            state.qd[d] = 2.31
+            state.qd[d + 1] = -1.59
+            if world > 0 { state.appliedTau[d + (world - 1) / 2] = world.isMultiple(of: 2) ? -width : width }
+        }
+        ordinary.upload(state)
+        recorded.upload(state)
+        try ordinary.run(steps: 1, dt: dt)
+        let tape = try recorded.recordConstraintSweeps(includingKineticResponse: true) {
+            try recorded.run(steps: 1, dt: dt)
+        }
+        var expected = state, captured = state
+        ordinary.download(into: &expected)
+        recorded.download(into: &captured)
+        XCTAssertEqual(captured.q, expected.q)
+        XCTAssertEqual(captured.qd, expected.qd)
+        let n = model.dofCount
+        func seed(_ offset: Int) throws -> MTLBuffer {
+            var values = Array(repeating: Float.zero, count: 2 * n)
+            values[offset] = 0.7
+            values[offset + 1] = -0.3
+            return try XCTUnwrap(recorded.device.makeBuffer(bytes: values, length: 4 * values.count, options: .storageModeShared))
+        }
+        _ = try XCTUnwrap(tape.finalClocks)
+        _ = try XCTUnwrap(tape.terminalWarmRejection)
+        let cb = try XCTUnwrap(recorded.queue.makeCommandBuffer())
+        let enc = try XCTUnwrap(cb.makeComputeCommandEncoder())
+        let gradient = try tape.encodeMotionPullback(recorded, encoder: enc, poseSeed: seed(0), speedSeed: seed(n), seeds: 2)
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        XCTAssertNil(cb.error)
+        let vhat = ordinary.bVHat.contents().assumingMemoryBound(to: Float.self)
+        let force = gradient.force.contents().assumingMemoryBound(to: Float.self)
+        let status = gradient.status.contents().assumingMemoryBound(to: Int32.self)
+        for (s, output) in [expected.q, expected.qd].enumerated() {
+            XCTAssertEqual(status[s * model.worldCount], 0)
+            for axis in 0..<2 {
+                let plus = 2 * (1 + 2 * axis), minus = plus + 2
+                let fd = (0.7 * (output[plus] - output[minus]) - 0.3 * (output[plus + 1] - output[minus + 1])) / (2 * width)
+                let predicted = (force[s*n] * (vhat[plus] - vhat[minus]) + force[s*n+1] * (vhat[plus+1] - vhat[minus+1])) / (2 * width)
+                // An applied effort on the stopped hinge is canceled by the active limit.
+                if axis == 0 { XCTAssertGreaterThan(abs(fd), 1e-5) }
+                else { XCTAssertLessThan(abs(fd), 1e-6) }
+                XCTAssertEqual(predicted, fd, accuracy: 2e-6 + abs(fd) * 0.002)
+            }
+        }
+    }
+
     private func velocityPullback(
         _ pass: SteelConstraintSweepTape.Pass, solver: SteelMetalSolver, output: Int, world: Int = 0,
         includeIncoming: Bool = false

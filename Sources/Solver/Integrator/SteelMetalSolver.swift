@@ -3229,6 +3229,18 @@ public final class SteelMetalSolver {
                     params:parameters,velocity:velocity ?? bQd)
             }
         }
+        func acceptWarm(_ parameters:Params, rhs:MTLBuffer?=nil) throws {
+            guard let linkedFlow else {return}
+            var record:(MTLComputePipelineState,MTLBuffer)?
+            if let constraintSweepTape, constraintSweepTape.includesKineticResponse {
+                guard let buffer=device.makeBuffer(length:4*model.worldCount,options:.storageModeShared)
+                else {throw SteelMetalRunError.scratchAllocationFailed(name:"warm acceptance",bytes:4*model.worldCount)}
+                record=try (linkedFlow.differential(for:self).warmAcceptance,buffer)
+                if parameters.velocityPass==0 {constraintSweepTape.positionWarmRejection=buffer}
+                else {constraintSweepTape.terminalWarmRejection=buffer}
+            }
+            linkedFlow.acceptWarmStart(self,enc,parameters,rhs:rhs,recorded:record)
+        }
         var recordedRows: SteelConstraintSweepTape.RowSystem?
         func encodeGS(_ pp: inout Params, rhs: MTLBuffer) throws {
             if let propagation {
@@ -3409,9 +3421,9 @@ public final class SteelMetalSolver {
                 MTLSize(width: model.worldCount, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: max(warmThreads, 32), height: 1, depth: 1))
         }
-        if let linkedFlow {
+        if linkedFlow != nil {
             p.positionPhase = 1  // Generalized warm apply already realized the seed.
-            linkedFlow.acceptWarmStart(self, enc, p, rhs: bRowRhs)
+            try acceptWarm(p,rhs:bRowRhs)
         }
         if contactTrees != nil && p.contactRegularization == 0 && p.frictionEnabled != 0 && p.patchWrench != 0
             && p.iterations > 0
@@ -3573,7 +3585,7 @@ public final class SteelMetalSolver {
             if let targetSlopes { enc.setBuffer(targetSlopes, offset: 0, index: 24) }
             dispatch(enc, targetSlopes == nil ? velocityRhs : sweepVelocityRhsPipeline!, threads: model.worldCount * maxRows)
 
-            linkedFlow?.acceptWarmStart(self, enc, pVel)
+            try acceptWarm(pVel)
             encodeContactTrees(&pVel, rhs: bRowRhsU)
             // GS velocity pass continues on the position lambdas + vOut.
             try encodeGS(&pVel, rhs: bRowRhsU)
@@ -3585,6 +3597,10 @@ public final class SteelMetalSolver {
             }
             if let linkedFlow {
                 try splitStage("Steel kinetic drift")
+                if let constraintSweepTape, constraintSweepTape.includesKineticResponse {
+                    constraintSweepTape.finalClocks = try linkedFlow.differential(for:self,separateClocks:true)
+                        .clocks(self,flow:linkedFlow,encoder:enc,params:p)
+                }
                 recordingTape?.captureLinkedDrift(enc, params: p)
                 linkedFlow.encode(self, enc, p)
             }

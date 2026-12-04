@@ -22,13 +22,13 @@ final class SteelLinkedFlow {
     let failed: MTLBuffer
     let suggested: MTLBuffer
     private let tangentLibrary: () throws -> MTLLibrary
-    private var tangent: SteelLinkedFlowDifferential?
+    private var tangent, splitTangent: SteelLinkedFlowDifferential?
 
-    func differential(for solver: SteelMetalSolver) throws -> SteelLinkedFlowDifferential {
-        if let tangent { return tangent }
+    func differential(for solver: SteelMetalSolver, separateClocks: Bool = false) throws -> SteelLinkedFlowDifferential {
+        if let existing = separateClocks ? splitTangent : tangent { return existing }
         let library = try tangentLibrary()
-        let response = try SteelLinkedFlowDifferential(solver: solver, library: library)
-        tangent = response
+        let response = try SteelLinkedFlowDifferential(solver: solver, library: library, separateClocks:separateClocks)
+        if separateClocks { splitTangent = response } else { tangent = response }
         return response
     }
 
@@ -101,7 +101,12 @@ final class SteelLinkedFlow {
         let jointWidth = jointRanges.flatMap { $0 }.map {
             Int(model.jointQdStart[$0 + 1] - model.jointQdStart[$0])
         }.max()!
+        let centroidal = model.centroidalTranslationFlows
+        let centroidalWidth = centroidal.indices.filter {centroidal[$0]}.map {
+            Int(model.articulationJointStart[$0+1]-model.articulationJointStart[$0])
+        }.max() ?? 1
         let parameters = [
+            "STEEL_CENTROIDAL_JOINTS": centroidalWidth,
             "STEEL_HAS_BODY_DAMPING": gpu.hasBodyDamping ? 1 : 0,
             "STEEL_LINKED_FLOW_LIBRARY": 1, "STEEL_LINKED_DOFS": width,
             "STEEL_BLOCK_DOFS": gpu.rowBlockDofs, "STEEL_MAX_ROWS": gpu.maxRows,
@@ -110,7 +115,7 @@ final class SteelLinkedFlow {
         ]
         func library(differentiating: Bool) throws -> MTLLibrary {
             let names = ["Shared/SerialContactState", "Serial/Solver"]
-                + (differentiating ? ["Shared/KineticDifferential"] : [])
+                + (differentiating ? ["Shared/GyroscopicVelocity","Shared/FreeRotation","Shared/KineticDifferential"] : [])
                 + ["Serial/LinkedDynamics", "Serial/LinkedFlow"]
                 + (differentiating ? ["Serial/LinkedFlowDifferential"] : [])
             let source = try names.map { try SteelShaderResources.source($0) }.joined(separator: "\n")
@@ -208,10 +213,11 @@ final class SteelLinkedFlow {
 
     func acceptWarmStart(
         _ gpu: SteelMetalSolver, _ encoder: MTLComputeCommandEncoder,
-        _ parameters: SteelMetalSolver.Params, rhs: MTLBuffer? = nil
+        _ parameters: SteelMetalSolver.Params, rhs: MTLBuffer? = nil, recorded: (MTLComputePipelineState, MTLBuffer)? = nil
     ) {
         var parameters = parameters
-        encoder.setComputePipelineState(warmAcceptancePipeline)
+        encoder.setComputePipelineState(recorded?.0 ?? warmAcceptancePipeline)
+        if let recorded {encoder.setBuffer(recorded.1,offset:0,index:13)}
         encoder.setBytes(&parameters, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
         for (i, b) in [
             gpu.bRowBlockMeta, gpu.bRowCount, gpu.bRowJ, gpu.bRowLambda, gpu.bRowType,

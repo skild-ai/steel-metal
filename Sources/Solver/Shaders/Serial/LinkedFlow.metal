@@ -150,8 +150,14 @@ kernel void steel_adaptive_flow(constant Params& P [[buffer(0)]],
     // q follows u, and u == v reduces to the ordinary kinetic flow.
     bool transporting = false;
     if (!predicting)
-        for (int d = 0; d < n; d++)
-            transporting = transporting || positionVelocity[ds + d] != qd[ds + d];
+        for (int d = 0; d < n; d++) {
+            transporting = transporting || positionVelocity[ds+d] != qd[ds+d];
+#if STEEL_FLOW_DIFFERENTIAL
+            // At coincident rates the primal curves agree. Independent rate
+            // variations still undergo parallel transport along the position path.
+            transporting = transporting || positionVelocity[ds+d].tangent != qd[ds+d].tangent;
+#endif
+        }
     if (!predicting && T_JT(js) == JOINT_FREE) {
         // Targets belong to the force/contact clock before kinetic drift.
         // No convective bias belongs here: the kick excluded it already.
@@ -568,8 +574,14 @@ kernel void steel_accept_warm_start(constant Params& P [[buffer(0)]],
                                     const device float* diag [[buffer(10)]],
                                     const device float* aux [[buffer(11)]],
                                     const device float* Y [[buffer(12)]],
+#if STEEL_FLOW_DIFFERENTIAL
+                                    device uint* rejected [[buffer(13)]],
+#endif
                                     uint world [[threadgroup_position_in_grid]],
                                     uint lane [[thread_index_in_simdgroup]]) {
+#if STEEL_FLOW_DIFFERENTIAL
+    if (lane == 0 && world < P.worldCount) rejected[world] = 0;
+#endif
     if (world >= P.worldCount || rows[world] == 0)
         return;
     bool terminal = P.velocityPass != 0;
@@ -613,6 +625,9 @@ kernel void steel_accept_warm_start(constant Params& P [[buffer(0)]],
     objective = simd_sum(objective);
     if (objective <= 0)
         return;
+#if STEEL_FLOW_DIFFERENTIAL
+    if (lane == 0) rejected[world] = 1;
+#endif
     for (int r = int(lane); r < rows[world]; r += 32) {
         int i = int(world) * MAX_ROWS + r;
         if (!terminal || type[i] != ROW_DRIVE)
