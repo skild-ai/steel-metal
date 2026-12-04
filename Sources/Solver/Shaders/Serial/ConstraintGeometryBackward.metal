@@ -303,6 +303,76 @@ inline float steel_contact_row_differential(constant Params& P,
     return result;
 }
 
+inline float steel_anchor_target_bar(constant Params& p, float4 target) {
+#if STEEL_HAS_KINEMATIC_ROTATION
+    return (p.frictionAnchorBeta / p.dt) * target.x;
+#else
+    return -(p.frictionAnchorBeta / p.dt) * target.w;
+#endif
+}
+
+// Transpose material transport into the world-space fields of each matched
+// sample. The two samples share their creating body frames.
+kernel void steel_anchor_history_fields(constant Params& p [[buffer(0)]],
+                                        const device int* counts [[buffer(1)]],
+                                        const device SweepContact* contacts [[buffer(2)]],
+                                        const device int* indices [[buffer(3)]],
+                                        const device SteelAnchorInput* anchors [[buffer(4)]],
+                                        const device XForm* poses [[buffer(5)]],
+                                        const device float4* targets [[buffer(6)]],
+                                        const device SteelAnchorAdjoint* future [[buffer(7)]],
+                                        constant uint& hasFuture [[buffer(8)]],
+                                        device SteelAnchorAdjoint* outgoing [[buffer(9)]],
+                                        uint tid [[thread_position_in_grid]]) {
+    const uint row = tid / (2 * anchorFields), sample = (tid / anchorFields) % 2, field = tid % anchorFields,
+               world = row / MAX_ROWS;
+    if (row % MAX_ROWS >= uint(counts[world]) || indices[row] < 0 || contacts[row].bodies.z != 1)
+        return;
+    const device SteelAnchorInput& a = anchors[indices[row]];
+    if (sample >= uint(a.selection.x) || a.origins[sample] < 0 || (sample && field >= anchorPositionA))
+        return;
+    float3 n = contacts[row].normal.xyz, u, v;
+    steel_warm_tangents(n, u, v);
+    float sign = a.selection.y ? -1.f : 1.f;
+    float3 seed =
+        sign * (u * steel_anchor_target_bar(p, targets[row]) + v * steel_anchor_target_bar(p, targets[row + 1]));
+    if (hasFuture)
+        seed += future[row].field[anchorError].xyz;
+    float3 zero[2] = {}, bar = 0;
+    for (uint j = 0; j < 3; ++j) {
+        float3 axis = 0;
+        axis[j] = 1;
+        auto value = steel_anchor_error_jet<true>(a, poses, n, float3(0), float3(0), zero, zero, sample, field, axis);
+        bar[j] = dot(seed, float3(value.x.tangent, value.y.tangent, value.z.tangent));
+    }
+    outgoing[2 * row + sample].field[field] = float4(bar, 0);
+}
+
+kernel void steel_gather_anchor_history(const device int* oldCount [[buffer(0)]],
+                                        const device int* count [[buffer(1)]],
+                                        const device SweepContact* contacts [[buffer(2)]],
+                                        const device int* indices [[buffer(3)]],
+                                        const device SteelAnchorInput* anchors [[buffer(4)]],
+                                        const device SteelAnchorAdjoint* outgoing [[buffer(5)]],
+                                        device SteelAnchorAdjoint* stored [[buffer(6)]],
+                                        const device int* previousTypes [[buffer(7)]],
+                                        uint tid [[thread_position_in_grid]]) {
+    uint g = tid / anchorFields, field = tid % anchorFields, w = g / MAX_ROWS, base = w * MAX_ROWS;
+    int oldRow = int(g - base);
+    float4 bar = 0;
+    if (oldRow > 0 && oldRow < oldCount[w] && previousTypes[g] == ROW_FRICTION && previousTypes[g - 1] == ROW_CONTACT)
+        for (int j = 0; j < count[w]; ++j) {
+            uint r = base + j;
+            if (indices[r] < 0 || contacts[r].bodies.z != 1)
+                continue;
+            const device SteelAnchorInput& a = anchors[indices[r]];
+            for (int s = 0; s < a.selection.x; ++s)
+                if (a.origins[s] == oldRow && (!s || field < anchorPositionA))
+                    bar += outgoing[2 * r + s].field[field];
+        }
+    stored[g].field[field] = bar;
+}
+
 kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
                                         const device int* topo [[buffer(1)]],
                                         const device int* counts [[buffer(2)]],
@@ -326,6 +396,8 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
                                         constant uint& hasAnchors [[buffer(20)]],
                                         const device int* anchorRows [[buffer(21)]],
                                         const device SteelAnchorInput* anchors [[buffer(22)]],
+                                        const device SteelAnchorAdjoint* stored [[buffer(23)]],
+                                        constant uint& hasStored [[buffer(24)]],
                                         uint i [[thread_position_in_grid]]) {
     uint d = i % P.dofCount, seed = i / P.dofCount, w = d / (P.dofCount / P.worldCount);
     int inputJoint = T_AJS(dofArt[d]);
@@ -427,7 +499,7 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
         }
         witness[0] -= surface[0].w * dn;
         witness[1] += surface[1].w * dn;
-        if (hasAnchors && axis && anchorRows[r] >= 0 && anchors[anchorRows[r]].selection.x) {
+        if (hasAnchors && axis && anchorRows[r] >= 0 && (anchors[anchorRows[r]].selection.x || hasStored)) {
             const device SteelAnchorInput& anchor = anchors[anchorRows[r]];
             float3 rotation[2] = {ends[0].rotation, ends[1].rotation};
             float3 translation[2] = {};
@@ -437,21 +509,38 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
                     translation[side] = ends[side].point + cross(rotation[side], poses[body].p.xyz - at[side]);
             }
             float3 dLocation = .5f * (witness[0] + witness[1]);
-            float gain = P.frictionAnchorBeta / P.dt;
-#if STEEL_HAS_KINEMATIC_ROTATION
-            gain *= targets[row].x;
-#else
-            gain *= -targets[row].w;
-#endif
-            total += gain * steel_anchor_bias_tangent(anchor, poses, axis, n, dn, dLocation, rotation, translation);
+            float gain = steel_anchor_target_bar(P, targets[row]);
+            bool hasHistory = hasStored && axis == 1;
+            float3 storedError = 0;
+            if (hasHistory) {
+                const device SteelAnchorAdjoint& h = stored[row];
+                float sign = anchor.selection.y ? -1.f : 1.f;
+                total += dot(h.field[anchorLocation].xyz, dLocation) + sign * dot(h.field[anchorNormal].xyz, dn);
+                for (int side = 0; side < 2; ++side) {
+                    int c = anchor.selection.y ? 1 - side : side;
+                    total += dot(h.field[anchorPositionA + 2 * c].xyz, translation[side])
+                             + dot(h.field[anchorRotationA + 2 * c].xyz, rotation[side]);
+                }
+                storedError = h.field[anchorError].xyz;
+            }
+            if (anchor.selection.x)
+                total += steel_anchor_bias_tangent(anchor, poses, axis, n, dn, dLocation, rotation, translation,
+                                                   storedError, gain);
             if (isPortal && speedReach != 0) {
                 float3 dz = portal->column[6].normal.xyz;
                 float3 location = .5f
                                   * (portal->column[6].witnessA.xyz + portal->column[6].witnessB.xyz
                                      + (surface[1].w - surface[0].w) * dz);
                 float3 zero[2] = {};
-                totalSpeed +=
-                    gain * speedReach * steel_anchor_bias_tangent(anchor, poses, axis, n, dz, location, zero, zero);
+                if (anchor.selection.x)
+                    totalSpeed += speedReach
+                                  * steel_anchor_bias_tangent(anchor, poses, axis, n, dz, location, zero, zero,
+                                                              storedError, gain);
+                if (hasHistory)
+                    totalSpeed +=
+                        speedReach
+                        * (dot(stored[row].field[anchorLocation].xyz, location)
+                           + (anchor.selection.y ? -1.f : 1.f) * dot(stored[row].field[anchorNormal].xyz, dz));
             }
         }
         total += steel_contact_row_differential(P, site, kind > 0 || isPortal, ends, witness, dn, targets[row].x);

@@ -176,9 +176,42 @@ struct SteelConstraintMassDifferential {
         solver.dispatch(encoder, pipeline, threads: seeds * solver.model.dofCount)
     }
 
+    func transferAnchorHistory(
+        _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder,
+        pass: SteelConstraintSweepTape.Pass, old: SteelConstraintSweepTape.Pass,
+        targets: MTLBuffer, future: MTLBuffer?
+    ) throws -> MTLBuffer? {
+        guard let contacts, let anchorInputs, let anchorRows, let lib = solver.sweepLibrary else { return nil }
+        let fields = 7 * pass.rows * pass.worlds, bytes = fields * MemoryLayout<SIMD4<Float>>.stride
+        guard bytes <= solver.device.maxBufferLength / 2,
+            let outgoing = solver.device.makeBuffer(length: 2 * bytes, options: .storageModePrivate),
+            let result = solver.device.makeBuffer(length: bytes, options: .storageModePrivate)
+        else { throw SteelMetalRunError.scratchAllocationFailed(name: "material anchor adjoints", bytes: 2 * bytes) }
+        var p = pass.params, hasFuture: UInt32 = future == nil ? 0 : 1
+        encoder.setBytes(&p, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
+        for (i, b) in [pass.inputs[1], contacts, anchorRows, anchorInputs, frames, targets, future ?? contacts]
+            .enumerated()
+        {
+            encoder.setBuffer(b, offset: 0, index: i + 1)
+        }
+        encoder.setBytes(&hasFuture, length: 4, index: 8)
+        encoder.setBuffer(outgoing, offset: 0, index: 9)
+        solver.dispatch(
+            encoder, try SteelShaderResources.backwardPipeline("steel_anchor_history_fields", in: lib),
+            threads: 2 * fields)
+        for (i, b) in [
+            old.inputs[1], pass.inputs[1], contacts, anchorRows, anchorInputs, outgoing, result, old.inputs[5],
+        ].enumerated() {
+            encoder.setBuffer(b, offset: 0, index: i)
+        }
+        solver.dispatch(
+            encoder, try SteelShaderResources.backwardPipeline("steel_gather_anchor_history", in: lib), threads: fields)
+        return result
+    }
+
     func pullContacts(
         _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, pass: SteelConstraintSweepTape.Pass,
-        jacobian: MTLBuffer, targets: MTLBuffer, pose: MTLBuffer, speed: MTLBuffer, seeds: Int
+        jacobian: MTLBuffer, targets: MTLBuffer, pose: MTLBuffer, speed: MTLBuffer, seeds: Int, stored: MTLBuffer? = nil
     ) throws {
         guard let contacts, let lib = solver.sweepLibrary else { return }
         var p = pass.params
@@ -198,6 +231,9 @@ struct SteelConstraintMassDifferential {
         encoder.setBytes(&hasAnchors, length: 4, index: 20)
         encoder.setBuffer(anchorRows ?? contacts, offset: 0, index: 21)
         encoder.setBuffer(anchorInputs ?? contacts, offset: 0, index: 22)
+        var hasStored: UInt32 = stored == nil ? 0 : 1
+        encoder.setBuffer(stored ?? contacts, offset: 0, index: 23)
+        encoder.setBytes(&hasStored, length: 4, index: 24)
         let pipeline = try SteelShaderResources.backwardPipeline("steel_contact_geometry_pull", in: lib)
         solver.dispatch(encoder, pipeline, threads: seeds * solver.model.dofCount)
     }

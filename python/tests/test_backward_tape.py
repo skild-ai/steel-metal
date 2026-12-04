@@ -685,3 +685,37 @@ def test_warm_contact_sequence_transfers_load_to_an_articulated_joint():
         # The recorded map is linear in its seed, also inside an MLX gradient graph.
         gradient = mx.grad(lambda v: mx.sum(pull(v)[4]))(mx.array(seed))
         np.testing.assert_allclose(mx.sum(gradient * mx.array(seed)), expected[4].sum(), atol=2e-5)
+
+
+
+@pytest.mark.parametrize("steps", [2, 5])
+def test_translating_an_entire_contact_trajectory_preserves_final_slip(steps):
+    model = scene(
+        sm.Link(joint="prismatic", axis=(1, 0, 0), mass=.1, inertia=(.01, .01, .01)),
+        sm.Link(parent=0, joint="prismatic", axis=(0, 0, 1), mass=1, inertia=(.01, .01, .01),
+                shape=sm.Sphere(.1), friction=.8),
+        sm.Link(parent=1, joint="revolute", axis=(0, 1, 0), mass=.1, inertia=(.01, .01, .01),
+                armature=.01),
+        ground=sm.Ground(friction=.8), gravity=(0, 0, -9.81),
+    )
+    with serial(model, 3, preset="default", contacts="pipeline", dt=.005, iterations=4, nesterov=True,
+                friction_anchor_beta=.3, friction_law="fixed_normal", contact_warmstart=True) as sim:
+        q, v = state(sim)
+        shift = .0002
+        q[:, 0] = [0, shift, -shift]
+        q[:, 1] = .0998
+        v[:, 0] = .0001
+        sim.set_state(q, v)
+        torque = np.zeros_like(v)
+        torque[:, 0] = .1
+        tape = record(sim, steps, joint_torque=torque)
+        pose, rate = state(sim)
+        seed = np.zeros_like(v)
+        seed[:, 0] = 1
+        for endpoint, qbar, vbar, expected in [(pose, seed, 0*seed, 1.), (rate, 0*seed, seed, 0.)]:
+            fd = (endpoint[1, 0] - endpoint[2, 0]) / (2 * shift)
+            np.testing.assert_allclose(fd, expected, atol=2e-5)
+            native = tape.backward(qbar, vbar)
+            np.testing.assert_allclose(native["q_tangent"][0, 0], fd, atol=2e-5)
+            np.testing.assert_allclose(mlx_vjp(tape, qbar, vbar, matrix_free=True),
+                                       np.stack(list(native.values())), atol=2e-5, rtol=1e-4)

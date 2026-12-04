@@ -1281,7 +1281,7 @@ public final class SteelBackwardTape {
             zip(tapes, tapes.dropFirst()).allSatisfy({ $1.endpointGeneration == $0.endpointGeneration + 1 })
         else { throw SteelConfigurationError.unsupported("expected consecutive endpoint tapes from one simulator") }
         let solver = first.solver
-        var stored: SteelConstraintSweepTape.StoredImpulses?
+        var stored: SteelConstraintSweepTape.StoredContactState?
         var elapsed = [Double](repeating: 0, count: tapes.count)
         for i in tapes.indices.reversed() {
             let t = tapes[i]
@@ -1294,7 +1294,9 @@ public final class SteelBackwardTape {
                     inputs: i + 1 == tapes.count ? seeds : results[i + 1], output: results[i], command: command,
                     stored: stored)
                 if i > 0, let old = tapes[i - 1].executedSweeps {
-                    stored = try sweeps.transferWarmImpulses(solver, to: old, encoder: encoder, incoming: initial)
+                    stored = try sweeps.transferContactHistory(
+                        solver, to: old, encoder: encoder, incoming: initial.impulses, targets: initial.targets,
+                        future: stored?.anchors)
                 }
             } catch {
                 encoder.endEncoding()

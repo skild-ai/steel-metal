@@ -4502,10 +4502,10 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
     if (tape) {
         int samples = chosen < 0 ? 0 : (secondary < 0 ? 1 : 2);
         tape->selection = int4(samples, int(p.flipped), a, b);
+        tape->location = float4(location, r);
         if (samples) {
             tape->previous[0] = previousA;
             tape->previous[1] = previousB;
-            tape->location = float4(location, r);
             for (int i = 0; i < samples; ++i) {
                 FrictionAnchorRecord old = previous.at(i == 0 ? chosen : secondary);
                 tape->sample[i] = {old.normal, old.displacement, old.anchorA, old.anchorB};

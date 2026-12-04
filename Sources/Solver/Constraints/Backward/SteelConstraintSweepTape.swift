@@ -331,7 +331,7 @@ final class SteelConstraintSweepTape {
 
     func accumulateKickPullback(
         _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder,
-        motion: MotionInputs, controls: MTLBuffer, seeds: Int = 1
+        motion: MotionInputs, controls: MTLBuffer, seeds: Int = 1, stored: MTLBuffer? = nil
     ) throws {
         guard let actuation, let first = passes.first, let mass else {
             throw SteelConfigurationError.unsupported("missing step dynamics")
@@ -347,7 +347,7 @@ final class SteelConstraintSweepTape {
                 pose: motion.directPose, seeds: seeds)
             try mass.pullContacts(
                 solver, encoder: encoder, pass: first, jacobian: jacobian, targets: motion.targets,
-                pose: motion.directPose, speed: motion.incoming, seeds: seeds)
+                pose: motion.directPose, speed: motion.incoming, seeds: seeds, stored: stored)
         }
     }
 
@@ -359,14 +359,15 @@ final class SteelConstraintSweepTape {
 }
 
 extension SteelConstraintSweepTape {
-    struct StoredImpulses {
+    struct StoredContactState {
         let position, terminal: MTLBuffer
+        let anchors: MTLBuffer?
     }
 
-    func transferWarmImpulses(
+    func transferContactHistory(
         _ solver: SteelMetalSolver, to earlier: SteelConstraintSweepTape,
-        encoder: MTLComputeCommandEncoder, incoming: MTLBuffer
-    ) throws -> StoredImpulses {
+        encoder: MTLComputeCommandEncoder, incoming: MTLBuffer, targets: MTLBuffer, future: MTLBuffer?
+    ) throws -> StoredContactState {
         guard let first = passes.first, let old = earlier.passes.first, let warmTransfer, let lib = solver.sweepLibrary
         else { throw SteelConfigurationError.unsupported("incomplete warm impulse recording") }
         let rows = first.rows * first.worlds
@@ -377,7 +378,9 @@ extension SteelConstraintSweepTape {
             }
             return b
         }
-        let stored = try StoredImpulses(position: allocate(), terminal: allocate())
+        let anchors = try mass?.transferAnchorHistory(
+            solver, encoder: encoder, pass: first, old: old, targets: targets, future: future)
+        let stored = try StoredContactState(position: allocate(), terminal: allocate(), anchors: anchors)
         var params = first.params
         encoder.setBytes(&params, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
         for (i, b) in [
@@ -409,7 +412,7 @@ extension SteelConstraintSweepTape {
     func encodeMotionPullback(
         _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder,
         poseSeed: MTLBuffer, speedSeed: MTLBuffer, seeds: Int = 1, speedSeedOffset: Int = 0,
-        workspace: SteelSweepWorkspace? = nil, stored: StoredImpulses? = nil
+        workspace: SteelSweepWorkspace? = nil, stored: StoredContactState? = nil
     ) throws -> MotionInputs {
         guard let first = passes.first, let physicalJ = first.physicalJacobian, let lib = solver.sweepLibrary
         else {

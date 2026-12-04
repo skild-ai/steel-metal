@@ -11,24 +11,40 @@ inline kinetic_differential::Vector steel_anchor_vector(float3 v, float3 d) {
     return {Scalar(v.x, d.x), Scalar(v.y, d.y), Scalar(v.z, d.z)};
 }
 
-// Differentiate the actual matched material anchors. Old poses and old material
-// samples here are the entering history; the body's current transform is live.
-inline float steel_anchor_bias_tangent(const device SteelAnchorInput& a,
-                                       const device XForm* poses,
-                                       int axis,
-                                       float3 normal,
-                                       float3 dn,
-                                       float3 locationRate,
-                                       thread const float3* omega,
-                                       thread const float3* originRate) {
+// Anchor history is represented in world space at its creation step. The
+// physical store uses the local coordinates of the two creating body frames.
+enum SteelAnchorField {
+    anchorLocation,
+    anchorNormal,
+    anchorError,
+    anchorPositionA,
+    anchorRotationA,
+    anchorPositionB,
+    anchorRotationB,
+    anchorFields
+};
+struct SteelAnchorAdjoint {
+    float4 field[anchorFields];
+};
+
+inline float3 steel_anchor_old_seed(int sample, int selected, int field, int perturb, float3 direction) {
+    return sample == selected && field == perturb ? direction : float3(0);
+}
+
+template <bool pullOld>
+inline kinetic_differential::Vector steel_anchor_error_jet(const device SteelAnchorInput& a,
+                                                           const device XForm* poses,
+                                                           float3 normal,
+                                                           float3 dn,
+                                                           float3 locationRate,
+                                                           thread const float3* omega,
+                                                           thread const float3* originRate,
+                                                           int selected = -1,
+                                                           int perturb = -1,
+                                                           float3 direction = float3(0)) {
     using namespace kinetic_differential;
     bool flip = a.selection.y != 0;
     Vector n = steel_anchor_vector(normal, dn);
-    Vector direction;
-    Vector ref(abs(normal.z) < .9f ? float3(0, 0, 1) : float3(1, 0, 0));
-    Vector t = cross(ref, n);
-    t = t / length(t);
-    direction = axis == 1 ? t : cross(n, t);
     if (flip)
         n = -n;
     Vector location = steel_anchor_vector(a.location.xyz, locationRate), motion(0);
@@ -44,19 +60,65 @@ inline float steel_anchor_bias_tangent(const device SteelAnchorInput& a,
         Vector4 q(steel_anchor_vector(f.q.xyz, dq.xyz), Scalar(f.q.w, dq.w));
         Vector p = steel_anchor_vector(f.p.xyz, originRate[side]);
         frames[c] = Frame(Vector4(p, 0), q);
-        Vector increment = friction_anchor::pose_increment(Vector(old.p.xyz), Vector4(old.q), p, q, location);
+        float3 oldV = 0, oldW = 0;
+        if (pullOld) {
+            oldV = steel_anchor_old_seed(0, selected, anchorPositionA + 2 * c, perturb, direction);
+            oldW = steel_anchor_old_seed(0, selected, anchorRotationA + 2 * c, perturb, direction);
+        }
+        float4 oldDQ = .5f * ::qmul(float4(oldW, 0), old.q);
+        Vector4 oldQ(steel_anchor_vector(old.q.xyz, oldDQ.xyz), Scalar(old.q.w, oldDQ.w));
+        Vector increment = friction_anchor::pose_increment(steel_anchor_vector(old.p.xyz, oldV), oldQ, p, q, location);
         motion += c == 0 ? increment : -increment;
     }
     Vector errors[2], centers[2];
     for (int i = 0; i < a.selection.x; ++i) {
         const device SteelAnchorSample& s = a.sample[i];
-        errors[i] = friction_anchor::transport(qrot(frames[0].q, Vector(s.displacement.xyz)),
-                                               qrot(frames[0].q, Vector(s.normal.xyz)), n);
-        centers[i] = .5f * (xpoint(frames[0], Vector(s.localA.xyz)) + xpoint(frames[1], Vector(s.localB.xyz)));
+        float3 localN = 0, localE = 0;
+        float3 localP[2] = {};
+        if (pullOld) {
+            XForm fa = a.previous[0];
+            float4 inverse = ::qconj(fa.q);
+            float3 omegaA = steel_anchor_old_seed(0, selected, anchorRotationA, perturb, direction);
+            float3 nRate = steel_anchor_old_seed(i, selected, anchorNormal, perturb, direction);
+            float3 eRate = steel_anchor_old_seed(i, selected, anchorError, perturb, direction);
+            localN = ::qrot(inverse, nRate - ::cross(omegaA, ::qrot(fa.q, s.normal.xyz)));
+            localE = ::qrot(inverse, eRate - ::cross(omegaA, ::qrot(fa.q, s.displacement.xyz)));
+            float3 dLoc = steel_anchor_old_seed(i, selected, anchorLocation, perturb, direction);
+            for (int c = 0; c < 2; ++c) {
+                XForm f = a.previous[c];
+                float3 v = steel_anchor_old_seed(0, selected, anchorPositionA + 2 * c, perturb, direction);
+                float3 w = steel_anchor_old_seed(0, selected, anchorRotationA + 2 * c, perturb, direction);
+                float3 arm = ::qrot(f.q, c == 0 ? s.localA.xyz : s.localB.xyz);
+                localP[c] = ::qrot(::qconj(f.q), dLoc - v - ::cross(w, arm));
+            }
+        }
+        errors[i] = friction_anchor::transport(qrot(frames[0].q, steel_anchor_vector(s.displacement.xyz, localE)),
+                                               qrot(frames[0].q, steel_anchor_vector(s.normal.xyz, localN)), n);
+        centers[i] = .5f
+                     * (xpoint(frames[0], steel_anchor_vector(s.localA.xyz, localP[0]))
+                        + xpoint(frames[1], steel_anchor_vector(s.localB.xyz, localP[1])));
     }
     Vector error = errors[0];
     if (a.selection.x == 2)
         error = friction_anchor::resample(error, errors[1], centers[0], centers[1], location, n, a.location.w);
-    error = friction_anchor::tangent(error + motion, n);
-    return dot(flip ? -error : error, direction).tangent;
+    return friction_anchor::tangent(error + motion, n);
+}
+
+inline float steel_anchor_bias_tangent(const device SteelAnchorInput& a,
+                                       const device XForm* poses,
+                                       int axis,
+                                       float3 normal,
+                                       float3 dn,
+                                       float3 locationRate,
+                                       thread const float3* omega,
+                                       thread const float3* originRate,
+                                       float3 storedError = float3(0),
+                                       float gain = 1) {
+    using namespace kinetic_differential;
+    Vector error = steel_anchor_error_jet<false>(a, poses, normal, dn, locationRate, omega, originRate);
+    Vector n = steel_anchor_vector(normal, dn);
+    Vector t = cross(Vector(abs(normal.z) < .9f ? float3(0, 0, 1) : float3(1, 0, 0)), n);
+    t = t / length(t);
+    Vector basis = axis == 1 ? t : cross(n, t);
+    return (dot(error, Vector(storedError)) + gain * dot(a.selection.y ? -error : error, basis)).tangent;
 }
