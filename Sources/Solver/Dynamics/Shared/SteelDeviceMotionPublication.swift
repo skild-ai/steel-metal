@@ -91,7 +91,11 @@ final class SteelDeviceMotionPublication {
         encoder.setBuffer(localPoses?.positions ?? positions, offset: 0, index: 18)
         encoder.setBuffer(localPoses?.rotations ?? rotations, offset: 0, index: 19)
         encoder.setComputePipelineState(solver.publishMotion)
-        if solver.model.articulationCount > 0 {
+        if let depth = model["publishJointDepth"] {
+            encoder.setBuffer(depth, offset: 0, index: 20)
+            encoder.dispatchThreadgroups(MTLSize(width: solver.model.articulationCount, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        } else if solver.model.articulationCount > 0 {
             encoder.dispatchThreads(
                 MTLSize(width: solver.model.articulationCount, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(

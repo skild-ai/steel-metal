@@ -410,6 +410,41 @@ inline float3 steel_child_com_offset(int j,
     return arm + childArm;
 }
 
+inline XForm steel_joint_pose(constant Params& P,
+                              const device int* topo,
+                              XForm xwpj,
+                              const device XForm* jointXc,
+                              const device float4* jointAxis,
+                              const device float* q,
+                              int j) {
+    // joint transform
+    XForm xj;
+    xj.p = float4(0, 0, 0, 0);
+    xj.q = float4(0, 0, 0, 1);
+    int t = T_JT(j);
+    int qs = T_JQS(j);
+    if (t == JOINT_PRISMATIC) {
+        xj.p = float4(jointAxis[j].xyz * S_Q(qs), 0);
+    } else if (t == JOINT_REVOLUTE) {
+        float ha = 0.5f * S_Q(qs);
+        xj.q = float4(jointAxis[j].xyz * sin(ha), cos(ha));
+    } else if (t == JOINT_BALL) {
+        xj.q = float4(S_Q(qs), S_Q(qs + 1), S_Q(qs + 2), S_Q(qs + 3));
+    } else if (t == JOINT_FREE) {
+        xj.p = float4(S_Q(qs), S_Q(qs + 1), S_Q(qs + 2), 0);
+        xj.q = float4(S_Q(qs + 3), S_Q(qs + 4), S_Q(qs + 5), S_Q(qs + 6));
+    }
+#if STEEL_HAS_GENERAL_JOINTS
+    else if (t == JOINT_D6) {
+        int ds = T_JQD(j);
+        xj.p = float4(steel_general_translation(P, topo, jointAxis, q, j), 0);
+        for (int d = ds + int(jointAxis[j].w); d < T_JQD(j + 1); ++d)
+            xj.q = qmul(xj.q, steel_axis_rotation(jointAxis[P.jointCount + d].xyz, S_Q(qs + d - ds)));
+    }
+#endif
+    return xmul(xmul(xwpj, xj), xinv(jointXc[j]));
+}
+
 inline void steel_forward_poses(constant Params& P,
                                 const device int* topo,
                                 const device XForm* jointXp,
@@ -427,34 +462,9 @@ inline void steel_forward_poses(constant Params& P,
         XForm xwpj = jointXp[j];
         if (parent >= 0)
             xwpj = xmul(bodyQ[parent], xwpj);
-        // joint transform
-        XForm xj;
-        xj.p = float4(0, 0, 0, 0);
-        xj.q = float4(0, 0, 0, 1);
-        int t = T_JT(j);
-        int qs = T_JQS(j);
-        if (t == JOINT_PRISMATIC) {
-            xj.p = float4(jointAxis[j].xyz * S_Q(qs), 0);
-        } else if (t == JOINT_REVOLUTE) {
-            float ha = 0.5f * S_Q(qs);
-            xj.q = float4(jointAxis[j].xyz * sin(ha), cos(ha));
-        } else if (t == JOINT_BALL) {
-            xj.q = float4(S_Q(qs), S_Q(qs + 1), S_Q(qs + 2), S_Q(qs + 3));
-        } else if (t == JOINT_FREE) {
-            xj.p = float4(S_Q(qs), S_Q(qs + 1), S_Q(qs + 2), 0);
-            xj.q = float4(S_Q(qs + 3), S_Q(qs + 4), S_Q(qs + 5), S_Q(qs + 6));
-        }
-#if STEEL_HAS_GENERAL_JOINTS
-        else if (t == JOINT_D6) {
-            int ds = T_JQD(j);
-            xj.p = float4(steel_general_translation(P, topo, jointAxis, q, j), 0);
-            for (int d = ds + int(jointAxis[j].w); d < T_JQD(j + 1); ++d)
-                xj.q = qmul(xj.q, steel_axis_rotation(jointAxis[P.jointCount + d].xyz, S_Q(qs + d - ds)));
-        }
-#endif
-        XForm xwc = xmul(xmul(xwpj, xj), xinv(jointXc[j]));
-        bodyQ[child] = xwc;
-        bodyComWorld[child] = float4(xpoint(xwc, bodyCom[child].xyz), 0);
+        XForm pose = steel_joint_pose(P, topo, xwpj, jointXc, jointAxis, q, j);
+        bodyQ[child] = pose;
+        bodyComWorld[child] = float4(xpoint(pose, bodyCom[child].xyz), 0);
     }
 }
 
@@ -1307,6 +1317,35 @@ kernel void steel_group_mass_factor(constant Params& P [[buffer(0)]],
         }
         threadgroup_barrier(matrix_memory | factor_memory);
     }
+#if STEEL_SMALL_GROUP_MASS
+    // Solve against the factor while it is still in threadgroup memory.
+    for (int index = int(lane); index < n * n; index += int(threads)) {
+        int row = index / n, col = index % n;
+        if (col <= row) {
+            H[index] *= scale[col];
+            L[index] = H[index];
+        }
+    }
+    for (int d = int(lane); d < n; d += int(threads))
+        pivot[d] = vHat[base + d];
+    threadgroup_barrier(matrix_memory | factor_memory);
+    for (int k = n - 1; k >= 0; --k) {
+        if (lane == 0) pivot[k] /= H[k * n + k];
+        threadgroup_barrier(factor_memory);
+        for (int j = int(lane); j < k; j += int(threads))
+            pivot[j] -= H[k * n + j] * pivot[k];
+        threadgroup_barrier(factor_memory);
+    }
+    for (int k = 0; k < n; ++k) {
+        if (lane == 0) pivot[k] /= H[k * n + k];
+        threadgroup_barrier(factor_memory);
+        for (int j = k + 1 + int(lane); j < n; j += int(threads))
+            pivot[j] -= H[j * n + k] * pivot[k];
+        threadgroup_barrier(factor_memory);
+    }
+    for (int d = int(lane); d < n; d += int(threads))
+        vHat[base + d] = qdWork[base + d] + pivot[d] * P.dt;
+#else
     for (int r = 0; r < n; ++r)
         for (int c = int(lane); c <= r; c += int(threads))
             L[r * n + c] = H[r * n + c] * scale[c];
@@ -1332,12 +1371,16 @@ kernel void steel_group_mass_factor(constant Params& P [[buffer(0)]],
         }
         for (int d = 0; d < n; ++d)
             vHat[base + d] = qdWork[base + d] + x[d] * P.dt;
+    }
+#endif
 #if STEEL_HAS_KINEMATIC_BODIES
-        if (P.hasPrescribedMotion) for (int j = T_AJS(art); j < T_AJS(art + 1); ++j)
+    if (P.hasPrescribedMotion) {
+        threadgroup_barrier(mem_flags::mem_device);
+        for (int j = T_AJS(art) + int(lane); j < T_AJS(art + 1); j += int(threads))
             if (bodyCom[T_JC(j)].w != 0)
                 for (int d = T_JQD(j); d < T_JQD(j + 1); ++d) vHat[d] = qdWork[d];
-#endif
     }
+#endif
 }
 #endif
 
@@ -1572,12 +1615,28 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
                                  constant uint& publishLocal [[buffer(17)]],
                                  device float4* localPositions [[buffer(18)]],
                                  device float4* localRotations [[buffer(19)]],
+#if STEEL_SMALL_GROUP_MASS && STEEL_DYNAMICS_JOINTS <= 64
+                                 device const int* jointDepth [[buffer(20)]],
+                                 uint art [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_threadgroup]]) {
+#else
                                  uint art [[thread_position_in_grid]]) {
+#endif
     if (art >= P.articulationCount)
         return;
-    steel_forward_poses(P, topo, jointXp, jointXc, jointAxis, bodyCom, q, bodyQ, bodyComWorld, art);
     int start = T_AJS(art), end = T_AJS(art + 1);
-    float3 origin = bodyComWorld[T_JC(start)].xyz;
+#if STEEL_SMALL_GROUP_MASS && STEEL_DYNAMICS_JOINTS <= 64
+    // Dependencies run from parent to child. Siblings can publish together.
+    threadgroup XForm linkPose[64];
+    threadgroup float3 linearAtOrigin[64], omega[64], rootOrigin;
+    int j = start + int(lane);
+    int depth = j < end ? jointDepth[j] : -1;
+    int lastLevel = jointDepth[P.jointCount + art];
+    for (int level = 0; level <= lastLevel; ++level) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (level != depth) continue;
+#else
+    float3 origin = 0;
 #if STEEL_DEVICE_DYNAMICS_SCRATCH
     device float3* linearAtOrigin = reinterpret_cast<device float3*>(scratch) + start;
     device float3* omega = linearAtOrigin + P.jointCount;
@@ -1585,10 +1644,27 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
     float3 linearAtOrigin[STEEL_DYNAMICS_JOINTS], omega[STEEL_DYNAMICS_JOINTS];
 #endif
     for (int j = start; j < end; ++j) {
+#endif
         int parent = T_JP(j), child = T_JC(j), t = T_JT(j), ds = T_JQD(j);
         XForm frame = jointXp[j];
+#if STEEL_SMALL_GROUP_MASS && STEEL_DYNAMICS_JOINTS <= 64
+        if (parent >= 0)
+            frame = xmul(linkPose[T_JA(j) - start], frame);
+#else
         if (parent >= 0)
             frame = xmul(bodyQ[parent], frame);
+#endif
+        XForm pose = steel_joint_pose(P, topo, frame, jointXc, jointAxis, q, j);
+        float3 com = xpoint(pose, bodyCom[child].xyz);
+        bodyQ[child] = pose;
+        bodyComWorld[child] = float4(com, 0);
+#if STEEL_SMALL_GROUP_MASS && STEEL_DYNAMICS_JOINTS <= 64
+        linkPose[lane] = pose;
+        if (lane == 0) rootOrigin = com;
+        float3 origin = lane == 0 ? com : rootOrigin;
+#else
+        if (j == start) origin = com;
+#endif
         float3 v = 0, w = 0;
         if (t == JOINT_FREE) {
             v = qrot(frame.q, float3(S_QD(ds), S_QD(ds + 1), S_QD(ds + 2)));
@@ -1615,16 +1691,16 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
         linearAtOrigin[j - start] = v;
         omega[j - start] = w;
         if (publishLocal) {
-            localPositions[child] = float4(bodyQ[child].p.xyz, 0);
-            localRotations[child] = bodyQ[child].q;
+            localPositions[child] = float4(pose.p.xyz, 0);
+            localRotations[child] = pose.q;
         }
         int target = targets[child];
         if (target < 0)
             continue;
         uint world = uint(child) / (P.bodyCount / P.worldCount);
-        positions[target] = float4(bodyQ[child].p.xyz + worldOrigins[world].xyz, positions[target].w);
-        rotations[target] = bodyQ[child].q;
-        linear[target] = float4(v + cross(w, bodyQ[child].p.xyz - origin), 0);
+        positions[target] = float4(pose.p.xyz + worldOrigins[world].xyz, positions[target].w);
+        rotations[target] = pose.q;
+        linear[target] = float4(v + cross(w, pose.p.xyz - origin), 0);
         angular[target] = float4(w, 0);
     }
 }

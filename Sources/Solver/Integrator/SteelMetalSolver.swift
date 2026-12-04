@@ -1006,6 +1006,19 @@ public final class SteelMetalSolver {
             let sa = articulationSize(a), sb = articulationSize(b)
             return sa != sb ? sa > sb : a < b
         }.map { UInt32($0) }
+        if assemblesMassInThreadgroup && dynamicsJoints <= 64 {
+            var depth = [Int32](repeating: 0, count: model.jointCount + model.articulationCount)
+            for art in 0..<model.articulationCount {
+                let start = Int(model.articulationJointStart[art])
+                for j in start..<Int(model.articulationJointStart[art + 1]) where j != start {
+                    let parent = Int(model.jointAncestor[j])
+                    // Even disjoint roots use the first link's COM as the motion origin.
+                    depth[j] = parent < start ? 1 : depth[parent] + 1
+                    depth[model.jointCount + art] = max(depth[model.jointCount + art], depth[j])
+                }
+            }
+            bModel["publishJointDepth"] = makeBuf(depth)
+        }
         bModel["articulationOrder"] = makeBuf(articulationOrder)
         artLStartHost = lStart.map(Int.init)
 

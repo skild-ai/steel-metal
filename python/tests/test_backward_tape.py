@@ -10,6 +10,24 @@ import steel_metal as sm
 from backward_fixtures import DT, assert_state, basis, mlx_vjp, record, scene, serial, signed, state
 
 
+@pytest.mark.parametrize("links", [9, 35])
+def test_grouped_effective_mass_pullback(links):
+    # Both sides of a 32-lane group, with off-diagonal articulated coupling.
+    with serial(sm.pendulum_chain(links, stiffness=0.8, damping=0.03), 3, dt=.002) as sim:
+        q = np.tile(np.linspace(-.2, .2, links, dtype="f"), (3, 1))
+        v = np.tile(np.linspace(.1, -.1, links, dtype="f"), (3, 1))
+        direction = np.sin(np.arange(links) + .5).astype("f")
+        seed = np.tile(np.cos(np.arange(links) + .25).astype("f"), (3, 1))
+        sim.set_state(q, v)
+        tape = record(sim)
+        grad = tape.backward(np.zeros_like(q), seed)["joint_torque"][0]
+        sim.set_state(q, v)
+        width = .1
+        sim.step(joint_torque=np.array([0 * direction, width * direction, -width * direction]))
+        realized = signed(state(sim)[1], width)[0] @ seed[0]
+        np.testing.assert_allclose(grad @ direction, realized, rtol=.02, atol=3e-5)
+
+
 @pytest.mark.parametrize("steps", [1, 4])
 def test_free_swing_control_pullback_and_tape_reuse(steps):
     with serial(sm.pendulum_chain(2, stiffness=0.8, damping=0.03), 2, dt=.002) as sim:

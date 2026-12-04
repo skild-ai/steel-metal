@@ -106,6 +106,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     private let meshSDFBuffers: [MTLBuffer]
     // Broad phase.
     private var fixedPairHeader: MTLBuffer?
+    private var planeSchedule: (pairs: MTLBuffer, count: Int)?
     /// Number of topology-allowed pairs sent to the narrow phase when the
     /// configured replica layout fits the requested precomputed schedule.
     public var precomputedPairCount: Int? {
@@ -482,7 +483,13 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         policy.worlds = layout.identities.map(\.world)
         uploadBroadphase()
         fixedPairHeader = nil
-        if broadPhase == .precomputed || (broadPhase == .automatic && origins.count >= 1024),
+        planeSchedule = nil
+        if broadPhase == .automatic && origins.count < 1024,
+            let candidates = precomputedPairs(limitDensity: true, planesOnly: true),
+            let ordered = orderedPlaneCandidates(candidates)
+        {
+            planeSchedule = (try array(ordered, "ordered plane candidates"), ordered.count)
+        } else if broadPhase == .precomputed || (broadPhase == .automatic && origins.count >= 1024),
             let schedule = precomputedPairs(limitDensity: broadPhase == .automatic)
         {
             schedule.withUnsafeBytes { bytes in
@@ -493,10 +500,48 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         }
     }
 
+    /// Grid producers visit hashed items first, then globals in index order.
+    /// Within each plane pair the compound BVH visits leaves left to right.
+    /// Preserve both orders because they determine the serial constraint order.
+    private func orderedPlaneCandidates(_ pairs: [SIMD2<UInt32>]) -> [SIMD4<UInt32>]? {
+        guard !pairs.isEmpty, pairs.count <= 4096 else { return nil }
+        let hashed = UnsafeBufferPointer(start: hashedIdx.contents().assumingMemoryBound(to: UInt32.self), count: numHashed)
+        let globals = UnsafeBufferPointer(start: globalIdx.contents().assumingMemoryBound(to: UInt32.self), count: numGlobals)
+        let producers = Array(hashed) + Array(globals)
+        // (item, grid producer index, leaf ordinal) indexed by collider.
+        var locations = Array(repeating: SIMD3<UInt32>(repeating: .max), count: scene.colliders.count)
+        for (rank, item) in producers.enumerated() {
+            let width = hierarchy == nil ? 1 : RigidBroadphaseHierarchy.maxLeavesPerProxy
+            for slot in 0..<width {
+                let shape = hierarchy?.leaves[Int(item) * width + slot] ?? item
+                if shape == .max { break }
+                locations[Int(shape)] = SIMD3(item, UInt32(rank), UInt32(slot))
+            }
+        }
+        var entries: [(rank: SIMD3<UInt32>, pair: SIMD4<UInt32>)] = []
+        for pair in pairs {
+            let aPlane = scene.colliders[Int(pair.x)].isInfinitePlane
+            let bPlane = scene.colliders[Int(pair.y)].isInfinitePlane
+            guard aPlane != bPlane else { return nil }
+            let shape = locations[Int(aPlane ? pair.y : pair.x)]
+            let plane = locations[Int(aPlane ? pair.x : pair.y)]
+            guard shape.x != .max, plane.x != .max else { return nil }
+            let other = shape.y < plane.y ? plane.x : shape.x
+            entries.append((SIMD3(min(shape.y, plane.y), other, shape.z),
+                            SIMD4(shape.x, plane.x, pair.x, pair.y)))
+        }
+        entries.sort {
+            if $0.rank.x != $1.rank.x { return $0.rank.x < $1.rank.x }
+            if $0.rank.y != $1.rank.y { return $0.rank.y < $1.rank.y }
+            return $0.rank.z < $1.rank.z
+        }
+        return entries.map(\.pair)
+    }
+
     /// Shared colliders are static. Each potential pair therefore belongs to
     /// exactly one local world. Preserve ascending collider orientation and
     /// enumerate every allowed pair independently of the current pose.
-    private func precomputedPairs(limitDensity: Bool) -> [SIMD2<UInt32>]? {
+    private func precomputedPairs(limitDensity: Bool, planesOnly: Bool = false) -> [SIMD2<UInt32>]? {
         var locals = [[Int]](repeating: [], count: layout.worldOrigins.count)
         var shared: [Int] = []
         for c in scene.colliders.indices where scene.colliders[c].collisionEnabled && policy.participates(c) {
@@ -515,6 +560,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
                     let bodyB = scene.colliders[b].body
                     if bodyA != bodyB && (scene.bodies[bodyA].isDynamic || scene.bodies[bodyB].isDynamic)
                         && policy.pairAllowed(colliderA: a, colliderB: b, bodyA: bodyA, bodyB: bodyB) {
+                        if planesOnly && !scene.colliders[a].isInfinitePlane && !scene.colliders[b].isInfinitePlane {
+                            return nil
+                        }
                         // Dense worlds benefit from spatial culling as bodies move.
                         guard schedule.count < pairCapacity,
                             !limitDensity || schedule.count - start < 4 * all.count
@@ -933,7 +981,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         guard let clear = command.makeBlitCommandEncoder() else { throw ProducerError.commandEncoderUnavailable }
         clear.label = "collision clear"
         clear.fill(buffer: counters, range: 0..<counters.length, value: 0)
-        if fixedPairHeader == nil { clear.fill(buffer: cellCount, range: 0..<(gridHashSize * 4), value: 0) }
+        if fixedPairHeader == nil && planeSchedule == nil { clear.fill(buffer: cellCount, range: 0..<(gridHashSize * 4), value: 0) }
         clear.fill(buffer: worldPairDemand, range: 0..<worldPairDemand.length, value: 0)
         clear.fill(buffer: worldFailures, range: 0..<worldFailures.length, value: 0)
         if let fixedPairHeader {
@@ -964,7 +1012,16 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             try stage("active pair scan")
             encodeActivePairScan(encoder)
         }
-        if fixedPairHeader == nil {
+        if let planeSchedule {
+            encoder.setComputePipelineState(library.pipeline("bp_plane_schedule"))
+            encoder.setBuffers([planeSchedule.pairs, items, posLin, posAng, pairs, counters, dispatchArgs],
+                offsets: Array(repeating: 0, count: 7), range: 0..<7)
+            var count = UInt32(planeSchedule.count)
+            encoder.setBytes(&count, length: 4, index: 7)
+            encoder.setBytes(&P, length: MemoryLayout<CollisionParamsGPU>.stride, index: 8)
+            encoder.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        } else if fixedPairHeader == nil {
             let gridItems = hierarchy != nil ? proxyPairs : pairs
             // Proxies are filtered by shape pair on expansion, not in the grid.
             var shapeExclusionCount: UInt32 = hierarchy != nil ? 0 : P.numExcludedShapePairs

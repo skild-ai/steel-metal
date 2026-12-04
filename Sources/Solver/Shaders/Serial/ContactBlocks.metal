@@ -325,6 +325,54 @@ kernel void block_incident(constant Config& c [[buffer(0)]],
         incident[w * N + j] = velocity[w * N + j] - force[j];
 }
 
+#if BACKWARD_DOFS >= 8 && BACKWARD_DOFS <= 64
+kernel void block_incident_group(constant Config& c [[buffer(0)]],
+                           device const int* counts [[buffer(1)]],
+                           device const int* types [[buffer(2)]],
+                           device const int* meta [[buffer(3)]],
+                           device const float* jac [[buffer(4)]],
+                           device const float* lambda [[buffer(5)]],
+                           device const float* factor [[buffer(6)]],
+                           device const float4* active [[buffer(7)]],
+                           device const float* velocity [[buffer(8)]],
+                           device float* incident [[buffer(9)]],
+                           constant uint& stride [[buffer(10)]],
+                           uint w [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup float x[N];
+    device const float* L = factor + w * N * N;
+    for (int j = int(lane); j < N; j += 32) {
+        float force = 0;
+        for (int i = 0; i < counts[w]; ++i) {
+            uint r = w * c.maxRows + i;
+            int kind = types[r];
+            if (kind == 0 || kind == 2 || kind == 11 || kind == 12 || kind == 14)
+                force += joint_row(jac, meta, r, j, w * N, stride) * lambda[r];
+        }
+        x[j] = active[w * N + j].w > 0 ? 0 : force;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int k = N - 1; k >= 0; --k) {
+        float pivot = simd_broadcast(lane == uint(k % 32) ? x[k] / L[k * N + k] : 0.0f, ushort(k % 32));
+        if (lane == uint(k % 32))
+            x[k] = pivot;
+        for (int j = int(lane); j < k; j += 32)
+            x[j] -= L[k * N + j] * pivot;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // Eliminating one pivot at a time preserves the scalar sum order.
+    for (int k = 0; k < N; ++k) {
+        float pivot = simd_broadcast(lane == uint(k % 32) ? x[k] / L[k * N + k] : 0.0f, ushort(k % 32));
+        if (lane == uint(k % 32))
+            incident[w * N + k] = velocity[w * N + k] - pivot;
+        for (int j = k + 1 + int(lane); j < N; j += 32)
+            x[j] -= L[j * N + k] * pivot;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+#endif
+
 kernel void block_responses(constant Config& c [[buffer(0)]],
                             device float2* basis [[buffer(1)]],
                             device const float* factor [[buffer(2)]],

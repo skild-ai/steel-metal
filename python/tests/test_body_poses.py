@@ -7,6 +7,7 @@ import math
 
 import numpy as np
 import pytest
+import steel_metal as sm
 
 from conftest import LINKS, WORLDS
 
@@ -62,6 +63,19 @@ def test_reset_restores_masked_poses(sim):
     after = sim.body_position.numpy()
     np.testing.assert_array_equal(after[mask], start[mask])
     np.testing.assert_array_equal(after[~mask], moved[~mask])
+
+
+def test_long_chain_publishes_across_simd_groups():
+    links = 39
+    angles = np.linspace(-0.09, 0.12, links, dtype=np.float32)[None, :]
+    with sm.Sim(sm.pendulum_chain(links), worlds=1, solve_mode="serial") as sim:
+        sim.set_state(angles)
+        for _ in range(2):
+            expected_pos, expected_rot = chain_poses(sim.joint_q.numpy()[0])
+            np.testing.assert_allclose(sim.body_position.numpy()[0, :, :3], expected_pos, atol=2e-5)
+            dots = (sim.body_rotation.numpy()[0] * expected_rot).sum(axis=1)
+            np.testing.assert_allclose(np.abs(dots), 1.0, atol=2e-5)
+            sim.step()
 
 
 def test_poses_export_to_mlx_without_copy(sim):
