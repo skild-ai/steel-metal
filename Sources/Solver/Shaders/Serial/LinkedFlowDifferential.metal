@@ -255,10 +255,7 @@ kernel void kinetic_finish_state(constant Params& P [[buffer(0)]],
         int skip = kind == JOINT_FREE ? 3 : 0, qc = c + skip, vd = d + skip;
         FlowVector4 r(before[qc], before[qc + 1], before[qc + 2], before[qc + 3]);
         FlowVector w(position[vd], position[vd + 1], position[vd + 2]);
-        FlowScalar angle = length(w) * P.dt;
-        FlowVector4 next = r;
-        if (angle > 1e-9f)
-            next = normalize(qmul(FlowVector4(w / length(w) * sin(.5f * angle), cos(.5f * angle)), r));
+        FlowVector4 next = steel_exponential_rotation<FlowScalar, FlowVector, FlowVector4>(r, w, P.dt);
         bool rigid = (T_ARF(art) & 2) && kind == JOINT_FREE;
         FlowVector4 initialBody = normalize(qmul(r, qconj(xc[j].q)));
         float3 inertia;

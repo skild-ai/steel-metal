@@ -255,6 +255,20 @@ inline float3 qrot(float4 q, float3 v) {
 inline float4 qmul(float4 a, float4 b) {
     return float4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
 }
+// The exponential of half the rotation vector has a finite linear term at
+// rest. Use the same polynomial in the ordinary and differentiated kernels.
+template <typename S, typename V, typename Q>
+inline Q steel_exponential_rotation(Q rotation, V omega, float dt) {
+    V halfStep = omega * (0.5f * dt);
+    S square = dot(halfStep, halfStep);
+    if (square < 1e-6f) {
+        S sinc = 1.f + square * (-1.f / 6.f + square / 120.f);
+        S cosine = 1.f + square * (-0.5f + square / 24.f);
+        return normalize(qmul(Q(halfStep * sinc, cosine), rotation));
+    }
+    S speed = length(omega), halfAngle = (speed * dt) * 0.5f;
+    return normalize(qmul(Q(omega / speed * sin(halfAngle), cos(halfAngle)), rotation));
+}
 inline float4 qconj(float4 q) {
     return float4(-q.xyz, q.w);
 }
@@ -9053,11 +9067,7 @@ kernel void steel_copy_dofs(const device float* src [[buffer(0)]],
 inline float4 steel_rotation_step(constant Params& P, float4 r, float3 w, float dt) {
     if (P.newtonIntegrator != 0)
         return normalize(r + 0.5f * dt * qmul(float4(w, 0), r));
-    float angle = length(w) * dt;
-    if (!(angle > 1.0e-9f))
-        return r;
-    float4 delta = float4(w / length(w) * sin(0.5f * angle), cos(0.5f * angle));
-    return normalize(qmul(delta, r));
+    return steel_exponential_rotation<float, float3, float4>(r, w, dt);
 }
 
 kernel void steel_integrate(constant Params& P [[buffer(0)]],

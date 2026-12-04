@@ -324,9 +324,12 @@ class BackwardTape:
             raise InvalidArgumentError(
                 "expected scene contact recordings from one simulation"
             )
+        shape = (steps[0]._sim.worlds, steps[0]._sim.dofs_per_world)
+        q, v = (np.ascontiguousarray(seed, dtype=np.float32) for seed in (grad_q, grad_qd))
+        if q.shape != shape or v.shape != shape:
+            raise InvalidArgumentError(f"expected a pair of tangent seeds shaped {shape}")
         layouts = [s._anchor_layout() for s in steps]
         history = _AnchorAdjoint(layouts, np)
-        q, v = grad_q, grad_qd
         gradients = []
         impulse_seed = None
         for t, layout in reversed(list(zip(steps, layouts))):

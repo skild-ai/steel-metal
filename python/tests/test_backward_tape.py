@@ -464,3 +464,81 @@ def test_persisted_weld_impulse_through_four_steps(warm):
                 first = 1 + 6*j
                 fd = (measured[first:first+6:2]-measured[first+1:first+6:2])/(2*widths[j])
                 np.testing.assert_allclose(g[key][0], fd, rtol=.003, atol=.0004)
+
+
+@pytest.mark.parametrize("width", [0.001, 0.01])
+def test_stationary_floating_hinge_preserves_roll_rate_gradient(width):
+    model = scene(sm.Link(name="base", joint="free", mass=1.3, inertia=(.18, .29, .36)),
+                  sm.Link(parent=0, joint="revolute", axis=(0, 1, 0), mass=.8,
+                          com=(.17, .02, 0), inertia=(.07, .12, .16)))
+    with serial(model, 3, dt=.02, preset="default") as sim:
+        q, v = state(sim)
+        v[1, 3], v[2, 3] = width, -width
+        sim.set_state(q, v)
+        tape = record(sim)
+        q1, _ = state(sim)
+        delta = quaternion_product(q1[1, 3:7].astype("d"), q1[2, 3:7] * [-1, -1, -1, 1])
+        fd = np.arctan2(delta[0], delta[3]) / width
+        assert .019 < fd < .021
+        pose = basis(v, 3)
+        for slope in (tape.backward(pose, 0*v)["qd"][0, 3], mlx_vjp(tape, pose, 0*v)[1, 0, 3]):
+            np.testing.assert_allclose(slope, fd, atol=2e-5)
+
+
+def test_isolated_rigid_body_and_linked_chain_share_a_world():
+    rotor = sm.Link(name="rotor", joint="free", mass=1.1, inertia=(.12, .29, .37))
+    chain = [
+        sm.Link(name="hinge", joint="revolute", axis=(0, 0, 1), mass=.8, inertia=(.12, .11, .1)),
+        sm.Link(name="tip", parent=0, joint="revolute", axis=(0, 1, 0), parent_anchor=sm.Pose((.3, .1, 0)),
+                com=(.15, .02, .04), mass=.7, inertia=(.07, .08, .09))]
+    model = scene(rotor)
+    model.add_articulation(chain)
+    with serial(model, 5, dt=.02, preset="default") as sim:
+        q, v = state(sim)
+        q[:, -2:] = [.32, -.17]
+        v[:, 3:] = [3.1, -.9, 2.7, 1.2, -2.3]
+        u = np.zeros_like(v)
+        h = .025
+        for pair, axis in enumerate([4, 7]):
+            u[1+2*pair, axis] = h
+            u[2+2*pair, axis] = -h
+        sim.set_state(q, v)
+        tape = record(sim, joint_torque=u)
+        _, rate = state(sim)
+        for pair, axis in enumerate([4, 7]):
+            seed = basis(v, axis)
+            measured = (rate[1::2, axis] - rate[2::2, axis]) / (2*h)
+            assert abs(measured[pair]) > .005
+            for g in (tape.backward(0*v, seed)["joint_torque"], mlx_vjp(tape, 0*v, seed)[4]):
+                np.testing.assert_allclose(g[0, [4, 7]], measured, atol=2e-5, rtol=.002)
+
+        # At the same state, each disconnected articulation must also have its
+        # single-articulation pose, speed and control derivatives in the combined VJP.
+        pose_seed = np.broadcast_to(np.linspace(-.4, .7, 8, dtype="f"), v.shape).copy()
+        speed_seed = np.broadcast_to(np.linspace(.3, -.6, 8, dtype="f"), v.shape).copy()
+        combined = tape.backward(pose_seed, speed_seed)
+        metal = mlx_vjp(tape, pose_seed, speed_seed)
+        for isolated, coords, dofs in [(scene(rotor), slice(0, 7), slice(0, 6)),
+                                        (scene(*chain), slice(7, 9), slice(6, 8))]:
+            with serial(isolated, 5, dt=.02, preset="default") as single:
+                single.set_state(q[:, coords], v[:, dofs])
+                only = record(single, joint_torque=u[:, dofs])
+                reference = only.backward(pose_seed[:, dofs], speed_seed[:, dofs])
+                for i, (key, values) in enumerate(reference.items()):
+                    np.testing.assert_allclose(combined[key][:, dofs], values, rtol=2e-5, atol=2e-6)
+                    np.testing.assert_allclose(metal[i, :, dofs], values, rtol=2e-5, atol=2e-6)
+
+
+def test_held_weld_accepts_list_and_double_precision_seeds():
+    model = scene(sm.Link(name="a", joint="prismatic", axis=(1, 0, 0)))
+    model.add_articulation([sm.Link(name="b", joint="prismatic", axis=(1, 0, 0))])
+    model.add_constraint(sm.Closure("fixed", 0, 1))
+    with serial(model, 1, dt=.01, iterations=2, contact_warmstart=True) as sim:
+        tape = record(sim, steps=2)
+        pose = np.array([[.4, -.3]], dtype="f")
+        speed = np.array([[.7, .2]], dtype="f")
+        expected = tape.backward(pose, speed)
+        for q, v in [(pose.tolist(), speed.tolist()), (pose.astype("d"), speed.astype("d"))]:
+            for key, value in tape.backward(q, v).items():
+                assert value.dtype == np.float32
+                np.testing.assert_array_equal(value, expected[key])

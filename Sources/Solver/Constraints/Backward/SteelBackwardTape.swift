@@ -480,14 +480,15 @@ public final class SteelBackwardTape {
         recorded = false
         if !blockingStep { try resident.synchronize() }
         try steelValidateTimeStep(dt)
-        guard substeps > 0, freeMotion == nil || substeps == 1, (Float(substeps) * dt).isFinite,
-            solver.recordingTape == nil
-        else {
-            throw SteelConfigurationError.unsupported("invalid or nested backward tape recording")
+        guard substeps == 1 else {
+            throw SteelConfigurationError.unsupported("a native tape records one physics substep; use recordSequence for held controls")
+        }
+        guard solver.recordingTape == nil else {
+            throw SteelConfigurationError.unsupported("nested backward tape recording")
         }
         encoded = 0
         executedSweeps = affineConstraints.map { _ in SteelConstraintSweepTape() }
-        config.duration = Float(substeps) * dt
+        config.duration = dt
         config.dt = dt
         solver.recordingTape = self
         defer { solver.recordingTape = nil }

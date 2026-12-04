@@ -17,10 +17,11 @@ final class SteelLinkedFlowDifferential {
 
     static func isUnconstrainedTree(_ m: SteelModel) -> Bool {
         let active = SteelLinkedFlow.eligibility(m)
+        let rigid = m.freeRotationFlows
         return (0..<m.jointCount).allSatisfy { j in
-            let k = m.jointType[j]
+            let k = m.jointType[j], art = Int(m.jointArticulation[j])
             return k == SteelJointType.fixed.rawValue || k == SteelJointType.revolute.rawValue
-                || k == SteelJointType.prismatic.rawValue || active[Int(m.jointArticulation[j])]
+                || k == SteelJointType.prismatic.rawValue || active[art] || rigid[art]
         } && m.bodyShape.allSatisfy { $0 == .none } && m.contactBodyOfShape.isEmpty
             && m.closureBodyA.isEmpty && m.mimicConstraints.isEmpty
             && m.limitLower.allSatisfy { !$0.isFinite } && m.limitUpper.allSatisfy { !$0.isFinite }
