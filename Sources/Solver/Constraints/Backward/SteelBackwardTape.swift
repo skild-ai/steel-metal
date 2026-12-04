@@ -57,8 +57,15 @@ public final class SteelBackwardTape {
     }
     private var freeMotion: FreeMotion?
     private var affineConstraints: SteelAffineConstraintResponse?
+    private var linkedDrift: (SteelLinkedFlowDifferential, MTLBuffer)?
+    private var stepResponse: MTLBuffer? { linkedDrift?.1 ?? affineConstraints?.columns }
+    func captureLinkedDrift(_ encoder: MTLComputeCommandEncoder, params: SteelMetalSolver.Params) {
+        if let (drift, columns) = linkedDrift, let flow = solver.linkedFlow {
+            drift.encode(solver, flow: flow, encoder: encoder, params: params, columns: columns)
+        }
+    }
     private(set) var executedSweeps: SteelConstraintSweepTape?
-    package var hasConstraintResponse: Bool { affineConstraints != nil }
+    package var hasConstraintResponse: Bool { stepResponse != nil }
     private var rigidDrift: (pipeline: MTLComputePipelineState, ids: MTLBuffer, columns: MTLBuffer)?
     package var rigidRotationCount: UInt32 { config.rigidRotations }
     private struct ContactRows {
@@ -276,7 +283,12 @@ public final class SteelBackwardTape {
                     || (m.articulationDofCount[a] == 1 && k == SteelJointType.revolute.rawValue)
             }
         }
-        guard solver.options.integrator == .semiImplicitEuler || supportedDrift,
+        if let flow = solver.linkedFlow, SteelLinkedFlowDifferential.isUnconstrainedScalarTree(solver.model) {
+            let tangent = try flow.differential(for: solver)
+            linkedDrift = try (tangent, tangent.makeColumns(for: solver))
+            config.hasConstraintResponse = 1
+        }
+        guard solver.options.integrator == .semiImplicitEuler || supportedDrift || linkedDrift != nil,
             tree.allSatisfy({ ($0.z != 3 || $0.x < 0) }),
             !solver.hasPrescribedMotion, m.authoredLinearDamping == 0, m.authoredAngularDamping == 0,
             w <= Int(UInt32.max) / 2 / n / n
@@ -1155,7 +1167,7 @@ public final class SteelBackwardTape {
         case .anchorBirth: blocks?.birth
         case .anchorResponse: blocks?.anchorResponse
         case .rigidDrift: rigidDrift?.columns
-        case .constraintResponse: affineConstraints?.columns
+        case .constraintResponse: stepResponse
         }
         guard recorded, let buffer else {
             throw SteelConfigurationError.unsupported("expected a recorded tape buffer: \(kind)")
@@ -1187,7 +1199,7 @@ public final class SteelBackwardTape {
             [factors, jacobian, samples, gains, stateSeeds, normalImpulseSeeds, gradients]
                 + (freeMotion.map { [$0.columns, $0.effective, $0.active] } ?? [])
                 + (contactRows.map { [blocks?.basis ?? $0.basis] } ?? [])
-                + (geometry.map { [blocks?.geometry ?? $0.slopes, rigidDrift?.columns ?? gains, affineConstraints?.columns ?? gains] } ?? []),
+                + (geometry.map { [blocks?.geometry ?? $0.slopes, rigidDrift?.columns ?? gains, stepResponse ?? gains] } ?? []),
             Int(config.worlds))
     }
 }

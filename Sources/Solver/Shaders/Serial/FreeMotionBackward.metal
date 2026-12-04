@@ -402,6 +402,13 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
         MotionDual rel = slide + mcross(ja, arm);
         MotionDual ac = aP + mcross(alphaP, sep) + mcross(wp, mcross(wp, sep)) + 2 * mcross(wp, rel)
                         + mcross(angularAcc, arm) + mcross(ja, mcross(ja, arm)) + slideAcc;
+        // In the split kinetic integrator, convective acceleration and angular
+        // momentum transport belong to the drift. The kick differentiates M(q)a.
+        const bool linked = (rootFlags[jointArt[first + j]] & 8) != 0;
+        if (linked) {
+            alpha = alphaP + angularAcc;
+            ac = aP + mcross(alphaP, sep) + mcross(angularAcc, arm) + slideAcc;
+        }
         if (t.type == 3)
             ac = aP; // free coordinates use the root COM velocity
         MotionDual momentum = inertia_dual(rot, principal[body].xyz, theta, wBody);
@@ -414,7 +421,7 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
             float h = x < .01f ? c.dt * (.5f + x * (1.f / 12 - x*x / 720))
                                : (x / (1 - exp(-x)) - 1) / rate;
             moment = (1 + h * rate) * moment + rate * momentum;
-        } else {
+        } else if (!linked) {
             moment = moment + mcross(wBody, momentum);
         }
         MotionDual force = mass[body] * ac;

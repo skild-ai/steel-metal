@@ -21,6 +21,17 @@ final class SteelLinkedFlow {
     let acceleration, stageCoordinates, stageVelocity: MTLBuffer
     let failed: MTLBuffer
     let suggested: MTLBuffer
+    private let tangentLibrary: () throws -> MTLLibrary
+    private var tangent: SteelLinkedFlowDifferential?
+
+    func differential(for solver: SteelMetalSolver) throws -> SteelLinkedFlowDifferential {
+        if let tangent { return tangent }
+        let library = try tangentLibrary()
+        let response = try SteelLinkedFlowDifferential(solver: solver, library: library)
+        tangent = response
+        return response
+    }
+
     let coordinates: MTLBuffer
     let centroidalTargets: MTLBuffer
 
@@ -89,19 +100,26 @@ final class SteelLinkedFlow {
         let jointWidth = jointRanges.flatMap { $0 }.map {
             Int(model.jointQdStart[$0 + 1] - model.jointQdStart[$0])
         }.max()!
-        var source = ""
-        for name in ["Shared/SerialContactState", "Serial/Solver", "Serial/LinkedDynamics", "Serial/LinkedFlow"] {
-            source += try SteelShaderResources.source(name) + "\n"
-        }
-        let options = MTLCompileOptions()
-        // Compile against the shader language supported by macOS 14 and iOS 17, including on newer SDKs.
-        options.languageVersion = .version3_1
-        options.preprocessorMacros = [
+        let parameters = [
             "STEEL_LINKED_FLOW_LIBRARY": 1, "STEEL_LINKED_DOFS": width,
             "STEEL_BLOCK_DOFS": gpu.rowBlockDofs, "STEEL_MAX_ROWS": gpu.maxRows,
             "STEEL_ABA_MAX_JOINTS": jointCount, "STEEL_ABA_MAX_JOINT_DOF": jointWidth,
             "STEEL_FLOW_COORDS": coordinateCount,
-        ].mapValues { NSNumber(value: $0) }
+        ]
+        func library(differentiating: Bool) throws -> MTLLibrary {
+            let names = ["Shared/SerialContactState", "Serial/Solver"]
+                + (differentiating ? ["Shared/KineticDifferential"] : [])
+                + ["Serial/LinkedDynamics", "Serial/LinkedFlow"]
+                + (differentiating ? ["Serial/LinkedFlowDifferential"] : [])
+            let source = try names.map { try SteelShaderResources.source($0) }.joined(separator: "\n")
+            var definitions = parameters
+            definitions["STEEL_FLOW_DIFFERENTIAL"] = differentiating ? 1 : 0
+            let options = MTLCompileOptions()
+            options.languageVersion = .version3_1
+            options.preprocessorMacros = definitions.mapValues { NSNumber(value: $0) }
+            return try SteelShaderResources.library(device: device, source: source, options: options)
+        }
+        tangentLibrary = { try library(differentiating: true) }
         func makePipeline(_ library: MTLLibrary, predicting: Bool) throws -> MTLComputePipelineState {
             let constants = MTLFunctionConstantValues()
             var predicting = predicting
@@ -111,7 +129,7 @@ final class SteelLinkedFlow {
                 function, variant: predicting ? "predict" : nil,
                 maxTotalThreadsPerThreadgroup: 32)
         }
-        let library = try SteelShaderResources.library(device: device, source: source, options: options)
+        let library = try library(differentiating: false)
         beginCorrectionPipeline = try device.makeLabeledPipeline(
             library.makeFunction(name: "steel_begin_contact_correction")!)
         warmAcceptancePipeline = try device.makeLabeledPipeline(library.makeFunction(name: "steel_accept_warm_start")!)

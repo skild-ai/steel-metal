@@ -352,3 +352,37 @@ def test_bilateral_force_transfer_through_recorded_iterations(preset, coupled):
                     np.testing.assert_allclose(grad[field][0], fd, rtol=.005, atol=3e-4)
                     if output == 1 and field == "joint_torque" and expected is v1:
                         assert abs(fd[0]) > .001
+
+
+@pytest.mark.parametrize("dt,rate", [(.01, 1.), (.025, 18.)])
+def test_linked_kinetic_state_and_effort_vjp(dt, rate):
+    # Eccentric masses make both the kinetic metric and the acceleration
+    # configuration-dependent. The faster state exercises adaptive subintervals.
+    model = scene(sm.Link(joint="revolute", axis=(0, 0, 1), inertia=(.1,)*3, mass=1., armature=.006),
+                  sm.Link(parent=0, joint="revolute", parent_anchor=sm.Pose((.5, 0, 0)),
+                          axis=(0, 0, 1), com=(.3, 0, 0), inertia=(.05,)*3, mass=.6, armature=.013),
+                  gravity=(0, -3., 0))
+    with serial(model, 13, dt=dt, iterations=8, preset="default") as sim:
+        q, v = state(sim)
+        q[:] = [.41, -.67]
+        v[:] = rate * np.array([.77, -.53])
+        u = np.empty_like(v)
+        u[:] = [.6, -.3]
+        widths = [.001, .001*rate, .05]
+        for family, (array, h) in enumerate(zip((q, v, u), widths)):
+            for d in range(2):
+                w = 1 + 2*(2*family + d)
+                array[w, d] += h
+                array[w+1, d] -= h
+        sim.set_state(q, v)
+        tape = record(sim, joint_torque=u)
+        q1, v1 = state(sim)
+        for k in range(2):
+            e = basis(v, k)
+            for pose, speed, output in [(e, 0*e, q1), (0*e, e, v1)]:
+                g = tape.backward(pose, speed)
+                np.testing.assert_allclose(mlx_vjp(tape, pose, speed), np.stack(list(g.values())), atol=3e-5, rtol=2e-5)
+                for j, key in enumerate(("q_tangent", "qd", "joint_torque")):
+                    w = 1 + 4*j
+                    fd = (output[w:w+4:2, k] - output[w+1:w+4:2, k]) / (2*widths[j])
+                    np.testing.assert_allclose(g[key][0], fd, atol=.0015, rtol=.01)

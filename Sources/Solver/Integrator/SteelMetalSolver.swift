@@ -3575,6 +3575,7 @@ public final class SteelMetalSolver {
             }
             if let linkedFlow {
                 try splitStage("Steel kinetic drift")
+                recordingTape?.captureLinkedDrift(enc, params: p)
                 linkedFlow.encode(self, enc, p)
             }
             try splitStage("Steel integration")

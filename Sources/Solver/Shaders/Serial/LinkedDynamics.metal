@@ -1,21 +1,37 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
 
+// Forward and tangent pipelines compile the same articulated-body recurrence,
+// stage estimates, adaptive step controller and terminal transport.
+#if STEEL_FLOW_DIFFERENTIAL
+using FlowScalar = kinetic_differential::Scalar;
+using FlowVector = kinetic_differential::Vector;
+using FlowVector4 = kinetic_differential::Vector4;
+using FlowMatrix = kinetic_differential::Matrix;
+using FlowFrame = kinetic_differential::Frame;
+#else
+using FlowScalar = float;
+using FlowVector = float3;
+using FlowVector4 = float4;
+using FlowMatrix = float3x3;
+using FlowFrame = XForm;
+#endif
+
 // Body-COM articulated-body response for unconstrained kinetic flow.
 // Physical joint armatures are retained; numerical factor loading is not inertia.
 struct ABAV {
-    float3 lin, ang;
+    FlowVector lin, ang;
 };
 struct ABAI {
-    float3x3 a, b, c;
+    FlowMatrix a, b, c;
 };
 inline ABAV aba_add(ABAV a, ABAV b) {
     return {a.lin + b.lin, a.ang + b.ang};
 }
-inline ABAV aba_scale(float s, ABAV a) {
+inline ABAV aba_scale(FlowScalar s, ABAV a) {
     return {s * a.lin, s * a.ang};
 }
-inline float aba_dot(ABAV a, ABAV b) {
+inline FlowScalar aba_dot(ABAV a, ABAV b) {
     return dot(a.lin, b.lin) + dot(a.ang, b.ang);
 }
 inline ABAV aba_apply(ABAI m, ABAV v) {
@@ -24,25 +40,25 @@ inline ABAV aba_apply(ABAI m, ABAV v) {
 inline ABAI aba_add(ABAI a, ABAI b) {
     return {a.a + b.a, a.b + b.b, a.c + b.c};
 }
-inline float3x3 aba_skew(float3 x) {
-    return float3x3(float3(0, x.z, -x.y), float3(-x.z, 0, x.x), float3(x.y, -x.x, 0));
+inline FlowMatrix aba_skew(FlowVector x) {
+    return FlowMatrix(FlowVector(0, x.z, -x.y), FlowVector(-x.z, 0, x.x), FlowVector(x.y, -x.x, 0));
 }
-inline float3x3 aba_rotation(float4 q) {
-    return float3x3(qrot(q, float3(1, 0, 0)), qrot(q, float3(0, 1, 0)), qrot(q, float3(0, 0, 1)));
+inline FlowMatrix aba_rotation(FlowVector4 q) {
+    return FlowMatrix(qrot(q, FlowVector(1, 0, 0)), qrot(q, FlowVector(0, 1, 0)), qrot(q, FlowVector(0, 0, 1)));
 }
-inline ABAI aba_transform(ABAI m, XForm t) {
-    XForm ti = xinv(t);
-    float3x3 R = aba_rotation(ti.q), S = aba_skew(ti.p.xyz) * R;
-    float3x3 AR = m.a * R, ASBR = m.a * S + m.b * R, BtR = transpose(m.b) * R;
-    float3x3 BtSCR = transpose(m.b) * S + m.c * R;
-    float3x3 a = transpose(R) * AR, b = transpose(R) * ASBR, c = transpose(S) * ASBR + transpose(R) * BtSCR;
+inline ABAI aba_transform(ABAI m, FlowFrame t) {
+    FlowFrame ti = xinv(t);
+    FlowMatrix R = aba_rotation(ti.q), S = aba_skew(ti.p.xyz) * R;
+    FlowMatrix AR = m.a * R, ASBR = m.a * S + m.b * R;
+    FlowMatrix BtSCR = transpose(m.b) * S + m.c * R;
+    FlowMatrix a = transpose(R) * AR, b = transpose(R) * ASBR, c = transpose(S) * ASBR + transpose(R) * BtSCR;
     return {(a + transpose(a)) * 0.5f, b, (c + transpose(c)) * 0.5f};
 }
-inline ABAV aba_child(ABAV v, XForm t) {
+inline ABAV aba_child(ABAV v, FlowFrame t) {
     return {qrot(qconj(t.q), v.lin + cross(v.ang, t.p.xyz)), qrot(qconj(t.q), v.ang)};
 }
-inline ABAV aba_parent(ABAV f, XForm t) {
-    float3 linear = qrot(t.q, f.lin);
+inline ABAV aba_parent(ABAV f, FlowFrame t) {
+    FlowVector linear = qrot(t.q, f.lin);
     return {linear, qrot(t.q, f.ang) + cross(t.p.xyz, linear)};
 }
 #ifndef STEEL_ABA_MAX_JOINTS
@@ -51,15 +67,15 @@ inline ABAV aba_parent(ABAV f, XForm t) {
 constant int ABA_JOINT_WIDTH = STEEL_ABA_MAX_JOINT_DOF;
 struct FlowABAScratch {
     ABAI inertia[STEEL_ABA_MAX_JOINTS];
-    XForm transform[STEEL_ABA_MAX_JOINTS];
+    FlowFrame transform[STEEL_ABA_MAX_JOINTS];
     ABAV velocity[STEEL_ABA_MAX_JOINTS], bias[STEEL_ABA_MAX_JOINTS], force[STEEL_ABA_MAX_JOINTS];
     ABAV motion[MAX_DOFS], columns[MAX_DOFS];
-    float u[MAX_DOFS], inverse[MAX_DOFS * ABA_JOINT_WIDTH];
+    FlowScalar u[MAX_DOFS], inverse[MAX_DOFS * ABA_JOINT_WIDTH];
     int parent[STEEL_ABA_MAX_JOINTS];
 };
 struct FlowTransportScratch {
     ABAV velocity[STEEL_ABA_MAX_JOINTS], bias[STEEL_ABA_MAX_JOINTS], force[STEEL_ABA_MAX_JOINTS];
-    float u[MAX_DOFS];
+    FlowScalar u[MAX_DOFS];
 };
 inline void steel_general_aba_evaluate(constant Params& P,
                                        const device int* topo,
@@ -70,14 +86,14 @@ inline void steel_general_aba_evaluate(constant Params& P,
                                        const device float* mass,
                                        const device float4* principal,
                                        const device float4* com,
-                                       const device float* q,
-                                       const device float* qd,
-                                       device float* output,
+                                       const device FlowScalar* q,
+                                       const device FlowScalar* qd,
+                                       device FlowScalar* output,
                                        uint art,
                                        thread FlowABAScratch& scratch,
                                        bool transport,
-                                       const thread float* transportVelocity,
-                                       thread float* transportOutput,
+                                       const thread FlowScalar* transportVelocity,
+                                       thread FlowScalar* transportOutput,
                                        thread FlowTransportScratch& mixed) {
     int js = T_AJS(art), je = T_AJS(art + 1), n = je - js, base = T_ADS(art), nd = T_ADC(art);
     bool valid = n <= STEEL_ABA_MAX_JOINTS && nd <= MAX_DOFS;
@@ -97,24 +113,24 @@ inline void steel_general_aba_evaluate(constant Params& P,
             int ds = T_JQD(g) - base, width = T_JQD(g + 1) - T_JQD(g);
             scratch.parent[j] = T_JA(g) < 0 ? -1 : T_JA(g) - js;
             int c = T_JQS(g);
-            XForm joint = {float4(0), float4(0, 0, 0, 1)};
+            FlowFrame joint = {FlowVector4(0), FlowVector4(0, 0, 0, 1)};
             if (type == JOINT_PRISMATIC)
-                joint.p = float4(axes[g].xyz * q[c], 0);
+                joint.p = FlowVector4(axes[g].xyz * q[c], 0);
             else if (type == JOINT_REVOLUTE)
-                joint.q = float4(axes[g].xyz * sin(q[c] / 2), cos(q[c] / 2));
+                joint.q = FlowVector4(axes[g].xyz * sin(q[c] / 2), cos(q[c] / 2));
             else if (type == JOINT_BALL)
-                joint.q = float4(q[c], q[c + 1], q[c + 2], q[c + 3]);
+                joint.q = FlowVector4(q[c], q[c + 1], q[c + 2], q[c + 3]);
             else if (type == JOINT_FREE)
-                joint = {float4(q[c], q[c + 1], q[c + 2], 0), float4(q[c + 3], q[c + 4], q[c + 5], q[c + 6])};
-            XForm local = xmul(xmul(xp[g], joint), xinv(xc[g]));
+                joint = {FlowVector4(q[c], q[c + 1], q[c + 2], 0), FlowVector4(q[c + 3], q[c + 4], q[c + 5], q[c + 6])};
+            FlowFrame local = xmul(xmul(xp[g], joint), xinv(xc[g]));
             scratch.transform[j] = {
-                float4(local.p.xyz + qrot(local.q, com[b].xyz) - (p >= 0 ? com[p].xyz : float3(0)), 0), local.q};
-            float4 basis = qmul(xc[g].q, qconj(joint.q));
-            float3 childArm = com[b].xyz - xc[g].p.xyz;
-            ABAV relative = {float3(0), float3(0)}, relativeMixed = {float3(0), float3(0)};
+                FlowVector4(local.p.xyz + qrot(local.q, com[b].xyz) - (p >= 0 ? com[p].xyz : FlowVector(0)), 0), local.q};
+            FlowVector4 basis = qmul(xc[g].q, qconj(joint.q));
+            FlowVector childArm = com[b].xyz - xc[g].p.xyz;
+            ABAV relative = {FlowVector(0), FlowVector(0)}, relativeMixed = {FlowVector(0), FlowVector(0)};
             for (int k = 0; k < width; ++k) {
-                ABAV s = {float3(0), float3(0)};
-                float3 unit(0);
+                ABAV s = {FlowVector(0), FlowVector(0)};
+                FlowVector unit(0);
                 unit[k % 3] = 1;
                 if (type == JOINT_PRISMATIC)
                     s.lin = qrot(basis, axes[g].xyz);
@@ -138,57 +154,57 @@ inline void steel_general_aba_evaluate(constant Params& P,
         }
         {
             int g = js + j, b = T_JC(g), p = T_JP(g), type = T_JT(g);
-            float4 localRotation = scratch.transform[j].q;
-            float3 childArm = com[b].xyz - xc[g].p.xyz;
-            float3 shift = type == JOINT_PRISMATIC ? axes[g].xyz * q[T_JQS(g)] : float3(0);
+            FlowVector4 localRotation = scratch.transform[j].q;
+            FlowVector childArm = com[b].xyz - xc[g].p.xyz;
+            FlowVector shift = type == JOINT_PRISMATIC ? axes[g].xyz * q[T_JQS(g)] : FlowVector(0);
             ABAV relative = scratch.velocity[j];
             ABAV inherited = scratch.parent[j] < 0
-                                 ? ABAV{float3(0), float3(0)}
+                                 ? ABAV{FlowVector(0), FlowVector(0)}
                                  : aba_child(scratch.velocity[scratch.parent[j]], scratch.transform[j]);
             scratch.velocity[j] = aba_add(inherited, relative);
-            float3 wp = inherited.ang, wr = relative.ang, omega = scratch.velocity[j].ang;
-            float3 parentArm =
-                p >= 0 ? qrot(qconj(localRotation), xp[g].p.xyz - com[p].xyz + qrot(xp[g].q, shift)) : float3(0);
-            float3 alpha = cross(wp, wr);
-            float3 slide = type == JOINT_PRISMATIC ? relative.lin : float3(0);
+            FlowVector wp = inherited.ang, wr = relative.ang, omega = scratch.velocity[j].ang;
+            FlowVector parentArm =
+                p >= 0 ? qrot(qconj(localRotation), xp[g].p.xyz - com[p].xyz + qrot(xp[g].q, shift)) : FlowVector(0);
+            FlowVector alpha = cross(wp, wr);
+            FlowVector slide = type == JOINT_PRISMATIC ? relative.lin : FlowVector(0);
             scratch.bias[j] = type == JOINT_FREE
-                                  ? ABAV{float3(0), float3(0)}
+                                  ? ABAV{FlowVector(0), FlowVector(0)}
                                   : ABAV{cross(wp, cross(wp, parentArm)) + 2 * cross(wp, slide) + cross(alpha, childArm)
                                              + cross(omega, cross(omega, childArm)),
                                          alpha};
             float3 diag = principal[b].xyz;
-            scratch.inertia[j] = {float3x3(mass[b]), float3x3(0),
-                                  float3x3(float3(diag.x, 0, 0), float3(0, diag.y, 0), float3(0, 0, diag.z))};
-            scratch.force[j] = {float3(0), cross(scratch.velocity[j].ang, diag * scratch.velocity[j].ang)};
+            scratch.inertia[j] = {FlowMatrix(mass[b]), FlowMatrix(0),
+                                  FlowMatrix(FlowVector(diag.x, 0, 0), FlowVector(0, diag.y, 0), FlowVector(0, 0, diag.z))};
+            scratch.force[j] = {FlowVector(0), cross(scratch.velocity[j].ang, diag * scratch.velocity[j].ang)};
             if (transport) {
                 ABAV vr = mixed.velocity[j];
-                ABAV vi = scratch.parent[j] < 0 ? ABAV{float3(0), float3(0)}
+                ABAV vi = scratch.parent[j] < 0 ? ABAV{FlowVector(0), FlowVector(0)}
                                                 : aba_child(mixed.velocity[scratch.parent[j]], scratch.transform[j]);
                 mixed.velocity[j] = aba_add(vi, vr);
-                float3 wv = mixed.velocity[j].ang;
-                float3 alphaMixed = 0.5f * (cross(wp, vr.ang) + cross(vi.ang, wr));
-                float3 slideMixed = type == JOINT_PRISMATIC ? vr.lin : float3(0);
+                FlowVector wv = mixed.velocity[j].ang;
+                FlowVector alphaMixed = 0.5f * (cross(wp, vr.ang) + cross(vi.ang, wr));
+                FlowVector slideMixed = type == JOINT_PRISMATIC ? vr.lin : FlowVector(0);
                 mixed.bias[j] =
                     type == JOINT_FREE
-                        ? ABAV{float3(0), float3(0)}
+                        ? ABAV{FlowVector(0), FlowVector(0)}
                         : ABAV{0.5f * (cross(wp, cross(vi.ang, parentArm)) + cross(vi.ang, cross(wp, parentArm)))
                                    + cross(wp, slideMixed) + cross(vi.ang, slide) + cross(alphaMixed, childArm)
                                    + 0.5f * (cross(omega, cross(wv, childArm)) + cross(wv, cross(omega, childArm))),
                                alphaMixed};
-                mixed.force[j] = {float3(0), 0.5f * (cross(omega, diag * wv) + cross(wv, diag * omega))};
+                mixed.force[j] = {FlowVector(0), 0.5f * (cross(omega, diag * wv) + cross(wv, diag * omega))};
             }
         }
     }
     for (int j = n - 1; j >= 0; j--) {
         int g = js + j, ds = T_JQD(g) - base, width = T_JQD(g + 1) - T_JQD(g);
-        float D[ABA_JOINT_WIDTH * ABA_JOINT_WIDTH] = {0}, L[ABA_JOINT_WIDTH * ABA_JOINT_WIDTH] = {0};
+        FlowScalar D[ABA_JOINT_WIDTH * ABA_JOINT_WIDTH] = {0}, L[ABA_JOINT_WIDTH * ABA_JOINT_WIDTH] = {0};
         for (int c = 0; c < width; ++c) {
             scratch.columns[ds + c] = aba_apply(scratch.inertia[j], scratch.motion[ds + c]);
             for (int r = 0; r < width; ++r)
                 D[r * ABA_JOINT_WIDTH + c] = aba_dot(scratch.motion[ds + r], scratch.columns[ds + c]);
         }
         for (int k = 0; k < width; ++k) {
-            float armature = D_ARM(base + ds + k);
+            FlowScalar armature = D_ARM(base + ds + k);
             D[k * ABA_JOINT_WIDTH + k] += armature;
             scratch.u[ds + k] = 0.0f - aba_dot(scratch.motion[ds + k], scratch.force[j]);
             if (transport)
@@ -199,7 +215,7 @@ inline void steel_general_aba_evaluate(constant Params& P,
         } else {
             for (int r = 0; r < width; ++r)
                 for (int c = 0; c <= r; ++c) {
-                    float x = (D[r * ABA_JOINT_WIDTH + c] + D[c * ABA_JOINT_WIDTH + r]) * 0.5f;
+                    FlowScalar x = (D[r * ABA_JOINT_WIDTH + c] + D[c * ABA_JOINT_WIDTH + r]) * 0.5f;
                     for (int k = 0; k < c; ++k)
                         x -= L[r * ABA_JOINT_WIDTH + k] * L[c * ABA_JOINT_WIDTH + k];
                     L[r * ABA_JOINT_WIDTH + c] = r == c ? sqrt(x) : x / L[c * ABA_JOINT_WIDTH + c];
@@ -212,7 +228,7 @@ inline void steel_general_aba_evaluate(constant Params& P,
                         scratch.inverse[(ds + row) * ABA_JOINT_WIDTH + col] = L[row * ABA_JOINT_WIDTH + col];
             } else
                 for (int col = 0; col < width; ++col) {
-                    float v[ABA_JOINT_WIDTH] = {0};
+                    FlowScalar v[ABA_JOINT_WIDTH] = {0};
                     v[col] = 1;
                     for (int r = 0; r < width; ++r) {
                         for (int c = 0; c < r; ++c)
@@ -229,10 +245,10 @@ inline void steel_general_aba_evaluate(constant Params& P,
         }
         if (scratch.parent[j] >= 0) {
             ABAI reduced = scratch.inertia[j];
-            ABAV impulse = {float3(0), float3(0)}, impulseMixed = {float3(0), float3(0)};
+            ABAV impulse = {FlowVector(0), FlowVector(0)}, impulseMixed = {FlowVector(0), FlowVector(0)};
             for (int k = 0; k < width; ++k) {
-                ABAV weighted = {float3(0), float3(0)};
-                float solved = 0, solvedMixed = 0;
+                ABAV weighted = {FlowVector(0), FlowVector(0)};
+                FlowScalar solved = 0, solvedMixed = 0;
                 for (int c = 0; c < width; ++c) {
                     weighted = aba_add(
                         weighted, aba_scale(scratch.inverse[(ds + c) * ABA_JOINT_WIDTH + k], scratch.columns[ds + c]));
@@ -266,15 +282,15 @@ inline void steel_general_aba_evaluate(constant Params& P,
     }
     for (int j = 0; j < n; j++) {
         int g = js + j, ds = T_JQD(g) - base, width = T_JQD(g + 1) - T_JQD(g);
-        ABAV a = aba_add(scratch.parent[j] < 0 ? ABAV{float3(0), float3(0)}
+        ABAV a = aba_add(scratch.parent[j] < 0 ? ABAV{FlowVector(0), FlowVector(0)}
                                                : aba_child(scratch.velocity[scratch.parent[j]], scratch.transform[j]),
                          scratch.bias[j]);
-        ABAV aMixed = {float3(0), float3(0)};
+        ABAV aMixed = {FlowVector(0), FlowVector(0)};
         if (transport)
-            aMixed = aba_add(scratch.parent[j] < 0 ? ABAV{float3(0), float3(0)}
+            aMixed = aba_add(scratch.parent[j] < 0 ? ABAV{FlowVector(0), FlowVector(0)}
                                                    : aba_child(mixed.velocity[scratch.parent[j]], scratch.transform[j]),
                              mixed.bias[j]);
-        float rhs[ABA_JOINT_WIDTH] = {0}, rhsMixed[ABA_JOINT_WIDTH] = {0};
+        FlowScalar rhs[ABA_JOINT_WIDTH] = {0}, rhsMixed[ABA_JOINT_WIDTH] = {0};
         for (int k = 0; k < width; ++k) {
             rhs[k] = scratch.u[ds + k] - aba_dot(scratch.columns[ds + k], a);
             if (transport)
@@ -311,7 +327,7 @@ inline void steel_general_aba_evaluate(constant Params& P,
             }
         } else
             for (int k = 0; k < width; ++k) {
-                float solved = 0, solvedMixed = 0;
+                FlowScalar solved = 0, solvedMixed = 0;
                 for (int c = 0; c < width; ++c) {
                     solved += scratch.inverse[(ds + k) * ABA_JOINT_WIDTH + c] * rhs[c];
                     if (transport)
