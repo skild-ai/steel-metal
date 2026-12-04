@@ -8,6 +8,7 @@ import Metal
 struct SteelConstraintMassDifferential {
     let frames, centers, axes: MTLBuffer
     let closures: MTLBuffer?
+    let hasMovingRows: Bool
 
     init(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder) throws {
         func snapshot(_ source: MTLBuffer) throws -> MTLBuffer {
@@ -16,7 +17,10 @@ struct SteelConstraintMassDifferential {
         frames = try snapshot(solver.bBodyQ)
         centers = try snapshot(solver.bBodyComWorld)
         axes = try snapshot(solver.bJointS)
-        closures = solver.model.closureBodyA.isEmpty ? nil : try snapshot(solver.bModel["closures"]!)
+        let model = solver.model
+        hasMovingRows =
+            !model.closureBodyA.isEmpty || !model.contactBodyOfShape.isEmpty || model.bodyShape.contains { $0 != .none }
+        closures = model.closureBodyA.isEmpty ? nil : try snapshot(solver.bModel["closures"]!)
     }
 
     func pull(

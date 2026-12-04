@@ -238,6 +238,7 @@ public func steelBackwardApply(
             throw SteelMetalRunError.executionFailed(
                 status: Int(cb.status.rawValue), message: cb.error?.localizedDescription ?? "tape backward failed")
         }
+        try p.tape.validateExecutedPullback()
         memcpy(output, p.result.contents(), Int(dofs) * 20)
         seconds?.pointee = cb.gpuEndTime - cb.gpuStartTime
     }
@@ -317,6 +318,16 @@ public func steelBackwardCopyImpulseHistory(
             throw SteelCError.invalid("incorrect persisted impulse buffer shape")
         }
         memcpy(out, b.contents(), b.length)
+    }
+}
+
+@_cdecl("steel_backward_has_executed_response")
+public func steelBackwardHasExecutedResponse(
+    _ handle: OpaquePointer?, _ out: UnsafeMutablePointer<UInt32>?
+) -> steel_status {
+    steelCall {
+        guard let out else { throw SteelCError.invalid("missing executed response flag") }
+        out.pointee = try unbox(handle, BackwardTapeHandle.self).tape.hasExecutedResponse ? 1 : 0
     }
 }
 

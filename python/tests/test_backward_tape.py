@@ -542,3 +542,37 @@ def test_held_weld_accepts_list_and_double_precision_seeds():
             for key, value in tape.backward(q, v).items():
                 assert value.dtype == np.float32
                 np.testing.assert_array_equal(value, expected[key])
+
+
+@pytest.mark.parametrize("steps,effort_limit", [(1, .02), (3, 100.)])
+def test_executed_linked_joint_stop(steps, effort_limit):
+    model = scene(sm.Link(joint="revolute", inertia=(.1,) * 3, armature=.006, stiffness=40,
+                          damping=3, effort_limit=effort_limit),
+                  sm.Link(parent=0, joint="revolute", parent_anchor=sm.Pose((.5, 0, 0)),
+                          mass=.6, inertia=(.05,) * 3, com=(.3, 0, 0), armature=.013,
+                          limits=(-.6, np.inf)))
+    with serial(model, 21, preset="default", dt=.01, iterations=8, nesterov=True) as sim:
+        q, v = state(sim)
+        q[:] = [.41, -.67]
+        v[:] = [2.31, -1.59]
+        pos, vel, effort = (np.zeros_like(v) for _ in range(3))
+        pos[:, 0] = .53
+        widths = [.004, .004, .002, .02, .04]
+        for channel, values in enumerate([q, v, pos, vel, effort]):
+            for dof in range(2):
+                row = 1 + 4 * channel + 2 * dof
+                values[row, dof] += widths[channel]
+                values[row + 1, dof] -= widths[channel]
+        sim.set_state(q, v)
+        tape = record(sim, steps, target_pos=pos, target_vel=vel, joint_torque=effort)
+        pose, rate = state(sim)
+        # Step the underlying solver once more before reading the saved gradient.
+        sim.step(1)
+        seed = np.broadcast_to([.7, -.3], v.shape).astype("f").copy()
+        for endpoint, qseed, vseed in [(pose, seed, 0*v), (rate, 0*v, seed)]:
+            native = np.stack(list(tape.backward(qseed, vseed).values()))
+            external = mlx_vjp(tape, qseed, vseed)
+            np.testing.assert_allclose(external, native, rtol=.0001, atol=.00002)
+            values = endpoint @ seed[0]
+            expected = (values[1::2] - values[2::2]).reshape(5, 2) / (2*np.array(widths)[:,None])
+            np.testing.assert_allclose(native[:, 0], expected, rtol=.007, atol=.00007)

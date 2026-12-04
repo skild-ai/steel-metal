@@ -26,7 +26,8 @@ public enum SteelProbeTerrain {
 package enum SteelBackwardBuffer: UInt32 {
     case factors, probeJacobian, probeSamples, driveGains, freeColumns, effectiveMass, activeDrives
     case rootQuaternions = 9
-    case supportModes, contactBasis, contactGeometry, anchorBirth, anchorResponse, rigidDrift, constraintResponse, impulseHistoryTransport, impulseHistoryInputs
+    case supportModes, contactBasis, contactGeometry, anchorBirth, anchorResponse, rigidDrift, constraintResponse,
+        impulseHistoryTransport, impulseHistoryInputs, executedResponse
 }
 
 /// Reusable tape for a single synchronous serial control interval. Use separate
@@ -57,6 +58,8 @@ public final class SteelBackwardTape {
     }
     private var freeMotion: FreeMotion?
     private var affineConstraints: SteelAffineConstraintResponse?
+    private var executedResponse: SteelExecutedStepResponse?
+    package var hasExecutedResponse: Bool { executedResponse != nil }
     private var linkedDrift: (SteelLinkedFlowDifferential, MTLBuffer)?
     private var stepResponse: MTLBuffer? { linkedDrift?.1 ?? affineConstraints?.columns }
     func captureLinkedDrift(_ encoder: MTLComputeCommandEncoder, params: SteelMetalSolver.Params) {
@@ -292,7 +295,15 @@ public final class SteelBackwardTape {
             linkedDrift = try (tangent, tangent.makeColumns(for: solver))
             config.hasConstraintResponse = 1
         }
-        guard solver.options.integrator == .semiImplicitEuler || supportedDrift || linkedDrift != nil,
+        if solver.linkedFlow != nil && linkedDrift == nil && solver.articulatedContactResponse == .immediate
+            && m.bodyShape.allSatisfy({ $0 == .none }) && m.contactBodyOfShape.isEmpty
+            && m.closureBodyA.isEmpty && m.mimicConstraints.isEmpty && !solver.options.sleepEnabled
+        {
+            executedResponse = try SteelExecutedStepResponse(solver)
+        }
+        guard
+            solver.options.integrator == .semiImplicitEuler || supportedDrift || linkedDrift != nil
+                || executedResponse != nil,
             tree.allSatisfy({ ($0.z != 3 || $0.x < 0) }),
             !solver.hasPrescribedMotion, m.authoredLinearDamping == 0, m.authoredAngularDamping == 0,
             w <= Int(UInt32.max) / 2 / n / n
@@ -475,6 +486,16 @@ public final class SteelBackwardTape {
         try finishContactBlocks(step: step + 1)
     }
 
+    private func startSweepRecording() {
+        executedResponse?.reset()
+        executedSweeps =
+            executedResponse != nil
+            ? SteelConstraintSweepTape(includingKineticResponse: true)
+            : affineConstraints.map { _ in SteelConstraintSweepTape() }
+    }
+
+    package func validateExecutedPullback() throws { try executedResponse?.validate() }
+
     /// Run an ordinary synchronous simulator step under capture. On any failure
     /// the previous tape is invalidated. Gradients never cross failed/reset worlds.
     package func record(
@@ -490,7 +511,7 @@ public final class SteelBackwardTape {
             throw SteelConfigurationError.unsupported("nested backward tape recording")
         }
         encoded = 0
-        executedSweeps = affineConstraints.map { _ in SteelConstraintSweepTape() }
+        startSweepRecording()
         config.duration = dt
         config.dt = dt
         solver.recordingTape = self
@@ -538,7 +559,7 @@ public final class SteelBackwardTape {
         }
         for (i, tape) in tapes.enumerated() {
             tape.encoded = 0
-            tape.executedSweeps = tape.affineConstraints.map { _ in SteelConstraintSweepTape() }
+            tape.startSweepRecording()
             tape.config.dt = dt
             tape.config.duration = dt
             tape.following = i + 1 < tapes.count ? tapes[i + 1] : nil
@@ -1202,7 +1223,13 @@ public final class SteelBackwardTape {
         case .constraintResponse: stepResponse
         case .impulseHistoryTransport: affineConstraints?.history?.transport
         case .impulseHistoryInputs: affineConstraints?.history?.inputs
-        }
+            case .executedResponse:
+                if recorded, let executedResponse, let executedSweeps {
+                    try executedResponse.columns(solver, executedSweeps)
+                } else {
+                    nil
+                }
+            }
         guard recorded, let buffer else {
             throw SteelConfigurationError.unsupported("expected a recorded tape buffer: \(kind)")
         }
@@ -1225,15 +1252,30 @@ public final class SteelBackwardTape {
             throw SteelConfigurationError.unsupported(
                 "tape requires a completed recording and distinct, correctly sized Metal buffers")
         }
+        var geometrySeeds = stateSeeds
+        if let executedResponse, let executedSweeps {
+            if siteCount == 0 {
+                try executedResponse.encode(solver, executedSweeps, encoder: enc, inputs: stateSeeds, output: gradients)
+                return
+            }
+            guard let zero = solver.device.makeBuffer(length: 8 * dofCount, options: .storageModeShared)
+            else { throw SteelMetalRunError.scratchAllocationFailed(name: "probe state seeds", bytes: 8 * dofCount) }
+            memset(zero.contents(), 0, zero.length)
+            geometrySeeds = zero
+        }
         let hardRows = config.maxRows
         config.maxRows = contactRowCapacity
         defer { config.maxRows = hardRows }
         bind(
             enc, geometry?.backward ?? contactRows?.backward ?? freeMotion?.backward ?? backward,
-            [factors, jacobian, samples, gains, stateSeeds, normalImpulseSeeds, gradients]
+            [factors, jacobian, samples, gains, geometrySeeds, normalImpulseSeeds, gradients]
                 + (freeMotion.map { [$0.columns, $0.effective, $0.active] } ?? [])
                 + (contactRows.map { [blocks?.basis ?? $0.basis] } ?? [])
                 + (geometry.map { [blocks?.geometry ?? $0.slopes, rigidDrift?.columns ?? gains, stepResponse ?? gains] } ?? []),
             Int(config.worlds))
+        if let executedResponse, let executedSweeps {
+            try executedResponse.encode(
+                solver, executedSweeps, encoder: enc, inputs: stateSeeds, output: gradients, add: true)
+        }
     }
 }

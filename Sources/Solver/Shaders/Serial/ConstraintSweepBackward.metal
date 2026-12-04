@@ -1001,3 +1001,30 @@ kernel void steel_kick_state_pull(constant Params& P [[buffer(0)]],
     pose[i] -= bar.x + actuators[3 * seed * total + d];
     speed[i] += freeSpeed[i] - bar.y - (slopes[d].y + P.dt * slopes[d].x) * tau[d];
 }
+
+kernel void steel_endpoint_seed(constant uint4& layout [[buffer(0)]],
+                                device float* states [[buffer(1)]],
+                                uint i [[thread_position_in_grid]]) {
+    uint worldDofs = layout.x * layout.y, out = layout.z + i / worldDofs, d = i % layout.y;
+    states[i] = float(out == d);
+    states[i + layout.w * worldDofs] = float(out == layout.y + d);
+}
+
+kernel void steel_endpoint_gather(constant int4& layout [[buffer(0)]],
+                                  const device float* q [[buffer(1)]],
+                                  const device float* v [[buffer(2)]],
+                                  const device float* controls [[buffer(3)]],
+                                  device float* result [[buffer(4)]],
+                                  uint i [[thread_position_in_grid]]) {
+    uint total = layout.x * layout.y, d = i % total, seed = i / total;
+    for (uint channel = 0; channel < 5; ++channel) {
+        float x = channel == 0 ? q[i] : (channel == 1 ? v[i] : controls[(3 * seed + channel - 2) * total + d]);
+        uint index = layout.z < 0
+                         ? channel * total + d
+                         : (((d / layout.y * 2 * layout.y + layout.z + seed) * 5 + channel) * layout.y + d % layout.y);
+        if (layout.w)
+            result[index] += x;
+        else
+            result[index] = x;
+    }
+}

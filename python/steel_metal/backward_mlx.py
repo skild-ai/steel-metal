@@ -149,6 +149,13 @@ class MLXRecording:
             if flag.value:
                 indices.append(BackwardBuffer.CONSTRAINT_RESPONSE)
                 shapes.append((w, 2, n, n, 4))
+        has_executed = getattr(_native.lib, "steel_backward_has_executed_response", None)
+        if has_executed is not None:
+            flag = ctypes.c_uint32()
+            _native.check(has_executed(tape._handle, ctypes.byref(flag)))
+            if flag.value:
+                indices.append(BackwardBuffer.EXECUTED_RESPONSE)
+                shapes.append((w, 2, n, 5, n))
         self.buffers = [
             mx.zeros(shape)
             if 0 in shape
@@ -158,6 +165,7 @@ class MLXRecording:
         by_kind = dict(zip(indices, self.buffers, strict=True))
         self.rigid_rotations = by_kind.get(BackwardBuffer.RIGID_DRIFT)
         self.constraint_response = by_kind.get(BackwardBuffer.CONSTRAINT_RESPONSE)
+        self.executed_response = by_kind.get(BackwardBuffer.EXECUTED_RESPONSE)
         self.impulse_history = [
             mx.from_dlpack(_RecordedBuffer(tape, kind, shape), copy=False)
             for kind, shape in tape._impulse_history_layout()
@@ -319,7 +327,14 @@ class MLXRecording:
             raise ValueError(
                 "support_difference requires a recording with finite_difference=True"
             )
-        return recorded_vjp(
+        endpoint = None
+        if self.executed_response is not None:
+            seeds = mx.stack([pose_seed, velocity_seed])
+            if seeds.shape != (2, self.w, self.n) or seeds.dtype != mx.float32:
+                raise ValueError("expected float32 tangent seeds shaped (worlds, DOFs)")
+            endpoint = mx.einsum("swi,wsicj->cwj", seeds, self.executed_response)
+            pose_seed, velocity_seed = mx.zeros_like(pose_seed), mx.zeros_like(velocity_seed)
+        measured = recorded_vjp(
             self.buffers[:9],
             self.params,
             pose_seed,
@@ -330,6 +345,7 @@ class MLXRecording:
             constraint_response=self.constraint_response,
             support_difference=support_difference,
         )
+        return measured if endpoint is None else measured + endpoint
 
 
 def recorded_vjp(

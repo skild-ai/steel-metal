@@ -38,6 +38,7 @@ class BackwardBuffer(IntEnum):
     CONSTRAINT_RESPONSE = 16
     IMPULSE_HISTORY_TRANSPORT = 17
     IMPULSE_HISTORY_INPUTS = 18
+    EXECUTED_RESPONSE = 19
 
 FRICTION_LAW = {"preset": 0, "material": 1, "fixed_normal": 2, "bisection": 3,
                 "bisection_desaxce": 4, "bisection_de_saxce": 4, "coulomb_newton": 5}
@@ -444,6 +445,7 @@ def _load() -> ctypes.CDLL:
             ctypes.c_int32,
             P(ctypes.c_double),
         ],
+        "steel_backward_has_executed_response": [vp, P(ctypes.c_uint32)],
         "steel_backward_has_constraint_response": [vp, P(ctypes.c_uint32)],
         "steel_backward_rigid_rotation_count": [vp, P(ctypes.c_uint32)],
         "steel_backward_get_contact_row_capacity": [vp, P(ctypes.c_uint32)],

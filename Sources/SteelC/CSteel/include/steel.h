@@ -679,6 +679,9 @@ steel_status steel_backward_get_contact_residuals(steel_backward_tape* tape, flo
  * the transport block is [W,2*N+H,H] and the five input gradients are [H,5,W,N]. */
 steel_status steel_backward_impulse_history_slots(steel_backward_tape* tape, uint32_t* count);
 steel_status steel_backward_copy_impulse_history(steel_backward_tape* tape, uint32_t index, float* out, uint64_t count);
+/* Buffer 19 is the executed step response [world, 2, output DOF, 5, input DOF].
+ * Export materializes the response once. steel_backward_apply transposes its seed directly. */
+steel_status steel_backward_has_executed_response(steel_backward_tape* tape, uint32_t* present);
 steel_status steel_backward_has_constraint_response(steel_backward_tape* tape, uint32_t* present);
 steel_status steel_backward_rigid_rotation_count(steel_backward_tape* tape, uint32_t* count);
 /* Row capacity per world for the recorded basis and contact-geometry slopes. */

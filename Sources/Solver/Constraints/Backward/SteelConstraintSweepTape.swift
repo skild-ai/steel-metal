@@ -297,9 +297,11 @@ final class SteelConstraintSweepTape {
         try mass.pull(
             solver, encoder: encoder, pass: first, response: motion.response, pose: motion.directPose, seeds: seeds,
             jacobian: motion.jacobian)
-        try mass.pullClosures(
-            solver, encoder: encoder, pass: first, jacobian: motion.jacobian, targets: motion.targets,
-            pose: motion.directPose, seeds: seeds)
+        if let jacobian = motion.jacobian {
+            try mass.pullClosures(
+                solver, encoder: encoder, pass: first, jacobian: jacobian, targets: motion.targets,
+                pose: motion.directPose, seeds: seeds)
+        }
     }
 
     func append(solver: SteelMetalSolver, params: SteelMetalSolver.Params) throws -> Pass {
@@ -314,12 +316,13 @@ extension SteelConstraintSweepTape {
     /// target cotangents retain the signed-gap and authored-target contributions
     /// for their producers. The force cotangent is complete at fixed q and v.
     struct MotionInputs {
-        let directPose, incoming, force, targets, initialImpulses, status, response, jacobian: MTLBuffer
+        let directPose, incoming, force, targets, initialImpulses, status, response: MTLBuffer
+        let jacobian: MTLBuffer?
     }
 
     func encodeMotionPullback(
         _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder,
-        poseSeed: MTLBuffer, speedSeed: MTLBuffer, seeds: Int = 1
+        poseSeed: MTLBuffer, speedSeed: MTLBuffer, seeds: Int = 1, speedSeedOffset: Int = 0
     ) throws -> MotionInputs {
         guard let clocks = finalClocks, let first = passes.first, let physicalJ = first.physicalJacobian,
             let positionRejected = positionWarmRejection, let rejected = terminalWarmRejection, let lib = solver.sweepLibrary
@@ -336,7 +339,7 @@ extension SteelConstraintSweepTape {
         }
         let pose = try buffer(n), incoming = try buffer(n), force = try buffer(n)
         let response = try buffer(solver.bRowY.length / 4, zero: true)
-        let jacobian = try buffer(solver.bRowJ.length / 4, zero: true)
+        let jacobian = mass?.hasMovingRows == true ? try buffer(solver.bRowJ.length / 4, zero: true) : nil
         let positional = try buffer(n), work = try buffer(n), slip = try buffer(n)
         let impulse = try buffer(capacity, zero: true), rhs = try buffer(capacity)
         let targets = try buffer(4 * capacity, zero: true), status = try buffer(w, zero: true)
@@ -358,12 +361,15 @@ extension SteelConstraintSweepTape {
                 solver.bModel["dofArticulation"]!, solver.bModel["artDofStart"]!, clocks.columns, poseSeed, speedSeed,
                 pose, incoming, force, positional, work,
             ], at: 2)
+        encoder.setBuffer(speedSeed, offset: speedSeedOffset, index: 6)
         try run("steel_split_clock_pull", n)
         for pass in passes.reversed() {
             try pass.encodePullback(
                 solver: solver, encoder: encoder, velocity: work, impulse: impulse, rhs: rhs,
                 status: status, incoming: slip, seeds: seeds, response: response, jacobian: jacobian)
-            try pass.accumulateTargetJacobian(solver, encoder: encoder, rhs: rhs, jacobian: jacobian, seeds: seeds)
+            if let jacobian {
+                try pass.accumulateTargetJacobian(solver, encoder: encoder, rhs: rhs, jacobian: jacobian, seeds: seeds)
+            }
             try pass.encodeTargetPullback(solver: solver, encoder: encoder, rhs: rhs, rowInputs: targets, seeds: seeds)
             bind([slip, incoming], at: 0)
             try run("steel_add_speed_cotangent", n)
