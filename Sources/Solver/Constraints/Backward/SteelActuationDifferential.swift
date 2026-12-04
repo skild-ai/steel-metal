@@ -1,0 +1,65 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
+import Metal
+
+/// Splits the two native actuator paths. Unbounded and explicitly clipped PD
+/// contribute to the kick. Bounded implicit PD contributes a target to a row.
+/// Both share the immutable mass factor used by the recorded forward step.
+final class SteelActuationDifferential {
+    private let factors, slopes: MTLBuffer
+    private let transposeMass, transposeDrive: MTLComputePipelineState
+
+    init(
+        _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, rows: SteelConstraintSweepTape.RowSystem,
+        params: SteelMetalSolver.Params
+    ) throws {
+        factors = rows.mass
+        let n = solver.model.dofCount
+        guard let library = solver.sweepLibrary, n <= solver.device.maxBufferLength / 16,
+            let storage = solver.device.makeBuffer(length: 16 * n, options: .storageModePrivate)
+        else {
+            throw SteelMetalRunError.scratchAllocationFailed(name: "actuator slopes", bytes: 16 * n)
+        }
+        slopes = storage
+        let record = try SteelShaderResources.backwardPipeline("steel_record_drive_slopes", in: library)
+        transposeMass = try SteelShaderResources.backwardPipeline("steel_kick_force_pull", in: library)
+        transposeDrive = try SteelShaderResources.backwardPipeline("steel_actuator_pull", in: library)
+        var p = params
+        encoder.setBytes(&p, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
+        let buffers = [
+            solver.bModel["jointQdStart"]!, solver.bModel["dofParams"]!, solver.bQ,
+            solver.bQdWork, solver.bControls, slopes, solver.bModel["jointQStart"]!, solver.bModel["jointType"]!,
+        ]
+        for (i, b) in buffers.enumerated() { encoder.setBuffer(b, offset: 0, index: 1 + i) }
+        solver.dispatch(encoder, record, threads: solver.model.jointCount)
+    }
+
+    /// The result has three world-major planes per seed in the public control
+    /// order: target position, target speed and generalized applied force.
+    func pullback(
+        _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, first: SteelConstraintSweepTape.Pass,
+        jacobian: MTLBuffer, motion: SteelConstraintSweepTape.MotionInputs, seeds: Int
+    ) throws -> MTLBuffer {
+        let n = solver.model.dofCount
+        guard seeds > 0, n <= solver.device.maxBufferLength / 12 / seeds,
+            let output = solver.device.makeBuffer(length: 12 * n * seeds, options: .storageModeShared)
+        else {
+            throw SteelConfigurationError.unsupported("actuation cotangent exceeds device capacity")
+        }
+        var p = first.params
+        func bind(_ buffers: [MTLBuffer]) {
+            encoder.setBytes(&p, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
+            for (i, b) in buffers.enumerated() { encoder.setBuffer(b, offset: 0, index: i + 1) }
+        }
+        let m = solver.bModel
+        bind([
+            m["artDofStart"]!, factors, motion.force, output, m["bodyCom"]!, m["artLStart"]!, m["artRootIsFree"]!,
+            m["artJointStart"]!, m["jointChild"]!, m["jointQdStart"]!,
+        ])
+        solver.dispatch(encoder, transposeMass, threads: seeds * solver.model.articulationCount)
+        bind([first.inputs[0], first.inputs[1], first.inputs[5], jacobian, slopes, motion.targets, output])
+        solver.dispatch(encoder, transposeDrive, threads: n * seeds)
+        return output
+    }
+}

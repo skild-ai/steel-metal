@@ -3256,6 +3256,9 @@ public final class SteelMetalSolver {
                     system = recordedRows
                 } else {
                     system = try SteelConstraintSweepTape.RowSystem(self, encoder: enc, targetSlopes: targetSlopes, kinetic: currentPrediction != nil)
+                    if currentPrediction != nil {
+                        try constraintSweepTape?.captureActuation(self, encoder: enc, rows: system, params: pp)
+                    }
                     recordedRows = system
                 }
                 try pass.captureInputs(solver: self, system: system, encoder: enc)

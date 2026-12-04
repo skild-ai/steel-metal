@@ -656,3 +656,97 @@ kernel void steel_contact_input_cotangent(constant Params& P [[buffer(0)]],
     incoming[i] += bar.x;
     force[i] += bar.y + velocity[i];
 }
+
+// Explicit joint efforts are clipped before the mass solve. A finite positive
+// effort limit instead produces a bounded implicit drive row in steel_build_rows.
+kernel void steel_record_drive_slopes(constant Params& P [[buffer(0)]],
+                                      const device int* dofStarts [[buffer(1)]],
+                                      const device float* dofParams [[buffer(2)]],
+                                      const device float* q [[buffer(3)]],
+                                      const device float* v [[buffer(4)]],
+                                      const device float* controls [[buffer(5)]],
+                                      device float4* slopes [[buffer(6)]],
+                                      const device int* coordinates [[buffer(7)]],
+                                      const device int* kinds [[buffer(8)]],
+                                      uint j [[thread_position_in_grid]]) {
+    int start = dofStarts[j], end = dofStarts[j + 1], type = kinds[j];
+    for (int d = start; d < end; ++d) {
+        float4 result = 0;
+        float2 k(dofParams[P.dofCount + d], dofParams[2 * P.dofCount + d]);
+        float gain = k.x * P.dt + k.y, cap = dofParams[3 * P.dofCount + d];
+        if (steel_scalar_dofs(type) && d < steel_scalar_end(start, end) && gain > 0) {
+            if (isfinite(cap) && cap > 0) {
+                result.zw = k / gain;
+            } else if (!isfinite(cap) || cap < 0) {
+                float error = q[coordinates[j] + d - start] - controls[d];
+                if (type == JOINT_REVOLUTE && cap >= 0)
+                    error -= 6.28318530718f * floor((error + 3.14159265359f) / 6.28318530718f);
+                float applied = -(k.x * (error + P.dt * v[d]) + k.y * (v[d] - controls[P.dofCount + d]));
+                if (!isfinite(cap) || abs(applied) < -cap)
+                    result.xy = k;
+            }
+        }
+        slopes[d] = result;
+    }
+}
+
+// Each articulation owns its subvector. H = L^T L, including all implicit
+// passive and drive terms, so the transpose kick uses the same two solves.
+kernel void steel_kick_force_pull(constant Params& P [[buffer(0)]],
+                                  const device int* starts [[buffer(1)]],
+                                  const device float* factors [[buffer(2)]],
+                                  const device float* seed [[buffer(3)]],
+                                  device float* controls [[buffer(4)]],
+                                  const device float4* com [[buffer(5)]],
+                                  const device int* lStarts [[buffer(6)]],
+                                  const device int* flags [[buffer(7)]],
+                                  const device int* joints [[buffer(8)]],
+                                  const device int* child [[buffer(9)]],
+                                  const device int* dofStarts [[buffer(10)]],
+                                  uint i [[thread_position_in_grid]]) {
+    uint art = i % P.articulationCount, s = i / P.articulationCount;
+    int start = starts[art], n = starts[art + 1] - start;
+    device float* x = controls + (3 * s + 2) * P.dofCount + start;
+    const device float* L = factors + lStarts[art];
+    for (int j = joints[art]; j < joints[art + 1]; ++j) {
+        bool prescribed = P.hasPrescribedMotion && com[child[j]].w != 0;
+        for (int d = dofStarts[j]; d < dofStarts[j + 1]; ++d)
+            x[d - start] = (prescribed || (flags[art] & 16)) ? 0 : P.dt * seed[s * P.dofCount + d];
+    }
+    for (int k = n - 1; k >= 0; --k) {
+        x[k] /= L[k * n + k];
+        for (int d = 0; d < k; ++d)
+            x[d] -= L[k * n + d] * x[k];
+    }
+    for (int k = 0; k < n; ++k) {
+        float v = x[k];
+        for (int d = 0; d < k; ++d)
+            v -= L[k * n + d] * x[d];
+        x[k] = v / L[k * n + k];
+    }
+}
+
+kernel void steel_actuator_pull(constant Params& P [[buffer(0)]],
+                                const device int* meta [[buffer(1)]],
+                                const device int* counts [[buffer(2)]],
+                                const device int* type [[buffer(3)]],
+                                const device float* J [[buffer(4)]],
+                                const device float4* slopes [[buffer(5)]],
+                                const device float4* targets [[buffer(6)]],
+                                device float* output [[buffer(7)]],
+                                uint i [[thread_position_in_grid]]) {
+    uint d = i % P.dofCount, s = i / P.dofCount, w = d / (P.dofCount / P.worldCount);
+    device float* ctrl = output + 3 * s * P.dofCount;
+    float4 k = slopes[d];
+    float2 grad = k.xy * ctrl[2 * P.dofCount + d];
+    if (any(k.zw != 0)) {
+        for (int j = 0; j < counts[w]; ++j) {
+            uint r = w * MAX_ROWS + j;
+            int col = int(d) - meta[8 * r];
+            if (type[r] == ROW_DRIVE && col >= 0 && col < meta[8 * r + 1] && J[r * ROW_STRIDE + col] != 0)
+                grad += k.zw * targets[s * P.worldCount * MAX_ROWS + r].w;
+        }
+    }
+    ctrl[d] = grad.x;
+    ctrl[P.dofCount + d] = grad.y;
+}

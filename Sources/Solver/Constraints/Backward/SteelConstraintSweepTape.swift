@@ -10,6 +10,7 @@ final class SteelConstraintSweepTape {
     // The forward step builds these once, before either position or velocity solves.
     // A new physics step gets its own copy even in a multi-step recording.
     var positionWarmRejection, terminalWarmRejection: MTLBuffer?
+    private var actuation: SteelActuationDifferential?
     var finalClocks: SteelLinkedFlowDifferential.ClockResponse?
     let includesKineticResponse: Bool
     init(includingKineticResponse: Bool = false) { self.includesKineticResponse = includingKineticResponse }
@@ -39,7 +40,7 @@ final class SteelConstraintSweepTape {
             flags = try snapshot(solver.bRowSolveAux)
             closure = try snapshot(solver.bClosureFactors)
             // The unfactored variant never dereferences this binding.
-            mass = solver.factorRows ? try snapshot(solver.bL) : diagonal
+            mass = solver.factorRows || kinetic ? try snapshot(solver.bL) : diagonal
         }
     }
 
@@ -217,6 +218,20 @@ final class SteelConstraintSweepTape {
     }
 
     private(set) var passes: [Pass] = []
+
+    func captureActuation(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, rows: RowSystem,
+                          params: SteelMetalSolver.Params) throws {
+        actuation = try SteelActuationDifferential(solver, encoder: encoder, rows: rows, params: params)
+    }
+
+    func encodeActuationPullback(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder,
+                                 motion: MotionInputs, seeds: Int = 1) throws -> MTLBuffer {
+        guard let actuation, let first = passes.first, let jacobian = first.physicalJacobian else {
+            throw SteelConfigurationError.unsupported("missing constraint actuation recording")
+        }
+        return try actuation.pullback(solver, encoder: encoder, first: first, jacobian: jacobian,
+                                      motion: motion, seeds: seeds)
+    }
 
     func append(solver: SteelMetalSolver, params: SteelMetalSolver.Params) throws -> Pass {
         let pass = try Pass(solver: solver, params: params)
