@@ -43,7 +43,7 @@ class _RecordedBuffer:
 
 
 @lru_cache(maxsize=32)
-def kernel(n, support_fd):
+def kernel(n, support_fd, parallel_columns=False):
     shader = (
         Path(_native.shader_directory()) / "Serial/BackwardTape.metal"
     ).read_text()
@@ -65,7 +65,7 @@ def kernel(n, support_fd):
     if support_fd:
         inputs.append("supportDifference")
     return mx.fast.metal_kernel(
-        name=f"steel_scene_vjp_{n}" + ("_fd" if support_fd else ""),
+        name=f"steel_scene_vjp_{n}" + ("_fd" if support_fd else "") + ("_columns" if parallel_columns else ""),
         input_names=inputs,
         output_names=["out"],
         header=f"#define BACKWARD_DOFS {n}\n#define BACKWARD_CONTACT_FD {int(support_fd)}\n"
@@ -76,10 +76,26 @@ def kernel(n, support_fd):
         c.probes = uint(params[5]);
         c.maxRows = (rows_shape[1] - 1) / (N + 1);
         c.duration = params[0]; c.dt = params[1]; c.band = params[2]; c.friction = params[3];
-        backward_vjp(c, mass, (device const float4*)jac, (device const Sample*)samples,
-                  (device const float2*)gains, seeds, normal, vectors, out, thread_position_in_grid.x,
-                  columns, effective, (device const float4*)active, (device const float2*)rows, geometry
-                  {", supportDifference" if support_fd else ""});
+        constexpr bool cooperative = {str(parallel_columns).lower()};
+        uint world = cooperative ? threadgroup_position_in_grid.x : thread_position_in_grid.x;
+        if (!cooperative || thread_index_in_threadgroup == 0) {{
+            backward_vjp(c, mass, (device const float4*)jac, (device const Sample*)samples,
+                         (device const float2*)gains, seeds, normal, vectors, out, world,
+                         columns, effective, (device const float4*)active, (device const float2*)rows,
+                         geometry{", supportDifference" if support_fd else ""}
+            #if STEEL_BACKWARD_SPLIT_COLUMNS
+                         , !cooperative
+            #endif
+                         );
+        }}
+        #if STEEL_BACKWARD_SPLIT_COLUMNS
+        if (cooperative) {{
+            // The solve produces one force cotangent shared by every Jacobian column.
+            threadgroup_barrier(mem_flags::mem_device);
+            for (int d = int(thread_index_in_threadgroup); d < 2 * N; d += 32)
+                contract_free_motion_column(world, d, c.worlds * N, columns, out);
+        }}
+        #endif
         """,
     )
 
@@ -340,11 +356,14 @@ def recorded_vjp(
             zeros = mx.zeros((w, 2, 2, n), dtype=mx.float32)
             difference = mx.concatenate((zeros, modes), axis=2).reshape(w, 12, n)
         arguments.append(device_array(difference))
-    compiled = kernel(n, support_fd)
+    # Small batches have too few independent worlds to occupy the GPU. Assign
+    # one SIMD group to each world and share its column contractions across lanes.
+    parallel_columns = 16 <= n <= 64 and w <= 128
+    compiled = kernel(n, support_fd, parallel_columns)
     return compiled(
         inputs=arguments,
         output_shapes=[(5, w, n)],
         output_dtypes=[mx.float32],
-        grid=(w, 1, 1),
+        grid=(w * (32 if parallel_columns else 1), 1, 1),
         threadgroup=(32, 1, 1),
     )[0]

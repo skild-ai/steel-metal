@@ -832,7 +832,7 @@ public final class SteelBackwardTape {
         bind(enc, b.kernels.packSites,
             [candidates.header, pairWorlds, storage.pairContactCounts, storage.records, geometry.shapes,
              solver.bBodyQ, tape.anchors.buffer, b.sites, tape.fresh, tape.lineage, tape.invalid],
-            Int(config.worlds))
+            Int(config.worlds) * 32, threadgroup: 32)
         enc.endEncoding()
     }
 

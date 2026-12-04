@@ -158,7 +158,7 @@ struct SteelContactBlockKernels {
         retainAnchors = try pipeline("block_retain_anchors")
         batchSolve = try pipeline("block_batch_solve")
         batchAnchors = try pipeline("block_batch_anchors")
-        guard solve.threadExecutionWidth == 32, batchSolve.threadExecutionWidth == 32 else {
+        guard packSites.threadExecutionWidth == 32, solve.threadExecutionWidth == 32, batchSolve.threadExecutionWidth == 32 else {
             throw SteelConfigurationError.unsupported("the contact adjoint requires 32-lane Metal SIMD groups")
         }
     }
