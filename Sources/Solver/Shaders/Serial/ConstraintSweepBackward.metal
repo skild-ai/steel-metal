@@ -526,3 +526,37 @@ kernel void steel_sweep_response_columns(constant SweepSeeds& p [[buffer(0)]],
     }
     output[dest] = float4(g, 1);
 }
+
+kernel void steel_curvature_row_cotangent(constant Params& P [[buffer(0)]], const device int* meta [[buffer(1)]],
+                                          const device int* counts [[buffer(2)]], const device int* types [[buffer(3)]],
+                                          const device float* J [[buffer(4)]], const device float* rhs [[buffer(5)]],
+                                          device float* result [[buffer(6)]], uint id [[thread_position_in_grid]]) {
+    uint d=id%P.dofCount, w=d/(P.dofCount/P.worldCount), seed=id/P.dofCount;
+    float bar=0;
+    for (int k=0; k<counts[w]; ++k) {
+        uint r=w*MAX_ROWS+k;
+        if (!steel_curvature_row(types[r])) continue;
+        for (int side=0;side<2;++side) {
+            int component=int(d)-meta[8*r+2*side];
+            if (component>=0 && component<meta[8*r+2*side+1])
+                bar+=J[r*ROW_STRIDE+side*BLOCK_DOFS+component]*rhs[seed*P.worldCount*MAX_ROWS+r];
+        }
+    }
+    result[id]=bar;
+}
+
+kernel void steel_curvature_input_cotangent(constant Params& P [[buffer(0)]],constant uint& width [[buffer(1)]],
+                                            const device int* owner [[buffer(2)]],const device int* starts [[buffer(3)]],
+                                            const device float2* columns [[buffer(4)]],const device float* projection [[buffer(5)]],
+                                            device float* pose [[buffer(6)]],device float* speed [[buffer(7)]],
+                                            uint id [[thread_position_in_grid]]) {
+    uint d=id%P.dofCount, seed=id/P.dofCount;
+    int art=owner[d], start=starts[art], end=starts[art+1];
+    uint col=d-start;
+    if (col>=width) return;
+    float2 bar=0;
+    for (int j=start;j<end;++j)
+        bar+=columns[j*width+col]*projection[seed*P.dofCount+j];
+    pose[id]+=bar.x;
+    speed[id]+=bar.y;
+}

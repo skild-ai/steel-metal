@@ -1503,7 +1503,7 @@ public final class SteelMetalSolver {
 
     /// Record the selected branch of each immediate contact sweep during a synchronous step.
     /// Recording the same solver recursively would overwrite its live row workspaces.
-    func recordConstraintSweeps(_ advance: () throws -> Void) throws -> SteelConstraintSweepTape {
+    func recordConstraintSweeps(includingKineticResponse: Bool = false, _ advance: () throws -> Void) throws -> SteelConstraintSweepTape {
         guard propagation == nil else {
             throw SteelConfigurationError.unsupported("constraint sweep recording requires the immediate solver")
         }
@@ -1511,7 +1511,7 @@ public final class SteelMetalSolver {
             throw SteelConfigurationError.unsupported("nested constraint sweep recording")
         }
         try enableSweepPipelines()
-        let tape = SteelConstraintSweepTape()
+        let tape = SteelConstraintSweepTape(includingKineticResponse:includingKineticResponse)
         constraintSweepTape = tape
         defer { constraintSweepTape = nil }
         try advance()
@@ -3220,6 +3220,15 @@ public final class SteelMetalSolver {
                 MTLSize(width: model.worldCount, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
         }
+        var currentPrediction: SteelLinkedFlowDifferential.Prediction?
+        func predictCurvature(_ parameters: Params, velocity: MTLBuffer? = nil) throws {
+            guard let linkedFlow else { return }
+            linkedFlow.predict(self,enc,parameters,velocity:velocity)
+            if constraintSweepTape?.includesKineticResponse == true {
+                currentPrediction = try linkedFlow.differential(for:self).prediction(self,flow:linkedFlow,encoder:enc,
+                    params:parameters,velocity:velocity ?? bQd)
+            }
+        }
         var recordedRows: SteelConstraintSweepTape.RowSystem?
         func encodeGS(_ pp: inout Params, rhs: MTLBuffer) throws {
             if let propagation {
@@ -3227,13 +3236,14 @@ public final class SteelMetalSolver {
                 return
             }
             let pass = try constraintSweepTape?.append(solver: self, params: pp)
+            pass?.kineticPrediction = pp.velocityPass == 0 ? currentPrediction : nil
             let solveUnits = pass?.storage ?? bSolveUnits
             if let pass, let targetSlopes {
                 let system: SteelConstraintSweepTape.RowSystem
                 if let recordedRows {
                     system = recordedRows
                 } else {
-                    system = try SteelConstraintSweepTape.RowSystem(self, encoder: enc, targetSlopes: targetSlopes)
+                    system = try SteelConstraintSweepTape.RowSystem(self, encoder: enc, targetSlopes: targetSlopes, kinetic: currentPrediction != nil)
                     recordedRows = system
                 }
                 try pass.captureInputs(solver: self, system: system, encoder: enc)
@@ -3336,7 +3346,7 @@ public final class SteelMetalSolver {
                 MTLSize(width: tgs, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: worldLanes * worldsPerTg, height: 1, depth: 1))
         }
-        linkedFlow?.predict(self, enc, p)
+        try predictCurvature(p)
         copyDofsInto(bVOut, from: bVHat)
         if !options.contactWarmStart {
             enc.setComputePipelineState(fillZero)
@@ -3418,7 +3428,7 @@ public final class SteelMetalSolver {
             linkedFlow.beginContactCorrection(self, enc, refinement)
             for _ in 0..<2 {
                 linkedFlow.updateCurvatureTargets(self, enc, refinement, sign: -1)
-                linkedFlow.predict(self, enc, refinement, velocity: bVOut)
+                try predictCurvature(refinement, velocity:bVOut)
                 linkedFlow.updateCurvatureTargets(self, enc, refinement, sign: 1)
                 try encodeGS(&refinement, rhs: bRowRhs)
             }

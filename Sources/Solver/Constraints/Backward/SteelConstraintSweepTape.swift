@@ -9,18 +9,23 @@ import Scene
 final class SteelConstraintSweepTape {
     // The forward step builds these once, before either position or velocity solves.
     // A new physics step gets its own copy even in a multi-step recording.
+    let includesKineticResponse: Bool
+    init(includingKineticResponse: Bool = false) { self.includesKineticResponse = includingKineticResponse }
+
     struct RowSystem {
         let jacobian, response, diagonal, types, parents, friction, bounds, flags, closure, mass: MTLBuffer
 
+        let physicalJacobian: MTLBuffer?
         let targetSlopes: MTLBuffer
 
-        init(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, targetSlopes: MTLBuffer) throws {
+        init(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, targetSlopes: MTLBuffer, kinetic: Bool = false) throws {
             self.targetSlopes = targetSlopes
             func snapshot(_ source: MTLBuffer) throws -> MTLBuffer {
                 try SteelConstraintSweepTape.snapshot(source, solver: solver, encoder: encoder)
             }
             response = try snapshot(solver.bRowY)
             jacobian = solver.factorRows ? response : try snapshot(solver.bRowJ)
+            physicalJacobian = kinetic ? (solver.factorRows ? try snapshot(solver.bRowJ) : jacobian) : nil
             diagonal = try snapshot(solver.bRowDiag)
             types = try snapshot(solver.bRowType)
             parents = try snapshot(solver.bRowParent)
@@ -50,6 +55,8 @@ final class SteelConstraintSweepTape {
 
     final class Pass {
         let worlds, rows, maxIterations, sweepPitch: Int
+        var kineticPrediction: SteelLinkedFlowDifferential.Prediction?
+        private(set) var physicalJacobian: MTLBuffer?
         let params: SteelMetalSolver.Params
         private(set) var inputs: [MTLBuffer] = []
         let storage: MTLBuffer
@@ -83,6 +90,7 @@ final class SteelConstraintSweepTape {
             solver: SteelMetalSolver, system: RowSystem, encoder: MTLComputeCommandEncoder
         ) throws {
             // The velocity pass can edit torsion metadata. The observation tail is unrelated to the solve.
+            physicalJacobian = system.physicalJacobian
             targetSlopes = system.targetSlopes
             let capacity = worlds * rows
             let metaWords =
@@ -153,6 +161,31 @@ final class SteelConstraintSweepTape {
                 encoder.setBuffer(value, offset: 0, index: i + 1)
             }
             solver.dispatch(encoder, pipeline, threads: seeds * worlds * rows)
+        }
+
+        /// Pull the recorded curvature-projection RHS through the *entering*
+        /// velocity of this predictor. The first projection reads the incoming
+        /// state, subsequent projections read the preceding position solve.
+        func encodeCurvaturePullback(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder,
+                                     rhs: MTLBuffer, pose: MTLBuffer, speed: MTLBuffer, seeds: Int = 1) throws {
+            guard let curve = kineticPrediction, let j = physicalJacobian else { return }
+            let n = solver.model.dofCount
+            guard let library = solver.sweepLibrary, let projected = solver.device.makeBuffer(length: 4*n*seeds,
+                    options:.storageModePrivate) else { throw SteelMetalRunError.scratchAllocationFailed(
+                    name:"curvature cotangent", bytes:4*n*seeds) }
+            let project = try SteelShaderResources.backwardPipeline("steel_curvature_row_cotangent",in:library)
+            let pull = try SteelShaderResources.backwardPipeline("steel_curvature_input_cotangent",in:library)
+            var p = params
+            encoder.setBytes(&p,length:MemoryLayout<SteelMetalSolver.Params>.stride,index:0)
+            for (i,b) in [inputs[0],inputs[1],inputs[5],j,rhs,projected].enumerated() {
+                encoder.setBuffer(b,offset:0,index:i+1)
+            }
+            solver.dispatch(encoder,project,threads:seeds*n)
+            var width = UInt32(curve.width)
+            encoder.setBytes(&width,length:4,index:1)
+            for (i,b) in [solver.bModel["dofArticulation"]!,solver.bModel["artDofStart"]!,curve.columns,
+                          projected,pose,speed].enumerated() { encoder.setBuffer(b,offset:0,index:i+2) }
+            solver.dispatch(encoder,pull,threads:seeds*n)
         }
 
         /// Access only after the recorded command buffer completes.

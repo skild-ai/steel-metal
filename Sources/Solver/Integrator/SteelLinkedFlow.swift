@@ -11,7 +11,7 @@ import Scene
 /// Closed-loop and non-root free joints retain their existing integration.
 final class SteelLinkedFlow {
     let activeArticulations: MTLBuffer
-    let activeCount: Int
+    let activeCount, responseWidth: Int
     let previousProjection: MTLBuffer
     let beginCorrectionPipeline: MTLComputePipelineState
     let warmAcceptancePipeline: MTLComputePipelineState
@@ -90,6 +90,7 @@ final class SteelLinkedFlow {
         }
         activeArticulations = activeBuffer
         let width = active.map { Int(model.articulationDofCount[$0]) }.max()!
+        responseWidth = width
         let jointRanges = active.map {
             Int(model.articulationJointStart[$0])..<Int(model.articulationJointStart[$0 + 1])
         }

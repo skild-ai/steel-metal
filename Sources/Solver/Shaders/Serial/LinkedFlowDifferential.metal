@@ -16,20 +16,24 @@ kernel void kinetic_seed_state(constant uint4& layout [[buffer(0)]],
                                device FlowScalar* position [[buffer(10)]],
                                device FlowScalar* terminal [[buffer(11)]],
                                device FlowScalar* forces [[buffer(12)]],
+                               constant uint& localBasis [[buffer(13)]],
+                               const device int* owners [[buffer(14)]],
+                               device FlowScalar* stage [[buffer(15)]],
                                uint id [[thread_position_in_grid]]) {
     uint j = id % P.jointCount, seed = id / P.jointCount, column = layout.z + seed / layout.w;
     int kind = T_JT(j), c = T_JQS(j), d = T_JQD(j);
+    int base = localBasis ? T_ADS(owners[j]) : (d / int(layout.y)) * int(layout.y);
     int direction = seed % layout.w;
     bool pose = direction == 0, speed = direction == int(layout.w) - 1;
     uint qo = seed * layout.x, vo = seed * P.dofCount;
     for (int k = 0; k < T_JQS(j + 1) - c; ++k) {
-        FlowScalar x(q[c + k], float(pose && (d + k) % layout.y == column));
+        FlowScalar x(q[c + k], float(pose && uint(d + k - base) == column));
         q0[qo + c + k] = qWork[qo + c + k] = x;
     }
     if (kind == JOINT_FREE || kind == JOINT_BALL) {
         int skip = kind == JOINT_FREE ? 3 : 0, qc = c + skip;
         float4 before(q[qc], q[qc + 1], q[qc + 2], q[qc + 3]);
-        int k = int(column) - int((d + skip) % layout.y);
+        int k = int(column) - (d + skip - base);
         float4 dq = pose ? 0.5f * qmul(float4(k == 0, k == 1, k == 2, 0), before) : float4(0);
         for (int i = 0; i < 4; ++i) {
             FlowScalar x(before[i], dq[i]);
@@ -37,7 +41,8 @@ kernel void kinetic_seed_state(constant uint4& layout [[buffer(0)]],
         }
     }
     for (int i = d; i < T_JQD(j + 1); ++i) {
-        bool unit = i % layout.y == column;
+        bool unit = uint(i - base) == column;
+        stage[vo + i] = FlowScalar(0);
         FlowScalar v(kicked[i], float(speed && unit));
         v0[vo + i] = FlowScalar(incoming[i], float(!pose && !speed && unit));
         u[vo + i] = position[vo + i] = terminal[vo + i] = forces[vo + i] = v;
@@ -197,4 +202,15 @@ kernel void kinetic_finish_state(constant Params& P [[buffer(0)]],
     targets += 2 * (seed * P.articulationCount + art);
     steel_reconstruct_root<FlowVector, FlowVector4, FlowFrame>(P, topo, xp, xc, axes, com, mass, after, terminal, start,
                                                                end, targets[0].xyz, targets[1].xyz, poses, subtree);
+}
+
+// Independent articulations share a direction. One column represents a local
+// coordinate of every participating tree without duplicating whole worlds.
+kernel void kinetic_pack_prediction(constant uint4& layout [[buffer(0)]],
+                                    constant Params& P [[buffer(1)]],
+                                    const device FlowScalar* curve [[buffer(2)]],
+                                    device float2* columns [[buffer(3)]],
+                                    uint i [[thread_position_in_grid]]) {
+    uint d = i % P.dofCount, col = i / P.dofCount, offset = 2 * col * P.dofCount + d;
+    columns[d * layout.y + layout.z + col] = float2(curve[offset].tangent, curve[offset + P.dofCount].tangent);
 }

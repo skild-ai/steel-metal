@@ -7,6 +7,56 @@ import XCTest
 @testable import Solver
 
 final class SteelConstraintSweepTapeTests: XCTestCase {
+    func testCurvatureTargetIncludesPoseAndEnteringVelocity() throws {
+        let bodies = [SteelBody(mass: 1, inertia: F3(repeating: 0.1)),
+                      SteelBody(mass: 0.6, inertia: F3(repeating: 0.05), com: F3(0.3, 0, 0))]
+        let joints = [SteelJoint(type:.revolute,parent:-1,child:0,axis:F3(0,0,1),armature:0.006),
+                      SteelJoint(type:.revolute,parent:0,child:1,
+                                 parentAnchor:Transform(position:F3(0.5,0,0),rotation:Quat(real:1,imag:.zero)),
+                                 axis:F3(0,0,1),armature:0.013,limitLower:-0.6)]
+        let tree = SteelArticulation(bodies:bodies,joints:joints)
+        var model = SteelModel(articulations:[tree],worlds:5,gravity:.zero)
+        model.groundEnabled = false
+        let solver = try SteelMetalSolver(model:model,options:SteelOptions())
+        var state = SteelState(model:model)
+        let width: Float = 0.002, dt: Float = 0.01
+        for w in 0..<5 {
+            state.q[2*w] = 0.41
+            state.q[2*w+1] = -0.67 + (w == 1 ? width : w == 2 ? -width : 0)
+            state.qd[2*w] = 2.31 + (w == 3 ? width : w == 4 ? -width : 0)
+            state.qd[2*w+1] = -1.59
+        }
+        solver.upload(state)
+        let tape = try solver.recordConstraintSweeps(includingKineticResponse:true) {
+            try solver.run(steps:1,dt:dt)
+        }
+        let pass = try XCTUnwrap(tape.passes.first)
+        let curve = try XCTUnwrap(pass.kineticPrediction)
+        XCTAssertEqual(curve.width,2)
+        func zeros(_ count:Int) throws -> MTLBuffer {
+            let buffer = try XCTUnwrap(solver.device.makeBuffer(length:count*4,options:.storageModeShared))
+            memset(buffer.contents(),0,buffer.length)
+            return buffer
+        }
+        let rhs = try zeros(pass.rows*5), pose = try zeros(10), speed = try zeros(10)
+        rhs.contents().storeBytes(of:Float(1),as:Float.self)
+        let command = try XCTUnwrap(solver.queue.makeCommandBuffer())
+        let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
+        try pass.encodeCurvaturePullback(solver,encoder:encoder,rhs:rhs,pose:pose,speed:speed)
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertNil(command.error)
+        let values = curve.values.contents().assumingMemoryBound(to: Float.self)
+        // The first row is the lower limit of the second hinge, with J = [0,1].
+        for (analytic, plus, minus) in [(pose.contents().assumingMemoryBound(to:Float.self)[1],3,5),
+                                       (speed.contents().load(as:Float.self),7,9)] {
+            let fd = (values[plus]-values[minus])/(2*width)
+            XCTAssertGreaterThan(abs(fd),1e-4)
+            XCTAssertEqual(analytic,fd,accuracy:1e-5+abs(fd)*0.003)
+        }
+    }
+
     private func velocityPullback(
         _ pass: SteelConstraintSweepTape.Pass, solver: SteelMetalSolver, output: Int, world: Int = 0,
         includeIncoming: Bool = false
