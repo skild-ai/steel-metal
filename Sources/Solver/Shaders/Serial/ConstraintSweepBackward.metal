@@ -457,6 +457,30 @@ kernel void steel_sweep_seed_rows(device float* impulses [[buffer(0)]],
     targets[i] = 0;
 }
 
+// The ordinary solver persists the POSITION impulses for closure rows. Their
+// fixed storage identity survives row compaction and changes in solver order.
+kernel void steel_sweep_seed_stored(constant SweepSeeds& p [[buffer(0)]], const device int* counts [[buffer(1)]],
+                                    const device int* meta [[buffer(2)]], device float* impulses [[buffer(3)]],
+                                    constant uint2& layout [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    uint replica=i/p.rows, w=replica%p.worlds, seed=p.first+replica/p.worlds;
+    if (seed < 2*p.dofs || i%p.rows >= uint(counts[w])) return;
+    int slot = meta[(w*p.rows+i%p.rows)*8+4]-int(layout.y+w*layout.x);
+    if (slot == int(seed-2*p.dofs)) impulses[i] += 1;
+}
+
+kernel void steel_sweep_gather_stored(constant SweepSeeds& p [[buffer(0)]], const device int* counts [[buffer(1)]],
+                                      const device int* meta [[buffer(2)]], const device float* impulses [[buffer(3)]],
+                                      constant uint2& layout [[buffer(4)]], const device int* status [[buffer(5)]],
+                                      device float* response [[buffer(6)]], uint i [[thread_position_in_grid]]) {
+    uint replica=i/layout.x, w=replica%p.worlds, seed=p.first+replica/p.worlds, h=i%layout.x;
+    int identity=int(layout.y+w*layout.x+h);
+    float bar=0;
+    if (status[replica]==0)
+        for (int r=0; r<counts[w]; ++r)
+            if (meta[(w*p.rows+r)*8+4]==identity) bar+=impulses[replica*p.rows+r];
+    response[(w*(2*p.dofs+layout.x)+seed)*layout.x+h]=bar;
+}
+
 kernel void steel_sweep_seed_velocity(constant SweepSeeds& p [[buffer(0)]],
                                       device float* velocity [[buffer(1)]],
                                       constant uint& position [[buffer(2)]],
@@ -476,10 +500,15 @@ kernel void steel_sweep_response_columns(constant SweepSeeds& p [[buffer(0)]],
                                          const device float* velocity [[buffer(5)]],
                                          const device int* status [[buffer(6)]],
                                          device float4* output [[buffer(7)]],
+                                         device float4* stored [[buffer(8)]],
                                          uint index [[thread_position_in_grid]]) {
     uint d = index % p.dofs, replica = index / p.dofs, w = replica % p.worlds;
     uint seed = p.first + replica / p.worlds;
     uint dest = (w * 2 * p.dofs + seed) * p.dofs + d;
+    if (seed >= 2*p.dofs) {
+        output = stored;
+        dest = ((seed-2*p.dofs)*p.worlds+w)*p.dofs+d;
+    }
     if (status[replica]) {
         output[dest] = 0;
         return;

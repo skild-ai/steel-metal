@@ -281,6 +281,61 @@ inline float3 rotation_rate(TapeRotation r, float3 x, bool transpose) {
     return x + sign * a * first + b * cross(r.axisAngle, first);
 }
 
+inline void backward_force_kick(Config c, uint w, device const float* H, device const float2* gains,
+                                device const float4* freeGains, device const float* freeColumns,
+                                const thread float* position, const thread float* kick, device float* out,
+                                bool contractColumns) {
+    uint base = w*N, total = c.worlds*N;
+    float adj[N];
+    // v_free = v + H^-1 * driveImpulse, H symmetric.
+    for (int d = 0; d < N; ++d)
+        adj[d] = freeGains && freeGains[base + d].w > 0 ? 0 : kick[d];
+    inverse_mass(H, adj);
+    for (int d = 0; d < N; ++d) {
+        uint i = base + d;
+        float forceBar = c.duration * adj[d];
+        float2 k = freeGains ? ((freeGains[i].w < 0 || freeGains[i].w >= 2) ? float2(0) : freeGains[i].xy) : gains[i];
+        out[i] = position[d] - k.x * forceBar;
+        out[total + i] += kick[d] - (k.y + c.dt * k.x) * forceBar;
+        out[2 * total + i] = k.x * forceBar;
+        out[3 * total + i] = k.y * forceBar;
+        out[4 * total + i] = forceBar;
+    }
+    if (freeColumns) {
+        for (int d = 0; d < N; ++d)
+            if (freeGains[base + d].w > 0) {
+                float eta = kick[d];
+                for (int j = 0; j < N; ++j)
+                    if (j != d)
+                        eta -= H[min(d, j) * N + max(d, j)] * (out[4 * total + base + j] / c.dt);
+                if (freeGains[base + d].w == 1)
+                    out[base + d] += freeGains[base + d].z * eta;
+                out[total + base + d] -= eta;
+            }
+        if (contractColumns)
+            for (int d = 0; d < 2 * N; ++d)
+                contract_free_motion_column(w, d, total, freeColumns, out);
+    }
+}
+
+// A persisted impulse is an additional output of the ordinary physics step.
+// The impulse's input velocity cotangent goes through the very same force kick.
+kernel void backward_impulse_force(constant Config& c [[buffer(0)]], const device float4* local [[buffer(1)]],
+                                   const device float* effective [[buffer(2)]], const device float4* active [[buffer(3)]],
+                                   const device float* columns [[buffer(4)]], device float* result [[buffer(5)]],
+                                   uint id [[thread_position_in_grid]]) {
+    uint w = id % c.worlds, slot = id / c.worlds, total = c.worlds*N;
+    result += slot * 5 * total;
+    local += id*N;
+    float position[N], kick[N];
+    for (int d=0; d<N; ++d) {
+        position[d] = local[d].x;
+        result[total+w*N+d] = local[d].y;
+        kick[d] = local[d].z;
+    }
+    backward_force_kick(c,w,effective+w*N*N,nullptr,active,columns,position,kick,result,true);
+}
+
 inline void backward_vjp(thread const Config& c,
                       device const float* factors,
                       device const float4* jac,
@@ -446,36 +501,12 @@ inline void backward_vjp(thread const Config& c,
         }
     }
 #endif
-    // v_free = v + H^-1 * driveImpulse, H symmetric.
-    for (int d = 0; d < N; ++d)
-        adj[d] = freeGains && freeGains[base + d].w > 0 ? 0 : kick[d];
-    inverse_mass(freeFactors ? freeFactors + w * N * N : L, adj);
-    for (int d = 0; d < N; ++d) {
-        uint i = base + d;
-        float forceBar = c.duration * adj[d];
-        float2 k = freeGains ? ((freeGains[i].w < 0 || freeGains[i].w >= 2) ? float2(0) : freeGains[i].xy) : gains[i];
-        out[i] = position[d] - k.x * forceBar;
-        out[total + i] = (executed ? out[total + i] : 0.f) + kick[d] + (c.duration - drift) * seeds[i] - (k.y + c.dt * k.x) * forceBar;
-        out[2 * total + i] = k.x * forceBar;
-        out[3 * total + i] = k.y * forceBar;
-        out[4 * total + i] = forceBar;
+    for (int d=0; d<N; ++d) {
+        uint i = base+d;
+        out[total+i] = (executed ? out[total+i] : 0.f) + (c.duration-drift)*seeds[i];
     }
-    if (freeColumns) {
-        device const float* H = freeFactors + w * N * N;
-        for (int d = 0; d < N; ++d)
-            if (freeGains[base + d].w > 0) {
-                float eta = kick[d];
-                for (int j = 0; j < N; ++j)
-                    if (j != d)
-                        eta -= H[min(d, j) * N + max(d, j)] * (out[4 * total + base + j] / c.dt);
-                if (freeGains[base + d].w == 1)
-                    out[base + d] += freeGains[base + d].z * eta;
-                out[total + base + d] -= eta;
-            }
-        if (contractColumns)
-            for (int d = 0; d < 2 * N; ++d)
-                contract_free_motion_column(w, d, total, freeColumns, out);
-    }
+    backward_force_kick(c,w,freeFactors ? freeFactors+w*N*N : L,gains,freeGains,freeColumns,
+                        position,kick,out,contractColumns);
 }
 
 kernel void backward_backward(constant Config& c [[buffer(0)]],

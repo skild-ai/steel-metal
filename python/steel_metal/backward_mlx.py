@@ -155,6 +155,10 @@ class MLXRecording:
             else mx.from_dlpack(_RecordedBuffer(tape, i, shape), copy=False)
             for i, shape in zip(indices, shapes, strict=True)
         ]
+        self.impulse_history = [
+            mx.from_dlpack(_RecordedBuffer(tape, kind, shape), copy=False)
+            for kind, shape in tape._impulse_history_layout()
+        ]
         self.anchor_layout = tape._anchor_layout()
         p_anchor = self.anchor_layout[1].shape[1]
         self.anchor_buffers = [
@@ -187,7 +191,7 @@ class MLXRecording:
         A shared normal_seed and impulse_seed are applied at each substep, as
         for a loss on impulses summed over the sequence.
         """
-        from .backward_tape import _AnchorAdjoint
+        from .backward_tape import _AnchorAdjoint, _pull_impulse_history
 
         records = [step for r in recordings for step in (r, *r._following)]
         if not records or any(r._sim is not records[0]._sim for r in records):
@@ -200,6 +204,7 @@ class MLXRecording:
         pairs = list(zip(records, differences, strict=True))
         history = _AnchorAdjoint([r.anchor_layout for r in records], mx)
         result = []
+        stored_seed = None
         for r, diff in reversed(pairs):
             g = r._step_vjp(
                 pose_seed,
@@ -208,6 +213,9 @@ class MLXRecording:
                 mx.zeros((r.w, r.p, 3)) if impulse_seed is None else impulse_seed,
                 support_difference=diff,
             )
+            if r.impulse_history:
+                g, stored_seed = _pull_impulse_history(mx, r.impulse_history, stored_seed, pose_seed,
+                                                      velocity_seed, g, r._sim.dt)
             q = history.apply(
                 r.anchor_layout,
                 pose_seed,

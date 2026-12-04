@@ -432,3 +432,35 @@ def test_floating_tree_kinetic_centroidal_pullback(speed):
                 for f,key in enumerate(("q_tangent","qd","joint_torque")):
                     fd = measured[f*n:(f+1)*n,k]/(2*widths[f])
                     np.testing.assert_allclose(g[key][0], fd, rtol=.012,atol=.0015,err_msg=f"out {k} {key}")
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_persisted_weld_impulse_through_four_steps(warm):
+    # With one iteration the next position solve retains a measurable dependence
+    # on the preceding weld impulse. The mimic has no persisted slot.
+    model = sm.Model(gravity=(0, 0, 0))
+    for i, mass in enumerate((1., 1.3, .7)):
+        model.add_articulation([sm.Link(name=str(i), joint="prismatic", axis=(1, 0, 0), mass=mass)])
+    model.add_constraint(sm.Closure("fixed", 0, 1))
+    model.add_constraint(sm.Mimic(2, 1, scale=-.7))
+    with serial(model, 19, dt=.01, iterations=1, nesterov=True, preset="default", contact_warmstart=warm) as sim:
+        q, v = state(sim)
+        q[:] = [.001, .0015, .002]
+        v[:] = [.08, .1, .12]
+        u = np.zeros_like(v)
+        widths = [.00005, .0005, .05]
+        for group, (array, h) in enumerate(zip((q, v, u), widths)):
+            for axis in range(3):
+                row = 1 + 6*group + 2*axis
+                array[row, axis] += h
+                array[row+1, axis] -= h
+        sim.set_state(q, v)
+        tape = record(sim, steps=4, joint_torque=u)
+        q1, v1 = state(sim)
+        for pose, rate, measured in [(basis(v, 0), 0*v, q1[:, 0]), (0*v, basis(v, 1), v1[:, 1])]:
+            g = tape.backward(pose, rate)
+            np.testing.assert_allclose(mlx_vjp(tape, pose, rate), np.stack(list(g.values())), rtol=3e-5, atol=3e-5)
+            for j, key in enumerate(("q_tangent", "qd", "joint_torque")):
+                first = 1 + 6*j
+                fd = (measured[first:first+6:2]-measured[first+1:first+6:2])/(2*widths[j])
+                np.testing.assert_allclose(g[key][0], fd, rtol=.003, atol=.0004)

@@ -675,6 +675,10 @@ steel_status steel_backward_get_normal_impulses(steel_backward_tape* tape, float
 /* Absolute scaled residual for each world with the sign bit set when a damped adjoint was used. */
 steel_status steel_backward_get_contact_residuals(steel_backward_tape* tape, float* output, uint32_t worlds);
 /* Optional finite bilateral response: world x 2 x output DOF x input DOF x float4. */
+/* The serial step can persist position impulses. For H slots, W worlds and N DOFs,
+ * the transport block is [W,2*N+H,H] and the five input gradients are [H,5,W,N]. */
+steel_status steel_backward_impulse_history_slots(steel_backward_tape* tape, uint32_t* count);
+steel_status steel_backward_copy_impulse_history(steel_backward_tape* tape, uint32_t index, float* out, uint64_t count);
 steel_status steel_backward_has_constraint_response(steel_backward_tape* tape, uint32_t* present);
 steel_status steel_backward_rigid_rotation_count(steel_backward_tape* tape, uint32_t* count);
 /* Row capacity per world for the recorded basis and contact-geometry slopes. */
@@ -684,7 +688,8 @@ enum {
     STEEL_BACKWARD_FACTORS, STEEL_BACKWARD_PROBE_JACOBIAN, STEEL_BACKWARD_PROBE_SAMPLES, STEEL_BACKWARD_DRIVE_GAINS,
     STEEL_BACKWARD_FREE_COLUMNS, STEEL_BACKWARD_EFFECTIVE_MASS, STEEL_BACKWARD_ACTIVE_DRIVES,
     STEEL_BACKWARD_ROOT_QUATERNIONS = 9, STEEL_BACKWARD_SUPPORT_MODES, STEEL_BACKWARD_CONTACT_BASIS,
-    STEEL_BACKWARD_CONTACT_GEOMETRY, STEEL_BACKWARD_ANCHOR_BIRTH, STEEL_BACKWARD_ANCHOR_RESPONSE, STEEL_BACKWARD_RIGID_DRIFT, STEEL_BACKWARD_CONSTRAINT_RESPONSE
+    STEEL_BACKWARD_CONTACT_GEOMETRY, STEEL_BACKWARD_ANCHOR_BIRTH, STEEL_BACKWARD_ANCHOR_RESPONSE, STEEL_BACKWARD_RIGID_DRIFT, STEEL_BACKWARD_CONSTRAINT_RESPONSE,
+    STEEL_BACKWARD_IMPULSE_HISTORY_TRANSPORT, STEEL_BACKWARD_IMPULSE_HISTORY_INPUTS
 };
 steel_status steel_backward_recorded_buffer(steel_backward_tape* tape, uint32_t index, void** buffer);
 void steel_backward_release_buffer(void* buffer);

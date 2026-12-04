@@ -26,7 +26,7 @@ public enum SteelProbeTerrain {
 package enum SteelBackwardBuffer: UInt32 {
     case factors, probeJacobian, probeSamples, driveGains, freeColumns, effectiveMass, activeDrives
     case rootQuaternions = 9
-    case supportModes, contactBasis, contactGeometry, anchorBirth, anchorResponse, rigidDrift, constraintResponse
+    case supportModes, contactBasis, contactGeometry, anchorBirth, anchorResponse, rigidDrift, constraintResponse, impulseHistoryTransport, impulseHistoryInputs
 }
 
 /// Reusable tape for a single synchronous serial control interval. Use separate
@@ -51,7 +51,7 @@ public final class SteelBackwardTape {
     private let captureFactors, captureDrives, captureProbes, accumulateLoad, backward: MTLComputePipelineState
     private let factorBlocks, coordinates, wrappedDrives, sites, factors, gains, jacobian, samples: MTLBuffer
     private struct FreeMotion {
-        let prepare, factorize, differentiate, rotation, backward: MTLComputePipelineState
+        let prepare, factorize, differentiate, rotation, backward, impulseForce: MTLComputePipelineState
         let factorLanes: Int
         let tree, columns, effective, active, acceleration: MTLBuffer
     }
@@ -65,6 +65,7 @@ public final class SteelBackwardTape {
         }
     }
     private(set) var executedSweeps: SteelConstraintSweepTape?
+    package var impulseHistorySlots: Int { affineConstraints?.history?.slots ?? 0 }
     package var hasConstraintResponse: Bool { stepResponse != nil }
     private var rigidDrift: (pipeline: MTLComputePipelineState, ids: MTLBuffer, columns: MTLBuffer)?
     package var rigidRotationCount: UInt32 { config.rigidRotations }
@@ -332,7 +333,7 @@ public final class SteelBackwardTape {
         freeMotion = try FreeMotion(
             prepare: pipeline("free_joint_solve"), factorize: factor,
             differentiate: pipeline("free_inverse_differential"), rotation: pipeline("free_root_rotation"),
-            backward: pipeline("backward_backward_free"), factorLanes: lanes, tree: packed,
+            backward: pipeline("backward_backward_free"), impulseForce: pipeline("backward_impulse_force"), factorLanes: lanes, tree: packed,
             columns: buffer(w * 2 * n * n * 4),
             effective: buffer(w * n * n * 4), active: buffer(w * n * 16), acceleration: buffer(w * n * 4))
         let arts = m.articulationCount / w
@@ -743,6 +744,10 @@ public final class SteelBackwardTape {
                         geo.slopes, solver.bRowParent,
                     ], dofCount)
             }
+        }
+        if let history = affineConstraints?.history, let free = freeMotion {
+            bind(enc,free.impulseForce,[history.local,free.effective,free.active,free.columns,history.inputs],
+                 Int(config.worlds)*history.slots)
         }
         if let blocks, let free = freeMotion { captureBlocks(enc, blocks, free, positionVelocity: positionVelocity) }
         guard siteCount > 0 else { return }
@@ -1168,6 +1173,8 @@ public final class SteelBackwardTape {
         case .anchorResponse: blocks?.anchorResponse
         case .rigidDrift: rigidDrift?.columns
         case .constraintResponse: stepResponse
+        case .impulseHistoryTransport: affineConstraints?.history?.transport
+        case .impulseHistoryInputs: affineConstraints?.history?.inputs
         }
         guard recorded, let buffer else {
             throw SteelConfigurationError.unsupported("expected a recorded tape buffer: \(kind)")

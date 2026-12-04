@@ -270,6 +270,25 @@ class BackwardTape:
             tuple(self._subtapes[: self._interval]) if self._interval > 1 else (self,)
         )
 
+    def _impulse_history_layout(self):
+        count = getattr(native.lib, "steel_backward_impulse_history_slots", None)
+        slots = ctypes.c_uint32()
+        if count is not None:
+            native.check(count(self._handle, ctypes.byref(slots)))
+        if not slots.value:
+            return []
+        h, w, n = slots.value, self._sim.worlds, self._sim.dofs_per_world
+        return [(native.BackwardBuffer.IMPULSE_HISTORY_TRANSPORT, (w, 2*n+h, h)),
+                (native.BackwardBuffer.IMPULSE_HISTORY_INPUTS, (h, 5, w, n))]
+
+    def _impulse_history(self):
+        arrays = []
+        for kind, shape in self._impulse_history_layout():
+            data = np.empty(shape, dtype=np.float32)
+            native.check(native.lib.steel_backward_copy_impulse_history(self._handle, kind, _ptr(data), data.size))
+            arrays.append(data)
+        return arrays
+
     def _anchor_layout(self):
         rows = ctypes.c_uint32()
         native.check(
@@ -309,8 +328,14 @@ class BackwardTape:
         history = _AnchorAdjoint(layouts, np)
         q, v = grad_q, grad_qd
         gradients = []
+        impulse_seed = None
         for t, layout in reversed(list(zip(steps, layouts))):
             g = t._backward_step(q, v, grad_normal_impulse=grad_normal_impulse)
+            response = t._impulse_history()
+            if response:
+                step, impulse_seed = _pull_impulse_history(np, response, impulse_seed, q, v,
+                                                          np.stack(list(g.values())), t._sim.dt)
+                g = dict(zip(g, step))
             world, points = layout[1].shape
             n = t._sim.dofs_per_world
 
@@ -390,6 +415,18 @@ class BackwardTape:
         return dict(
             zip(("q_tangent", "qd", "target_pos", "target_vel", "joint_torque"), result)
         )
+
+
+def _pull_impulse_history(xp, buffers, later, pose_seed, speed_seed, result, dt):
+    """Transpose the persisted position impulses between consecutive physics steps."""
+    transport, inputs = buffers
+    n = speed_seed.shape[-1]
+    visible = xp.concatenate((dt*pose_seed, speed_seed), axis=-1)
+    previous = xp.einsum("wo,woh->wh", visible, transport[:, :2*n])
+    if later is not None:
+        previous = previous + xp.einsum("wi,wih->wh", later, transport[:, 2*n:])
+        result = result + xp.einsum("wh,hfwn->fwn", later, inputs)
+    return result, previous
 
 
 class _AnchorAdjoint:

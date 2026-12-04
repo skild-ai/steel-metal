@@ -9,6 +9,12 @@ import Scene
 /// coordinates, rank deficiency, regularization and restarts follow forward.
 final class SteelAffineConstraintResponse {
     let columns: MTLBuffer
+    struct History {
+        let slots: Int
+        let local, transport, inputs: MTLBuffer
+    }
+    let history: History?
+    private let seedStored, gatherStored: MTLComputePipelineState
     private let seedWorlds, seedRows, seedVelocity, pack: MTLComputePipelineState
 
     static func applies(to solver: SteelMetalSolver) -> Bool {
@@ -27,33 +33,57 @@ final class SteelAffineConstraintResponse {
         }
         seedWorlds = try pipeline("steel_sweep_seed_worlds")
         seedRows = try pipeline("steel_sweep_seed_rows")
+        seedStored = try pipeline("steel_sweep_seed_stored")
+        gatherStored = try pipeline("steel_sweep_gather_stored")
         seedVelocity = try pipeline("steel_sweep_seed_velocity")
         pack = try pipeline("steel_sweep_response_columns")
         let total = solver.model.dofCount, n = total / solver.model.worldCount
         let limit = min(Int(UInt32.max), solver.device.maxBufferLength / 16)
         guard total <= limit / 2 / n,
-              let buffer = solver.device.makeBuffer(length: 2 * n * total * 16, options: .storageModeShared)
+            let buffer = solver.device.makeBuffer(length: 2 * n * total * 16, options: .storageModeShared)
         else { throw SteelConfigurationError.unsupported("bilateral response exceeds Metal buffer capacity") }
         columns = buffer
+        let slots = solver.options.contactWarmStart ? 6 * solver.model.closureBodyA.count / solver.model.worldCount : 0
+        if slots > 0 {
+            func allocate(_ words: Int, _ mode: MTLResourceOptions) throws -> MTLBuffer {
+                guard words <= min(Int(UInt32.max), solver.device.maxBufferLength / 4),
+                    let b = solver.device.makeBuffer(length: words * 4, options: mode)
+                else { throw SteelConfigurationError.unsupported("persisted impulse response exceeds device capacity") }
+                return b
+            }
+            history = try History(
+                slots: slots, local: allocate(4 * total * slots, .storageModePrivate),
+                transport: allocate(solver.model.worldCount * slots * (2 * n + slots), .storageModeShared),
+                inputs: allocate(5 * total * slots, .storageModeShared))
+        } else {
+            history = nil
+        }
     }
 
-    func capture(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, sweeps: SteelConstraintSweepTape) throws {
-        guard let first = sweeps.passes.first else { throw SteelConfigurationError.unsupported("missing constraint sweeps") }
+    func capture(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, sweeps: SteelConstraintSweepTape) throws
+    {
+        guard let first = sweeps.passes.first else {
+            throw SteelConfigurationError.unsupported("missing constraint sweeps")
+        }
         let worlds = first.worlds, rows = first.rows, total = solver.model.dofCount, n = total / worlds
         let capacity = worlds * rows
         // Bound temporary storage independently of the number of differentiated coordinates.
         let bytesPerSeed = 4 * (worlds + 2 * total + 8 * capacity)
-        let batch = min(2 * n, max(1, (4 * 1024 * 1024) / bytesPerSeed))
+        let outputs = 2 * n + (history?.slots ?? 0)
+        var identities = SIMD2(
+            UInt32(history?.slots ?? 0), UInt32(solver.warmPairCapacity * SteelWarmLayout.rowsPerPair))
+        let batch = min(outputs, max(1, (4 * 1024 * 1024) / bytesPerSeed))
         func buffer(_ words: Int) throws -> MTLBuffer {
             let bytes = words * batch * 4
-            guard bytes <= solver.device.maxBufferLength, let b = solver.device.makeBuffer(length: bytes, options: .storageModePrivate)
+            guard bytes <= solver.device.maxBufferLength,
+                let b = solver.device.makeBuffer(length: bytes, options: .storageModePrivate)
             else { throw SteelMetalRunError.scratchAllocationFailed(name: "constraint response", bytes: bytes) }
             return b
         }
         let velocity = try buffer(total), incoming = try buffer(total), impulses = try buffer(capacity)
         let targets = try buffer(4 * capacity), rhs = try buffer(capacity), status = try buffer(worlds)
-        for offset in stride(from: 0, to: 2 * n, by: batch) {
-            let seeds = min(batch, 2 * n - offset)
+        for offset in stride(from: 0, to: outputs, by: batch) {
+            let seeds = min(batch, outputs - offset)
             var p = SIMD4(UInt32(worlds), UInt32(n), UInt32(rows), UInt32(offset))
             func bind(_ buffers: [MTLBuffer]) {
                 encoder.setBytes(&p, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 0)
@@ -72,12 +102,31 @@ final class SteelAffineConstraintResponse {
             solver.dispatch(encoder, seedRows, threads: capacity * seeds)
             velocitySeed(position: false)
             for pass in sweeps.passes.reversed() {
-                if pass === first { velocitySeed(position: true) }
-                try pass.encodePullback(solver: solver, encoder: encoder, velocity: velocity, impulse: impulses,
-                                        rhs: rhs, status: status, incoming: incoming, seeds: seeds)
-                try pass.encodeTargetPullback(solver: solver, encoder: encoder, rhs: rhs, rowInputs: targets, seeds: seeds)
+                if pass === first {
+                    velocitySeed(position: true)
+                    if history != nil {
+                        bind([first.inputs[1], first.inputs[0], impulses])
+                        encoder.setBytes(&identities, length: 8, index: 4)
+                        solver.dispatch(encoder, seedStored, threads: capacity * seeds)
+                    }
+                }
+                try pass.encodePullback(
+                    solver: solver, encoder: encoder, velocity: velocity, impulse: impulses,
+                    rhs: rhs, status: status, incoming: incoming, seeds: seeds)
+                try pass.encodeTargetPullback(
+                    solver: solver, encoder: encoder, rhs: rhs, rowInputs: targets, seeds: seeds)
             }
-            bind([first.inputs[1], first.inputs[0], solver.bRowJ, targets, velocity, status, columns])
+            if let history {
+                bind([first.inputs[1], first.inputs[0], impulses])
+                encoder.setBytes(&identities, length: 8, index: 4)
+                encoder.setBuffer(status, offset: 0, index: 5)
+                encoder.setBuffer(history.transport, offset: 0, index: 6)
+                solver.dispatch(encoder, gatherStored, threads: worlds * seeds * history.slots)
+            }
+            bind([
+                first.inputs[1], first.inputs[0], solver.bRowJ, targets, velocity, status, columns,
+                history?.local ?? columns,
+            ])
             solver.dispatch(encoder, pack, threads: total * seeds)
         }
     }

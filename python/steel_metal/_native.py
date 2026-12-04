@@ -36,6 +36,8 @@ class BackwardBuffer(IntEnum):
     ANCHOR_RESPONSE = 14
     RIGID_DRIFT = 15
     CONSTRAINT_RESPONSE = 16
+    IMPULSE_HISTORY_TRANSPORT = 17
+    IMPULSE_HISTORY_INPUTS = 18
 
 FRICTION_LAW = {"preset": 0, "material": 1, "fixed_normal": 2, "bisection": 3,
                 "bisection_desaxce": 4, "bisection_de_saxce": 4, "coulomb_newton": 5}
@@ -403,6 +405,8 @@ def _load() -> ctypes.CDLL:
             ctypes.c_int32,
             P(vp),
         ],
+        "steel_backward_impulse_history_slots": [vp, P(ctypes.c_uint32)],
+        "steel_backward_copy_impulse_history": [vp, ctypes.c_uint32, vp, ctypes.c_uint64],
         "steel_backward_anchor_points": [vp, ctypes.POINTER(ctypes.c_uint32)],
         "steel_backward_anchor_lineage": [
             vp,
