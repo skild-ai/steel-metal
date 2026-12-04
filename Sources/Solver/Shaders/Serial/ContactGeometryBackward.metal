@@ -26,9 +26,8 @@ kernel void contact_realized_drives(constant Config& c [[buffer(0)]],
     uint w = i / N, d = i % N, size = c.worlds * N;
     int motor = -1;
     float jointVelocitySlope = 0, stopMode = 0;
-    if (coord[i] <= INT_MIN + 2) {
-        active[i] = float4(0, 0, 1, -1);
-    } else if (coord[i] <= -2) {
+    bool ball = coord[i] <= INT_MIN + 2;
+    if (!ball && coord[i] <= -2) {
         float4 material = com[settings.totalBodies + w * c.bodies + (-2 - coord[i]) / 6];
         float angular = material.x >= 0 ? material.x : settings.rootAngularDamping;
         active[i] = float4(0, 0, max(1 - c.dt * ((-2 - coord[i]) % 6 < 3 ? material.y : angular), 0.f), -1);
@@ -56,7 +55,8 @@ kernel void contact_realized_drives(constant Config& c [[buffer(0)]],
             float impulse = lambda[motor], cap = c.dt * params[3 * size + i];
             gain = abs(impulse) < cap ? float2(params[size + i], params[2 * size + i]) : float2(0);
         }
-        active[i] = float4(gain, jointVelocitySlope, stopMode);
+        active[i] = ball ? float4(0, 0, 1, stopMode > 0 ? 1 : -1)
+                         : float4(gain, jointVelocitySlope, stopMode);
     }
     acceleration[i] = (vout[i] - vin[i]) / c.dt;
 }

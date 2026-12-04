@@ -9,6 +9,7 @@ struct FreeParameters {
     uint totalBodies, totalDofs, wrenches, iterations;
     float beta, gap, reach, cfm;
     float rootAngularDamping;
+    uint newtonIntegrator;
 };
 struct FreeLink {
     int parent, child, type, dof;
@@ -438,15 +439,24 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
             result[d] = mdot(s.axis, s.moment + mcross(s.arm, s.force));
         } else if (t.type == 0)
             result[d] = mdot(s.axis, s.force);
+        // Scalar spring displacement is q - springReference. Newton's
+        // ball-joint update has no displacement spring.
+        if ((t.type == 0 || t.type == 1) && dq == d)
+            result[d] += dofParams[7 * p.totalDofs + w * N + d];
+        if (t.type >= 128 && dq >= d && dq < d + general_count(t))
+            result[dq] += dofParams[7 * p.totalDofs + w * N + dq];
         if (t.parent >= 0) {
             b[t.parent].force = b[t.parent].force + s.force;
             b[t.parent].moment = b[t.parent].moment + s.moment + mcross(s.separation, s.force);
         }
     }
-    // The recorded factor already contains dt*C. The passive torque on the
-    // right-hand side is -C*v, whose inverse-dynamics derivative is +C.
-    if (dv >= 0)
-        result[dv] += dofParams[8 * p.totalDofs + w * N + dv];
+    // Forward already included the implicit material diagonal in the mass
+    // factor. Differentiate the material force on the right-hand side here.
+    if (dv >= 0) {
+        uint index = w * N + dv;
+        float stiffness = dofParams[7 * p.totalDofs + index];
+        result[dv] += dofParams[8 * p.totalDofs + index] + (p.newtonIntegrator ? 0.f : c.dt * stiffness);
+    }
 }
 
 // Negative coordinates encode a free root's body and axis. Its angular
@@ -464,6 +474,7 @@ kernel void free_root_rotation(constant Config& c [[buffer(0)]],
     float4 delta = normalize(float4(0.5f * c.dt * omega, 1));
     for (int axis = 0; axis < 3; ++axis) {
         active[i + axis].xy = float2(delta[axis], delta.w);
-        active[i + axis].w = -2 - axis;
+        // Preserve a sticking angular coordinate through rotation capture.
+        active[i + axis].w = active[i + axis].w > 0 ? 2 + axis : -2 - axis;
     }
 }

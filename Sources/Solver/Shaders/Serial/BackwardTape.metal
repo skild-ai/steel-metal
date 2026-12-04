@@ -283,7 +283,7 @@ inline void backward_vjp(thread const Config& c,
     if (freeGains)
         for (int d = 0; d + 2 < N; ++d) {
             uint i = base + d;
-            if (freeGains[i].w != -2)
+            if (abs(freeGains[i].w) != 2)
                 continue;
             float3 v = float3(freeGains[i].x, freeGains[i + 1].x, freeGains[i + 2].x);
             float s = freeGains[i].y;
@@ -379,7 +379,7 @@ inline void backward_vjp(thread const Config& c,
     for (int d = 0; d < N; ++d) {
         uint i = base + d;
         float forceBar = c.duration * adj[d];
-        float2 k = freeGains ? (freeGains[i].w < 0 ? float2(0) : freeGains[i].xy) : gains[i];
+        float2 k = freeGains ? ((freeGains[i].w < 0 || freeGains[i].w >= 2) ? float2(0) : freeGains[i].xy) : gains[i];
         out[i] = position[d] - k.x * forceBar;
         out[total + i] = kick[d] + (c.duration - drift) * seeds[i] - (k.y + c.dt * k.x) * forceBar;
         out[2 * total + i] = k.x * forceBar;
@@ -394,7 +394,8 @@ inline void backward_vjp(thread const Config& c,
                 for (int j = 0; j < N; ++j)
                     if (j != d)
                         eta -= H[min(d, j) * N + max(d, j)] * (out[4 * total + base + j] / c.dt);
-                out[base + d] += freeGains[base + d].z * eta;
+                if (freeGains[base + d].w == 1)
+                    out[base + d] += freeGains[base + d].z * eta;
                 out[total + base + d] -= eta;
             }
         if (contractColumns)

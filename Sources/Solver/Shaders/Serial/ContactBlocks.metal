@@ -1048,7 +1048,7 @@ kernel void block_anchor_response(constant Config& c [[buffer(0)]],
         v[d] = du * (active[w * N + d].w < 0 ? active[w * N + d].z : 1.f);
     }
     for (int d = 0; d + 2 < N; d++)
-        if (active[w * N + d].w == -2) {
+        if (abs(active[w * N + d].w) == 2) {
             float3 delta = float3(q[d], q[d + 1], q[d + 2]);
             float3 t = float3(active[w * N + d].x, active[w * N + d + 1].x, active[w * N + d + 2].x);
             float scalar = active[w * N + d].y;
@@ -1223,7 +1223,7 @@ kernel void block_batch_anchors(device const ContactBatchEntry* entries [[buffer
             v[d] = du * (gains[d].w < 0 ? gains[d].z : 1.f);
         }
         for (int d = 0; d + 2 < N; d++)
-            if (gains[d].w == -2) {
+            if (abs(gains[d].w) == 2) {
                 float3 z = float3(q[d], q[d + 1], q[d + 2]), axis = float3(gains[d].x, gains[d + 1].x, gains[d + 2].x);
                 z = gains[d].y * (gains[d].y * z + cross(axis, z));
                 for (int k = 0; k < 3; k++)

@@ -265,16 +265,8 @@ public final class SteelBackwardTape {
             throw SteelConfigurationError.unsupported(
                 "free-motion VJP requires a Newton rigid joint tree with scalar joints and optional moving root")
         }
-        if m.passiveStiffness.contains(where: { $0 != 0 }) {
-            throw SteelConfigurationError.unsupported("free-motion VJP does not support passive joint springs")
-        }
         if m.jointFrictionLoadCoefficient.contains(where: { $0 != 0 }) {
             throw SteelConfigurationError.unsupported("free-motion VJP does not support load-dependent joint friction")
-        }
-        if m.jointFriction.indices.contains(where: { d in
-            m.jointFriction[d] > 0 && m.jointType[Int(m.dofJoint[d])] == SteelJointType.ball.rawValue
-        }) {
-            throw SteelConfigurationError.unsupported("free-motion VJP does not support ball-joint dry friction")
         }
         let compile = MTLCompileOptions()
         compile.preprocessorMacros = ["BACKWARD_DOFS": NSNumber(value: n), "BACKWARD_JOINTS": NSNumber(value: tree.count)]
@@ -532,13 +524,14 @@ public final class SteelBackwardTape {
             var counts: SIMD4<UInt32>
             var stops: SIMD4<Float>
             var rootAngularDamping: Float
+            var newtonIntegrator: UInt32
         }
         let params = solver.params(dt: config.dt, velocityPass: false)
         var properties = FreeParameters(
             gravity: SIMD4(params.gravityX, params.gravityY, params.gravityZ, Float(params.hasWorldGravity)),
             counts: SIMD4(params.bodyCount, params.dofCount, params.hasBodyWrenches, params.iterations),
             stops: SIMD4(params.beta, params.limitGap, params.limitSpeedScale, params.cfm),
-            rootAngularDamping: params.angularDamping)
+            rootAngularDamping: params.angularDamping, newtonIntegrator: params.newtonIntegrator)
         if let geo = geometry {
             var stride = UInt32(solver.rowStride)
             enc.setBytes(&stride, length: 4, index: 16)

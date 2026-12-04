@@ -459,3 +459,49 @@ def test_damped_hinge_target_vjp(initial_rate):
         grad = tape.backward(0 * seed, seed)
         np.testing.assert_allclose(grad["target_pos"][0], signed(velocity[:, 0], width),
                                    atol=.0002, rtol=.01)
+
+
+@pytest.mark.parametrize("preset", ["default", "newton"])
+def test_scalar_spring_state_vjp(preset):
+    joint = sm.Link(joint="prismatic", mass=.4, passive_stiffness=75., passive_damping=2.,
+                    spring_reference=.3)
+    with serial(scene(joint), 5, dt=.025, contacts="auto", preset=preset) as sim:
+        q, v = state(sim)
+        q[:] = .1
+        v[:] = .2
+        width = .001
+        q[1] += width
+        q[2] -= width
+        v[3] += width
+        v[4] -= width
+        sim.set_state(q, v)
+        tape = record(sim)
+        seed = basis(v, 0)
+        grad = tape.backward(0 * seed, seed)
+        fd = signed(state(sim)[1][:, 0], width)
+        np.testing.assert_allclose([grad["q_tangent"][0, 0], grad["qd"][0, 0]],
+                                   fd, rtol=.002, atol=.0002)
+
+
+def test_ball_friction_sticking_and_sliding_axes():
+    ball = sm.Link(joint="ball", inertia=(.3,) * 3, joint_friction=.3)
+    with serial(scene(ball), 7, dt=.02, contacts="auto") as sim:
+        q, v = state(sim)
+        v[:] = (0., 1., -.7)
+        width = .0005
+        for axis in range(3):
+            v[1 + 2 * axis, axis] += width
+            v[2 + 2 * axis, axis] -= width
+        sim.set_state(q, v)
+        tape = record(sim)
+        q1, v1 = state(sim)
+        # World-left rotation tangent between each perturbed pair.
+        xyz, w = q1[:, :3], q1[:, 3:]
+        dv = (xyz[1::2] * w[2::2] - w[1::2] * xyz[2::2]
+              - np.cross(xyz[1::2], xyz[2::2])) / width
+        for axis in range(3):
+            seed = basis(v, axis)
+            for pose, rate, expected in [(seed, 0 * seed, dv[:, axis]),
+                                         (0 * seed, seed, signed(v1[:, axis], width))]:
+                grad = tape.backward(pose, rate)
+                np.testing.assert_allclose(grad["qd"][0], expected, rtol=.01, atol=.0003)
