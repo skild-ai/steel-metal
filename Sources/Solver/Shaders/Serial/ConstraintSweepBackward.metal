@@ -3,10 +3,10 @@
 
 // Included only by the recording library, after the ordinary serial solver.
 // The sparse row operations and the solve-plan layout are the forward ones.
-inline void sweep_factor_covector(bool entering,
+template <typename Velocity> inline void sweep_factor_covector(bool entering,
                                   int base,
                                   int count,
-                                  device float* v,
+                                  Velocity v,
                                   const device int* articulation,
                                   const device int* width,
                                   const device int* offset,
@@ -58,14 +58,14 @@ inline float3 sweep_disk_pull(float2x2 K, float2 b, float2 x, float radius, floa
     return float3(db, dr);
 }
 
-inline void sweep_load_pull(constant Params& P,
+template <typename Impulses, typename Cotangents> inline void sweep_load_pull(constant Params& P,
                             uint w,
                             int parent,
                             int load,
                             float seed,
                             const device int* meta,
-                            const device float* impulses,
-                            device float* bar) {
+                            Impulses impulses,
+                            Cotangents bar) {
     uint base = w * MAX_ROWS;
     if (P.newtonFriction != 2 || load == 0) {
         uint row = base + parent;
@@ -89,6 +89,22 @@ inline void sweep_load_pull(constant Params& P,
             bar[base + first + k] += seed;
 }
 
+// A cooperative world keeps the mutable adjoints on chip. A packed world retains
+// the single-lane layout. Both traverse the same recorded units in reverse order.
+#if STEEL_COOPERATIVE_SWEEP
+constant constexpr int SWEEP_LANES = 32;
+inline void sweep_fence() { simdgroup_barrier(mem_flags::mem_threadgroup); }
+#else
+constant constexpr int SWEEP_LANES = 1;
+inline void sweep_fence() {}
+#endif
+template <typename Velocity>
+inline void sweep_row_add(int row, float scale, const device int* meta, const device float* jac,
+                          int base, uint lane, Velocity velocity) {
+    steel_row_add<SWEEP_LANES>(row, scale, meta, jac, base, lane, velocity);
+    sweep_fence();
+}
+
 kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
                                  const device int* meta [[buffer(1)]],
                                  const device int* counts [[buffer(2)]],
@@ -109,21 +125,26 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
                                  const device int* width [[buffer(17)]],
                                  const device int* Lstart [[buffer(18)]],
                                  device float* velocityBar [[buffer(19)]],
-                                 device float* impulseBar [[buffer(20)]],
-                                 device float* rhsBar [[buffer(21)]],
+                                 device float* impulseOutput [[buffer(20)]],
+                                 device float* rhsOutput [[buffer(21)]],
                                  device float* scratch [[buffer(22)]],
                                  device int* status [[buffer(23)]],
                                  device float* incomingBar [[buffer(24)]],
+#if STEEL_COOPERATIVE_SWEEP
+                                 threadgroup float* cache [[threadgroup(0)]],
+                                 uint w [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+#else
                                  uint w [[thread_position_in_grid]]) {
+    constexpr uint lane = 0;
+#endif
     if (w >= P.worldCount || status[w] != 0)
         return;
     int m = counts[w], n = P.dofCount / P.worldCount, base = int(w) * MAX_ROWS, dofs = int(w) * n;
     const int capacity = int(P.worldCount) * MAX_ROWS;
-    device float* startBar = incomingBar + dofs;
-    for (int d = 0; d < n; ++d)
-        startBar[d] = 0;
-    for (int i = 0; i < m; ++i)
-        rhsBar[base + i] = 0;
+    for (int d = int(lane); d < n; d += SWEEP_LANES)
+        incomingBar[dofs + d] = 0;
+    for (int i = int(lane); i < m; i += SWEEP_LANES)
+        rhsOutput[base + i] = 0;
     if (!m || (P.velocityPass == 2 && !counts[2 * P.worldCount + w])
         || (P.positionPhase == 2 && !counts[3 * P.worldCount + w]))
         return;
@@ -131,7 +152,7 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
     // Return a status to the internal consumer instead of a partial derivative.
 #if STEEL_HAS_CONTACT_TREE
     if (P.iterations > 0 && P.patchWrench && P.frictionEnabled && P.contactRegularization == 0) {
-        status[w] = -1;
+        if (lane == 0) status[w] = -1;
         return;
     }
 #endif
@@ -139,28 +160,54 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
     int iterations = int(log[w]);
     int impulseWords = MAX_ROWS * (P.fuseVelocityLimits && P.clampsDrivenVelocities ? 2 : 1);
     int pitch = 1 + impulseWords + MAX_ROWS + (MAX_ROWS + 7) / 8;
+#if STEEL_COOPERATIVE_SWEEP
+    threadgroup float* v = cache;
+    threadgroup float* startBar = v + n;
+    threadgroup float* historyBar = startBar + n;
+    SteelWorldLambdas lambda{historyBar + MAX_ROWS, uint(base)};
+    SteelWorldLambdas impulseBar{lambda.rows + MAX_ROWS, uint(base)};
+    SteelWorldLambdas rhsBar{impulseBar.rows + MAX_ROWS, uint(base)};
+    for (int d = int(lane); d < n; d += SWEEP_LANES) {
+        v[d] = velocityBar[dofs + d];
+        startBar[d] = 0;
+    }
+    for (int i = int(lane); i < m; i += SWEEP_LANES) {
+        impulseBar[base + i] = impulseOutput[base + i];
+        rhsBar[base + i] = 0;
+    }
+#else
     device float* historyBar = scratch + base;
     device float* lambda = scratch + capacity;
     device float* v = velocityBar + dofs;
+    device float* startBar = incomingBar + dofs;
+    device float* impulseBar = impulseOutput;
+    device float* rhsBar = rhsOutput;
+#endif
+    sweep_fence();
 #if STEEL_FACTOR_ROWS
     const device float* J = Y;
 #else
     const device float* J = rawJ;
 #endif
-    sweep_factor_covector(true, dofs, n, v, articulation, width, Lstart, L);
+    if (lane == 0) sweep_factor_covector(true, dofs, n, v, articulation, width, Lstart, L);
+    sweep_fence();
     int closureEnd = 0;
-    for (int i = 0; i < m; ++i) {
+    for (int i = int(lane); i < m; i += SWEEP_LANES) {
         historyBar[i] = 0;
         if (steel_closure_row(type[base + i]))
             closureEnd = i + 1;
     }
+#if STEEL_COOPERATIVE_SWEEP
+    closureEnd = simd_max(closureEnd);
+#endif
     for (int k = iterations - 1; k >= 0; --k) {
         const device float* record = log + P.worldCount + (k * P.worldCount + w) * pitch;
         const device float* before = k ? record - P.worldCount * pitch + 1 : initial + base;
         const device float* earlier = k > 1 ? before - P.worldCount * pitch : initial + base;
         float beta = record[0];
-        for (int i = 0; i < m; ++i)
+        for (int i = int(lane); i < m; i += SWEEP_LANES)
             lambda[base + i] = record[i + 1];
+        sweep_fence();
 #if STEEL_DRIVE_VELOCITY_LIMITS
         if (P.fuseVelocityLimits && P.clampsDrivenVelocities) {
             // A bound on one motor can change every coupled speed. Undo in reverse drive order.
@@ -172,8 +219,8 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
                 if (delta == 0)
                     continue;
                 float mobility = as_type<float>(meta[8 * row + 6]);
-                float pull = -steel_row_dot<1>(row, meta, Y, dofs, 0, v) / mobility;
-                steel_row_add<1>(row, pull, meta, J, dofs, 0, v);
+                float pull = -steel_row_dot<SWEEP_LANES>(row, meta, Y, dofs, lane, v) / mobility;
+                sweep_row_add(row, pull, meta, J, dofs, lane, v);
             }
         }
 #endif
@@ -188,7 +235,7 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
                 const device float* A = closureFactors + 36 * meta[8 * g + 5];
                 float delta[6];
                 for (int i = 0; i < len; ++i) {
-                    float seed = impulseBar[g + i] + steel_row_dot<1>(g + i, meta, Y, dofs, 0, v);
+                    float seed = impulseBar[g + i] + steel_row_dot<SWEEP_LANES>(g + i, meta, Y, dofs, lane, v);
                     for (int j = 0; j < i; ++j)
                         seed -= A[i * len + j] * delta[j];
                     delta[i] = A[i * len + i] < 0 ? 0 : seed / A[i * len + i];
@@ -202,10 +249,12 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
                 for (int i = 0; i < len; ++i) {
                     int row = g + i, local = start + i;
                     float r = -P.omega * delta[i];
-                    rhsBar[row] += r;
-                    impulseBar[row] += mu[row] * r;
-                    steel_row_add<1>(row, r, meta, J, dofs, 0, v);
-                    if (repeat == 0) {
+                    if (lane == 0) {
+                        rhsBar[row] += r;
+                        impulseBar[row] += mu[row] * r;
+                    }
+                    sweep_row_add(row, r, meta, J, dofs, lane, v);
+                    if (lane == 0 && repeat == 0) {
                         float old = before[local] + beta * (before[local] - earlier[local]);
                         lambda[row] = old;
                     }
@@ -213,6 +262,7 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
                 end = start;
             }
         }
+        sweep_fence();
         for (int op = unitCounts[w] - 1; op >= 0; --op) {
 #if STEEL_MINOR_ROWS
             int2 unit = plan[op * P.worldCount + w];
@@ -224,18 +274,19 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
                 && (t == ROW_FRICTION || t == ROW_ROLLING || t == ROW_SPIN))
                 continue;
             if (kind != UNIT_SCALAR && kind != UNIT_TANGENTS) {
-                status[w] = 1 + kind;
+                if (lane == 0) status[w] = 1 + kind;
                 return;
             }
             int unitWidth = kind == UNIT_TANGENTS ? 2 : 1;
             float newValue[2], old[2], g[2];
             for (int j = 0; j < unitWidth; ++j) {
-                newValue[j] = lambda[row + j];
+                newValue[j] = steel_lane_first<SWEEP_LANES>(lane == 0 ? lambda[row + j] : 0.f, lane);
                 old[j] =
                     before[i + j] + (type[row + j] == ROW_VELOCITY_LIMIT ? 0 : beta * (before[i + j] - earlier[i + j]));
-                g[j] = impulseBar[row + j] + steel_row_dot<1>(row + j, meta, Y, dofs, 0, v);
-                lambda[row + j] = old[j];
+                g[j] = impulseBar[row + j] + steel_row_dot<SWEEP_LANES>(row + j, meta, Y, dofs, lane, v);
+                if (lane == 0) lambda[row + j] = old[j];
             }
+            sweep_fence();
             if (kind == UNIT_TANGENTS) {
                 const device float* pairs = record + 1 + impulseWords;
                 float2 b(pairs[i], pairs[i + 1]);
@@ -268,29 +319,31 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
                     float2 axis = normalize(start);
                     float2 prior = -pull.xy - fractionSeed * change / square
                                    - (dynamicMu * normal / length(start)) * (rayBar - axis * dot(axis, rayBar));
-                    steel_row_add<1>(row, prior.x, meta, J, dofs, 0, startBar);
-                    steel_row_add<1>(row + 1, prior.y, meta, J, dofs, 0, startBar);
+                    sweep_row_add(row, prior.x, meta, J, dofs, lane, startBar);
+                    sweep_row_add(row + 1, prior.y, meta, J, dofs, lane, startBar);
                     relaxation = 1;
                 } else {
                     pull = sweep_disk_pull(K, b, float2(newValue[0], newValue[1]), friction * normal, seed);
                     pull.z *= friction;
                 }
                 float2 previous = -seed - K * pull.xy;
-                impulseBar[row] += previous.x;
-                impulseBar[row + 1] += previous.y;
-                sweep_load_pull(P, w, unit.y, load, pull.z, meta, lambda, impulseBar);
+                if (lane == 0) {
+                    impulseBar[row] += previous.x;
+                    impulseBar[row + 1] += previous.y;
+                    sweep_load_pull(P, w, unit.y, load, pull.z, meta, lambda, impulseBar);
+                }
                 for (int j = 0; j < 2; ++j) {
                     float r = relaxation * pull[j];
-                    if (branch & 2u)
+                    if (lane == 0 && (branch & 2u))
                         rhsBar[row + j] += r;
-                    steel_row_add<1>(row + j, r, meta, J, dofs, 0, v);
+                    sweep_row_add(row + j, r, meta, J, dofs, lane, v);
                 }
             } else {
                 bool unilateral = t == ROW_CONTACT || t == ROW_JOINT_LIMIT || t == ROW_VELOCITY_LIMIT;
                 bool box = t == ROW_DRIVE || t == ROW_JOINT_FRICTION;
                 bool loadedBox = t == ROW_SPIN || t == ROW_ROLLING;
                 if (!unilateral && !box && !loadedBox && t != ROW_MIMIC) {
-                    status[w] = 16 + t;
+                    if (lane == 0) status[w] = 16 + t;
                     return;
                 }
                 float reg = t == ROW_DRIVE ? mu[row] : 0;
@@ -303,18 +356,21 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
                     cap = max(0.f, mu[row] * load);
                 }
                 bool active = (!unilateral || newValue[0] > lower) && (!(box || loadedBox) || abs(newValue[0]) < cap);
-                if (loadedBox && !active && cap > 0)
+                if (lane == 0 && loadedBox && !active && cap > 0)
                     sweep_load_pull(P, w, parent[row], meta[8 * row + 5], sign(newValue[0]) * mu[row] * g[0], meta,
                                     lambda, impulseBar);
                 float omega = t == ROW_DRIVE && P.newtonIntegrator ? 1 : P.omega;
                 float r = active ? -g[0] * omega / (diag[row] + (t == ROW_CONTACT ? reg : 0)) : 0;
-                impulseBar[row] += (active ? 0 : -g[0]) + reg * r;
-                rhsBar[row] += r;
-                steel_row_add<1>(row, r, meta, J, dofs, 0, v);
+                if (lane == 0) {
+                    impulseBar[row] += (active ? 0 : -g[0]) + reg * r;
+                    rhsBar[row] += r;
+                }
+                sweep_row_add(row, r, meta, J, dofs, lane, v);
             }
         }
+        sweep_fence();
         if (k && P.nesterovMomentum)
-            for (int i = 0; i < m; ++i) {
+            for (int i = int(lane); i < m; i += SWEEP_LANES) {
                 int row = base + i;
                 float ext = 0;
                 if (type[row] != ROW_VELOCITY_LIMIT) {
@@ -324,11 +380,26 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
                 historyBar[i] = -ext;
             }
     }
+    sweep_fence();
     if (!P.velocityPass && !P.positionPhase)
-        for (int i = 0; i < m; ++i)
+        for (int i = int(lane); i < m; i += SWEEP_LANES)
             impulseBar[base + i] += steel_row_dot<1>(base + i, meta, Y, dofs, 0, v);
-    sweep_factor_covector(false, dofs, n, v, articulation, width, Lstart, L);
-    sweep_factor_covector(false, dofs, n, startBar, articulation, width, Lstart, L);
+    sweep_fence();
+    if (lane == 0) {
+        sweep_factor_covector(false, dofs, n, v, articulation, width, Lstart, L);
+        sweep_factor_covector(false, dofs, n, startBar, articulation, width, Lstart, L);
+    }
+#if STEEL_COOPERATIVE_SWEEP
+    sweep_fence();
+    for (int d = int(lane); d < n; d += SWEEP_LANES) {
+        velocityBar[dofs + d] = v[d];
+        incomingBar[dofs + d] = startBar[d];
+    }
+    for (int i = int(lane); i < m; i += SWEEP_LANES) {
+        impulseOutput[base + i] = impulseBar[base + i];
+        rhsOutput[base + i] = rhsBar[base + i];
+    }
+#endif
 }
 
 kernel void steel_reverse_row_targets(constant uint2& layout [[buffer(0)]],

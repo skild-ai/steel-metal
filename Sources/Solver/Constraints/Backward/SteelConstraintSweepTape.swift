@@ -113,7 +113,12 @@ final class SteelConstraintSweepTape {
                 throw SteelConfigurationError.unsupported("constraint sweep capture is incomplete")
             }
             let scratchWords = worlds * rows * 2
-            guard let scratch = solver.device.makeBuffer(length: scratchWords * 4, options: .storageModePrivate) else {
+            let scratch: MTLBuffer
+            if solver.sweepThreadgroupBytes > 0 {
+                scratch = rhs // The cooperative variant keeps all its scratch in threadgroup memory.
+            } else if let buffer = solver.device.makeBuffer(length: scratchWords * 4, options: .storageModePrivate) {
+                scratch = buffer
+            } else {
                 throw SteelConfigurationError.unsupported("constraint sweep pullback exceeds Metal buffer capacity")
             }
             var pp = params
@@ -125,7 +130,12 @@ final class SteelConstraintSweepTape {
                     model["artLStart"]!, velocity, impulse, rhs, scratch, status, incoming,
                 ]
             for (i, buffer) in buffers.enumerated() { encoder.setBuffer(buffer, offset: 0, index: i + 1) }
-            solver.dispatch(encoder, pipeline, threads: worlds)
+            if solver.sweepThreadgroupBytes > 0 {
+                encoder.setThreadgroupMemoryLength(solver.sweepThreadgroupBytes, index: 0)
+                solver.dispatch(encoder, pipeline, threads: 32 * worlds, threadgroup: 32)
+            } else {
+                solver.dispatch(encoder, pipeline, threads: worlds)
+            }
         }
 
         /// Accumulate this pass's RHS cotangent on gap, incoming speed, free speed and target.

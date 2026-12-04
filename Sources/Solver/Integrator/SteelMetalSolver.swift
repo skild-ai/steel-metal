@@ -112,6 +112,7 @@ public final class SteelMetalSolver {
     private var sweepSolvePipeline, sweepResponsePipeline, sweepVelocityRhsPipeline: MTLComputePipelineState?
     private(set) var sweepTargetPullback: MTLComputePipelineState?
     private(set) var reverseSweepPipeline: MTLComputePipelineState?
+    let sweepThreadgroupBytes: Int
     private(set) var constraintSweepTape: SteelConstraintSweepTape?
 
     private var tapeRowBytes = 0
@@ -626,6 +627,9 @@ public final class SteelMetalSolver {
         }
         // Measurement override (Documentation/Modes.md): STEEL_WORLD_LANES = 8, 16 or 32.
         let worldDofs = model.dofCount / max(model.worldCount, 1)
+        // Two velocity covectors and four row vectors are reused throughout a reverse pass.
+        let sweepBytes = Self.alignedFloatBytes(2 * packedDofs + 4 * maxRows)
+        sweepThreadgroupBytes = serialWorldDofs == 0 && sweepBytes <= dev.maxThreadgroupMemoryLength ? sweepBytes : 0
         let perWorldBase = Self.alignedFloatBytes(worldDofs) + Self.closureScratchBytes
         if let requested = ProcessInfo.processInfo.environment["STEEL_WORLD_LANES"] {
             guard let lanes = Int(requested), [8, 16, 32].contains(lanes) else {
@@ -781,7 +785,7 @@ public final class SteelMetalSolver {
             hasVelocityLimits: hasVelocityLimits, hasLimitedDrive: hasCompiledLimitedDrive, observables: observables,
             coupledFrictionMode: options.frictionModel.coupledMode, factorRows: factorRows,
             worldLanes: worldLanes, deviceSolveLambdas: serialWorldDofs == 0 && cooperativeLambdaBytes == 0,
-            longestFactorRow: longestFactorRow, capture: { compileObservations = $0 }, sweepCapture: { compileSweeps = $0 })
+            longestFactorRow: longestFactorRow, cooperativeSweeps: sweepThreadgroupBytes > 0, capture: { compileObservations = $0 }, sweepCapture: { compileSweeps = $0 })
         self.makeSweepLibrary = compileSweeps
         observationLibrary = observables.isEmpty ? compileObservations : nil
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
@@ -1411,7 +1415,7 @@ public final class SteelMetalSolver {
         coupledFrictionMode: UInt32 = 0,
         factorRows: Bool = false,
         worldLanes: Int = 32, deviceSolveLambdas: Bool = false,
-        longestFactorRow: Int = Int.max, capture: ((@escaping () throws -> MTLLibrary) -> Void)? = nil,
+        longestFactorRow: Int = Int.max, cooperativeSweeps: Bool = false, capture: ((@escaping () throws -> MTLLibrary) -> Void)? = nil,
         sweepCapture: ((@escaping () throws -> MTLLibrary) -> Void)? = nil
     ) throws -> MTLLibrary {
         // Compile the production entry point explicitly. Standalone research
@@ -1485,7 +1489,9 @@ public final class SteelMetalSolver {
             options.fastMathEnabled = true
         }
         func compile(_ observed: Bool, captureSweeps: Bool = false) throws -> MTLLibrary {
-            let adjoint = captureSweeps ? try SteelShaderResources.source("Serial/ConstraintSweepBackward") : ""
+            let adjoint = captureSweeps
+                ? "#define STEEL_COOPERATIVE_SWEEP \(cooperativeSweeps ? 1 : 0)\n" + (try SteelShaderResources.source("Serial/ConstraintSweepBackward"))
+                : ""
             return try SteelShaderResources.library(
                 device: device, source: "#define STEEL_OBSERVE \(observed ? 1 : 0)\n#define STEEL_RECORD_SWEEPS \(captureSweeps ? 1 : 0)\n" + source + "\n" + adjoint, options: options)
         }

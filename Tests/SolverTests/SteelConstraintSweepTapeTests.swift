@@ -86,29 +86,37 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
         options.iterations = 8
         options.velocityIterations = 0
         options.nesterovMomentum = true
-        let solver = try SteelMetalSolver(model: model, options: options)
-        var state = SteelState(model: model)
+        var initial = SteelState(model: model)
         let dt: Float = 0.005, perturbation: Float = 0.1
         for w in 0..<worlds {
-            for d in 0..<n { state.q[w * n + d] = 0.05 + 0.1 * Float(d) }
+            for d in 0..<n { initial.q[w * n + d] = 0.05 + 0.1 * Float(d) }
         }
-        solver.upload(state)
-        try solver.run(steps: 1, dt: dt)
-        for d in 0..<n {
-            state.appliedTau[(2 * d + 1) * n + d] = perturbation
-            state.appliedTau[(2 * d + 2) * n + d] = -perturbation
-        }
-        solver.uploadControls(state)
-        let tape = try solver.recordConstraintSweeps { try solver.run(steps: 1, dt: dt) }
-        solver.download(into: &state)
-        let pass = try XCTUnwrap(tape.passes.first)
-        for out in 0..<n {
-            let v = try velocityPullback(pass, solver: solver, output: out)
-            for input in 0..<n {
-                let fd =
-                    (state.qd[(2 * input + 1) * n + out] - state.qd[(2 * input + 2) * n + out]) / (2 * perturbation)
-                XCTAssertEqual(v[input] * dt / masses[input], fd, accuracy: 1e-6, "output \(out), force \(input)")
-                if out == 0 && input == 3 { XCTAssertGreaterThan(abs(fd), 1e-5) }
+        // Exercise both on-chip adjoints and the device-memory fallback against
+        // the same ordinary forward perturbations and a populated warm start.
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        for rows in [32, device.maxThreadgroupMemoryLength / 16 + 1] {
+            let capacity = SteelCapacity(maxRowsPerWorld: rows, maxContactPairsPerWorld: 32)
+            let solver = try SteelMetalSolver(model: model, options: options, capacity: capacity, device: device)
+            if solver.serialWorldDofs == 0 { XCTAssertEqual(solver.sweepThreadgroupBytes > 0, rows == 32) }
+            solver.upload(initial)
+            try solver.run(steps: 1, dt: dt)
+            var state = initial
+            for d in 0..<n {
+                state.appliedTau[(2 * d + 1) * n + d] = perturbation
+                state.appliedTau[(2 * d + 2) * n + d] = -perturbation
+            }
+            solver.uploadControls(state)
+            let tape = try solver.recordConstraintSweeps { try solver.run(steps: 1, dt: dt) }
+            solver.download(into: &state)
+            let pass = try XCTUnwrap(tape.passes.first)
+            for out in 0..<n {
+                let v = try velocityPullback(pass, solver: solver, output: out)
+                for input in 0..<n {
+                    let fd =
+                        (state.qd[(2 * input + 1) * n + out] - state.qd[(2 * input + 2) * n + out]) / (2 * perturbation)
+                    XCTAssertEqual(v[input] * dt / masses[input], fd, accuracy: 1e-6, "output \(out), force \(input)")
+                    if out == 0 && input == 3 { XCTAssertGreaterThan(abs(fd), 1e-5) }
+                }
             }
         }
     }
