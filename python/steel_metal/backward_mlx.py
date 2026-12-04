@@ -43,7 +43,7 @@ class _RecordedBuffer:
 
 
 @lru_cache(maxsize=32)
-def kernel(n, support_fd, parallel_columns=False, rigid=False):
+def kernel(n, support_fd, parallel_columns=False, rigid=False, constrained=False):
     shader = (
         Path(_native.shader_directory()) / "Serial/BackwardTape.metal"
     ).read_text()
@@ -66,8 +66,10 @@ def kernel(n, support_fd, parallel_columns=False, rigid=False):
         inputs.append("supportDifference")
     if rigid:
         inputs.append("rigidDrift")
+    if constrained:
+        inputs.append("constraintResponse")
     return mx.fast.metal_kernel(
-        name=f"steel_scene_vjp_{n}" + ("_fd" if support_fd else "") + ("_columns" if parallel_columns else "") + ("_drift" if rigid else ""),
+        name=f"steel_scene_vjp_{n}" + ("_fd" if support_fd else "") + ("_columns" if parallel_columns else "") + ("_drift" if rigid else "") + ("_constraints" if constrained else ""),
         input_names=inputs,
         output_names=["out"],
         header=f"#define BACKWARD_DOFS {n}\n#define BACKWARD_CONTACT_FD {int(support_fd)}\n"
@@ -75,6 +77,7 @@ def kernel(n, support_fd, parallel_columns=False, rigid=False):
         source=f"""
         Config c = {{}};
         {"c.rigidRotations = rigidDrift_shape[1];" if rigid else ""}
+        {"c.hasConstraintResponse = 1;" if constrained else ""}
         c.worlds = uint(params[4]);
         c.probes = uint(params[5]);
         c.maxRows = (rows_shape[1] - 1) / (N + 1);
@@ -87,7 +90,7 @@ def kernel(n, support_fd, parallel_columns=False, rigid=False):
                          columns, effective, (device const float4*)active, (device const float2*)rows,
                          geometry{", supportDifference" if support_fd else ""}
             #if STEEL_BACKWARD_SPLIT_COLUMNS
-                         , !cooperative{", (device const float4*)rigidDrift" if rigid else ""}
+                         , !cooperative{", (device const float4*)rigidDrift" if rigid else ", nullptr" if constrained else ""}{", (device const float4*)constraintResponse" if constrained else ""}
             #endif
                          );
         }}
@@ -139,6 +142,13 @@ class MLXRecording:
             if count.value:
                 indices.append(BackwardBuffer.RIGID_DRIFT)
                 shapes.append((w, count.value, 16, 4))
+        has_response = getattr(_native.lib, "steel_backward_has_constraint_response", None)
+        if has_response is not None:
+            flag = ctypes.c_uint32()
+            _native.check(has_response(tape._handle, ctypes.byref(flag)))
+            if flag.value:
+                indices.append(BackwardBuffer.CONSTRAINT_RESPONSE)
+                shapes.append((w, 2, n, n, 4))
         self.buffers = [
             mx.zeros(shape)
             if 0 in shape
@@ -345,6 +355,8 @@ def recorded_vjp(
     arguments = [*arrays, params]
     rigid_rotations = buffers[9] if len(buffers) > 9 and buffers[9].ndim == 4 else None
     base_count = 9 + int(rigid_rotations is not None)
+    response = buffers[base_count] if len(buffers) > base_count and buffers[base_count].ndim == 5 else None
+    base_count += int(response is not None)
     if len(buffers) not in (base_count, base_count + 1):
         raise ValueError("expected a scene recording with optional rigid drift and finite-difference columns")
     support_fd = len(buffers) == base_count + 1
@@ -373,7 +385,11 @@ def recorded_vjp(
         if rigid_rotations.ndim != 4 or rigid_rotations.shape[0] != w or rigid_rotations.shape[2:] != (16, 4):
             raise ValueError("invalid rigid drift tape shape")
         arguments.append(rigid_rotations)
-    compiled = kernel(n, support_fd, parallel_columns, rigid_rotations is not None)
+    if response is not None:
+        if response.shape != (w, 2, n, n, 4):
+            raise ValueError("invalid executed constraint response shape")
+        arguments.append(response)
+    compiled = kernel(n, support_fd, parallel_columns, rigid_rotations is not None, response is not None)
     return compiled(
         inputs=arguments,
         output_shapes=[(5, w, n)],

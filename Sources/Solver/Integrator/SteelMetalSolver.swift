@@ -110,6 +110,7 @@ public final class SteelMetalSolver {
     private var observationLibrary: (() throws -> MTLLibrary)?
     private var makeSweepLibrary: (() throws -> MTLLibrary)?
     private var sweepSolvePipeline, sweepResponsePipeline, sweepVelocityRhsPipeline: MTLComputePipelineState?
+    private(set) var sweepLibrary: MTLLibrary?
     private(set) var sweepTargetPullback: MTLComputePipelineState?
     private(set) var reverseSweepPipeline: MTLComputePipelineState?
     let sweepThreadgroupBytes: Int
@@ -1509,6 +1510,15 @@ public final class SteelMetalSolver {
         guard constraintSweepTape == nil else {
             throw SteelConfigurationError.unsupported("nested constraint sweep recording")
         }
+        try enableSweepPipelines()
+        let tape = SteelConstraintSweepTape()
+        constraintSweepTape = tape
+        defer { constraintSweepTape = nil }
+        try advance()
+        return tape
+    }
+
+    func enableSweepPipelines() throws {
         if let compile = makeSweepLibrary {
             let library = try compile()
             guard let function = library.makeFunction(name: "steel_gs_solve") else {
@@ -1519,13 +1529,9 @@ public final class SteelMetalSolver {
             sweepVelocityRhsPipeline = try SteelShaderResources.backwardPipeline("steel_velocity_rhs", in: library)
             sweepTargetPullback = try SteelShaderResources.backwardPipeline("steel_reverse_row_targets", in: library)
             sweepSolvePipeline = try device.makeLabeledPipeline(function, variant: "record")
+            sweepLibrary = library
             makeSweepLibrary = nil
         }
-        let tape = SteelConstraintSweepTape()
-        constraintSweepTape = tape
-        defer { constraintSweepTape = nil }
-        try advance()
-        return tape
     }
 
     // Add witness storage only when a caller first requests a tape. Preserve
@@ -3154,6 +3160,7 @@ public final class SteelMetalSolver {
         enc.setBuffer(bRowRhsU, offset: 0, index: 20)
         enc.setBuffer(M("artRootIsFree"), offset: 0, index: 22)
         if let scratch = bModel["largeResponseScratch"] { enc.setBuffer(scratch, offset: 0, index: 23) }
+        let constraintSweepTape = self.constraintSweepTape ?? recordingTape?.executedSweeps
         let targetSlopes: MTLBuffer?
         if constraintSweepTape != nil {
             let count = model.worldCount * maxRows
@@ -3584,7 +3591,7 @@ public final class SteelMetalSolver {
                 positionVelocity: bVOut,
                 finalVelocity: bVOut)
         }
-        recordingTape?.collectLoad(enc, positionVelocity: needsVelocitySolve ? bVSnap : bVOut)
+        try recordingTape?.collectLoad(enc, positionVelocity: needsVelocitySolve ? bVSnap : bVOut)
         if debugGroups { enc.popDebugGroup() }
         return enc
     }

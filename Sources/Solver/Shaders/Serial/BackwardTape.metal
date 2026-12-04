@@ -11,7 +11,7 @@ struct Config {
     uint worlds, bodies, probes, maxRows;
     float duration, dt, band, friction;
     float4 center, halfSize; // halfSize.w = 0 for a horizontal plane
-    uint rigidRotations, hasBodyDamping;
+    uint rigidRotations, hasBodyDamping, hasConstraintResponse;
 };
 struct Probe {
     float4 pointRadius;
@@ -299,7 +299,8 @@ inline void backward_vjp(thread const Config& c,
 #if BACKWARD_CONTACT_FD
                       device const float* supportDifference = nullptr,
 #endif
-                      bool contractColumns = true, device const float4* rigid = nullptr) {
+                      bool contractColumns = true, device const float4* rigid = nullptr,
+                      device const float4* constraintResponse = nullptr) {
     if (w >= c.worlds)
         return;
     uint base = w * N, total = c.worlds * N;
@@ -366,7 +367,22 @@ inline void backward_vjp(thread const Config& c,
     }
     // Only the post-solve state seed goes through the contact projection.
     // Probe impulse losses below already differentiate incoming velocity.
-    if (contactRows) {
+    // The finite position and terminal solves have distinct targets. Each entry
+    // maps one output speed to incoming pose, incoming speed and kicked speed.
+    device const float4* solved = constraintResponse && c.hasConstraintResponse
+                                    ? constraintResponse + w * 2 * N * N : nullptr;
+    bool executed = solved && solved[0].w != 0;
+    if (executed) {
+        for (int d = 0; d < N; ++d) {
+            float3 bar = 0;
+            for (int k = 0; k < N; ++k)
+                bar += c.dt * seeds[base+k] * solved[k*N+d].xyz
+                       + seeds[total+base+k] * solved[(N+k)*N+d].xyz;
+            position[d] += bar.x;
+            kick[d] = bar.z;
+            out[total + base + d] = bar.y;
+        }
+    } else if (contactRows) {
         device const float2* header = contactRows + w * (c.maxRows * (N + 1) + 1);
         float post[N];
         for (int d = 0; d < N; ++d)
@@ -435,7 +451,7 @@ inline void backward_vjp(thread const Config& c,
         float forceBar = c.duration * adj[d];
         float2 k = freeGains ? ((freeGains[i].w < 0 || freeGains[i].w >= 2) ? float2(0) : freeGains[i].xy) : gains[i];
         out[i] = position[d] - k.x * forceBar;
-        out[total + i] = kick[d] + (c.duration - drift) * seeds[i] - (k.y + c.dt * k.x) * forceBar;
+        out[total + i] = (executed ? out[total + i] : 0.f) + kick[d] + (c.duration - drift) * seeds[i] - (k.y + c.dt * k.x) * forceBar;
         out[2 * total + i] = k.x * forceBar;
         out[3 * total + i] = k.y * forceBar;
         out[4 * total + i] = forceBar;
@@ -518,6 +534,7 @@ kernel void backward_backward_geometry(constant Config& c [[buffer(0)]],
                                     device const float2* rows [[buffer(11)]],
                                     device const float* geometry [[buffer(12)]],
                                     device const float4* rigid [[buffer(13)]],
+                                    device const float4* constraintResponse [[buffer(14)]],
                                     uint w [[thread_position_in_grid]]) {
     Config local = c;
     backward_vjp(local, factors, jac, samples, gains, seeds, normal, nullptr, out, w, columns, effective, active, rows,
@@ -525,5 +542,5 @@ kernel void backward_backward_geometry(constant Config& c [[buffer(0)]],
 #if BACKWARD_CONTACT_FD
               nullptr,
 #endif
-              true, rigid);
+              true, rigid, constraintResponse);
 }

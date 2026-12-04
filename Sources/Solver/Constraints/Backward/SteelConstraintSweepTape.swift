@@ -107,12 +107,12 @@ final class SteelConstraintSweepTape {
         /// Incoming receives the extra derivative through a within-step slip event.
         func encodePullback(
             solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, velocity: MTLBuffer,
-            impulse: MTLBuffer, rhs: MTLBuffer, status: MTLBuffer, incoming: MTLBuffer
+            impulse: MTLBuffer, rhs: MTLBuffer, status: MTLBuffer, incoming: MTLBuffer, seeds: Int = 1
         ) throws {
             guard inputs.count == 14, let pipeline = solver.reverseSweepPipeline else {
                 throw SteelConfigurationError.unsupported("constraint sweep capture is incomplete")
             }
-            let scratchWords = worlds * rows * 2
+            let scratchWords = seeds * worlds * rows * 2
             let scratch: MTLBuffer
             if solver.sweepThreadgroupBytes > 0 {
                 scratch = rhs // The cooperative variant keeps all its scratch in threadgroup memory.
@@ -132,9 +132,9 @@ final class SteelConstraintSweepTape {
             for (i, buffer) in buffers.enumerated() { encoder.setBuffer(buffer, offset: 0, index: i + 1) }
             if solver.sweepThreadgroupBytes > 0 {
                 encoder.setThreadgroupMemoryLength(solver.sweepThreadgroupBytes, index: 0)
-                solver.dispatch(encoder, pipeline, threads: 32 * worlds, threadgroup: 32)
+                solver.dispatch(encoder, pipeline, threads: 32 * worlds * seeds, threadgroup: 32)
             } else {
-                solver.dispatch(encoder, pipeline, threads: worlds)
+                solver.dispatch(encoder, pipeline, threads: worlds * seeds)
             }
         }
 
@@ -142,17 +142,17 @@ final class SteelConstraintSweepTape {
         /// A position refinement uses the original position targets. The derivative of its
         /// additional curvature projection belongs to the kinetic predictor.
         func encodeTargetPullback(
-            solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, rhs: MTLBuffer, rowInputs: MTLBuffer
+            solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, rhs: MTLBuffer, rowInputs: MTLBuffer, seeds: Int = 1
         ) throws {
             guard let targetSlopes, let pipeline = solver.sweepTargetPullback,
-                rhs.length >= worlds * rows * 4, rowInputs.length >= worlds * rows * 16
+                rhs.length >= seeds * worlds * rows * 4, rowInputs.length >= seeds * worlds * rows * 16
             else { throw SteelConfigurationError.unsupported("incomplete constraint target pullback") }
-            var args = SIMD2(UInt32(rows), UInt32(params.velocityPass != 0 ? 1 : 0))
-            encoder.setBytes(&args, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 0)
+            var args = SIMD4(UInt32(rows), UInt32(params.velocityPass != 0 ? 1 : 0), UInt32(worlds * rows), 0)
+            encoder.setBytes(&args, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 0)
             for (i, value) in [inputs[1], targetSlopes, rhs, rowInputs].enumerated() {
                 encoder.setBuffer(value, offset: 0, index: i + 1)
             }
-            solver.dispatch(encoder, pipeline, threads: worlds * rows)
+            solver.dispatch(encoder, pipeline, threads: seeds * worlds * rows)
         }
 
         /// Access only after the recorded command buffer completes.

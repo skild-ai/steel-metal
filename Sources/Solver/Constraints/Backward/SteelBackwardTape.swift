@@ -26,7 +26,7 @@ public enum SteelProbeTerrain {
 package enum SteelBackwardBuffer: UInt32 {
     case factors, probeJacobian, probeSamples, driveGains, freeColumns, effectiveMass, activeDrives
     case rootQuaternions = 9
-    case supportModes, contactBasis, contactGeometry, anchorBirth, anchorResponse, rigidDrift
+    case supportModes, contactBasis, contactGeometry, anchorBirth, anchorResponse, rigidDrift, constraintResponse
 }
 
 /// Reusable tape for a single synchronous serial control interval. Use separate
@@ -38,6 +38,7 @@ public final class SteelBackwardTape {
         var center, halfSize: SIMD4<Float>
         var rigidRotations: UInt32 = 0
         var hasBodyDamping: UInt32 = 0
+        var hasConstraintResponse: UInt32 = 0
     }
     private struct Site {
         var pointRadius: SIMD4<Float>
@@ -55,6 +56,9 @@ public final class SteelBackwardTape {
         let tree, columns, effective, active, acceleration: MTLBuffer
     }
     private var freeMotion: FreeMotion?
+    private var affineConstraints: SteelAffineConstraintResponse?
+    private(set) var executedSweeps: SteelConstraintSweepTape?
+    package var hasConstraintResponse: Bool { affineConstraints != nil }
     private var rigidDrift: (pipeline: MTLComputePipelineState, ids: MTLBuffer, columns: MTLBuffer)?
     package var rigidRotationCount: UInt32 { config.rigidRotations }
     private struct ContactRows {
@@ -201,6 +205,10 @@ public final class SteelBackwardTape {
         try enableFreeMotion()
         try enableContactRows()
         try enableContactGeometry(supportModes: finiteDifference)
+        if SteelAffineConstraintResponse.applies(to: solver) {
+            affineConstraints = try SteelAffineConstraintResponse(solver: solver)
+            config.hasConstraintResponse = 1
+        }
     }
 
     // The Metal tree is stored once, with world-local indices. Body and joint
@@ -465,6 +473,7 @@ public final class SteelBackwardTape {
             throw SteelConfigurationError.unsupported("invalid or nested backward tape recording")
         }
         encoded = 0
+        executedSweeps = affineConstraints.map { _ in SteelConstraintSweepTape() }
         config.duration = Float(substeps) * dt
         config.dt = dt
         solver.recordingTape = self
@@ -512,6 +521,7 @@ public final class SteelBackwardTape {
         }
         for (i, tape) in tapes.enumerated() {
             tape.encoded = 0
+            tape.executedSweeps = tape.affineConstraints.map { _ in SteelConstraintSweepTape() }
             tape.config.dt = dt
             tape.config.duration = dt
             tape.following = i + 1 < tapes.count ? tapes[i + 1] : nil
@@ -631,7 +641,11 @@ public final class SteelBackwardTape {
         }
     }
 
-    func collectLoad(_ enc: MTLComputeCommandEncoder, positionVelocity: MTLBuffer) {
+    func collectLoad(_ enc: MTLComputeCommandEncoder, positionVelocity: MTLBuffer) throws {
+        if let affineConstraints, let executedSweeps {
+            try affineConstraints.capture(solver, encoder: enc, sweeps: executedSweeps)
+            self.executedSweeps = nil
+        }
         // The solver may integrate pose from a distinct pre-impact velocity.
         // Record its normalized quaternion increment after active rows are finalized.
         defer {
@@ -1141,6 +1155,7 @@ public final class SteelBackwardTape {
         case .anchorBirth: blocks?.birth
         case .anchorResponse: blocks?.anchorResponse
         case .rigidDrift: rigidDrift?.columns
+        case .constraintResponse: affineConstraints?.columns
         }
         guard recorded, let buffer else {
             throw SteelConfigurationError.unsupported("expected a recorded tape buffer: \(kind)")
@@ -1172,7 +1187,7 @@ public final class SteelBackwardTape {
             [factors, jacobian, samples, gains, stateSeeds, normalImpulseSeeds, gradients]
                 + (freeMotion.map { [$0.columns, $0.effective, $0.active] } ?? [])
                 + (contactRows.map { [blocks?.basis ?? $0.basis] } ?? [])
-                + (geometry.map { [blocks?.geometry ?? $0.slopes, rigidDrift?.columns ?? gains] } ?? []),
+                + (geometry.map { [blocks?.geometry ?? $0.slopes, rigidDrift?.columns ?? gains, affineConstraints?.columns ?? gains] } ?? []),
             Int(config.worlds))
     }
 }

@@ -291,6 +291,14 @@ public func steelBackwardGetContactRowCapacity(_ handle: OpaquePointer?, _ out: 
     }
 }
 
+@_cdecl("steel_backward_has_constraint_response")
+public func steelBackwardHasConstraintResponse(_ handle: OpaquePointer?, _ out: UnsafeMutablePointer<UInt32>?) -> steel_status {
+    steelCall {
+        guard let out else { throw SteelCError.invalid("missing constraint response flag") }
+        out.pointee = try unbox(handle, BackwardTapeHandle.self).tape.hasConstraintResponse ? 1 : 0
+    }
+}
+
 @_cdecl("steel_backward_rigid_rotation_count")
 public func steelBackwardRigidRotationCount(_ handle: OpaquePointer?, _ out: UnsafeMutablePointer<UInt32>?) -> steel_status {
     steelCall {

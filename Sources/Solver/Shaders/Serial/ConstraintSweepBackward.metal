@@ -137,7 +137,20 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
                                  uint w [[thread_position_in_grid]]) {
     constexpr uint lane = 0;
 #endif
-    if (w >= P.worldCount || status[w] != 0)
+    // All output seeds share the same immutable recording. Each seed owns
+    // its velocity, impulses, scratch and status in the expanded dispatch.
+    uint seed = w / P.worldCount;
+    w %= P.worldCount;
+    uint rowOffset = seed * P.worldCount * MAX_ROWS;
+    velocityBar += seed * P.dofCount;
+    incomingBar += seed * P.dofCount;
+    impulseOutput += rowOffset;
+    rhsOutput += rowOffset;
+#if !STEEL_COOPERATIVE_SWEEP
+    scratch += 2 * rowOffset;
+#endif
+    status += seed * P.worldCount;
+    if (status[w] != 0)
         return;
     int m = counts[w], n = P.dofCount / P.worldCount, base = int(w) * MAX_ROWS, dofs = int(w) * n;
     const int capacity = int(P.worldCount) * MAX_ROWS;
@@ -402,13 +415,82 @@ kernel void steel_reverse_sweeps(constant Params& P [[buffer(0)]],
 #endif
 }
 
-kernel void steel_reverse_row_targets(constant uint2& layout [[buffer(0)]],
+kernel void steel_reverse_row_targets(constant uint4& layout [[buffer(0)]],
                                       device const int* counts [[buffer(1)]],
                                       device const float4* slopes [[buffer(2)]],
                                       device const float* rhs [[buffer(3)]],
                                       device float4* inputBar [[buffer(4)]],
-                                      uint row [[thread_position_in_grid]]) {
-    uint world = row / layout.x;
+                                      uint entry [[thread_position_in_grid]]) {
+    uint row = entry % layout.z, world = row / layout.x;
     if (row % layout.x < uint(counts[world]))
-        inputBar[row] += rhs[row] * slopes[2 * row + layout.y];
+        inputBar[entry] += rhs[entry] * slopes[2 * row + layout.y];
+}
+
+// For an affine bilateral row, the same generated J maps dq to the signed gap
+// and dv to the row speed. Contract the actual sweep VJP into columns shared by
+// native and external GPU consumers. Different seeds never share mutable state.
+struct SweepSeeds {
+    uint worlds, dofs, rows, first;
+};
+
+kernel void steel_sweep_seed_worlds(constant SweepSeeds& p [[buffer(0)]],
+                                    const device int* counts [[buffer(1)]],
+                                    const device int* types [[buffer(2)]],
+                                    device int* status [[buffer(3)]],
+                                    uint index [[thread_position_in_grid]]) {
+    uint world = index % p.worlds;
+    bool affine = counts[world] > 0;
+    for (int k = 0; k < counts[world]; ++k) {
+        int type = types[world * p.rows + k];
+        affine = affine && (steel_closure_row(type) || type == ROW_MIMIC);
+    }
+    status[index] = affine ? 0 : -1;
+}
+
+kernel void steel_sweep_seed_rows(device float* impulses [[buffer(0)]],
+                                  device float4* targets [[buffer(1)]],
+                                  uint i [[thread_position_in_grid]]) {
+    impulses[i] = 0;
+    targets[i] = 0;
+}
+
+kernel void steel_sweep_seed_velocity(constant SweepSeeds& p [[buffer(0)]],
+                                      device float* velocity [[buffer(1)]],
+                                      constant uint& position [[buffer(2)]],
+                                      uint i [[thread_position_in_grid]]) {
+    uint seed = p.first + i / (p.dofs * p.worlds), d = i % p.dofs;
+    if (position)
+        velocity[i] += float(seed == d);
+    else
+        velocity[i] = float(seed == p.dofs + d);
+}
+
+kernel void steel_sweep_response_columns(constant SweepSeeds& p [[buffer(0)]],
+                                         const device int* counts [[buffer(1)]],
+                                         const device int* meta [[buffer(2)]],
+                                         const device float* jacobian [[buffer(3)]],
+                                         const device float4* rowInputs [[buffer(4)]],
+                                         const device float* velocity [[buffer(5)]],
+                                         const device int* status [[buffer(6)]],
+                                         device float4* output [[buffer(7)]],
+                                         uint index [[thread_position_in_grid]]) {
+    uint d = index % p.dofs, replica = index / p.dofs, w = replica % p.worlds;
+    uint seed = p.first + replica / p.worlds;
+    uint dest = (w * 2 * p.dofs + seed) * p.dofs + d;
+    if (status[replica]) {
+        output[dest] = 0;
+        return;
+    }
+    float3 g(0, 0, velocity[index]);
+    for (int i = 0; i < counts[w]; ++i) {
+        uint row = w * p.rows + i;
+        float j = 0;
+        for (uint slot = 0; slot < 2; ++slot) {
+            int coord = int(w * p.dofs + d) - meta[8 * row + 2 * slot];
+            if (coord >= 0 && coord < meta[8 * row + 2 * slot + 1])
+                j += jacobian[row * ROW_STRIDE + slot * BLOCK_DOFS + coord];
+        }
+        g += j * rowInputs[replica * p.rows + i].xyz;
+    }
+    output[dest] = float4(g, 1);
 }

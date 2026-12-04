@@ -312,3 +312,43 @@ def test_two_rigid_drifts_in_a_held_control_interval():
         np.testing.assert_allclose(grad @ direction, fd, atol=.001, rtol=.003)
         np.testing.assert_array_equal(grad[:6], 0)
         np.testing.assert_allclose(mlx_vjp(tape, 0 * v, seed)[4, 0], grad, atol=5e-5, rtol=3e-5)
+
+
+@pytest.mark.parametrize("preset", ["default", "newton"])
+@pytest.mark.parametrize("coupled", [False, True])
+def test_bilateral_force_transfer_through_recorded_iterations(preset, coupled):
+    model = sm.Model(gravity=(0, 0, 0))
+    masses = [1., 1.3, .7] if coupled else [1., 1.]
+    for d, mass in enumerate(masses):
+        model.add_articulation([sm.Link(name=f"rail{d}", joint="prismatic", axis=(1, 0, 0), mass=mass)])
+    model.add_constraint(sm.Closure("fixed", 0, 1))
+    if coupled:
+        model.add_constraint(sm.Mimic(2, 1, scale=-.7))
+    n = len(masses)
+    with serial(model, 1 + 6*n, dt=.01, iterations=8, preset=preset, nesterov=True) as sim:
+        q, v = state(sim)
+        # Nonzero states exercise the recorded restart branch.
+        q[:] = np.linspace(.001, .002, n)
+        v[:] = np.linspace(.08, .12, n)
+        tau = np.zeros_like(v)
+        widths = [.00005, .0005, .05]
+        for family, (array, width) in enumerate(zip((q, v, tau), widths)):
+            for d in range(n):
+                w = 1 + 2 * (family*n + d)
+                array[w, d] += width
+                array[w+1, d] -= width
+        sim.set_state(q, v)
+        tape = record(sim, joint_torque=tau)
+        q1, v1 = state(sim)
+        for output in range(n):
+            e = basis(v, output)
+            for pose, rate, expected in [(e, 0*e, q1), (0*e, e, v1)]:
+                grad = tape.backward(pose, rate)
+                native = np.stack(list(grad.values()))
+                np.testing.assert_allclose(mlx_vjp(tape, pose, rate), native, rtol=2e-5, atol=2e-5)
+                for family, field in enumerate(("q_tangent", "qd", "joint_torque")):
+                    start = 1 + 2*family*n
+                    fd = (expected[start:start+2*n:2, output] - expected[start+1:start+2*n:2, output]) / (2*widths[family])
+                    np.testing.assert_allclose(grad[field][0], fd, rtol=.005, atol=3e-4)
+                    if output == 1 and field == "joint_torque" and expected is v1:
+                        assert abs(fd[0]) > .001
