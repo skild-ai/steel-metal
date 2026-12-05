@@ -342,7 +342,26 @@ enum ConvexGPUUploadBuilder {
                 throw invalid("invalid plane or vertex index for convex face \(i)")
             }
             let unit = n / length
-            faces.append(.init(normal: unit, distance: plane.w / length - simd_dot(unit, center), vertices: loop))
+            // Rebase in the vertices' new frame. Subtracting two rounded world-space offsets
+            // can move the plane away from its own face, especially for off-origin assets.
+            let origin = SIMD3<Double>(center), normal = SIMD3<Double>(unit)
+            var localSum = SIMD3<Double>.zero
+            var low = Double.infinity, high = -Double.infinity
+            for index in loop {
+                let local = SIMD3<Double>(vertices[Int(index)]) - origin
+                localSum += local
+                let projection = simd_dot(normal, local)
+                low = min(low, projection)
+                high = max(high, projection)
+            }
+            let offset = Double(plane.w) / Double(length)
+            let authored = offset - simd_dot(normal, origin)
+            let precision = Double(Float.ulpOfOne) * (abs(offset) + simd_dot(abs(normal), abs(origin)) + max(abs(low), abs(high)))
+            // Use a point on the indexed face when the authored plane intersects it to Float
+            // precision. A deliberately offset plane retains its supplied distance.
+            let distance = authored >= low - precision && authored <= high + precision
+                ? simd_dot(normal, localSum / Double(loop.count)) : authored
+            faces.append(.init(normal: unit, distance: Float(distance), vertices: loop))
             let f = UInt32(i)
             for j in loop.indices {
                 let key = ConvexEdgeKey(loop[j], loop[(j + 1) % loop.count])
