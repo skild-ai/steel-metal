@@ -561,6 +561,36 @@ def test_loaded_narrow_support_adjoint_scales_with_loss():
                 np.testing.assert_allclose(scaled[key] / scale, reference[key], rtol=5e-4, atol=4e-5)
 
 
+@pytest.mark.parametrize("pairs", [1, 32, 72])
+def test_drive_pullback_through_both_sides_of_contact(pairs):
+    model = sm.Model(gravity=(0, 0, 0))
+    for pair in range(pairs):
+        for side, mass in enumerate((1.4, .8)):
+            origin = (.6 * (pair % 10) + .199 * side, .6 * (pair // 10), 0)
+            model.add_articulation([sm.Link(joint="prismatic", axis=(1, 0, 0), parent_anchor=sm.Pose(origin),
+                                            mass=mass, shape=sm.Sphere(.1), friction=0, joint_friction=.0001,
+                                            stiffness=50, damping=3, effort_limit=10)])
+    with serial(model, 5, dt=.01, contacts="pipeline", max_contact_pairs_per_world=pairs + 4,
+                max_rows_per_world=8 * pairs + 8) as sim:
+        q, v = state(sim)
+        v[:] = np.tile([.13, .05], pairs)
+        sim.set_state(q, v)
+        width = .001
+        target = np.zeros_like(v)
+        target[1, ::2], target[2, ::2] = width, -width
+        target[3, 1::2], target[4, 1::2] = width, -width
+        tape = record(sim, target_pos=target)
+        assert tape._endpoint and len(sim.contact_forces) == 5 * pairs
+        fd = signed(state(sim)[1], width)
+        for side in range(2):
+            seed = np.zeros_like(v)
+            seed[:, side::2] = 1
+            impact = tape.backward(0 * v, seed)["target_pos"][0].reshape(pairs, 2)
+            # Both motors affect either slider through their shared contact.
+            assert np.all(impact[:, 1 - side] > .01)
+            np.testing.assert_allclose(impact, fd[:, side::2].T, rtol=.004, atol=2e-5)
+
+
 @pytest.mark.parametrize("closures", [16, 17, 120])
 def test_redundant_closures_across_factor_capacities(closures):
     masses = (1., 1.3)
