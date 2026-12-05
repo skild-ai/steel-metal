@@ -843,7 +843,7 @@ def test_warm_contact_sequence_transfers_load_to_an_articulated_joint(
         import ctypes
         import mlx.core as mx
         from steel_metal import _native
-        from steel_metal.backward_mlx import MLXRecording
+        from steel_metal.backward_mlx import EndpointReverseCursor, MLXRecording
 
         buffer = ctypes.c_void_p()
         with pytest.raises(sm.UnsupportedModelError, match="freeColumns"):
@@ -867,6 +867,28 @@ def test_warm_contact_sequence_transfers_load_to_an_articulated_joint(
         # The recorded map is linear in its seed, also inside an MLX gradient graph.
         gradient = mx.grad(lambda v: mx.sum(pull(v)[4]))(mx.array(seed))
         np.testing.assert_allclose(mx.sum(gradient * mx.array(seed)), expected[4].sum(), atol=2e-5)
+
+        # The intermediate pose has a loss of its own. History from the final
+        # velocity loss must still reach the first control across this pause.
+        last_seed = mx.zeros_like(vseed)
+        terminal = MLXRecording.apply_sequence([recording], last_seed, vseed)
+        middle = MLXRecording.apply_sequence([MLXRecording(tape.substeps[0])], vseed, last_seed)
+        cursor = EndpointReverseCursor([tape])
+        with pytest.raises(sm.UnsupportedModelError, match="next unchanged reverse interval"):
+            cursor.apply(0, 1, vseed, vseed)
+        last = cursor.apply(1, 1, last_seed, vseed)
+        first = cursor.apply(0, 1, last[0, 0] + vseed, last[0, 1])
+        np.testing.assert_allclose(last, terminal[1:], atol=2e-5, rtol=1e-4)
+        np.testing.assert_allclose(first, terminal[:1] + middle, atol=2e-5, rtol=1e-4)
+        with pytest.raises(sm.UnsupportedModelError, match="next unchanged reverse interval"):
+            cursor.apply(0, 1, vseed, vseed)
+        cursor.close()
+
+        stale = EndpointReverseCursor([tape])
+        tape.step(2, joint_torque=torque)
+        with pytest.raises(sm.UnsupportedModelError, match="next unchanged reverse interval"):
+            stale.apply(1, 1, vseed, vseed)
+        stale.close()
 
 
 

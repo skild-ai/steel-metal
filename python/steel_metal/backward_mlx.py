@@ -6,6 +6,7 @@
 import ctypes
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 
 import mlx.core as mx
 
@@ -110,6 +111,66 @@ def kernel(n, support_fd, parallel_columns=False, rigid=False, constrained=False
         #endif
         """,
     )
+
+
+def _endpoint_seeds(worlds, dofs, pose_seed, velocity_seed):
+    seeds = mx.stack([pose_seed, velocity_seed], stream=mx.gpu)
+    if seeds.shape != (2, worlds, dofs) or seeds.dtype != mx.float32:
+        raise ValueError("expected float32 tangent seeds shaped (worlds, DOFs)")
+    return seeds
+
+def _metal_endpoint_vjp(seeds, count, apply, *interval):
+    _, worlds, dofs = seeds.shape
+    seeds = mx.contiguous(seeds, stream=mx.gpu)
+    mx.eval(seeds)
+    pointer, offset, _, _ = _dlpack.metal_span(seeds)
+    out = ctypes.c_void_p()
+    _native.check(apply(*interval, pointer, offset, worlds * dofs, ctypes.byref(out)))
+    return mx.from_dlpack(_RecordedBuffer.owned(out, (count, 5, worlds, dofs)), copy=False)
+
+
+class EndpointReverseCursor:
+    """Reverse recorded endpoint tapes once, in order from the last physics substep.
+
+    Each apply consumes the interval [start, start + count). Add the local loss
+    and policy feedback to its incoming state gradient. The cursor carries the
+    separate impulse and friction-anchor gradients between calls. Create a new
+    cursor for each traversal and close it after the final pullback.
+    """
+
+    def __init__(self, tapes):
+        self._lock = Lock()
+        self._handle = ctypes.c_void_p()
+        steps = [step for tape in tapes for step in tape.substeps]
+        if not steps or any(t._sim is not steps[0]._sim or not t._interval or not t._handle for t in steps):
+            raise ValueError("expected completed tapes from one simulator")
+        if not all(t._endpoint for t in steps):
+            raise UnsupportedModelError("expected serial endpoint recordings without probes")
+        if not hasattr(_native.lib, "steel_backward_cursor_create"):
+            raise UnsupportedModelError("endpoint cursors require an updated SteelC library")
+        self._worlds, self._dofs = steps[0]._sim.worlds, steps[0]._sim.dofs_per_world
+        self._count = len(steps)
+        handles = (ctypes.c_void_p * len(steps))(*(t._handle for t in steps))
+        _native.check(_native.lib.steel_backward_cursor_create(handles, len(steps), ctypes.byref(self._handle)))
+
+    def apply(self, start, count, pose_seed, velocity_seed):
+        """Return per-substep (pose, velocity, position target, velocity target, torque) gradients."""
+        seeds = _endpoint_seeds(self._worlds, self._dofs, pose_seed, velocity_seed)
+        with self._lock:
+            if not self._handle or start < 0 or count <= 0 or start + count > self._count:
+                raise ValueError("expected an open cursor and a nonempty interval within the recording")
+            return _metal_endpoint_vjp(
+                seeds, count, _native.lib.steel_backward_cursor_apply_metal, self._handle, start, count,
+            )
+
+    def close(self):
+        with self._lock:
+            if self._handle:
+                _native.lib.steel_backward_cursor_destroy(self._handle)
+                self._handle = None
+
+    def __del__(self):
+        self.close()
 
 
 class MLXRecording:
@@ -219,24 +280,12 @@ class MLXRecording:
             raise ValueError("expected scene contact recordings from one simulation")
         return records
 
-    def _endpoint_seeds(self, pose_seed, velocity_seed):
-        seeds = mx.stack([pose_seed, velocity_seed], stream=mx.gpu)
-        if seeds.shape != (2, self.w, self.n) or seeds.dtype != mx.float32:
-            raise ValueError("expected float32 tangent seeds shaped (worlds, DOFs)")
-        return seeds
-
     @staticmethod
     def _apply_endpoint_seeds(records, seeds):
-        first = records[0]
-        seeds = mx.contiguous(seeds, stream=mx.gpu)
-        mx.eval(seeds)
-        pointer, offset, _, _ = _dlpack.metal_span(seeds)
-        out = ctypes.c_void_p()
         handles = (ctypes.c_void_p * len(records))(*(r._tape._handle for r in records))
-        _native.check(_native.lib.steel_backward_apply_endpoint_sequence_metal(
-            handles, len(records), pointer, offset, first.w * first.n, ctypes.byref(out)))
-        shape = (len(records), 5, first.w, first.n)
-        return mx.from_dlpack(_RecordedBuffer.owned(out, shape), copy=False)
+        return _metal_endpoint_vjp(
+            seeds, len(records), _native.lib.steel_backward_apply_endpoint_sequence_metal, handles, len(records),
+        )
 
     def apply(self, pose_seed, velocity_seed):
         """Apply one endpoint seed immediately, with controls summed over this interval."""
@@ -253,7 +302,7 @@ class MLXRecording:
             _native.lib, "steel_backward_apply_endpoint_sequence_metal"
         ):
             raise UnsupportedModelError("direct MLX adjoints require serial endpoint recordings without probes")
-        seeds = records[0]._endpoint_seeds(pose_seed, velocity_seed)
+        seeds = _endpoint_seeds(records[0].w, records[0].n, pose_seed, velocity_seed)
         return MLXRecording._apply_endpoint_seeds(records, seeds)
 
     @staticmethod
@@ -302,7 +351,7 @@ class MLXRecording:
                 raise ValueError("expected an empty normal probe seed")
             if impulse_seed is not None and impulse_seed.shape != (first.w, 0, 3):
                 raise ValueError("expected an empty impulse probe seed")
-            seeds = first._endpoint_seeds(pose_seed, velocity_seed)
+            seeds = _endpoint_seeds(first.w, first.n, pose_seed, velocity_seed)
             columns = MLXRecording._sequence_columns(records)
             by_world = seeds.transpose(1, 0, 2).reshape(first.w, 2 * first.n)
             gradients = mx.einsum("wi,itcwj->tcwj", by_world, columns)

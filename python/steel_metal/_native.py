@@ -374,6 +374,9 @@ def _load() -> ctypes.CDLL:
         fn = getattr(lib, name)
         fn.argtypes = argtypes
         fn.restype = restype
+    if hasattr(lib, "steel_backward_cursor_destroy"):
+        lib.steel_backward_cursor_destroy.argtypes = [vp]
+        lib.steel_backward_cursor_destroy.restype = None
     if hasattr(lib, "steel_backward_release_buffer"):
         lib.steel_backward_release_buffer.argtypes = [vp]
         lib.steel_backward_release_buffer.restype = None
@@ -445,6 +448,8 @@ def _load() -> ctypes.CDLL:
             ctypes.c_int32,
             P(ctypes.c_double),
         ],
+        "steel_backward_cursor_create": [P(vp), ctypes.c_uint32, P(vp)],
+        "steel_backward_cursor_apply_metal": [vp, ctypes.c_uint32, ctypes.c_uint32, vp, ctypes.c_uint64, ctypes.c_uint64, P(vp)],
         "steel_backward_apply_endpoint_sequence_metal": [P(vp), ctypes.c_uint32, vp, ctypes.c_uint64, ctypes.c_uint64, P(vp)],
         "steel_backward_apply_endpoint_sequence": [P(vp), ctypes.c_uint32, P(ctypes.c_float), ctypes.c_uint64,
                                                    P(ctypes.c_float), P(ctypes.c_double)],

@@ -675,6 +675,13 @@ steel_status steel_backward_apply_endpoint_sequence_with_residuals(steel_backwar
 /* Same VJP with caller-synchronized Metal seeds; release the result with steel_backward_release_buffer. */
 steel_status steel_backward_apply_endpoint_sequence_metal(steel_backward_tape* const* tapes, uint32_t count,
     void* seeds, uint64_t byte_offset, uint64_t total_dofs, void** result);
+/* A cursor consumes unchanged intervals in reverse order, retaining contact impulse and anchor history.
+ * Inputs contain the full incoming state cotangent at the interval end. Same output layout as above. */
+typedef struct steel_backward_cursor steel_backward_cursor;
+steel_status steel_backward_cursor_create(steel_backward_tape* const* tapes, uint32_t count, steel_backward_cursor** cursor);
+steel_status steel_backward_cursor_apply_metal(steel_backward_cursor* cursor, uint32_t start, uint32_t count,
+    void* seeds, uint64_t byte_offset, uint64_t total_dofs, void** result);
+void steel_backward_cursor_destroy(steel_backward_cursor* cursor);
 /* World-major arrays within each plane. state_seeds: 2*dofs (pose tangent, velocity);
  * normal_seeds: sites or NULL; output: 5*dofs (pose tangent, velocity, pos/vel target, torque). */
 steel_status steel_backward_apply(steel_backward_tape* tape,

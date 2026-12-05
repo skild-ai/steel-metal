@@ -1293,69 +1293,100 @@ public final class SteelBackwardTape {
         _ tapes: [SteelBackwardTape], seeds: MTLBuffer, results: [MTLBuffer],
         residuals: UnsafeMutableBufferPointer<Float>? = nil
     ) throws -> [Double] {
-        guard let first = tapes.first, tapes.count == results.count,
-            tapes.allSatisfy({ $0.recorded && !$0.requiresContactBlocks && $0.resident === first.resident }),
-            zip(tapes, tapes.dropFirst()).allSatisfy({ $1.endpointGeneration == $0.endpointGeneration + 1 })
-        else { throw SteelConfigurationError.unsupported("expected consecutive endpoint tapes from one simulator") }
-        let solver = first.solver
-        var stored: SteelConstraintSolutionTape.StoredContactState?
-        let diagnosticBytes = solver.model.worldCount * MemoryLayout<SIMD4<Float>>.stride
-        let diagnostics = try residuals.map { out -> MTLBuffer in
-            guard out.count == tapes.count * solver.model.worldCount * 4 else {
-                throw SteelConfigurationError.unsupported("expected four solve residuals per substep and world")
-            }
-            guard let b = solver.device.makeBuffer(length: diagnosticBytes, options: .storageModeShared) else {
-                throw SteelMetalRunError.scratchAllocationFailed(name: "solve residuals", bytes: diagnosticBytes)
-            }
-            return b
+        let cursor = try ReverseCursor(tapes)
+        return try cursor.pull(start: 0, seeds: seeds, results: results, residuals: residuals)
+    }
+
+    /// A reverse traversal may pause at a policy decision to add its reward and
+    /// feedback cotangent. Keep contact impulses and anchor sensitivities
+    /// alive across the pause just as in an uninterrupted endpoint pullback.
+    package final class ReverseCursor {
+        private let tapes: [SteelBackwardTape]
+        private let generation: UInt64
+        private var end: Int
+        private var stored: SteelConstraintSolutionTape.StoredContactState?
+
+        package init(_ tapes: [SteelBackwardTape]) throws {
+            guard let first = tapes.first,
+                tapes.allSatisfy({ $0.recorded && !$0.requiresContactBlocks && $0.resident === first.resident }),
+                zip(tapes, tapes.dropFirst()).allSatisfy({ $1.endpointGeneration == $0.endpointGeneration + 1 })
+            else { throw SteelConfigurationError.unsupported("expected consecutive endpoint tapes from one simulator") }
+            self.tapes = tapes
+            generation = first.endpointGeneration
+            end = tapes.count
         }
-        var elapsed = [Double](repeating: 0, count: tapes.count)
-        var pending: [(Int, MTLCommandBuffer, SteelExecutedStepResponse)] = []
-        // Residual readback reuses one shared buffer. Otherwise the next step
-        // depends only on GPU writes ordered by this solver's command queue.
-        let depth = diagnostics == nil ? 2 : 1
-        func completeOldest() throws {
-            let (i, command, response) = pending.removeFirst()
-            command.waitUntilCompleted()
-            guard command.status == .completed else {
-                throw SteelMetalRunError.executionFailed(
-                    status: Int(command.status.rawValue),
-                    message: command.error?.localizedDescription ?? "endpoint sequence pullback failed")
-            }
-            try response.validate()
-            if let out = residuals?.baseAddress, let diagnostics {
-                memcpy(out.advanced(by: i * solver.model.worldCount * 4), diagnostics.contents(), diagnosticBytes)
-            }
-            elapsed[i] = command.gpuEndTime - command.gpuStartTime
-        }
-        defer { for (_, command, _) in pending { command.waitUntilCompleted() } }
-        for i in tapes.indices.reversed() {
-            if pending.count == depth { try completeOldest() }
-            let t = tapes[i]
-            guard let response = t.executedResponse, let solution = t.constraintSolution,
-                let command = solver.queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder()
-            else { throw SteelMetalRunError.commandEncoderUnavailable }
-            do {
-                if let diagnostics { memset(diagnostics.contents(), 0, diagnosticBytes) }
-                let initial = try response.encode(
-                    solver, solution, encoder: encoder,
-                    inputs: i + 1 == tapes.count ? seeds : results[i + 1], output: results[i], command: command,
-                    stored: stored, diagnostics: diagnostics)
-                if i > 0, let old = tapes[i - 1].constraintSolution {
-                    stored = try solution.transferContactHistory(
-                        solver, to: old, encoder: encoder, incoming: initial.impulses, targets: initial.targets,
-                        future: stored?.anchors)
+
+        package func pull(
+            start: Int, seeds: MTLBuffer, results: [MTLBuffer], residuals: UnsafeMutableBufferPointer<Float>? = nil
+        ) throws -> [Double] {
+            guard start >= 0, start < end, results.count == end - start,
+                (max(0, start - 1)..<end).allSatisfy({ i in
+                    tapes[i].recorded && tapes[i].endpointGeneration == generation + UInt64(i)
+                })
+            else { throw SteelConfigurationError.unsupported("expected the next unchanged reverse interval") }
+            let solver = tapes[start].solver
+            let diagnosticBytes = solver.model.worldCount * MemoryLayout<SIMD4<Float>>.stride
+            let diagnostics = try residuals.map { out -> MTLBuffer in
+                guard out.count == results.count * solver.model.worldCount * 4 else {
+                    throw SteelConfigurationError.unsupported("expected four solve residuals per substep and world")
                 }
-            } catch {
-                encoder.endEncoding()
-                throw error
+                guard let b = solver.device.makeBuffer(length: diagnosticBytes, options: .storageModeShared) else {
+                    throw SteelMetalRunError.scratchAllocationFailed(name: "solve residuals", bytes: diagnosticBytes)
+                }
+                return b
             }
-            encoder.endEncoding()
-            command.commit()
-            pending.append((i, command, response))
+            var elapsed = [Double](repeating: 0, count: results.count)
+            var pending: [(Int, MTLCommandBuffer, SteelExecutedStepResponse)] = []
+            // Residual readback reuses one shared buffer. Otherwise the next step
+            // depends only on GPU writes ordered by this solver's command queue.
+            let depth = diagnostics == nil ? 2 : 1
+            func completeOldest() throws {
+                let (i, command, response) = pending.removeFirst()
+                command.waitUntilCompleted()
+                guard command.status == .completed else {
+                    throw SteelMetalRunError.executionFailed(
+                        status: Int(command.status.rawValue),
+                        message: command.error?.localizedDescription ?? "endpoint sequence pullback failed")
+                }
+                try response.validate()
+                if let out = residuals?.baseAddress, let diagnostics {
+                    memcpy(out.advanced(by: i * solver.model.worldCount * 4), diagnostics.contents(), diagnosticBytes)
+                }
+                elapsed[i] = command.gpuEndTime - command.gpuStartTime
+            }
+            defer { for (_, command, _) in pending { command.waitUntilCompleted() } }
+            let upper = end
+            end = -1 // A failed GPU solve may already have transferred some history.
+            for i in (start..<upper).reversed() {
+                let local = i - start
+                if pending.count == depth { try completeOldest() }
+                let t = tapes[i]
+                guard let response = t.executedResponse, let solution = t.constraintSolution,
+                    let command = solver.queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder()
+                else { throw SteelMetalRunError.commandEncoderUnavailable }
+                do {
+                    if let diagnostics { memset(diagnostics.contents(), 0, diagnosticBytes) }
+                    let initial = try response.encode(
+                        solver, solution, encoder: encoder,
+                        inputs: i + 1 == upper ? seeds : results[local + 1], output: results[local], command: command,
+                        stored: stored, diagnostics: diagnostics)
+                    if i > 0, let old = tapes[i - 1].constraintSolution {
+                        stored = try solution.transferContactHistory(
+                            solver, to: old, encoder: encoder, incoming: initial.impulses, targets: initial.targets,
+                            future: stored?.anchors)
+                    }
+                } catch {
+                    encoder.endEncoding()
+                    throw error
+                }
+                encoder.endEncoding()
+                command.commit()
+                pending.append((local, command, response))
+            }
+            while !pending.isEmpty { try completeOldest() }
+            end = start
+            return elapsed
         }
-        while !pending.isEmpty { try completeOldest() }
-        return elapsed
     }
 
     /// World-major float32 within each plane. Seeds are (tangent pose, velocity)
