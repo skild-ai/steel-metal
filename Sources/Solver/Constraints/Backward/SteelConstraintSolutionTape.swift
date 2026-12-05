@@ -13,7 +13,7 @@ final class SteelConstraintSolutionTape {
     private(set) var warmTransfer: MTLBuffer?
     func recordWarmTransfer(_ solver: SteelMetalSolver) throws -> MTLBuffer {
         let bytes = solver.model.worldCount * solver.maxRows * 96
-        guard let buffer = solver.device.makeBuffer(length: bytes, options: .storageModePrivate)
+        guard let buffer = Self.privateBuffer(solver, bytes: bytes)
         else { throw SteelMetalRunError.scratchAllocationFailed(name: "warm impulse transfer", bytes: bytes) }
         warmTransfer = buffer
         return buffer
@@ -23,7 +23,7 @@ final class SteelConstraintSolutionTape {
         let slots = max(pairs, 1) * SteelMetalSolver.slotsPerPair
         let bytes = slots * 26 * 16
         guard bytes <= solver.device.maxBufferLength,
-            let buffer = solver.device.makeBuffer(length: bytes, options: .storageModePrivate)
+            let buffer = Self.privateBuffer(solver, bytes: bytes)
         else { throw SteelMetalRunError.scratchAllocationFailed(name: "matched friction anchors", bytes: bytes) }
         guard let lib = solver.constraintPullbackLibrary else { throw SteelMetalRunError.commandBufferUnavailable }
         let clear = try SteelShaderResources.backwardPipeline("steel_clear_anchor_matches", in: lib)
@@ -32,10 +32,40 @@ final class SteelConstraintSolutionTape {
         anchorInputs = buffer
         return buffer
     }
+    // Metal keeps a suballocation alive while any recorded command still holds
+    // its buffer. An overlapping external pullback may spill to a standalone
+    // allocation but can never overwrite its inputs.
+    private let recordHeap: MTLHeap?
+    private var privateBytes = 0
+
+    func nextRecording(on device: MTLDevice) -> SteelConstraintSolutionTape {
+        if let recordHeap, recordHeap.size >= privateBytes {
+            return SteelConstraintSolutionTape(recordingEndpoint: true, heap: recordHeap)
+        }
+        let desc = MTLHeapDescriptor()
+        desc.storageMode = .private
+        desc.hazardTrackingMode = .tracked
+        desc.size = privateBytes
+        return SteelConstraintSolutionTape(recordingEndpoint: true, heap: privateBytes > 0 ? device.makeHeap(descriptor: desc) : nil)
+    }
+
+    static func privateBuffer(_ solver: SteelMetalSolver, bytes: Int) -> MTLBuffer? {
+        if let tape = solver.recordingTape?.constraintSolution, tape.recordsEndpoint {
+            let opts: MTLResourceOptions = [.storageModePrivate, .hazardTrackingModeTracked]
+            let sa = solver.device.heapBufferSizeAndAlign(length: bytes, options: opts)
+            tape.privateBytes += (sa.size + sa.align - 1) / sa.align * sa.align
+            if let b = tape.recordHeap?.makeBuffer(length: bytes, options: opts) { return b }
+        }
+        return solver.device.makeBuffer(length: bytes, options: .storageModePrivate)
+    }
+
     let recordsEndpoint: Bool
     private var eulerCoordinates, eulerSpeed: MTLBuffer?
 
-    init(recordingEndpoint: Bool = false) { recordsEndpoint = recordingEndpoint }
+    init(recordingEndpoint: Bool = false, heap: MTLHeap? = nil) {
+        recordsEndpoint = recordingEndpoint
+        recordHeap = heap
+    }
 
     func captureIntegration(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, velocity: MTLBuffer) throws {
         if solver.options.integrator == .semiImplicitEuler && solver.model.jointType.contains(where: {
@@ -70,7 +100,7 @@ final class SteelConstraintSolutionTape {
                 jacobian = try snapshot(solver.bRowJ)
                 physicalJacobian = jacobian
                 guard let lib = solver.constraintPullbackLibrary,
-                    let y = solver.device.makeBuffer(length: solver.bRowY.length, options: .storageModePrivate)
+                    let y = SteelConstraintSolutionTape.privateBuffer(solver, bytes: solver.bRowY.length)
                 else { throw SteelMetalRunError.commandBufferUnavailable }
                 response = y
                 var p = params, accumulate: UInt32 = 0
@@ -104,7 +134,9 @@ final class SteelConstraintSolutionTape {
         solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder
     ) throws -> MTLBuffer {
         let bytes = length ?? source.length
-        guard let out = solver.device.makeBuffer(length: bytes, options: options) else {
+        let allocation = options == .storageModePrivate
+            ? privateBuffer(solver, bytes: bytes) : solver.device.makeBuffer(length: bytes, options: options)
+        guard let out = allocation else {
             throw SteelConfigurationError.unsupported("constraint solution input exceeds Metal buffer capacity")
         }
         encoder.setBuffer(source, offset: 0, index: 0)

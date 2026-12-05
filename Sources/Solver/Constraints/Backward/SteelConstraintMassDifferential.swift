@@ -43,7 +43,7 @@ struct SteelConstraintMassDifferential {
         let m = solver.model, count = m.worldCount * solver.maxRows
         let bytes = 6 * 16 * count
         guard let lib = solver.constraintPullbackLibrary,
-            let values = solver.device.makeBuffer(length: bytes, options: .storageModePrivate)
+            let values = SteelConstraintSolutionTape.privateBuffer(solver, bytes: bytes)
         else { throw SteelMetalRunError.scratchAllocationFailed(name: "recorded contact rows", bytes: bytes) }
         if solver.contactDifferentialShapes == nil {
             // Center and dimensions use the owner frame for moving leaves and world space for static leaves.
@@ -85,14 +85,14 @@ struct SteelConstraintMassDifferential {
         let producer = solver.differentiableCollisionProducer
         var capturePortals: UInt32 = producer?.hasPortalHulls == true ? 1 : 0
         let requests =
-            capturePortals == 0 ? nil : solver.device.makeBuffer(length: count * 8, options: .storageModePrivate)
+            capturePortals == 0 ? nil : SteelConstraintSolutionTape.privateBuffer(solver, bytes: count * 8)
         if capturePortals != 0 && requests == nil {
             throw SteelMetalRunError.scratchAllocationFailed(name: "convex contact requests", bytes: count * 8)
         }
         encoder.setBytes(&capturePortals, length: 4, index: 17)
         encoder.setBuffer(requests ?? values, offset: 0, index: 18)
         encoder.setBuffer(solver.bExternalSourcePair, offset: 0, index: 19)
-        let anchorRows = anchors != nil ? solver.device.makeBuffer(length: count * 4, options: .storageModePrivate) : nil
+        let anchorRows = anchors != nil ? SteelConstraintSolutionTape.privateBuffer(solver, bytes: count * 4) : nil
         if anchors != nil && anchorRows == nil {
             throw SteelMetalRunError.scratchAllocationFailed(name: "anchor row indices", bytes: count * 4)
         }

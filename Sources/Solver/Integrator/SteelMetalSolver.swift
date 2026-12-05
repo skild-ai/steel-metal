@@ -3218,7 +3218,7 @@ public final class SteelMetalSolver {
             // retained native recording owns its slopes for later pullbacks.
             let reusable = constraintSolutionTape === recordingTape?.constraintSolution ? affineScratch?.slopes : nil
             guard count <= device.maxBufferLength / stride, count <= Int(UInt32.max) / 2,
-                let slopes = reusable ?? device.makeBuffer(length: count * stride, options: .storageModePrivate)
+                let slopes = reusable ?? SteelConstraintSolutionTape.privateBuffer(self, bytes: count * stride)
             else { throw SteelConfigurationError.unsupported("constraint target tape exceeds Metal buffer capacity") }
             targetSlopes = slopes
             enc.setBuffer(slopes, offset: 0, index: 24)

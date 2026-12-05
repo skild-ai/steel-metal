@@ -40,7 +40,7 @@ final class SteelKickDifferential {
     ) throws -> MTLBuffer {
         let m = solver.model, n = m.dofCount
         guard n <= solver.device.maxBufferLength / 8 / width,
-            let columns = solver.device.makeBuffer(length: 8 * n * width, options: .storageModePrivate)
+            let columns = SteelConstraintSolutionTape.privateBuffer(solver, bytes: 8 * n * width)
         else {
             throw SteelConfigurationError.unsupported("kick differential exceeds device capacity")
         }

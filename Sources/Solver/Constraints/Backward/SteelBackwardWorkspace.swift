@@ -4,21 +4,20 @@
 import Foundation
 import Metal
 
-/// Reuse one completed reverse pass's storage across tapes on the same solver.
+/// The reverse cursor pipelines two commands. Retain scratch for both.
 /// Concurrent commands acquire independent storage, even on different queues.
 final class SteelBackwardWorkspacePool: @unchecked Sendable {
     private let lock = NSLock()
-    private var available: [Int: [MTLBuffer]] = [:]
+    private var available: [[Int: [MTLBuffer]]] = []
 
     func acquire(until command: MTLCommandBuffer) -> SteelBackwardWorkspace {
         lock.lock()
-        let workspace = SteelBackwardWorkspace(available: available)
-        available.removeAll()
+        let workspace = SteelBackwardWorkspace(available: available.popLast() ?? [:])
         lock.unlock()
         command.addCompletedHandler { [weak self] _ in
             guard let self else { return }
             self.lock.lock()
-            self.available = workspace.used
+            if self.available.count < 2 { self.available.append(workspace.used) }
             self.lock.unlock()
         }
         return workspace

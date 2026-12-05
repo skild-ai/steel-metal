@@ -512,7 +512,7 @@ public final class SteelBackwardTape {
         executedResponse?.reset()
         constraintSolution =
             executedResponse != nil
-            ? SteelConstraintSolutionTape(recordingEndpoint: true)
+            ? constraintSolution?.nextRecording(on: solver.device) ?? SteelConstraintSolutionTape(recordingEndpoint: true)
             : affineConstraints.map { _ in SteelConstraintSolutionTape() }
     }
 

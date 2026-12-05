@@ -20,7 +20,7 @@ final class SteelActuationDifferential {
         factors = rows.mass
         let n = solver.model.dofCount
         guard let library = solver.constraintPullbackLibrary, n <= solver.device.maxBufferLength / 16,
-            let storage = solver.device.makeBuffer(length: 16 * n, options: .storageModePrivate)
+            let storage = SteelConstraintSolutionTape.privateBuffer(solver, bytes: 16 * n)
         else {
             throw SteelMetalRunError.scratchAllocationFailed(name: "actuator slopes", bytes: 16 * n)
         }
