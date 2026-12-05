@@ -113,7 +113,7 @@ public final class SteelMetalSolver {
     private var physicalReverse: MTLComputePipelineState?
     private var physicalReverseLibrary: MTLLibrary?
     private var residualPullback: MTLComputePipelineState?
-    private var linearizedResponse, linearizedVelocityRhs: MTLComputePipelineState?
+    private var captureTargetSlopes, linearizedVelocityRhs: MTLComputePipelineState?
     weak var differentiableCollisionProducer: RigidContactGPUProducer?
     private(set) var constraintPullbackLibrary: MTLLibrary?
     private(set) var constraintTargetPullback: MTLComputePipelineState?
@@ -1562,7 +1562,7 @@ public final class SteelMetalSolver {
         if constraintPullbackLibrary == nil, let compile = makeConstraintPullbackLibrary {
             let library = try compile(false)
             constraintPullback = try SteelShaderResources.backwardPipeline("steel_pull_constraint_solution", in: library)
-            linearizedResponse = try SteelShaderResources.backwardPipeline("steel_response", in: library)
+            captureTargetSlopes = try SteelShaderResources.backwardPipeline("steel_capture_target_slopes", in: library)
             linearizedVelocityRhs = try SteelShaderResources.backwardPipeline("steel_velocity_rhs", in: library)
             constraintTargetPullback = try SteelShaderResources.backwardPipeline("steel_reverse_row_targets", in: library)
             constraintPullbackLibrary = library
@@ -3211,6 +3211,7 @@ public final class SteelMetalSolver {
         if let scratch = bModel["largeResponseScratch"] { enc.setBuffer(scratch, offset: 0, index: 23) }
         let targetSlopes: MTLBuffer?
         if let constraintSolutionTape {
+            guard let captureTargetSlopes else { throw SteelMetalRunError.commandBufferUnavailable }
             let count = model.worldCount * maxRows
             let stride = MemoryLayout<SIMD4<Float>>.stride * 2
             // Affine constraint solutions are consumed on this queue before the next step. A
@@ -3221,10 +3222,13 @@ public final class SteelMetalSolver {
             else { throw SteelConfigurationError.unsupported("constraint target tape exceeds Metal buffer capacity") }
             targetSlopes = slopes
             enc.setBuffer(slopes, offset: 0, index: 24)
+            // Read the original row metadata before the response packs factor rows.
+            // Recording uses the ordinary response pipeline for the realized constraints.
+            dispatch(enc, captureTargetSlopes, threads: model.worldCount * maxRows)
         } else {
             targetSlopes = nil
         }
-        dispatch(enc, targetSlopes == nil ? response : linearizedResponse!, threads: model.worldCount * maxRows)
+        dispatch(enc, response, threads: model.worldCount * maxRows)
         if !model.closureBodyA.isEmpty {
             enc.setComputePipelineState(prepareClosures)
             enc.setBuffer(bRowJ, offset: 0, index: 4)

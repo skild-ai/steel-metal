@@ -6267,6 +6267,52 @@ inline SteelRowTargets steel_row_targets(constant Params& P, int t, float phi, f
     return {rhs, velocityRhs, contactFlags, arrival};
 }
 
+inline float steel_snapshot_row_velocity(uint gi, const device int* meta,
+                                         const device float* rowJ, const device float* vSnap) {
+    const device float* J = rowJ + gi * ROW_STRIDE;
+    float speed = 0;
+    for (int slot = 0; slot < 2; slot++) {
+        int start = meta[gi * 8 + slot * 2], width = meta[gi * 8 + slot * 2 + 1];
+        for (int k = 0; k < width; k++) speed += J[slot * BLOCK_DOFS + k] * vSnap[start + k];
+    }
+    return speed;
+}
+
+#if STEEL_RECORD_PULLBACK
+// Capture beside the primal response. Compiling its mass response and row
+// targets together with slope arithmetic can change forward roundoff.
+kernel void steel_capture_target_slopes(constant Params& P [[buffer(0)]],
+                                        const device int* rowBlockMeta [[buffer(1)]],
+                                        const device float* vHat [[buffer(8)]],
+                                        const device int* rowCount [[buffer(9)]],
+                                        const device float* rowJ [[buffer(10)]],
+                                        const device float* rowPhi [[buffer(11)]],
+                                        const device float* rowRest [[buffer(12)]],
+                                        const device float* rowTargetVel [[buffer(13)]],
+                                        const device int* rowType [[buffer(14)]],
+                                        const device float* vStart [[buffer(19)]],
+                                        device float4* targetSlopes [[buffer(24)]],
+                                        uint gi [[thread_position_in_grid]]) {
+    uint world = gi / MAX_ROWS;
+    if (world >= P.worldCount || int(gi % MAX_ROWS) >= rowCount[world])
+        return;
+    int type = rowType[gi];
+    bool impact = type == ROW_CONTACT || type == ROW_JOINT_LIMIT;
+    float initial = impact ? steel_snapshot_row_velocity(gi, rowBlockMeta, rowJ, vStart) : 0;
+    float incident = impact || type == ROW_BILATERAL
+        ? steel_snapshot_row_velocity(gi, rowBlockMeta, rowJ, vHat) : 0;
+    float depenetration = P.maxDepenetrationVelocity;
+#if STEEL_HAS_BODY_DEPENETRATION
+    if (type == ROW_CONTACT)
+        depenetration = as_type<float>(rowBlockMeta[gi * 8 + 7]);
+#endif
+    float4 slopes[2];
+    steel_row_targets<true>(P, type, rowPhi[gi], initial, incident, rowTargetVel[gi], rowRest[gi], depenetration, slopes);
+    targetSlopes[2 * gi] = slopes[0];
+    targetSlopes[2 * gi + 1] = slopes[1];
+}
+#endif
+
 kernel void steel_response(constant Params& P [[buffer(0)]],
                            device int* rowBlockMeta [[buffer(1)]],
                            const device int* dofArticulation [[buffer(2)]],
@@ -6292,9 +6338,6 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
 #endif
 #if STEEL_DEVICE_DYNAMICS_SCRATCH
                            device float* responseScratch [[buffer(23)]],
-#endif
-#if STEEL_RECORD_PULLBACK
-                           device float4* targetSlopes [[buffer(24)]],
 #endif
                            uint tid [[thread_position_in_grid]]) {
     uint w = tid / MAX_ROWS;
@@ -6448,13 +6491,8 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
         entries[k] = float2(0.0f);
 #endif
 
-    float4 slopes[2];
-    SteelRowTargets targets = steel_row_targets<(STEEL_RECORD_PULLBACK != 0)>(
-        P, rowType[gi], rowPhi[gi], initial, incident, rowTargetVel[gi], rowRest[gi], depenetration, slopes);
-#if STEEL_RECORD_PULLBACK
-    targetSlopes[2 * gi] = slopes[0];
-    targetSlopes[2 * gi + 1] = slopes[1];
-#endif
+    SteelRowTargets targets = steel_row_targets<false>(
+        P, rowType[gi], rowPhi[gi], initial, incident, rowTargetVel[gi], rowRest[gi], depenetration, nullptr);
     if (targets.arrival)
         atomic_store_explicit((device atomic_int*)(rowCount + 2 * P.worldCount + w), 1, memory_order_relaxed);
     float rhs = targets.position, velocityRhs = targets.terminal;
@@ -6513,17 +6551,6 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
 
 // Only a speculative unilateral row without a timed event needs its target
 // finalized: the position solve determines whether its end gap has closed.
-inline float steel_snapshot_row_velocity(uint gi, const device int* meta,
-                                         const device float* rowJ, const device float* vSnap) {
-    const device float* J = rowJ + gi * ROW_STRIDE;
-    float speed = 0;
-    for (int slot = 0; slot < 2; slot++) {
-        int start = meta[gi * 8 + slot * 2], width = meta[gi * 8 + slot * 2 + 1];
-        for (int k = 0; k < width; k++) speed += J[slot * BLOCK_DOFS + k] * vSnap[start + k];
-    }
-    return speed;
-}
-
 kernel void steel_velocity_rhs(constant Params& P [[buffer(0)]],
                                device int* rowBlockMeta [[buffer(1)]],
                                const device float* vSnap [[buffer(4)]],

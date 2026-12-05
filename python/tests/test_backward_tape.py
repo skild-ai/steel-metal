@@ -362,6 +362,30 @@ def test_adaptive_kinetic_forward_rejects_backward_tape():
             sim.backward_tape()
 
 
+@pytest.mark.parametrize("initial_speed", [0., .4], ids=["sticking", "sliding"])
+def test_euler_passive_joint_with_dry_friction(initial_speed):
+    model = scene(sm.Link(joint="revolute", inertia=(.05, .05, .05),
+                          passive_damping=.03, joint_friction=.02))
+    with serial(model, 3, dt=.01, iterations=8, preset="newton") as sim:
+        q, v = state(sim)
+        v.fill(initial_speed)
+        width = .004
+        sim.set_state(q, v)
+        tape = record(sim, 3, joint_torque=np.array([[0.], [width], [-width]], dtype="f"))
+        assert tape._endpoint
+        speed = state(sim)[1]
+        seed = np.ones_like(v)
+        native = tape.backward(0 * seed, seed)
+        expected = signed(speed, width)[0, 0]
+        if initial_speed == 0:
+            assert abs(expected) < 2e-6
+        else:
+            assert expected > .5
+        np.testing.assert_allclose(native["joint_torque"][0, 0], expected, atol=2e-5, rtol=.001)
+        np.testing.assert_allclose(mlx_vjp(tape, 0 * seed, seed), np.stack(list(native.values())),
+                                   atol=2e-5, rtol=2e-5)
+
+
 @pytest.mark.parametrize("dt,rate", [(.01, 1.), (.025, 18.)])
 def test_euler_chain_state_and_effort_vjp(dt, rate):
     # Eccentric masses couple the joints and give a configuration-dependent kick.
@@ -744,7 +768,10 @@ def test_linked_contact_tape_uses_the_recorded_solver_rows(steps):
         np.testing.assert_allclose(native["joint_torque"][0], fd, rtol=.01, atol=.0001)
 
 
-def test_warm_contact_sequence_transfers_load_to_an_articulated_joint(monkeypatch):
+@pytest.mark.parametrize("passive_damping,joint_friction", [(0., 0.), (.03, .02)])
+def test_warm_contact_sequence_transfers_load_to_an_articulated_joint(
+    monkeypatch, passive_damping, joint_friction,
+):
     # Tilt the root onto one support edge so both torque directions affect the motion.
     # One forward step establishes warm history before recording.
     friction = .35
@@ -752,7 +779,8 @@ def test_warm_contact_sequence_transfers_load_to_an_articulated_joint(monkeypatc
         sm.Link(joint="free", shape=sm.Box((.15, .08, .05)), inertia=(.015, .025, .03), friction=friction),
         sm.Link(parent=0, joint="revolute", axis=(0, 1, 0), parent_anchor=sm.Pose((.13, 0, 0)),
                 child_anchor=sm.Pose((-.08, 0, 0)), shape=sm.Sphere(.05), mass=.6,
-                inertia=(.003, .006, .007), armature=.008, friction=friction),
+                inertia=(.003, .006, .007), armature=.008, friction=friction,
+                passive_damping=passive_damping, joint_friction=joint_friction),
         gravity=(0, 0, -9.81), ground=sm.Ground(friction=friction),
     )
     with serial(model, 5, preset="newton", contacts="pipeline", dt=.005, iterations=12,

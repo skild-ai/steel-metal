@@ -299,7 +299,8 @@ public final class SteelBackwardTape {
                 || $0 == SteelJointType.revolute.rawValue
         }
         let scalarSolve = solver.options.integrator != .semiImplicitEuler && !supportedDrift && scalarIntegration
-        // Use the hard endpoint adjoint for coupled rotating trees with authored rows.
+        // Dry joint friction has a bounded solve row even in a contact-free tree.
+        // The hard endpoint also handles coupled rotating trees with authored rows.
         // Explicit probes and independent rigid contacts keep their existing tape.
         let rotatingTree = (0..<m.articulationCount).contains { a in
             let joints = Int(m.articulationJointStart[a])..<Int(m.articulationJointStart[a + 1])
@@ -309,7 +310,9 @@ public final class SteelBackwardTape {
         let authoredRows = !m.contactBodyOfShape.isEmpty || m.bodyShape.contains { $0 != .none }
             || m.limitLower.contains(where: \.isFinite) || m.limitUpper.contains(where: \.isFinite)
             || !m.closureBodyA.isEmpty || !m.mimicConstraints.isEmpty
-        let eulerEndpoint = solver.options.integrator == .semiImplicitEuler && rotatingTree && authoredRows
+        let hasDryJointFriction = m.jointFriction.contains { $0 > 0 }
+        let eulerEndpoint = solver.options.integrator == .semiImplicitEuler
+            && (hasDryJointFriction || (rotatingTree && authoredRows))
         if (eulerEndpoint || scalarSolve) && siteCount == 0 && !finiteDifference
             && solver.articulatedContactResponse == .immediate
             && !solver.options.sleepEnabled
