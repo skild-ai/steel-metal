@@ -28,6 +28,21 @@ final class ConvexHullBuilderTests: XCTestCase {
         XCTAssertEqual(hull.massProperties.volume, 8, accuracy: 1e-9)
     }
 
+    func testCollisionBoundaryRebuildsIncompleteFaceTablesFromVertices() throws {
+        let hull = try ConvexHull(points: [.zero, SIMD3(1, 0, 0), SIMD3(0, 1, 0), SIMD3(0, 0, 1)])
+        let expected = try ConvexHull(points: hull.vertices)
+        func check(_ edit: (inout ConvexHull) -> Void, line: UInt = #line) throws {
+            var partial = hull
+            edit(&partial)
+            XCTAssertEqual(try partial.collisionBoundary(), expected, line: line)
+        }
+        try check { $0.faceVertices.removeAll() }
+        try check { $0.facePlanes.removeLast() }
+        try check { $0.faceStart.removeAll() }
+        try check { $0.faceStart[1] = .max }
+        try check { $0.faceVertices[0] = UInt32($0.vertices.count) }
+    }
+
     func testRandomPointsLieInsideTheirHull() throws {
         var rng = SystemRandomNumberGenerator()
         let points = (0..<500).map { _ in

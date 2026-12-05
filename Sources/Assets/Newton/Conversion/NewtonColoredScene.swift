@@ -107,7 +107,7 @@ extension ColoredSceneInput {
                 follower: mimic.follower, leader: mimic.leader, offset: mimic.c0, ratio: mimic.c1, enabled: mimic.enabled))
         }
 
-        for hull in scene.hulls { addHull(hull) }
+        for hull in scene.hulls { addHull(try hull.collisionBoundary()) }
         // The shapes that collide: planes, and everything with a hull or triangle mesh. A triangle
         // mesh without its triangles collides as its hull, which is recorded.
         if let issue = scene.hullOnlyMeshIssue { issues.append(issue) }
