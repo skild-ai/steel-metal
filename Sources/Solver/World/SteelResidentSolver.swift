@@ -251,7 +251,7 @@ public final class SteelResidentSolver {
             model: model, options: options, capacity: capacity, device: device,
             contactStorage: producer == nil ? .compatible : .externalOnly,
             articulatedContactResponse: articulatedContactResponse)
-        solver.sweepCollisionProducer = producer as? RigidContactGPUProducer
+        solver.differentiableCollisionProducer = producer as? RigidContactGPUProducer
         try solver.validateSolveSchedule()
         try solver.uploadChecked(initialState, resetSolverHistory: true)
         func zeros(_ bytes: Int, _ name: String) throws -> MTLBuffer {

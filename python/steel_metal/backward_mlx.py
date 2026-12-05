@@ -240,13 +240,11 @@ class MLXRecording:
         support_differences=None,
         normal_seed=None,
         impulse_seed=None,
-        matrix_free=False,
     ):
         """Per-physics-step MLX VJPs, including cotangents through anchor creation.
 
         A shared normal_seed and impulse_seed are applied at each substep, as
-        for a loss on impulses summed over the sequence. Set matrix_free=True
-        for an eager hard endpoint VJP with one reverse sweep per physics step.
+        for a loss on impulses summed over the sequence.
         """
         from .backward_tape import _AnchorAdjoint, _pull_impulse_history
 
@@ -270,12 +268,9 @@ class MLXRecording:
             seeds = mx.stack([pose_seed, velocity_seed])
             if seeds.shape != (2, first.w, first.n) or seeds.dtype != mx.float32:
                 raise ValueError("expected float32 tangent seeds shaped (worlds, DOFs)")
-            if matrix_free:
-                gradients = MLXRecording._apply_endpoint_seeds(records, seeds)
-            else:
-                columns = MLXRecording._sequence_columns(records)
-                by_world = seeds.transpose(1, 0, 2).reshape(first.w, 2 * first.n)
-                gradients = mx.einsum("wi,itcwj->tcwj", by_world, columns)
+            columns = MLXRecording._sequence_columns(records)
+            by_world = seeds.transpose(1, 0, 2).reshape(first.w, 2 * first.n)
+            gradients = mx.einsum("wi,itcwj->tcwj", by_world, columns)
             return [gradients[i] for i in range(len(records))]
         history = _AnchorAdjoint([r.anchor_layout for r in records], mx)
         result = []
@@ -356,9 +351,8 @@ class MLXRecording:
         impulse_seed,
         *,
         support_difference=None,
-        matrix_free=False,
     ):
-        if self._following or (matrix_free and self._tape._endpoint):
+        if self._following:
             if support_difference is not None:
                 raise ValueError(
                     "use one FD correction per physics substep with backward_sequence"
@@ -369,7 +363,6 @@ class MLXRecording:
                 velocity_seed,
                 normal_seed=normal_seed,
                 impulse_seed=impulse_seed,
-                matrix_free=matrix_free,
             )
             return mx.concatenate([grads[0][:2], sum(g[2:] for g in grads)])
         return self._step_vjp(

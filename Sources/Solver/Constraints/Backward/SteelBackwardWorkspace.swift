@@ -6,13 +6,13 @@ import Metal
 
 /// Reuse one completed reverse pass's storage across tapes on the same solver.
 /// Concurrent commands acquire independent storage, even on different queues.
-final class SteelSweepWorkspacePool: @unchecked Sendable {
+final class SteelBackwardWorkspacePool: @unchecked Sendable {
     private let lock = NSLock()
     private var available: [Int: [MTLBuffer]] = [:]
 
-    func acquire(until command: MTLCommandBuffer) -> SteelSweepWorkspace {
+    func acquire(until command: MTLCommandBuffer) -> SteelBackwardWorkspace {
         lock.lock()
-        let workspace = SteelSweepWorkspace(available: available)
+        let workspace = SteelBackwardWorkspace(available: available)
         available.removeAll()
         lock.unlock()
         command.addCompletedHandler { [weak self] _ in
@@ -27,7 +27,7 @@ final class SteelSweepWorkspacePool: @unchecked Sendable {
 
 /// Allocations are made by one encoder. Its completed command hands ownership
 /// back to the pool. Only buffers used at the current batch size are retained.
-final class SteelSweepWorkspace: @unchecked Sendable {
+final class SteelBackwardWorkspace: @unchecked Sendable {
     private var available: [Int: [MTLBuffer]]
     private(set) var used: [Int: [MTLBuffer]] = [:]
     init(available: [Int: [MTLBuffer]]) { self.available = available }
@@ -36,7 +36,7 @@ final class SteelSweepWorkspace: @unchecked Sendable {
         guard
             let value = available[bytes]?.popLast()
                 ?? device.makeBuffer(length: bytes, options: .storageModeShared)
-        else { throw SteelMetalRunError.scratchAllocationFailed(name: "sweep pullback", bytes: bytes) }
+        else { throw SteelMetalRunError.scratchAllocationFailed(name: "step pullback", bytes: bytes) }
         used[bytes, default: []].append(value)
         return value
     }

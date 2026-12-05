@@ -62,15 +62,17 @@ public final class SteelBackwardTape {
     package var hasExecutedResponse: Bool { executedResponse != nil }
     package var requiresContactBlocks: Bool { !hasExecutedResponse || siteCount > 0 }
     private var endpointGeneration: UInt64 = 0
-    private var linkedDrift: (SteelLinkedFlowDifferential, MTLBuffer)?
+    private var linkedDrift: (SteelLinkedFlowDifferential, MTLBuffer, SteelLinkedFlowDifferential.Interval, SteelStepHistory)?
+    private var stepHistory: SteelStepHistory? { linkedDrift?.3 ?? affineConstraints?.history }
     private var stepResponse: MTLBuffer? { linkedDrift?.1 ?? affineConstraints?.columns }
     func captureLinkedDrift(_ encoder: MTLComputeCommandEncoder, params: SteelMetalSolver.Params) {
-        if let (drift, columns) = linkedDrift, let flow = solver.linkedFlow {
-            drift.encode(solver, flow: flow, encoder: encoder, params: params, columns: columns)
+        if let (drift, columns, interval, history) = linkedDrift, let flow = solver.linkedFlow {
+            drift.captureDense(solver, flow: flow, encoder: encoder, params: params, columns: columns,
+                               interval: interval, history: history)
         }
     }
-    private(set) var executedSweeps: SteelConstraintSweepTape?
-    package var impulseHistorySlots: Int { affineConstraints?.history?.slots ?? 0 }
+    private(set) var constraintSolution: SteelConstraintSolutionTape?
+    package var impulseHistorySlots: Int { stepHistory?.slots ?? 0 }
     package var hasConstraintResponse: Bool { stepResponse != nil }
     private var rigidDrift: (pipeline: MTLComputePipelineState, ids: MTLBuffer, columns: MTLBuffer)?
     package var rigidRotationCount: UInt32 { config.rigidRotations }
@@ -296,7 +298,8 @@ public final class SteelBackwardTape {
         }
         if let flow = solver.linkedFlow, SteelLinkedFlowDifferential.isUnconstrainedTree(solver.model) {
             let tangent = try flow.differential(for: solver)
-            linkedDrift = try (tangent, tangent.makeColumns(for: solver))
+            linkedDrift = try (tangent, tangent.makeColumns(for: solver), tangent.makeInterval(for: solver),
+                               SteelStepHistory(solver, slots: tangent.intervalSlots))
             config.hasConstraintResponse = 1
         }
         let scalarIntegration = m.jointType.allSatisfy {
@@ -499,12 +502,12 @@ public final class SteelBackwardTape {
         try finishContactBlocks(step: step + 1)
     }
 
-    private func startSweepRecording() {
+    private func startConstraintRecording() {
         executedResponse?.reset()
-        executedSweeps =
+        constraintSolution =
             executedResponse != nil
-            ? SteelConstraintSweepTape(includingKineticResponse: true)
-            : affineConstraints.map { _ in SteelConstraintSweepTape() }
+            ? SteelConstraintSolutionTape(includingKineticResponse: true)
+            : affineConstraints.map { _ in SteelConstraintSolutionTape() }
     }
 
     package func validateExecutedPullback() throws { try executedResponse?.validate() }
@@ -524,7 +527,7 @@ public final class SteelBackwardTape {
             throw SteelConfigurationError.unsupported("nested backward tape recording")
         }
         encoded = 0
-        startSweepRecording()
+        startConstraintRecording()
         config.duration = dt
         config.dt = dt
         solver.recordingTape = self
@@ -572,7 +575,7 @@ public final class SteelBackwardTape {
         }
         for (i, tape) in tapes.enumerated() {
             tape.encoded = 0
-            tape.startSweepRecording()
+            tape.startConstraintRecording()
             tape.config.dt = dt
             tape.config.duration = dt
             tape.following = i + 1 < tapes.count ? tapes[i + 1] : nil
@@ -709,9 +712,9 @@ public final class SteelBackwardTape {
     }
 
     func finishConstraintCapture(_ enc: MTLComputeCommandEncoder) throws {
-        if let affineConstraints, let executedSweeps {
-            try affineConstraints.capture(solver, encoder: enc, sweeps: executedSweeps)
-            self.executedSweeps = nil
+        if let affineConstraints, let constraintSolution {
+            try affineConstraints.capture(solver, encoder: enc, solution: constraintSolution)
+            self.constraintSolution = nil
         }
     }
 
@@ -807,7 +810,7 @@ public final class SteelBackwardTape {
                     ], dofCount)
             }
         }
-        if let history = affineConstraints?.history, let free = freeMotion {
+        if let history = stepHistory, let free = freeMotion {
             bind(enc,free.impulseForce,[history.local,free.effective,free.active,free.columns,history.inputs],
                  Int(config.worlds)*history.slots)
         }
@@ -1255,11 +1258,11 @@ public final class SteelBackwardTape {
         case .anchorResponse: blocks?.anchorResponse
         case .rigidDrift: rigidDrift?.columns
         case .constraintResponse: stepResponse
-        case .impulseHistoryTransport: affineConstraints?.history?.transport
-        case .impulseHistoryInputs: affineConstraints?.history?.inputs
+        case .impulseHistoryTransport: stepHistory?.transport
+        case .impulseHistoryInputs: stepHistory?.inputs
             case .executedResponse:
-                if recorded, let executedResponse, let executedSweeps {
-                    try executedResponse.columns(solver, executedSweeps)
+                if recorded, let executedResponse, let constraintSolution {
+                    try executedResponse.columns(solver, constraintSolution)
                 } else {
                     nil
                 }
@@ -1281,22 +1284,22 @@ public final class SteelBackwardTape {
             zip(tapes, tapes.dropFirst()).allSatisfy({ $1.endpointGeneration == $0.endpointGeneration + 1 })
         else { throw SteelConfigurationError.unsupported("expected consecutive endpoint tapes from one simulator") }
         let solver = first.solver
-        var stored: SteelConstraintSweepTape.StoredContactState?
+        var stored: SteelConstraintSolutionTape.StoredContactState?
         var elapsed = [Double](repeating: 0, count: tapes.count)
         for i in tapes.indices.reversed() {
             let t = tapes[i]
-            guard let response = t.executedResponse, let sweeps = t.executedSweeps,
+            guard let response = t.executedResponse, let solution = t.constraintSolution,
                 let command = solver.queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder()
             else { throw SteelMetalRunError.commandEncoderUnavailable }
             do {
                 let initial = try response.encode(
-                    solver, sweeps, encoder: encoder,
+                    solver, solution, encoder: encoder,
                     inputs: i + 1 == tapes.count ? seeds : results[i + 1], output: results[i], command: command,
-                    stored: stored)
-                if i > 0, let old = tapes[i - 1].executedSweeps {
-                    stored = try sweeps.transferContactHistory(
+                    stored: stored, carryInterval: i > 0)
+                if i > 0, let old = tapes[i - 1].constraintSolution {
+                    stored = try solution.transferContactHistory(
                         solver, to: old, encoder: encoder, incoming: initial.impulses, targets: initial.targets,
-                        future: stored?.anchors)
+                        future: stored?.anchors, interval: initial.interval)
                 }
             } catch {
                 encoder.endEncoding()
@@ -1342,10 +1345,10 @@ public final class SteelBackwardTape {
                 "tape requires a completed recording and distinct, correctly sized Metal buffers")
         }
         var geometrySeeds = stateSeeds
-        if let executedResponse, let executedSweeps {
+        if let executedResponse, let constraintSolution {
             if siteCount == 0 {
                 try executedResponse.encode(
-                    solver, executedSweeps, encoder: enc, inputs: stateSeeds, output: gradients, command: command)
+                    solver, constraintSolution, encoder: enc, inputs: stateSeeds, output: gradients, command: command)
                 return
             }
             guard let zero = solver.device.makeBuffer(length: 8 * dofCount, options: .storageModeShared)
@@ -1363,9 +1366,9 @@ public final class SteelBackwardTape {
                 + (contactRows.map { [blocks?.basis ?? $0.basis] } ?? [])
                 + (geometry.map { [blocks?.geometry ?? $0.slopes, rigidDrift?.columns ?? gains, stepResponse ?? gains] } ?? []),
             Int(config.worlds))
-        if let executedResponse, let executedSweeps {
+        if let executedResponse, let constraintSolution {
             try executedResponse.encode(
-                solver, executedSweeps, encoder: enc, inputs: stateSeeds, output: gradients, add: true, command: command
+                solver, constraintSolution, encoder: enc, inputs: stateSeeds, output: gradients, add: true, command: command
             )
         }
     }

@@ -39,6 +39,7 @@ struct CompoundWitnesses {
     uint end;
 
     uint pair(uint i) const { return order[i / SLOTS_PER_PAIR]; }
+    uint slot(uint i) const { return pair(i) * SLOTS_PER_PAIR + i % SLOTS_PER_PAIR; }
     device CompoundMember& member(uint i) const { return staged[pair(i)].patch[i % SLOTS_PER_PAIR]; }
     const device StagedContact& contact(uint i) const { return staged[pair(i)].contacts[i % SLOTS_PER_PAIR]; }
     float3 center(uint i) const { return contact_midpoint(contact(i).pointA.xyz, contact(i).pointB.xyz); }
@@ -67,6 +68,10 @@ struct CompoundAnchorHistory {
     device SavedCompoundPair* saved;
     thread CompoundWitnesses* data;
     uint seed;
+#if STEEL_RECORD_PULLBACK
+    uint savedStart;
+    int key(int i) const { return int(savedStart * SLOTS_PER_PAIR + i); }
+#endif
     FrictionAnchorRecord at(int i) const { return saved[i / SLOTS_PER_PAIR].history.records[i % SLOTS_PER_PAIR]; }
     bool wasFlipped(int i) const { return saved[i / SLOTS_PER_PAIR].history.meta.z != 0; }
     bool valid(int i) const { return at(i).meta.x != 0; }
@@ -160,7 +165,7 @@ kernel void steel_compound_build(constant Params& p [[buffer(0)]],
                                  const device XForm* bodyQ [[buffer(10)]],
                                  device FrictionPatchPair* patches [[buffer(11)]],
                                  device SavedCompoundPair* saved [[buffer(12)]],
-#if STEEL_RECORD_SWEEPS
+#if STEEL_RECORD_PULLBACK
                                  device SteelAnchorInput* anchorTape [[buffer(13)]],
 #endif
                                  uint threadIndex [[thread_position_in_grid]]) {
@@ -229,8 +234,17 @@ kernel void steel_compound_build(constant Params& p [[buffer(0)]],
     for (uint seed = first; seed < end; ++seed) {
         if (!data.available(seed)) continue;
         const uint members = friction_anchor::flood(data, seed, end, r);
-        const friction_anchor::Footprint footprint = friction_anchor::footprint(data, seed, end, r, members);
-        CompoundAnchorHistory previous = {saved + lo, &data, seed};
+#if STEEL_RECORD_PULLBACK
+        friction_anchor::RecordFootprint<SteelAnchorInput> record{anchorTape, -staged[data.pair(seed)].patchOrientation};
+#else
+        friction_anchor::IgnoreFootprint record;
+#endif
+        const auto footprint = friction_anchor::footprint(data, seed, end, r, members, record);
+        CompoundAnchorHistory previous = {saved + lo, &data, seed
+#if STEEL_RECORD_PULLBACK
+                                          , lo
+#endif
+        };
         for (uint j = 0; j < footprint.count; ++j) {
             const uint c = j == 0 ? footprint.first : footprint.second;
             const float3 location = j == 0 ? footprint.location0 : footprint.location1;
@@ -247,9 +261,9 @@ kernel void steel_compound_build(constant Params& p [[buffer(0)]],
                 point, 0, location, int(seed), data.contact(c), bodyQ, previous, int(oldEnd - lo) * SLOTS_PER_PAIR,
                 hasPrevious, hasPrevious ? saved[lo].history.poseA : unit, hasPrevious ? saved[lo].history.poseB : unit,
                 max(p.contactMargin, 0.0f), footprint.carry_only, record
-#if STEEL_RECORD_SWEEPS
+#if STEEL_RECORD_PULLBACK
                 ,
-                anchorTape + pair * SLOTS_PER_PAIR + slot
+                anchorTape + pair * SLOTS_PER_PAIR + slot, int(c)
 #endif
             );
             record.normal.w = 1; // filtered compound anchors look up the linked load by their allocated normal row

@@ -4,16 +4,33 @@
 import Metal
 import Scene
 
+/// A small persistent state in an otherwise dense step response. Transport
+/// maps incoming history to visible state and outgoing history. Local columns
+/// describe the new history before composing it with the force kick.
+struct SteelStepHistory {
+    let slots: Int
+    let local, transport, inputs: MTLBuffer
+
+    init(_ solver: SteelMetalSolver, slots: Int) throws {
+        self.slots = slots
+        let total = solver.model.dofCount, worlds = solver.model.worldCount, n = total / worlds
+        func allocate(_ words: Int, _ mode: MTLResourceOptions) throws -> MTLBuffer {
+            guard words <= min(Int(UInt32.max), solver.device.maxBufferLength / 4),
+                let b = solver.device.makeBuffer(length: words * 4, options: mode)
+            else { throw SteelConfigurationError.unsupported("persistent step response exceeds device capacity") }
+            return b
+        }
+        local = try allocate(4 * total * slots, .storageModePrivate)
+        transport = try allocate(worlds * slots * (2 * n + slots), .storageModeShared)
+        inputs = try allocate(5 * total * slots, .storageModeShared)
+    }
+}
+
 /// Jacobians of the two solved velocities for constant-mass, affine bilateral
-/// systems. The response is produced from the executed iterations, so shared
-/// coordinates, rank deficiency, regularization and restarts follow forward.
+/// systems. The response uses the recorded active rows and their shared coordinates.
 final class SteelAffineConstraintResponse {
     let columns: MTLBuffer
-    struct History {
-        let slots: Int
-        let local, transport, inputs: MTLBuffer
-    }
-    let history: History?
+    let history: SteelStepHistory?
     private let seedStored, gatherStored: MTLComputePipelineState
     private let seedWorlds, seedRows, seedVelocity, pack: MTLComputePipelineState
 
@@ -21,7 +38,7 @@ final class SteelAffineConstraintResponse {
     /// Response columns and impulse history belong to the individual tape.
     struct Scratch {
         let batch: Int
-        let velocity, incoming, impulses, targets, rhs, status, slopes: MTLBuffer
+        let velocity, incoming, impulses, targets, rhs, status, slopes, workspace: MTLBuffer
 
         init(_ solver: SteelMetalSolver, batch: Int) throws {
             self.batch = batch
@@ -41,6 +58,7 @@ final class SteelAffineConstraintResponse {
             rhs = try allocate(rows * batch)
             status = try allocate(worlds * batch)
             slopes = try allocate(8 * rows)
+            workspace = try allocate(worlds * SteelConstraintSolutionTape.Pass.adjointWordsPerWorld(solver) * batch)
         }
     }
 
@@ -55,17 +73,17 @@ final class SteelAffineConstraintResponse {
     }
 
     init(solver: SteelMetalSolver) throws {
-        try solver.enableSweepPipelines()
-        guard let library = solver.sweepLibrary else { throw SteelMetalRunError.commandBufferUnavailable }
+        try solver.enableConstraintPullback()
+        guard let library = solver.constraintPullbackLibrary else { throw SteelMetalRunError.commandBufferUnavailable }
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try SteelShaderResources.backwardPipeline(name, in: library)
         }
-        seedWorlds = try pipeline("steel_sweep_seed_worlds")
-        seedRows = try pipeline("steel_sweep_seed_rows")
-        seedStored = try pipeline("steel_sweep_seed_stored")
-        gatherStored = try pipeline("steel_sweep_gather_stored")
-        seedVelocity = try pipeline("steel_sweep_seed_velocity")
-        pack = try pipeline("steel_sweep_response_columns")
+        seedWorlds = try pipeline("steel_affine_seed_worlds")
+        seedRows = try pipeline("steel_affine_seed_rows")
+        seedStored = try pipeline("steel_affine_seed_history")
+        gatherStored = try pipeline("steel_affine_gather_history")
+        seedVelocity = try pipeline("steel_affine_seed_velocity")
+        pack = try pipeline("steel_affine_response_columns")
         let total = solver.model.dofCount, n = total / solver.model.worldCount
         let limit = min(Int(UInt32.max), solver.device.maxBufferLength / 16)
         guard total <= limit / 2 / n,
@@ -74,7 +92,8 @@ final class SteelAffineConstraintResponse {
         columns = buffer
         let slots = solver.options.contactWarmStart ? 6 * solver.model.closureBodyA.count / solver.model.worldCount : 0
         let worlds = solver.model.worldCount, capacity = worlds * solver.maxRows
-        let bytesPerSeed = 4 * (worlds + 2 * total + 8 * capacity)
+        let constraintWords = worlds * SteelConstraintSolutionTape.Pass.adjointWordsPerWorld(solver)
+        let bytesPerSeed = 4 * (worlds + 2 * total + 8 * capacity + constraintWords)
         let batch = min(2 * n + slots, max(1, (4 * 1024 * 1024) / bytesPerSeed))
         if let existing = solver.affineScratch, existing.batch >= batch {
             scratch = existing
@@ -83,25 +102,16 @@ final class SteelAffineConstraintResponse {
             solver.affineScratch = scratch
         }
         if slots > 0 {
-            func allocate(_ words: Int, _ mode: MTLResourceOptions) throws -> MTLBuffer {
-                guard words <= min(Int(UInt32.max), solver.device.maxBufferLength / 4),
-                    let b = solver.device.makeBuffer(length: words * 4, options: mode)
-                else { throw SteelConfigurationError.unsupported("persisted impulse response exceeds device capacity") }
-                return b
-            }
-            history = try History(
-                slots: slots, local: allocate(4 * total * slots, .storageModePrivate),
-                transport: allocate(solver.model.worldCount * slots * (2 * n + slots), .storageModeShared),
-                inputs: allocate(5 * total * slots, .storageModeShared))
+            history = try SteelStepHistory(solver, slots: slots)
         } else {
             history = nil
         }
     }
 
-    func capture(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, sweeps: SteelConstraintSweepTape) throws
+    func capture(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, solution: SteelConstraintSolutionTape) throws
     {
-        guard let first = sweeps.passes.first else {
-            throw SteelConfigurationError.unsupported("missing constraint sweeps")
+        guard let first = solution.passes.first else {
+            throw SteelConfigurationError.unsupported("missing constraint solution")
         }
         let worlds = first.worlds, rows = first.rows, total = solver.model.dofCount, n = total / worlds
         let capacity = worlds * rows
@@ -129,7 +139,7 @@ final class SteelAffineConstraintResponse {
             encoder.setBuffer(targets, offset: 0, index: 1)
             solver.dispatch(encoder, seedRows, threads: capacity * seeds)
             velocitySeed(position: false)
-            for pass in sweeps.passes.reversed() {
+            for pass in solution.passes.reversed() {
                 if pass === first {
                     velocitySeed(position: true)
                     if history != nil {
@@ -140,7 +150,7 @@ final class SteelAffineConstraintResponse {
                 }
                 try pass.encodePullback(
                     solver: solver, encoder: encoder, velocity: velocity, impulse: impulses,
-                    rhs: rhs, status: status, incoming: incoming, seeds: seeds)
+                    rhs: rhs, status: status, incoming: incoming, seeds: seeds, workspace: scratch.workspace)
                 try pass.encodeTargetPullback(
                     solver: solver, encoder: encoder, rhs: rhs, rowInputs: targets, seeds: seeds)
             }

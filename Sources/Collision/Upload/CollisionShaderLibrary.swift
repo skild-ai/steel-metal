@@ -32,7 +32,7 @@ final class CollisionShaderLibrary {
             }
             return try pairsLibrary.device.makeLabeledPipeline(function)
         }
-        let result = try (pipeline("np_index_portal_manifolds"), pipeline("np_record_portal"))
+        let result = try (pipeline("index_portal_manifolds"), pipeline("record_portal_differentials"))
         portalPipelines = result
         return result
     }

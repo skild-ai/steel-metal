@@ -59,8 +59,9 @@ kernel void kinetic_seed_schedule(constant uint& articulations [[buffer(0)]],
                                   const device uint* failed [[buffer(2)]],
                                   device FlowScalar* proposals [[buffer(3)]],
                                   device uint* failures [[buffer(4)]],
+                                  constant float& tangent [[buffer(5)]],
                                   uint id [[thread_position_in_grid]]) {
-    proposals[id] = FlowScalar(suggested[id % articulations]);
+    proposals[id] = FlowScalar(suggested[id % articulations], tangent);
     failures[id] = failed[id % articulations];
 }
 
@@ -72,6 +73,73 @@ inline float kinetic_pose_tangent(const device FlowScalar* q, int kind, int k) {
     float4 value(q[0].value, q[1].value, q[2].value, q[3].value);
     float4 delta(q[0].tangent, q[1].tangent, q[2].tangent, q[3].tangent);
     return 2 * qmul(delta, qconj(value))[rot];
+}
+
+// Outgoing interval with respect to the visible inputs of the same tree.
+kernel void kinetic_pack_interval_inputs(constant Params& P [[buffer(0)]],
+                                         constant uint4& layout [[buffer(1)]],
+                                         const device int* topo [[buffer(2)]],
+                                         const device int* owners [[buffer(3)]],
+                                         const device FlowScalar* proposals [[buffer(4)]],
+                                         device float* inputs [[buffer(5)]],
+                                         constant uint& count [[buffer(6)]],
+                                         uint d [[thread_position_in_grid]]) {
+    uint art = owners[d], column = layout.w == 5 ? d - T_ADS(art) : d % layout.y;
+    if (column < layout.z || column - layout.z >= count)
+        return;
+    for (uint f = 0; f < layout.w; ++f) {
+        uint seed = (column - layout.z) * layout.w + f;
+        inputs[d * layout.w + f] = proposals[seed * P.articulationCount + art].tangent;
+    }
+}
+
+kernel void kinetic_pack_interval_state(constant Params& P [[buffer(0)]],
+                                        const device int* topo [[buffer(1)]],
+                                        const device FlowScalar* pose [[buffer(2)]],
+                                        const device FlowScalar* terminal [[buffer(3)]],
+                                        const device FlowScalar* proposals [[buffer(4)]],
+                                        device float2* state [[buffer(5)]],
+                                        device float* carry [[buffer(6)]],
+                                        uint j [[thread_position_in_grid]]) {
+    if (j < P.articulationCount)
+        carry[j] = proposals[j].tangent;
+    if (j < P.jointCount) {
+        int start = T_JQD(j);
+        for (int d = start; d < T_JQD(j + 1); ++d)
+            state[d] = float2(kinetic_pose_tangent(pose + T_JQS(j), T_JT(j), d - start), terminal[d].tangent);
+    }
+}
+
+// The dense public interface uses a speed-equivalent position response and
+// three kick inputs. Expand only at that interface. Hard solves keep sparse
+// scalar histories and transpose them directly.
+kernel void kinetic_expand_interval(constant Params& P [[buffer(0)]],
+                                    constant uint2& layout [[buffer(1)]],
+                                    const device int* owners [[buffer(2)]],
+                                    const device float* inputs [[buffer(3)]],
+                                    const device float2* state [[buffer(4)]],
+                                    const device float* carry [[buffer(5)]],
+                                    device float4* local [[buffer(6)]],
+                                    device float* transport [[buffer(7)]],
+                                    const device uint* localArts [[buffer(8)]],
+                                    uint i [[thread_position_in_grid]]) {
+    uint families = layout.x, slots = layout.y, n = P.dofCount / P.worldCount;
+    uint slot = i % slots, out = (i / slots) % (2 * n + slots), w = i / (slots * (2 * n + slots));
+    uint art = w * (P.articulationCount / P.worldCount) + localArts[slot];
+    float value = 0;
+    if (out < 2 * n) {
+        uint d = w * n + out % n;
+        bool same = owners[d] == int(art);
+        if (same)
+            value = out < n ? state[d].x / P.dt : state[d].y;
+        if (out < n) {
+            const device float* g = inputs + d * families;
+            local[slot * P.dofCount + d] = same ? float4(g[0], families == 3 ? g[1] : 0, g[families - 1], 0) : float4(0);
+        }
+    } else if (out - 2 * n == slot) {
+        value = carry[art];
+    }
+    transport[i] = value;
 }
 
 kernel void kinetic_pack_clocks(constant uint4& layout [[buffer(0)]],

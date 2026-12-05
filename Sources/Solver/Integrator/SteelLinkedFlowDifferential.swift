@@ -10,10 +10,13 @@ import Scene
 final class SteelLinkedFlowDifferential {
     private let seedState, seedSchedule, integrate, seedCentroidal, finish, pack: MTLComputePipelineState
     private let predict, packPrediction, packClocks: MTLComputePipelineState
+    private let packIntervalInputs, packIntervalState, expandInterval: MTLComputePipelineState
     let warmAcceptance: MTLComputePipelineState
     private let scratch: MTLBuffer
     private let batch, directions: Int
     private let offsets: [Int]
+    let intervalSlots: Int
+    private let intervalArticulations: MTLBuffer
 
     static func isUnconstrainedTree(_ m: SteelModel) -> Bool {
         let active = SteelLinkedFlow.eligibility(m)
@@ -36,6 +39,9 @@ final class SteelLinkedFlowDifferential {
             try SteelShaderResources.backwardPipeline(name, in: library)
         }
         warmAcceptance = try pipeline("steel_accept_warm_start")
+        packIntervalInputs = try pipeline("kinetic_pack_interval_inputs")
+        packIntervalState = try pipeline("kinetic_pack_interval_state")
+        expandInterval = try pipeline("kinetic_expand_interval")
         seedState = try pipeline("kinetic_seed_state")
         seedSchedule = try pipeline("kinetic_seed_schedule")
         pack = try pipeline("kinetic_pack_response")
@@ -56,6 +62,16 @@ final class SteelLinkedFlowDifferential {
         packPrediction = try pipeline("kinetic_pack_prediction")
         let m = solver.model
         let v = m.dofCount * 8, q = m.coordCount * 8, arts = m.articulationCount
+        let artsPerWorld = arts / m.worldCount
+        let active = SteelLinkedFlow.eligibility(m)
+        let slots = (0..<artsPerWorld).filter { a in (0..<m.worldCount).contains { active[$0 * artsPerWorld + a] } }
+        let local = slots.map(UInt32.init)
+        guard !local.isEmpty,
+            let ids = local.withUnsafeBytes({ solver.device.makeBuffer(bytes: $0.baseAddress!, length: $0.count,
+                                                                        options: .storageModeShared) })
+        else { throw SteelMetalRunError.scratchAllocationFailed(name: "kinetic interval indices", bytes: local.count * 4) }
+        intervalSlots = local.count
+        intervalArticulations = ids
         let floating = m.jointType.contains(SteelJointType.free.rawValue)
         directions = separateClocks ? 5 : (floating ? 3 : 2)
         // Every seed owns the same fields. Only floating trees use the spatial
@@ -107,11 +123,51 @@ final class SteelLinkedFlowDifferential {
         return Prediction(width: width, columns: columns, values: values)
     }
 
+    /// Each articulation carries one proposed interval across physics steps.
+    /// The proposal affects only its own tree. Capture that sparse column and
+    /// row alongside the visible state, including the derivative of the
+    /// outgoing proposal with respect to the entering one.
+    struct Interval {
+        let inputs, state, carry: MTLBuffer
+        init(_ solver: SteelMetalSolver, families: Int) throws {
+            func buffer(_ words: Int) throws -> MTLBuffer {
+                guard words <= min(Int(UInt32.max), solver.device.maxBufferLength / 4),
+                    let b = solver.device.makeBuffer(length: 4 * words, options: .storageModePrivate)
+                else { throw SteelConfigurationError.unsupported("kinetic interval response exceeds device capacity") }
+                return b
+            }
+            inputs = try buffer(families * solver.model.dofCount)
+            state = try buffer(2 * solver.model.dofCount)
+            carry = try buffer(solver.model.articulationCount)
+        }
+    }
+
+    func captureDense(
+        _ solver: SteelMetalSolver, flow: SteelLinkedFlow, encoder: MTLComputeCommandEncoder,
+        params: SteelMetalSolver.Params, columns: MTLBuffer, interval: Interval, history: SteelStepHistory
+    ) {
+        encode(solver, flow: flow, encoder: encoder, params: params, columns: columns, interval: interval)
+        var p = params, layout = SIMD2(UInt32(directions), UInt32(history.slots))
+        encoder.setBytes(&p, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
+        encoder.setBytes(&layout, length: 8, index: 1)
+        for (i, b) in [solver.bModel["dofArticulation"]!, interval.inputs, interval.state, interval.carry,
+                       history.local, history.transport, intervalArticulations].enumerated() {
+            encoder.setBuffer(b, offset: 0, index: i + 2)
+        }
+        let worlds = solver.model.worldCount
+        solver.dispatch(encoder, expandInterval, threads: history.slots * (2 * solver.model.dofCount + worlds * history.slots))
+    }
+
+    func makeInterval(for solver: SteelMetalSolver) throws -> Interval {
+        try Interval(solver, families: directions)
+    }
+
     /// A local block maps pose, incoming speed, force kick, solved position
     /// speed and solved terminal speed to the published pose and speed.
     struct ClockResponse {
         let width: Int
         let columns: MTLBuffer
+        let interval: Interval
     }
 
     func clocks(
@@ -122,13 +178,14 @@ final class SteelLinkedFlowDifferential {
         guard directions == 5, n <= min(Int(UInt32.max), solver.device.maxBufferLength / 8) / 5 / width,
             let b = solver.device.makeBuffer(length: n * width * 5 * 8, options: .storageModeShared)
         else { throw SteelConfigurationError.unsupported("kinetic clock response exceeds Metal buffer capacity") }
-        encode(solver, flow: flow, encoder: encoder, params: params, columns: b)
-        return ClockResponse(width: width, columns: b)
+        let interval = try makeInterval(for: solver)
+        encode(solver, flow: flow, encoder: encoder, params: params, columns: b, interval: interval)
+        return ClockResponse(width: width, columns: b, interval: interval)
     }
 
     func encode(
         _ solver: SteelMetalSolver, flow: SteelLinkedFlow, encoder: MTLComputeCommandEncoder,
-        params: SteelMetalSolver.Params, columns: MTLBuffer, predictionVelocity: MTLBuffer? = nil
+        params: SteelMetalSolver.Params, columns: MTLBuffer, predictionVelocity: MTLBuffer? = nil, interval: Interval? = nil
     ) {
         let m = solver.model, n = m.dofCount / m.worldCount, arts = m.articulationCount
         func field(_ i: Int, _ slot: Int) {
@@ -147,8 +204,12 @@ final class SteelLinkedFlowDifferential {
         let width = predicting ? flow.responseWidth : split ? Int(m.articulationDofCount.max()!) : n
         let families = predicting ? 2 : directions
         if predicting { p.velocityPass = 3 }
-        for start in stride(from: 0, to: width, by: batch) {
-            let count = min(width - start, batch), seeds = families * count
+        let tiles = (width + batch - 1) / batch
+        for tile in 0..<(tiles + (interval == nil ? 0 : 1)) {
+            let intervalSeed = tile == tiles
+            let start = min(tile * batch, width)
+            let count = intervalSeed ? 1 : min(width - start, batch)
+            let seeds = intervalSeed ? 1 : families * count
             var layout = SIMD4(UInt32(m.coordCount), UInt32(width), UInt32(start), UInt32(families))
             encoder.setBytes(&layout, length: 16, index: 0)
             paramsAt(1)
@@ -171,6 +232,8 @@ final class SteelLinkedFlowDifferential {
             encoder.setBuffer(flow.failed, offset: 0, index: 2)
             field(9, 3)
             field(10, 4)
+            var intervalTangent: Float = intervalSeed ? 1 : 0
+            encoder.setBytes(&intervalTangent, length: 4, index: 5)
             solver.dispatch(encoder, seedSchedule, threads: seeds * arts)
             if !predicting && (directions == 3 || split && solver.hasCentroidalTranslation) {
                 paramsAt(0)
@@ -218,6 +281,26 @@ final class SteelLinkedFlowDifferential {
             encoder.setBuffer(solver.bArtAsleep, offset: 0, index: 13)
             model(["bodyInertia", "dofParams"], at: 14)
             solver.dispatch(encoder, finish, threads: seeds * arts)
+            if let interval {
+                paramsAt(0)
+                if intervalSeed {
+                    model(["topo"], at: 1)
+                    field(1, 2)
+                    field(5, 3)
+                    field(9, 4)
+                    encoder.setBuffer(interval.state, offset: 0, index: 5)
+                    encoder.setBuffer(interval.carry, offset: 0, index: 6)
+                    solver.dispatch(encoder, packIntervalState, threads: max(arts, m.jointCount))
+                    continue
+                }
+                encoder.setBytes(&layout, length: 16, index: 1)
+                model(["topo", "dofArticulation"], at: 2)
+                field(9, 4)
+                encoder.setBuffer(interval.inputs, offset: 0, index: 5)
+                var tileCount = UInt32(count)
+                encoder.setBytes(&tileCount, length: 4, index: 6)
+                solver.dispatch(encoder, packIntervalInputs, threads: m.dofCount)
+            }
             encoder.setBytes(&layout, length: 16, index: 0)
             paramsAt(1)
             model(["topo"], at: 2)

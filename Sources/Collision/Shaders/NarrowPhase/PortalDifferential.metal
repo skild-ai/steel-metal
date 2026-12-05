@@ -101,7 +101,7 @@ struct Support {
 
 // Reconstruct the map from the solver's external stream index to the narrow-phase manifold.
 // The producer's prefix scan already assigned each emitted pair a unique stream slot.
-kernel void np_index_portal_manifolds(const device uint* manifoldOfPair [[buffer(0)]],
+kernel void index_portal_manifolds(const device uint* manifoldOfPair [[buffer(0)]],
                                       const device uint* pairPlace [[buffer(1)]],
                                       const device atomic_uint* counters [[buffer(2)]],
                                       constant uint& capacity [[buffer(3)]],
@@ -117,7 +117,7 @@ kernel void np_index_portal_manifolds(const device uint* manifoldOfPair [[buffer
 // Each requested normal row has one slot. Only a retained material-witness contact
 // evaluates the portal. The seven independent SIMD groups differentiate translation,
 // rotation about B's collider origin, and the total inflation distance respectively.
-kernel void np_record_portal(const device int2* requests [[buffer(0)]],
+kernel void record_portal_differentials(const device int2* requests [[buffer(0)]],
                              const device uint* indices [[buffer(1)]],
                              const device ContactManifold* manifolds [[buffer(2)]],
                              const device uint* streamHeader [[buffer(3)]],

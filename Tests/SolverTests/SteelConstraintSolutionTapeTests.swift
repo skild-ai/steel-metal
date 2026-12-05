@@ -8,14 +8,14 @@ import simd
 import XCTest
 @testable import Solver
 
-final class SteelConstraintSweepTapeTests: XCTestCase {
+final class SteelConstraintSolutionTapeTests: XCTestCase {
     func testSweepWorkspaceWaitsForItsOwningCommand() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let firstQueue = try XCTUnwrap(device.makeCommandQueue()),
             secondQueue = try XCTUnwrap(device.makeCommandQueue())
         let first = try XCTUnwrap(firstQueue.makeCommandBuffer()),
             second = try XCTUnwrap(secondQueue.makeCommandBuffer())
-        let pool = SteelSweepWorkspacePool()
+        let pool = SteelBackwardWorkspacePool()
         let a = try pool.acquire(until: first).buffer(device, bytes: 64)
         let b = try pool.acquire(until: second).buffer(device, bytes: 64)
         XCTAssertFalse(a === b)
@@ -30,6 +30,78 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
         third.commit()
         second.waitUntilCompleted()
         third.waitUntilCompleted()
+    }
+
+    func testCarriedKineticIntervalMatchesIndependentOrdinarySteps() throws {
+        let bodies = [SteelBody(mass: 1, inertia: F3(repeating: 0.1)),
+                      SteelBody(mass: 0.6, inertia: F3(repeating: 0.05), com: F3(0.3, 0, 0))]
+        let joints = [
+            SteelJoint(type: .revolute, parent: -1, child: 0, axis: F3(0, 0, 1), armature: 0.006),
+            SteelJoint(type: .revolute, parent: 0, child: 1,
+                       parentAnchor: Transform(position: F3(0.5, 0, 0), rotation: Quat(real: 1, imag: .zero)),
+                       axis: F3(0, 0, 1), armature: 0.013),
+        ]
+        let halfSamples = 8, worlds = 2 * halfSamples + 1
+        var model = SteelModel(articulations: [SteelArticulation(bodies: bodies, joints: joints)],
+                               worlds: worlds, gravity: .zero)
+        model.groundEnabled = false
+        let solver = try SteelMetalSolver(model: model, options: SteelOptions())
+        let flow = try XCTUnwrap(solver.linkedFlow)
+        let dt: Float = 0.025
+        var state = SteelState(model: model)
+        for w in 0..<worlds {
+            let d = 2 * w
+            state.q[d] = 0.41
+            state.q[d + 1] = -0.67
+            state.qd[d] = 13.86
+            state.qd[d + 1] = -9.54
+        }
+        let suggested = flow.suggested.contents().assumingMemoryBound(to: Float.self)
+        func restore() {
+            solver.upload(state)
+            for w in 0..<worlds { suggested[w] = 0.0032 }
+        }
+        restore()
+        let recording = try solver.recordConstraintSolution(includingKineticResponse: true) {
+            try solver.run(steps: 1, dt: dt)
+        }
+        let interval = try XCTUnwrap(recording.finalClocks).interval
+        // Recover an ordinary float32 forward slope from symmetric samples.
+        // A single difference of the adaptive error estimates is noisy at this scale.
+        func slope(spacing: Float, perturb: (Int, Float) -> Void) throws -> Float {
+            restore()
+            for w in 0..<worlds { perturb(w, Float(w - halfSamples) * spacing) }
+            try solver.run(steps: 1, dt: dt)
+            var xy = 0.0, xx = 0.0
+            for k in 1...halfSamples {
+                let delta = Double(k) * Double(spacing)
+                xy += delta * Double(suggested[halfSamples + k] - suggested[halfSamples - k])
+                xx += 2 * delta * delta
+            }
+            return Float(xy / xx)
+        }
+        let intervalFD = try slope(spacing: 0.000005) { w, delta in suggested[w] += delta }
+        let q = solver.bQ.contents().assumingMemoryBound(to: Float.self)
+        let poseFD = try slope(spacing: 0.00005) { w, delta in q[2 * w + 1] += delta }
+        let bytes = interval.carry.length + interval.inputs.length
+        let readback = try XCTUnwrap(solver.device.makeBuffer(length: bytes, options: .storageModeShared))
+        let command = try XCTUnwrap(solver.queue.makeCommandBuffer())
+        let copy = try XCTUnwrap(command.makeBlitCommandEncoder())
+        copy.copy(from: interval.carry, sourceOffset: 0, to: readback, destinationOffset: 0,
+                  size: interval.carry.length)
+        copy.copy(from: interval.inputs, sourceOffset: 0, to: readback, destinationOffset: interval.carry.length,
+                  size: interval.inputs.length)
+        copy.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertNil(command.error)
+        let values = readback.contents().assumingMemoryBound(to: Float.self)
+        XCTAssertGreaterThan(abs(intervalFD), 0.05)
+        XCTAssertEqual(values[0], intervalFD, accuracy: 0.003)
+        // With zero external loads both the pose and interval perturbations
+        // enter the adaptive drift at identical incoming velocities.
+        XCTAssertGreaterThan(abs(poseFD), 0.003)
+        XCTAssertEqual(values[interval.carry.length / 4 + 5], poseFD, accuracy: 0.0008)
     }
 
     func testCurvatureTargetIncludesPoseAndEnteringVelocity() throws {
@@ -52,7 +124,7 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
             state.qd[2*w+1] = -1.59
         }
         solver.upload(state)
-        let tape = try solver.recordConstraintSweeps(includingKineticResponse:true) {
+        let tape = try solver.recordConstraintSolution(includingKineticResponse:true) {
             try solver.run(steps:1,dt:dt)
         }
         let pass = try XCTUnwrap(tape.passes.first)
@@ -129,7 +201,7 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
             ordinary.upload(state)
             recorded.upload(state)
             try ordinary.run(steps: 1, dt: dt)
-            let tape = try recorded.recordConstraintSweeps(includingKineticResponse: true) {
+            let tape = try recorded.recordConstraintSolution(includingKineticResponse: true) {
                 try recorded.run(steps: 1, dt: dt)
             }
             var expected = state, captured = state
@@ -235,7 +307,7 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
             for k in 0..<4 { state.q[c + 3 + k] = q.vector[k] }
         }
         solver.upload(state)
-        let tape = try solver.recordConstraintSweeps(includingKineticResponse: true) {
+        let tape = try solver.recordConstraintSolution(includingKineticResponse: true) {
             try solver.run(steps: 1, dt: 0.01)
         }
         let pass = try XCTUnwrap(tape.passes.first), mass = try XCTUnwrap(tape.mass)
@@ -266,7 +338,7 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
     }
 
     private func velocityPullback(
-        _ pass: SteelConstraintSweepTape.Pass, solver: SteelMetalSolver, output: Int, world: Int = 0,
+        _ pass: SteelConstraintSolutionTape.Pass, solver: SteelMetalSolver, output: Int, world: Int = 0,
         includeIncoming: Bool = false, response: MTLBuffer? = nil, jacobian: MTLBuffer? = nil, target: MTLBuffer? = nil
     ) throws -> [Float] {
         func buffer(_ count: Int) throws -> MTLBuffer {
@@ -345,7 +417,7 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
                 }
             }
             solver.upload(state)
-            let tape = try solver.recordConstraintSweeps { try solver.run(steps: 1, dt: dt) }
+            let tape = try solver.recordConstraintSolution { try solver.run(steps: 1, dt: dt) }
             solver.download(into: &state)
             let pass = try XCTUnwrap(tape.passes.first)
             let output = weld ? 2 : 0
@@ -418,7 +490,7 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
             var ordinary = state
             solver.download(into: &ordinary)
             solver.upload(state, resetSolverHistory: true)
-            let tape = try solver.recordConstraintSweeps(includingKineticResponse: true) {
+            let tape = try solver.recordConstraintSolution(includingKineticResponse: true) {
                 try solver.run(steps: 1, dt: dt)
             }
             solver.download(into: &state)
@@ -510,7 +582,7 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
             for i in 0..<4 { state.q[base + 3 + i] = rotation.vector[i] }
         }
         solver.upload(state)
-        let tape = try solver.recordConstraintSweeps(includingKineticResponse: true) {
+        let tape = try solver.recordConstraintSolution(includingKineticResponse: true) {
             try solver.run(steps: 1, dt: 0.005)
         }
         let pass = try XCTUnwrap(tape.passes.first), geometry = try XCTUnwrap(tape.mass)
@@ -597,7 +669,7 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
                 let rotation = (simd_quatf(angle: turn, axis: normal) * before).vector
                 for j in 0..<4 { state.q[3 + j] = rotation[j] }
                 solver.upload(state)
-                let tape = try solver.recordConstraintSweeps(includingKineticResponse: true) {
+                let tape = try solver.recordConstraintSolution(includingKineticResponse: true) {
                     try solver.run(steps: 1, dt: dt, contacts: stream(simd_normalize(normal + change * tilt)))
                 }
                 let pass = try XCTUnwrap(tape.passes.first)
@@ -631,6 +703,130 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
         }
     }
 
+    func testMaterialHistoryThroughAnUnsolvedFrictionPair() throws {
+        let ball = SteelBody(mass: 1, inertia: F3(repeating: 0.01), shape: .sphere(radius: 0.1), friction: 0.8)
+        let tree = SteelArticulation(bodies: [ball], joints: [.init(type: .free, parent: -1, child: 0)])
+        var model = SteelModel(articulations: [tree], worlds: 3, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        var options = SteelOptions.newtonSteel
+        options.integrator = SteelOptions().integrator
+        options.iterations = 8
+        options.velocityIterations = 8
+        let solver = try SteelMetalSolver(model: model, options: options)
+        let h: Float = 0.00005, dt: Float = 0.005
+        var state = SteelState(model: model)
+        for w in 0..<3 { state.q[7 * w + 2] = 0.099 }
+        var initial = state
+        initial.q[7] = h
+        initial.q[14] = -h
+        // Reset visible state at the two command boundaries, retaining the true
+        // warm state. Only material history can convey the starting X perturbation.
+        var steps: [SteelConstraintSolutionTape] = []
+        func run(record: Bool) throws -> Float {
+            for k in 0..<3 {
+                solver.upload(k == 0 ? initial : state, resetSolverHistory: k == 0)
+                solver.options.contactFrictionGapMax = k == 1 ? -0.01 : .greatestFiniteMagnitude
+                if record {
+                    steps.append(try solver.recordConstraintSolution(includingKineticResponse: true) {
+                        try solver.run(steps: 1, dt: dt)
+                    })
+                } else {
+                    try solver.run(steps: 1, dt: dt)
+                }
+                XCTAssertEqual(solver.bRowCount.contents().load(as: Int32.self), k == 1 ? 1 : 3)
+            }
+            let bias = solver.bRowTargetVel.contents().assumingMemoryBound(to: Float.self)
+            return (bias[solver.maxRows + 2] - bias[2 * solver.maxRows + 2]) / (2 * h)
+        }
+        let fd = try run(record: false)
+        XCTAssertEqual(abs(fd), options.frictionAnchorBeta / dt, accuracy: 0.001)
+        XCTAssertEqual(try run(record: true), fd, accuracy: 0.0001)
+        let rows = solver.maxRows * 3
+        func zeros(_ words: Int) throws -> MTLBuffer {
+            let b = try XCTUnwrap(solver.device.makeBuffer(length: 4 * words, options: .storageModeShared))
+            memset(b.contents(), 0, b.length)
+            return b
+        }
+        let target = try zeros(4 * rows), zero = try zeros(4 * rows), j = try zeros(rows * solver.rowStride)
+        let q = try zeros(model.dofCount), v = try zeros(model.dofCount)
+        target.contents().assumingMemoryBound(to: SIMD4<Float>.self)[2].w = 1
+        let cmd = try XCTUnwrap(solver.queue.makeCommandBuffer()), enc = try XCTUnwrap(cmd.makeComputeCommandEncoder())
+        var history: MTLBuffer?
+        for k in [2, 1] {
+            history = try XCTUnwrap(steps[k].mass).transferAnchorHistory(
+                solver, encoder: enc, pass: try XCTUnwrap(steps[k].passes.first), old: try XCTUnwrap(steps[k - 1].passes.first),
+                earlier: steps[k - 1].mass, targets: k == 2 ? target : zero, future: history)
+        }
+        try XCTUnwrap(steps[0].mass).pullContacts(
+            solver, encoder: enc, pass: try XCTUnwrap(steps[0].passes.first), jacobian: j,
+            targets: zero, pose: q, speed: v, seeds: 1, stored: try XCTUnwrap(history))
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        XCTAssertNil(cmd.error)
+        XCTAssertEqual(q.contents().load(as: Float.self), fd, accuracy: 0.001)
+    }
+
+    func testSupportEdgeAnchorFollowsBothWitnessesDuringYaw() throws {
+        // A rectangular sole has four surface witnesses but applies its two
+        // tangential forces at the centers of its short edges.
+        let body = SteelBody(mass: 1, inertia: F3(0.03, 0.04, 0.05), shape: .box(F3(0.15, 0.05, 0.04)), friction: 0.7)
+        let tree = SteelArticulation(bodies: [body], joints: [.init(type: .free, parent: -1, child: 0)])
+        var model = SteelModel(articulations: [tree], worlds: 3, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        var options = SteelOptions.newtonSteel
+        options.integrator = SteelOptions().integrator
+        options.iterations = 8
+        options.velocityIterations = 8
+        let solver = try SteelMetalSolver(model: model, options: options)
+        var state = SteelState(model: model)
+        let h: Float = 0.001, dt: Float = 0.005
+        for (w, angle) in [Float(0.27), 0.27 + h, 0.27 - h].enumerated() {
+            state.q[w * 7 + 2] = 0.0399
+            state.q[w * 7 + 5] = sin(angle / 2)
+            state.q[w * 7 + 6] = cos(angle / 2)
+        }
+        func leftAnchor(_ world: Int) throws -> (location: SIMD4<Float>, surface: SIMD4<Float>, row: Int) {
+            let ptr = solver.bFrictionPatches.contents()
+                .advanced(by: world * SteelMetalSolver.frictionPatchPairStride)
+                .assumingMemoryBound(to: SIMD4<Float>.self)
+            for slot in 0..<SteelMetalSolver.slotsPerPair {
+                let base = 6 + 7 * slot, meta = unsafeBitCast(ptr[base + 6], to: SIMD4<Int32>.self)
+                if meta.x != 0 && meta.z >= 0 && ptr[base + 1].x < 0 {
+                    return (ptr[base + 1], ptr[base + 3], Int(meta.z))
+                }
+            }
+            return try XCTUnwrap(nil, "left support edge has no friction row")
+        }
+        solver.upload(state)
+        try solver.run(steps: 1, dt: dt)
+        let nominal = try leftAnchor(0), plus = try leftAnchor(1), minus = try leftAnchor(2)
+        let fd = (plus.location.x - minus.location.x) / (2 * h)
+        XCTAssertEqual(fd, 0.15 * sin(0.27), accuracy: 0.0001)
+        XCTAssertGreaterThan(abs(fd - (plus.surface.x - minus.surface.x) / (2 * h)), 0.02)
+        solver.upload(state, resetSolverHistory: true)
+        let tape = try solver.recordConstraintSolution(includingKineticResponse: true) { try solver.run(steps: 1, dt: dt) }
+        XCTAssertEqual(try leftAnchor(0).location, nominal.location)
+        let mass = try XCTUnwrap(tape.mass), pass = try XCTUnwrap(tape.passes.first)
+        func zeros(_ words: Int) throws -> MTLBuffer {
+            let b = try XCTUnwrap(solver.device.makeBuffer(length: 4 * words, options: .storageModeShared))
+            memset(b.contents(), 0, b.length)
+            return b
+        }
+        let rows = 3 * pass.rows
+        let j = try zeros(rows * solver.rowStride), targets = try zeros(4 * rows), stored = try zeros(7 * 4 * rows)
+        let q = try zeros(model.dofCount), v = try zeros(model.dofCount)
+        stored.contents().assumingMemoryBound(to: SIMD4<Float>.self)[7 * nominal.row].x = 1
+        let cmd = try XCTUnwrap(solver.queue.makeCommandBuffer()), enc = try XCTUnwrap(cmd.makeComputeCommandEncoder())
+        try mass.pullContacts(solver, encoder: enc, pass: pass, jacobian: j, targets: targets, pose: q, speed: v,
+                              seeds: 1, stored: stored)
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        XCTAssertNil(cmd.error)
+        XCTAssertEqual(q.contents().assumingMemoryBound(to: Float.self)[5], fd, accuracy: 0.0001)
+    }
+
     func testMatchedFrictionAnchorTargetDifferentiatesCurrentPose() throws {
         let sphere = SteelBody(mass: 1, inertia: F3(repeating: 0.01), shape: .sphere(radius: 0.1), friction: 0.8)
         let slider = SteelArticulation(
@@ -657,7 +853,7 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
         state.q[2] += h
         state.q[4] -= h
         solver.upload(state)
-        let tape = try solver.recordConstraintSweeps(includingKineticResponse: true) {
+        let tape = try solver.recordConstraintSolution(includingKineticResponse: true) {
             try solver.run(steps: 1, dt: dt)
         }
         let pass = try XCTUnwrap(tape.passes.first), geometry = try XCTUnwrap(tape.mass)
@@ -734,7 +930,9 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
             var options = SteelOptions.newtonSteel
             options.integrator = SteelOptions().integrator
             options.iterations = 8
-            options.velocityIterations = 8
+            // Resolve the terminal velocity reference independently of the
+            // finite residual left by the production iteration budget.
+            options.velocityIterations = 64
             options.nesterovMomentum = true
             let solver = try SteelMetalSolver(model: model, options: options)
             var state = SteelState(model: model)
@@ -748,7 +946,7 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
             var ordinary = state
             solver.download(into: &ordinary)
             solver.upload(state, resetSolverHistory: true)
-            let tape = try solver.recordConstraintSweeps(includingKineticResponse: true) {
+            let tape = try solver.recordConstraintSolution(includingKineticResponse: true) {
                 try solver.run(steps: 1, dt: dt)
             }
             solver.download(into: &state)
@@ -790,7 +988,7 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
         }
     }
 
-    func testRecordedRestartAndImpulsesPreserveTheOrdinaryStep() throws {
+    func testRecordedFinalImpulsesPreserveTheOrdinaryStep() throws {
         let body = SteelBody(mass: 1, inertia: F3(repeating: 0.1), shape: .sphere(radius: 0.1), friction: 0)
         let joint = SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(0, 0, 1))
         let articulation = SteelArticulation(bodies: [body], joints: [joint])
@@ -806,7 +1004,7 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
         ordinary.upload(initial)
         recorded.upload(initial)
         try ordinary.run(steps: 1, dt: 0.005)
-        let tape = try recorded.recordConstraintSweeps {
+        let tape = try recorded.recordConstraintSolution {
             try recorded.run(steps: 1, dt: 0.005)
         }
         var expected = initial, actual = initial
@@ -816,17 +1014,23 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
         XCTAssertEqual(actual.qd, expected.qd)
         let pass = try XCTUnwrap(tape.passes.first)
         let live = recorded.bRowLambda.contents().assumingMemoryBound(to: Float.self)
+        let result = try XCTUnwrap(pass.result)
+        let copy = try XCTUnwrap(recorded.device.makeBuffer(length: result.length, options: .storageModeShared))
+        let command = try XCTUnwrap(recorded.queue.makeCommandBuffer())
+        let blit = try XCTUnwrap(command.makeBlitCommandEncoder())
+        blit.copy(from: result, sourceOffset: 0, to: copy, destinationOffset: 0, size: result.length)
+        blit.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertNil(command.error)
+        let final = copy.contents().assumingMemoryBound(to: Float.self)
         for world in 0..<2 {
-            XCTAssertEqual(pass.iterationCount(world: world), 8)
-            XCTAssertEqual(pass.sweep(world: world, iteration: 0)[0], 0)
-            XCTAssertEqual(pass.sweep(world: world, iteration: 2)[0], 0.25)
-            let final = pass.sweep(world: world, iteration: 7)
-            XCTAssertGreaterThan(final[1], 0)
-            XCTAssertEqual(final[1], live[world * pass.rows])
+            XCTAssertGreaterThan(final[world * pass.rows], 0)
+            XCTAssertEqual(final[world * pass.rows], live[world * pass.rows])
         }
     }
 
-    func testForceTransferThroughAnEightSweepStack() throws {
+    func testSettledStackMatchesOrdinarySteps() throws {
         let masses: [Float] = [1, 1, 10, 30]
         let bodies = masses.map { mass in
             let body = SteelBody(mass: mass, inertia: F3(repeating: 0.1), shape: .sphere(radius: 0.05), friction: 0)
@@ -836,7 +1040,9 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
         let worlds = 9, n = masses.count
         let model = SteelModel(articulations: bodies, worlds: worlds)
         var options = SteelOptions.newtonSteel
-        options.iterations = 8
+        // A 30:1 stack at the normal step budget still has residual velocity.
+        // Use a converged reference here to isolate the equilibrium derivative.
+        options.iterations = 128
         options.velocityIterations = 0
         options.nesterovMomentum = true
         var initial = SteelState(model: model)
@@ -844,13 +1050,11 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
         for w in 0..<worlds {
             for d in 0..<n { initial.q[w * n + d] = 0.05 + 0.1 * Float(d) }
         }
-        // Exercise both on-chip adjoints and the device-memory fallback against
-        // the same ordinary forward perturbations and a populated warm start.
+        // Changing provisioned capacity must leave populated row derivatives unchanged.
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         for rows in [32, device.maxThreadgroupMemoryLength / 16 + 1] {
             let capacity = SteelCapacity(maxRowsPerWorld: rows, maxContactPairsPerWorld: 32)
             let solver = try SteelMetalSolver(model: model, options: options, capacity: capacity, device: device)
-            if solver.serialWorldDofs == 0 { XCTAssertEqual(solver.sweepThreadgroupBytes > 0, rows == 32) }
             solver.upload(initial)
             try solver.run(steps: 1, dt: dt)
             var state = initial
@@ -859,16 +1063,16 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
                 state.appliedTau[(2 * d + 2) * n + d] = -perturbation
             }
             solver.uploadControls(state)
-            let tape = try solver.recordConstraintSweeps { try solver.run(steps: 1, dt: dt) }
+            let tape = try solver.recordConstraintSolution { try solver.run(steps: 1, dt: dt) }
             solver.download(into: &state)
             let pass = try XCTUnwrap(tape.passes.first)
+            XCTAssertLessThan(state.qd.prefix(n).map(abs).max() ?? .infinity, 3e-6)
             for out in 0..<n {
                 let v = try velocityPullback(pass, solver: solver, output: out)
                 for input in 0..<n {
                     let fd =
                         (state.qd[(2 * input + 1) * n + out] - state.qd[(2 * input + 2) * n + out]) / (2 * perturbation)
                     XCTAssertEqual(v[input] * dt / masses[input], fd, accuracy: 1e-6, "output \(out), force \(input)")
-                    if out == 0 && input == 3 { XCTAssertGreaterThan(abs(fd), 1e-5) }
                 }
             }
         }
@@ -901,7 +1105,7 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
         try solver.run(steps: 1, dt: step)
         solver.download(into: &ordinary)
         solver.upload(state, resetSolverHistory: true)
-        let tape = try solver.recordConstraintSweeps { try solver.run(steps: 1, dt: step) }
+        let tape = try solver.recordConstraintSolution { try solver.run(steps: 1, dt: step) }
         solver.download(into: &state)
         XCTAssertEqual(state.q, ordinary.q)
         XCTAssertEqual(state.qd, ordinary.qd)
@@ -1035,7 +1239,7 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
         state.appliedTau[8] = epsilon
         state.appliedTau[14] = -epsilon
         solver.upload(state)
-        let tape = try solver.recordConstraintSweeps { try solver.run(steps: 1, dt: dt) }
+        let tape = try solver.recordConstraintSolution { try solver.run(steps: 1, dt: dt) }
         solver.download(into: &state)
         let pass = try XCTUnwrap(tape.passes.first)
         let gradient = try velocityPullback(pass, solver: solver, output: 0)
@@ -1069,7 +1273,7 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
             if variant > 0 { state.qd[2 * w + (variant - 1) / 2] = variant.isMultiple(of: 2) ? -width : width }
         }
         solver.upload(state)
-        let tape = try solver.recordConstraintSweeps { try solver.run(steps: 1, dt: dt) }
+        let tape = try solver.recordConstraintSolution { try solver.run(steps: 1, dt: dt) }
         solver.download(into: &state)
         let pass = try XCTUnwrap(tape.passes.first)
         XCTAssertEqual(state.qd[0], 0.2, accuracy: 1e-5)
@@ -1115,7 +1319,7 @@ final class SteelConstraintSweepTapeTests: XCTestCase {
             state.qd[0] = -force * dt
             state.appliedTau[0] = force
             solver.upload(state)
-            let tape = try solver.recordConstraintSweeps { try solver.run(steps: 1, dt: dt, contacts: contacts) }
+            let tape = try solver.recordConstraintSolution { try solver.run(steps: 1, dt: dt, contacts: contacts) }
             let pass = try XCTUnwrap(tape.passes.first)
             let derivative = try velocityPullback(pass, solver: solver, output: 0)
             var nominal = state

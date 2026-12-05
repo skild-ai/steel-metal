@@ -89,6 +89,7 @@ public enum SteelShaderResources {
             source("Shared/ContactHistory"),
             source("Shared/ContactGeometry"),
             source("Shared/FrictionAnchorHistory"),
+            source("Serial/FrictionFootprintDifferential"),
             source("Shared/SerialContactState"),
             source("Shared/SleepPolicy"),
             source("Shared/ContactReduction"),

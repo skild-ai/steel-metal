@@ -4,9 +4,8 @@
 import Metal
 import Scene
 
-/// Branch data for differentiating the finite sequence of immediate projected
-/// sweeps. Each pass has independent warm impulses and a restart schedule.
-final class SteelConstraintSweepTape {
+/// Constraint solution and row geometry at the end of each physics solve pass.
+final class SteelConstraintSolutionTape {
     // The forward step builds these once, before either position or velocity solves.
     // A new physics step gets its own copy even in a multi-step recording.
     var positionWarmRejection, terminalWarmRejection: MTLBuffer?
@@ -23,11 +22,11 @@ final class SteelConstraintSweepTape {
     private var anchorInputs: MTLBuffer?
     func recordAnchors(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, pairs: Int) throws -> MTLBuffer {
         let slots = max(pairs, 1) * SteelMetalSolver.slotsPerPair
-        let bytes = slots * 15 * 16
+        let bytes = slots * 26 * 16
         guard bytes <= solver.device.maxBufferLength,
             let buffer = solver.device.makeBuffer(length: bytes, options: .storageModePrivate)
         else { throw SteelMetalRunError.scratchAllocationFailed(name: "matched friction anchors", bytes: bytes) }
-        guard let lib = solver.sweepLibrary else { throw SteelMetalRunError.commandBufferUnavailable }
+        guard let lib = solver.constraintPullbackLibrary else { throw SteelMetalRunError.commandBufferUnavailable }
         let clear = try SteelShaderResources.backwardPipeline("steel_clear_anchor_matches", in: lib)
         encoder.setBuffer(buffer, offset: 0, index: 0)
         solver.dispatch(encoder, clear, threads: slots)
@@ -52,16 +51,16 @@ final class SteelConstraintSweepTape {
             self.targetSlopes = targetSlopes
             incomingSpeed =
                 recordVelocities
-                ? try SteelConstraintSweepTape.snapshot(solver.bQdWork, solver: solver, encoder: encoder) : nil
+                ? try SteelConstraintSolutionTape.snapshot(solver.bQdWork, solver: solver, encoder: encoder) : nil
             forceSpeed =
-                kinetic ? try SteelConstraintSweepTape.snapshot(solver.bVHat, solver: solver, encoder: encoder) : nil
+                kinetic ? try SteelConstraintSolutionTape.snapshot(solver.bVHat, solver: solver, encoder: encoder) : nil
             func snapshot(_ source: MTLBuffer) throws -> MTLBuffer {
-                try SteelConstraintSweepTape.snapshot(source, solver: solver, encoder: encoder)
+                try SteelConstraintSolutionTape.snapshot(source, solver: solver, encoder: encoder)
             }
             if solver.factorRows && kinetic {
                 jacobian = try snapshot(solver.bRowJ)
                 physicalJacobian = jacobian
-                guard let lib = solver.sweepLibrary,
+                guard let lib = solver.constraintPullbackLibrary,
                     let y = solver.device.makeBuffer(length: solver.bRowY.length, options: .storageModePrivate)
                 else { throw SteelMetalRunError.commandBufferUnavailable }
                 response = y
@@ -96,7 +95,7 @@ final class SteelConstraintSweepTape {
     ) throws -> MTLBuffer {
         let bytes = length ?? source.length
         guard let out = solver.device.makeBuffer(length: bytes, options: .storageModePrivate) else {
-            throw SteelConfigurationError.unsupported("constraint sweep input exceeds Metal buffer capacity")
+            throw SteelConfigurationError.unsupported("constraint solution input exceeds Metal buffer capacity")
         }
         encoder.setBuffer(source, offset: 0, index: 0)
         encoder.setBuffer(out, offset: 0, index: 1)
@@ -107,39 +106,21 @@ final class SteelConstraintSweepTape {
     }
 
     final class Pass {
-        let worlds, rows, maxIterations, sweepPitch: Int
+        let worlds, rows: Int
         var kineticPrediction: SteelLinkedFlowDifferential.Prediction?
         private(set) var physicalJacobian: MTLBuffer?
         let params: SteelMetalSolver.Params
         private(set) var inputs: [MTLBuffer] = []
-        let storage: MTLBuffer
         private(set) var targetSlopes: MTLBuffer?
         private(set) var incomingSpeed: MTLBuffer?
         private var forceSpeed: MTLBuffer?
-        private var endSpeed: MTLBuffer?
+        private var solveRHS, endSpeed: MTLBuffer?
+        private(set) var result: MTLBuffer?
 
         init(solver: SteelMetalSolver, params: SteelMetalSolver.Params) throws {
             worlds = solver.model.worldCount
             rows = solver.maxRows
-            maxIterations = Int(max(params.iterations, params.velocityIterations))
             self.params = params
-            let impulseWords = rows * (params.fuseVelocityLimits != 0 && params.clampsDrivenVelocities != 0 ? 2 : 1)
-            sweepPitch = 1 + impulseWords + rows + (rows + 7) / 8 + Int(params.closureExtraIters) * rows
-            // The first region is the regular solve plan (int2 per row).
-            // Then one actual iteration count per world and, for each
-            // sweep/world, its restart coefficient, impulses, optional motor projections,
-            // tangent residuals and one branch byte per disjoint tangent pair.
-            let limit = min(solver.device.maxBufferLength / 4, Int(UInt32.max))
-            let prefix = 2 * worlds * rows
-            guard prefix <= limit - worlds, sweepPitch <= limit / worlds,
-                maxIterations <= (limit - prefix - worlds) / (worlds * sweepPitch),
-                let storage = solver.device.makeBuffer(
-                    length: 4 * (prefix + worlds + maxIterations * worlds * sweepPitch), options: .storageModeShared)
-            else { throw SteelConfigurationError.unsupported("constraint sweep tape exceeds Metal buffer capacity") }
-            // Empty worlds and skipped refinement passes exit before writing their count.
-            memset(storage.contents().advanced(by: 4 * prefix), 0, worlds * 4)
-            self.storage = storage
-            storage.label = "Steel recorded solve plan and sweeps"
         }
 
         func captureInputs(
@@ -154,79 +135,61 @@ final class SteelConstraintSweepTape {
             let metaWords =
                 8 * capacity + (solver.compoundPatches == nil ? 0 : SteelMetalSolver.compoundLinkWords(rows: capacity))
             inputs = try [
-                SteelConstraintSweepTape.snapshot(
+                SteelConstraintSolutionTape.snapshot(
                     solver.bRowBlockMeta, length: 4 * metaWords, solver: solver, encoder: encoder),
-                SteelConstraintSweepTape.snapshot(solver.bRowCount, solver: solver, encoder: encoder),
+                SteelConstraintSolutionTape.snapshot(solver.bRowCount, solver: solver, encoder: encoder),
                 system.jacobian, system.response, system.diagonal,
                 system.types, system.parents, system.friction, system.bounds, system.flags, system.closure, system.mass,
-                SteelConstraintSweepTape.snapshot(solver.bRowLambda, solver: solver, encoder: encoder),
+                SteelConstraintSolutionTape.snapshot(solver.bRowLambda, solver: solver, encoder: encoder),
             ]
         }
 
-        func copy(solver: SteelMetalSolver, input: MTLBuffer, encoder: MTLComputeCommandEncoder) throws {
-            inputs.append(try SteelConstraintSweepTape.snapshot(input, solver: solver, encoder: encoder))
+        func captureRHS(_ rhs: MTLBuffer, solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder) throws {
+            solveRHS = try SteelConstraintSolutionTape.snapshot(rhs, solver: solver, encoder: encoder)
         }
 
         func captureEnd(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder) throws {
-            guard incomingSpeed != nil else { return }
-            endSpeed = try SteelConstraintSweepTape.snapshot(solver.bVOut, solver: solver, encoder: encoder)
+            result = try SteelConstraintSolutionTape.snapshot(solver.bRowLambda, solver: solver, encoder: encoder)
+            endSpeed = try SteelConstraintSolutionTape.snapshot(solver.bVOut, solver: solver, encoder: encoder)
         }
 
-        /// Transpose the executed sweeps at fixed geometry and mass. The input
-        /// velocity and impulse seeds are overwritten with their cotangents. Zero
-        /// status once per chain so a later reverse pass preserves its first failure.
-        /// Incoming receives the extra derivative through a within-step slip event.
+        static func adjointWordsPerWorld(_ solver: SteelMetalSolver) -> Int {
+            // Match SteelConstraintProjection and the Krylov workspace in Metal.
+            let dofs = solver.model.dofCount / solver.model.worldCount
+            return (26 * solver.maxRows + 3 * dofs + 4) & ~3
+        }
+
         func encodePullback(
             solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, velocity: MTLBuffer,
             impulse: MTLBuffer, rhs: MTLBuffer, status: MTLBuffer, incoming: MTLBuffer, seeds: Int = 1,
-            response: MTLBuffer? = nil, jacobian: MTLBuffer? = nil
+            response: MTLBuffer? = nil, jacobian: MTLBuffer? = nil, workspace: MTLBuffer? = nil
         ) throws {
-            guard inputs.count == 14, let nativePipeline = solver.reverseSweepPipeline else {
-                throw SteelConfigurationError.unsupported("constraint sweep capture is incomplete")
+            guard inputs.count == 13, let nativePipeline = solver.constraintPullback,
+                let result, let solveRHS, let endSpeed
+            else { throw SteelConfigurationError.unsupported("constraint solution recording is incomplete") }
+            let pipeline = try solver.factorRows && physicalJacobian != nil ? solver.physicalConstraintPullback() : nativePipeline
+            let stride = Self.adjointWordsPerWorld(solver)
+            let words = seeds * worlds * stride
+            guard words <= solver.device.maxBufferLength / 4 else {
+                throw SteelMetalRunError.scratchAllocationFailed(name: "constraint adjoint", bytes: words * 4)
             }
-            let pipeline =
-                try solver.factorRows && physicalJacobian != nil ? solver.physicalSweepPullback() : nativePipeline
-            let scratchWords = seeds * worlds * rows * 2
-            let scratch: MTLBuffer
-            if solver.sweepThreadgroupBytes > 0 {
-                scratch = rhs  // The cooperative variant keeps all its scratch in threadgroup memory.
-            } else if let buffer = solver.device.makeBuffer(length: scratchWords * 4, options: .storageModePrivate) {
-                scratch = buffer
-            } else {
-                throw SteelConfigurationError.unsupported("constraint sweep pullback exceeds Metal buffer capacity")
-            }
+            guard let scratch = workspace ?? solver.device.makeBuffer(length: words * 4, options: .storageModePrivate),
+                scratch.length >= words * 4
+            else { throw SteelMetalRunError.scratchAllocationFailed(name: "constraint adjoint", bytes: words * 4) }
             var pp = params
             encoder.setBytes(&pp, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
             let model = solver.bModel
-            let buffers =
-                inputs + [
-                    storage, model["dofArticulation"]!, model["artDofCount"]!,
-                    model["artLStart"]!, velocity, impulse, rhs, scratch, status, incoming,
-                ]
+            let buffers = inputs + [
+                result, solveRHS, endSpeed, model["dofArticulation"]!, model["artDofCount"]!, model["artLStart"]!,
+                velocity, impulse, rhs, incoming, status, scratch, response ?? rhs, jacobian ?? rhs,
+            ]
             for (i, buffer) in buffers.enumerated() { encoder.setBuffer(buffer, offset: 0, index: i + 1) }
-            var geometry: UInt32 = response == nil ? 0 : 1
-            encoder.setBuffer(response ?? rhs, offset: 0, index: 25)
-            var primal = rhs
-            if jacobian != nil {
-                guard response != nil, endSpeed != nil, incomingSpeed != nil,
-                    physicalJacobian != nil || !solver.factorRows,
-                    let work = solver.device.makeBuffer(length: velocity.length, options: .storageModePrivate)
-                else {
-                    throw SteelConfigurationError.unsupported("moving row pullback requires physical sweep velocities")
-                }
-                geometry = 3
-                primal = work
-            }
-            for (i, b) in [jacobian ?? rhs, endSpeed ?? rhs, primal, incomingSpeed ?? rhs].enumerated() {
-                encoder.setBuffer(b, offset: 0, index: 27 + i)
-            }
-            encoder.setBytes(&geometry, length: 4, index: 26)
-            if solver.sweepThreadgroupBytes > 0 {
-                encoder.setThreadgroupMemoryLength(solver.sweepThreadgroupBytes, index: 0)
-                solver.dispatch(encoder, pipeline, threads: 32 * worlds * seeds, threadgroup: 32)
-            } else {
-                solver.dispatch(encoder, pipeline, threads: worlds * seeds)
-            }
+            var geometry: UInt32 = response == nil ? 0 : jacobian == nil ? 1 : 3
+            encoder.setBytes(&geometry, length: 4, index: 28)
+            encoder.setBuffer(incomingSpeed ?? endSpeed, offset: 0, index: 29)
+            let directCapacity = min(rows, 80)
+            encoder.setThreadgroupMemoryLength(4 * directCapacity * (directCapacity + 4), index: 0)
+            solver.dispatch(encoder, pipeline, threads: 32 * worlds * seeds, threadgroup: 32)
         }
 
         /// Accumulate this pass's RHS cotangent on gap, incoming speed, free speed and target.
@@ -236,7 +199,7 @@ final class SteelConstraintSweepTape {
             solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, rhs: MTLBuffer, rowInputs: MTLBuffer,
             seeds: Int = 1
         ) throws {
-            guard let targetSlopes, let pipeline = solver.sweepTargetPullback,
+            guard let targetSlopes, let pipeline = solver.constraintTargetPullback,
                 rhs.length >= seeds * worlds * rows * 4, rowInputs.length >= seeds * worlds * rows * 16
             else { throw SteelConfigurationError.unsupported("incomplete constraint target pullback") }
             var args = SIMD4(UInt32(rows), UInt32(params.velocityPass != 0 ? 1 : 0), UInt32(worlds * rows), 0)
@@ -251,7 +214,7 @@ final class SteelConstraintSweepTape {
             _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder,
             rhs: MTLBuffer, jacobian: MTLBuffer, seeds: Int
         ) throws {
-            guard let library = solver.sweepLibrary, let targetSlopes, let incomingSpeed, let forceSpeed
+            guard let library = solver.constraintPullbackLibrary, let targetSlopes, let incomingSpeed, let forceSpeed
             else { throw SteelConfigurationError.unsupported("missing row target speeds") }
             var p = params, prediction: UInt32 = kineticPrediction == nil ? 0 : 1
             encoder.setBytes(&p, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
@@ -274,7 +237,7 @@ final class SteelConstraintSweepTape {
         ) throws {
             guard let curve = kineticPrediction, let j = physicalJacobian else { return }
             let n = solver.model.dofCount
-            guard let library = solver.sweepLibrary,
+            guard let library = solver.constraintPullbackLibrary,
                 let projected = solver.device.makeBuffer(
                     length: 4 * n * seeds,
                     options: .storageModePrivate)
@@ -299,17 +262,7 @@ final class SteelConstraintSweepTape {
             solver.dispatch(encoder, pull, threads: seeds * n)
         }
 
-        /// Access only after the recorded command buffer completes.
-        func iterationCount(world: Int) -> Int {
-            let log = storage.contents().assumingMemoryBound(to: Float.self)
-            return Int(log[2 * worlds * rows + world])
-        }
 
-        func sweep(world: Int, iteration: Int) -> UnsafeBufferPointer<Float> {
-            let log = storage.contents().assumingMemoryBound(to: Float.self)
-            let start = 2 * worlds * rows + worlds + (iteration * worlds + world) * sweepPitch
-            return UnsafeBufferPointer(start: log + start, count: rows + 1)
-        }
     }
 
     private(set) var passes: [Pass] = []
@@ -359,17 +312,17 @@ final class SteelConstraintSweepTape {
     }
 }
 
-extension SteelConstraintSweepTape {
+extension SteelConstraintSolutionTape {
     struct StoredContactState {
         let position, terminal, frame: MTLBuffer
-        let anchors: MTLBuffer?
+        let anchors, interval: MTLBuffer?
     }
 
     func transferContactHistory(
-        _ solver: SteelMetalSolver, to earlier: SteelConstraintSweepTape,
-        encoder: MTLComputeCommandEncoder, incoming: MTLBuffer, targets: MTLBuffer, future: MTLBuffer?
+        _ solver: SteelMetalSolver, to earlier: SteelConstraintSolutionTape,
+        encoder: MTLComputeCommandEncoder, incoming: MTLBuffer, targets: MTLBuffer, future: MTLBuffer?, interval: MTLBuffer?
     ) throws -> StoredContactState {
-        guard let first = passes.first, let old = earlier.passes.first, let warmTransfer, let lib = solver.sweepLibrary
+        guard let first = passes.first, let old = earlier.passes.first, let warmTransfer, let lib = solver.constraintPullbackLibrary
         else { throw SteelConfigurationError.unsupported("incomplete warm impulse recording") }
         let rows = first.rows * first.worlds
         func allocate(_ words: Int = 1) throws -> MTLBuffer {
@@ -380,9 +333,9 @@ extension SteelConstraintSweepTape {
             return b
         }
         let anchors = try mass?.transferAnchorHistory(
-            solver, encoder: encoder, pass: first, old: old, targets: targets, future: future)
+            solver, encoder: encoder, pass: first, old: old, earlier: earlier.mass, targets: targets, future: future)
         let stored = try StoredContactState(
-            position: allocate(), terminal: allocate(), frame: allocate(8), anchors: anchors)
+            position: allocate(), terminal: allocate(), frame: allocate(8), anchors: anchors, interval: interval)
         var params = first.params
         encoder.setBytes(&params, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
         for (i, b) in [
@@ -409,15 +362,15 @@ extension SteelConstraintSweepTape {
     /// for their producers. The force cotangent is complete at fixed q and v.
     struct MotionInputs {
         let directPose, incoming, force, targets, initialImpulses, status, response: MTLBuffer
-        let jacobian: MTLBuffer?
+        let jacobian, interval: MTLBuffer?
     }
 
     func encodeMotionPullback(
         _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder,
         poseSeed: MTLBuffer, speedSeed: MTLBuffer, seeds: Int = 1, speedSeedOffset: Int = 0,
-        workspace: SteelSweepWorkspace? = nil, stored: StoredContactState? = nil
+        workspace: SteelBackwardWorkspace? = nil, stored: StoredContactState? = nil, carryInterval: Bool = false
     ) throws -> MotionInputs {
-        guard let first = passes.first, let physicalJ = first.physicalJacobian, let lib = solver.sweepLibrary
+        guard let first = passes.first, let physicalJ = first.physicalJacobian, let lib = solver.constraintPullbackLibrary
         else {
             throw SteelConfigurationError.unsupported("a recorded step with independent kinetic clocks is required")
         }
@@ -442,6 +395,7 @@ extension SteelConstraintSweepTape {
         let positional = try buffer(n), work = try buffer(n), slip = try buffer(n)
         let impulse = try buffer(capacity, zero: true), rhs = try buffer(capacity)
         let targets = try buffer(4 * capacity, zero: true), status = try buffer(w, zero: true, reusable: false)
+        let constraintWorkspace = try buffer(w * Pass.adjointWordsPerWorld(solver))
         func bind(_ values: [MTLBuffer], at first: Int) {
             for (i, b) in values.enumerated() { encoder.setBuffer(b, offset: 0, index: first + i) }
         }
@@ -458,6 +412,7 @@ extension SteelConstraintSweepTape {
             encoder.setBytes(&p, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
         }
         parameters()
+        var priorInterval: MTLBuffer?
         if let clocks = finalClocks {
             var width = UInt32(clocks.width)
             encoder.setBytes(&width, length: 4, index: 1)
@@ -468,7 +423,20 @@ extension SteelConstraintSweepTape {
                     pose, incoming, force, positional, work,
             ], at: 2)
             encoder.setBuffer(speedSeed, offset: speedSeedOffset, index: 6)
+            var hasLater: UInt32 = stored?.interval == nil ? 0 : 1
+            bind([clocks.interval.inputs, stored?.interval ?? poseSeed], at: 12)
+            encoder.setBytes(&hasLater, length: 4, index: 14)
             try run("steel_split_clock_pull", n)
+            if carryInterval {
+                let previous = try buffer(solver.model.articulationCount, reusable: false)
+                bind([solver.bModel["artDofStart"]!, clocks.interval.state, clocks.interval.carry, poseSeed], at: 1)
+                encoder.setBuffer(speedSeed, offset: speedSeedOffset, index: 5)
+                encoder.setBuffer(stored?.interval ?? poseSeed, offset: 0, index: 6)
+                encoder.setBytes(&hasLater, length: 4, index: 7)
+                encoder.setBuffer(previous, offset: 0, index: 8)
+                try run("steel_kinetic_interval_pull", solver.model.articulationCount)
+                priorInterval = previous
+            }
         } else {
             var separate: UInt32 = passes.contains { $0.params.velocityPass != 0 } ? 1 : 0
             encoder.setBytes(&separate, length: 4, index: 1)
@@ -488,7 +456,8 @@ extension SteelConstraintSweepTape {
             }
             try pass.encodePullback(
                 solver: solver, encoder: encoder, velocity: work, impulse: impulse, rhs: rhs,
-                status: status, incoming: slip, seeds: seeds, response: response, jacobian: jacobian)
+                status: status, incoming: slip, seeds: seeds, response: response, jacobian: jacobian,
+                workspace: constraintWorkspace)
             if let jacobian {
                 try pass.accumulateTargetJacobian(solver, encoder: encoder, rhs: rhs, jacobian: jacobian, seeds: seeds)
             }
@@ -527,6 +496,6 @@ extension SteelConstraintSweepTape {
         try run("steel_contact_input_cotangent", n)
         return MotionInputs(
             directPose: pose, incoming: incoming, force: force, targets: targets, initialImpulses: impulse,
-            status: status, response: response, jacobian: jacobian)
+            status: status, response: response, jacobian: jacobian, interval: priorInterval)
     }
 }

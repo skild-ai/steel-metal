@@ -11,8 +11,8 @@ final class SteelExecutedStepResponse {
     private var lastStatus: MTLBuffer?
 
     init(_ solver: SteelMetalSolver) throws {
-        try solver.enableSweepPipelines()
-        guard let lib = solver.sweepLibrary else { throw SteelMetalRunError.commandBufferUnavailable }
+        try solver.enableConstraintPullback()
+        guard let lib = solver.constraintPullbackLibrary else { throw SteelMetalRunError.commandBufferUnavailable }
         seed = try SteelShaderResources.backwardPipeline("steel_endpoint_seed", in: lib)
         gather = try SteelShaderResources.backwardPipeline("steel_endpoint_gather", in: lib)
     }
@@ -31,15 +31,15 @@ final class SteelExecutedStepResponse {
 
     @discardableResult
     func encode(
-        _ solver: SteelMetalSolver, _ tape: SteelConstraintSweepTape, encoder: MTLComputeCommandEncoder,
+        _ solver: SteelMetalSolver, _ tape: SteelConstraintSolutionTape, encoder: MTLComputeCommandEncoder,
         inputs: MTLBuffer, output: MTLBuffer, first: Int? = nil, seeds: Int = 1, add: Bool = false,
-        command: MTLCommandBuffer? = nil, stored: SteelConstraintSweepTape.StoredContactState? = nil
-    ) throws -> (impulses: MTLBuffer, targets: MTLBuffer) {
+        command: MTLCommandBuffer? = nil, stored: SteelConstraintSolutionTape.StoredContactState? = nil, carryInterval: Bool = false
+    ) throws -> (impulses: MTLBuffer, targets: MTLBuffer, interval: MTLBuffer?) {
         let total = solver.model.dofCount, worlds = solver.model.worldCount
         let motion = try tape.encodeMotionPullback(
             solver, encoder: encoder, poseSeed: inputs, speedSeed: inputs,
             seeds: seeds, speedSeedOffset: 4 * total * seeds,
-            workspace: command.map { solver.sweepWorkspace.acquire(until: $0) }, stored: stored)
+            workspace: command.map { solver.backwardWorkspace.acquire(until: $0) }, stored: stored, carryInterval: carryInterval)
         let controls = try tape.encodeActuationPullback(solver, encoder: encoder, motion: motion, seeds: seeds)
         try tape.accumulateKickPullback(
             solver, encoder: encoder, motion: motion, controls: controls, seeds: seeds, stored: stored)
@@ -50,7 +50,7 @@ final class SteelExecutedStepResponse {
         }
         solver.dispatch(encoder, gather, threads: total * seeds)
         lastStatus = motion.status
-        return (motion.initialImpulses, motion.targets)
+        return (motion.initialImpulses, motion.targets, motion.interval)
     }
 
     func validate() throws {
@@ -58,17 +58,18 @@ final class SteelExecutedStepResponse {
         let codes = UnsafeBufferPointer(
             start: lastStatus.contents().assumingMemoryBound(to: Int32.self), count: lastStatus.length / 4)
         if let value = codes.first(where: { $0 != 0 }) {
-            throw SteelConfigurationError.unsupported("unhandled recorded constraint solve unit (code \(value))")
+            throw SteelMetalRunError.executionFailed(status: Int(value), message: "constraint adjoint did not converge")
         }
     }
 
-    func columns(_ solver: SteelMetalSolver, _ tape: SteelConstraintSweepTape) throws -> MTLBuffer {
+    func columns(_ solver: SteelMetalSolver, _ tape: SteelConstraintSolutionTape) throws -> MTLBuffer {
         if let exported { return exported }
         let total = solver.model.dofCount, worlds = solver.model.worldCount, n = total / worlds
         let result = try buffer(solver, words: 10 * n * total)
-        // Release temporary sweep adjoints between batches. Width is limited by
+        // Release temporary constraint adjoints between batches. Width is limited by
         // the sparse row allocation, independent of the size of the final matrix.
-        let bytesPerSeed = 4 * solver.bRowY.length + 64 * worlds * solver.maxRows + total * 64
+        let constraintBytes = 4 * worlds * SteelConstraintSolutionTape.Pass.adjointWordsPerWorld(solver)
+        let bytesPerSeed = constraintBytes + 4 * solver.bRowY.length + 64 * worlds * solver.maxRows + total * 64
         let batch = min(2 * n, max(1, 8 * 1024 * 1024 / bytesPerSeed))
         let inputs = try buffer(solver, words: 2 * batch * total)
         for first in stride(from: 0, to: 2 * n, by: batch) {

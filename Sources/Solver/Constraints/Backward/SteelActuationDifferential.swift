@@ -11,7 +11,7 @@ final class SteelActuationDifferential {
     private let transposeMass, transposeDrive: MTLComputePipelineState
 
     init(
-        _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, rows: SteelConstraintSweepTape.RowSystem,
+        _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, rows: SteelConstraintSolutionTape.RowSystem,
         params: SteelMetalSolver.Params
     ) throws {
         let kick = try solver.kickDifferential ?? SteelKickDifferential(solver)
@@ -19,7 +19,7 @@ final class SteelActuationDifferential {
         biasColumns = try kick.capture(solver, encoder: encoder, params: params)
         factors = rows.mass
         let n = solver.model.dofCount
-        guard let library = solver.sweepLibrary, n <= solver.device.maxBufferLength / 16,
+        guard let library = solver.constraintPullbackLibrary, n <= solver.device.maxBufferLength / 16,
             let storage = solver.device.makeBuffer(length: 16 * n, options: .storageModePrivate)
         else {
             throw SteelMetalRunError.scratchAllocationFailed(name: "actuator slopes", bytes: 16 * n)
@@ -41,8 +41,8 @@ final class SteelActuationDifferential {
     /// The result has three world-major planes per seed in the public control
     /// order: target position, target speed and generalized applied force.
     func pullback(
-        _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, first: SteelConstraintSweepTape.Pass,
-        jacobian: MTLBuffer, motion: SteelConstraintSweepTape.MotionInputs, seeds: Int
+        _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, first: SteelConstraintSolutionTape.Pass,
+        jacobian: MTLBuffer, motion: SteelConstraintSolutionTape.MotionInputs, seeds: Int
     ) throws -> MTLBuffer {
         let n = solver.model.dofCount
         guard seeds > 0, n <= solver.device.maxBufferLength / 12 / seeds,
@@ -68,10 +68,10 @@ final class SteelActuationDifferential {
     /// Adds derivatives through the mass solve and PD targets to the independent
     /// clock covectors. Geometry derivatives of the constraint rows are separate.
     func pullState(
-        _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, motion: SteelConstraintSweepTape.MotionInputs,
+        _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, motion: SteelConstraintSolutionTape.MotionInputs,
         controls: MTLBuffer, params: SteelMetalSolver.Params, seeds: Int
     ) throws {
-        guard let library = solver.sweepLibrary else { throw SteelMetalRunError.commandBufferUnavailable }
+        guard let library = solver.constraintPullbackLibrary else { throw SteelMetalRunError.commandBufferUnavailable }
         let pipeline = try SteelShaderResources.backwardPipeline("steel_kick_state_pull", in: library)
         var p = params
         encoder.setBytes(&p, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)

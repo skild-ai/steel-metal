@@ -3,7 +3,10 @@
 
 kernel void steel_clear_anchor_matches(device SteelAnchorInput* anchors [[buffer(0)]],
                                        uint index [[thread_position_in_grid]]) {
-    anchors[index].selection.x = 0;
+    anchors[index].selection = 0;
+    anchors[index].material = -1;
+    anchors[index].footprint.anchors = -1;
+    anchors[index].footprint.tangentRow = -1;
 }
 
 inline kinetic_differential::Vector steel_anchor_vector(float3 v, float3 d) {

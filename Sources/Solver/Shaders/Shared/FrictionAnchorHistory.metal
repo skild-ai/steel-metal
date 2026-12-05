@@ -120,7 +120,7 @@ struct Footprint {
 };
 
 template<typename Data>
-inline float3 projected_square_axis(thread Data& data, thread const uint* corners, float3 normal, float3 axis) {
+inline float3 projected_square_axis(thread Data& data, thread const uint* corners, float3 normal, float3 axis, thread int4& square) {
     int base = corners[0];
     for (int side = 0; side < 2; ++side) {
         float3 edges[3];
@@ -137,8 +137,10 @@ inline float3 projected_square_axis(thread Data& data, thread const uint* corner
         if (!(size > 0) || length_squared(u + v - edges[diagonal]) > tol * tol * size
             || fabs(dot(u, v)) > tol * size || fabs(length_squared(u) - length_squared(v)) > tol * size) continue;
         float3 direction = cross(cross(u, v), normal);
-        if (length_squared(direction) > FLT_EPSILON * size * size)
+        if (length_squared(direction) > FLT_EPSILON * size * size) {
+            square = int4(base, corners[1 + (diagonal + 1) % 3], corners[1 + (diagonal + 2) % 3], side);
             return normalize(direction) * (dot(direction, axis) < 0 ? -1.0f : 1.0f);
+        }
     }
     return axis;
 }
@@ -150,8 +152,15 @@ inline uint next_member(thread Data& data, uint c, uint first, uint end, thread 
     return bits ? first + ctz(bits) : end;
 }
 
-template<typename Data>
-inline Footprint footprint(thread Data& data, uint seed, uint end, float radius, uint members = 0u) {
+// The optional recorder observes the same support edges and axis branch as the primal.
+struct IgnoreFootprint {
+    template<typename Data>
+    void projection(thread Data&, uint, uint, uint, uint2, float3, float3, float3, float, float2, float,
+                    float3, float3, int2, int4) const {}
+};
+
+template<typename Data, typename Recorder>
+inline Footprint footprint(thread Data& data, uint seed, uint end, float radius, uint members, thread Recorder& record) {
     uint first = end;
     for (uint bits = members, c = seed; c < end; c = next_member(data, c, seed, end, bits)) {
         if (!data.eligible(c)) continue;
@@ -207,12 +216,13 @@ inline Footprint footprint(thread Data& data, uint seed, uint end, float radius,
         float largest = 0.5f * (xx + yy + spread);
         float2 axis2 = normalize(xx >= yy ? float2(largest - yy, xy) : float2(xy, largest - xx));
         float3 axis = axis2.x * t0 + axis2.y * t1;
+        int4 square(-1);
         if (n == 4 && spread < sqrt(FLT_EPSILON) * (xx + yy)) {
             uint corners[4], count = 0;
             for (uint bits = members, c = seed; c < end; c = next_member(data, c, seed, end, bits)) {
                 if (data.eligible(c)) corners[count++] = c;
             }
-            axis = projected_square_axis(data, corners, normal, axis);
+            axis = projected_square_axis(data, corners, normal, axis, square);
         }
         float low = 1.0e30f, high = -1.0e30f;
         for (uint bits = members, c = seed; c < end; c = next_member(data, c, seed, end, bits)) {
@@ -252,8 +262,17 @@ inline Footprint footprint(thread Data& data, uint seed, uint end, float radius,
         location1 += dot(end1 - centroid, across) * across;
         location0 += dot(end0 - centroid, normal) * normal;
         location1 += dot(end1 - centroid, normal) * normal;
+        if (count0 > 1 || count1 > 1)
+            record.projection(data, seed, end, members, uint2(first, second), axis, centroid, origin, spread,
+                              float2(low, high), tolerance, end0, end1, int2(count0, count1), square);
     }
     return {first,second,2u,false,location0,location1};
+}
+
+template<typename Data>
+inline Footprint footprint(thread Data& data, uint seed, uint end, float radius, uint members = 0u) {
+    IgnoreFootprint ignore;
+    return footprint(data, seed, end, radius, members, ignore);
 }
 
 template <typename V, typename Q> inline V pose_increment(V old_position, Q old_q, V position, Q q, V point) {

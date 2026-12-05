@@ -140,7 +140,7 @@ kernel void steel_closure_geometry_pull(constant Params& P [[buffer(0)]],
 
 // Row construction can use the material surface or a shared midpoint. Keep
 // the unshifted collision witnesses as well as the actual force application points.
-enum SweepContactFeature {
+enum SteelContactFeature {
     CONTACT_MATERIAL = 0,
     CONTACT_PLANE_A,
     CONTACT_PLANE_B,
@@ -150,7 +150,7 @@ enum SweepContactFeature {
     CONTACT_BOX_VERTEX,
     CONTACT_BOX_IS_B = 16
 };
-struct SweepContact {
+struct SteelContactGeometry {
     int4 bodies;       // A, B, normal/tangent axis, analytic feature kind
     float4 rowA, rowB; // xyz application point
     float4 normal;
@@ -171,7 +171,7 @@ kernel void steel_record_contact_geometry(constant Params& P [[buffer(0)]],
                                           const device float4* staticSize [[buffer(11)]],
                                           const device float4* shapes [[buffer(12)]],
                                           constant uint2& leaves [[buffer(13)]],
-                                          device SweepContact* contacts [[buffer(14)]],
+                                          device SteelContactGeometry* contacts [[buffer(14)]],
                                           const device XForm* bodyPose [[buffer(15)]],
                                           const device XForm* staticPose [[buffer(16)]],
                                           constant uint& capturePortals [[buffer(17)]],
@@ -179,6 +179,7 @@ kernel void steel_record_contact_geometry(constant Params& P [[buffer(0)]],
                                           const device int* sourcePair [[buffer(19)]],
                                           constant uint& captureAnchors [[buffer(20)]],
                                           device int* anchorRows [[buffer(21)]],
+                                          device SteelAnchorInput* anchors [[buffer(22)]],
                                           uint i [[thread_position_in_grid]]) {
     uint w = i / MAX_ROWS;
     if (captureAnchors)
@@ -187,7 +188,7 @@ kernel void steel_record_contact_geometry(constant Params& P [[buffer(0)]],
         portalRequests[i] = int2(-1);
     if (i % MAX_ROWS >= uint(counts[w]))
         return;
-    SweepContact site = {};
+    SteelContactGeometry site = {};
     site.bodies.w = -1;
     if (types[i] == ROW_CONTACT || types[i] == ROW_FRICTION) {
         int normalRow = types[i] == ROW_CONTACT ? int(i) : int(w * MAX_ROWS) + parents[i];
@@ -198,8 +199,11 @@ kernel void steel_record_contact_geometry(constant Params& P [[buffer(0)]],
         if (index >= 0 && (types[i] == ROW_CONTACT || (i > uint(normalRow) && i <= uint(normalRow + 2)))) {
             StagedContact c = staged[uint(index) / SLOTS_PER_PAIR].contacts[uint(index) % SLOTS_PER_PAIR];
             int4 key = features[index];
-            if (captureAnchors && types[i] == ROW_FRICTION)
+            if (captureAnchors) {
                 anchorRows[i] = index;
+                if (int(i) == normalRow + 1)
+                    anchors[index].footprint.tangentRow = int(i);
+            }
             if (capturePortals && int(i) == normalRow && key.z >= 0)
                 portalRequests[i] = int2(sourcePair[uint(index) / SLOTS_PER_PAIR], key.w);
             int2 bodies = observed[normalRow].ids.xy;
@@ -267,7 +271,7 @@ kernel void steel_record_contact_geometry(constant Params& P [[buffer(0)]],
 }
 
 inline float steel_contact_row_differential(constant Params& P,
-                                            SweepContact site,
+                                            SteelContactGeometry site,
                                             bool moving,
                                             thread const SteelRowEndpointJet* ends,
                                             thread const float3* witness,
@@ -311,11 +315,96 @@ inline float steel_anchor_target_bar(constant Params& p, float4 target) {
 #endif
 }
 
+// A support edge can receive force at both tangent rows. Accumulate their
+// common location adjoint once before distributing it to the region witnesses.
+kernel void steel_footprint_location_bar(constant Params& P [[buffer(0)]],
+                                         const device int* topo [[buffer(1)]],
+                                         const device int* counts [[buffer(2)]],
+                                         const device int* meta [[buffer(3)]],
+                                         const device SteelContactGeometry* contacts [[buffer(4)]],
+                                         const device int* bodyJoint [[buffer(5)]],
+                                         const device int* jointArt [[buffer(6)]],
+                                         const device packed_float3* axes [[buffer(7)]],
+                                         const device float* jacobian [[buffer(8)]],
+                                         const device float4* targets [[buffer(9)]],
+                                         const device int* slots [[buffer(10)]],
+                                         const device SteelAnchorInput* anchors [[buffer(11)]],
+                                         const device XForm* poses [[buffer(12)]],
+                                         const device SteelAnchorAdjoint* stored [[buffer(13)]],
+                                         constant uint& hasStored [[buffer(14)]],
+                                         device float4* bars [[buffer(15)]],
+                                         uint i [[thread_position_in_grid]]) {
+    const uint r = i % (P.worldCount * MAX_ROWS);
+    if (r % MAX_ROWS >= uint(counts[r / MAX_ROWS]) || slots[r] < 0 || contacts[r].bodies.z != 1)
+        return;
+    const device SteelAnchorInput& a = anchors[slots[r]];
+    if (all(a.footprint.anchors != slots[r])) return;
+    float3 n = contacts[r].normal.xyz, t0, t1;
+    steel_warm_tangents(n, t0, t1);
+    float3 bar = hasStored ? stored[i].field[anchorLocation].xyz : float3(0);
+    float3 errorBar = hasStored ? stored[i].field[anchorError].xyz : float3(0);
+    for (int k = 0; k < 2; ++k) {
+        const float3 dir = k ? t1 : t0;
+        for (int side = 0; side < 2; ++side) {
+            const int body = contacts[r].bodies[side];
+            if (body < 0) continue;
+            const int joint = bodyJoint[body], art = jointArt[joint], start = T_ADS(art);
+            const uint slot = start == meta[8 * (r + k)] ? 0 : 1;
+            const device float* weights = jacobian + (i + k) * ROW_STRIDE + slot * BLOCK_DOFS;
+            float3 omega = 0;
+            for (int j = joint; j >= 0; j = T_JA(j))
+                for (int d = T_JQD(j); d < T_JQD(j + 1); ++d)
+                    omega += weights[d - start] * float3(axes[2 * d + 1]);
+            bar += (side ? -1.f : 1.f) * cross(dir, omega);
+        }
+        if (a.selection.x) {
+            float3 zeros[2] = {};
+            const float gain = steel_anchor_target_bar(P, targets[i + k]);
+            for (int j = 0; j < 3; ++j) {
+                float3 basis = 0;
+                basis[j] = 1;
+                bar[j] += steel_anchor_bias_tangent(a, poses, 1 + k, n, float3(0), basis, zeros, zeros,
+                                                    k == 0 ? errorBar : float3(0), gain);
+            }
+        }
+    }
+    bars[i] = float4(bar, 0);
+}
+
+struct SteelFootprintBars { float3 center, normal; float gap; };
+
+inline SteelFootprintBars steel_footprint_member_bar(const device SteelAnchorInput* anchors, int slot,
+                                                     const device float4* bars) {
+    const device friction_anchor::FootprintInput& member = anchors[slot].footprint;
+    SteelFootprintBars result = {};
+    float3 axisBar = 0;
+    for (int k = 0; k < 2; ++k) {
+        if (member.anchors[k] < 0) continue;
+        const device auto& anchor = anchors[member.anchors[k]].footprint;
+        if (anchor.tangentRow < 0) continue;
+        float3 bar = bars[anchor.tangentRow].xyz, axis = anchor.axis.xyz, arm = anchor.arm.xyz;
+        result.center += member.edgeWeights[k] * (bar - axis * dot(axis, bar));
+        axisBar += dot(axis, arm) * bar + dot(bar, axis) * arm;
+    }
+    for (int j = 0; j < 3; ++j) {
+        result.center[j] += dot(member.centerColumns[j].xyz, axisBar);
+        result.normal[j] = dot(member.normalColumns[j].xyz, axisBar);
+        result.gap += member.centerColumns[j].w * axisBar[j];
+    }
+    return result;
+}
+
+// One row owns the material state. A load-bearing normal can retain an anchor
+// across a step even when the friction-gap gate suppresses both tangent rows.
+inline bool steel_material_row(int axis, const device SteelAnchorInput& a) {
+    return a.material.x != -1 && (axis == 1 || (axis == 0 && a.footprint.tangentRow < 0));
+}
+
 // Transpose material transport into the world-space fields of each matched
 // sample. The two samples share their creating body frames.
 kernel void steel_anchor_history_fields(constant Params& p [[buffer(0)]],
                                         const device int* counts [[buffer(1)]],
-                                        const device SweepContact* contacts [[buffer(2)]],
+                                        const device SteelContactGeometry* contacts [[buffer(2)]],
                                         const device int* indices [[buffer(3)]],
                                         const device SteelAnchorInput* anchors [[buffer(4)]],
                                         const device XForm* poses [[buffer(5)]],
@@ -326,16 +415,17 @@ kernel void steel_anchor_history_fields(constant Params& p [[buffer(0)]],
                                         uint tid [[thread_position_in_grid]]) {
     const uint row = tid / (2 * anchorFields), sample = (tid / anchorFields) % 2, field = tid % anchorFields,
                world = row / MAX_ROWS;
-    if (row % MAX_ROWS >= uint(counts[world]) || indices[row] < 0 || contacts[row].bodies.z != 1)
+    if (row % MAX_ROWS >= uint(counts[world]) || indices[row] < 0)
         return;
     const device SteelAnchorInput& a = anchors[indices[row]];
-    if (sample >= uint(a.selection.x) || a.origins[sample] < 0 || (sample && field >= anchorPositionA))
+    int axis = contacts[row].bodies.z;
+    if (!steel_material_row(axis, a) || sample >= uint(a.selection.x) || (sample && field >= anchorPositionA))
         return;
     float3 n = contacts[row].normal.xyz, u, v;
     steel_warm_tangents(n, u, v);
     float sign = a.selection.y ? -1.f : 1.f;
-    float3 seed =
-        sign * (u * steel_anchor_target_bar(p, targets[row]) + v * steel_anchor_target_bar(p, targets[row + 1]));
+    float3 seed = axis ? sign * (u * steel_anchor_target_bar(p, targets[row]) + v * steel_anchor_target_bar(p, targets[row + 1]))
+                       : float3(0);
     if (hasFuture)
         seed += future[row].field[anchorError].xyz;
     float3 zero[2] = {}, bar = 0;
@@ -350,26 +440,32 @@ kernel void steel_anchor_history_fields(constant Params& p [[buffer(0)]],
 
 kernel void steel_gather_anchor_history(const device int* oldCount [[buffer(0)]],
                                         const device int* count [[buffer(1)]],
-                                        const device SweepContact* contacts [[buffer(2)]],
+                                        const device SteelContactGeometry* contacts [[buffer(2)]],
                                         const device int* indices [[buffer(3)]],
                                         const device SteelAnchorInput* anchors [[buffer(4)]],
                                         const device SteelAnchorAdjoint* outgoing [[buffer(5)]],
                                         device SteelAnchorAdjoint* stored [[buffer(6)]],
-                                        const device int* previousTypes [[buffer(7)]],
+                                        const device SteelContactGeometry* previousContacts [[buffer(7)]],
+                                        const device int* previousSlots [[buffer(8)]],
+                                        const device SteelAnchorInput* previousAnchors [[buffer(9)]],
                                         uint tid [[thread_position_in_grid]]) {
     uint g = tid / anchorFields, field = tid % anchorFields, w = g / MAX_ROWS, base = w * MAX_ROWS;
     int oldRow = int(g - base);
     float4 bar = 0;
-    if (oldRow > 0 && oldRow < oldCount[w] && previousTypes[g] == ROW_FRICTION && previousTypes[g - 1] == ROW_CONTACT)
-        for (int j = 0; j < count[w]; ++j) {
-            uint r = base + j;
-            if (indices[r] < 0 || contacts[r].bodies.z != 1)
-                continue;
-            const device SteelAnchorInput& a = anchors[indices[r]];
-            for (int s = 0; s < a.selection.x; ++s)
-                if (a.origins[s] == oldRow && (!s || field < anchorPositionA))
-                    bar += outgoing[2 * r + s].field[field];
+    if (oldRow < oldCount[w] && previousSlots[g] >= 0) {
+        const device SteelAnchorInput& previous = previousAnchors[previousSlots[g]];
+        if (steel_material_row(previousContacts[g].bodies.z, previous)) {
+            for (int j = 0; j < count[w]; ++j) {
+                uint r = base + j;
+                if (indices[r] < 0) continue;
+                const device SteelAnchorInput& a = anchors[indices[r]];
+                if (!steel_material_row(contacts[r].bodies.z, a)) continue;
+                for (int s = 0; s < a.selection.x; ++s)
+                    if (a.material[1 + s] == previous.material.x && (!s || field < anchorPositionA))
+                        bar += outgoing[2 * r + s].field[field];
+            }
         }
+    }
     stored[g].field[field] = bar;
 }
 
@@ -377,7 +473,7 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
                                         const device int* topo [[buffer(1)]],
                                         const device int* counts [[buffer(2)]],
                                         const device int* meta [[buffer(3)]],
-                                        const device SweepContact* contacts [[buffer(4)]],
+                                        const device SteelContactGeometry* contacts [[buffer(4)]],
                                         const device int* bodyJoint [[buffer(5)]],
                                         const device int* jointArt [[buffer(6)]],
                                         const device int* dofArt [[buffer(7)]],
@@ -402,16 +498,21 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
                                         const device SteelWarmTransfer* warm [[buffer(26)]],
                                         const device float* impulses [[buffer(27)]],
                                         const device float4* priorFrame [[buffer(28)]],
+                                        const device float4* locationBars [[buffer(29)]],
                                         uint i [[thread_position_in_grid]]) {
     uint d = i % P.dofCount, seed = i / P.dofCount, w = d / (P.dofCount / P.worldCount);
-    int inputJoint = T_AJS(dofArt[d]);
+    int inputArt = dofArt[d], inputJoint = T_AJS(inputArt);
     while (T_JQD(inputJoint + 1) <= int(d))
         ++inputJoint;
     float total = 0, totalSpeed = 0;
     for (uint r = w * MAX_ROWS; r < w * MAX_ROWS + uint(counts[w]); ++r) {
-        SweepContact site = contacts[r];
+        SteelContactGeometry site = contacts[r];
         int feature = site.bodies.w, axis = site.bodies.z;
         if (feature < 0)
+            continue;
+        const int bodyA = site.bodies.x, bodyB = site.bodies.y;
+        if ((bodyA < 0 || jointArt[bodyJoint[bodyA]] != inputArt)
+            && (bodyB < 0 || jointArt[bodyJoint[bodyB]] != inputArt))
             continue;
         int kind = feature & ~CONTACT_BOX_IS_B;
         const device PortalGeometryRecord* portal = hasPortals ? portals + r - uint(axis) : nullptr;
@@ -503,6 +604,19 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
         }
         witness[0] -= surface[0].w * dn;
         witness[1] += surface[1].w * dn;
+        if (hasAnchors && !axis && anchorRows[r] >= 0 && any(anchors[anchorRows[r]].footprint.anchors >= 0)) {
+            const SteelFootprintBars bars =
+                steel_footprint_member_bar(anchors, anchorRows[r], locationBars + seed * P.worldCount * MAX_ROWS);
+            float3 separation = site.a.xyz - site.b.xyz;
+            float3 normalBar = bars.normal + bars.gap * separation;
+            float3 barA = .5f * bars.center + bars.gap * n, barB = .5f * bars.center - bars.gap * n;
+            total += dot(barA, witness[0]) + dot(barB, witness[1]) + dot(normalBar, dn);
+            if (isPortal && speedReach != 0) {
+                const auto range = portal->column[6];
+                totalSpeed += speedReach * (dot(barA, range.witnessA.xyz) + dot(barB, range.witnessB.xyz)
+                              + dot(normalBar - surface[0].w * barA + surface[1].w * barB, range.normal.xyz));
+            }
+        }
         if (axis && warmFlags.x) {
             float3 normalBar = impulses[row] * warm[r].frame.normal.xyz;
             float3 angularBar = impulses[row] * warm[r].frame.angular.xyz;
@@ -518,7 +632,8 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
             if (isPortal)
                 totalSpeed += speedReach * dot(normalBar, portal->column[6].normal.xyz);
         }
-        if (hasAnchors && axis && anchorRows[r] >= 0 && (anchors[anchorRows[r]].selection.x || hasStored)) {
+        if (hasAnchors && anchorRows[r] >= 0 && (axis || hasStored) && (anchors[anchorRows[r]].selection.x || hasStored)
+            && (axis || steel_material_row(axis, anchors[anchorRows[r]]))) {
             const device SteelAnchorInput& anchor = anchors[anchorRows[r]];
             float3 rotation[2] = {ends[0].rotation, ends[1].rotation};
             float3 translation[2] = {};
@@ -528,8 +643,8 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
                     translation[side] = ends[side].point + cross(rotation[side], poses[body].p.xyz - at[side]);
             }
             float3 dLocation = .5f * (witness[0] + witness[1]);
-            float gain = steel_anchor_target_bar(P, targets[row]);
-            bool hasHistory = hasStored && axis == 1;
+            float gain = axis ? steel_anchor_target_bar(P, targets[row]) : 0;
+            bool hasHistory = hasStored && steel_material_row(axis, anchor);
             float3 storedError = 0;
             if (hasHistory) {
                 const device SteelAnchorAdjoint& h = stored[row];
@@ -543,7 +658,7 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
                 storedError = h.field[anchorError].xyz;
             }
             if (anchor.selection.x)
-                total += steel_anchor_bias_tangent(anchor, poses, axis, n, dn, dLocation, rotation, translation,
+                total += steel_anchor_bias_tangent(anchor, poses, max(axis, 1), n, dn, dLocation, rotation, translation,
                                                    storedError, gain);
             if (isPortal && speedReach != 0) {
                 float3 dz = portal->column[6].normal.xyz;
@@ -553,7 +668,7 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
                 float3 zero[2] = {};
                 if (anchor.selection.x)
                     totalSpeed += speedReach
-                                  * steel_anchor_bias_tangent(anchor, poses, axis, n, dz, location, zero, zero,
+                                  * steel_anchor_bias_tangent(anchor, poses, max(axis, 1), n, dz, location, zero, zero,
                                                               storedError, gain);
                 if (hasHistory)
                     totalSpeed +=
@@ -562,7 +677,7 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
                            + (anchor.selection.y ? -1.f : 1.f) * dot(stored[row].field[anchorNormal].xyz, dz));
             }
         }
-        total += steel_contact_row_differential(P, site, kind > 0 || isPortal, ends, witness, dn, targets[row].x);
+        total += steel_contact_row_differential(P, site, kind > 0 || isPortal || (axis && P.newtonFriction == 2), ends, witness, dn, targets[row].x);
         if (isPortal && speedReach != 0) {
             float3 rangeNormal = portal->column[6].normal.xyz;
             float3 rangePoints[2] = {portal->column[6].witnessA.xyz - surface[0].w * rangeNormal,

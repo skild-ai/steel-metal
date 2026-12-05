@@ -389,6 +389,42 @@ def test_linked_kinetic_state_and_effort_vjp(dt, rate):
                     np.testing.assert_allclose(g[key][0], fd, atol=.0015, rtol=.01)
 
 
+@pytest.mark.parametrize("limits", [(-np.inf, np.inf), (-4., 4.)])
+def test_adaptive_interval_history_through_four_steps(limits):
+    # The finite bounds select the hard endpoint tape. Both configurations
+    # execute the same free trajectory well inside the bounds.
+    model = scene(
+        sm.Link(joint="revolute", axis=(0, 0, 1), mass=1, inertia=(.1,) * 3, armature=.006),
+        sm.Link(parent=0, joint="revolute", parent_anchor=sm.Pose((.5, 0, 0)),
+                axis=(0, 0, 1), mass=.6, com=(.3, 0, 0), inertia=(.05,) * 3, armature=.013, limits=limits),
+        gravity=(0, -3, 0),
+    )
+    with serial(model, 13, dt=.025, iterations=8, preset="default", contact_response="immediate") as sim:
+        q, v = state(sim)
+        q[:] = [.41, -.67]
+        v[:] = [13.86, -9.54]
+        u = np.full_like(v, [.6, -.3])
+        widths = [.001, .015, .03]
+        for family, (values, h) in enumerate(zip((q, v, u), widths)):
+            for d in range(2):
+                plus = 1 + 4 * family + 2 * d
+                values[plus, d] += h
+                values[plus + 1, d] -= h
+        sim.set_state(q, v)
+        tape = record(sim, steps=4, joint_torque=u)
+        pose, rate = state(sim)
+        for axis in range(2):
+            seed = basis(v, axis)
+            for qp, vp, observed in [(seed, 0 * seed, pose), (0 * seed, seed, rate)]:
+                grad = tape.backward(qp, vp)
+                np.testing.assert_allclose(mlx_vjp(tape, qp, vp), np.stack(list(grad.values())),
+                                           rtol=3e-5, atol=2e-5)
+                for family, field in enumerate(("q_tangent", "qd", "joint_torque")):
+                    start = 1 + 4 * family
+                    fd = signed(observed[start-1:start+4], widths[family])[:, axis]
+                    np.testing.assert_allclose(grad[field][0], fd, rtol=.003, atol=.0005)
+
+
 @pytest.mark.parametrize("speed", [1., 12.])
 def test_floating_tree_kinetic_centroidal_pullback(speed):
     model = scene(sm.Link(name="base", joint="free", mass=1.3, com=(.12,-.08,.09), inertia=(.18,.29,.36),
@@ -673,7 +709,7 @@ def test_warm_contact_sequence_transfers_load_to_an_articulated_joint():
         np.testing.assert_allclose(native["joint_torque"][0, [4, 6]], realized, rtol=.065, atol=2e-5)
         assert all(step.backward_gpu_seconds > 0 for step in tape.substeps)
         expected = np.stack(list(native.values()))
-        np.testing.assert_allclose(mlx_vjp(tape, 0*seed, seed, matrix_free=True), expected,
+        np.testing.assert_allclose(mlx_vjp(tape, 0*seed, seed), expected,
                                    atol=2e-5, rtol=1e-4)
 
         import mlx.core as mx
@@ -717,5 +753,5 @@ def test_translating_an_entire_contact_trajectory_preserves_final_slip(steps):
             np.testing.assert_allclose(fd, expected, atol=2e-5)
             native = tape.backward(qbar, vbar)
             np.testing.assert_allclose(native["q_tangent"][0, 0], fd, atol=2e-5)
-            np.testing.assert_allclose(mlx_vjp(tape, qbar, vbar, matrix_free=True),
+            np.testing.assert_allclose(mlx_vjp(tape, qbar, vbar),
                                        np.stack(list(native.values())), atol=2e-5, rtol=1e-4)

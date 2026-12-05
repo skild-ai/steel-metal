@@ -13,7 +13,7 @@ final class SteelKickDifferential {
     init(_ solver: SteelMetalSolver) throws {
         let m = solver.model, joints = SteelBackwardTape.jointTree(solver.model)
         width = m.dofCount / m.worldCount
-        guard let library = solver.sweepLibrary,
+        guard let library = solver.constraintPullbackLibrary,
             let t = joints.withUnsafeBytes({
                 solver.device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)
             }),

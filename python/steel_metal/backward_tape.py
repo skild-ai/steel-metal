@@ -439,7 +439,7 @@ class BackwardTape:
 
 
 def _pull_impulse_history(xp, buffers, later, pose_seed, speed_seed, result, dt):
-    """Transpose the persisted position impulses between consecutive physics steps."""
+    """Transpose the persistent step state, including closure impulses or adaptive intervals."""
     transport, inputs = buffers
     n = speed_seed.shape[-1]
     visible = xp.concatenate((dt*pose_seed, speed_seed), axis=-1)
