@@ -107,7 +107,7 @@ extension SteelCPUSolver: SteelMaskedResettableSolver {
     func applyHistoryReset(_ mask: SteelWorldResetMask, explicitMask: Bool) {
         let worlds = mask.selectedWorlds
         guard !worlds.isEmpty else { return }
-        if options.massMatrixInterval > 1 { invalidateMassMatrix() }
+        invalidateMassMatrix(worlds: worlds)
         frictionPatchHistory = frictionPatchHistory.filter { !worlds.contains($0.key.world) }
         let rowsPerPair = SteelWarmLayout.rowsPerPair
         let contactsPerPair = SteelWarmLayout.contactsPerPair
@@ -162,9 +162,7 @@ extension SteelMetalSolver: SteelMaskedResettableSolver {
         guard !worlds.isEmpty else { return }
         invalidateObservations(worlds: worlds)
         clearBodyParentForces(worlds: worlds)
-        // The factor of every world is refreshed every step at the default
-        // interval; a longer interval refreshes all worlds at the next step.
-        if options.massMatrixInterval > 1 { invalidateMassMatrix() }
+        invalidateMassMatrix(worlds: worlds)
         let rowsPerPair = SteelWarmLayout.rowsPerPair
         let warm = bWarmStore.contents().assumingMemoryBound(to: Float.self)
         let anchorBytes = Self.patchFrictionAnchorStride

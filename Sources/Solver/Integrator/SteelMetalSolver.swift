@@ -2651,7 +2651,18 @@ public final class SteelMetalSolver {
     }
 
     var stepCounter = 0
-    var massFactorTimeStep: Float?
+    var pendingMassWorlds = Set<Int>()
+    var massFactorTimeStep: Float? {
+        didSet {
+            if !pendingMassWorlds.isEmpty { pendingMassWorlds.removeAll(keepingCapacity: true) }
+        }
+    }
+
+    func invalidateMassMatrix(worlds: Set<Int>) {
+        guard massFactorTimeStep != nil, !worlds.isEmpty else { return }
+        pendingMassWorlds.formUnion(worlds)
+        if pendingMassWorlds.count == model.worldCount { invalidateMassMatrix() }
+    }
 
     /// Allocate the reuse anchors of the staged contacts (once).
     /// Room for a host stream of `externalPairCapacity` pairs, made when the first one arrives.
@@ -2693,6 +2704,14 @@ public final class SteelMetalSolver {
     /// history. Full state uploads and history resets call this automatically.
     public func invalidateMassMatrix() {
         massFactorTimeStep = nil
+    }
+
+    private func massRefreshOrder(_ ids: [UInt32]) throws -> MTLBuffer {
+        let bytes = ids.count * MemoryLayout<UInt32>.stride
+        guard let buffer = device.makeBuffer(bytes: ids, length: bytes, options: .storageModeShared) else {
+            throw SteelMetalRunError.scratchAllocationFailed(name: "partial mass refresh order", bytes: bytes)
+        }
+        return buffer
     }
 
     func needsMassRefresh(dt: Float) -> Bool {
@@ -2759,8 +2778,9 @@ public final class SteelMetalSolver {
             dt: dt, velocityPass: true,
             pairCount: activePairCount)
         let massFactor = contactProbeBatch?.nominalMassFactor ?? groupedMassFactor
-        let runGroupFactor = refreshMass && (massFactor?.count ?? 0) > 0
-        p.refreshMass = runGroupFactor ? 2 : (refreshMass ? 1 : 0)
+        let partialRefresh = !refreshMass && !pendingMassWorlds.isEmpty
+        let runGroupFactor = (refreshMass || partialRefresh) && (massFactor?.count ?? 0) > 0
+        p.refreshMass = runGroupFactor ? 2 : (refreshMass || partialRefresh ? 1 : 0)
         pVel.refreshMass = p.refreshMass
         let compound = useExternalContacts && p.newtonFriction == 2 ? compoundPatches : nil
         if compound != nil {
@@ -2862,7 +2882,7 @@ public final class SteelMetalSolver {
         enc.setBuffer(M("bodyRadius"), offset: 0, index: 21)
         enc.setBuffer(bBodySpeed, offset: 0, index: 22)
         enc.setBuffer(bClosureMotion, offset: 0, index: 20)
-        enc.setBuffer(contactProbeBatch?.articulationOrder ?? M("articulationOrder"), offset: 0, index: 24)
+        var order = contactProbeBatch?.articulationOrder ?? M("articulationOrder")
         if let bObservationTime {
             enc.setBuffer(bObservationTime, offset: 0, index: 25)
         }
@@ -2871,19 +2891,45 @@ public final class SteelMetalSolver {
         if let scratch = bModel["largeDynamicsScratch"] { enc.setBuffer(scratch, offset: 0, index: 28) }
         if let bParentWrenchBodies { enc.setBuffer(bParentWrenchBodies, offset: 0, index: 29) }
         let dynamicsCount = contactProbeBatch?.nominalArticulations ?? model.articulationCount
-        dispatch(enc, dynamics, threads: dynamicsCount, threadgroup: dynamicsSingleThreadgroup ? 1 : 0)
-        if runGroupFactor, let massFactor {
-            enc.setBuffer(M("groupedMassFactorArticulations"), offset: 0, index: 24)
+        var reused = 0
+        var groupedOrder = runGroupFactor ? bModel["groupedMassFactorArticulations"] : nil
+        var groupedCount = massFactor?.count ?? 0
+        if partialRefresh {
+            // Keep each dispatch uniform. The ordinary cadence uses the original order and kernels.
+            let ids = UnsafeBufferPointer(start: order.contents().assumingMemoryBound(to: UInt32.self), count: dynamicsCount)
+            func needsFactor(_ art: UInt32) -> Bool { pendingMassWorlds.contains(Int(model.articulationWorld[Int(art)])) }
+            let clean = ids.filter { !needsFactor($0) }
+            reused = clean.count
+            order = try massRefreshOrder(clean + ids.filter(needsFactor))
+            if let original = groupedOrder, groupedCount > 0 {
+                let grouped = UnsafeBufferPointer(start: original.contents().assumingMemoryBound(to: UInt32.self),
+                                                  count: groupedCount).filter(needsFactor)
+                groupedCount = grouped.count
+                if !grouped.isEmpty { groupedOrder = try massRefreshOrder(grouped) }
+            }
+            var reuse = p
+            reuse.refreshMass = 0
+            enc.setBytes(&reuse, length: MemoryLayout<Params>.stride, index: 0)
+            enc.setBuffer(order, offset: 0, index: 24)
+            dispatch(enc, dynamics, threads: reused, threadgroup: dynamicsSingleThreadgroup ? 1 : 0)
+            bindPositionParameters()
+        }
+        if reused < dynamicsCount {
+            enc.setBuffer(order, offset: reused * MemoryLayout<UInt32>.stride, index: 24)
+            dispatch(enc, dynamics, threads: dynamicsCount - reused, threadgroup: dynamicsSingleThreadgroup ? 1 : 0)
+        }
+        if runGroupFactor, groupedCount > 0, let massFactor {
+            enc.setBuffer(groupedOrder, offset: 0, index: 24)
             enc.setComputePipelineState(massFactor.pipeline)
             if massFactor.sparseWarps > 0 {
-                var groupCount = UInt32(massFactor.count)
+                var groupCount = UInt32(groupedCount)
                 enc.setBuffer(M("sparseMassPlan"), offset: 0, index: 29)
                 enc.setBytes(&groupCount, length: MemoryLayout<UInt32>.stride, index: 30)
-                let groups = (massFactor.count + massFactor.sparseWarps - 1) / massFactor.sparseWarps
+                let groups = (groupedCount + massFactor.sparseWarps - 1) / massFactor.sparseWarps
                 enc.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: massFactor.sparseWarps * 32, height: 1, depth: 1))
             } else {
-                enc.dispatchThreadgroups(MTLSize(width: massFactor.count, height: 1, depth: 1),
+                enc.dispatchThreadgroups(MTLSize(width: groupedCount, height: 1, depth: 1),
                     threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
             }
         }

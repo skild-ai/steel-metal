@@ -132,13 +132,16 @@ public final class SteelResidentSnapshot {
     let owner: ObjectIdentifier
     let buffers: [MTLBuffer]
     let failed: [Bool]
+    let pendingMassRows: Set<Int>
 
-    init(worlds: [Int], step: Int, time: Double, owner: ObjectIdentifier, buffers: [MTLBuffer], failed: [Bool]) {
+    init(worlds: [Int], step: Int, time: Double, owner: ObjectIdentifier, buffers: [MTLBuffer], failed: [Bool],
+         pendingMassRows: Set<Int>) {
         self.worlds = worlds
         self.step = step
         self.time = time
         self.owner = owner
         self.buffers = buffers
+        self.pendingMassRows = pendingMassRows
         self.failed = failed
     }
 

@@ -837,3 +837,38 @@ def test_d6_link_info_reports_driven_axis():
     ])
     with sm.Sim(model, 1) as sim:
         assert sim.links[0].driven is True
+
+
+@pytest.mark.parametrize("links,worlds", [(3, 2), (32, 2), (32, 129)])
+def test_off_cadence_mass_edit_preserves_the_other_worlds_factor(links, worlds):
+    model = sm.pendulum_chain(links)
+    opts = dict(preset="newton", dt=.005, update_mass_matrix_interval=12,
+                max_rows_per_world=8, max_contact_pairs_per_world=1)
+    torque = np.tile(np.resize([2., -3., 1.], links), (worlds, 1)).astype(np.float32)
+    pose = np.tile(np.resize([.2, -.8, .7], links), (worlds, 1)).astype(np.float32)
+    with sm.Sim(model, worlds, **opts) as edited, sm.Sim(model, worlds, **opts) as old, \
+            sm.Sim(model, worlds, **opts) as fresh:
+        for sim in (edited, old, fresh):
+            sim.set_state(pose)
+            sim.step(5, joint_torque=torque)
+        edited.set_body_inertia(1, mass=2., inertia=(.1, .2, .1), world=1)
+        fresh.set_body_inertia(1, mass=2., inertia=(.1, .2, .1))
+        for sim in (edited, old, fresh):
+            sim.step(2, joint_torque=torque)
+        expected = old.joint_qd.numpy().copy()
+        expected[1] = fresh.joint_qd.numpy()[1]
+        np.testing.assert_array_equal(edited.joint_qd.numpy(), expected)
+        assert np.max(np.abs(expected[1] - old.joint_qd.numpy()[1])) > .001
+
+
+@pytest.mark.parametrize("copy", ["branch", "restore"])
+def test_copied_state_carries_a_pending_factor_refresh(copy):
+    with sm.Sim(sm.pendulum_chain(3), 3, preset="newton", update_mass_matrix_interval=12) as sim:
+        sim.step(3)
+        sim.set_state(np.array([[.2, -.8, .7]], np.float32), worlds=[0])
+        if copy == "branch":
+            sim.branch(0, [1])
+        else:
+            sim.restore(sim.snapshot([0]), [1])
+        sim.step(1, joint_torque=np.tile([2., -3., 1.], (3, 1)).astype(np.float32))
+        np.testing.assert_array_equal(sim.joint_qd.numpy()[0], sim.joint_qd.numpy()[1])

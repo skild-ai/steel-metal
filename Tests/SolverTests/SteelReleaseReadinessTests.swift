@@ -344,6 +344,25 @@ final class SteelReleaseReadinessTests: XCTestCase {
             XCTAssertEqual(worlds, [0])
         }
     }
+    func testScopedEditKeepsOtherCPUMassFactorsUntilTheirScheduledRefresh() throws {
+        let body = SteelBody(mass: 1, inertia: F3(0.1, 0.2, 0.3))
+        let free = SteelArticulation(
+            bodies: [body], joints: [SteelJoint(type: .free, parent: -1, child: 0)])
+        let model = SteelModel(articulations: [free], worlds: 2, gravity: .zero)
+        var options = SteelOptions()
+        options.integrator = .semiImplicitEuler
+        options.massMatrixInterval = 12
+        let solver = SteelCPUSolver(model: model, options: options)
+        var state = SteelState(model: model)
+        state.qd = [0, 0, 0, 1, 2, 3, 0, 0, 0, 1, 2, 3]
+        for _ in 0..<5 { solver.step(&state, dt: 0.005) }
+        let before = solver.L
+        try solver.setBodyInertia([1], mass: 2, inertia: F3(0.2, 0.4, 0.6))
+        solver.step(&state, dt: 0.005)
+        XCTAssertEqual(solver.L[0], before[0])
+        XCTAssertNotEqual(solver.L[1], before[1])
+    }
+
     func testMassReuseRefreshesForChangedTimeStepAndStateUpload() throws {
         let art = SteelArticulation(
             bodies: [SteelBody(mass: 2, inertia: F3(repeating: 0.2))],

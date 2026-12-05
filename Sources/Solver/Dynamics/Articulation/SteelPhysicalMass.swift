@@ -9,7 +9,7 @@ extension SteelCPUSolver {
     /// Assemble the unregularized kinetic metric in Double precision. A loaded
     /// mass matrix changes the free-flight equations in a configuration-dependent
     /// way, so the nonlinear scalar drift must use the physical metric.
-    func factorizePhysicalMass() {
+    func factorizePhysicalMass(worlds: Set<Int>? = nil) {
         struct Inertia {
             var mass: Double
             var center: SIMD3<Double>
@@ -39,12 +39,11 @@ extension SteelCPUSolver {
                         SIMD3<Double>(inertia.rotational.columns.1), SIMD3<Double>(inertia.rotational.columns.2)
                     )))
         }
-        preciseFactors = []
+        if preciseFactors.count != model.articulationCount {
+            preciseFactors = Array(repeating: [], count: model.articulationCount)
+        }
         for art in 0..<model.articulationCount {
-            guard scalarDriftArts[art] else {
-                preciseFactors.append([])
-                continue
-            }
+            guard scalarDriftArts[art], worlds?.contains(Int(model.articulationWorld[art])) ?? true else { continue }
             let n = Int(model.articulationDofCount[art])
             let base = Int(model.articulationDofStart[art])
             let start = Int(model.articulationJointStart[art])
@@ -96,7 +95,7 @@ extension SteelCPUSolver {
                 }
             }
             for i in 0..<n { for j in (i + 1)..<n { factor[i * n + j] = 0 } }
-            preciseFactors.append(factor)
+            preciseFactors[art] = factor
             L[art] = factor.map(Float.init)
         }
     }

@@ -528,9 +528,7 @@ public final class SteelResidentSolver {
 
     private func afterWrite(restored worlds: [Int]) {
         for w in worlds { failed[w] = false }
-        // Every step refreshes the factor at the default interval; a longer
-        // interval refreshes all worlds at the next step (Newton's rule).
-        if options.massMatrixInterval > 1 { solver.invalidateMassMatrix() }
+        solver.invalidateMassMatrix(worlds: Set(worlds))
     }
 
     private func clearAllHistory() throws {
@@ -596,7 +594,7 @@ public final class SteelResidentSolver {
             encoder.endEncoding()
         }
         clearConstraintFlags(worlds, global: global)
-        if options.massMatrixInterval > 1 { solver.invalidateMassMatrix() }
+        solver.invalidateMassMatrix(worlds: Set(worlds))
     }
 
     /// Write q (and qd; nil means zero) of `worlds` from compact rows: row i
@@ -751,6 +749,7 @@ public final class SteelResidentSolver {
         }
         solver.invalidateObservations(worlds: targets)
         for w in targets { failed[w] = failed[source] }
+        if solver.pendingMassWorlds.contains(source) { solver.invalidateMassMatrix(worlds: Set(targets)) }
     }
 
     /// Capture the complete state of `worlds` (all worlds when nil) into
@@ -780,7 +779,8 @@ public final class SteelResidentSolver {
         }
         return SteelResidentSnapshot(
             worlds: worlds, step: solver.stepCounter, time: solver.simulationTime, owner: ObjectIdentifier(self),
-            buffers: buffers, failed: worlds.map { failed[$0] })
+            buffers: buffers, failed: worlds.map { failed[$0] },
+            pendingMassRows: Set(worlds.indices.filter { solver.massFactorTimeStep == nil || solver.pendingMassWorlds.contains(worlds[$0]) }))
     }
 
     /// Write a snapshot back: row i into `worlds[i]` (default: the worlds it
@@ -788,7 +788,7 @@ public final class SteelResidentSolver {
     /// of worlds. History stamps are shifted by the steps taken since the
     /// capture, so a restored world replays bitwise what followed the
     /// snapshot. With `massMatrixInterval > 1` that holds only when the shift
-    /// is a multiple of the interval; otherwise every world refreshes its mass
+    /// is a multiple of the interval; otherwise each restored world refreshes its mass
     /// factor at the next step.
     public func restore(_ snapshot: SteelResidentSnapshot, worlds: [Int]? = nil) throws {
         try checkUsable("restore")
@@ -823,7 +823,10 @@ public final class SteelResidentSolver {
         solver.invalidateObservations(worlds: targets)
         for (w, row) in zip(targets, rows) { failed[w] = snapshot.failed[row] }
         let interval = max(options.massMatrixInterval, 1)
-        if interval > 1 && delta % interval != 0 { solver.invalidateMassMatrix() }
+        if interval > 1 {
+            let stale = targets.indices.filter { delta % interval != 0 || snapshot.pendingMassRows.contains(rows[$0]) }
+            solver.invalidateMassMatrix(worlds: Set(stale.map { targets[$0] }))
+        }
     }
 
     // MARK: - Runs
@@ -944,6 +947,7 @@ public final class SteelResidentSolver {
         if SteelGPUDebugLabels.enabled { realCommand.label = "steel run: \(steps) substeps" }
         try producer?.reserveRigidEncoding(into: command)
         let oldCounter = solver.stepCounter, oldFactorTimeStep = solver.massFactorTimeStep
+        let oldPendingMassWorlds = solver.pendingMassWorlds
         let oldTime = solver.simulationTime
         let state = self.state
         let sampler = profileNextStep ? try SteelStageSampler(device: device) : nil
@@ -1075,6 +1079,7 @@ public final class SteelResidentSolver {
             solver.stepCounter = oldCounter
             solver.simulationTime = oldTime
             solver.massFactorTimeStep = oldFactorTimeStep
+            solver.pendingMassWorlds = oldPendingMassWorlds
             throw error  // unsubmitted command is discarded; state/history unchanged
         }
         if let completionEvent { realCommand.encodeSignalEvent(completionEvent, value: UInt64(solver.stepCounter)) }
