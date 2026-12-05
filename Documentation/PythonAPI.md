@@ -24,7 +24,7 @@ Use `sim.joint_names` and `sim.joint("elbow")` for named views. `sim.set_targets
 
 - `reset(mask)` restores selected worlds to their reset states. `reset_history(mask)` clears solver history while retaining published coordinates and velocities. For serial rollout branching, `snapshot` and `restore` capture and reinstate state, and `branch(source, targets)` copies one world into other replicas.
 - `set_gravity`, `set_body_inertia`, `update_joint_dof` and `update_shape_material` change supported parameters between steps. The optional `world` argument selects a replica. [Newton parity and edit limits](NewtonFeatureParity.md)
-- Request `observables="contact_f"` to read contact forces, `"body_awake"` to read sleeping state or `"body_parent_f"` to read joint reaction wrenches. A tuple requests several. `body_parent_f` is the inverse dynamics of the solved motion less gravity, `body_wrench` (except on kinematic links, as in Newton) and the contact forces on the link's subtree, so drives, limits and joint torques act through the motion. It requires the serial solver with Newton's semi-implicit Euler integrator (`preset="newton"`, or `"scene"` for a Newton scene folder) and a model without loop closures, and adds no work unless requested. [Newton feature parity](NewtonFeatureParity.md)
+- Request `observables="contact_f"` to read contact forces, `"body_awake"` to read sleeping state or `"body_parent_f"` to read joint reaction wrenches. A tuple requests several. `body_parent_f` is the inverse dynamics of the solved motion less gravity, `body_wrench` (except on kinematic links, as in Newton) and the contact forces on the link's subtree, so drives, limits and joint torques act through the motion. It requires the serial solver and a model without loop closures, and adds no work unless requested. [Newton feature parity](NewtonFeatureParity.md)
 - The default failure policy raises on a failed step. For serial batches, `on_failure="isolate"` leaves failed worlds flagged in `sim.failed`, and `"reset"` restores them. [Collision](Collision.md)
 - For serial batches using the GPU collision pipeline (`contacts="pipeline"`, or `contacts="auto"` when meshes or convex hulls select it), `collision_pair_budget` caps the aggregate manifold and export buffers across all worlds independently of `max_contact_pairs_per_world`. Exceeding it raises `CapacityError`.
 
@@ -36,7 +36,7 @@ The tape records the hard forward step and computes an approximate derivative of
 import numpy as np
 import steel_metal as sm
 
-with sm.Sim(sm.free_box(), worlds=1, preset="newton", contacts="pipeline") as sim:
+with sm.Sim(sm.free_box(), worlds=1, contacts="pipeline") as sim:
     tape = sim.backward_tape()
     tape.step(1)
     seed = np.zeros((sim.worlds, sim.dofs_per_world), dtype=np.float32)

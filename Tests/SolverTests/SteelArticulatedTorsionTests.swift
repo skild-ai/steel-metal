@@ -17,7 +17,7 @@ final class SteelArticulatedTorsionTests: XCTestCase {
         model.groundEnabled = false
         model.contactBodyOfShape = [1, -1]
         model.contactShapeTorsionRadius = [0, 0.2]
-        var settings = SteelOptions.newtonSteel
+        var settings = SteelOptions()
         settings.iterations = 12
         settings.angularDamping = 0
         settings.velocityIterations = velocityIterations
@@ -69,7 +69,7 @@ final class SteelArticulatedTorsionTests: XCTestCase {
         var state = SteelState(model: model)
         state.q[2] = 0.1
         state.qd[5] = 3
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.angularDamping = 0
         options.iterations = 12
         for warm in [false, true] {
@@ -113,7 +113,7 @@ final class SteelArticulatedTorsionTests: XCTestCase {
         model.groundEnabled = false
         model.contactBodyOfShape = [0, 0, -1, -1]
         model.contactShapeAngularFriction = [.zero, SIMD2(0.1, 0), .zero, SIMD2(0.2, 0)]
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.angularDamping = 0
         for (moving, fixed, coefficient) in [(0, 2, Float(0)), (1, 2, 0.1), (1, 3, 0.2)] {
             var stream = RigidContactStream(capacity: 1)
@@ -148,7 +148,7 @@ final class SteelArticulatedTorsionTests: XCTestCase {
             var state = SteelState(model: model)
             state.q[2] = 0.1 - 1e-5
             state.qd[5] = 3
-            var options = SteelOptions.newtonSteel
+            var options = SteelOptions()
             options.angularDamping = 0
             options.frictionAnchorBeta = 0.2
             var input = try ColoredSceneInput(name: "mixed patch", model: model, state: state, options: options,
@@ -198,7 +198,7 @@ final class SteelArticulatedTorsionTests: XCTestCase {
             var state = SteelState(model: model)
             state.q[0] = -1e-5
             state.qd[1] = 3
-            var options = SteelOptions.newtonSteel
+            var options = SteelOptions()
             options.angularDamping = 0
             options.iterations = 12
             var input = try ColoredSceneInput(name: "dense self torsion", model: model, state: state, options: options,

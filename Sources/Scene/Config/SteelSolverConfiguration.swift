@@ -143,11 +143,6 @@ extension SteelModel {
             return "nesterov_momentum requires articulated_contact_response='immediate'"
         }
         if options.observables.contains(.bodyParentForce) {
-            // The reconstruction measures the acceleration as (solved - initial velocity) / dt,
-            // which the kinetic flows do not integrate.
-            if options.integrator != .semiImplicitEuler {
-                return "body_parent_f requires the semi-implicit Euler integrator of the Newton preset"
-            }
             if !closureBodyA.isEmpty { return "body_parent_f does not account for loop-closure loads" }
             if options.contactProbeKernels { return "body_parent_f is unavailable with contact probe kernels" }
         }

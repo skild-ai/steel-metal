@@ -62,6 +62,9 @@ def test_invalid_sim_arguments():
         sm.Sim(model, worlds=1, dt=0.0)
     with pytest.raises(sm.InvalidArgumentError, match="preset"):
         sm.Sim(model, worlds=1, preset="fastest")
+    # The defaults are Newton's: there is no separate "newton" preset.
+    with pytest.raises(sm.InvalidArgumentError, match="preset"):
+        sm.Sim(model, worlds=1, preset="newton")
     with pytest.raises(sm.InvalidArgumentError, match="no links"):
         sm.Sim(sm.Model(), worlds=1)
 
@@ -95,7 +98,7 @@ def test_model_above_former_256_dof_limit():
     links = [sm.Link(parent=i - 1, joint="prismatic", axis=(1, 0, 0), mass=1,
                      inertia=(1, 1, 1), armature=1) for i in range(count)]
     model = sm.Model(gravity=(0, 0, 0)).add_articulation(links)
-    with sm.Sim(model, worlds=1, dt=0.01, preset="newton") as sim:
+    with sm.Sim(model, worlds=1, dt=0.01) as sim:
         # Each joint carries its subtree mass under a common unit acceleration.
         effort = sim.joint_torque.numpy()[0]
         effort[:] = np.arange(count, 0, -1)

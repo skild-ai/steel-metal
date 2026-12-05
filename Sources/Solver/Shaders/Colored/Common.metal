@@ -44,10 +44,6 @@ inline void flag_global_contact_loss(device atomic_uint* counters) {
 #endif
 
 // One block per substep. The host writes it; kernels only read it.
-#ifndef NEWTON_INTEGRATION
-#define NEWTON_INTEGRATION 0
-#endif
-
 struct StepParams {
     float dt;
     uint substep;
@@ -274,11 +270,7 @@ struct Bodies {
         return float4(scene_f[o + 3].w, scene_f[o + 4].w, scene_f[o + 5].w, scene_f[o + 6].w);
     }
     float linear_damping(uint body) const {
-#if BODY_LINEAR_DAMPING
         return scene_f[SF_LINEAR_DAMPING + body / 4u][body % 4u];
-#else
-        return 0.0f;
-#endif
     }
     float depenetration_cap(int a, int b) const {
         float cap = 1e20f;

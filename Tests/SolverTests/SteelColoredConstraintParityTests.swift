@@ -12,7 +12,7 @@ final class SteelColoredConstraintParityTests: XCTestCase {
         _ model: SteelModel, from initial: SteelState, frames: Int
     ) throws -> (state: SteelState, scene: ColoredPackedScene) {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.angularDamping = 0
         options.iterations = 12
         let input = try ColoredSceneInput(

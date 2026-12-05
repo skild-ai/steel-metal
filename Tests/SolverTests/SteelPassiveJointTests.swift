@@ -32,12 +32,12 @@ final class SteelPassiveJointTests: XCTestCase {
         return o
     }
 
-    // Isotropic inertia and collinear rotation reduce the full ball joint to
-    // I*w' = -k*theta-c*w. Check the independent backward-Euler recurrence,
-    // not merely CPU/Metal agreement. The high-gain case is unstable explicitly.
+    // I*w' = -k*theta-c*w. Check Newton's recurrence (explicit spring, implicit
+    // damper: (I + h*c)*w1 = I*w0 - h*k*theta0), not merely CPU/Metal agreement.
+    // Newton ignores ball passive stiffness, so the ball joint only damps.
     func testAnalyticSpringAndDamping() throws {
         for type in [SteelJointType.revolute, .prismatic, .ball] {
-            for (k, c) in [(Float(0), Float(30)), (Float(80000), Float(200))] {
+            for (k, c) in [(Float(0), Float(30)), (Float(2000), Float(20))] {
                 let m = model(type, k: k, c: c)
                 let cpu = SteelCPUSolver(model: m, options: options)
                 var initial = SteelState(model: m)
@@ -52,11 +52,12 @@ final class SteelPassiveJointTests: XCTestCase {
                 var expectedAngle: Float = 0.6, expectedSpeed: Float = 1
                 var state = initial
                 let h: Float = 0.01
+                let stiffness = type == .ball ? 0 : k
                 for _ in 0..<40 {
-                    expectedSpeed = (2 * expectedSpeed - h * k * expectedAngle) / (2 + h * c + h * h * k)
+                    expectedSpeed = (2 * expectedSpeed - h * stiffness * expectedAngle) / (2 + h * c)
                     expectedAngle += h * expectedSpeed
                     try cpu.stepChecked(&state, dt: h)
-                    XCTAssertEqual(state.qd[type == .ball ? 2 : 0], expectedSpeed, accuracy: 1e-3)  // Includes the existing 1e-5 relative factor loading.
+                    XCTAssertEqual(state.qd[type == .ball ? 2 : 0], expectedSpeed, accuracy: 1e-3)
                 }
                 if MTLCreateSystemDefaultDevice() != nil {
                     let gpu = try SteelMetalSolver(model: m, options: options)
@@ -71,7 +72,9 @@ final class SteelPassiveJointTests: XCTestCase {
         }
     }
 
-    func testBallSpringQuaternionSignAndFrame() throws {
+    /// Newton applies no ball passive stiffness: a displaced ball joint at rest stays at rest
+    /// for either quaternion sign.
+    func testBallSpringIsIgnored() throws {
         let m = model(.ball, k: 12, c: 0.7)
         let axis = simd_normalize(F3(1, 2, -3))
         let q = Quat(angle: 1.2, axis: axis).vector
@@ -83,11 +86,9 @@ final class SteelPassiveJointTests: XCTestCase {
             try cpu.stepChecked(&state, dt: 0.01)
             states.append(state)
         }
-        let denominator: Float = 2 + 0.007 + 0.0012
-        let expected: Float = -0.144 / denominator
         for i in 0..<3 {
-            XCTAssertEqual(states[0].qd[i], states[1].qd[i], accuracy: 1e-6)
-            XCTAssertEqual(states[0].qd[i], expected * axis[i], accuracy: 1e-5)
+            XCTAssertEqual(states[0].qd[i], 0, accuracy: 1e-6)
+            XCTAssertEqual(states[1].qd[i], 0, accuracy: 1e-6)
         }
     }
 
@@ -108,7 +109,6 @@ final class SteelPassiveJointTests: XCTestCase {
                 ],
                 worlds: 1, gravity: .zero)
             m.groundEnabled = false
-            if scalar { XCTAssertEqual(m.scalarKineticArticulations, [true]) }
             var initial = SteelState(model: m)
             initial.qd[rootVelocity] = 2
             initial.qd[jointVelocity] = -4
@@ -198,11 +198,11 @@ final class SteelPassiveJointTests: XCTestCase {
         for i in result.q.indices { XCTAssertEqual(result.q[i], reference.q[i], accuracy: 0.003) }
     }
 
-    /// Under the Newton preset (semi-implicit Euler), passive joint damping is integrated
+    /// Under semi-implicit Euler, passive joint damping is integrated
     /// implicitly via `dt * c` on the mass diagonal, matching Newton (`newton-physics/newton#5010`)
     /// and colored Metal: a 1 kg slider at 1 m/s with c = 100 N*s/m over dt = 0.01 s lands at
     /// `1 / (1 + 0.01 * 100) = 0.5 m/s` (explicit damping would zero it).
-    func testNewtonPresetIntegratesPassiveDampingImplicitly() throws {
+    func testPassiveDampingIsImplicit() throws {
         var m = SteelModel(
             articulations: [
                 SteelArticulation(
@@ -212,7 +212,7 @@ final class SteelPassiveJointTests: XCTestCase {
                     ])
             ], worlds: 1, gravity: .zero)
         m.groundEnabled = false
-        var newton = SteelOptions.newtonSteel
+        var newton = SteelOptions()
         newton.iterations = 0
         newton.velocityIterations = 0
         newton.massMatrixInterval = 1

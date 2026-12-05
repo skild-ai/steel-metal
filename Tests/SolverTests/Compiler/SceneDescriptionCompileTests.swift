@@ -31,7 +31,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         let field = try MeshSDF(mesh: mesh, resolution: 24)
         let shape = SceneDescription.Shape(body: 0, pose: .translation(-0.15, -0.1, -0.03), geometry: .meshSDF(field))
         var description = droppedBox([shape], height: 0.019)
-        description.solver.options = .newtonSteel
+        description.solver.options = SteelOptions()
         description.solver.options.observables = [.contactForce]
         description.solver.options.contactReductionPolicy = .allWitnesses
         let input = try SceneCompiler.coloredInput(description)
@@ -60,7 +60,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         var description = droppedBox([shape], height: 0.032)
         description.gravity = .zero
         description.joints[0].velocity = [0.2, 0, -2, 0, 0, 0]
-        description.solver.options = .newtonSteel
+        description.solver.options = SteelOptions()
         // The face starts 12 mm clear and would descend 20 mm this step.
         // Request the normal constraint over that travel. Surface friction
         // starts in the authored contact band, after the initial free flight.
@@ -139,7 +139,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
             .init(body: nil, geometry: .meshSDF(field), material: .init(friction: 0)),
             .init(body: 0, geometry: .meshSDF(field), material: .init(friction: 0))
         ]
-        scene.solver.options = .newtonSteel
+        scene.solver.options = SteelOptions()
         scene.solver.options.iterations = 8
         return scene
     }
@@ -252,7 +252,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
                 scene.joints.append(slide)
                 scene.shapes.append(.init(body: body, geometry: .box(halfExtents: padHalf)))
             }
-            scene.solver.options = .newtonSteel
+            scene.solver.options = SteelOptions()
             scene.solver.options.iterations = 8
             scene.solver.options.frictionAnchorBeta = 0
             scene.solver.options.contactWarmStart = true
@@ -306,7 +306,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
                         .init(body: 0, geometry: mesh ? .meshSDF(block) : .box(halfExtents: SIMD3<Double>(blockSize) / 2)),
                         .init(body: 1, pose: .init(rotation: tilt),
                               geometry: mesh ? .meshSDF(platen) : .box(halfExtents: SIMD3<Double>(platenSize) / 2))]
-            d.solver.options = .newtonSteel
+            d.solver.options = SteelOptions()
             d.solver.options.iterations = iterations
             d.solver.options.nesterovMomentum = true
             d.solver.options.contactWarmStart = true
@@ -364,7 +364,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
             description.gravity = .zero
             description.joints[0] = .free("root", child: 0, pose: .translation(x, 0, 0))
             description.shapes = [.init(body: nil, geometry: .meshSDF(socket)), .init(body: 0, geometry: .sphere(radius: 0.008))]
-            description.solver.options = .newtonSteel
+            description.solver.options = SteelOptions()
             description.solver.options.observables = [.contactForce]
             let input = try SceneCompiler.coloredInput(description)
             let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
@@ -392,7 +392,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         scene.joints = [.free("shaft", child: 0, pose: .translation(0, 0, 0.046))]
         scene.joints[0].velocity = [0, 0, -0.3, 0, 0, 0]
         scene.shapes = [.init(body: nil, geometry: .meshSDF(sleeve)), .init(body: 0, geometry: .meshSDF(shaft))]
-        scene.solver.options = .newtonSteel
+        scene.solver.options = SteelOptions()
         scene.solver.options.observables = [.contactForce]
         scene.solver.options.iterations = 8
         let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
@@ -438,7 +438,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
                                   rotation: simd_quatd(angle: 0.004, axis: SIMD3(1, 0, 0)))
             scene.joints = [.free("root", child: 0, pose: start)]
             scene.shapes = [.ground(friction: 0.75), .init(body: 0, geometry: geometry)]
-            scene.solver.options = .newtonSteel
+            scene.solver.options = SteelOptions()
             scene.solver.options.iterations = iterations
             scene.solver.options.nesterovMomentum = true
             scene.solver.options.contactWarmStart = true
@@ -499,7 +499,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         } else {
             scene.shapes = [.init(body: nil, geometry: .meshSDF(sleeve)), .init(body: 0, geometry: .meshSDF(pin))]
         }
-        scene.solver.options = .newtonSteel
+        scene.solver.options = SteelOptions()
         scene.solver.options.frictionAnchorBeta = 0
         scene.solver.options.contactWarmStart = true
         scene.solver.options.iterations = 4
@@ -563,7 +563,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         description.joints[0].velocity = [0.015, -0.01, -0.15, 0.2, 0.1, 1.5]
         description.shapes = [.init(body: nil, geometry: .meshSDF(sleeve), material: material),
                               .init(body: 0, geometry: .meshSDF(pin), material: material)]
-        description.solver.options = .newtonSteel
+        description.solver.options = SteelOptions()
         description.solver.options.frictionAnchorBeta = 0
         description.solver.options.frictionModel = .steelMetal
         description.solver.options.contactWarmStart = true
@@ -589,7 +589,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         var d = SceneDescription(name: "two different local models")
         d.worldCount = 2
         d.gravity = .zero
-        d.solver.options = .newtonSteel
+        d.solver.options = SteelOptions()
         d.solver.options.observables = [.contactForce]
         func body(_ name: String, world: Int) -> SceneDescription.Body {
             var body = SceneDescription.Body.box(name: name, mass: 1, halfExtents: SIMD3(repeating: 0.05))
@@ -682,7 +682,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         d.timing.frameDuration = 1 / 128
         d.timing.substeps = 1
         d.worldGravities = [SIMD3(2, 0, 0), SIMD3(0, -3, 0)]
-        d.solver.options = .newtonSteel
+        d.solver.options = SteelOptions()
         let compiled = try SceneCompiler.compile(d)
         let cpu = SteelCPUSolver(model: compiled.model, options: compiled.options, capacity: compiled.capacity)
         var state = compiled.initialState
@@ -725,7 +725,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         var d = SceneDescription(name: "stationary collision with copied body state")
         d.timing.frameDuration = 1.0 / 240
         d.timing.substeps = 1
-        d.solver.options = .newtonSteel
+        d.solver.options = SteelOptions()
         d.solver.options.observables = [.contactForce]
         d.bodies = [.box(name: "sphere", mass: 1, halfExtents: SIMD3(repeating: 0.1)),
                     .box(name: "platform", mass: 5, halfExtents: SIMD3(1, 1, 0.1))]
@@ -944,7 +944,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
 
     func testPrescribedLoopParentKeepsItsOwnArticulation() throws {
         var d = SceneDescription(name: "prescribed loop parent")
-        d.solver.options = .newtonSteel
+        d.solver.options = SteelOptions()
         d.bodies = ["driver", "slider"].map { .box(name: $0, mass: 1, halfExtents: SIMD3(repeating: 0.1)) }
         d.bodies[0].kinematic = true
         d.joints = [

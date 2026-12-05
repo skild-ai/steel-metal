@@ -264,8 +264,9 @@ class Sim:
     See Documentation/PythonAPI.md for colored mode's feature limits.
 
     Serial solver configuration (Newton's names, Documentation/Modes.md):
-    ``contact_response`` "immediate" or "propagation", ``preset`` "default" or
-    "newton" (``SteelOptions.newtonSteel``). ``on_failure`` is what a step does
+    ``contact_response`` "immediate" or "propagation", ``preset`` "default"
+    (Newton ``SolverSteel``'s defaults) or "scene" (an imported model's solver
+    block). ``on_failure`` is what a step does
     when a world fails (row capacity or non-finite state): "raise" (the step
     raises; stepping raises SimFailedError until the failed worlds are
     restored), "isolate" (flag them in ``failed`` and keep going) or "reset"
@@ -1091,7 +1092,7 @@ class Sim:
         subtree; drives, limits and joint torques act through the motion. A sleeping link keeps its
         last value. ``reset``, ``reset_history`` and ``set_state`` zero the affected worlds;
         ``branch`` and ``restore`` copy it with the rest of the state. Request it with
-        ``observables="body_parent_f"`` (serial solver, ``preset="newton"``).
+        ``observables="body_parent_f"`` (serial solver).
         """
         self._check_open()
         if "body_parent_f" not in self._buffers:

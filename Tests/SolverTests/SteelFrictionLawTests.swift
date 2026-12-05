@@ -22,7 +22,7 @@ final class SteelFrictionLawTests: XCTestCase {
         let model = SteelModel(articulations: [art, art], worlds: 33, gravity: F3(0, 0, -10))
         XCTAssertTrue(steelSupportsContactTreeLayout(model))
         for anchorBeta: Float in [0, 0.2] {
-            var options = SteelOptions.newtonSteel
+            var options = SteelOptions()
             options.frictionAnchorBeta = anchorBeta
             options.iterations = 8
             options.velocityIterations = 1
@@ -75,7 +75,7 @@ final class SteelFrictionLawTests: XCTestCase {
         var model = SteelModel(articulations: [fixed, free, free], worlds: 1)
         model.groundEnabled = false
         model.contactBodyOfShape = [1, -1]
-        let gpu = try SteelMetalSolver(model: model, options: .newtonSteel)
+        let gpu = try SteelMetalSolver(model: model, options: SteelOptions())
         gpu.upload(SteelState(model: model))
         var contacts = RigidContactStream(capacity: 1)
         contacts.append(

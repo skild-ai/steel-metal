@@ -231,7 +231,7 @@ final class SteelResidentTests: XCTestCase {
         let configuration = SteelSolverConfiguration(articulatedContactResponse: .propagation)
         let sim = try SteelResidentSolver(
             model: model, initialState: Self.initialState(model),
-            options: .newtonSteel, configuration: configuration)
+            options: SteelOptions(), configuration: configuration)
         _ = try rollout(sim, 20)
         try sim.branch(from: 2, to: [0, 1])
         let after = try rollout(sim, 30)

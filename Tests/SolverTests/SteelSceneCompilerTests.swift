@@ -1516,7 +1516,7 @@ final class SteelSceneCompilerTests: XCTestCase {
         for enabled in [true, false] {
             scene.colliders[index].collidesWithSharedGeometry = enabled
             let input = try ColoredSceneInput(name: scene.name, model: compiled.model, state: compiled.initialState,
-                options: .newtonSteel, frameDuration: 1 / 240, substeps: 1,
+                options: SteelOptions(), frameDuration: 1 / 240, substeps: 1,
                 colliders: (scene, compiled.bodyMap.sceneBodyOfSteelBody))
             let shape = try XCTUnwrap(input.shapes.last)
             XCTAssertEqual(input.hulls[try XCTUnwrap(shape.hull)].faceStart.count, 7)

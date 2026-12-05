@@ -150,7 +150,7 @@ public final class SimulationSession {
     public var solverPath: String {
         var parts = [settings.solverName]
         if settings.mode == .serial { parts.append("\(settings.articulatedContactResponse.rawValue) response") }
-        if settings.preset == .newtonSteel { parts.append("Newton SolverSteel options") }
+        if settings.preset == .defaults { parts.append("default options") }
         if settings.gravityScale != 1 { parts.append(String(format: "gravity %.2fx", settings.gravityScale)) }
         parts.append(solver.contactPath)
         return parts.joined(separator: ", ")

@@ -597,17 +597,6 @@ public struct SteelIterationBudget: Sendable, Equatable {
     }
 }
 
-/// Solver controls shared by the reference and Metal backends.
-/// Integration of positions and velocities after the constraint solve.
-public enum SteelIntegrator: String, Sendable, CaseIterable, Hashable {
-    /// steel-metal's nonlinear flows where eligible: passive-tree kinetic
-    /// drift, centroidal translation of floating trees, torque-free rotation
-    /// of free bodies, Metal's adaptive kinetic integration.
-    case kineticFlows
-    /// Newton's semi-implicit (symplectic) Euler for every articulation.
-    case semiImplicitEuler
-}
-
 /// Treatment of contact and joint-limit arrivals within a step.
 public enum SteelImpactModel: String, Sendable, CaseIterable, Hashable {
     /// Analytic displacement and terminal-velocity targets, with a terminal
@@ -620,12 +609,17 @@ public enum SteelImpactModel: String, Sendable, CaseIterable, Hashable {
     case steelBias
 }
 
+/// Solver options. The defaults are Newton `SolverSteel`'s constructor defaults: semi-implicit
+/// Euler, no diagonal load, Steel's contact and limit bias without analytic impact targets or a
+/// forced terminal pass, the speed-aware limit gate, `fixed_normal` friction with persistent
+/// friction patches (`friction_anchor_beta=0.2`) and `contact_warmstart=False` (see
+/// Documentation/Modes.md and Documentation/Friction.md).
 public struct SteelOptions: Sendable {
     /// Compile the support-perturbation kernels for a dedicated serial contact probe batch.
     public var contactProbeKernels = false
     public var constraintFamilies: SteelConstraintFamilyLimits?
     /// Reuse the response of limited motor rows for the end-of-iteration speed clamp.
-    public var fuseJointVelocityLimits = false
+    public var fuseJointVelocityLimits = true
     public var iterations: Int = 12
     /// Optional velocity relaxation sweeps. Restituting impact worlds require
     /// at least `iterations` terminal-velocity sweeps even when this is zero.
@@ -645,21 +639,19 @@ public struct SteelOptions: Sendable {
     /// substep. A sleeping articulation is skipped by the integrator and its
     /// contact pairs with other sleepers are dropped before upload.
     /// Require an anchored fixed root or touching static/prescribed geometry, including in zero gravity.
-    public var sleepRequiresPhysicalSupport = false
+    public var sleepRequiresPhysicalSupport = true
     public var sleepEnabled: Bool = false
-    /// Speeds a body must stay below to be considered at rest.
-    public var sleepLinearSpeed: Float = 0.004  // m/s
-    public var sleepAngularSpeed: Float = 0.04  // rad/s
-    /// Consecutive quiet steps before a body sleeps. At 240 Hz this is a
-    /// quarter second, long enough that a settling pile is genuinely done.
+    /// Speeds a body must stay below to be considered at rest (Newton's thresholds).
+    public var sleepLinearSpeed: Float = 0.05  // m/s
+    public var sleepAngularSpeed: Float = 0.15  // rad/s
+    /// Consecutive quiet steps before a body sleeps. Ignored while
+    /// `sleepQuietTime` is set; assigning it clears `sleepQuietTime`.
     public var sleepSteps: Int = 60 {
         didSet { sleepQuietTime = nil }
     }
-    /// A physical time threshold. Setting sleepSteps selects a substep-count threshold instead.
-    public var sleepQuietTime: Float?
-    // Metal controls kinetic integration error internally. Contact substeps
-    // still follow the caller's timestep; no joint-speed cap is applied.
-    public var beta: Float = 0.1  // Baumgarte ERP
+    /// A physical time threshold (Newton: 0.5 s). Setting sleepSteps selects a substep-count threshold instead.
+    public var sleepQuietTime: Float? = 0.5
+    public var beta: Float = 0.2  // Baumgarte ERP
     public var cfm: Float = 1.0e-6
     public var omega: Float = 1.0  // SOR relaxation
     /// Angular body drag for a free articulation's root body [1/s]. Scene
@@ -672,7 +664,7 @@ public struct SteelOptions: Sendable {
     public var restitutionVelocityThreshold: Float = 0.5
     /// Cap on the Baumgarte depenetration speed [m/s]. Late-detected deep
     /// contacts recover at most this fast instead of exploding.
-    public var maxDepenetrationVelocity: Float = 1.0
+    public var maxDepenetrationVelocity: Float = 1.0e6
     /// Per-row closure compliance: alpha = γ·effectiveInverseMass plus a
     /// floor blended in near singular directions. The relative term keeps
     /// sag mass-independent; the floor prevents null modes from pumping.
@@ -704,7 +696,7 @@ public struct SteelOptions: Sendable {
     public var contactMargin: Float = 0.004
     /// Ignore detected contacts whose surface separation exceeds this distance.
     public var contactGapGate: Float = .infinity
-    public var contactSpeculativeScale: Float = 1.5
+    public var contactSpeculativeScale: Float = 1
     /// Substeps between mass-matrix refreshes (Newton's
     /// update_mass_matrix_interval). H(q) changes slowly with pose, and the
     /// Cholesky factor persists, so substeps can reuse the previous factor.
@@ -719,13 +711,12 @@ public struct SteelOptions: Sendable {
     /// onto the contacts' convex support polygon, and a torsion row. The patch
     /// moment being an explicit solver variable removes the
     /// moment-redistribution lag behind tall-stack rocking.
-    public var patchWrenchContacts: Bool = true
+    public var patchWrenchContacts: Bool = false
     /// Relative zero-centered normal-contact regularization. The position pass
     /// adds `γ·raw·λ`, biasing the load distribution in redundant
     /// contact networks; zero recovers hard PGS. The velocity pass stays hard.
-    /// The default uses mild regularization for redundant contact networks.
     /// Positive values change the converged load distribution.
-    public var contactRegularization: Float = 0.01
+    public var contactRegularization: Float = 0
     /// Enables per-contact compliance in backends that supply compliant material data.
     public var contactCompliance: Bool = false
     /// Velocity-limit rows activate when the predictor reaches frac·limit.
@@ -733,27 +724,25 @@ public struct SteelOptions: Sendable {
     /// they accelerate in the constraint solve, after the predictor. Other
     /// contact/closure impulses may cross an inactive limit; use frac 0 for
     /// always-on enforcement. Only authored one-DOF limits are supported.
-    public var velocityLimitActivationFraction: Float = 0.9
+    public var velocityLimitActivationFraction: Float = 0
     /// End-gap slop absorbing float32 residuals on rows that land exactly at
     /// contact (Newton `_STEEL_CONTACT_END_GAP_SLOP`).
     public static let contactEndGapSlop: Float = 1.0e-6
 
-    /// Position/velocity integration. Read at solver construction.
-    public var integrator: SteelIntegrator = .kineticFlows
     /// Relative diagonal load of the factored mass matrix:
     /// `H + massMatrixRelativeLoad * diag(H)`. Newton factors `H` itself (0).
-    public var massMatrixRelativeLoad: Float = 1.0e-5
+    public var massMatrixRelativeLoad: Float = 0
     /// How contact and joint-limit rows treat arrivals within the step.
-    public var impactModel: SteelImpactModel = .analyticTargets
+    public var impactModel: SteelImpactModel = .steelBias
     /// Joint-limit rows are built only when `q` is within
     /// `jointLimitActivationGap + jointLimitActivationSpeedScale * dt * |v̂|`
-    /// of a finite limit (Newton's speed-aware gate: 0.05 and 2). The default
-    /// builds every finite limit's row every step.
-    public var jointLimitActivationGap: Float = .infinity
-    public var jointLimitActivationSpeedScale: Float = 0
+    /// of a finite limit (Newton's speed-aware gate: 0.05 and 2). An infinite
+    /// gap builds every finite limit's row every step.
+    public var jointLimitActivationGap: Float = 0.05
+    public var jointLimitActivationSpeedScale: Float = 2
     /// Seed contact and closure rows with the previous step's impulses
-    /// (Newton `contact_warmstart`, default off there).
-    public var contactWarmStart: Bool = true
+    /// (Newton `contact_warmstart`, default off).
+    public var contactWarmStart: Bool = false
     /// Newton scales contact history by this factor and the timestep ratio.
     public var contactWarmStartDecay: Float = 1
     /// Number of final position sweeps that include friction. -1 enables every sweep.
@@ -775,7 +764,7 @@ public struct SteelOptions: Sendable {
     }
     /// Contact friction law. `.newtonFixedNormal` is Newton's
     /// `friction_mode="fixed_normal"`; see `SteelFrictionModel`.
-    public var frictionModel: SteelFrictionModel = .steelMetal
+    public var frictionModel: SteelFrictionModel = .newtonFixedNormal
     /// Last-substep force outputs to retain. Select before constructing a solver.
     public var observables: SteelObservables = []
     /// Newton `friction_anchor_beta` under `.newtonFixedNormal`: position gain
@@ -803,37 +792,6 @@ public struct SteelOptions: Sendable {
     public var freeRigidTorsionalFriction: Float? = nil
     public var freeRigidRollingFriction: Float? = nil
 
-    /// Newton `SolverSteel` with its constructor defaults: semi-implicit Euler,
-    /// no diagonal load, Steel's contact and limit bias without analytic impact
-    /// targets or a forced terminal pass, the speed-aware limit gate, and
-    /// Steel's default gains (`baumgarte=0.2`, `contact_regularization=0`,
-    /// `contact_speculative_scale=1`, `velocity_limit_activation_fraction=0`)
-    /// with Steel's `fixed_normal` friction and persistent friction patches
-    /// (`friction_anchor_beta=0.2`) and `contact_warmstart=False` (see
-    /// Documentation/Modes.md and Documentation/Friction.md).
-    public static var newtonSteel: SteelOptions {
-        var options = SteelOptions()
-        options.integrator = .semiImplicitEuler
-        options.massMatrixRelativeLoad = 0
-        options.impactModel = .steelBias
-        options.sleepRequiresPhysicalSupport = true
-        options.sleepLinearSpeed = 0.05
-        options.sleepAngularSpeed = 0.15
-        options.sleepQuietTime = 0.5
-        options.jointLimitActivationGap = 0.05
-        options.jointLimitActivationSpeedScale = 2
-        options.beta = 0.2
-        options.contactRegularization = 0
-        options.fuseJointVelocityLimits = true
-        options.contactSpeculativeScale = 1
-        options.velocityLimitActivationFraction = 0
-        options.patchWrenchContacts = false
-        options.maxDepenetrationVelocity = 1.0e6
-        options.contactWarmStart = false
-        options.frictionModel = .newtonFixedNormal
-        return options
-    }
-
     /// Single source of truth for every iterative solve loop.
     public var iterationBudget: SteelIterationBudget {
         SteelIterationBudget(
@@ -850,9 +808,6 @@ public struct SteelOptions: Sendable {
 /// batched construction, but heterogeneous hand-built models are supported
 /// as long as per-world DOF windows are contiguous.
 public struct SteelModel: Sendable {
-    /// Set by a solver constructed with `SteelIntegrator.semiImplicitEuler`:
-    /// no articulation is eligible for a nonlinear kinetic flow.
-    public package(set) var kineticFlowsDisabled = false
     /// Newton replaces each prescribed DOF's authored armature during the solve.
     package static let prescribedArmature: Float = 1e10
 
@@ -869,17 +824,13 @@ public struct SteelModel: Sendable {
     }
 
     /// Effective solve parameters; the authored model keeps its original armatures.
-    package func integrated(by integrator: SteelIntegrator) -> SteelModel {
+    package func integrated() -> SteelModel {
         let hasBodySpeed = bodySpeedLimits.contains { $0.x > 0 || $0.y > 0 }
         let hasPrescribed = bodyMotionParameters.contains { $0.w != 0 }
-        guard integrator == .semiImplicitEuler || hasBodySpeed || hasPrescribed else { return self }
         var copy = self
-        if integrator == .semiImplicitEuler {
-            copy.kineticFlowsDisabled = true
-            for j in jointType.indices where jointType[j] == SteelJointType.d6.rawValue { copy.refreshD6Axes(j) }
-            for d in effortLimit.indices where effortLimit[d] <= 0 {
-                copy.effortLimit[d] = Self.driveEffortBound(effortLimit[d], augmented: clampsExplicitDriveEffort[d])
-            }
+        for j in jointType.indices where jointType[j] == SteelJointType.d6.rawValue { copy.refreshD6Axes(j) }
+        for d in effortLimit.indices where effortLimit[d] <= 0 {
+            copy.effortLimit[d] = Self.driveEffortBound(effortLimit[d], augmented: clampsExplicitDriveEffort[d])
         }
         if hasPrescribed {
             for j in 0..<jointCount where jointIsPrescribed(j) {
@@ -946,7 +897,7 @@ public struct SteelModel: Sendable {
     package func solveAxis(_ d: Int) -> F3 { solveDofAxes.isEmpty ? jointDofAxis[d] : solveDofAxes[d] }
 
     package mutating func refreshD6Axes(_ joint: Int) {
-        guard kineticFlowsDisabled, jointType[joint] == SteelJointType.d6.rawValue else { return }
+        guard jointType[joint] == SteelJointType.d6.rawValue else { return }
         let first = Int(jointQdStart[joint]) + Int(jointD6LinearDofCount[joint])
         guard Int(jointQdStart[joint + 1]) - first == 2 else { return }
         if solveDofAxes.isEmpty { solveDofAxes = jointDofAxis }
@@ -1138,7 +1089,7 @@ public struct SteelModel: Sendable {
 
     /// Build `worlds` replicas of the given articulations.
     /// Bilateral projection can group several world-rooted trees into one articulation.
-    /// When grouped, only the first tree may have a free root and kinetic flows are disabled.
+    /// When grouped, only the first tree may have a free root.
     public init(
         articulations: [SteelArticulation], worlds: Int,
         gravity: F3 = F3(0, 0, -9.81),
@@ -1148,8 +1099,6 @@ public struct SteelModel: Sendable {
         precondition(worlds > 0)
         worldCount = worlds
         self.gravity = gravity
-        if allowWorldRootForest { kineticFlowsDisabled = true }
-
         articulationJointStart = [0]
         articulationDofStart = [0]
         articulationWorld = []

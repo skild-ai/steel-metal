@@ -90,7 +90,7 @@ extension ColoredSceneInput.Options {
     /// serial solver's count of quiet steps before sleep into a time.
     public init(_ solver: SteelOptions, stepDuration: Double) {
         self.init()
-        usesNewtonIntegration = solver.integrator == .semiImplicitEuler
+
         momentum = solver.nesterovMomentum
         observables = solver.observables
         massMatrixInterval = solver.massMatrixInterval

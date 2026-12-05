@@ -483,7 +483,7 @@ extension SteelResidentProducerTests {
         model.staticPoses = [Transform(position: F3(5, 0, 0), rotation: .init(real: 1, imag: .zero))]
         model.staticFriction = [0.31]
         model.staticRestitution = [0]
-        let solver = try SteelMetalSolver(model: model, options: .newtonSteel, contactStorage: .externalOnly)
+        let solver = try SteelMetalSolver(model: model, options: SteelOptions(), contactStorage: .externalOnly)
         try solver.prepareExternalPatchLeafSupport()
         let p = try XCTUnwrap(solver.externalPatchLeafSupport).contents().assumingMemoryBound(to: SIMD4<Float>.self)
         XCTAssertEqual(p[0], SIMD4(0, 0, 0, 0.17))
