@@ -375,7 +375,7 @@ extension SteelConstraintSolutionTape {
 
     func encodeMotionPullback(
         _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder,
-        poseSeed: MTLBuffer, speedSeed: MTLBuffer, seeds: Int = 1, speedSeedOffset: Int = 0,
+        poseSeed: MTLBuffer, speedSeed: MTLBuffer, seeds: Int = 1, poseSeedOffset: Int = 0, speedSeedOffset: Int = 0,
         workspace: SteelBackwardWorkspace? = nil, stored: StoredContactState? = nil,
         diagnostics: MTLBuffer? = nil
     ) throws -> MotionInputs {
@@ -420,6 +420,7 @@ extension SteelConstraintSolutionTape {
         var separate: UInt32 = passes.contains { $0.params.velocityPass != 0 } ? 1 : 0
         encoder.setBytes(&separate, length: 4, index: 1)
         bind([poseSeed, speedSeed, pose, incoming, force, positional, work], at: 2)
+        encoder.setBuffer(poseSeed, offset: poseSeedOffset, index: 2)
         encoder.setBuffer(speedSeed, offset: speedSeedOffset, index: 3)
         if let eulerCoordinates, let eulerSpeed {
             bind([solver.bModel["topo"]!, eulerCoordinates, eulerSpeed, solver.bModel["jointXc"]!,

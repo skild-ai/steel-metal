@@ -44,6 +44,8 @@ with sm.Sim(sm.free_box(), worlds=1, preset="newton", contacts="pipeline") as si
 
 Contact gradients follow the recorded active contact configuration. With MLX endpoint seeds, `MLXRecording(tape).apply(pose_seed, velocity_seed)` runs one GPU adjoint immediately. Endpoint tapes expose the endpoint response and omit buffers used by the probe and regularized-contact tape. [Tape API](../python/steel_metal/backward_tape.py) · [MLX pullback](../python/steel_metal/backward_mlx.py)
 
+For a closed-loop rollout, create one `steel_metal.backward_mlx.EndpointReverseCursor(tapes)` after recording the forward states. Call `cursor.apply(start, count, pose_seed, velocity_seed)` on consecutive intervals from last to first. Add the local loss and policy feedback to the incoming state gradient at each control boundary. The cursor carries warm-impulse and friction-anchor gradients between calls. The result has shape `(count, 5, worlds, dofs)` in chronological order. Close the cursor after the traversal.
+
 For a hard endpoint tape, request residuals with `gradients, residuals = tape.backward(q_seed, qd_seed, return_solver_residuals=True)`. The same keyword works on `BackwardTape.backward_sequence`. Each float32 array has shape `(substeps, worlds)` in chronological order. Each entry is the maximum over executed solve passes.
 
 - `normal_m_s`, `tangent_m_s` and `angular_rad_s` measure contact normal, tangential friction and rolling/spin friction equations at the recorded forward solution. They measure the projected impulse correction divided by its row step size, in m/s or rad/s. A channel is zero when the solver executed no rows of that family. Joint, drive and auxiliary patch equations are outside these three channels.

@@ -873,6 +873,21 @@ def test_warm_contact_sequence_transfers_load_to_an_articulated_joint(
         last_seed = mx.zeros_like(vseed)
         terminal = MLXRecording.apply_sequence([recording], last_seed, vseed)
         middle = MLXRecording.apply_sequence([MLXRecording(tape.substeps[0])], vseed, last_seed)
+        # Start at the second plane of an MLX allocation, then read both
+        # substep outputs after their packed GPU buffer has left the call.
+        from steel_metal import _dlpack
+        from steel_metal.backward_mlx import _metal_endpoint_vjp
+
+        planes = mx.stack([vseed, last_seed, vseed])
+        mx.eval(planes)
+        shifted = planes[1:]
+        mx.eval(shifted)
+        assert _dlpack.metal_span(shifted)[1] > 0
+        packed_cursor = EndpointReverseCursor([tape])
+        packed = _metal_endpoint_vjp(shifted, 2, _native.lib.steel_backward_cursor_apply_metal,
+                                     packed_cursor._handle, 0, 2)
+        packed_cursor.close()
+        np.testing.assert_allclose(packed, terminal, atol=2e-5, rtol=1e-4)
         cursor = EndpointReverseCursor([tape])
         with pytest.raises(sm.UnsupportedModelError, match="next unchanged reverse interval"):
             cursor.apply(0, 1, vseed, vseed)

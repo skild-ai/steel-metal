@@ -330,38 +330,14 @@ private func applyEndpointChunk(
         offset % 4 == 0, seeds.length >= width * 8, offset <= UInt64(seeds.length - width * 8),
         Int(count) <= first.sim.device.maxBufferLength / (20 * width)
     else { throw SteelCError.invalid("incorrect Metal endpoint seed span") }
-    func copy(_ encode: (MTLBlitCommandEncoder) -> Void) throws {
-        guard let command = first.queue.makeCommandBuffer(), let blit = command.makeBlitCommandEncoder()
-        else { throw SteelMetalRunError.commandEncoderUnavailable }
-        encode(blit)
-        blit.endEncoding()
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw SteelMetalRunError.executionFailed(
-                status: Int(command.status.rawValue),
-                message: command.error?.localizedDescription ?? "endpoint buffer copy failed")
-        }
-    }
-    let packedSeeds: MTLBuffer
-    if offset == 0 {
-        packedSeeds = seeds
-    } else {
-        try copy {
-            $0.copy(from: seeds, sourceOffset: Int(offset), to: first.seeds, destinationOffset: 0, size: width * 8)
-        }
-        packedSeeds = first.seeds
-    }
     let bytes = 20 * width * Int(count)
     guard let result = first.sim.device.makeBuffer(length: bytes, options: .storageModeShared)
     else { throw SteelMetalRunError.scratchAllocationFailed(name: "sequence gradients", bytes: bytes) }
-    _ = try cursor.pull(start: start, seeds: packedSeeds, results: steps.map(\.result))
-    try copy { blit in
-        for (i, step) in steps.enumerated() {
-            blit.copy(
-                from: step.result, sourceOffset: 0, to: result, destinationOffset: i * 20 * width, size: 20 * width)
-        }
-    }
+    // Each substep writes straight into its caller-owned slice. The preceding
+    // substep consumes the same slice on the solver queue.
+    _ = try cursor.pull(
+        start: start, seeds: seeds, results: Array(repeating: result, count: count),
+        seedOffset: Int(offset), resultStride: 20 * width)
     out.pointee = Unmanaged.passRetained(result as AnyObject).toOpaque()
 }
 

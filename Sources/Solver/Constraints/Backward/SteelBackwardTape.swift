@@ -1317,7 +1317,8 @@ public final class SteelBackwardTape {
         }
 
         package func pull(
-            start: Int, seeds: MTLBuffer, results: [MTLBuffer], residuals: UnsafeMutableBufferPointer<Float>? = nil
+            start: Int, seeds: MTLBuffer, results: [MTLBuffer], seedOffset: Int = 0, resultStride: Int = 0,
+            residuals: UnsafeMutableBufferPointer<Float>? = nil
         ) throws -> [Double] {
             guard start >= 0, start < end, results.count == end - start,
                 (max(0, start - 1)..<end).allSatisfy({ i in
@@ -1368,8 +1369,9 @@ public final class SteelBackwardTape {
                     if let diagnostics { memset(diagnostics.contents(), 0, diagnosticBytes) }
                     let initial = try response.encode(
                         solver, solution, encoder: encoder,
-                        inputs: i + 1 == upper ? seeds : results[local + 1], output: results[local], command: command,
-                        stored: stored, diagnostics: diagnostics)
+                        inputs: i + 1 == upper ? seeds : results[local + 1], output: results[local],
+                        inputOffset: i + 1 == upper ? seedOffset : (local + 1) * resultStride,
+                        outputOffset: local * resultStride, command: command, stored: stored, diagnostics: diagnostics)
                     if i > 0, let old = tapes[i - 1].constraintSolution {
                         stored = try solution.transferContactHistory(
                             solver, to: old, encoder: encoder, incoming: initial.impulses, targets: initial.targets,

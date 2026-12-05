@@ -32,14 +32,15 @@ final class SteelExecutedStepResponse {
     @discardableResult
     func encode(
         _ solver: SteelMetalSolver, _ tape: SteelConstraintSolutionTape, encoder: MTLComputeCommandEncoder,
-        inputs: MTLBuffer, output: MTLBuffer, first: Int? = nil, seeds: Int = 1, add: Bool = false,
+        inputs: MTLBuffer, output: MTLBuffer, inputOffset: Int = 0, outputOffset: Int = 0,
+        first: Int? = nil, seeds: Int = 1, add: Bool = false,
         command: MTLCommandBuffer? = nil, stored: SteelConstraintSolutionTape.StoredContactState? = nil,
         diagnostics: MTLBuffer? = nil
     ) throws -> (impulses: MTLBuffer, targets: MTLBuffer) {
         let total = solver.model.dofCount, worlds = solver.model.worldCount
         let motion = try tape.encodeMotionPullback(
             solver, encoder: encoder, poseSeed: inputs, speedSeed: inputs,
-            seeds: seeds, speedSeedOffset: 4 * total * seeds,
+            seeds: seeds, poseSeedOffset: inputOffset, speedSeedOffset: inputOffset + 4 * total * seeds,
             workspace: command.map { solver.backwardWorkspace.acquire(until: $0) }, stored: stored,
             diagnostics: diagnostics)
         let controls = try tape.encodeActuationPullback(solver, encoder: encoder, motion: motion, seeds: seeds)
@@ -47,9 +48,10 @@ final class SteelExecutedStepResponse {
             solver, encoder: encoder, motion: motion, controls: controls, seeds: seeds, stored: stored)
         var spec = SIMD4(Int32(worlds), Int32(total / worlds), Int32(first ?? -1), Int32(add ? 1 : 0))
         encoder.setBytes(&spec, length: 16, index: 0)
-        for (i, b) in [motion.directPose, motion.incoming, controls, output].enumerated() {
+        for (i, b) in [motion.directPose, motion.incoming, controls].enumerated() {
             encoder.setBuffer(b, offset: 0, index: i + 1)
         }
+        encoder.setBuffer(output, offset: outputOffset, index: 4)
         solver.dispatch(encoder, gather, threads: total * seeds)
         lastStatus = motion.status
         return (motion.initialImpulses, motion.targets)
