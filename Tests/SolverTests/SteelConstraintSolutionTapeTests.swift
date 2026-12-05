@@ -32,129 +32,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         third.waitUntilCompleted()
     }
 
-    func testCarriedKineticIntervalMatchesIndependentOrdinarySteps() throws {
-        let bodies = [SteelBody(mass: 1, inertia: F3(repeating: 0.1)),
-                      SteelBody(mass: 0.6, inertia: F3(repeating: 0.05), com: F3(0.3, 0, 0))]
-        let joints = [
-            SteelJoint(type: .revolute, parent: -1, child: 0, axis: F3(0, 0, 1), armature: 0.006),
-            SteelJoint(type: .revolute, parent: 0, child: 1,
-                       parentAnchor: Transform(position: F3(0.5, 0, 0), rotation: Quat(real: 1, imag: .zero)),
-                       axis: F3(0, 0, 1), armature: 0.013),
-        ]
-        let halfSamples = 8, worlds = 2 * halfSamples + 1
-        var model = SteelModel(articulations: [SteelArticulation(bodies: bodies, joints: joints)],
-                               worlds: worlds, gravity: .zero)
-        model.groundEnabled = false
-        let solver = try SteelMetalSolver(model: model, options: SteelOptions())
-        let flow = try XCTUnwrap(solver.linkedFlow)
-        let dt: Float = 0.025
-        var state = SteelState(model: model)
-        for w in 0..<worlds {
-            let d = 2 * w
-            state.q[d] = 0.41
-            state.q[d + 1] = -0.67
-            state.qd[d] = 13.86
-            state.qd[d + 1] = -9.54
-        }
-        let suggested = flow.suggested.contents().assumingMemoryBound(to: Float.self)
-        func restore() {
-            solver.upload(state)
-            for w in 0..<worlds { suggested[w] = 0.0032 }
-        }
-        restore()
-        let recording = try solver.recordConstraintSolution(includingKineticResponse: true) {
-            try solver.run(steps: 1, dt: dt)
-        }
-        let interval = try XCTUnwrap(recording.finalClocks).interval
-        // Recover an ordinary float32 forward slope from symmetric samples.
-        // A single difference of the adaptive error estimates is noisy at this scale.
-        func slope(spacing: Float, perturb: (Int, Float) -> Void) throws -> Float {
-            restore()
-            for w in 0..<worlds { perturb(w, Float(w - halfSamples) * spacing) }
-            try solver.run(steps: 1, dt: dt)
-            var xy = 0.0, xx = 0.0
-            for k in 1...halfSamples {
-                let delta = Double(k) * Double(spacing)
-                xy += delta * Double(suggested[halfSamples + k] - suggested[halfSamples - k])
-                xx += 2 * delta * delta
-            }
-            return Float(xy / xx)
-        }
-        let intervalFD = try slope(spacing: 0.000005) { w, delta in suggested[w] += delta }
-        let q = solver.bQ.contents().assumingMemoryBound(to: Float.self)
-        let poseFD = try slope(spacing: 0.00005) { w, delta in q[2 * w + 1] += delta }
-        let bytes = interval.carry.length + interval.inputs.length
-        let readback = try XCTUnwrap(solver.device.makeBuffer(length: bytes, options: .storageModeShared))
-        let command = try XCTUnwrap(solver.queue.makeCommandBuffer())
-        let copy = try XCTUnwrap(command.makeBlitCommandEncoder())
-        copy.copy(from: interval.carry, sourceOffset: 0, to: readback, destinationOffset: 0,
-                  size: interval.carry.length)
-        copy.copy(from: interval.inputs, sourceOffset: 0, to: readback, destinationOffset: interval.carry.length,
-                  size: interval.inputs.length)
-        copy.endEncoding()
-        command.commit()
-        command.waitUntilCompleted()
-        XCTAssertNil(command.error)
-        let values = readback.contents().assumingMemoryBound(to: Float.self)
-        XCTAssertGreaterThan(abs(intervalFD), 0.05)
-        XCTAssertEqual(values[0], intervalFD, accuracy: 0.003)
-        // With zero external loads both the pose and interval perturbations
-        // enter the adaptive drift at identical incoming velocities.
-        XCTAssertGreaterThan(abs(poseFD), 0.003)
-        XCTAssertEqual(values[interval.carry.length / 4 + 5], poseFD, accuracy: 0.0008)
-    }
-
-    func testCurvatureTargetIncludesPoseAndEnteringVelocity() throws {
-        let bodies = [SteelBody(mass: 1, inertia: F3(repeating: 0.1)),
-                      SteelBody(mass: 0.6, inertia: F3(repeating: 0.05), com: F3(0.3, 0, 0))]
-        let joints = [SteelJoint(type:.revolute,parent:-1,child:0,axis:F3(0,0,1),armature:0.006),
-                      SteelJoint(type:.revolute,parent:0,child:1,
-                                 parentAnchor:Transform(position:F3(0.5,0,0),rotation:Quat(real:1,imag:.zero)),
-                                 axis:F3(0,0,1),armature:0.013,limitLower:-0.6)]
-        let tree = SteelArticulation(bodies:bodies,joints:joints)
-        var model = SteelModel(articulations:[tree],worlds:5,gravity:.zero)
-        model.groundEnabled = false
-        let solver = try SteelMetalSolver(model:model,options:SteelOptions())
-        var state = SteelState(model:model)
-        let width: Float = 0.002, dt: Float = 0.01
-        for w in 0..<5 {
-            state.q[2*w] = 0.41
-            state.q[2*w+1] = -0.67 + (w == 1 ? width : w == 2 ? -width : 0)
-            state.qd[2*w] = 2.31 + (w == 3 ? width : w == 4 ? -width : 0)
-            state.qd[2*w+1] = -1.59
-        }
-        solver.upload(state)
-        let tape = try solver.recordConstraintSolution(includingKineticResponse:true) {
-            try solver.run(steps:1,dt:dt)
-        }
-        let pass = try XCTUnwrap(tape.passes.first)
-        let curve = try XCTUnwrap(pass.kineticPrediction)
-        XCTAssertEqual(curve.width,2)
-        func zeros(_ count:Int) throws -> MTLBuffer {
-            let buffer = try XCTUnwrap(solver.device.makeBuffer(length:count*4,options:.storageModeShared))
-            memset(buffer.contents(),0,buffer.length)
-            return buffer
-        }
-        let rhs = try zeros(pass.rows*5), pose = try zeros(10), speed = try zeros(10)
-        rhs.contents().storeBytes(of:Float(1),as:Float.self)
-        let command = try XCTUnwrap(solver.queue.makeCommandBuffer())
-        let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
-        try pass.encodeCurvaturePullback(solver,encoder:encoder,rhs:rhs,pose:pose,speed:speed)
-        encoder.endEncoding()
-        command.commit()
-        command.waitUntilCompleted()
-        XCTAssertNil(command.error)
-        let values = curve.values.contents().assumingMemoryBound(to: Float.self)
-        // The first row is the lower limit of the second hinge, with J = [0,1].
-        for (analytic, plus, minus) in [(pose.contents().assumingMemoryBound(to:Float.self)[1],3,5),
-                                       (speed.contents().load(as:Float.self),7,9)] {
-            let fd = (values[plus]-values[minus])/(2*width)
-            XCTAssertGreaterThan(abs(fd),1e-4)
-            XCTAssertEqual(analytic,fd,accuracy:1e-5+abs(fd)*0.003)
-        }
-    }
-
-    func testConstrainedKineticStepTransposesActuationToPoseAndTerminalSpeed() throws {
+    func testConstrainedEulerStepTransposesActuationToPoseAndTerminalSpeed() throws {
         let proximal = SteelBody(mass: 1, inertia: F3(repeating: 0.1))
         let distal = SteelBody(mass: 0.6, inertia: F3(repeating: 0.05), com: F3(0.3, 0, 0))
         let widths: [Float] = [0.002, 0.02, 0.08, 0.08, 0.004, 0.004, 0.005, 0.01]
@@ -172,6 +50,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
                 worlds: 17, gravity: .zero)
             model.groundEnabled = false
             var options = SteelOptions()
+            options.integrator = .semiImplicitEuler
             options.iterations = 8
             options.velocityIterations = 8
             options.nesterovMomentum = true
@@ -201,7 +80,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
             ordinary.upload(state)
             recorded.upload(state)
             try ordinary.run(steps: 1, dt: dt)
-            let tape = try recorded.recordConstraintSolution(includingKineticResponse: true) {
+            let tape = try recorded.recordConstraintSolution(recordingEndpoint: true) {
                 try recorded.run(steps: 1, dt: dt)
             }
             var expected = state, captured = state
@@ -217,8 +96,6 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
                 return try XCTUnwrap(
                     recorded.device.makeBuffer(bytes: values, length: 4 * values.count, options: .storageModeShared))
             }
-            _ = try XCTUnwrap(tape.finalClocks)
-            _ = try XCTUnwrap(tape.terminalWarmRejection)
             let cb = try XCTUnwrap(recorded.queue.makeCommandBuffer())
             let enc = try XCTUnwrap(cb.makeComputeCommandEncoder())
             let gradient = try tape.encodeMotionPullback(
@@ -307,7 +184,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
             for k in 0..<4 { state.q[c + 3 + k] = q.vector[k] }
         }
         solver.upload(state)
-        let tape = try solver.recordConstraintSolution(includingKineticResponse: true) {
+        let tape = try solver.recordConstraintSolution(recordingEndpoint: true) {
             try solver.run(steps: 1, dt: 0.01)
         }
         let pass = try XCTUnwrap(tape.passes.first), mass = try XCTUnwrap(tape.mass)
@@ -490,7 +367,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
             var ordinary = state
             solver.download(into: &ordinary)
             solver.upload(state, resetSolverHistory: true)
-            let tape = try solver.recordConstraintSolution(includingKineticResponse: true) {
+            let tape = try solver.recordConstraintSolution(recordingEndpoint: true) {
                 try solver.run(steps: 1, dt: dt)
             }
             solver.download(into: &state)
@@ -582,7 +459,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
             for i in 0..<4 { state.q[base + 3 + i] = rotation.vector[i] }
         }
         solver.upload(state)
-        let tape = try solver.recordConstraintSolution(includingKineticResponse: true) {
+        let tape = try solver.recordConstraintSolution(recordingEndpoint: true) {
             try solver.run(steps: 1, dt: 0.005)
         }
         let pass = try XCTUnwrap(tape.passes.first), geometry = try XCTUnwrap(tape.mass)
@@ -669,7 +546,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
                 let rotation = (simd_quatf(angle: turn, axis: normal) * before).vector
                 for j in 0..<4 { state.q[3 + j] = rotation[j] }
                 solver.upload(state)
-                let tape = try solver.recordConstraintSolution(includingKineticResponse: true) {
+                let tape = try solver.recordConstraintSolution(recordingEndpoint: true) {
                     try solver.run(steps: 1, dt: dt, contacts: stream(simd_normalize(normal + change * tilt)))
                 }
                 let pass = try XCTUnwrap(tape.passes.first)
@@ -727,7 +604,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
                 solver.upload(k == 0 ? initial : state, resetSolverHistory: k == 0)
                 solver.options.contactFrictionGapMax = k == 1 ? -0.01 : .greatestFiniteMagnitude
                 if record {
-                    steps.append(try solver.recordConstraintSolution(includingKineticResponse: true) {
+                    steps.append(try solver.recordConstraintSolution(recordingEndpoint: true) {
                         try solver.run(steps: 1, dt: dt)
                     })
                 } else {
@@ -805,7 +682,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         XCTAssertEqual(fd, 0.15 * sin(0.27), accuracy: 0.0001)
         XCTAssertGreaterThan(abs(fd - (plus.surface.x - minus.surface.x) / (2 * h)), 0.02)
         solver.upload(state, resetSolverHistory: true)
-        let tape = try solver.recordConstraintSolution(includingKineticResponse: true) { try solver.run(steps: 1, dt: dt) }
+        let tape = try solver.recordConstraintSolution(recordingEndpoint: true) { try solver.run(steps: 1, dt: dt) }
         XCTAssertEqual(try leftAnchor(0).location, nominal.location)
         let mass = try XCTUnwrap(tape.mass), pass = try XCTUnwrap(tape.passes.first)
         func zeros(_ words: Int) throws -> MTLBuffer {
@@ -853,7 +730,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         state.q[2] += h
         state.q[4] -= h
         solver.upload(state)
-        let tape = try solver.recordConstraintSolution(includingKineticResponse: true) {
+        let tape = try solver.recordConstraintSolution(recordingEndpoint: true) {
             try solver.run(steps: 1, dt: dt)
         }
         let pass = try XCTUnwrap(tape.passes.first), geometry = try XCTUnwrap(tape.mass)
@@ -883,7 +760,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         XCTAssertEqual(q.contents().load(as: Float.self), fd, accuracy: 0.001)
     }
 
-    func testConstrainedKineticPoseAtSphereContacts() throws {
+    func testConstrainedEulerPoseAtSphereContacts() throws {
         let dt: Float = 0.005, h: Float = 0.0001
         let box: SteelShape = .box(F3(0.07, 0.045, 0.07))
         let cases: [(SteelShape, F3, Float, Bool)] = [
@@ -928,7 +805,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
             var model = SteelModel(articulations: plane ? [roots] : [roots, obstacle], worlds: 5, gravity: .zero)
             model.groundEnabled = plane
             var options = SteelOptions.newtonSteel
-            options.integrator = SteelOptions().integrator
+            options.integrator = .semiImplicitEuler
             options.iterations = 8
             // Resolve the terminal velocity reference independently of the
             // finite residual left by the production iteration budget.
@@ -946,7 +823,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
             var ordinary = state
             solver.download(into: &ordinary)
             solver.upload(state, resetSolverHistory: true)
-            let tape = try solver.recordConstraintSolution(includingKineticResponse: true) {
+            let tape = try solver.recordConstraintSolution(recordingEndpoint: true) {
                 try solver.run(steps: 1, dt: dt)
             }
             solver.download(into: &state)
@@ -970,10 +847,6 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
             cb.commit()
             cb.waitUntilCompleted()
             XCTAssertNil(cb.error)
-            let branch = try XCTUnwrap(tape.terminalWarmRejection).contents().assumingMemoryBound(to: Int32.self)
-            for w in 1..<5 {
-                XCTAssertEqual(branch[0], branch[w], "finite differences must stay on the same warm-start branch")
-            }
             for (out, values) in [ordinary.q, ordinary.qd].enumerated() {
                 for d in 0..<2 {
                     let plus = 2 * (1 + 2 * d), minus = plus + 2

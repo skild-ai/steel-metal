@@ -1165,68 +1165,28 @@ kernel void steel_affine_response_columns(constant SteelAffineSeeds& p [[buffer(
     output[dest] = float4(g, 1);
 }
 
-kernel void steel_curvature_row_cotangent(constant Params& P [[buffer(0)]], const device int* meta [[buffer(1)]],
-                                          const device int* counts [[buffer(2)]], const device int* types [[buffer(3)]],
-                                          const device float* J [[buffer(4)]], const device float* rhs [[buffer(5)]],
-                                          device float* result [[buffer(6)]], uint id [[thread_position_in_grid]]) {
-    uint d=id%P.dofCount, w=d/(P.dofCount/P.worldCount), seed=id/P.dofCount;
-    float bar=0;
-    for (int k=0; k<counts[w]; ++k) {
-        uint r=w*MAX_ROWS+k;
-        if (!steel_curvature_row(types[r])) continue;
-        for (int side=0;side<2;++side) {
-            int component=int(d)-meta[8*r+2*side];
-            if (component>=0 && component<meta[8*r+2*side+1])
-                bar+=J[r*ROW_STRIDE+side*BLOCK_DOFS+component]*rhs[seed*P.worldCount*MAX_ROWS+r];
-        }
-    }
-    result[id]=bar;
-}
-
-// Row targets depend on projected incoming speed, free speed and (for
-// position passes) the articulated curvature prediction. The speed
-// derivatives are pulled separately; these are the three dJ terms.
+// The row target's dependence on each entering speed also contributes a dJ term.
 kernel void steel_target_jacobian_pull(constant Params& P [[buffer(0)]],
                                        const device int* meta [[buffer(1)]],
                                        const device int* counts [[buffer(2)]],
-                                       const device int* types [[buffer(3)]],
-                                       const device float4* slopes [[buffer(4)]],
-                                       const device float* initial [[buffer(5)]],
-                                       const device float* force [[buffer(6)]],
-                                       const device float* curve [[buffer(7)]],
-                                       const device float* rhs [[buffer(8)]],
-                                       device float* jacobian [[buffer(9)]],
-                                       constant uint& prediction [[buffer(10)]],
+                                       const device float4* slopes [[buffer(3)]],
+                                       const device float* initial [[buffer(4)]],
+                                       const device float* force [[buffer(5)]],
+                                       const device float* rhs [[buffer(6)]],
+                                       device float* jacobian [[buffer(7)]],
                                        uint i [[thread_position_in_grid]]) {
     uint row = i % (P.worldCount * MAX_ROWS);
     if (row % MAX_ROWS >= uint(counts[row / MAX_ROWS]) || rhs[i] == 0)
         return;
     float2 speeds = slopes[2 * row + uint(P.velocityPass != 0)].yz;
-    bool curved = prediction && steel_curvature_row(types[row]);
     for (int side = 0; side < 2; ++side) {
         int start = meta[8 * row + 2 * side];
         for (int k = 0; k < meta[8 * row + 2 * side + 1]; ++k) {
             int d = start + k;
-            float v = speeds.x * initial[d] + speeds.y * force[d] + (curved ? curve[d] : 0.f);
+            float v = speeds.x * initial[d] + speeds.y * force[d];
             jacobian[i * ROW_STRIDE + side * BLOCK_DOFS + k] += rhs[i] * v;
         }
     }
-}
-
-kernel void steel_curvature_input_cotangent(constant Params& P [[buffer(0)]],constant uint& width [[buffer(1)]],
-                                            const device int* owner [[buffer(2)]],const device int* starts [[buffer(3)]],
-                                            const device float2* columns [[buffer(4)]],const device float* projection [[buffer(5)]],
-                                            device float* pose [[buffer(6)]],device float* speed [[buffer(7)]],
-                                            uint id [[thread_position_in_grid]]) {
-    uint d=id%P.dofCount, seed=id/P.dofCount;
-    int art=owner[d], start=starts[art], end=starts[art+1];
-    uint col=d-start;
-    if (col>=width) return;
-    float2 bar=0;
-    for (int j=start;j<end;++j)
-        bar+=columns[j*width+col]*projection[seed*P.dofCount+j];
-    pose[id]+=bar.x;
-    speed[id]+=bar.y;
 }
 
 // The ordinary scalar integrator advances q by dt times position speed
@@ -1248,108 +1208,70 @@ kernel void steel_scalar_clock_pull(constant Params& P [[buffer(0)]],
     terminal[i] = v[i] + (separate ? 0 : position);
 }
 
-kernel void steel_split_clock_pull(constant Params& P [[buffer(0)]],
-                                   constant uint& width [[buffer(1)]],
-                                   const device int* owners [[buffer(2)]],
-                                   const device int* starts [[buffer(3)]],
-                                   const device float2* columns [[buffer(4)]],
-                                   const device float* poseSeed [[buffer(5)]],
-                                   const device float* speedSeed [[buffer(6)]],
-                                   device float* pose [[buffer(7)]],
-                                   device float* incoming [[buffer(8)]],
-                                   device float* force [[buffer(9)]],
-                                   device float* positional [[buffer(10)]],
-                                   device float* terminal [[buffer(11)]],
-                                   const device float* intervalInputs [[buffer(12)]],
-                                   const device float* intervalSeed [[buffer(13)]],
-                                   constant uint& hasIntervalSeed [[buffer(14)]],
-                                   uint i [[thread_position_in_grid]]) {
-    uint d = i % P.dofCount, seed = i / P.dofCount, a = owners[d], start = starts[a], end = starts[a + 1];
-    float inputs[5] = {};
-    for (uint j = start; j < end; ++j) {
-        float2 loss(poseSeed[seed * P.dofCount + j], speedSeed[seed * P.dofCount + j]);
-        for (uint f = 0; f < 5; ++f)
-            inputs[f] += dot(loss, columns[(j * width + d - start) * 5 + f]);
+// Transpose the normalized Euler rotation in the public left tangent frame.
+kernel void steel_euler_endpoint_pull(constant Params& P [[buffer(0)]],
+                                     constant uint& separate [[buffer(1)]],
+                                     const device float* poseSeed [[buffer(2)]],
+                                     const device float* speedSeed [[buffer(3)]],
+                                     device float* pose [[buffer(4)]],
+                                     device float* incoming [[buffer(5)]],
+                                     device float* force [[buffer(6)]],
+                                     device float* positional [[buffer(7)]],
+                                     device float* terminal [[buffer(8)]],
+                                     const device int* topo [[buffer(9)]],
+                                     const device float* q [[buffer(10)]],
+                                     const device float* speed [[buffer(11)]],
+                                     const device XForm* childAnchor [[buffer(12)]],
+                                     const device float4* com [[buffer(13)]],
+                                     uint i [[thread_position_in_grid]]) {
+    uint joint = i % P.jointCount, seed = i / P.jointCount * P.dofCount;
+    int kind = T_JT(joint), start = T_JQD(joint), end = T_JQD(joint + 1);
+    for (int d = start; d < end; ++d) {
+        int k = seed + d;
+        pose[k] = poseSeed[k];
+        incoming[k] = force[k] = 0;
+        float rate = P.dt * pose[k];
+        positional[k] = separate ? rate : 0;
+        terminal[k] = speedSeed[k] + (separate ? 0 : rate);
     }
-    if (hasIntervalSeed)
-        for (uint f = 0; f < 5; ++f)
-            inputs[f] += intervalSeed[seed * P.articulationCount + a] * intervalInputs[d * 5 + f];
-    pose[i] = inputs[0];
-    incoming[i] = inputs[1];
-    force[i] = inputs[2];
-    positional[i] = inputs[3];
-    terminal[i] = inputs[4];
-}
+    if (kind != JOINT_FREE && kind != JOINT_BALL)
+        return;
 
-// One independent scalar per articulation. Truncating the last accepted
-// subinterval still propagates through the retained proposal for the next step.
-kernel void steel_kinetic_interval_pull(constant Params& P [[buffer(0)]],
-                                        const device int* starts [[buffer(1)]],
-                                        const device float2* state [[buffer(2)]],
-                                        const device float* carry [[buffer(3)]],
-                                        const device float* pose [[buffer(4)]],
-                                        const device float* speed [[buffer(5)]],
-                                        const device float* later [[buffer(6)]],
-                                        constant uint& hasLater [[buffer(7)]],
-                                        device float* earlier [[buffer(8)]],
-                                        uint i [[thread_position_in_grid]]) {
-    uint art = i % P.articulationCount, seed = i / P.articulationCount;
-    float sum = hasLater ? later[i] * carry[art] : 0;
-    for (int d = starts[art]; d < starts[art + 1]; ++d) {
-        uint j = seed * P.dofCount + d;
-        sum += dot(float2(pose[j], speed[j]), state[d]);
+    int angular = start + (kind == JOINT_FREE ? 3 : 0), k = seed + angular;
+    float3 omega(speed[angular], speed[angular + 1], speed[angular + 2]);
+    float3 increment = 0.5f * P.dt * omega;
+    float4 delta = normalize(float4(increment, 1));
+    float3 rotationBar(poseSeed[k], poseSeed[k + 1], poseSeed[k + 2]);
+    float3 initialArmBar = 0;
+    float angularDamping = 1;
+    if (kind == JOINT_FREE) {
+        int child = T_JC(joint), c = T_JQS(joint) + 3;
+        float4 before(q[c], q[c + 1], q[c + 2], q[c + 3]);
+        float3 point = xpoint(xinv(childAnchor[joint]), com[child].xyz);
+        float3 armBefore = qrot(before, point);
+        float3 armAfter = qrot(steel_rotation_step(P, before, omega, P.dt), point);
+        float3 translationBar(poseSeed[k - 3], poseSeed[k - 2], poseSeed[k - 1]);
+        initialArmBar = cross(armBefore, translationBar);
+        rotationBar -= cross(armAfter, translationBar);
+        float linearDamping = 1;
+        float angularDrag = P.angularDamping;
+#if STEEL_HAS_BODY_DAMPING
+        float4 material = com[P.bodyCount + child];
+        linearDamping = max(1 - P.dt * material.y, 0.0f);
+        if (material.x >= 0)
+            angularDrag = material.x;
+#endif
+        angularDamping = max(1 - P.dt * angularDrag, 0.0f);
+        for (int d = k - 3; d < k; ++d)
+            terminal[d] = linearDamping * speedSeed[d] + (separate ? 0 : P.dt * poseSeed[d]);
     }
-    earlier[i] = sum;
-}
-
-kernel void steel_linked_warm_rows(constant Params& P [[buffer(0)]],
-                                   const device int* counts [[buffer(1)]],
-                                   const device int* meta [[buffer(2)]],
-                                   const device int* type [[buffer(3)]],
-                                   const device float* Y [[buffer(4)]],
-                                   const device uint* rejected [[buffer(5)]],
-                                   const device float* speed [[buffer(6)]],
-                                   device float* impulse [[buffer(7)]],
-                                   const device float* initial [[buffer(8)]],
-                                   device float* responseBar [[buffer(9)]],
-                                   uint i [[thread_position_in_grid]]) {
-    uint r = i % (P.worldCount * MAX_ROWS), w = r / MAX_ROWS, seed = i / (P.worldCount * MAX_ROWS);
-    if (r % MAX_ROWS >= uint(counts[w]))
-        return;
-    bool terminal = P.velocityPass != 0;
-    // The scalar position solve already used the full final impulse in its
-    // velocity relation. Only a separate warm-apply dispatch needs this pullback.
-    if (!terminal && P.positionPhase == 0)
-        return;
-    if (terminal && !rejected[w])
-        return;
-    if (rejected[w] && (!terminal || type[r] != ROW_DRIVE)) {
-        impulse[i] = 0;
-        return;
+    float3 prior = qrot(qconj(delta), rotationBar) + initialArmBar;
+    float3 rate = P.dt * delta.w * (delta.w * rotationBar - cross(delta.xyz, rotationBar));
+    for (int axis = 0; axis < 3; ++axis) {
+        pose[k + axis] = prior[axis];
+        positional[k + axis] = separate ? rate[axis] : 0;
+        terminal[k + axis] = angularDamping * speedSeed[k + axis] + (separate ? 0 : rate[axis]);
     }
-    float bar = 0;
-    for (int side = 0; side < 2; ++side)
-        for (int k = 0; k < meta[8 * r + 2 * side + 1]; ++k) {
-            uint slot = side * BLOCK_DOFS + k;
-            float v = speed[seed * P.dofCount + meta[8 * r + 2 * side] + k];
-            bar += Y[r * ROW_STRIDE + slot] * v;
-            responseBar[i * ROW_STRIDE + slot] += initial[r] * v;
-        }
-    impulse[i] += bar;
-}
-
-kernel void steel_terminal_warm_velocity(constant Params& P [[buffer(0)]],
-                                         const device uint* rejected [[buffer(1)]],
-                                         const device float* positional [[buffer(2)]],
-                                         device float* force [[buffer(3)]],
-                                         device float* velocity [[buffer(4)]],
-                                         uint i [[thread_position_in_grid]]) {
-    uint w = (i % P.dofCount) / (P.dofCount / P.worldCount);
-    if (rejected[w]) {
-        force[i] += velocity[i];
-        velocity[i] = positional[i];
-    } else
-        velocity[i] += positional[i];
 }
 
 kernel void steel_add_speed_cotangent(const device float* source [[buffer(0)]],

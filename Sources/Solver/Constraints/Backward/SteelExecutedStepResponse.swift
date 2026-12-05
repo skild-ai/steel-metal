@@ -33,14 +33,14 @@ final class SteelExecutedStepResponse {
     func encode(
         _ solver: SteelMetalSolver, _ tape: SteelConstraintSolutionTape, encoder: MTLComputeCommandEncoder,
         inputs: MTLBuffer, output: MTLBuffer, first: Int? = nil, seeds: Int = 1, add: Bool = false,
-        command: MTLCommandBuffer? = nil, stored: SteelConstraintSolutionTape.StoredContactState? = nil, carryInterval: Bool = false,
+        command: MTLCommandBuffer? = nil, stored: SteelConstraintSolutionTape.StoredContactState? = nil,
         diagnostics: MTLBuffer? = nil
-    ) throws -> (impulses: MTLBuffer, targets: MTLBuffer, interval: MTLBuffer?) {
+    ) throws -> (impulses: MTLBuffer, targets: MTLBuffer) {
         let total = solver.model.dofCount, worlds = solver.model.worldCount
         let motion = try tape.encodeMotionPullback(
             solver, encoder: encoder, poseSeed: inputs, speedSeed: inputs,
             seeds: seeds, speedSeedOffset: 4 * total * seeds,
-            workspace: command.map { solver.backwardWorkspace.acquire(until: $0) }, stored: stored, carryInterval: carryInterval,
+            workspace: command.map { solver.backwardWorkspace.acquire(until: $0) }, stored: stored,
             diagnostics: diagnostics)
         let controls = try tape.encodeActuationPullback(solver, encoder: encoder, motion: motion, seeds: seeds)
         try tape.accumulateKickPullback(
@@ -52,7 +52,7 @@ final class SteelExecutedStepResponse {
         }
         solver.dispatch(encoder, gather, threads: total * seeds)
         lastStatus = motion.status
-        return (motion.initialImpulses, motion.targets, motion.interval)
+        return (motion.initialImpulses, motion.targets)
     }
 
     func validate() throws {

@@ -507,11 +507,10 @@ def test_ball_friction_sticking_and_sliding_axes():
                 np.testing.assert_allclose(grad["qd"][0], expected, rtol=.01, atol=.0003)
 
 
-@pytest.mark.parametrize("preset", ["default", "newton"])
 @pytest.mark.parametrize("scalar", [1., .64, -.64])
-def test_ball_spring_in_left_rotation_tangents(preset, scalar):
+def test_ball_spring_in_left_rotation_tangents(scalar):
     joint = sm.Link(joint="ball", inertia=(.4,) * 3, passive_stiffness=18., passive_damping=.2)
-    with serial(scene(joint), 7, dt=.025, preset=preset, contacts="auto") as sim:
+    with serial(scene(joint), 7, dt=.025, preset="newton", contacts="auto") as sim:
         q, v = state(sim)
         axis = np.array([.3, -.4, np.sqrt(.75)])
         xyz = np.sqrt(1 - scalar**2) * axis
@@ -534,9 +533,9 @@ def test_ball_spring_in_left_rotation_tangents(preset, scalar):
         np.testing.assert_allclose(grad["q_tangent"][0], measured, rtol=.004, atol=.00035)
 
 
-def test_exponential_rotation_rate_pullback():
+def test_euler_rotation_rate_pullback():
     ball = sm.Link(joint="ball", inertia=(.4,) * 3)
-    with serial(scene(ball), 7, dt=.025, preset="default", contacts="auto") as sim:
+    with serial(scene(ball), 7, dt=.025, preset="newton", contacts="auto") as sim:
         q, v = state(sim)
         v[:] = [8., -6., 4.]
         width = .005

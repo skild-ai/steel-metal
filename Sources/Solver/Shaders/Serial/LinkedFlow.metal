@@ -107,36 +107,10 @@ kernel void steel_adaptive_flow(constant Params& P [[buffer(0)]],
                                 const device FlowScalar* jointS [[buffer(25)]],
                                 device FlowVector4* centroidalTargets [[buffer(26)]],
                                 const device int* rowType [[buffer(28)]],
-#if STEEL_FLOW_DIFFERENTIAL
-                                constant uint2& directionLayout [[buffer(27)]],
-#endif
                                 uint index [[thread_position_in_grid]]) {
-#if STEEL_FLOW_DIFFERENTIAL
-    uint seed = index / directionLayout.x;
-    index %= directionLayout.x;
-    const uint vOffset = seed * P.dofCount, qOffset = seed * directionLayout.y;
-    incomingVelocity += vOffset;
-    q += qOffset;
-    qd += vOffset;
-    acceleration += vOffset;
-    qStage += qOffset;
-    vStage += vOffset;
-    failed += seed * P.articulationCount;
-    suggested += seed * P.articulationCount;
-    initialQ += qOffset;
-    positionVelocity += vOffset;
-    forceVelocity += vOffset;
-#endif
     uint art = active[2 * index];
     if (art >= P.articulationCount)
         return;
-#if STEEL_FLOW_DIFFERENTIAL
-    if (T_JT(T_AJS(art)) == JOINT_FREE) {
-        worldCom += seed * P.bodyCount;
-        jointS += 6 * vOffset;
-        centroidalTargets += seed * P.articulationCount * 2;
-    }
-#endif
     int js = T_AJS(art), je = T_AJS(art + 1), ds = T_ADS(art), n = T_ADC(art);
     int cs = T_JQS(js), nc = T_JQS(je) - cs;
     bool predicting = FLOW_PREDICT;
@@ -152,11 +126,6 @@ kernel void steel_adaptive_flow(constant Params& P [[buffer(0)]],
     if (!predicting)
         for (int d = 0; d < n; d++) {
             transporting = transporting || positionVelocity[ds+d] != qd[ds+d];
-#if STEEL_FLOW_DIFFERENTIAL
-            // At coincident rates the primal curves agree. Independent rate
-            // variations still undergo parallel transport along the position path.
-            transporting = transporting || positionVelocity[ds+d].tangent != qd[ds+d].tangent;
-#endif
         }
     if (!predicting && T_JT(js) == JOINT_FREE) {
         // Targets belong to the force/contact clock before kinetic drift.
@@ -574,14 +543,8 @@ kernel void steel_accept_warm_start(constant Params& P [[buffer(0)]],
                                     const device float* diag [[buffer(10)]],
                                     const device float* aux [[buffer(11)]],
                                     const device float* Y [[buffer(12)]],
-#if STEEL_FLOW_DIFFERENTIAL
-                                    device uint* rejected [[buffer(13)]],
-#endif
                                     uint world [[threadgroup_position_in_grid]],
                                     uint lane [[thread_index_in_simdgroup]]) {
-#if STEEL_FLOW_DIFFERENTIAL
-    if (lane == 0 && world < P.worldCount) rejected[world] = 0;
-#endif
     if (world >= P.worldCount || rows[world] == 0)
         return;
     bool terminal = P.velocityPass != 0;
@@ -625,9 +588,6 @@ kernel void steel_accept_warm_start(constant Params& P [[buffer(0)]],
     objective = simd_sum(objective);
     if (objective <= 0)
         return;
-#if STEEL_FLOW_DIFFERENTIAL
-    if (lane == 0) rejected[world] = 1;
-#endif
     for (int r = int(lane); r < rows[world]; r += 32) {
         int i = int(world) * MAX_ROWS + r;
         if (!terminal || type[i] != ROW_DRIVE)

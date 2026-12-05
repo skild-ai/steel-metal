@@ -62,15 +62,8 @@ public final class SteelBackwardTape {
     package var hasExecutedResponse: Bool { executedResponse != nil }
     package var requiresContactBlocks: Bool { !hasExecutedResponse || siteCount > 0 }
     private var endpointGeneration: UInt64 = 0
-    private var linkedDrift: (SteelLinkedFlowDifferential, MTLBuffer, SteelLinkedFlowDifferential.Interval, SteelStepHistory)?
-    private var stepHistory: SteelStepHistory? { linkedDrift?.3 ?? affineConstraints?.history }
-    private var stepResponse: MTLBuffer? { linkedDrift?.1 ?? affineConstraints?.columns }
-    func captureLinkedDrift(_ encoder: MTLComputeCommandEncoder, params: SteelMetalSolver.Params) {
-        if let (drift, columns, interval, history) = linkedDrift, let flow = solver.linkedFlow {
-            drift.captureDense(solver, flow: flow, encoder: encoder, params: params, columns: columns,
-                               interval: interval, history: history)
-        }
-    }
+    private var stepHistory: SteelStepHistory? { affineConstraints?.history }
+    private var stepResponse: MTLBuffer? { affineConstraints?.columns }
     private(set) var constraintSolution: SteelConstraintSolutionTape?
     package var impulseHistorySlots: Int { stepHistory?.slots ?? 0 }
     package var hasConstraintResponse: Bool { stepResponse != nil }
@@ -217,7 +210,7 @@ public final class SteelBackwardTape {
         gains = try buffer(m.dofCount * 8)
         jacobian = try buffer(siteCount * n * 16)
         samples = try buffer(siteCount * 64)
-        try enableFreeMotion()
+        try enableFreeMotion(finiteDifference: finiteDifference)
         if requiresContactBlocks || finiteDifference {
             try enableContactRows()
             try enableContactGeometry(supportModes: finiteDifference)
@@ -278,8 +271,12 @@ public final class SteelBackwardTape {
     }
 
     /// Analytic one-substep inverse-dynamics differential for Newton joint trees.
-    private func enableFreeMotion() throws {
+    private func enableFreeMotion(finiteDifference: Bool) throws {
         let m = solver.model, w = Int(config.worlds), n = dofCount / w
+        guard solver.linkedFlow == nil else {
+            throw SteelConfigurationError.unsupported(
+                "backward tape does not support adaptive kinetic flow; select semi-implicit Euler (the newton preset in Python)")
+        }
         let tree = Self.jointTree(m)
         let isolated = m.freeRotationFlows
         let supportedDrift = (0..<m.articulationCount).allSatisfy { a in
@@ -296,26 +293,30 @@ public final class SteelBackwardTape {
                     || (m.articulationDofCount[a] == 1 && k == SteelJointType.revolute.rawValue)
             }
         }
-        if let flow = solver.linkedFlow, SteelLinkedFlowDifferential.isUnconstrainedTree(solver.model) {
-            let tangent = try flow.differential(for: solver)
-            linkedDrift = try (tangent, tangent.makeColumns(for: solver), tangent.makeInterval(for: solver),
-                               SteelStepHistory(solver, slots: tangent.intervalSlots))
-            config.hasConstraintResponse = 1
-        }
         let scalarIntegration = m.jointType.allSatisfy {
             $0 == SteelJointType.fixed.rawValue || $0 == SteelJointType.prismatic.rawValue
                 || $0 == SteelJointType.revolute.rawValue
         }
         let scalarSolve = solver.options.integrator != .semiImplicitEuler && !supportedDrift && scalarIntegration
-        if (solver.linkedFlow != nil || scalarSolve) && linkedDrift == nil
+        // Use the hard endpoint adjoint for coupled rotating trees with authored rows.
+        // Explicit probes and independent rigid contacts keep their existing tape.
+        let rotatingTree = (0..<m.articulationCount).contains { a in
+            let joints = Int(m.articulationJointStart[a])..<Int(m.articulationJointStart[a + 1])
+            let moving = joints.filter { m.jointQdStart[$0 + 1] > m.jointQdStart[$0] }
+            return moving.count > 1 && moving.contains { m.jointType[$0] != SteelJointType.prismatic.rawValue }
+        }
+        let authoredRows = !m.contactBodyOfShape.isEmpty || m.bodyShape.contains { $0 != .none }
+            || m.limitLower.contains(where: \.isFinite) || m.limitUpper.contains(where: \.isFinite)
+            || !m.closureBodyA.isEmpty || !m.mimicConstraints.isEmpty
+        let eulerEndpoint = solver.options.integrator == .semiImplicitEuler && rotatingTree && authoredRows
+        if (eulerEndpoint || scalarSolve) && siteCount == 0 && !finiteDifference
             && solver.articulatedContactResponse == .immediate
             && !solver.options.sleepEnabled
         {
             executedResponse = try SteelExecutedStepResponse(solver)
         }
         guard
-            solver.options.integrator == .semiImplicitEuler || supportedDrift || linkedDrift != nil
-                || executedResponse != nil,
+            solver.options.integrator == .semiImplicitEuler || supportedDrift || executedResponse != nil,
             tree.allSatisfy({ ($0.z != 3 || $0.x < 0) }),
             !solver.hasPrescribedMotion, m.authoredLinearDamping == 0, m.authoredAngularDamping == 0,
             w <= Int(UInt32.max) / 2 / n / n
@@ -506,7 +507,7 @@ public final class SteelBackwardTape {
         executedResponse?.reset()
         constraintSolution =
             executedResponse != nil
-            ? SteelConstraintSolutionTape(includingKineticResponse: true)
+            ? SteelConstraintSolutionTape(recordingEndpoint: true)
             : affineConstraints.map { _ in SteelConstraintSolutionTape() }
     }
 
@@ -1307,11 +1308,11 @@ public final class SteelBackwardTape {
                 let initial = try response.encode(
                     solver, solution, encoder: encoder,
                     inputs: i + 1 == tapes.count ? seeds : results[i + 1], output: results[i], command: command,
-                    stored: stored, carryInterval: i > 0, diagnostics: diagnostics)
+                    stored: stored, diagnostics: diagnostics)
                 if i > 0, let old = tapes[i - 1].constraintSolution {
                     stored = try solution.transferContactHistory(
                         solver, to: old, encoder: encoder, incoming: initial.impulses, targets: initial.targets,
-                        future: stored?.anchors, interval: initial.interval)
+                        future: stored?.anchors)
                 }
             } catch {
                 encoder.endEncoding()

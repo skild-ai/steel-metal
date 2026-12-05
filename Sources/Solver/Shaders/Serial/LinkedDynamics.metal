@@ -3,19 +3,11 @@
 
 // Forward and tangent pipelines compile the same articulated-body recurrence,
 // stage estimates, adaptive step controller and terminal transport.
-#if STEEL_FLOW_DIFFERENTIAL
-using FlowScalar = kinetic_differential::Scalar;
-using FlowVector = kinetic_differential::Vector;
-using FlowVector4 = kinetic_differential::Vector4;
-using FlowMatrix = kinetic_differential::Matrix;
-using FlowFrame = kinetic_differential::Frame;
-#else
 using FlowScalar = float;
 using FlowVector = float3;
 using FlowVector4 = float4;
 using FlowMatrix = float3x3;
 using FlowFrame = XForm;
-#endif
 
 // Body-COM articulated-body response for unconstrained kinetic flow.
 // Physical joint armatures are retained; numerical factor loading is not inertia.

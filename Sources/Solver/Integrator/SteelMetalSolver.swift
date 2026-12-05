@@ -1516,7 +1516,7 @@ public final class SteelMetalSolver {
     /// Record the final constraint solution of each pass during a synchronous step.
     /// Recording the same solver recursively would overwrite its live row workspaces.
     func recordConstraintSolution(
-        includingKineticResponse: Bool = false, _ advance: () throws -> Void
+        recordingEndpoint: Bool = false, _ advance: () throws -> Void
     ) throws -> SteelConstraintSolutionTape {
         guard propagation == nil else {
             throw SteelConfigurationError.unsupported("constraint solution recording requires the immediate solver")
@@ -1525,8 +1525,8 @@ public final class SteelMetalSolver {
             throw SteelConfigurationError.unsupported("nested constraint solution recording")
         }
         try enableConstraintPullback()
-        if includingKineticResponse { try enableTapeObservations() }
-        let tape = SteelConstraintSolutionTape(includingKineticResponse: includingKineticResponse)
+        if recordingEndpoint { try enableTapeObservations() }
+        let tape = SteelConstraintSolutionTape(recordingEndpoint: recordingEndpoint)
         constraintSolutionTape = tape
         defer { constraintSolutionTape = nil }
         try advance()
@@ -2838,7 +2838,7 @@ public final class SteelMetalSolver {
         let compound = useExternalContacts && p.newtonFriction == 2 ? compoundPatches : nil
         let constraintSolutionTape = self.constraintSolutionTape ?? recordingTape?.constraintSolution
         let anchorInputs =
-            p.newtonFriction == 2 && constraintSolutionTape?.includesKineticResponse == true
+            p.newtonFriction == 2 && constraintSolutionTape?.recordsEndpoint == true
             ? try constraintSolutionTape?.recordAnchors(self, encoder: enc, pairs: activePairCount) : nil
         if compound != nil {
             p.compoundPatchCapacity = UInt32(capacity.maxContactPairsPerWorld)
@@ -3271,34 +3271,6 @@ public final class SteelMetalSolver {
                 MTLSize(width: model.worldCount, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
         }
-        var currentPrediction: SteelLinkedFlowDifferential.Prediction?
-        func predictCurvature(_ parameters: Params, velocity: MTLBuffer? = nil) throws {
-            guard let linkedFlow else { return }
-            linkedFlow.predict(self, enc, parameters, velocity: velocity)
-            if constraintSolutionTape?.includesKineticResponse == true {
-                currentPrediction = try linkedFlow.differential(for: self).prediction(
-                    self, flow: linkedFlow, encoder: enc,
-                    params: parameters, velocity: velocity ?? bQd)
-            }
-        }
-        func acceptWarm(_ parameters: Params, rhs: MTLBuffer? = nil) throws {
-            guard let linkedFlow else { return }
-            var record: (MTLComputePipelineState, MTLBuffer)?
-            if let constraintSolutionTape, constraintSolutionTape.includesKineticResponse {
-                guard let buffer = device.makeBuffer(length: 4 * model.worldCount, options: .storageModeShared)
-                else {
-                    throw SteelMetalRunError.scratchAllocationFailed(
-                        name: "warm acceptance", bytes: 4 * model.worldCount)
-                }
-                record = try (linkedFlow.differential(for: self).warmAcceptance, buffer)
-                if parameters.velocityPass == 0 {
-                    constraintSolutionTape.positionWarmRejection = buffer
-                } else {
-                    constraintSolutionTape.terminalWarmRejection = buffer
-                }
-            }
-            linkedFlow.acceptWarmStart(self, enc, parameters, rhs: rhs, recorded: record)
-        }
         var recordedRows: SteelConstraintSolutionTape.RowSystem?
         func encodeGS(_ pp: inout Params, rhs: MTLBuffer) throws {
             if let propagation {
@@ -3306,16 +3278,14 @@ public final class SteelMetalSolver {
                 return
             }
             let pass = try constraintSolutionTape?.append(solver: self, params: pp)
-            pass?.kineticPrediction = pp.velocityPass == 0 ? currentPrediction : nil
             if let pass, let targetSlopes {
                 let system: SteelConstraintSolutionTape.RowSystem
                 if let recordedRows {
                     system = recordedRows
                 } else {
-                    let motion = constraintSolutionTape?.includesKineticResponse == true
+                    let motion = constraintSolutionTape?.recordsEndpoint == true
                     system = try SteelConstraintSolutionTape.RowSystem(
-                        self, encoder: enc, targetSlopes: targetSlopes, params: pp, kinetic: motion,
-                        recordVelocities: motion)
+                        self, encoder: enc, targetSlopes: targetSlopes, params: pp, recordingEndpoint: motion)
                     if motion {
                         try constraintSolutionTape?.captureActuation(self, encoder: enc, rows: system, params: pp)
                     }
@@ -3420,7 +3390,7 @@ public final class SteelMetalSolver {
                 MTLSize(width: tgs, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: worldLanes * worldsPerTg, height: 1, depth: 1))
         }
-        try predictCurvature(p)
+        linkedFlow?.predict(self, enc, p)
         copyDofsInto(bVOut, from: bVHat)
         if !options.contactWarmStart {
             enc.setComputePipelineState(fillZero)
@@ -3449,7 +3419,7 @@ public final class SteelMetalSolver {
             enc.setBuffer(bRowRhs, offset: 0, index: 13)
         }
         let warmTransfer =
-            constraintSolutionTape?.includesKineticResponse == true
+            constraintSolutionTape?.recordsEndpoint == true
             ? try constraintSolutionTape?.recordWarmTransfer(self) : nil
         if let warmTransfer, let constraintPullbackLibrary {
             var enabled = UInt32(options.contactWarmStart ? 1 : 0)
@@ -3505,7 +3475,7 @@ public final class SteelMetalSolver {
         }
         if linkedFlow != nil {
             p.positionPhase = 1  // Generalized warm apply already realized the seed.
-            try acceptWarm(p,rhs:bRowRhs)
+            linkedFlow?.acceptWarmStart(self, enc, p, rhs: bRowRhs)
         }
         if contactTrees != nil && p.contactRegularization == 0 && p.frictionEnabled != 0 && p.patchWrench != 0
             && p.iterations > 0
@@ -3522,7 +3492,7 @@ public final class SteelMetalSolver {
             linkedFlow.beginContactCorrection(self, enc, refinement)
             for _ in 0..<2 {
                 linkedFlow.updateCurvatureTargets(self, enc, refinement, sign: -1)
-                try predictCurvature(refinement, velocity:bVOut)
+                linkedFlow.predict(self, enc, refinement, velocity: bVOut)
                 linkedFlow.updateCurvatureTargets(self, enc, refinement, sign: 1)
                 try encodeGS(&refinement, rhs: bRowRhs)
             }
@@ -3667,7 +3637,7 @@ public final class SteelMetalSolver {
             if let targetSlopes { enc.setBuffer(targetSlopes, offset: 0, index: 24) }
             dispatch(enc, targetSlopes == nil ? velocityRhs : linearizedVelocityRhs!, threads: model.worldCount * maxRows)
 
-            try acceptWarm(pVel)
+            linkedFlow?.acceptWarmStart(self, enc, pVel)
             encodeContactTrees(&pVel, rhs: bRowRhsU)
             // GS velocity pass continues on the position lambdas + vOut.
             try encodeGS(&pVel, rhs: bRowRhsU)
@@ -3679,12 +3649,10 @@ public final class SteelMetalSolver {
             }
             if let linkedFlow {
                 try splitStage("Steel kinetic drift")
-                if let constraintSolutionTape, constraintSolutionTape.includesKineticResponse {
-                    constraintSolutionTape.finalClocks = try linkedFlow.differential(for:self,separateClocks:true)
-                        .clocks(self,flow:linkedFlow,encoder:enc,params:p)
-                }
-                recordingTape?.captureLinkedDrift(enc, params: p)
                 linkedFlow.encode(self, enc, p)
+            }
+            if let constraintSolutionTape, constraintSolutionTape.recordsEndpoint {
+                try constraintSolutionTape.captureIntegration(self, encoder: enc, velocity: bVSnap)
             }
             try recordingTape?.finishConstraintCapture(enc)
             try splitStage("Steel integration")
@@ -3695,6 +3663,9 @@ public final class SteelMetalSolver {
                 positionVelocity: bVSnap,
                 finalVelocity: bVOut)
         } else {
+            if let constraintSolutionTape, constraintSolutionTape.recordsEndpoint {
+                try constraintSolutionTape.captureIntegration(self, encoder: enc, velocity: bVOut)
+            }
             try recordingTape?.finishConstraintCapture(enc)
             try splitStage("Steel integration")
             encodeFrictionPatchFinish()
