@@ -484,7 +484,7 @@ public final class SteelMetalSolver {
         }
         let model = model.integrated()
         try model.validateContactPatchLeaves()
-        if let reason = model.mimicUnsupportedReason() {
+        if let reason = model.mimicUnsupportedReason() ?? model.passiveMaterialUnsupportedReason() {
             throw SteelConfigurationError.unsupported(reason)
         }
         let torsion = model.hasContactTorsion

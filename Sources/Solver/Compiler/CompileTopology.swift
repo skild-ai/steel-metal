@@ -198,6 +198,14 @@ extension CompileBuilder {
         return type
     }
 
+    /// Newton integrates passive springs on scalar coordinates only: a ball joint takes passive
+    /// damping but no passive stiffness. Shared by the serial and colored compilers.
+    func ballSpringIssue(_ j: Int) -> SceneCompileIssue? {
+        let joint = d.joints[j]
+        guard case .ball = joint.kind, joint.dofs.contains(where: { $0.passiveStiffness != 0 }) else { return nil }
+        return SceneCompileIssue(.passiveSpring, "joints[\(j)] (\(joint.name)).passiveStiffness", "passive spring on a ball joint")
+    }
+
     mutating func passiveMaterial(_ j: Int, type: SteelJointType) throws -> (stiffness: Float, damping: Float) {
         let dofs = d.joints[j].dofs
         guard !dofs.isEmpty else { return (0, 0) }
@@ -214,10 +222,7 @@ extension CompileBuilder {
             return (0, 0)
         }
         if type == .ball {
-            // Newton integrates passive springs on scalar coordinates only; ball damping is kept.
-            if k.contains(where: { $0 != 0 }) {
-                try report(.passiveSpring, "\(loc).passiveStiffness", "passive spring on a ball joint")
-            }
+            if let issue = ballSpringIssue(j) { try report(issue.feature, issue.location, issue.detail) }
             return (0, Float(c[0]))
         }
         return (Float(k[0]), Float(c[0]))

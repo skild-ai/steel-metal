@@ -27,7 +27,7 @@ extension ColoredSceneInput {
         guard model.kinematicRotations.isEmpty || colliders != nil else {
             throw ColoredSceneError.unsupported("bodies on a prescribed rotation without the scene's colliders")
         }
-        if let reason = model.mimicUnsupportedReason() {
+        if let reason = model.mimicUnsupportedReason() ?? model.passiveMaterialUnsupportedReason() {
             throw ColoredSceneError.unsupported(reason)
         }
         try state.validateInput(for: model)

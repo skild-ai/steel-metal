@@ -16,7 +16,7 @@ final class SteelPassiveJointTests: XCTestCase {
                     joints: [
                         SteelJoint(
                             type: type, parent: -1, child: 0,
-                            passiveStiffness: k, passiveDamping: c)
+                            passiveStiffness: type == .ball ? 0 : k, passiveDamping: c)
                     ])
             ], worlds: worlds, gravity: .zero)
         model.groundEnabled = false
@@ -34,7 +34,7 @@ final class SteelPassiveJointTests: XCTestCase {
 
     // I*w' = -k*theta-c*w. Check Newton's recurrence (explicit spring, implicit
     // damper: (I + h*c)*w1 = I*w0 - h*k*theta0), not merely CPU/Metal agreement.
-    // Newton ignores ball passive stiffness, so the ball joint only damps.
+    // Ball joints take damping only (a ball stiffness is rejected; see below).
     func testAnalyticSpringAndDamping() throws {
         for type in [SteelJointType.revolute, .prismatic, .ball] {
             for (k, c) in [(Float(0), Float(30)), (Float(2000), Float(20))] {
@@ -72,23 +72,26 @@ final class SteelPassiveJointTests: XCTestCase {
         }
     }
 
-    /// Newton applies no ball passive stiffness: a displaced ball joint at rest stays at rest
-    /// for either quaternion sign.
-    func testBallSpringIsIgnored() throws {
-        let m = model(.ball, k: 12, c: 0.7)
-        let axis = simd_normalize(F3(1, 2, -3))
-        let q = Quat(angle: 1.2, axis: axis).vector
-        var states: [SteelState] = []
-        for sign: Float in [1, -1] {
-            var state = SteelState(model: m)
-            for i in 0..<4 { state.q[i] = sign * q[i] }
-            let cpu = SteelCPUSolver(model: m, options: options)
-            try cpu.stepChecked(&state, dt: 0.01)
-            states.append(state)
+    /// As in Newton, passive springs act on scalar coordinates only. A ball stiffness set on the
+    /// model directly is rejected by the CPU, Metal and colored solvers; ball damping runs.
+    func testBallPassiveStiffnessIsRejectedAndBallDampingRuns() throws {
+        var m = model(.ball, k: 0, c: 0.7)
+        XCTAssertNil(m.passiveMaterialUnsupportedReason())
+        XCTAssertNoThrow(try SteelCPUSolver(model: m, options: options, configuration: SteelSolverConfiguration()))
+        XCTAssertNoThrow(try ColoredSceneInput(name: "ball", model: m, state: SteelState(model: m), options: options,
+                                               frameDuration: 0.01, substeps: 1))
+        m.passiveStiffness[2] = 12
+        let reason = try XCTUnwrap(m.passiveMaterialUnsupportedReason())
+        XCTAssertTrue(reason.contains("no passive stiffness"), reason)
+        XCTAssertThrowsError(try SteelCPUSolver(model: m, options: options, configuration: SteelSolverConfiguration())) {
+            XCTAssertEqual($0 as? SteelConfigurationError, .unsupported(reason))
         }
-        for i in 0..<3 {
-            XCTAssertEqual(states[0].qd[i], 0, accuracy: 1e-6)
-            XCTAssertEqual(states[1].qd[i], 0, accuracy: 1e-6)
+        XCTAssertThrowsError(try ColoredSceneInput(name: "ball", model: m, state: SteelState(model: m), options: options,
+                                                   frameDuration: 0.01, substeps: 1))
+        if MTLCreateSystemDefaultDevice() != nil {
+            XCTAssertThrowsError(try SteelMetalSolver(model: m, options: options)) {
+                XCTAssertEqual($0 as? SteelConfigurationError, .unsupported(reason))
+            }
         }
     }
 
@@ -128,7 +131,7 @@ final class SteelPassiveJointTests: XCTestCase {
         }
     }
 
-    private func rope(k: Float, c: Float, worlds: Int = 1) -> SteelModel {
+    private func rope(c: Float, worlds: Int = 1) -> SteelModel {
         let base = SteelChainTests.chain(links: 8)
         var bodies = base.bodies
         bodies[7].mass *= 20
@@ -137,7 +140,7 @@ final class SteelPassiveJointTests: XCTestCase {
             SteelJoint(
                 type: .ball, parent: j.parent, child: j.child,
                 parentAnchor: j.parentAnchor, childAnchor: j.childAnchor,
-                armature: 0.001, passiveStiffness: k, passiveDamping: c)
+                armature: 0.001, passiveDamping: c)
         }
         var m = SteelModel(
             articulations: [SteelArticulation(bodies: bodies, joints: joints)],
@@ -147,7 +150,7 @@ final class SteelPassiveJointTests: XCTestCase {
     }
 
     func testLoadedBallRopeEnergyAndMetalParity() throws {
-        let m = rope(k: 0.2, c: 0.1)
+        let m = rope(c: 0.1)
         var initial = SteelState(model: m)
         let tilt = Quat(angle: 0.7, axis: simd_normalize(F3(1, 1, 0))).vector
         for i in 0..<4 { initial.q[i] = tilt[i] }
@@ -168,11 +171,6 @@ final class SteelPassiveJointTests: XCTestCase {
                     + 0.5 * m.bodyMass[b] * simd_length_squared(linear) + 0.5 * simd_dot(v.ang, I * v.ang)
             }
             for d in state.qd.indices { total += 0.5 * m.armature[d] * state.qd[d] * state.qd[d] }
-            for j in 0..<m.jointCount {
-                let q = Int(m.jointQStart[j]), d = Int(m.jointQdStart[j])
-                let angle = 2 * atan2(simd_length(F3(state.q[q], state.q[q + 1], state.q[q + 2])), abs(state.q[q + 3]))
-                total += 0.5 * m.passiveStiffness[d] * angle * angle
-            }
             return total
         }
         let startEnergy = energy(initial)
@@ -276,9 +274,9 @@ final class SteelPassiveJointTests: XCTestCase {
         try skipUnlessPerformanceReady()
         var records: [[String: Any]] = []
         for worlds in [1, 1024] {
-            for (name, k, c) in [("free", Float(0), Float(0)), ("damped", 0, 0.1), ("elastic", 0.2, 0.1)] {
+            for (name, c) in [("free", Float(0)), ("damped", 0.1)] {
                 try autoreleasepool {
-                    let m = rope(k: k, c: c, worlds: worlds)
+                    let m = rope(c: c, worlds: worlds)
                     let gpu = try SteelMetalSolver(
                         model: m, options: options,
                         capacity: SteelCapacity(maxRowsPerWorld: 16, maxContactPairsPerWorld: 1))

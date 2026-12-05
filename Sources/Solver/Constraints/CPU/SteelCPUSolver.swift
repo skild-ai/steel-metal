@@ -442,7 +442,7 @@ public final class SteelCPUSolver {
         {
             throw SteelConfigurationError.unsupported(reason)
         }
-        if let reason = model.mimicUnsupportedReason() {
+        if let reason = model.mimicUnsupportedReason() ?? model.passiveMaterialUnsupportedReason() {
             throw SteelConfigurationError.unsupported(reason)
         }
         if let reason = model.serialOptionsUnsupportedReason(options, response: configuration.articulatedContactResponse) {
@@ -470,7 +470,9 @@ public final class SteelCPUSolver {
             articulatedContactResponse == .immediate
                 || model.propagationUnsupportedReason() == nil,
             model.propagationUnsupportedReason() ?? "")
-        if let reason = model.mimicUnsupportedReason() { preconditionFailure(reason) }
+        if let reason = model.mimicUnsupportedReason() ?? model.passiveMaterialUnsupportedReason() {
+            preconditionFailure(reason)
+        }
         precondition(
             model.serialOptionsUnsupportedReason(options, response: articulatedContactResponse) == nil,
             model.serialOptionsUnsupportedReason(options, response: articulatedContactResponse) ?? "")

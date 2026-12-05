@@ -72,8 +72,9 @@ public struct SteelJoint: Sendable {
     public var targetKe: Float
     public var targetKd: Float
     /// Passive joint material, independent of motor commands and effort limits.
-    /// Scalar springs act towards springReference. Native ball springs rest at identity.
-    /// Units: N/m and N s/m for sliders;
+    /// Scalar springs act towards springReference. As in Newton, passive springs act on scalar
+    /// coordinates only: a ball joint takes passive damping but no passive stiffness, and the
+    /// solvers reject a model that has one. Units: N/m and N s/m for sliders;
     /// N m/rad and N m s/rad for rotational joints. Free/fixed joints are excluded.
     public var passiveStiffness: Float
     public var passiveDamping: Float
@@ -116,6 +117,7 @@ public struct SteelJoint: Sendable {
         precondition(
             (passiveStiffness == 0 && passiveDamping == 0)
                 || type == .ball || type == .revolute || type == .prismatic || type == .d6)
+        precondition(type != .ball || passiveStiffness == 0, "a ball joint takes passive damping but no passive stiffness")
         self.passiveStiffness = passiveStiffness
         self.passiveDamping = passiveDamping
         self.type = type

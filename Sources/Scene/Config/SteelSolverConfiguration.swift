@@ -84,6 +84,18 @@ extension SteelModel {
         return nil
     }
 
+    /// Newton integrates passive springs on scalar coordinates only: a ball joint takes passive
+    /// damping but no passive stiffness, so an authored one is rejected rather than dropped.
+    public func passiveMaterialUnsupportedReason() -> String? {
+        for j in 0..<jointCount where jointType[j] == SteelJointType.ball.rawValue {
+            let dofs = Int(jointQdStart[j])..<Int(jointQdStart[j + 1])
+            if passiveStiffness[dofs].contains(where: { $0 != 0 }) {
+                return "joint \(j): a ball joint takes passive damping but no passive stiffness"
+            }
+        }
+        return nil
+    }
+
     /// A mimic row needs an independent scalar coordinate and its corresponding DOF on each side.
     package func mimicUnsupportedReason() -> String? {
         if mimicConstraints.isEmpty { return nil }

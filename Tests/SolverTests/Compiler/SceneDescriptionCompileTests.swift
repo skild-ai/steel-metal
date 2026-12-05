@@ -977,18 +977,26 @@ final class SceneDescriptionCompileTests: XCTestCase {
     }
 
     /// Newton integrates passive springs on scalar coordinates only, so an authored ball stiffness
-    /// is reported rather than silently dropped; ball damping still compiles.
+    /// is reported rather than silently dropped, by the serial and the colored compiler alike;
+    /// ball damping still compiles in both.
     func testBallPassiveStiffnessIsRejectedAndBallDampingCompiles() throws {
         var d = droppedBox([])
         d.bodies.append(.box(name: "link", mass: 1, halfExtents: SIMD3(repeating: 0.1)))
         d.joints.append(.init(name: "ball", kind: .ball, parent: 0, child: 1))
         for i in d.joints[1].dofs.indices { d.joints[1].dofs[i].passiveDamping = 0.7 }
         XCTAssertNoThrow(try SceneCompiler.compile(d))
+        let damped = try SceneCompiler.coloredInput(d)
+        XCTAssertTrue(damped.joints.flatMap(\.dofs).contains { $0.passiveDamping == 0.7 })
         d.joints[1].dofs[2].passiveStiffness = 12
-        XCTAssertThrowsError(try SceneCompiler.compile(d)) { error in
-            guard case .unsupported(let issue) = error as? SceneCompileError else { return XCTFail("\(error)") }
-            XCTAssertEqual(issue.feature, .passiveSpring)
-            XCTAssertEqual(issue.location, "joints[1] (ball).passiveStiffness")
+        let compilers: [(String, () throws -> Void)] = [
+            ("serial", { _ = try SceneCompiler.compile(d) }), ("colored", { _ = try SceneCompiler.coloredInput(d) }),
+        ]
+        for (name, compile) in compilers {
+            XCTAssertThrowsError(try compile(), name) { error in
+                guard case .unsupported(let issue) = error as? SceneCompileError else { return XCTFail("\(name): \(error)") }
+                XCTAssertEqual(issue.feature, .passiveSpring, name)
+                XCTAssertEqual(issue.location, "joints[1] (ball).passiveStiffness", name)
+            }
         }
     }
 
