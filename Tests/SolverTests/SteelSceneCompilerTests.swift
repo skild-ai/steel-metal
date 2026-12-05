@@ -272,6 +272,9 @@ final class SteelSceneCompilerTests: XCTestCase {
                     at: F3(0, 0, 0.1))
             ], worlds: 1, gravity: .zero)
         var options = SteelOptions()
+        // steel-metal's patch wrench, friction law (not Newton's defaults)
+        options.patchWrenchContacts = true
+        options.frictionModel = .steelMetal
         options.frictionEnabled = false
         let solver = SteelCPUSolver(model: model, options: options)
         let state = SteelState(model: model)
@@ -775,7 +778,7 @@ final class SteelSceneCompilerTests: XCTestCase {
         XCTAssertGreaterThan(state.qd[0], 0)
     }
 
-    func testDisabledMotorStaysPassiveAndRevoluteDriveUsesShortestAngle()
+    func testDisabledMotorStaysPassiveAndBoundedRevoluteDriveUsesNewtonsUnwrappedError()
         throws
     {
         func scene(target: Float, torque: Float) -> PhysicsScene {
@@ -805,18 +808,18 @@ final class SteelSceneCompilerTests: XCTestCase {
             from: scene(target: -.pi + 0.1, torque: 1_000), gravity: .zero)
         var state = driven.initialState
         state.q[0] = .pi - 0.1
+        // Newton's drive row takes target - q without wrapping (kernels.py,
+        // world_drive_geom_error), so a bounded drive turns the long way through zero.
         let cpu = SteelCPUSolver(model: driven.model)
         try cpu.stepChecked(&state, dt: 1.0 / 120.0)
-        XCTAssertGreaterThan(
-            state.qd[0], 0,
-            "revolute drive must take the short path across ±π")
+        XCTAssertLessThan(state.qd[0], 0, "bounded revolute drive follows target - q")
 
         guard MTLCreateSystemDefaultDevice() != nil else { return }
         let metal = try SteelMetalSolver(model: driven.model)
         metal.upload(state)
         try metal.run(steps: 1, dt: 1.0 / 120.0)
         metal.download(into: &state)
-        XCTAssertGreaterThan(state.qd[0], 0)
+        XCTAssertLessThan(state.qd[0], 0)
     }
 
     func testHostContactNumericValidationIsTransactionalOnCPUAndMetal()
@@ -1074,6 +1077,9 @@ final class SteelSceneCompilerTests: XCTestCase {
                 material: RigidContactMaterial(restitution: 0))
         }
         var options = SteelOptions()
+        // steel-metal's patch wrench, friction law (not Newton's defaults)
+        options.patchWrenchContacts = true
+        options.frictionModel = .steelMetal
         options.iterations = 32
         options.velocityIterations = 0
         options.frictionEnabled = false
@@ -1363,6 +1369,9 @@ final class SteelSceneCompilerTests: XCTestCase {
                 let (scene, compiled, capacity) = try setup(
                     horizontalGravity: horizontalGravity)
                 var options = SteelOptions()
+                // steel-metal's patch wrench, friction law (not Newton's defaults)
+                options.patchWrenchContacts = true
+                options.frictionModel = .steelMetal
                 options.iterations = 1
                 options.velocityIterations = 0
                 let solver = SteelCPUSolver(
@@ -1391,6 +1400,9 @@ final class SteelSceneCompilerTests: XCTestCase {
                 let (scene, compiled, capacity) = try setup(
                     horizontalGravity: horizontalGravity)
                 var options = SteelOptions()
+                // steel-metal's patch wrench, friction law (not Newton's defaults)
+                options.patchWrenchContacts = true
+                options.frictionModel = .steelMetal
                 options.iterations = 1
                 options.velocityIterations = 0
                 let solver = try SteelMetalSolver(

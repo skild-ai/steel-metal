@@ -2377,9 +2377,7 @@ kernel void steel_reduce_contacts(constant Params& P [[buffer(0)]],
     }
 }
 
-// Newton reconstructs material witnesses from both current body transforms, with
-// the two thicknesses along the original world normal. On the native integrator,
-// after a detection each active witness
+// After a detection each active witness
 // keeps its offset from its body's origin in world axes, and the pair keeps
 // the tangential part of its witness separation. A substep that reuses the
 // contact set moves each witness with its body's translation (Box2D-style
@@ -2390,7 +2388,10 @@ kernel void steel_reduce_contacts(constant Params& P [[buffer(0)]],
 // would read as slip. Only the normal separation (the gap) follows the
 // motion; rotation within the reuse interval enters through the row
 // velocities. The normal keeps its world direction and the slot its feature
-// tag, so rows and warm-start slots are unchanged.
+// tag, so rows and warm-start slots are unchanged. Newton has no reuse interval
+// (it reconstructs material witnesses, which turn with the body); turning them
+// here would move a rolling body's lever arm off the contact for the whole
+// interval and pump energy into the roll.
 struct StagedLocal {
     float4 offsetA;
     float4 offsetB;
@@ -2416,17 +2417,12 @@ kernel void steel_contacts_capture_local(constant Params& P [[buffer(0)]],
             local[pair * SLOTS_PER_PAIR + k].tangentSeparation.w = 0;
             continue;
         }
-        const float3 n = c.normal.xyz;
-        float thicknessA = 0, thicknessB = 0;
-        if (external) {
-            const device RigidContactRecordGPU& record = records[sources[pair] * SLOTS_PER_PAIR + k];
-            thicknessA = record.pointAThickness.w;
-            thicknessB = record.pointBThickness.w;
-        }
-        float3 pa = c.pointA.xyz - n * thicknessA, pb = c.pointB.xyz + n * thicknessB;
-        if (a >= 0) pa = qrot(qconj(bodyQ[a].q), pa - bodyQ[a].p.xyz);
-        if (b >= 0) pb = qrot(qconj(bodyQ[b].q), pb - bodyQ[b].p.xyz);
-        local[pair * SLOTS_PER_PAIR + k] = StagedLocal{float4(pa, thicknessA), float4(pb, thicknessB), float4(0, 0, 0, 1)};
+        (void)sources; (void)records; (void)external;
+        const float3 n = c.normal.xyz, separation = c.pointB.xyz - c.pointA.xyz;
+        StagedLocal l = StagedLocal{c.pointA, c.pointB, float4(separation - n * dot(n, separation), 1)};
+        if (a >= 0) l.offsetA = float4(c.pointA.xyz - bodyQ[a].p.xyz, 0);
+        if (b >= 0) l.offsetB = float4(c.pointB.xyz - bodyQ[b].p.xyz, 0);
+        local[pair * SLOTS_PER_PAIR + k] = l;
     }
 }
 
@@ -2447,12 +2443,20 @@ kernel void steel_contacts_refresh(constant Params& P [[buffer(0)]],
         // A gated slot stays captured: it gets rows on the substeps its gap is within the gate.
         if (gated ? l.tangentSeparation.w == 0 : c.normal.w == 0)
             continue;
-        const float3 pa = a >= 0 ? xpoint(bodyQ[a], l.offsetA.xyz) : l.offsetA.xyz;
-        const float3 pb = b >= 0 ? xpoint(bodyQ[b], l.offsetB.xyz) : l.offsetB.xyz;
-        c.pointA.xyz = pa + c.normal.xyz * l.offsetA.w;
-        c.pointB.xyz = pb - c.normal.xyz * l.offsetB.w;
+        // Static sides keep their world witness (stored as is).
+        const float3 pointA = a >= 0 ? bodyQ[a].p.xyz + l.offsetA.xyz : l.offsetA.xyz;
+        const float3 pointB = b >= 0 ? bodyQ[b].p.xyz + l.offsetB.xyz : l.offsetB.xyz;
+        const float3 n = c.normal.xyz;
+        const float gap = contact_gap(pointA, pointB, n);
+        if (a >= 0) {
+            c.pointA.xyz = pointA;
+            c.pointB.xyz = pointA + n * gap + l.tangentSeparation.xyz;
+        } else {
+            c.pointB.xyz = pointB;
+            c.pointA.xyz = pointB - n * gap - l.tangentSeparation.xyz;
+        }
         if (gated)
-            c.normal.w = dot(c.pointB.xyz - c.pointA.xyz, c.normal.xyz) <= P.contactGapGate ? 1 : 0;
+            c.normal.w = gap <= P.contactGapGate ? 1 : 0;
     }
 }
 

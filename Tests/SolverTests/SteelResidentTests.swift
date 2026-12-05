@@ -31,9 +31,19 @@ final class SteelResidentTests: XCTestCase {
         return state
     }
 
-    func makeSolver(worlds: Int, policy: SteelResidentFailurePolicy = .strict) throws -> SteelResidentSolver {
+    func makeSolver(
+        worlds: Int, options: SteelOptions = SteelOptions(), policy: SteelResidentFailurePolicy = .strict
+    ) throws -> SteelResidentSolver {
         let model = Self.contactModel(worlds: worlds)
-        return try SteelResidentSolver(model: model, initialState: Self.initialState(model), failurePolicy: policy)
+        return try SteelResidentSolver(
+            model: model, initialState: Self.initialState(model), options: options, failurePolicy: policy)
+    }
+
+    /// Warm-started contact history (not Newton's default), which a branch must carry over.
+    static var warmStarted: SteelOptions {
+        var o = SteelOptions()
+        o.contactWarmStart = true
+        return o
     }
 
     func rows(_ buffer: MTLBuffer, _ width: Int, _ worlds: Int) -> [[Float]] {
@@ -74,7 +84,7 @@ final class SteelResidentTests: XCTestCase {
     }
 
     func testBranchGivesIdenticalRolloutsAndTheSourceTrajectory() throws {
-        let sim = try makeSolver(worlds: 6)
+        let sim = try makeSolver(worlds: 6, options: Self.warmStarted)
         _ = try rollout(sim, 30)
         // Disturb world 4 so the branch has to overwrite real history.
         try sim.writeState(
@@ -91,7 +101,7 @@ final class SteelResidentTests: XCTestCase {
         XCTAssertNotEqual(world(after, 5), world(after, 0), "history matters: state alone does not replay")
 
         // The source itself follows the trajectory of an unbranched run.
-        let reference = try makeSolver(worlds: 6)
+        let reference = try makeSolver(worlds: 6, options: Self.warmStarted)
         _ = try rollout(reference, 30)
         XCTAssertEqual(world(try rollout(reference, 60), 0), world(after, 0))
     }

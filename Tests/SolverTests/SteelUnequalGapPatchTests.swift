@@ -13,6 +13,9 @@ final class SteelUnequalGapPatchTests: XCTestCase {
         model.groundEnabled = false
         model.contactBodyOfShape = [0, -1]
         var options = SteelOptions()
+        // steel-metal's patch wrench, friction law (not Newton's defaults)
+        options.patchWrenchContacts = true
+        options.frictionModel = .steelMetal
         options.iterations = 32
         options.velocityIterations = 1
         options.contactRegularization = 0

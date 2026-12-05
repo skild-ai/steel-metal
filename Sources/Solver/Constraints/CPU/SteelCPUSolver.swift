@@ -1184,23 +1184,26 @@ public final class SteelCPUSolver {
         let normalizedFloor: Float = 1e-5
         for j in 0..<n {
             let invScaleJ = 1 / scale[j]
-            var pivot: Float = 1 + max(options.massMatrixRelativeLoad, 0)
+            // Accumulate each Schur update in double, as Newton's compensated
+            // float pairs do: with no relative load, float accumulation over a
+            // long chain rounds the trailing complement indefinite.
+            var pivot = 1 + Double(max(options.massMatrixRelativeLoad, 0))
             for k in 0..<j {
-                let r = Lout[j * n + k] * invScaleJ
+                let r = Double(Lout[j * n + k] * invScaleJ)
                 pivot -= r * r
             }
-            let root = max(pivot, normalizedFloor).squareRoot()
+            let root = Float(max(pivot, Double(normalizedFloor))).squareRoot()
             Lout[j * n + j] = scale[j] * root
             let invRoot = 1 / root
             for i in (j + 1)..<n {
                 let invScaleI = 1 / scale[i]
-                var v = A[i * n + j] * invScaleI * invScaleJ
+                var v = Double(A[i * n + j] * invScaleI * invScaleJ)
                 for k in 0..<j {
                     v -=
-                        (Lout[i * n + k] * invScaleI)
-                        * (Lout[j * n + k] * invScaleJ)
+                        Double(Lout[i * n + k] * invScaleI)
+                        * Double(Lout[j * n + k] * invScaleJ)
                 }
-                Lout[i * n + j] = scale[i] * v * invRoot
+                Lout[i * n + j] = scale[i] * Float(v) * invRoot
             }
         }
     }

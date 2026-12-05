@@ -106,8 +106,10 @@ final class SteelResidentProducerTests: XCTestCase {
 
     func testFixedBaseArticulationSleepsAndWakesOnDistalTorque() throws {
         let body = SteelBody(mass: 1, inertia: F3(repeating: 1))
+        // A fixed root: Newton's physical-support rule counts only an anchored fixed root (or
+        // touching geometry) as support for sleep.
         let chain = SteelArticulation(bodies: [body, body], joints: [
-            SteelJoint(type: .revolute, parent: -1, child: 0),
+            SteelJoint(type: .fixed, parent: -1, child: 0),
             SteelJoint(type: .revolute, parent: 0, child: 1),
         ])
         var model = SteelModel(articulations: [chain], worlds: 1, gravity: F3(0, 0, -9.81))
@@ -120,12 +122,12 @@ final class SteelResidentProducerTests: XCTestCase {
         gpu.upload(state)
         try gpu.run(steps: 3, dt: Self.dt)
         XCTAssertEqual(gpu.sleepingArticulationCount, 1)
-        state.appliedTau[1] = 10
+        state.appliedTau[0] = 10
         gpu.uploadControls(state)
         try gpu.run(steps: 1, dt: Self.dt)
         gpu.download(into: &state)
         XCTAssertEqual(gpu.sleepingArticulationCount, 0)
-        XCTAssertGreaterThan(state.qd[1], 0)
+        XCTAssertGreaterThan(state.qd[0], 0)
     }
 
     func testSleepingStackWakesAsAnIslandAndResetsPerWorld() throws {
