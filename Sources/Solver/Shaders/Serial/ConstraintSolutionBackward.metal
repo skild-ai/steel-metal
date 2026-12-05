@@ -935,6 +935,44 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
         factorized = steel_direct_constraint_adjoint<false>(
             A, activeSeed, z, direct, directCapacity, activeCount, lane, reductions, operatorNorm);
     bool converged = factorized && steel_check_direct_adjoint(A, activeSeed, z, basis, physical, operatorNorm);
+    // Solve again for the directly measured residual before switching to the
+    // iterative least-squares solver. Use the same contact equations and
+    // tolerance for every refinement and verify against the sparse operator.
+    if (!converged && factorized && activeCount <= directCapacity) {
+        device float* correction = basis + 3 * MAX_ROWS;
+        device float* defect = basis + 4 * MAX_ROWS;
+        for (int refine = 0; refine < 3 && !converged; ++refine) {
+            A.transpose(z, basis, physical);
+            for (int i = int(lane); i < m; i += constraintAdjointLanes)
+                defect[i] = activeSeed[i] - basis[i];
+            steel_adjoint_fence();
+            steel_direct_constraint_adjoint<false>(
+                A, defect, correction, direct, directCapacity, activeCount, lane, reductions, operatorNorm);
+            for (int i = int(lane); i < m; i += constraintAdjointLanes)
+                z[i] += correction[i];
+            steel_adjoint_fence();
+            converged = steel_check_direct_adjoint(A, activeSeed, z, basis, physical, operatorNorm);
+        }
+    }
+    if (!converged && factorized && isfinite(operatorNorm) && operatorNorm > 0) {
+        // After refinement, account for cancellation in A^T z. The residual
+        // still has to be consistent with machine precision in the operator.
+        A.transpose(z, basis, physical);
+        for (int i = int(lane); i < m; i += constraintAdjointLanes)
+            basis[i] = activeSeed[i] - basis[i];
+        const float err = sqrt(steel_constraint_dot(m, basis, basis, lane));
+        const float normZ = sqrt(steel_constraint_dot(m, z, z, lane));
+        const float normB = sqrt(steel_constraint_dot(m, activeSeed, activeSeed, lane));
+        const float roundoff = 2.f * FLT_EPSILON * operatorNorm * normZ;
+        converged = isfinite(err) && isfinite(roundoff)
+            && err <= max(1e-5f, float(m) * FLT_EPSILON) * normB + roundoff;
+        if (!converged && isfinite(err) && isfinite(roundoff)) {
+            A.forward(basis, basis + MAX_ROWS, basis + 2 * MAX_ROWS);
+            float normalErr = sqrt(steel_constraint_dot(m, basis + MAX_ROWS, basis + MAX_ROWS, lane));
+            converged = isfinite(normalErr) && normalErr / operatorNorm <=
+                max(1e-5f, float(m) * FLT_EPSILON) * normB + roundoff;
+        }
+    }
     if (!converged && !steel_solve_constraint_adjoint(A, activeSeed, z, basis, physical)) {
         if (lane == 0) status[id] = -2;
         return;

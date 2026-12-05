@@ -500,6 +500,31 @@ def test_weld_and_mimic_equilibrium_through_four_steps(warm):
                 np.testing.assert_allclose(g[key][0], fd, rtol=.003, atol=.0004)
 
 
+def test_loaded_narrow_support_adjoint_scales_with_loss():
+    # Six closely spaced contacts and a loaded joint limit leave dependent rows.
+    points = [(-.12, -.005), (-.11, -.005), (-.10, .005),
+              (.135, -.005), (.15, .0055), (.145, .005)]
+    sole = sm.Link(joint="free", mass=6, inertia=(.012, .026, .023),
+                   colliders=[sm.Collider(sm.Sphere(.1), sm.Pose((x, y, 0)), friction=1) for x, y in points])
+    hinge = sm.Link(parent=0, joint="revolute", axis=(0, 1, 0), limits=(-.1, .1),
+                    mass=.5, inertia=(.011, .01, .03), com=(.1, 0, 0))
+    model = scene(sole, hinge, gravity=(0, 0, -9.81), ground=sm.Ground(friction=1))
+    with serial(model, 1, dt=.02, iterations=8, preset="default", nesterov=True, contact_warmstart=True,
+                max_rows_per_world=64, speculative_contact_gap_max=.004) as sim:
+        q = np.array([[0, 0, .100722432, 0, 0, 0, 1, -.1]], dtype="f")
+        v = np.array([[-.030292306, .013025875, .129767522, .127116129,
+                       -.131977782, .017676258, -.150805458]], dtype="f")
+        seed = np.array([[-.073110536, .933380306, -.974522471, -.897976220,
+                          .00462716026, 1.48283839, .746810794]], dtype="f")
+        sim.set_state(q, v)
+        tape = record(sim)
+        reference = tape.backward(0 * seed, seed)
+        for scale in (.1, 10.):
+            scaled = tape.backward(0 * seed, scale * seed)
+            for key in ("q_tangent", "qd", "joint_torque"):
+                np.testing.assert_allclose(scaled[key] / scale, reference[key], rtol=5e-4, atol=4e-5)
+
+
 def test_redundant_closures_above_threadgroup_factor_capacity():
     masses = (1., 1.3)
     model = sm.Model(gravity=(0, 0, 0))
