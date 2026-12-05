@@ -154,9 +154,18 @@ final class SteelConstraintSolutionTape {
         }
 
         static func adjointWordsPerWorld(_ solver: SteelMetalSolver) -> Int {
-            // Match SteelConstraintProjection and the Krylov workspace in Metal.
+            // Match the projection, Krylov and overflow factorization layouts in Metal.
             let dofs = solver.model.dofCount / solver.model.worldCount
-            return (26 * solver.maxRows + 3 * dofs + 4) & ~3
+            let sparse = (26 * solver.maxRows + 3 * dofs + 4) & ~3
+            let dense = overflowFactorWidth(solver)
+            return sparse + ((dense * (dense + 6) + 3) & ~3)
+        }
+
+        private static let localFactorWidth = 80
+        private static let overflowFactorLanes = 128
+
+        private static func overflowFactorWidth(_ solver: SteelMetalSolver) -> Int {
+            solver.maxRows > localFactorWidth ? min(solver.maxRows, 192) : 0
         }
 
         func encodePullback(
@@ -188,12 +197,14 @@ final class SteelConstraintSolutionTape {
                 velocity, impulse, rhs, incoming, status, scratch, response ?? rhs, jacobian ?? rhs,
             ]
             for (i, buffer) in buffers.enumerated() { encoder.setBuffer(buffer, offset: 0, index: i + 1) }
-            var geometry: UInt32 = response == nil ? 0 : jacobian == nil ? 1 : 3
-            encoder.setBytes(&geometry, length: 4, index: 28)
+            let geometry: UInt32 = response == nil ? 0 : jacobian == nil ? 1 : 3
+            let directCapacity = min(rows, Self.localFactorWidth)
+            var options = SIMD4(geometry, UInt32(directCapacity), UInt32(Self.overflowFactorWidth(solver)), 0)
+            encoder.setBytes(&options, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 28)
             encoder.setBuffer(incomingSpeed ?? endSpeed, offset: 0, index: 29)
-            let directCapacity = min(rows, 80)
-            encoder.setThreadgroupMemoryLength(4 * directCapacity * (directCapacity + 4), index: 0)
-            solver.dispatch(encoder, pipeline, threads: 32 * worlds * seeds, threadgroup: 32)
+            encoder.setThreadgroupMemoryLength(4 * directCapacity * (directCapacity + 6), index: 0)
+            let lanes = options.z == 0 ? 32 : Self.overflowFactorLanes
+            solver.dispatch(encoder, pipeline, threads: lanes * worlds * seeds, threadgroup: lanes)
         }
 
         /// Accumulate this pass's RHS cotangent on gap, incoming speed, free speed and target.

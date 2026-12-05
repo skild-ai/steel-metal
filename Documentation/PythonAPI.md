@@ -42,7 +42,7 @@ with sm.Sim(sm.free_box(), worlds=1, preset="newton", contacts="pipeline") as si
     gradients = tape.backward(np.zeros_like(seed), seed)
 ```
 
-Contact gradients depend on the active contact configuration. Use `tape.contact_solve_diagnostics` to inspect solver residuals. [Tape API](../python/steel_metal/backward_tape.py) · [MLX pullback](../python/steel_metal/backward_mlx.py)
+Contact gradients follow the recorded active contact configuration. With MLX endpoint seeds, `MLXRecording(tape).apply(pose_seed, velocity_seed)` runs one GPU adjoint immediately. [Tape API](../python/steel_metal/backward_tape.py) · [MLX pullback](../python/steel_metal/backward_mlx.py)
 
 For a hard endpoint tape, request residuals with `gradients, residuals = tape.backward(q_seed, qd_seed, return_solver_residuals=True)`. The same keyword works on `BackwardTape.backward_sequence`. Each float32 array has shape `(substeps, worlds)` in chronological order. Each entry is the maximum over executed solve passes.
 

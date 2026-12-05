@@ -204,11 +204,23 @@ class MLXRecording:
         return self._executed_response
 
     @staticmethod
+    def _physics_records(recordings):
+        records = [step for r in recordings for step in (r, *r._following)]
+        if not records or any(r._sim is not records[0]._sim for r in records):
+            raise ValueError("expected scene contact recordings from one simulation")
+        return records
+
+    def _endpoint_seeds(self, pose_seed, velocity_seed):
+        seeds = mx.stack([pose_seed, velocity_seed], stream=mx.gpu)
+        if seeds.shape != (2, self.w, self.n) or seeds.dtype != mx.float32:
+            raise ValueError("expected float32 tangent seeds shaped (worlds, DOFs)")
+        return seeds
+
+    @staticmethod
     def _apply_endpoint_seeds(records, seeds):
         first = records[0]
-        seeds = mx.contiguous(seeds)
+        seeds = mx.contiguous(seeds, stream=mx.gpu)
         mx.eval(seeds)
-        mx.synchronize()
         pointer, offset, _, _ = _dlpack.metal_span(seeds)
         out = ctypes.c_void_p()
         handles = (ctypes.c_void_p * len(records))(*(r._tape._handle for r in records))
@@ -216,6 +228,24 @@ class MLXRecording:
             handles, len(records), pointer, offset, first.w * first.n, ctypes.byref(out)))
         shape = (len(records), 5, first.w, first.n)
         return mx.from_dlpack(_RecordedBuffer.owned(out, shape), copy=False)
+
+    def apply(self, pose_seed, velocity_seed):
+        """Apply one endpoint seed immediately, with controls summed over this interval."""
+        steps = self.apply_sequence([self], pose_seed, velocity_seed)
+        if len(steps) == 1:
+            return steps[0]
+        return mx.concatenate([steps[0][:2], mx.sum(steps[:, 2:], axis=0)])
+
+    @staticmethod
+    def apply_sequence(recordings, pose_seed, velocity_seed):
+        """Apply one GPU adjoint to a contiguous endpoint recording. Return gradients per substep."""
+        records = MLXRecording._physics_records(recordings)
+        if not all(r._tape._endpoint for r in records) or not hasattr(
+            _native.lib, "steel_backward_apply_endpoint_sequence_metal"
+        ):
+            raise UnsupportedModelError("direct MLX adjoints require serial endpoint recordings without probes")
+        seeds = records[0]._endpoint_seeds(pose_seed, velocity_seed)
+        return MLXRecording._apply_endpoint_seeds(records, seeds)
 
     @staticmethod
     def _sequence_columns(records):
@@ -248,9 +278,7 @@ class MLXRecording:
         """
         from .backward_tape import _AnchorAdjoint, _pull_impulse_history
 
-        records = [step for r in recordings for step in (r, *r._following)]
-        if not records or any(r._sim is not records[0]._sim for r in records):
-            raise ValueError("expected scene contact recordings")
+        records = MLXRecording._physics_records(recordings)
         differences = (
             [None] * len(records)
             if support_differences is None
@@ -265,9 +293,7 @@ class MLXRecording:
                 raise ValueError("expected an empty normal probe seed")
             if impulse_seed is not None and impulse_seed.shape != (first.w, 0, 3):
                 raise ValueError("expected an empty impulse probe seed")
-            seeds = mx.stack([pose_seed, velocity_seed])
-            if seeds.shape != (2, first.w, first.n) or seeds.dtype != mx.float32:
-                raise ValueError("expected float32 tangent seeds shaped (worlds, DOFs)")
+            seeds = first._endpoint_seeds(pose_seed, velocity_seed)
             columns = MLXRecording._sequence_columns(records)
             by_world = seeds.transpose(1, 0, 2).reshape(first.w, 2 * first.n)
             gradients = mx.einsum("wi,itcwj->tcwj", by_world, columns)

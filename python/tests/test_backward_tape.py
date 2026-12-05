@@ -471,15 +471,13 @@ def test_floating_tree_kinetic_centroidal_pullback(speed):
 
 
 @pytest.mark.parametrize("warm", [False, True])
-def test_persisted_weld_impulse_through_four_steps(warm):
-    # With one iteration the next position solve retains a measurable dependence
-    # on the preceding weld impulse. The mimic has no persisted slot.
+def test_weld_and_mimic_equilibrium_through_four_steps(warm):
     model = sm.Model(gravity=(0, 0, 0))
     for i, mass in enumerate((1., 1.3, .7)):
         model.add_articulation([sm.Link(name=str(i), joint="prismatic", axis=(1, 0, 0), mass=mass)])
     model.add_constraint(sm.Closure("fixed", 0, 1))
     model.add_constraint(sm.Mimic(2, 1, scale=-.7))
-    with serial(model, 19, dt=.01, iterations=1, nesterov=True, preset="default", contact_warmstart=warm) as sim:
+    with serial(model, 19, dt=.01, iterations=12, nesterov=True, preset="default", contact_warmstart=warm) as sim:
         q, v = state(sim)
         q[:] = [.001, .0015, .002]
         v[:] = [.08, .1, .12]
@@ -500,6 +498,32 @@ def test_persisted_weld_impulse_through_four_steps(warm):
                 first = 1 + 6*j
                 fd = (measured[first:first+6:2]-measured[first+1:first+6:2])/(2*widths[j])
                 np.testing.assert_allclose(g[key][0], fd, rtol=.003, atol=.0004)
+
+
+def test_redundant_closures_above_threadgroup_factor_capacity():
+    masses = (1., 1.3)
+    model = sm.Model(gravity=(0, 0, 0))
+    for mass in masses:
+        model.add_articulation([sm.Link(joint="prismatic", axis=(1, 0, 0), mass=mass)])
+    # Each closure adds the same one-dimensional force balance. The active
+    # system exceeds the small factorization capacity and still has rank one.
+    for _ in range(120):
+        model.add_constraint(sm.Closure("ball", 0, 1))
+    dt = .01
+    with serial(model, 3, dt=dt, iterations=12, nesterov=True, preset="default", max_rows_per_world=384) as sim:
+        q, v = state(sim)
+        v[:] = [.2, -.15]
+        sim.set_state(q, v)
+        u = np.zeros_like(v)
+        width = .05
+        u[1, 0], u[2, 0] = width, -width
+        tape = record(sim, 2, joint_torque=u)
+        speed = state(sim)[1][:, 1]
+        seed = basis(v, 1)
+        expected = 2 * dt / sum(masses)
+        measured = signed(speed, width)[0]
+        gradient = tape.backward(0 * seed, seed)["joint_torque"][0, 0]
+        np.testing.assert_allclose([gradient, measured], expected, rtol=.001, atol=2e-5)
 
 
 @pytest.mark.parametrize("width", [0.001, 0.01])
@@ -683,15 +707,17 @@ def test_linked_contact_tape_uses_the_recorded_solver_rows(steps):
         np.testing.assert_allclose(native["joint_torque"][0], fd, rtol=.01, atol=.0001)
 
 
-def test_warm_contact_sequence_transfers_load_to_an_articulated_joint():
+def test_warm_contact_sequence_transfers_load_to_an_articulated_joint(monkeypatch):
+    # Keep both bodies loaded while the finite differences stay within one friction branch.
+    friction = .35
     model = scene(
-        sm.Link(joint="free", shape=sm.Box((.15, .08, .05)), inertia=(.015, .025, .03), friction=.8),
+        sm.Link(joint="free", shape=sm.Box((.15, .08, .05)), inertia=(.015, .025, .03), friction=friction),
         sm.Link(parent=0, joint="revolute", axis=(0, 1, 0), parent_anchor=sm.Pose((.13, 0, 0)),
                 child_anchor=sm.Pose((-.08, 0, 0)), shape=sm.Sphere(.05), mass=.6,
-                inertia=(.003, .006, .007), armature=.008, friction=.8),
-        gravity=(0, 0, -9.81), ground=sm.Ground(friction=.8),
+                inertia=(.003, .006, .007), armature=.008, friction=friction),
+        gravity=(0, 0, -9.81), ground=sm.Ground(friction=friction),
     )
-    with serial(model, 5, preset="default", contacts="pipeline", dt=.005, iterations=4,
+    with serial(model, 5, preset="default", contacts="pipeline", dt=.005, iterations=12,
                 nesterov=True, friction_law="fixed_normal", contact_warmstart=True) as sim:
         q, v = state(sim)
         q[:, 2] = .0495
@@ -704,7 +730,11 @@ def test_warm_contact_sequence_transfers_load_to_an_articulated_joint():
             torque[2 + 2*i, dof] = -width
         tape = record(sim, 2, joint_torque=torque)
         seed = np.broadcast_to([.4, .31, .7, .2, .6, .7, -.9], v.shape).astype("f").copy()
-        realized = signed(state(sim)[1] @ seed[0], width)
+        values = state(sim)[1] @ seed[0]
+        np.testing.assert_allclose((values[1::2] - values[0]) / width, (values[0] - values[2::2]) / width,
+                                   rtol=.05, atol=.0002)
+        realized = signed(values, width)
+        assert abs(realized[1]) > .005
         native = tape.backward(0*seed, seed)
         np.testing.assert_allclose(native["joint_torque"][0, [4, 6]], realized, rtol=.065, atol=2e-5)
         assert all(step.backward_gpu_seconds > 0 for step in tape.substeps)
@@ -715,6 +745,15 @@ def test_warm_contact_sequence_transfers_load_to_an_articulated_joint():
         import mlx.core as mx
         from steel_metal.backward_mlx import MLXRecording
         recording = MLXRecording(tape)
+        vseed = mx.array(seed)
+        with monkeypatch.context() as patch:
+            def dense_columns(_):
+                pytest.fail("an immediate MLX adjoint must apply only the requested endpoint seed")
+
+            patch.setattr(MLXRecording, "_sequence_columns", staticmethod(dense_columns))
+            np.testing.assert_allclose(recording.apply(mx.zeros_like(vseed), vseed), expected,
+                                       atol=2e-5, rtol=1e-4)
+
         def pull(vseed):
             return recording.backward(mx.zeros_like(vseed), vseed, mx.zeros((5, 0)), mx.zeros((5, 0, 3)))
         np.testing.assert_allclose(mx.compile(pull)(mx.array(seed)), expected, atol=2e-5, rtol=1e-4)

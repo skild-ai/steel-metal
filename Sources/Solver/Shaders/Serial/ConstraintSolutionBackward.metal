@@ -391,9 +391,8 @@ inline bool steel_solve_constraint_adjoint(thread const SteelConstraintAdjoint& 
     return steel_constraint_dot(n, normal, normal, lane) <= threshold * operatorSquared;
 }
 
-// Assemble the small active contact system directly from its sparse response
-// rows. The general sparse iterative solve handles larger row counts.
-constant constexpr int directAdjointCapacity = 80;
+// Assemble the active contact system directly from its sparse response rows.
+// Larger factorizations can use device memory without taking extra threadgroup storage.
 
 inline float steel_adjoint_mobility(thread const SteelConstraintAdjoint& a, int velocityRow, int impulseRow) {
     int j = a.base + velocityRow, y = a.base + impulseRow;
@@ -438,32 +437,75 @@ inline float steel_adjoint_load_coefficient(thread const SteelConstraintAdjoint&
     return float(bit >= 0 && bit < FP_LOAD_SHIFT && (uint(load) & (1u << uint(bit))));
 }
 
-inline void steel_direct_adjoint_fence() {
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+constant constexpr int overflowFactorLanes = 128;
+
+template <bool Wide> inline void steel_direct_adjoint_fence() {
+    if (Wide) threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    else simdgroup_barrier(mem_flags::mem_threadgroup);
 }
 
+template <bool Wide> inline float steel_direct_sum(float value, int lane, threadgroup float* reductions) {
+    float sum = simd_sum(value);
+    if (!Wide) return sum;
+    if (lane % constraintAdjointLanes == 0) reductions[lane / constraintAdjointLanes] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sum = 0;
+    for (int group = 0; group < overflowFactorLanes / constraintAdjointLanes; ++group) sum += reductions[group];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return sum;
+}
+
+template <bool Wide> inline int steel_direct_pivot(float value, int index, int lane, int count,
+                                                  threadgroup float* reductions) {
+    float peak = simd_max(value);
+    int pivot = simd_min(value == peak ? index : count);
+    if (!Wide) return pivot;
+    if (lane % constraintAdjointLanes == 0) {
+        int group = lane / constraintAdjointLanes;
+        reductions[2 * group] = peak;
+        reductions[2 * group + 1] = pivot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    peak = -1;
+    pivot = count;
+    for (int group = 0; group < overflowFactorLanes / constraintAdjointLanes; ++group) {
+        float candidate = reductions[2 * group];
+        int selected = int(reductions[2 * group + 1]);
+        if (candidate > peak || (candidate == peak && selected < pivot)) {
+            peak = candidate;
+            pivot = selected;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return pivot;
+}
+
+template <bool Wide, typename Workspace>
 inline bool steel_direct_constraint_adjoint(thread const SteelConstraintAdjoint& a, const device float* seed,
-                                            device float* adjoint, threadgroup float* workspace, int cap,
-                                            thread float& operatorNorm) {
-    int lane = a.lane, count = 0;
-    threadgroup float* qr = workspace;
-    threadgroup float* rhs = qr + cap * cap;
-    threadgroup float* rz = rhs + cap;
-    threadgroup int* rows = reinterpret_cast<threadgroup int*>(rz + cap);
-    threadgroup int* permutation = rows + cap;
-    for (int i = lane; i < a.rows; i += constraintAdjointLanes) adjoint[i] = 0;
-    if (lane == 0)
-        for (int i = 0; i < a.rows; ++i)
-            if (a.active(i) && ++count <= cap) rows[count - 1] = i;
-    count = simd_broadcast_first(count);
+                                            device float* adjoint, Workspace workspace, int cap, int count,
+                                            int lane, threadgroup float* reductions, thread float& operatorNorm) {
+    constexpr int lanes = Wide ? overflowFactorLanes : constraintAdjointLanes;
+    auto qr = workspace;
+    auto rhs = qr + cap * cap;
+    auto rz = rhs + cap;
+    auto rows = rz + cap;
+    auto permutation = rows + cap;
+    auto norms = permutation + cap;
+    auto referenceNorms = norms + cap;
     if (count > cap) return false;
+    for (int i = lane; i < a.rows; i += lanes) adjoint[i] = 0;
     if (!count) return true;
-    steel_direct_adjoint_fence();
+    if (lane == 0) {
+        int column = 0;
+        for (int i = 0; i < a.rows; ++i)
+            if (a.active(i)) rows[column++] = i;
+    }
+    steel_direct_adjoint_fence<Wide>();
 
     float sumSquares = 0;
-    for (int k = lane; k < count * count; k += constraintAdjointLanes) {
-        int column = k / count, row = k % count;
-        int i = rows[column], j = rows[row];
+    for (int k = lane; k < count * count; k += lanes) {
+        int row = k / count, column = k % count;
+        int i = int(rows[column]), j = int(rows[row]);
         const device auto& r = a.projection[i];
         int sibling = i + r.sibling;
         float value = float(i == j) * (1 - r.impulse.x) - float(j == sibling) * r.impulse.y;
@@ -473,12 +515,18 @@ inline bool steel_direct_constraint_adjoint(thread const SteelConstraintAdjoint&
         qr[k] = value * a.scale[j] / a.scale[i];
         sumSquares = fma(qr[k], qr[k], sumSquares);
     }
-    operatorNorm = sqrt(simd_sum(sumSquares));
-    for (int i = lane; i < count; i += constraintAdjointLanes) {
-        rhs[i] = seed[rows[i]];
+    operatorNorm = sqrt(steel_direct_sum<Wide>(sumSquares, lane, reductions));
+    for (int i = lane; i < count; i += lanes) {
+        rhs[i] = seed[int(rows[i])];
         permutation[i] = i;
     }
-    steel_direct_adjoint_fence();
+    steel_direct_adjoint_fence<Wide>();
+    for (int j = lane; j < count; j += lanes) {
+        float square = 0;
+        for (int i = 0; i < count; ++i) square = fma(qr[i * count + j], qr[i * count + j], square);
+        norms[j] = referenceNorms[j] = square;
+    }
+    steel_direct_adjoint_fence<Wide>();
 
     // Column-pivoted Householder QR determines the numerical rank.
     const float rankThreshold = float(count) * FLT_EPSILON * operatorNorm;
@@ -486,94 +534,144 @@ inline bool steel_direct_constraint_adjoint(thread const SteelConstraintAdjoint&
     for (int k = 0; k < count; ++k) {
         float maxSquared = -1;
         int best = count;
-        for (int j = k + lane; j < count; j += constraintAdjointLanes) {
-            float square = 0;
-            for (int i = k; i < count; ++i)
-                square = fma(qr[j * count + i], qr[j * count + i], square);
+        for (int j = k + lane; j < count; j += lanes) {
+            float square = norms[j];
             if (square > maxSquared) {
                 maxSquared = square;
                 best = j;
             }
         }
-        float pivotSquared = simd_max(maxSquared);
-        int pivot = simd_min(maxSquared == pivotSquared ? best : count);
-        float norm = sqrt(pivotSquared);
+        int pivot = steel_direct_pivot<Wide>(maxSquared, best, lane, count, reductions);
+        float exactSquared = 0;
+        for (int i = k + lane; i < count; i += lanes) {
+            float value = qr[i * count + pivot];
+            exactSquared = fma(value, value, exactSquared);
+        }
+        float norm = sqrt(steel_direct_sum<Wide>(exactSquared, lane, reductions));
         if (!(norm > rankThreshold)) break;
         if (k != pivot) {
-            for (int i = lane; i < count; i += constraintAdjointLanes) {
-                float v = qr[k * count + i];
-                qr[k * count + i] = qr[pivot * count + i];
-                qr[pivot * count + i] = v;
+            for (int i = lane; i < count; i += lanes) {
+                float v = qr[i * count + k];
+                qr[i * count + k] = qr[i * count + pivot];
+                qr[i * count + pivot] = v;
             }
             if (lane == 0) {
-                int id = permutation[k];
+                float id = permutation[k];
                 permutation[k] = permutation[pivot];
                 permutation[pivot] = id;
+                norms[pivot] = norms[k];
+                referenceNorms[pivot] = referenceNorms[k];
             }
-            steel_direct_adjoint_fence();
+            steel_direct_adjoint_fence<Wide>();
         }
-        threadgroup float* col = qr + k * count;
-        float head = col[k], diagonal = -copysign(norm, head);
+        float head = qr[k * count + k], diagonal = -copysign(norm, head);
         // No lane may overwrite the shared head before the others load it.
-        steel_direct_adjoint_fence();
-        for (int i = k + 1 + lane; i < count; i += constraintAdjointLanes)
-            col[i] /= head - diagonal;
-        if (lane == 0) col[k] = diagonal;
-        steel_direct_adjoint_fence();
+        steel_direct_adjoint_fence<Wide>();
+        for (int i = k + 1 + lane; i < count; i += lanes)
+            qr[i * count + k] /= head - diagonal;
+        if (lane == 0) qr[k * count + k] = diagonal;
+        steel_direct_adjoint_fence<Wide>();
         float tau = (diagonal - head) / diagonal;
-        for (int j = k + 1 + lane; j <= count; j += constraintAdjointLanes) {
-            threadgroup float* vector = j == count ? rhs : qr + j * count;
-            float dot = vector[k];
-            for (int i = k + 1; i < count; ++i) dot = fma(col[i], vector[i], dot);
+        for (int j = k + 1 + lane; j <= count; j += lanes) {
+            bool isRHS = j == count;
+            auto vector = isRHS ? rhs : qr + j;
+            int stride = isRHS ? 1 : count;
+            float dot = vector[k * stride];
+            for (int i = k + 1; i < count; ++i) dot = fma(qr[i * count + k], vector[i * stride], dot);
             dot *= tau;
-            vector[k] -= dot;
-            for (int i = k + 1; i < count; ++i) vector[i] = fma(-dot, col[i], vector[i]);
+            vector[k * stride] -= dot;
+            for (int i = k + 1; i < count; ++i)
+                vector[i * stride] = fma(-dot, qr[i * count + k], vector[i * stride]);
+            if (!isRHS) {
+                // The reflector preserves the norm. Removing its first entry
+                // gives the next tail norm, except near subtractive cancellation.
+                float square = max(fma(-vector[k * stride], vector[k * stride], norms[j]), 0.f);
+                if (square <= sqrt(FLT_EPSILON) * referenceNorms[j]) {
+                    square = 0;
+                    for (int i = k + 1; i < count; ++i) square = fma(vector[i * stride], vector[i * stride], square);
+                    referenceNorms[j] = square;
+                }
+                norms[j] = square;
+            }
         }
-        steel_direct_adjoint_fence();
+        steel_direct_adjoint_fence<Wide>();
         rank++;
     }
 
     // Complete the orthogonal factorization from the right. This gives the
     // minimum-norm solution instead of arbitrarily zeroing dependent columns.
-    if (lane == 0) {
+    if (rank < count) {
         for (int k = rank - 1; k >= 0; --k) {
-            float head = qr[k * count + k], tail = 0;
-            for (int j = rank; j < count; ++j) tail = fma(qr[j * count + k], qr[j * count + k], tail);
-            rz[k] = 0;
-            if (tail == 0) continue;
-            float diagonal = -copysign(sqrt(head * head + tail), head);
-            rz[k] = (diagonal - head) / diagonal;
-            qr[k * count + k] = diagonal;
-            for (int j = rank; j < count; ++j) qr[j * count + k] /= head - diagonal;
-            for (int i = 0; i < k; ++i) {
-                float dot = qr[k * count + i];
-                for (int j = rank; j < count; ++j) dot = fma(qr[j * count + k], qr[j * count + i], dot);
-                dot *= rz[k];
-                qr[k * count + i] -= dot;
-                for (int j = rank; j < count; ++j)
-                    qr[j * count + i] = fma(-dot, qr[j * count + k], qr[j * count + i]);
+            auto row = qr + k * count;
+            float head = row[k];
+            float tail = 0;
+            for (int j = rank + lane; j < count; j += lanes) tail = fma(row[j], row[j], tail);
+            tail = steel_direct_sum<Wide>(tail, lane, reductions);
+            if (tail == 0) {
+                if (lane == 0) rz[k] = 0;
+                continue;
             }
-        }
-        for (int i = rank; i < count; ++i) rhs[i] = 0;
-        for (int k = rank - 1; k >= 0; --k) {
-            float value = rhs[k];
-            for (int j = k + 1; j < rank; ++j) value = fma(-qr[j * count + k], rhs[j], value);
-            rhs[k] = value / qr[k * count + k];
-        }
-        for (int k = 0; k < rank; ++k) {
-            if (rz[k] == 0) continue;
-            float dot = rhs[k];
-            for (int j = rank; j < count; ++j) dot = fma(qr[j * count + k], rhs[j], dot);
-            dot *= rz[k];
-            rhs[k] -= dot;
-            for (int j = rank; j < count; ++j) rhs[j] = fma(-dot, qr[j * count + k], rhs[j]);
+            float diagonal = -copysign(sqrt(head * head + tail), head), tau = (diagonal - head) / diagonal;
+            if (lane == 0) {
+                rz[k] = tau;
+                row[k] = diagonal;
+            }
+            for (int j = rank + lane; j < count; j += lanes) row[j] /= head - diagonal;
+            steel_direct_adjoint_fence<Wide>();
+            for (int i = lane; i < k; i += lanes) {
+                auto upper = qr + i * count;
+                float dot = upper[k];
+                for (int j = rank; j < count; ++j) dot = fma(row[j], upper[j], dot);
+                dot *= tau;
+                upper[k] -= dot;
+                for (int j = rank; j < count; ++j)
+                    upper[j] = fma(-dot, row[j], upper[j]);
+            }
+            steel_direct_adjoint_fence<Wide>();
         }
     }
-    steel_direct_adjoint_fence();
-    for (int i = lane; i < count; i += constraintAdjointLanes)
-        adjoint[rows[permutation[i]]] = rhs[i];
+    for (int i = rank + lane; i < count; i += lanes) rhs[i] = 0;
+    if (lane == 0) {
+        for (int k = rank - 1; k >= 0; --k) {
+            float value = rhs[k];
+            for (int j = k + 1; j < rank; ++j) value = fma(-qr[k * count + j], rhs[j], value);
+            rhs[k] = value / qr[k * count + k];
+        }
+    }
+    steel_direct_adjoint_fence<Wide>();
+    if (rank < count) {
+        for (int k = 0; k < rank; ++k) {
+            if (rz[k] == 0) continue;
+            float dot = lane == 0 ? rhs[k] : 0;
+            for (int j = rank + lane; j < count; j += lanes)
+                dot = fma(qr[k * count + j], rhs[j], dot);
+            dot = steel_direct_sum<Wide>(dot, lane, reductions) * rz[k];
+            if (lane == 0) rhs[k] -= dot;
+            for (int j = rank + lane; j < count; j += lanes)
+                rhs[j] = fma(-dot, qr[k * count + j], rhs[j]);
+            steel_direct_adjoint_fence<Wide>();
+        }
+    }
+    for (int i = lane; i < count; i += lanes)
+        adjoint[int(rows[int(permutation[i])])] = rhs[i];
     steel_adjoint_fence();
     return true;
+}
+
+inline bool steel_check_direct_adjoint(thread const SteelConstraintAdjoint& A, const device float* seed,
+                                       const device float* adjoint, device float* scratch, device float* physical,
+                                       float operatorNorm) {
+    if (!(operatorNorm > 0)) return operatorNorm == 0;
+    A.transpose(adjoint, scratch, physical);
+    for (int i = A.lane; i < A.rows; i += constraintAdjointLanes) scratch[i] = seed[i] - scratch[i];
+    float residualSquared = steel_constraint_dot(A.rows, scratch, scratch, A.lane);
+    float seedSquared = steel_constraint_dot(A.rows, seed, seed, A.lane);
+    float relative = max(1e-5f, float(A.rows) * FLT_EPSILON);
+    float threshold = relative * relative * seedSquared;
+    if (residualSquared <= threshold) return true;
+    A.forward(scratch, scratch + A.rows, scratch + 2 * A.rows);
+    return steel_constraint_dot(A.rows, scratch + A.rows, scratch + A.rows, A.lane)
+        <= threshold * operatorNorm * operatorNorm;
 }
 
 // False in ordinary pullbacks so Metal eliminates the optional binding and reductions.
@@ -607,20 +705,25 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                                            device float* scratch [[buffer(25)]],
                                            device float* responseBar [[buffer(26)]],
                                            device float* jacobianBar [[buffer(27)]],
-                                           constant uint& geometry [[buffer(28)]],
+                                           constant uint4& options [[buffer(28)]],
                                            const device float* incidentSpeed [[buffer(29)]],
                                            device float4* diagnostics [[buffer(30), function_constant(steel_collect_residuals)]],
                                            threadgroup float* direct [[threadgroup(0)]],
                                            uint id [[threadgroup_position_in_grid]],
-                                           uint lane [[thread_index_in_simdgroup]]) {
+                                           uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup float reductions[2 * overflowFactorLanes / constraintAdjointLanes];
+    threadgroup int activeCount;
+    const bool preparesRows = lane < constraintAdjointLanes;
     const int world = id % p.worldCount, seed = id / p.worldCount;
     const int n = p.dofCount / p.worldCount, m = counts[world], base = world * MAX_ROWS, dofBase = world * n;
     const int seedBase = seed * p.worldCount * MAX_ROWS + base;
     device float* vbar = velocityBar + seed * p.dofCount + dofBase;
     device float* impulses = impulseBar + seedBase;
     device float* rhs = rhsBar + seedBase;
-    for (int d = int(lane); d < n; d += constraintAdjointLanes) incomingBar[seed * p.dofCount + dofBase + d] = 0;
-    for (int i = int(lane); i < m; i += constraintAdjointLanes) rhs[i] = 0;
+    if (preparesRows) {
+        for (int d = int(lane); d < n; d += constraintAdjointLanes) incomingBar[seed * p.dofCount + dofBase + d] = 0;
+        for (int i = int(lane); i < m; i += constraintAdjointLanes) rhs[i] = 0;
+    }
     if (status[id] || m == 0 || (p.velocityPass == 2 && counts[2 * p.worldCount + world] == 0)
         || (p.positionPhase == 2 && counts[3 * p.worldCount + world] == 0))
         return;
@@ -628,8 +731,11 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
         ? max(p.velocityIterations, counts[2 * p.worldCount + world] != 0 ? p.iterations : 0u) : p.iterations;
     if (iterations == 0) return;
 
-    // Each seed owns one contiguous, aligned projection table.
-    const int wordsPerWorld = (26 * MAX_ROWS + 3 * n + 4) & ~3;
+    // Each seed owns one contiguous, aligned projection table and spare dense storage.
+    const int sparseWords = (26 * MAX_ROWS + 3 * n + 4) & ~3;
+    const int directCapacity = int(options.y), overflowCapacity = int(options.z);
+    const int denseWords = (overflowCapacity * (overflowCapacity + 6) + 3) & ~3;
+    const int wordsPerWorld = sparseWords + denseWords;
     scratch += seed * p.worldCount * wordsPerWorld;
     device auto* projection = reinterpret_cast<device SteelConstraintProjection*>(scratch) + world * MAX_ROWS;
     device float* work = scratch + 12 * MAX_ROWS * p.worldCount + world * (14 * MAX_ROWS + 3 * n + 1);
@@ -647,184 +753,188 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
     device int* starts = roots + n;
     SteelConstraintAdjoint A{p, world, m, base, dofBase, n, int(lane), meta, parent, J, Y, solution,
                              projection, regularizer, scale, scratchVelocity, rowBar, roots, starts, incidence};
-    for (int i = int(lane); i < m; i += constraintAdjointLanes)
-        scale[i] = rsqrt(max(diag[base + i], p.cfm));
-    if (lane == 0) {
-        for (int d = 0; d < n; ++d) scratchVelocity[d] = endSpeed[dofBase + d];
+    if (preparesRows) {
+        for (int i = int(lane); i < m; i += constraintAdjointLanes)
+            scale[i] = rsqrt(max(diag[base + i], p.cfm));
+        if (lane == 0) {
+            for (int d = 0; d < n; ++d) scratchVelocity[d] = endSpeed[dofBase + d];
 #if STEEL_FACTOR_ROWS
-        steel_factor_velocity<1>(true, scratchVelocity, dofBase, n, 0, dofArt, dofArt, artWidth, factorOffsets, L);
+            steel_factor_velocity<1>(true, scratchVelocity, dofBase, n, 0, dofArt, dofArt, artWidth, factorOffsets, L);
 #endif
-        float3 peak = 0;
-        for (int i = 0; i < m; ++i) {
-            const int g = base + i, t = type[g];
-            const bool closureRow = steel_closure_row(t);
-            bool independent = diag[g] > p.cfm * 4;
-            if (closureRow) {
-                int end = parent[g], start = i;
-                while (start > 0 && steel_closure_row(type[base + start - 1]) && parent[base + start - 1] == end)
-                    --start;
-                int axis = i - start, block = meta[8 * (base + start) + 5];
-                independent = closure[36 * block + (end - start + 1) * axis] > 0;
-            }
-            bool frictionActive = p.velocityPass || uint(iterations) > p.frictionStart;
-            bool enabled = independent && !(p.velocityPass && t == ROW_DRIVE);
-            if (t == ROW_FRICTION || t == ROW_ROLLING || t == ROW_SPIN)
-                enabled &= frictionActive;
-            float reg = closureRow || t == ROW_DRIVE ? mu[g] : 0;
-            if (t == ROW_CONTACT && !p.velocityPass && !(as_type<uint>(flags[g]) & CONTACT_HARD_TARGET))
-                reg = p.contactRegularization * max(0.f, diag[g] - p.cfm);
-#if STEEL_DRIVE_VELOCITY_LIMITS
-            if (t == ROW_DRIVE && p.fuseVelocityLimits && p.clampsDrivenVelocities) {
-                float limit = as_type<float>(meta[g * 8 + 5]);
-                float response = as_type<float>(meta[g * 8 + 6]);
-                if (limit > 0 && isfinite(limit) && response > 0) {
-                    float solved = steel_row_dot<1>(g, meta, J, dofBase, 0, scratchVelocity);
-                    float demand = solved + bias[g] + reg * solution[g];
-                    float tolerance = 32.f * FLT_EPSILON * limit;
-                    bool clamped = abs(abs(solved) - limit) <= tolerance && demand * solved < 0;
-                    if (clamped) {
-                        // The motor and the speed bound act through the same response
-                        // column. Their combined impulse enforces the hard speed row.
-                        projection[i] = {float2(1, 0), float2(1.f / response, 0), float2(0), 0, 0,
-                                         float3(0), false, false};
-                        regularizer[i] = 0;
-                        continue;
-                    }
+            float3 peak = 0;
+            for (int i = 0; i < m; ++i) {
+                const int g = base + i, t = type[g];
+                const bool closureRow = steel_closure_row(t);
+                bool independent = diag[g] > p.cfm * 4;
+                if (closureRow) {
+                    int end = parent[g], start = i;
+                    while (start > 0 && steel_closure_row(type[base + start - 1]) && parent[base + start - 1] == end)
+                        --start;
+                    int axis = i - start, block = meta[8 * (base + start) + 5];
+                    independent = closure[36 * block + (end - start + 1) * axis] > 0;
                 }
-            }
-#endif
-            regularizer[i] = reg;
-            float h = enabled ? 1.f / max(diag[g] + (t == ROW_CONTACT ? reg : 0.f), FLT_MIN) : 0;
-            if (steel_collect_residuals && enabled && t == ROW_CONTACT) {
-                float speed = steel_row_dot<1>(g, meta, J, dofBase, 0, scratchVelocity) + bias[g] + reg * solution[g];
-                float distance = solution[g] + steel_contact_pull(g, meta);
-                peak.x = max(peak.x, abs(min(speed, distance / h)));
-            }
-            SteelConstraintProjection local = {};
-            local.impulse.x = 1;
-            local.usesRHS = true;
-            if (t == ROW_CONTACT || t == ROW_JOINT_LIMIT || t == ROW_VELOCITY_LIMIT) {
-                float lower = t == ROW_CONTACT ? -steel_contact_pull(g, meta) : 0;
-                local.impulse.x = solution[g] > lower;
-            } else if (t == ROW_DRIVE || t == ROW_JOINT_FRICTION) {
-                local.impulse.x = abs(solution[g]) < bounds[g];
-            } else if (t == ROW_FRICTION || t == ROW_ROLLING || t == ROW_SPIN) {
-                const int parentRow = parent[g], loadKey = meta[8 * g + 5];
-                float load = steel_friction_load(p, world, parentRow, loadKey, solution, meta);
-                float friction = mu[g], radius = friction * load;
-                bool paired = frictionActive && steel_tangent_pair(g, base, m, type, parent, diag, meta);
-                if (paired) {
-                    h = 2.f / (diag[g] + diag[g + 1]);
-                    float2 x(solution[g], solution[g + 1]);
-                    float2 speed(steel_row_dot<1>(g, meta, J, dofBase, 0, scratchVelocity),
-                                 steel_row_dot<1>(g + 1, meta, J, dofBase, 0, scratchVelocity));
-                    float2 target(bias[g], bias[g + 1]);
-                    if (as_type<uint>(flags[g + 1]) & CONTACT_STARTED_SLIDING) {
-                        int incident = p.worldCount * MAX_ROWS + base + parentRow;
-                        float2 start(flags[incident], flags[incident + 1]);
-                        float2x2 K(float2(diag[g], flags[g]), float2(flags[g], diag[g + 1]));
-                        // The physical velocity excludes any static-anchor bias.
-                        bool usesRHS = false;
-#if STEEL_HAS_KINEMATIC_ROTATION
-                        usesRHS = true;
-                        speed += target;
-#endif
-                        float2 free = speed - K * x, predicted;
-                        bool sticks;
-                        const float staticMu = max(bounds[g], friction);
-                        if (steel_friction_disk_event(diag[g], diag[g + 1], flags[g], free, start, load,
-                                                      friction, staticMu, predicted, sticks)) {
-                            if (steel_collect_residuals && enabled) {
-                                int component = t == ROW_ROLLING ? 2 : 1;
-                                peak[component] = max(peak[component], length(x - predicted) / h);
-                            }
-                            float fraction;
-                            float2 change = free - start - K * (load * friction * normalize(start));
-                            steel_friction_stop_fraction(float3(start, 0), float3(change, 0), fraction);
-                            for (int axis = 0; axis < 2; ++axis)
-                                projection[i + axis] = steel_stop_projection(K, free, start, x, load, friction,
-                                                                            staticMu, fraction, sticks, axis, usesRHS);
-                            regularizer[i + 1] = 0;
-                            ++i;
+                bool frictionActive = p.velocityPass || uint(iterations) > p.frictionStart;
+                bool enabled = independent && !(p.velocityPass && t == ROW_DRIVE);
+                if (t == ROW_FRICTION || t == ROW_ROLLING || t == ROW_SPIN)
+                    enabled &= frictionActive;
+                float reg = closureRow || t == ROW_DRIVE ? mu[g] : 0;
+                if (t == ROW_CONTACT && !p.velocityPass && !(as_type<uint>(flags[g]) & CONTACT_HARD_TARGET))
+                    reg = p.contactRegularization * max(0.f, diag[g] - p.cfm);
+#if STEEL_DRIVE_VELOCITY_LIMITS
+                if (t == ROW_DRIVE && p.fuseVelocityLimits && p.clampsDrivenVelocities) {
+                    float limit = as_type<float>(meta[g * 8 + 5]);
+                    float response = as_type<float>(meta[g * 8 + 6]);
+                    if (limit > 0 && isfinite(limit) && response > 0) {
+                        float solved = steel_row_dot<1>(g, meta, J, dofBase, 0, scratchVelocity);
+                        float demand = solved + bias[g] + reg * solution[g];
+                        float tolerance = 32.f * FLT_EPSILON * limit;
+                        bool clamped = abs(abs(solved) - limit) <= tolerance && demand * solved < 0;
+                        if (clamped) {
+                            // The motor and the speed bound act through the same response
+                            // column. Their combined impulse enforces the hard speed row.
+                            projection[i] = {float2(1, 0), float2(1.f / response, 0), float2(0), 0, 0,
+                                             float3(0), false, false};
+                            regularizer[i] = 0;
                             continue;
                         }
-#if STEEL_HAS_KINEMATIC_ROTATION
-                        speed -= target;
-#endif
                     }
-                    float2 trial = x - h * (speed + target);
-                    float magnitude = length(trial);
-                    // The impulse identifies the active disk when static friction exceeds dynamic friction.
-                    if (bounds[g] > friction && length(x) > radius * (1.f + 1e-5f)) {
-                        friction = bounds[g];
-                        radius = friction * load;
+                }
+#endif
+                regularizer[i] = reg;
+                float h = enabled ? 1.f / max(diag[g] + (t == ROW_CONTACT ? reg : 0.f), FLT_MIN) : 0;
+                if (steel_collect_residuals && enabled && t == ROW_CONTACT) {
+                    float speed = steel_row_dot<1>(g, meta, J, dofBase, 0, scratchVelocity) + bias[g] + reg * solution[g];
+                    float distance = solution[g] + steel_contact_pull(g, meta);
+                    peak.x = max(peak.x, abs(min(speed, distance / h)));
+                }
+                SteelConstraintProjection local = {};
+                local.impulse.x = 1;
+                local.usesRHS = true;
+                if (t == ROW_CONTACT || t == ROW_JOINT_LIMIT || t == ROW_VELOCITY_LIMIT) {
+                    float lower = t == ROW_CONTACT ? -steel_contact_pull(g, meta) : 0;
+                    local.impulse.x = solution[g] > lower;
+                } else if (t == ROW_DRIVE || t == ROW_JOINT_FRICTION) {
+                    local.impulse.x = abs(solution[g]) < bounds[g];
+                } else if (t == ROW_FRICTION || t == ROW_ROLLING || t == ROW_SPIN) {
+                    const int parentRow = parent[g], loadKey = meta[8 * g + 5];
+                    float load = steel_friction_load(p, world, parentRow, loadKey, solution, meta);
+                    float friction = mu[g], radius = friction * load;
+                    bool paired = frictionActive && steel_tangent_pair(g, base, m, type, parent, diag, meta);
+                    if (paired) {
+                        h = 2.f / (diag[g] + diag[g + 1]);
+                        float2 x(solution[g], solution[g + 1]);
+                        float2 speed(steel_row_dot<1>(g, meta, J, dofBase, 0, scratchVelocity),
+                                     steel_row_dot<1>(g + 1, meta, J, dofBase, 0, scratchVelocity));
+                        float2 target(bias[g], bias[g + 1]);
+                        if (as_type<uint>(flags[g + 1]) & CONTACT_STARTED_SLIDING) {
+                            int incident = p.worldCount * MAX_ROWS + base + parentRow;
+                            float2 start(flags[incident], flags[incident + 1]);
+                            float2x2 K(float2(diag[g], flags[g]), float2(flags[g], diag[g + 1]));
+                            // The physical velocity excludes any static-anchor bias.
+                            bool usesRHS = false;
+#if STEEL_HAS_KINEMATIC_ROTATION
+                            usesRHS = true;
+                            speed += target;
+#endif
+                            float2 free = speed - K * x, predicted;
+                            bool sticks;
+                            const float staticMu = max(bounds[g], friction);
+                            if (steel_friction_disk_event(diag[g], diag[g + 1], flags[g], free, start, load,
+                                                          friction, staticMu, predicted, sticks)) {
+                                if (steel_collect_residuals && enabled) {
+                                    int component = t == ROW_ROLLING ? 2 : 1;
+                                    peak[component] = max(peak[component], length(x - predicted) / h);
+                                }
+                                float fraction;
+                                float2 change = free - start - K * (load * friction * normalize(start));
+                                steel_friction_stop_fraction(float3(start, 0), float3(change, 0), fraction);
+                                for (int axis = 0; axis < 2; ++axis)
+                                    projection[i + axis] = steel_stop_projection(K, free, start, x, load, friction,
+                                                                                staticMu, fraction, sticks, axis, usesRHS);
+                                regularizer[i + 1] = 0;
+                                ++i;
+                                continue;
+                            }
+#if STEEL_HAS_KINEMATIC_ROTATION
+                            speed -= target;
+#endif
+                        }
+                        float2 trial = x - h * (speed + target);
+                        float magnitude = length(trial);
+                        // The impulse identifies the active disk when static friction exceeds dynamic friction.
+                        if (bounds[g] > friction && length(x) > radius * (1.f + 1e-5f)) {
+                            friction = bounds[g];
+                            radius = friction * load;
+                        }
+                        if (steel_collect_residuals && enabled) {
+                            float2 projected = magnitude > radius ? trial * (radius / magnitude) : trial;
+                            int component = t == ROW_ROLLING ? 2 : 1;
+                            peak[component] = max(peak[component], length(x - projected) / h);
+                        }
+                        float2x2 slope = float2x2(radius > 0 ? 1.f : 0.f);
+                        float2 loadSlope = 0;
+                        if (radius > 0 && magnitude > radius) {
+                            float2 u = trial / magnitude;
+                            slope = (radius / magnitude) * float2x2(float2(1 - u.x * u.x, -u.x * u.y),
+                                                                    float2(-u.x * u.y, 1 - u.y * u.y));
+                            loadSlope = friction * u;
+                        }
+                        for (int axis = 0; axis < 2; ++axis) {
+                            float2 pair = axis == 0 ? slope[0] : slope[1].yx;
+                            projection[i + axis] = {pair, h * pair, float2(0), loadSlope[axis],
+                                                   axis == 0 ? 1 : -1, float3(0), true, false};
+                        }
+                        regularizer[i + 1] = 0;
+                        ++i;
+                        continue;
                     }
                     if (steel_collect_residuals && enabled) {
-                        float2 projected = magnitude > radius ? trial * (radius / magnitude) : trial;
-                        int component = t == ROW_ROLLING ? 2 : 1;
-                        peak[component] = max(peak[component], length(x - projected) / h);
+                        float speed = steel_row_dot<1>(g, meta, J, dofBase, 0, scratchVelocity) + bias[g];
+                        float projected = clamp(solution[g] - h * speed, -radius, radius);
+                        int component = t == ROW_FRICTION ? 1 : 2;
+                        peak[component] = max(peak[component], abs(solution[g] - projected) / h);
                     }
-                    float2x2 slope = float2x2(radius > 0 ? 1.f : 0.f);
-                    float2 loadSlope = 0;
-                    if (radius > 0 && magnitude > radius) {
-                        float2 u = trial / magnitude;
-                        slope = (radius / magnitude) * float2x2(float2(1 - u.x * u.x, -u.x * u.y),
-                                                                float2(-u.x * u.y, 1 - u.y * u.y));
-                        loadSlope = friction * u;
-                    }
-                    for (int axis = 0; axis < 2; ++axis) {
-                        float2 pair = axis == 0 ? slope[0] : slope[1].yx;
-                        projection[i + axis] = {pair, h * pair, float2(0), loadSlope[axis],
-                                               axis == 0 ? 1 : -1, float3(0), true, false};
-                    }
-                    regularizer[i + 1] = 0;
-                    ++i;
-                    continue;
+                    local.impulse.x = abs(solution[g]) < radius;
+                    if (local.impulse.x == 0 && radius > 0) local.load = sign(solution[g]) * friction;
                 }
-                if (steel_collect_residuals && enabled) {
-                    float speed = steel_row_dot<1>(g, meta, J, dofBase, 0, scratchVelocity) + bias[g];
-                    float projected = clamp(solution[g] - h * speed, -radius, radius);
-                    int component = t == ROW_FRICTION ? 1 : 2;
-                    peak[component] = max(peak[component], abs(solution[g] - projected) / h);
+                if (enabled) {
+                    local.speed.x = h * local.impulse.x;
+                } else {
+                    local = {};
+                    local.held = true;
                 }
-                local.impulse.x = abs(solution[g]) < radius;
-                if (local.impulse.x == 0 && radius > 0) local.load = sign(solution[g]) * friction;
+                projection[i] = local;
             }
-            if (enabled) {
-                local.speed.x = h * local.impulse.x;
-            } else {
-                local = {};
-                local.held = true;
-            }
-            projection[i] = local;
+            if (steel_collect_residuals) diagnostics[id].xyz = max(diagnostics[id].xyz, peak);
+            A.prepareIncidence(dofArt, artWidth);
+            steel_constraint_factor_covector(true, dofBase, n, vbar, dofArt, artWidth, factorOffsets, L);
         }
-        if (steel_collect_residuals) diagnostics[id].xyz = max(diagnostics[id].xyz, peak);
-        A.prepareIncidence(dofArt, artWidth);
-        steel_constraint_factor_covector(true, dofBase, n, vbar, dofArt, artWidth, factorOffsets, L);
+        steel_adjoint_fence();
+        for (int i = int(lane); i < m; i += constraintAdjointLanes) {
+            residual[i] = scale[i] * (impulses[i] + steel_row_dot<1>(base + i, meta, Y, dofBase, 0, vbar));
+            activeSeed[i] = A.active(i) ? residual[i] : 0;
+        }
+        float activeSeedSquared = steel_constraint_dot(m, activeSeed, activeSeed, lane);
+        if (lane == 0) {
+            activeCount = 0;
+            if (activeSeedSquared != 0)
+                for (int i = 0; i < m; ++i) activeCount += int(A.active(i));
+        }
     }
-    steel_adjoint_fence();
-    for (int i = int(lane); i < m; i += constraintAdjointLanes) {
-        residual[i] = scale[i] * (impulses[i] + steel_row_dot<1>(base + i, meta, Y, dofBase, 0, vbar));
-        activeSeed[i] = A.active(i) ? residual[i] : 0;
-    }
-    steel_adjoint_fence();
-    const int directCapacity = min(MAX_ROWS, directAdjointCapacity);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     float operatorNorm = 0;
-    bool converged = steel_direct_constraint_adjoint(A, activeSeed, z, direct, directCapacity, operatorNorm);
-    if (converged && operatorNorm > 0) {
-        A.transpose(z, basis, physical);
-        for (int i = int(lane); i < m; i += constraintAdjointLanes)
-            basis[i] = activeSeed[i] - basis[i];
-        float residualSquared = steel_constraint_dot(m, basis, basis, lane);
-        float seedSquared = steel_constraint_dot(m, activeSeed, activeSeed, lane);
-        float relative = max(1e-5f, float(m) * FLT_EPSILON);
-        float threshold = relative * relative * seedSquared;
-        if (residualSquared > threshold) {
-            A.forward(basis, basis + m, basis + 2 * m);
-            converged = steel_constraint_dot(m, basis + m, basis + m, lane)
-                <= threshold * operatorNorm * operatorNorm;
-        }
+    bool factorized = false;
+    if (activeCount > directCapacity && activeCount <= overflowCapacity) {
+        device float* overflow = scratch + p.worldCount * sparseWords + world * denseWords;
+        factorized = steel_direct_constraint_adjoint<true>(
+            A, activeSeed, z, overflow, overflowCapacity, activeCount, lane, reductions, operatorNorm);
+        threadgroup_barrier(mem_flags::mem_device);
     }
+    if (!preparesRows) return;
+    if (activeCount <= directCapacity)
+        factorized = steel_direct_constraint_adjoint<false>(
+            A, activeSeed, z, direct, directCapacity, activeCount, lane, reductions, operatorNorm);
+    bool converged = factorized && steel_check_direct_adjoint(A, activeSeed, z, basis, physical, operatorNorm);
     if (!converged && !steel_solve_constraint_adjoint(A, activeSeed, z, basis, physical)) {
         if (lane == 0) status[id] = -2;
         return;
@@ -859,6 +969,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
     steel_adjoint_fence();
     A.gather(J, rowBar, vbar, true);
     A.gather(J, physical, prior);
+    const uint geometry = options.x;
     const bool appliesInitial = !p.velocityPass && !p.positionPhase;
     for (int i = int(lane); i < m; i += constraintAdjointLanes) {
         const int g = base + i, t = type[g];
@@ -1168,6 +1279,10 @@ kernel void steel_linked_warm_rows(constant Params& P [[buffer(0)]],
     if (r % MAX_ROWS >= uint(counts[w]))
         return;
     bool terminal = P.velocityPass != 0;
+    // The scalar position solve already used the full final impulse in its
+    // velocity relation. Only a separate warm-apply dispatch needs this pullback.
+    if (!terminal && P.positionPhase == 0)
+        return;
     if (terminal && !rejected[w])
         return;
     if (rejected[w] && (!terminal || type[r] != ROW_DRIVE)) {
@@ -1182,9 +1297,7 @@ kernel void steel_linked_warm_rows(constant Params& P [[buffer(0)]],
             bar += Y[r * ROW_STRIDE + slot] * v;
             responseBar[i * ROW_STRIDE + slot] += initial[r] * v;
         }
-    // The scalar position sweep transposes its own seed application.
-    if (terminal || P.positionPhase != 0)
-        impulse[i] += bar;
+    impulse[i] += bar;
 }
 
 kernel void steel_terminal_warm_velocity(constant Params& P [[buffer(0)]],
