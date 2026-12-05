@@ -77,26 +77,30 @@ public enum ContentLoaders {
 
     public static func entry(_ command: String) -> Entry? { entries.first { $0.command == command } }
 
-    /// An importer's command: its asset compiles to a model for the serial solvers, and its scene
-    /// description packs for the colored step.
+    /// Both modes open the same asset. Each adapter packages it in its solver's body and state layout.
+    private static func entry(
+        _ command: String, summary: String, load: @escaping (ContentLoadRequest, SteelSolveMode) throws -> SimulationContent
+    ) -> Entry {
+        Entry(command: command, summary: summary,
+              loader: { try load($0, .serial) }, coloredLoader: { try load($0, .colored) })
+    }
+
     private static func importer(
         _ command: String, summary: String, load: @escaping (ContentLoadRequest) throws -> ImportedAsset
     ) -> Entry {
-        Entry(
-            command: command, summary: summary,
-            loader: { request in
-                try SimulationContent.asset(
-                    try load(request), name: request.url.lastPathComponent, worlds: request.worlds)
-            },
-            coloredLoader: { request in
-                guard request.worlds == 1 else {
-                    throw ViewerError.invalidArgument(
-                        "the colored step runs one world; \(request.worlds) were asked for")
-                }
-                let asset = try load(request)
+        entry(command, summary: summary) { request, mode in
+            if mode == .colored && request.worlds != 1 {
+                throw ViewerError.invalidArgument("the colored step runs one world; \(request.worlds) were asked for")
+            }
+            let asset = try load(request)
+            let name = request.url.lastPathComponent
+            switch mode {
+            case .serial:
+                return try SimulationContent.asset(asset, name: name, worlds: request.worlds)
+            case .colored:
                 do {
                     return SimulationContent(
-                        name: request.url.lastPathComponent, scene: try SceneCompiler.coloredInput(asset.scene),
+                        name: name, scene: try SceneCompiler.coloredInput(asset.scene),
                         visuals: VisualScene(description: asset.scene),
                         collisionVisuals: VisualScene(description: asset.scene, collisionOnly: true),
                         notes: asset.report.ignored.map { "ignored: \($0)" }
@@ -104,12 +108,12 @@ public enum ContentLoaders {
                 } catch {
                     throw ViewerError.load("\(request.url.path): \(error)")
                 }
-            })
+            }
+        }
     }
 
     static let builtIn: [Entry] = [
-        Entry(command: "scene", summary: "a Newton scene folder (scene.json + scene.bin)",
-              loader: NewtonSceneFolderLoader.load, coloredLoader: NewtonSceneFolderLoader.loadColored),
+        entry("scene", summary: "a Newton scene folder (scene.json + scene.bin)", load: NewtonSceneFolderLoader.load),
         importer("urdf", summary: "a URDF robot (fixed base unless --floating)") { request in
             var options = URDFImporter.Options()
             options.base = request.base == .floating ? .floating : .fixed

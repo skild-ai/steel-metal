@@ -27,6 +27,11 @@ public struct ConvexHull: Sendable, Equatable {
         self = try ConvexHullBuilder.hull(of: points)
     }
 
+    /// Collision uses authored planes and polygons when supplied. A point cloud needs a boundary.
+    package func collisionBoundary() throws -> Self {
+        facePlanes.isEmpty ? try Self(points: vertices) : self
+    }
+
     public var faceCount: Int { max(faceStart.count - 1, 0) }
 
     /// The vertex indices of face `f`.

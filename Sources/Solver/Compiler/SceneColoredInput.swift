@@ -144,13 +144,6 @@ extension SceneCompiler {
 
         for source in description.shapes {
             let body = source.body ?? -1, friction = source.material.friction, frame = pose(source.pose)
-            func hullShape(_ geometry: ColoredSceneInput.Geometry, _ hull: ConvexHull) -> ColoredSceneInput.Shape {
-                var shape = ColoredSceneInput.Shape(body: body, pose: frame, geometry: geometry, friction: friction)
-                shape.hull = input.addHull(
-                    vertices: hull.vertices, facePlanes: hull.facePlanes, faceStart: hull.faceStart,
-                    faceVertices: hull.faceVertices)
-                return shape
-            }
             var shape: ColoredSceneInput.Shape
             switch source.geometry {
             case .rectangularPlane(let h):
@@ -174,7 +167,8 @@ extension SceneCompiler {
             case .meshSDF(let field):
                 shape = input.meshSDF(body: body, pose: frame, field: field, friction: friction)
             case .convexHull(let given):
-                shape = hullShape(.convexHull, given)
+                shape = ColoredSceneInput.Shape(body: body, pose: frame, geometry: .convexHull, friction: friction)
+                shape.hull = input.addHull(try given.collisionBoundary())
             }
             shape.sourceShape = source.sourceShape
             shape.gap = source.gap
