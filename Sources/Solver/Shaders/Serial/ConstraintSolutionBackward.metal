@@ -1150,6 +1150,16 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
     }
 }
 
+kernel void steel_clear_geometry_cotangents(constant uint4& layout [[buffer(0)]],
+                                            device float* response [[buffer(1)]],
+                                            device float* jacobian [[buffer(2)]],
+                                            uint i [[thread_position_in_grid]]) {
+    uint width = layout.z * ROW_STRIDE;
+    uint index = (i / width) * layout.y * ROW_STRIDE + i % width;
+    response[index] = 0;
+    if (layout.w) jacobian[index] = 0;
+}
+
 kernel void steel_reverse_row_targets(constant uint4& layout [[buffer(0)]],
                                       device const int* counts [[buffer(1)]],
                                       device const float4* slopes [[buffer(2)]],

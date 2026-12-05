@@ -108,7 +108,8 @@ struct SteelConstraintMassDifferential {
 
     func pull(
         _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, pass: SteelConstraintSolutionTape.Pass,
-        response: MTLBuffer, pose: MTLBuffer, seeds: Int, jacobian: MTLBuffer? = nil
+        response: MTLBuffer, pose: MTLBuffer, seeds: Int, jacobian: MTLBuffer? = nil,
+        workspace: SteelBackwardWorkspace? = nil
     ) throws {
         var p = pass.params
         guard p.refreshMass != 0 || jacobian != nil else { return }
@@ -117,6 +118,7 @@ struct SteelConstraintMassDifferential {
         let width = Int(m.articulationDofCount.max()!), words = pass.inputs[11].length / 4
         var layout = SIMD2(UInt32(width), UInt32(words))
         func buffer(_ bytes: Int) throws -> MTLBuffer {
+            if let workspace { return try workspace.buffer(solver.device, bytes: bytes, storage: .private) }
             guard bytes <= solver.device.maxBufferLength,
                 let b = solver.device.makeBuffer(length: bytes, options: .storageModePrivate)
             else { throw SteelMetalRunError.scratchAllocationFailed(name: "constraint mass pullback", bytes: bytes) }

@@ -46,7 +46,8 @@ final class SteelConstraintSolutionTape {
         desc.storageMode = .private
         desc.hazardTrackingMode = .tracked
         desc.size = privateBytes
-        return SteelConstraintSolutionTape(recordingEndpoint: true, heap: privateBytes > 0 ? device.makeHeap(descriptor: desc) : nil)
+        return SteelConstraintSolutionTape(
+            recordingEndpoint: true, heap: privateBytes > 0 ? device.makeHeap(descriptor: desc) : nil)
     }
 
     static func privateBuffer(_ solver: SteelMetalSolver, bytes: Int) -> MTLBuffer? {
@@ -134,7 +135,8 @@ final class SteelConstraintSolutionTape {
         solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder
     ) throws -> MTLBuffer {
         let bytes = length ?? source.length
-        let allocation = options == .storageModePrivate
+        let allocation =
+            options == .storageModePrivate
             ? privateBuffer(solver, bytes: bytes) : solver.device.makeBuffer(length: bytes, options: options)
         guard let out = allocation else {
             throw SteelConfigurationError.unsupported("constraint solution input exceeds Metal buffer capacity")
@@ -156,7 +158,7 @@ final class SteelConstraintSolutionTape {
         private(set) var incomingSpeed: MTLBuffer?
         private var forceSpeed: MTLBuffer?
         private var solveRHS, endSpeed: MTLBuffer?
-        private var rowBound: Int?
+        private(set) var rowBound: Int?
 
         func finishRecording() {
             // Recording has already synchronized. A bound on all emitted rows
@@ -333,7 +335,7 @@ final class SteelConstraintSolutionTape {
             solver, encoder: encoder, motion: motion, controls: controls, params: first.params, seeds: seeds)
         try mass.pull(
             solver, encoder: encoder, pass: first, response: motion.response, pose: motion.directPose, seeds: seeds,
-            jacobian: motion.jacobian)
+            jacobian: motion.jacobian, workspace: motion.workspace)
         if let jacobian = motion.jacobian {
             try mass.pullClosures(
                 solver, encoder: encoder, pass: first, jacobian: jacobian, targets: motion.targets,
@@ -401,6 +403,7 @@ extension SteelConstraintSolutionTape {
     /// target cotangents retain the signed-gap and authored-target contributions
     /// for their producers. The force cotangent is complete at fixed q and v.
     struct MotionInputs {
+        let workspace: SteelBackwardWorkspace?
         let directPose, incoming, force, targets, initialImpulses, status, response: MTLBuffer
         let jacobian: MTLBuffer?
     }
@@ -431,8 +434,8 @@ extension SteelConstraintSolutionTape {
             return b
         }
         let pose = try buffer(n), incoming = try buffer(n), force = try buffer(n)
-        let response = try buffer(solver.bRowY.length / 4, zero: true)
-        let jacobian = mass?.hasMovingRows == true ? try buffer(solver.bRowJ.length / 4, zero: true) : nil
+        let response = try buffer(solver.bRowY.length / 4)
+        let jacobian = mass?.hasMovingRows == true ? try buffer(solver.bRowJ.length / 4) : nil
         let positional = try buffer(n), work = try buffer(n), slip = try buffer(n)
         let impulse = try buffer(capacity, zero: true), rhs = try buffer(capacity)
         let targets = try buffer(4 * capacity, zero: true), status = try buffer(w, zero: true, reusable: false)
@@ -443,6 +446,16 @@ extension SteelConstraintSolutionTape {
         func run(_ name: String, _ count: Int) throws {
             let pipeline = try SteelShaderResources.backwardPipeline(name, in: lib)
             solver.dispatch(encoder, pipeline, threads: count * seeds)
+        }
+        // Only emitted rows participate in the solve and geometry pullback. Zero
+        // their cotangents on the GPU rather than touching the full row capacity
+        // on the CPU at each substep. Take the union across the recorded passes.
+        let bound = passes.map { $0.rowBound ?? first.rows }.max() ?? first.rows
+        if bound > 0 {
+            var clear = SIMD4(UInt32(w), UInt32(first.rows), UInt32(bound), UInt32(jacobian == nil ? 0 : 1))
+            encoder.setBytes(&clear, length: 16, index: 0)
+            bind([response, jacobian ?? response], at: 1)
+            try run("steel_clear_geometry_cotangents", w * bound * solver.rowStride)
         }
         var p = first.params
         func parameters() {
@@ -492,7 +505,8 @@ extension SteelConstraintSolutionTape {
             [first.inputs[0], first.inputs[1], physicalJ, targets, work, incoming, force, first.inputs[5], pose], at: 1)
         try run("steel_contact_input_cotangent", n)
         return MotionInputs(
-            directPose: pose, incoming: incoming, force: force, targets: targets, initialImpulses: impulse,
+            workspace: workspace, directPose: pose, incoming: incoming, force: force, targets: targets,
+            initialImpulses: impulse,
             status: status, response: response, jacobian: jacobian)
     }
 }
