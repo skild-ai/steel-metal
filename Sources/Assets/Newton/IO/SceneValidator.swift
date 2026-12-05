@@ -40,6 +40,11 @@ struct SceneValidator {
         try checkTypeNames(d.geoTypeNames, "geo_type_names", SceneGeoType.allCases.map { ($0.newtonName, $0.rawValue) })
         try validateBodies()
         try validateJoints()
+        for (index, actuator) in (d.metalActuators ?? []).enumerated() {
+            guard (0..<d.joints.count).contains(actuator.joint),
+                (0..<(d.joints.qdStart[actuator.joint + 1] - d.joints.qdStart[actuator.joint])).contains(actuator.dof)
+            else { throw fail("steel_metal_actuators[\(index)]", "joint or dof is out of range") }
+        }
         try validateShapes()
         try validateConstraintsAndTargets()
         try validateWorlds()
