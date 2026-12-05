@@ -334,6 +334,7 @@ struct NewtonSceneConverter {
         shape.material.contactDimension = condim
         shape.material.torsionalFriction = s.muTorsional ?? 0
         shape.material.rollingFriction = s.muRolling ?? 0
+        shape.hullRepresentsPrimitive = s.geoType != .mesh && s.geoType != .convexMesh
         shape.gap = s.resolvedGap
         shape.surfaceMargin = s.margin ?? 0
         shape.adhesion = s.adhesion ?? 0
@@ -346,6 +347,7 @@ struct NewtonSceneConverter {
         let hasVisuals = s.body >= 0 && scene.rendering.document.visuals.contains { $0.body == s.body }
         shape.visible = !hasVisuals
         if styles.indices.contains(i) {
+            shape.object = styles[i].object
             shape.color = styles[i].color?.simd
             shape.visible = styles[i].visible ?? !hasVisuals
         }

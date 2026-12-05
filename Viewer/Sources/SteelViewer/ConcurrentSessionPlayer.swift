@@ -15,15 +15,18 @@ import SteelViewerRender
 /// runner and take effect between simulation frames, in order.
 @MainActor
 public final class ConcurrentSessionPlayer: Player {
-    public let renderScene: RenderScene
+    public private(set) var renderScene: RenderScene
+    public private(set) var drawsCollision: Bool
+    private var alternateScene: RenderScene?
     /// The content being played (immutable; the session itself belongs to the runner's thread).
     public let content: SimulationContent
     /// Per body, whether the mouse spring may pull it (fixed for the session's lifetime).
     private let draggable: [Bool]
     private let canPullAny: Bool
     public let supportsSpeed = true
-    private let runner: SimulationRunner
-    private let ring: PoseRing
+    let objectFriction: [ContactObject: ClosedRange<Float>]
+    let runner: SimulationRunner
+    let ring: PoseRing
     private var shownPublication: UInt64 = 0
     private var playing: Bool
     private var requestedSpeed = 1.0
@@ -32,10 +35,14 @@ public final class ConcurrentSessionPlayer: Player {
     private var pull: PointerPull?
 
     /// Takes ownership of `session`: from here on only the runner's thread touches it.
-    public init(session: SimulationSession, content: SimulationContent, renderScene: RenderScene, playing: Bool) throws
-    {
+    public init(
+        session: SimulationSession, content: SimulationContent, renderScene: RenderScene, playing: Bool,
+        drawsCollision: Bool = false
+    ) throws {
         self.renderScene = renderScene
+        self.drawsCollision = drawsCollision
         self.content = content
+        self.objectFriction = session.objectFriction
         draggable = (0..<session.bodiesPerWorld * session.worlds).map { session.canGrab(body: $0) }
         canPullAny = draggable.contains(true)
         ring = try PoseRing(scene: renderScene)
@@ -43,6 +50,19 @@ public final class ConcurrentSessionPlayer: Player {
         self.playing = playing
         runner.start()
         showLatestPoses()
+    }
+
+    /// Changes only the geometry consumed by the renderer and mouse picker.
+    public func showCollisionShapes(_ on: Bool) throws {
+        guard on != drawsCollision else { return }
+        guard let collision = content.collisionVisuals else {
+            throw ViewerError.rendering("the scene has no collision geometry to display")
+        }
+        let next = try alternateScene ?? renderScene.replacingVisuals(with: on ? collision : content.visuals)
+        if let poses = ring.current { try next.show(poses) }
+        alternateScene = renderScene
+        renderScene = next
+        drawsCollision = on
     }
 
     /// Stops the simulation thread (the window calls this when it closes).
@@ -155,7 +175,7 @@ extension ConcurrentSessionPlayer {
     /// settings do not fit the content (nothing is substituted).
     public static func make(
         _ content: SimulationContent, settings: SimulationSettings, playing: Bool, speed: Double,
-        textures: SceneTextures
+        textures: SceneTextures, drawsCollision: Bool = false
     ) throws -> ConcurrentSessionPlayer {
         let session = try SimulationSession(content: content, backend: settings.backend)
         do {
@@ -163,11 +183,11 @@ extension ConcurrentSessionPlayer {
         } catch {
             throw ViewerError.invalidArgument("the current solver settings do not fit the rebuilt scene: \(error)")
         }
-        let scene = try RenderScene(
-            device: textures.device, visuals: content.visuals, worlds: content.worlds,
-            poses: session.bodyPoses(), textures: textures)
+        let scene = try content.makeRenderScene(
+            device: textures.device, poses: session.bodyPoses(),
+            collision: drawsCollision, textures: textures)
         let player = try ConcurrentSessionPlayer(
-            session: session, content: content, renderScene: scene, playing: playing)
+            session: session, content: content, renderScene: scene, playing: playing, drawsCollision: drawsCollision)
         player.speed = speed
         return player
     }

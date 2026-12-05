@@ -91,11 +91,18 @@ extension SceneDescription {
         /// Authored shape index for a collision leaf generated during compilation.
         package var sourceShape: Int?
         public var name: String
+        public var object: String?
         /// Owning body; nil for static geometry.
         public var body: Int?
         /// Shape frame in the body frame (world frame for static shapes).
         public var pose: ScenePose
         public var geometry: Geometry
+        /// Set when an imported analytic primitive is stored as a tessellated hull.
+        public var hullRepresentsPrimitive = false
+        public var isConvexMeshCollider: Bool {
+            if case .convexHull = geometry { return !hullRepresentsPrimitive }
+            return false
+        }
         public var material = Material()
         /// Contact margin, m: contacts are produced when two shapes are closer than the sum of
         /// their gaps.
@@ -150,6 +157,7 @@ extension SceneDescription {
         }
 
         public var name: String
+        public var object: String?
         public var body: Int?
         public var pose: ScenePose
         public var geometry: Geometry
@@ -158,13 +166,14 @@ extension SceneDescription {
 
         public init(
             name: String = "", body: Int?, pose: ScenePose = .identity, geometry: Geometry,
-            color: SIMD3<Double> = SIMD3(0.7, 0.7, 0.7)
+            color: SIMD3<Double> = SIMD3(0.7, 0.7, 0.7), object: String? = nil
         ) {
             self.name = name
             self.body = body
             self.pose = pose
             self.geometry = geometry
             self.color = color
+            self.object = object
         }
     }
 }

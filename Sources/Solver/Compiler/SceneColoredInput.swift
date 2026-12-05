@@ -142,7 +142,7 @@ extension SceneCompiler {
                       offset: mimic.offset, ratio: mimic.scale, enabled: entry.enabled))
         }
 
-        for source in description.shapes {
+        for (i, source) in description.shapes.enumerated() {
             let body = source.body ?? -1, friction = source.material.friction, frame = pose(source.pose)
             func hullShape(_ geometry: ColoredSceneInput.Geometry, _ hull: ConvexHull) -> ColoredSceneInput.Shape {
                 var shape = ColoredSceneInput.Shape(body: body, pose: frame, geometry: geometry, friction: friction)
@@ -177,6 +177,8 @@ extension SceneCompiler {
                 shape = hullShape(.convexHull, given)
             }
             shape.sourceShape = source.sourceShape
+            shape.object = source.object
+            shape.sourceIndex = i
             shape.gap = source.gap
             shape.surfaceMargin = source.surfaceMargin
             shape.adhesion = source.adhesion
