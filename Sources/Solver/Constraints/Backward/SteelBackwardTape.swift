@@ -543,6 +543,7 @@ public final class SteelBackwardTape {
         guard encoded == substeps, resident.lastRunFailures.isEmpty else {
             throw SteelConfigurationError.unsupported("incomplete or failed tape interval")
         }
+        constraintSolution?.finishRecording()
         recorded = true
     }
 
@@ -599,7 +600,10 @@ public final class SteelBackwardTape {
         guard first.resident.lastRunFailures.isEmpty && tapes.allSatisfy({ $0.encoded == 1 }) else {
             throw SteelConfigurationError.unsupported("incomplete grouped tape recording")
         }
-        for tape in tapes { tape.recorded = true }
+        for tape in tapes {
+            tape.constraintSolution?.finishRecording()
+            tape.recorded = true
+        }
     }
 
     private func bind(
@@ -1283,8 +1287,8 @@ public final class SteelBackwardTape {
     }
 
     /// Transpose a contiguous hard rollout, including the finite position and
-    /// terminal impulses that the next substep actually accepted. Completing
-    /// each command lets long rollouts reuse a single reverse workspace.
+    /// terminal impulses that the next substep actually accepted. Bound the number
+    /// of live workspaces while the CPU encodes ahead of GPU execution.
     package static func pullEndpoints(
         _ tapes: [SteelBackwardTape], seeds: MTLBuffer, results: [MTLBuffer],
         residuals: UnsafeMutableBufferPointer<Float>? = nil
@@ -1306,7 +1310,27 @@ public final class SteelBackwardTape {
             return b
         }
         var elapsed = [Double](repeating: 0, count: tapes.count)
+        var pending: [(Int, MTLCommandBuffer, SteelExecutedStepResponse)] = []
+        // Residual readback reuses one shared buffer. Otherwise the next step
+        // depends only on GPU writes ordered by this solver's command queue.
+        let depth = diagnostics == nil ? 2 : 1
+        func completeOldest() throws {
+            let (i, command, response) = pending.removeFirst()
+            command.waitUntilCompleted()
+            guard command.status == .completed else {
+                throw SteelMetalRunError.executionFailed(
+                    status: Int(command.status.rawValue),
+                    message: command.error?.localizedDescription ?? "endpoint sequence pullback failed")
+            }
+            try response.validate()
+            if let out = residuals?.baseAddress, let diagnostics {
+                memcpy(out.advanced(by: i * solver.model.worldCount * 4), diagnostics.contents(), diagnosticBytes)
+            }
+            elapsed[i] = command.gpuEndTime - command.gpuStartTime
+        }
+        defer { for (_, command, _) in pending { command.waitUntilCompleted() } }
         for i in tapes.indices.reversed() {
+            if pending.count == depth { try completeOldest() }
             let t = tapes[i]
             guard let response = t.executedResponse, let solution = t.constraintSolution,
                 let command = solver.queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder()
@@ -1328,18 +1352,9 @@ public final class SteelBackwardTape {
             }
             encoder.endEncoding()
             command.commit()
-            command.waitUntilCompleted()
-            guard command.status == .completed else {
-                throw SteelMetalRunError.executionFailed(
-                    status: Int(command.status.rawValue),
-                    message: command.error?.localizedDescription ?? "endpoint sequence pullback failed")
-            }
-            try response.validate()
-            if let out = residuals?.baseAddress, let diagnostics {
-                memcpy(out.advanced(by: i * solver.model.worldCount * 4), diagnostics.contents(), diagnosticBytes)
-            }
-            elapsed[i] = command.gpuEndTime - command.gpuStartTime
+            pending.append((i, command, response))
         }
+        while !pending.isEmpty { try completeOldest() }
         return elapsed
     }
 

@@ -60,7 +60,7 @@ final class SteelActuationDifferential {
             m["artDofStart"]!, factors, motion.force, output, m["bodyCom"]!, m["artLStart"]!, m["artRootIsFree"]!,
             m["artJointStart"]!, m["jointChild"]!, m["jointQdStart"]!,
         ])
-        solver.dispatch(encoder, transposeMass, threads: seeds * solver.model.articulationCount)
+        solver.dispatch(encoder, transposeMass, threads: 32 * seeds * solver.model.articulationCount, threadgroup: 32)
         bind([first.inputs[0], first.inputs[1], first.inputs[5], jacobian, slopes, motion.targets, output])
         solver.dispatch(encoder, transposeDrive, threads: n * seeds)
         return output

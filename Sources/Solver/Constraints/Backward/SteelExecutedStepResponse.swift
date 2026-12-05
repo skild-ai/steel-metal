@@ -70,7 +70,7 @@ final class SteelExecutedStepResponse {
         let result = try buffer(solver, words: 10 * n * total)
         // Release temporary constraint adjoints between batches. Width is limited by
         // the sparse row allocation, independent of the size of the final matrix.
-        let constraintBytes = 4 * worlds * SteelConstraintSolutionTape.Pass.adjointWordsPerWorld(solver)
+        let constraintBytes = 4 * worlds * tape.adjointWordsPerWorld(solver)
         let bytesPerSeed = constraintBytes + 4 * solver.bRowY.length + 64 * worlds * solver.maxRows + total * 64
         let batch = min(2 * n, max(1, 8 * 1024 * 1024 / bytesPerSeed))
         let inputs = try buffer(solver, words: 2 * batch * total)

@@ -1356,26 +1356,42 @@ kernel void steel_kick_force_pull(constant Params& P [[buffer(0)]],
                                   const device int* joints [[buffer(8)]],
                                   const device int* child [[buffer(9)]],
                                   const device int* dofStarts [[buffer(10)]],
-                                  uint i [[thread_position_in_grid]]) {
+                                  uint i [[threadgroup_position_in_grid]],
+                                  ushort lane [[thread_index_in_simdgroup]]) {
     uint art = i % P.articulationCount, s = i / P.articulationCount;
     int start = starts[art], n = starts[art + 1] - start;
-    device float* x = controls + (3 * s + 2) * P.dofCount + start;
+    device float* output = controls + (3 * s + 2) * P.dofCount + start;
     const device float* L = factors + lStarts[art];
-    for (int j = joints[art]; j < joints[art + 1]; ++j) {
-        bool prescribed = P.hasPrescribedMotion && com[child[j]].w != 0;
-        for (int d = dofStarts[j]; d < dofStarts[j + 1]; ++d)
-            x[d - start] = (prescribed || (flags[art] & 16)) ? 0 : P.dt * seed[s * P.dofCount + d];
+    // Each lane owns every 32nd coordinate. Broadcast each pivot and update
+    // independent coordinates in parallel, in the original substitution order.
+    constexpr int tiles = (STEEL_DYNAMICS_DOFS + 31) / 32;
+    float x[tiles];
+    for (int tile = 0; tile < tiles; ++tile) {
+        int d = 32 * tile + lane;
+        x[tile] = 0;
+        if (d >= n || (flags[art] & 16)) continue;
+        if (P.hasPrescribedMotion) {
+            int j = joints[art];
+            while (dofStarts[j + 1] <= start + d) ++j;
+            if (com[child[j]].w != 0) continue;
+        }
+        x[tile] = P.dt * seed[s * P.dofCount + start + d];
     }
-    for (int k = n - 1; k >= 0; --k) {
-        x[k] /= L[k * n + k];
-        for (int d = 0; d < k; ++d)
-            x[d] -= L[k * n + d] * x[k];
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int step = 0; step < n; ++step) {
+            int k = pass == 0 ? n - 1 - step : step;
+            if (lane == (k & 31)) x[k / 32] /= L[k * n + k];
+            float pivot = simd_shuffle(x[k / 32], ushort(k & 31));
+            for (int tile = 0; tile < tiles; ++tile) {
+                int d = 32 * tile + lane;
+                if (pass == 0 && d < k) x[tile] -= L[k * n + d] * pivot;
+                if (pass == 1 && d > k && d < n) x[tile] -= L[d * n + k] * pivot;
+            }
+        }
     }
-    for (int k = 0; k < n; ++k) {
-        float v = x[k];
-        for (int d = 0; d < k; ++d)
-            v -= L[k * n + d] * x[d];
-        x[k] = v / L[k * n + k];
+    for (int tile = 0; tile < tiles; ++tile) {
+        int d = 32 * tile + lane;
+        if (d < n) output[d] = x[tile];
     }
 }
 

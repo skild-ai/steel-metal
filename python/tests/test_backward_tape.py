@@ -561,14 +561,15 @@ def test_loaded_narrow_support_adjoint_scales_with_loss():
                 np.testing.assert_allclose(scaled[key] / scale, reference[key], rtol=5e-4, atol=4e-5)
 
 
-def test_redundant_closures_above_threadgroup_factor_capacity():
+@pytest.mark.parametrize("closures", [16, 17, 120])
+def test_redundant_closures_across_factor_capacities(closures):
     masses = (1., 1.3)
     model = sm.Model(gravity=(0, 0, 0))
     for mass in masses:
         model.add_articulation([sm.Link(joint="prismatic", axis=(1, 0, 0), mass=mass)])
-    # Each closure adds the same one-dimensional force balance. The active
-    # system exceeds the small factorization capacity and still has rank one.
-    for _ in range(120):
+    # Three rows per closure straddle 48 emitted rows. At 120 closures even
+    # the active system needs the overflow factorization, and still has rank one.
+    for _ in range(closures):
         model.add_constraint(sm.Closure("ball", 0, 1))
     dt = .01
     with serial(model, 3, dt=dt, iterations=12, nesterov=True, preset="default", max_rows_per_world=384) as sim:
@@ -872,7 +873,7 @@ def test_translating_an_entire_contact_trajectory_preserves_final_slip(steps):
                                        np.stack(list(native.values())), atol=2e-5, rtol=1e-4)
 
 
-@pytest.mark.parametrize("substeps", [1, 2])
+@pytest.mark.parametrize("substeps", [1, 2, 5])
 def test_opt_in_solver_residuals_match_the_taped_world_and_seed(substeps):
     model = scene(
         sm.Link(joint="free", shape=sm.Box((.15, .08, .05)), inertia=(.015, .025, .03), friction=.35),

@@ -100,10 +100,11 @@ final class SteelConstraintSolutionTape {
     }
 
     static func snapshot(
-        _ source: MTLBuffer, length: Int? = nil, solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder
+        _ source: MTLBuffer, length: Int? = nil, options: MTLResourceOptions = .storageModePrivate,
+        solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder
     ) throws -> MTLBuffer {
         let bytes = length ?? source.length
-        guard let out = solver.device.makeBuffer(length: bytes, options: .storageModePrivate) else {
+        guard let out = solver.device.makeBuffer(length: bytes, options: options) else {
             throw SteelConfigurationError.unsupported("constraint solution input exceeds Metal buffer capacity")
         }
         encoder.setBuffer(source, offset: 0, index: 0)
@@ -123,6 +124,15 @@ final class SteelConstraintSolutionTape {
         private(set) var incomingSpeed: MTLBuffer?
         private var forceSpeed: MTLBuffer?
         private var solveRHS, endSpeed: MTLBuffer?
+        private var rowBound: Int?
+
+        func finishRecording() {
+            // Recording has already synchronized. A bound on all emitted rows
+            // also bounds the active system, for every choice of reverse seed.
+            guard inputs.count > 1 else { return }
+            let counts = inputs[1].contents().assumingMemoryBound(to: Int32.self)
+            rowBound = Int(UnsafeBufferPointer(start: counts, count: worlds).max() ?? 0)
+        }
         private(set) var result: MTLBuffer?
 
         init(solver: SteelMetalSolver, params: SteelMetalSolver.Params) throws {
@@ -145,7 +155,7 @@ final class SteelConstraintSolutionTape {
             inputs = try [
                 SteelConstraintSolutionTape.snapshot(
                     solver.bRowBlockMeta, length: 4 * metaWords, solver: solver, encoder: encoder),
-                SteelConstraintSolutionTape.snapshot(solver.bRowCount, solver: solver, encoder: encoder),
+                SteelConstraintSolutionTape.snapshot(solver.bRowCount, options: .storageModeShared, solver: solver, encoder: encoder),
                 system.jacobian, system.response, system.diagonal,
                 system.types, system.parents, system.friction, system.bounds, system.flags, system.closure, system.mass,
                 SteelConstraintSolutionTape.snapshot(solver.bRowLambda, solver: solver, encoder: encoder),
@@ -161,20 +171,25 @@ final class SteelConstraintSolutionTape {
             endSpeed = try SteelConstraintSolutionTape.snapshot(solver.bVOut, solver: solver, encoder: encoder)
         }
 
-        static func adjointWordsPerWorld(_ solver: SteelMetalSolver) -> Int {
+        private var directCapacity: Int { min(max(1, rowBound ?? rows), rows, Self.localFactorWidth) }
+        private static func overflowCapacity(rows: Int, bound: Int?) -> Int {
+            (bound ?? rows) > localFactorWidth ? min(rows, 192) : 0
+        }
+
+        func adjointWordsPerWorld(_ solver: SteelMetalSolver) -> Int {
+            Self.adjointWordsPerWorld(solver, bound: rowBound)
+        }
+
+        static func adjointWordsPerWorld(_ solver: SteelMetalSolver, bound: Int? = nil) -> Int {
             // Match the projection, Krylov and overflow factorization layouts in Metal.
             let dofs = solver.model.dofCount / solver.model.worldCount
             let sparse = (26 * solver.maxRows + 3 * dofs + 4) & ~3
-            let dense = overflowFactorWidth(solver)
+            let dense = overflowCapacity(rows: solver.maxRows, bound: bound)
             return sparse + ((dense * (dense + 6) + 3) & ~3)
         }
 
         private static let localFactorWidth = 80
         private static let overflowFactorLanes = 128
-
-        private static func overflowFactorWidth(_ solver: SteelMetalSolver) -> Int {
-            solver.maxRows > localFactorWidth ? min(solver.maxRows, 192) : 0
-        }
 
         func encodePullback(
             solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, velocity: MTLBuffer,
@@ -189,7 +204,7 @@ final class SteelConstraintSolutionTape {
                 pipeline = try solver.constraintResidualPullback()
                 encoder.setBuffer(diagnostics, offset: 0, index: 30)
             }
-            let stride = Self.adjointWordsPerWorld(solver)
+            let stride = adjointWordsPerWorld(solver)
             let words = seeds * worlds * stride
             guard words <= solver.device.maxBufferLength / 4 else {
                 throw SteelMetalRunError.scratchAllocationFailed(name: "constraint adjoint", bytes: words * 4)
@@ -206,11 +221,12 @@ final class SteelConstraintSolutionTape {
             ]
             for (i, buffer) in buffers.enumerated() { encoder.setBuffer(buffer, offset: 0, index: i + 1) }
             let geometry: UInt32 = response == nil ? 0 : jacobian == nil ? 1 : 3
-            let directCapacity = min(rows, Self.localFactorWidth)
-            var options = SIMD4(geometry, UInt32(directCapacity), UInt32(Self.overflowFactorWidth(solver)), 0)
+            let overflow = Self.overflowCapacity(rows: rows, bound: rowBound)
+            var options = SIMD4(geometry, UInt32(directCapacity), UInt32(overflow), 0)
             encoder.setBytes(&options, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 28)
             encoder.setBuffer(incomingSpeed ?? endSpeed, offset: 0, index: 29)
-            encoder.setThreadgroupMemoryLength(4 * directCapacity * (directCapacity + 6), index: 0)
+            let localBytes = 4 * directCapacity * (directCapacity + 6)
+            encoder.setThreadgroupMemoryLength((localBytes + 15) & ~15, index: 0)
             let lanes = options.z == 0 ? 32 : Self.overflowFactorLanes
             solver.dispatch(encoder, pipeline, threads: lanes * worlds * seeds, threadgroup: lanes)
         }
@@ -250,6 +266,14 @@ final class SteelConstraintSolutionTape {
     }
 
     private(set) var passes: [Pass] = []
+
+    func adjointWordsPerWorld(_ solver: SteelMetalSolver) -> Int {
+        passes.map { $0.adjointWordsPerWorld(solver) }.max() ?? 0
+    }
+
+    func finishRecording() {
+        for pass in passes { pass.finishRecording() }
+    }
 
     func captureActuation(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, rows: RowSystem,
                           params: SteelMetalSolver.Params) throws {
@@ -380,7 +404,7 @@ extension SteelConstraintSolutionTape {
         let positional = try buffer(n), work = try buffer(n), slip = try buffer(n)
         let impulse = try buffer(capacity, zero: true), rhs = try buffer(capacity)
         let targets = try buffer(4 * capacity, zero: true), status = try buffer(w, zero: true, reusable: false)
-        let constraintWorkspace = try buffer(w * Pass.adjointWordsPerWorld(solver))
+        let constraintWorkspace = try buffer(w * adjointWordsPerWorld(solver))
         func bind(_ values: [MTLBuffer], at first: Int) {
             for (i, b) in values.enumerated() { encoder.setBuffer(b, offset: 0, index: first + i) }
         }
