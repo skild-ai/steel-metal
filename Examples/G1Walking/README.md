@@ -1,0 +1,15 @@
+# G1 motion tracking with the Steel endpoint adjoint
+
+On an Apple silicon Mac with Xcode Command Line Tools and uv, run the training example from the checkout.
+
+```sh
+./Examples/G1Walking/train --output "$HOME/Documents/SteelPolicyData/G1Walking/my-run"
+```
+
+The default seed-0 recipe uses 5,000 updates, 64 collection worlds and 24 actor worlds. Each actor rollout spans 16 controls at 50 Hz. Steel advances two 10 ms Euler substeps per control with four serial PGS sweeps per substep, Nesterov acceleration and contact warm starting. The actor, critic and replay buffer start fresh.
+
+The actor receives the discounted tracking reward, soft survival and a terminal critic value. The trainer records the actual policy actions and Steel states. It evaluates local loss derivatives in a batch, then walks backward through all controls. Each control carries state, observation-history and persistent-contact gradients into the preceding control. The resulting action gradients feed a single batched MLX policy update.
+
+The launcher builds this checkout’s Steel library and verifies the training walk against the upstream checksum. Training code and motion data are cached in `~/Library/Caches/steel-metal/g1-walk`. Set `STEEL_WALK_CACHE` to use a different directory. Logs and actor checkpoints go in the requested new output directory.
+
+The tracking task and learning code come from M1Mimic-MLX, derived from XMimic. The included patch exposes the Steel simulator and actor-update hooks. The motion is Ubisoft La Forge’s LAFAN1 retargeted to G1. [Pinned M1Mimic-MLX](https://github.com/VittorioPastore/m1mic-mlx/tree/55e15ed1b5a2619d67670679e090cdec9fa3f86d) · [License](LICENSE.m1mic) · [Retargeted motion dataset](https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset)
