@@ -15,17 +15,17 @@ inline void steel_evaluate_flow_stage(constant Params& P,
                                       const device float* mass,
                                       const device float4* principal,
                                       const device float4* com,
-                                      device float* qStage,
-                                      const device float* vStage,
-                                      device float* acceleration,
+                                      device FlowScalar* qStage,
+                                      const device FlowScalar* vStage,
+                                      device FlowScalar* acceleration,
                                       uint art,
                                       int slot,
                                       bool transporting,
-                                      const thread float* raw,
-                                      const thread float* stageT,
-                                      thread float* kq,
-                                      thread float* kv,
-                                      thread float* kt,
+                                      const thread FlowScalar* raw,
+                                      const thread FlowScalar* stageT,
+                                      thread FlowScalar* kq,
+                                      thread FlowScalar* kv,
+                                      thread FlowScalar* kt,
                                       thread FlowABAScratch& abaScratch,
                                       thread FlowTransportScratch& transportScratch) {
     int js = T_AJS(art), je = T_AJS(art + 1), ds = T_ADS(art), n = T_ADC(art);
@@ -43,17 +43,17 @@ inline void steel_evaluate_flow_stage(constant Params& P,
             continue;
         }
         int qc = c + (type == JOINT_FREE ? 3 : 0), vd = d + (type == JOINT_FREE ? 3 : 0);
-        float4 rotation = float4(raw[qc - cs], raw[qc - cs + 1], raw[qc - cs + 2], raw[qc - cs + 3]);
-        float3 w = float3(vStage[vd], vStage[vd + 1], vStage[vd + 2]);
-        float4 derivative = 0.5f * qmul(float4(w, 0), rotation);
-        float4 normalized = normalize(rotation);
+        FlowVector4 rotation = FlowVector4(raw[qc - cs], raw[qc - cs + 1], raw[qc - cs + 2], raw[qc - cs + 3]);
+        FlowVector w = FlowVector(vStage[vd], vStage[vd + 1], vStage[vd + 2]);
+        FlowVector4 derivative = 0.5f * qmul(FlowVector4(w, 0), rotation);
+        FlowVector4 normalized = normalize(rotation);
         for (int k = 0; k < 4; k++) {
             kq[slot * STEEL_FLOW_COORDS + qc - cs + k] = derivative[k];
             qStage[qc + k] = normalized[k];
         }
         if (type == JOINT_FREE) {
-            float3 arm = xpoint(xinv(xc[j]), com[T_JC(j)].xyz);
-            float3 v = float3(vStage[d], vStage[d + 1], vStage[d + 2]) - cross(w, qrot(normalized, arm));
+            FlowVector arm = xpoint(xinv(xc[j]), com[T_JC(j)].xyz);
+            FlowVector v = FlowVector(vStage[d], vStage[d + 1], vStage[d + 2]) - cross(w, qrot(normalized, arm));
             for (int k = 0; k < 3; k++)
                 kq[slot * STEEL_FLOW_COORDS + c - cs + k] = v[k];
         }
@@ -70,9 +70,9 @@ inline void steel_evaluate_flow_stage(constant Params& P,
             if (type != JOINT_BALL && type != JOINT_FREE)
                 continue;
             int d = T_JQD(j) - ds + (type == JOINT_FREE ? 3 : 0);
-            float3 u = float3(vStage[ds + d], vStage[ds + d + 1], vStage[ds + d + 2]);
-            float3 v = float3(stageT[d], stageT[d + 1], stageT[d + 2]);
-            float3 bracket = 0.5f * cross(u, v);
+            FlowVector u = FlowVector(vStage[ds + d], vStage[ds + d + 1], vStage[ds + d + 2]);
+            FlowVector v = FlowVector(stageT[d], stageT[d + 1], stageT[d + 2]);
+            FlowVector bracket = 0.5f * cross(u, v);
             for (int k = 0; k < 3; k++)
                 kt[slot * MAX_DOFS + d + k] += bracket[k];
         }
@@ -88,24 +88,24 @@ kernel void steel_adaptive_flow(constant Params& P [[buffer(0)]],
                                 const device float* mass [[buffer(6)]],
                                 const device float4* principal [[buffer(7)]],
                                 const device float4* com [[buffer(8)]],
-                                const device float* incomingVelocity [[buffer(9)]],
-                                device float* q [[buffer(10)]],
-                                const device float* qd [[buffer(11)]],
-                                device float* acceleration [[buffer(12)]],
-                                device float* qStage [[buffer(13)]],
-                                device float* vStage [[buffer(14)]],
+                                const device FlowScalar* incomingVelocity [[buffer(9)]],
+                                device FlowScalar* q [[buffer(10)]],
+                                const device FlowScalar* qd [[buffer(11)]],
+                                device FlowScalar* acceleration [[buffer(12)]],
+                                device FlowScalar* qStage [[buffer(13)]],
+                                device FlowScalar* vStage [[buffer(14)]],
                                 device uint* failed [[buffer(15)]],
-                                device float* suggested [[buffer(16)]],
+                                device FlowScalar* suggested [[buffer(16)]],
                                 constant float& tolerance [[buffer(17)]],
-                                const device float* initialQ [[buffer(18)]],
-                                device float* positionVelocity [[buffer(19)]],
+                                const device FlowScalar* initialQ [[buffer(18)]],
+                                device FlowScalar* positionVelocity [[buffer(19)]],
                                 const device uint* active [[buffer(20)]],
-                                const device float* forceVelocity [[buffer(21)]],
+                                const device FlowScalar* forceVelocity [[buffer(21)]],
                                 const device int* rowCount [[buffer(22)]],
                                 const device int* rowMeta [[buffer(23)]],
-                                const device float4* worldCom [[buffer(24)]],
-                                const device float* jointS [[buffer(25)]],
-                                device float4* centroidalTargets [[buffer(26)]],
+                                const device FlowVector4* worldCom [[buffer(24)]],
+                                const device FlowScalar* jointS [[buffer(25)]],
+                                device FlowVector4* centroidalTargets [[buffer(26)]],
                                 const device int* rowType [[buffer(28)]],
                                 uint index [[thread_position_in_grid]]) {
     uint art = active[2 * index];
@@ -124,38 +124,39 @@ kernel void steel_adaptive_flow(constant Params& P [[buffer(0)]],
     // q follows u, and u == v reduces to the ordinary kinetic flow.
     bool transporting = false;
     if (!predicting)
-        for (int d = 0; d < n; d++)
-            transporting = transporting || positionVelocity[ds + d] != qd[ds + d];
+        for (int d = 0; d < n; d++) {
+            transporting = transporting || positionVelocity[ds+d] != qd[ds+d];
+        }
     if (!predicting && T_JT(js) == JOINT_FREE) {
         // Targets belong to the force/contact clock before kinetic drift.
         // No convective bias belongs here: the kick excluded it already.
-        float3 origin = worldCom[T_JC(js)].xyz;
-        float4 subtree[STEEL_ABA_MAX_JOINTS];
+        FlowVector origin = worldCom[T_JC(js)].xyz;
+        FlowVector4 subtree[STEEL_ABA_MAX_JOINTS];
         for (int j = js; j < je; j++) {
             int b = T_JC(j);
-            subtree[j - js] = float4(mass[b] * (worldCom[b].xyz - origin), mass[b]);
+            subtree[j - js] = FlowVector4(mass[b] * (worldCom[b].xyz - origin), mass[b]);
         }
         for (int j = je - 1; j > js; j--)
             subtree[T_JA(j) - js] += subtree[j - js];
-        const float4 centerMass = subtree[0];
-        float3 initial = 0, force = 0, position = 0, terminal = 0;
+        const FlowVector4 centerMass = subtree[0];
+        FlowVector initial = 0, force = 0, position = 0, terminal = 0;
         bool unconstrained = true;
         for (int j = js; j < je; j++)
             for (int d = T_JQD(j); d < T_JQD(j + 1); d++) {
-                const device float* s = jointS + 6 * d;
-                float3 jac =
-                    subtree[j - js].w * float3(s[0], s[1], s[2]) + cross(float3(s[3], s[4], s[5]), subtree[j - js].xyz);
+                const device FlowScalar* s = jointS + 6 * d;
+                FlowVector jac =
+                    subtree[j - js].w * FlowVector(s[0], s[1], s[2]) + cross(FlowVector(s[3], s[4], s[5]), subtree[j - js].xyz);
                 initial += jac * incomingVelocity[d];
                 force += jac * forceVelocity[d];
                 position += jac * positionVelocity[d];
                 terminal += jac * qd[d];
                 unconstrained = unconstrained && positionVelocity[d] == forceVelocity[d] && qd[d] == forceVelocity[d];
             }
-        float3 displacement =
+        FlowVector displacement =
             unconstrained ? (P.dt * initial + steel_drag_time(P.linearDamping, P.dt) * (force - initial)) / centerMass.w
                           : P.dt * position / centerMass.w;
-        centroidalTargets[2 * art] = float4(origin + centerMass.xyz / centerMass.w + displacement, centerMass.w);
-        centroidalTargets[2 * art + 1] = float4(terminal, 0);
+        centroidalTargets[2 * art] = FlowVector4(origin + centerMass.xyz / centerMass.w + displacement, centerMass.w);
+        centroidalTargets[2 * art + 1] = FlowVector4(terminal, 0);
     }
     if (predicting) {
         for (int d = 0; d < n; d++)
@@ -180,17 +181,17 @@ kernel void steel_adaptive_flow(constant Params& P [[buffer(0)]],
             acceleration[ds + d] = NAN;
         return;
     }
-    float travel = 0, radialTravel = 0;
+    FlowScalar travel = 0, radialTravel = 0;
     for (int j = js; j < je; j++) {
         int type = T_JT(j), start = T_JQD(j);
         if (type == JOINT_PRISMATIC) {
             int body = T_JC(j), parent = T_JP(j);
             if (parent < 0)
                 continue; // Uniform root translation has no kinetic bias.
-            float radius = mass[body] > 0
+            FlowScalar radius = mass[body] > 0
                                ? sqrt(max(max(principal[body].x, principal[body].y), principal[body].z) / mass[body])
                                : 0;
-            float3 arm =
+            FlowVector arm =
                 xp[j].p.xyz - com[parent].xyz
                 + qrot(xp[j].q, axes[j].xyz * initialQ[T_JQS(j)] + qrot(qconj(xc[j].q), com[body].xyz - xc[j].p.xyz));
             radialTravel +=
@@ -216,9 +217,9 @@ kernel void steel_adaptive_flow(constant Params& P [[buffer(0)]],
     }
     FlowABAScratch abaScratch;
     FlowTransportScratch transportScratch;
-    float currentQ[STEEL_FLOW_COORDS], currentV[MAX_DOFS], raw[STEEL_FLOW_COORDS];
-    float kq[3 * STEEL_FLOW_COORDS], kv[3 * MAX_DOFS];
-    float currentT[MAX_DOFS], stageT[MAX_DOFS], kt[3 * MAX_DOFS];
+    FlowScalar currentQ[STEEL_FLOW_COORDS], currentV[MAX_DOFS], raw[STEEL_FLOW_COORDS];
+    FlowScalar kq[3 * STEEL_FLOW_COORDS], kv[3 * MAX_DOFS];
+    FlowScalar currentT[MAX_DOFS], stageT[MAX_DOFS], kt[3 * MAX_DOFS];
     for (int c = 0; c < nc; c++) {
         currentQ[c] = initialQ[cs + c];
         raw[c] = currentQ[c];
@@ -232,7 +233,7 @@ kernel void steel_adaptive_flow(constant Params& P [[buffer(0)]],
     steel_evaluate_flow_stage(P, topo, dofParams, xp, xc, axes, mass, principal, com, qStage, vStage, acceleration, art,
                               0, transporting, raw, stageT, kq, kv, kt, abaScratch, transportScratch);
     if (predicting) {
-        float defect = 0;
+        FlowScalar defect = 0;
         for (int d = 0; d < n; d++)
             defect = max(defect, 0.5f * P.dt * P.dt * abs(kv[d]));
         bool local = P.dt * (travel + radialTravel) <= sqrt(tolerance) && defect <= 0.1f * tolerance;
@@ -240,7 +241,7 @@ kernel void steel_adaptive_flow(constant Params& P [[buffer(0)]],
             // The displacement integral weights acceleration by (h-t).
             // Sampling at h/3 preserves its constant and linear terms without
             // integrating another complete trajectory inside the contact solve.
-            float sample = P.dt / 3;
+            FlowScalar sample = P.dt / 3;
             for (int c = 0; c < nc; c++)
                 raw[c] = currentQ[c] + sample * kq[c];
             for (int d = 0; d < n; d++)
@@ -257,11 +258,11 @@ kernel void steel_adaptive_flow(constant Params& P [[buffer(0)]],
                 if (type != JOINT_BALL && type != JOINT_FREE)
                     continue;
                 int d = T_JQD(j) - ds + (type == JOINT_FREE ? 3 : 0);
-                float3 u = float3(currentV[d], currentV[d + 1], currentV[d + 2]);
-                float3 a = float3(kv[d], kv[d + 1], kv[d + 2]);
+                FlowVector u = FlowVector(currentV[d], currentV[d + 1], currentV[d + 2]);
+                FlowVector a = FlowVector(kv[d], kv[d + 1], kv[d + 2]);
                 // Mean space-angular velocity is a rotation logarithm. Its first
                 // Magnus commutator is -h^2 (u x a)/12.
-                float3 bracket = -(P.dt * P.dt / 12) * cross(u, a);
+                FlowVector bracket = -(P.dt * P.dt / 12) * cross(u, a);
                 for (int k = 0; k < 3; k++)
                     vStage[ds + d + k] += bracket[k];
             }
@@ -270,7 +271,7 @@ kernel void steel_adaptive_flow(constant Params& P [[buffer(0)]],
     uint evaluationCost = 1;
     uint work = evaluationCost;
     bool reusePredictor = false;
-    float remaining = P.dt, h = min(P.dt, suggested[art] > 0 ? suggested[art] : P.dt);
+    FlowScalar remaining = P.dt, h = min(P.dt, suggested[art] > 0 ? suggested[art] : P.dt);
     // A cheap embedded Euler/Heun estimate pays only one additional evaluation
     // on rejection; the initial derivative is still the first adaptive stage.
     if (suggested[art] <= 0 || suggested[art] >= P.dt * 0.9f) {
@@ -285,23 +286,23 @@ kernel void steel_adaptive_flow(constant Params& P [[buffer(0)]],
                                   art, 1, transporting, raw, stageT, kq, kv, kt, abaScratch, transportScratch);
         work += evaluationCost;
         reusePredictor = true;
-        float budget = tolerance * min(1.0f, P.dt / 0.003f), error = 0;
+        FlowScalar budget = tolerance * min(1.0f, P.dt / 0.003f), error = 0;
         for (int c = 0; c < nc; c++) {
-            float value = currentQ[c] + 0.5f * P.dt * (kq[c] + kq[STEEL_FLOW_COORDS + c]);
+            FlowScalar value = currentQ[c] + 0.5f * P.dt * (kq[c] + kq[STEEL_FLOW_COORDS + c]);
             error = max(error, abs(0.5f * P.dt * (kq[STEEL_FLOW_COORDS + c] - kq[c])) / budget);
             if (!isfinite(value))
                 error = INFINITY;
             raw[c] = value;
         }
         for (int d = 0; d < n; d++) {
-            float value = currentV[d] + 0.5f * P.dt * (kv[d] + kv[MAX_DOFS + d]);
+            FlowScalar value = currentV[d] + 0.5f * P.dt * (kv[d] + kv[MAX_DOFS + d]);
             error = max(error, abs(0.5f * P.dt * (kv[MAX_DOFS + d] - kv[d]))
                                    / (budget * (1 + max(abs(currentV[d]), abs(value)))));
             if (!isfinite(value))
                 error = INFINITY;
             vStage[ds + d] = value;
             if (transporting) {
-                float transported = currentT[d] + 0.5f * P.dt * (kt[d] + kt[MAX_DOFS + d]);
+                FlowScalar transported = currentT[d] + 0.5f * P.dt * (kt[d] + kt[MAX_DOFS + d]);
                 error = max(error, abs(0.5f * P.dt * (kt[MAX_DOFS + d] - kt[d]))
                                        / (budget * (1 + max(abs(currentT[d]), abs(transported)))));
                 if (!isfinite(transported))
@@ -322,22 +323,22 @@ kernel void steel_adaptive_flow(constant Params& P [[buffer(0)]],
         }
     }
     while (remaining > P.dt * 1e-7f && work + 3 * evaluationCost <= 2048) {
-        const float proposed = h;
+        const FlowScalar proposed = h;
         h = min(h, remaining);
         for (int stage = (reusePredictor && h == P.dt ? 2 : 1); stage < 3; stage++) {
             for (int c = 0; c < nc; c++) {
-                float sum = 0;
+                FlowScalar sum = 0;
                 for (int k = 0; k < stage; k++)
                     sum += flowA[stage][k] * kq[k * STEEL_FLOW_COORDS + c];
                 raw[c] = currentQ[c] + h * sum;
             }
             for (int d = 0; d < n; d++) {
-                float sum = 0;
+                FlowScalar sum = 0;
                 for (int k = 0; k < stage; k++)
                     sum += flowA[stage][k] * kv[k * MAX_DOFS + d];
                 vStage[ds + d] = currentV[d] + h * sum;
                 if (transporting) {
-                    float transported = 0;
+                    FlowScalar transported = 0;
                     for (int k = 0; k < stage; k++)
                         transported += flowA[stage][k] * kt[k * MAX_DOFS + d];
                     stageT[d] = currentT[d] + h * transported;
@@ -350,26 +351,26 @@ kernel void steel_adaptive_flow(constant Params& P [[buffer(0)]],
         }
         reusePredictor = false;
         for (int c = 0; c < nc; c++) {
-            float sum = 0;
+            FlowScalar sum = 0;
             for (int k = 0; k < 3; k++)
                 sum += flowB[k] * kq[k * STEEL_FLOW_COORDS + c];
             raw[c] = currentQ[c] + h * sum;
         }
         for (int d = 0; d < n; d++) {
-            float sum = 0;
+            FlowScalar sum = 0;
             for (int k = 0; k < 3; k++)
                 sum += flowB[k] * kv[k * MAX_DOFS + d];
             vStage[ds + d] = currentV[d] + h * sum;
             if (transporting) {
-                float transported = 0;
+                FlowScalar transported = 0;
                 for (int k = 0; k < 3; k++)
                     transported += flowB[k] * kt[k * MAX_DOFS + d];
                 stageT[d] = currentT[d] + h * transported;
             }
         }
-        float error = 0;
+        FlowScalar error = 0;
         for (int c = 0; c < nc; c++) {
-            float sum = 0;
+            FlowScalar sum = 0;
             for (int k = 1; k < 3; k++)
                 sum += flowE[k] * (kq[k * STEEL_FLOW_COORDS + c] - kq[c]);
             error = max(error, abs(h * sum) / (0.1f * tolerance));
@@ -377,14 +378,14 @@ kernel void steel_adaptive_flow(constant Params& P [[buffer(0)]],
                 error = INFINITY;
         }
         for (int d = 0; d < n; d++) {
-            float sum = 0;
+            FlowScalar sum = 0;
             for (int k = 1; k < 3; k++)
                 sum += flowE[k] * (kv[k * MAX_DOFS + d] - kv[d]);
             error = max(error, abs(h * sum) / (tolerance * (1 + max(abs(currentV[d]), abs(vStage[ds + d])))));
             if (!isfinite(vStage[ds + d]))
                 error = INFINITY;
             if (transporting) {
-                float transported = 0;
+                FlowScalar transported = 0;
                 for (int k = 1; k < 3; k++)
                     transported += flowE[k] * (kt[k * MAX_DOFS + d] - kt[d]);
                 error = max(error, abs(h * transported) / (tolerance * (1 + max(abs(currentT[d]), abs(stageT[d])))));
@@ -392,7 +393,7 @@ kernel void steel_adaptive_flow(constant Params& P [[buffer(0)]],
                     error = INFINITY;
             }
         }
-        float factor = error > 0 ? clamp(0.9f * pow(error, -1.0f / 3), 0.2f, 2.0f) : 2;
+        FlowScalar factor = error > 0 ? clamp(0.9f * pow(error, -1.0f / 3), 0.2f, 2.0f) : 2;
         if (error <= 1) {
             for (int c = 0; c < nc; c++) {
                 currentQ[c] = raw[c];
@@ -435,7 +436,7 @@ kernel void steel_adaptive_flow(constant Params& P [[buffer(0)]],
         if (t != JOINT_BALL && t != JOINT_FREE)
             continue;
         int c = T_JQS(j) + (t == JOINT_FREE ? 3 : 0);
-        float4 r = normalize(float4(q[c], q[c + 1], q[c + 2], q[c + 3]));
+        FlowVector4 r = normalize(FlowVector4(q[c], q[c + 1], q[c + 2], q[c + 3]));
         for (int k = 0; k < 4; k++)
             q[c + k] = r[k];
     }
@@ -448,18 +449,18 @@ kernel void steel_adaptive_flow(constant Params& P [[buffer(0)]],
             continue;
         }
         int qc = c + (t == JOINT_FREE ? 3 : 0), vd = d + (t == JOINT_FREE ? 3 : 0);
-        float4 before = float4(initialQ[qc], initialQ[qc + 1], initialQ[qc + 2], initialQ[qc + 3]);
-        float4 after = float4(q[qc], q[qc + 1], q[qc + 2], q[qc + 3]);
-        float4 delta = normalize(qmul(after, qconj(before)));
+        FlowVector4 before = FlowVector4(initialQ[qc], initialQ[qc + 1], initialQ[qc + 2], initialQ[qc + 3]);
+        FlowVector4 after = FlowVector4(q[qc], q[qc + 1], q[qc + 2], q[qc + 3]);
+        FlowVector4 delta = normalize(qmul(after, qconj(before)));
         if (delta.w < 0)
             delta = -delta;
-        float sine = length(delta.xyz);
-        float3 omega = delta.xyz * (sine > 1e-8f ? 2 * atan2(sine, delta.w) / (sine * P.dt) : 2 / P.dt);
+        FlowScalar sine = length(delta.xyz);
+        FlowVector omega = delta.xyz * (sine > 1e-8f ? 2 * atan2(sine, delta.w) / (sine * P.dt) : 2 / P.dt);
         for (int k = 0; k < 3; k++)
             positionVelocity[vd + k] = omega[k];
         if (t == JOINT_FREE) {
-            float3 arm = xpoint(xinv(xc[j]), com[T_JC(j)].xyz);
-            float3 displacement = float3(q[c] - initialQ[c], q[c + 1] - initialQ[c + 1], q[c + 2] - initialQ[c + 2])
+            FlowVector arm = xpoint(xinv(xc[j]), com[T_JC(j)].xyz);
+            FlowVector displacement = FlowVector(q[c] - initialQ[c], q[c + 1] - initialQ[c + 1], q[c + 2] - initialQ[c + 2])
                                   + qrot(after, arm) - qrot(before, arm);
             for (int k = 0; k < 3; k++)
                 positionVelocity[d + k] = displacement[k] / P.dt;

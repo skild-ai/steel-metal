@@ -34,6 +34,11 @@ class BackwardBuffer(IntEnum):
     CONTACT_GEOMETRY = 12
     ANCHOR_BIRTH = 13
     ANCHOR_RESPONSE = 14
+    RIGID_DRIFT = 15
+    CONSTRAINT_RESPONSE = 16
+    IMPULSE_HISTORY_TRANSPORT = 17
+    IMPULSE_HISTORY_INPUTS = 18
+    EXECUTED_RESPONSE = 19
 
 FRICTION_LAW = {"preset": 0, "material": 1, "fixed_normal": 2, "bisection": 3,
                 "bisection_desaxce": 4, "bisection_de_saxce": 4, "coulomb_newton": 5}
@@ -370,6 +375,9 @@ def _load() -> ctypes.CDLL:
         fn = getattr(lib, name)
         fn.argtypes = argtypes
         fn.restype = restype
+    if hasattr(lib, "steel_backward_cursor_destroy"):
+        lib.steel_backward_cursor_destroy.argtypes = [vp]
+        lib.steel_backward_cursor_destroy.restype = None
     if hasattr(lib, "steel_backward_release_buffer"):
         lib.steel_backward_release_buffer.argtypes = [vp]
         lib.steel_backward_release_buffer.restype = None
@@ -402,6 +410,8 @@ def _load() -> ctypes.CDLL:
             ctypes.c_int32,
             P(vp),
         ],
+        "steel_backward_impulse_history_slots": [vp, P(ctypes.c_uint32)],
+        "steel_backward_copy_impulse_history": [vp, ctypes.c_uint32, vp, ctypes.c_uint64],
         "steel_backward_anchor_points": [vp, ctypes.POINTER(ctypes.c_uint32)],
         "steel_backward_anchor_lineage": [
             vp,
@@ -439,6 +449,18 @@ def _load() -> ctypes.CDLL:
             ctypes.c_int32,
             P(ctypes.c_double),
         ],
+        "steel_backward_cursor_create": [P(vp), ctypes.c_uint32, P(vp)],
+        "steel_backward_cursor_apply_metal": [vp, ctypes.c_uint32, ctypes.c_uint32, vp, ctypes.c_uint64, ctypes.c_uint64, P(vp)],
+        "steel_backward_apply_endpoint_sequence_metal": [P(vp), ctypes.c_uint32, vp, ctypes.c_uint64, ctypes.c_uint64, P(vp)],
+        "steel_backward_apply_endpoint_sequence": [P(vp), ctypes.c_uint32, P(ctypes.c_float), ctypes.c_uint64,
+                                                   P(ctypes.c_float), P(ctypes.c_double)],
+        "steel_backward_apply_endpoint_sequence_with_residuals": [
+            P(vp), ctypes.c_uint32, P(ctypes.c_float), ctypes.c_uint64, P(ctypes.c_float),
+            P(ctypes.c_double), P(ctypes.c_float), ctypes.c_uint64,
+        ],
+        "steel_backward_has_executed_response": [vp, P(ctypes.c_uint32)],
+        "steel_backward_has_constraint_response": [vp, P(ctypes.c_uint32)],
+        "steel_backward_rigid_rotation_count": [vp, P(ctypes.c_uint32)],
         "steel_backward_get_contact_row_capacity": [vp, P(ctypes.c_uint32)],
         "steel_backward_recorded_buffer": [vp, ctypes.c_uint32, P(vp)],
         "steel_backward_get_contact_residuals": [vp, P(ctypes.c_float), ctypes.c_uint32],

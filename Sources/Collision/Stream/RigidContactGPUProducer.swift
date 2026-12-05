@@ -68,6 +68,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     private var scene: PhysicsScene
     private var policy: CollisionPairPolicy
     private var layout: ContactExportLayout
+    package let hasPortalHulls: Bool
     private var convex: ConvexGPUUpload
     private var hierarchy: RigidBroadphaseHierarchy?
 
@@ -279,6 +280,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         colliderFriction = try array(scene.colliders.map { SIMD4($0.friction, $0.dynamicFriction, $0.surfaceMargin, $0.contactGap == nil ? 0 : 1) }, "colliderFriction")
         colliderRestitution = try array(scene.colliders.map(\.restitution), "colliderRestitution")
         let pairGeometry = PairGeometryUpload(scene: scene, convex: convex)
+        hasPortalHulls = pairGeometry.hulls.contains { $0.y > 16 }
         pairRecords = try array(pairGeometry.shapes, "pair shape records")
         pairColliderHulls = try array(pairGeometry.colliderHulls, "pair collider hulls")
         pairHulls = try array(pairGeometry.hulls, "pair hulls")
@@ -1354,6 +1356,43 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
 }
 
 extension RigidContactGPUProducer {
+    /// Capture the selected material witnesses of large convex hulls. Requests are
+    /// (exported pair index, feature key) in solver row order, with -1 for an
+    /// inactive row. Only the recording pass reads the producer's live buffers.
+    package func recordPortalDifferentials(
+        _ requests: MTLBuffer, rows: Int, into encoder: MTLComputeCommandEncoder
+    ) throws -> MTLBuffer {
+        let bytes = rows * 26 * MemoryLayout<SIMD4<Float>>.stride
+        guard bytes <= device.maxBufferLength,
+            let records = device.makeBuffer(length: bytes, options: .storageModePrivate),
+            let indices = device.makeBuffer(length: 4 * contactPairCapacity, options: .storageModePrivate)
+        else { throw ProducerError.allocationFailed("convex contact differential") }
+        let (index, record) = try library.portalDifferentialPipelines()
+        var bound = UInt32(contactPairCapacity)
+        encoder.setComputePipelineState(index)
+        encoder.setBuffers([manifoldOfPair, pairScanStart, counters], offsets: [0, 0, 0], range: 0..<3)
+        encoder.setBytes(&bound, length: 4, index: 3)
+        encoder.setBuffer(indices, offset: 0, index: 4)
+        encoder.dispatchThreadgroups(
+            indirectBuffer: dispatchArgs, indirectBufferOffset: 0,
+            threadsPerThreadgroup: MTLSize(width: Self.pairThreadgroup, height: 1, depth: 1))
+        encoder.setComputePipelineState(record)
+        let tables = [
+            requests, indices, manifolds, header, posLin, posAng, velLin, velAng,
+            colliderOwner, shapeType, shapeBuffer, colliderLocalPosition, colliderLocalRotation,
+            colliderFriction, pairRecords, pairColliderHulls, pairHulls, pairHullBounds, pairVertices,
+        ]
+        for (i, table) in tables.enumerated() { encoder.setBuffer(table, offset: 0, index: i) }
+        var p = params
+        p.dt = timeStep
+        encoder.setBytes(&p, length: MemoryLayout<CollisionParamsGPU>.stride, index: 19)
+        encoder.setBuffers([records, worldOrigins, pairWorlds], offsets: [0, 0, 0], range: 20..<23)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: rows, height: 7, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        return records
+    }
+
     /// Pose-independent capacity for recording compact adjoint tapes. The
     /// narrow phase's inline manifold limit bounds all other primitive pairs.
     package func backwardWitnessCapacity(upTo limit: Int) -> Int? {

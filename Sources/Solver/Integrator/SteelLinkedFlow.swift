@@ -89,12 +89,7 @@ final class SteelLinkedFlow {
         let jointWidth = jointRanges.flatMap { $0 }.map {
             Int(model.jointQdStart[$0 + 1] - model.jointQdStart[$0])
         }.max()!
-        var source = ""
-        for name in ["Shared/SerialContactState", "Serial/Solver", "Serial/LinkedDynamics", "Serial/LinkedFlow"] {
-            source += try SteelShaderResources.source(name) + "\n"
-        }
         let options = MTLCompileOptions()
-        // Compile against the shader language supported by macOS 14 and iOS 17, including on newer SDKs.
         options.languageVersion = .version3_1
         options.preprocessorMacros = [
             "STEEL_LINKED_FLOW_LIBRARY": 1, "STEEL_LINKED_DOFS": width,
@@ -102,6 +97,8 @@ final class SteelLinkedFlow {
             "STEEL_ABA_MAX_JOINTS": jointCount, "STEEL_ABA_MAX_JOINT_DOF": jointWidth,
             "STEEL_FLOW_COORDS": coordinateCount,
         ].mapValues { NSNumber(value: $0) }
+        let names = ["Shared/SerialContactState", "Serial/Solver", "Serial/LinkedDynamics", "Serial/LinkedFlow"]
+        let source = try names.map { try SteelShaderResources.source($0) }.joined(separator: "\n")
         func makePipeline(_ library: MTLLibrary, predicting: Bool) throws -> MTLComputePipelineState {
             let constants = MTLFunctionConstantValues()
             var predicting = predicting

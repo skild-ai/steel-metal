@@ -26,21 +26,28 @@ kernel void contact_realized_drives(constant Config& c [[buffer(0)]],
     uint w = i / N, d = i % N, size = c.worlds * N;
     int motor = -1;
     float jointVelocitySlope = 0, stopMode = 0;
-    if (coord[i] <= INT_MIN + 2) {
-        active[i] = float4(0, 0, 1, -1);
-    } else if (coord[i] <= -2) {
-        float4 material = com[settings.totalBodies + w * c.bodies + (-2 - coord[i]) / 6];
-        float angular = material.x >= 0 ? material.x : settings.rootAngularDamping;
+    bool ball = coord[i] <= INT_MIN + 2;
+    if (!ball && coord[i] <= -2) {
+        float4 material = c.hasBodyDamping ? com[settings.totalBodies + w * c.bodies + (-2 - coord[i]) / 6] : float4(-1, 0, 0, 0);
+        float angular = material.x >= 0 ? material.x : (settings.newtonIntegrator ? settings.rootAngularDamping : 0.f);
         active[i] = float4(0, 0, max(1 - c.dt * ((-2 - coord[i]) % 6 < 3 ? material.y : angular), 0.f), -1);
     } else {
         for (int j = 0; j < counts[w]; ++j) {
             uint r = w * c.maxRows + j;
             int kind = types[r];
-            if ((kind != 3 && kind != 4 && kind != 8) || joint_row(jac, meta, r, d, w * N, stride) == 0)
+            if ((kind != 3 && kind != 4 && kind != 8 && kind != 10) || joint_row(jac, meta, r, d, w * N, stride) == 0)
                 continue;
             if (kind == 8)
                 motor = int(r);
-            else if (lambda[r] > 1e-8f) {
+            else if (kind == 10) {
+                // An interior dry-friction impulse constrains the rate to zero.
+                // At the bound the impulse is locally constant. Preserve any
+                // position-limit slope already recorded on this coordinate.
+                float bound = c.dt * params[9 * size + i];
+                // Accumulating a saturated impulse can round one ULP inside the box.
+                if (abs(lambda[r]) < nextafter(bound, 0.f))
+                    stopMode = 1;
+            } else if (lambda[r] > 1e-8f) {
                 jointVelocitySlope = kind == 4 ? 0.f : -(phi[r] < 0 ? settings.beta : 1.f) / c.dt;
                 stopMode = 1;
             }
@@ -50,7 +57,8 @@ kernel void contact_realized_drives(constant Config& c [[buffer(0)]],
             float impulse = lambda[motor], cap = c.dt * params[3 * size + i];
             gain = abs(impulse) < cap ? float2(params[size + i], params[2 * size + i]) : float2(0);
         }
-        active[i] = float4(gain, jointVelocitySlope, stopMode);
+        active[i] = ball ? float4(0, 0, 1, stopMode > 0 ? 1 : -1)
+                         : float4(gain, jointVelocitySlope, stopMode);
     }
     acceleration[i] = (vout[i] - vin[i]) / c.dt;
 }
@@ -107,7 +115,7 @@ kernel void contact_wrenches(constant Config& c [[buffer(0)]],
 }
 
 struct WitnessMotion {
-    float3 theta;
+    float3 theta, displacement;
     MotionDual angular, linear;
 };
 
@@ -131,12 +139,14 @@ inline void contact_motion(constant Config& c,
         MotionDual wp = t.parent < 0 ? zero : links[t.parent].angular,
                    vp = t.parent < 0 ? zero : links[t.parent].linear;
         MotionDual ja = zero, slide = zero;
-        float3 shift = 0;
+        float3 shift = 0, displacement = t.parent < 0 ? float3(0) : links[t.parent].displacement;
         MotionDual axis = zero;
         if (t.type == 3) {
             for (int k = 0; k < 3; ++k) {
                 float3 lin = S[2 * (base + k)], ang = S[2 * (base + 3 + k) + 1];
                 vp.x += lin * vel[base + k];
+                if (int(col) == t.dof + k)
+                    displacement += lin;
                 ja.x += ang * vel[base + 3 + k];
                 if (int(col) == t.dof + 3 + k)
                     theta += ang;
@@ -154,16 +164,19 @@ inline void contact_motion(constant Config& c,
                 slide = vel[base] * axis;
         }
         MotionDual vc = vp;
+        MotionDual arm = moving_vector(frotate(poses[body].q, com[body].xyz - xc[start + j].p.xyz), theta);
         if (t.type != 3) {
-            MotionDual arm = moving_vector(frotate(poses[body].q, com[body].xyz - xc[start + j].p.xyz), theta);
             float3 r =
                 comWorld[body].xyz - (t.parent < 0 ? float3(0) : comWorld[w * c.bodies + tree[t.parent].child].xyz);
             MotionDual sep = {r, cross(tp, r - arm.x) + arm.d + shift};
             if (t.type == 0 && int(col) == t.dof)
                 sep.d += axis.x;
+            displacement += sep.d;
             vc = vp + mcross(wp, sep) + slide + mcross(ja, arm);
+        } else {
+            displacement += arm.d;
         }
-        links[j] = {theta, wp + ja, vc};
+        links[j] = {theta, displacement, wp + ja, vc};
     }
 }
 

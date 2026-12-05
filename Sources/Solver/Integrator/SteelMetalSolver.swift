@@ -5,6 +5,7 @@ import Foundation
 import Metal
 import simd
 import Scene
+import Collision
 
 /// A valid Steel model that exceeds a fixed Metal kernel resource limit.
 /// Such a model may require `SteelCPUSolver`; runtime/compilation
@@ -97,7 +98,7 @@ public final class SteelMetalSolver {
     public let contactStorage: SteelContactStorage
     var hasJointPositionLimits: Bool
     let hasCompiledVelocityPrescale: Bool
-    let hasCompiledPassiveMaterial, hasCompiledLimitedDrive: Bool
+    let hasBodyDamping, hasCompiledPassiveMaterial, hasCompiledLimitedDrive: Bool
     var usesBodyCorrectionLimits: Bool
     var usesPassiveMaterial: Bool
     var prescalesJointVelocities: Bool
@@ -112,6 +113,20 @@ public final class SteelMetalSolver {
     var bBodyParentForce, bParentWrenchBodies: MTLBuffer?
     let parentWrenches: MTLComputePipelineState?
     private var observationLibrary: (() throws -> MTLLibrary)?
+    private var makeConstraintPullbackLibrary: ((Bool) throws -> MTLLibrary)?
+    private var physicalReverse: MTLComputePipelineState?
+    private var physicalReverseLibrary: MTLLibrary?
+    private var residualPullback: MTLComputePipelineState?
+    private var captureTargetSlopes, linearizedVelocityRhs: MTLComputePipelineState?
+    weak var differentiableCollisionProducer: RigidContactGPUProducer?
+    private(set) var constraintPullbackLibrary: MTLLibrary?
+    private(set) var constraintTargetPullback: MTLComputePipelineState?
+    private(set) var constraintPullback: MTLComputePipelineState?
+    var contactDifferentialShapes: MTLBuffer?
+    let backwardWorkspace = SteelBackwardWorkspacePool()
+    private(set) var constraintSolutionTape: SteelConstraintSolutionTape?
+    var affineScratch: SteelAffineConstraintResponse.Scratch?
+
     private var tapeRowBytes = 0
     var hasObservedRows: Bool { !observables.isEmpty || observationLibrary == nil }
     public var options: SteelOptions {
@@ -239,6 +254,7 @@ public final class SteelMetalSolver {
     static let packedRowIndices = [2, 17, 27, 28, 29, 30]
     let copyDofs: MTLComputePipelineState
     var linkedFlow: SteelLinkedFlow?
+    var kickDifferential: SteelKickDifferential?
     let integrate: MTLComputePipelineState
     let warmSeed: MTLComputePipelineState
     let warmApplyGeneralized: MTLComputePipelineState
@@ -689,7 +705,7 @@ public final class SteelMetalSolver {
         let dynamicsBlockDofs = rowBlockDofs
         let dynamicsWorldDofs = serialWorldDofs
         let dynamicsCentroidal = hasCentroidalTranslation
-        let hasBodyDamping = options.integrator == .semiImplicitEuler || model.bodyMotionParameters.contains { $0.x >= 0 || $0.y > 0 }
+        hasBodyDamping = options.integrator == .semiImplicitEuler || model.bodyMotionParameters.contains { $0.x >= 0 || $0.y > 0 }
         usesBodyCorrectionLimits = model.bodyMotionParameters.contains { $0.z > 0 }
         let hasBodyDepenetration = options.integrator == .semiImplicitEuler || usesBodyCorrectionLimits
         let hasJointFrictionLoad = model.jointFrictionLoadCoefficient.contains { $0 > 0 }
@@ -755,6 +771,7 @@ public final class SteelMetalSolver {
         let compounds = hasExternalCompoundShapes && options.frictionModel == .newtonFixedNormal
             && options.frictionEnabled && options.frictionAnchorBeta > 0
         var compileObservations: (() throws -> MTLLibrary)?
+        var compileConstraintPullback: ((Bool) throws -> MTLLibrary)?
         let library = try Self.makeLibrary(
             device: dev, maxRows: capacity.maxRowsPerWorld,
             blockDofs: dynamicsBlockDofs, serialWorldDofs: dynamicsWorldDofs,
@@ -778,7 +795,8 @@ public final class SteelMetalSolver {
             hasVelocityLimits: hasVelocityLimits, hasLimitedDrive: hasCompiledLimitedDrive, observables: observables,
             coupledFrictionMode: options.frictionModel.coupledMode, factorRows: factorRows,
             worldLanes: worldLanes, deviceSolveLambdas: serialWorldDofs == 0 && cooperativeLambdaBytes == 0,
-            longestFactorRow: longestFactorRow, capture: { compileObservations = $0 })
+            longestFactorRow: longestFactorRow, capture: { compileObservations = $0 }, captureConstraintPullback: { compileConstraintPullback = $0 })
+        self.makeConstraintPullbackLibrary = compileConstraintPullback
         observationLibrary = observables.isEmpty ? compileObservations : nil
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try dev.makeLabeledPipeline(library.makeFunction(name: name)!)
@@ -1412,7 +1430,8 @@ public final class SteelMetalSolver {
         coupledFrictionMode: UInt32 = 0,
         factorRows: Bool = false,
         worldLanes: Int = 32, deviceSolveLambdas: Bool = false,
-        longestFactorRow: Int = Int.max, capture: ((@escaping () throws -> MTLLibrary) -> Void)? = nil
+        longestFactorRow: Int = Int.max, capture: ((@escaping () throws -> MTLLibrary) -> Void)? = nil,
+        captureConstraintPullback: ((@escaping (Bool) throws -> MTLLibrary) -> Void)? = nil
     ) throws -> MTLLibrary {
         // Compile the production entry point explicitly. Standalone research
         // kernels in the resource bundle have their own function constants
@@ -1469,7 +1488,6 @@ public final class SteelMetalSolver {
             + (hasCentroidalTranslation ? "1\n" : "0\n")
             + "#define STEEL_HAS_LINKED_FLOW " + (hasLinkedFlow ? "1\n" : "0\n")
             + "#define STEEL_HAS_CONTACT_TREE " + (hasContactTree ? "1\n" : "0\n")
-            + "#define STEEL_FACTOR_ROWS " + (factorRows ? "1\n" : "0\n")
             + "#define STEEL_WORLD_LANES \(worldLanes)\n"
             // Rows longer than the solve's straight-line batch need a tail (steel_row_dot).
             + "#define STEEL_ROW_TAIL " + (longestFactorRow > min(blockDofs, 16) ? "1\n" : "0\n")
@@ -1485,12 +1503,81 @@ public final class SteelMetalSolver {
         } else {
             options.fastMathEnabled = true
         }
-        func compile(_ observed: Bool) throws -> MTLLibrary {
-            try SteelShaderResources.library(
-                device: device, source: "#define STEEL_OBSERVE \(observed ? 1 : 0)\n" + source, options: options)
+        func compile(_ observed: Bool, withPullback: Bool = false, physicalRows: Bool = false) throws -> MTLLibrary {
+            let adjoint = withPullback
+                ? (try SteelShaderResources.source("Serial/ConstraintSolutionBackward")) + "\n"
+                    + (try SteelShaderResources.source("Serial/ConstraintMassBackward")) + "\n"
+                    + (try portalGeometryRecordMetalSource()) + "\n"
+                    + (try SteelShaderResources.source("Shared/KineticDifferential")) + "\n"
+                    + (try SteelShaderResources.source("Serial/FrictionAnchorBackward")) + "\n"
+                    + (try SteelShaderResources.source("Serial/ConstraintGeometryBackward"))
+                : ""
+            return try SteelShaderResources.library(
+                device: device,
+                source:
+                    "#define STEEL_FACTOR_ROWS \(factorRows && !physicalRows ? 1 : 0)\n#define STEEL_OBSERVE \(observed ? 1 : 0)\n#define STEEL_RECORD_PULLBACK \(withPullback ? 1 : 0)\n"
+                    + source + "\n" + adjoint, options: options)
         }
+        captureConstraintPullback?({ physical in try compile(true, withPullback: true, physicalRows: physical) })
         if observables.isEmpty { capture?({ try compile(true) }) }
         return try compile(!observables.isEmpty)
+    }
+
+    /// Record the final constraint solution of each pass during a synchronous step.
+    /// Recording the same solver recursively would overwrite its live row workspaces.
+    func recordConstraintSolution(
+        recordingEndpoint: Bool = false, _ advance: () throws -> Void
+    ) throws -> SteelConstraintSolutionTape {
+        guard propagation == nil else {
+            throw SteelConfigurationError.unsupported("constraint solution recording requires the immediate solver")
+        }
+        guard constraintSolutionTape == nil else {
+            throw SteelConfigurationError.unsupported("nested constraint solution recording")
+        }
+        try enableConstraintPullback()
+        if recordingEndpoint { try enableTapeObservations() }
+        let tape = SteelConstraintSolutionTape(recordingEndpoint: recordingEndpoint)
+        constraintSolutionTape = tape
+        defer { constraintSolutionTape = nil }
+        try advance()
+        return tape
+    }
+
+    /// The forward solver may use L v coordinates. The constraint pullback
+    /// uses the equivalent physical J and inverse-mass response when geometry moves.
+    func physicalConstraintPullback() throws -> MTLComputePipelineState {
+        if let physicalReverse { return physicalReverse }
+        guard let compile = makeConstraintPullbackLibrary else { throw SteelMetalRunError.commandBufferUnavailable }
+        let library = try compile(true)
+        let pipeline = try SteelShaderResources.backwardPipeline("steel_pull_constraint_solution", in: library)
+        physicalReverseLibrary = library
+        physicalReverse = pipeline
+        makeConstraintPullbackLibrary = nil
+        return pipeline
+    }
+
+    /// Endpoint tapes store physical row Jacobians. Specialize the report only on first request.
+    func constraintResidualPullback() throws -> MTLComputePipelineState {
+        if let residualPullback { return residualPullback }
+        guard let library = factorRows ? physicalReverseLibrary : constraintPullbackLibrary else {
+            throw SteelMetalRunError.commandBufferUnavailable
+        }
+        let pipeline = try SteelShaderResources.backwardPipeline(
+            "steel_pull_constraint_solution", in: library, reportingSolverResiduals: true)
+        residualPullback = pipeline
+        return pipeline
+    }
+
+    func enableConstraintPullback() throws {
+        if constraintPullbackLibrary == nil, let compile = makeConstraintPullbackLibrary {
+            let library = try compile(false)
+            constraintPullback = try SteelShaderResources.backwardPipeline("steel_pull_constraint_solution", in: library)
+            captureTargetSlopes = try SteelShaderResources.backwardPipeline("steel_capture_target_slopes", in: library)
+            linearizedVelocityRhs = try SteelShaderResources.backwardPipeline("steel_velocity_rhs", in: library)
+            constraintTargetPullback = try SteelShaderResources.backwardPipeline("steel_reverse_row_targets", in: library)
+            constraintPullbackLibrary = library
+            if !factorRows { makeConstraintPullbackLibrary = nil }
+        }
     }
 
     // Add witness storage only when a caller first requests a tape. Preserve
@@ -2763,6 +2850,10 @@ public final class SteelMetalSolver {
         p.refreshMass = runGroupFactor ? 2 : (refreshMass ? 1 : 0)
         pVel.refreshMass = p.refreshMass
         let compound = useExternalContacts && p.newtonFriction == 2 ? compoundPatches : nil
+        let constraintSolutionTape = self.constraintSolutionTape ?? recordingTape?.constraintSolution
+        let anchorInputs =
+            p.newtonFriction == 2 && constraintSolutionTape?.recordsEndpoint == true
+            ? try constraintSolutionTape?.recordAnchors(self, encoder: enc, pairs: activePairCount) : nil
         if compound != nil {
             p.compoundPatchCapacity = UInt32(capacity.maxContactPairsPerWorld)
             pVel.compoundPatchCapacity = p.compoundPatchCapacity
@@ -2929,7 +3020,12 @@ public final class SteelMetalSolver {
                            pairIdentity, leaves].enumerated() { enc.setBuffer(b, offset: 0, index: i + 1) }
             enc.setBytes(&stride, length: 4, index: 9)
             for (i, b) in [bBodyQ, bFrictionPatches, compound.history].enumerated() { enc.setBuffer(b, offset: 0, index: i + 10) }
-            dispatchPairs(compound.build)
+            if let anchorInputs, let constraintPullbackLibrary {
+                enc.setBuffer(anchorInputs, offset: 0, index: 13)
+                dispatchPairs(try SteelShaderResources.backwardPipeline("steel_compound_build", in: constraintPullbackLibrary))
+            } else {
+                dispatchPairs(compound.build)
+            }
         }
         try splitStage("Steel row assembly")
 
@@ -3029,7 +3125,7 @@ public final class SteelMetalSolver {
             for (index, buffer) in [
                 bStaged, pairBodyA, pairBodyB, bPairRowOffset, M("bodyJoint"),
                 M("jointArticulation"), M("jointQdStart"), M("jointAncestor"),
-                M("artDofStart"), M("artDofCount"), bArtOrigin, bJointS,
+                M("topo"), anchorInputs ?? M("topo"), bArtOrigin, bJointS,
                 bRowBlockMeta, bRowJ, bRowPhi, bRowMu, bRowRest,
                 bRowTargetVel, bRowType, bRowParent, pairWorld, pairIdentity,
                 pairContactSlot, bBodyQ, bRowBodies, frictionBodyRadius,
@@ -3039,7 +3135,11 @@ public final class SteelMetalSolver {
                 enc.setBuffer(buffer, offset: 0, index: index + 1)
             }
             enc.setBuffer(bModel["bodyMotionParams"], offset: 0, index: 30)
-            dispatchPairs(frictionPatchFillK)
+            if anchorInputs != nil, let constraintPullbackLibrary {
+                dispatchPairs(try SteelShaderResources.backwardPipeline("steel_friction_patch_fill", in: constraintPullbackLibrary))
+            } else {
+                dispatchPairs(frictionPatchFillK)
+            }
             if let compound {
                 for (i, b) in [bStaged, compound.indices, pairWorld, worldPairStart, pairIdentity, bFrictionPatches,
                                bRowBlockMeta, bRowType, bRowParent, bRowMu, bRowRest].enumerated() {
@@ -3124,6 +3224,25 @@ public final class SteelMetalSolver {
         enc.setBuffer(bRowRhsU, offset: 0, index: 20)
         enc.setBuffer(M("artRootIsFree"), offset: 0, index: 22)
         if let scratch = bModel["largeResponseScratch"] { enc.setBuffer(scratch, offset: 0, index: 23) }
+        let targetSlopes: MTLBuffer?
+        if let constraintSolutionTape {
+            guard let captureTargetSlopes else { throw SteelMetalRunError.commandBufferUnavailable }
+            let count = model.worldCount * maxRows
+            let stride = MemoryLayout<SIMD4<Float>>.stride * 2
+            // Affine constraint solutions are consumed on this queue before the next step. A
+            // retained native recording owns its slopes for later pullbacks.
+            let reusable = constraintSolutionTape === recordingTape?.constraintSolution ? affineScratch?.slopes : nil
+            guard count <= device.maxBufferLength / stride, count <= Int(UInt32.max) / 2,
+                let slopes = reusable ?? SteelConstraintSolutionTape.privateBuffer(self, bytes: count * stride)
+            else { throw SteelConfigurationError.unsupported("constraint target tape exceeds Metal buffer capacity") }
+            targetSlopes = slopes
+            enc.setBuffer(slopes, offset: 0, index: 24)
+            // Read the original row metadata before the response packs factor rows.
+            // Recording uses the ordinary response pipeline for the realized constraints.
+            dispatch(enc, captureTargetSlopes, threads: model.worldCount * maxRows)
+        } else {
+            targetSlopes = nil
+        }
         dispatch(enc, response, threads: model.worldCount * maxRows)
         if !model.closureBodyA.isEmpty {
             enc.setComputePipelineState(prepareClosures)
@@ -3171,10 +3290,27 @@ public final class SteelMetalSolver {
                 MTLSize(width: model.worldCount, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
         }
-        func encodeGS(_ pp: inout Params, rhs: MTLBuffer) {
+        var recordedRows: SteelConstraintSolutionTape.RowSystem?
+        func encodeGS(_ pp: inout Params, rhs: MTLBuffer) throws {
             if let propagation {
                 propagation.encodeSolve(self, enc, params: &pp, rhs: rhs)
                 return
+            }
+            let pass = try constraintSolutionTape?.append(solver: self, params: pp)
+            if let pass, let targetSlopes {
+                let system: SteelConstraintSolutionTape.RowSystem
+                if let recordedRows {
+                    system = recordedRows
+                } else {
+                    let motion = constraintSolutionTape?.recordsEndpoint == true
+                    system = try SteelConstraintSolutionTape.RowSystem(
+                        self, encoder: enc, targetSlopes: targetSlopes, params: pp, recordingEndpoint: motion)
+                    if motion {
+                        try constraintSolutionTape?.captureActuation(self, encoder: enc, rows: system, params: pp)
+                    }
+                    recordedRows = system
+                }
+                try pass.captureInputs(solver: self, system: system, encoder: enc)
             }
             enc.setBytes(&pp, length: MemoryLayout<Params>.stride, index: 0)
             // The pass's units, with the pass's own parameters.
@@ -3184,6 +3320,8 @@ public final class SteelMetalSolver {
                 enc.setBuffer(buffer, offset: 0, index: index + 1)
             }
             dispatch(enc, solvePlan, threads: model.worldCount)
+            try pass?.captureRHS(rhs, solver: self, encoder: enc)
+            enc.setBytes(&pp, length: MemoryLayout<Params>.stride, index: 0)
             if let packRows {
                 enc.setComputePipelineState(packRows)
                 for (index, buffer) in ([bRowCount, bRowBlockMeta, bRowY, bRowDiag, rhs, bRowMu, bRowRest, bRowSolveAux,
@@ -3228,6 +3366,7 @@ public final class SteelMetalSolver {
                 enc.setBuffer(bRowLambda, offset: 0, index: 3)
                 dispatch(enc, unpackImpulses, threads: model.worldCount * maxRows)
             }
+            try pass?.captureEnd(self, encoder: enc)
         }
         func dispatchSolve(_ gsSolve: MTLComputePipelineState) {
             enc.setComputePipelineState(gsSolve)
@@ -3298,20 +3437,40 @@ public final class SteelMetalSolver {
             enc.setBuffer(bRowJ, offset: 0, index: 12)
             enc.setBuffer(bRowRhs, offset: 0, index: 13)
         }
-        dispatch(enc, warmSeed, threads: model.worldCount * maxRows)
+        let warmTransfer =
+            constraintSolutionTape?.recordsEndpoint == true
+            ? try constraintSolutionTape?.recordWarmTransfer(self) : nil
+        if let warmTransfer, let constraintPullbackLibrary {
+            var enabled = UInt32(options.contactWarmStart ? 1 : 0)
+            enc.setBuffer(warmTransfer, offset: 0, index: 14)
+            enc.setBytes(&enabled, length: 4, index: 15)
+            dispatch(
+                enc, try SteelShaderResources.backwardPipeline("steel_warm_seed", in: constraintPullbackLibrary),
+                threads: model.worldCount * maxRows)
+        } else {
+            dispatch(enc, warmSeed, threads: model.worldCount * maxRows)
+        }
         if options.contactWarmStart, options.frictionModel != .steelMetal, let newtonWarmSeed, let bNewtonWarmNormals {
             bindPositionParameters()
             let buffers = [bStaged, pairWorld, pairIdentity, pairContactSlot, bPairRowOffset, bPairRowCount,
                            bRowBlockMeta, bRowType, bRowMu, bRowLambda, bFrictionPatches, bNewtonWarmNormals]
             for (i, b) in buffers.enumerated() { enc.setBuffer(b, offset: 0, index: i + 1) }
+            let seedPipeline: MTLComputePipelineState
+            if let warmTransfer, let constraintPullbackLibrary {
+                enc.setBuffer(warmTransfer, offset: 0, index: 14)
+                enc.setBuffer(anchorInputs ?? warmTransfer, offset: 0, index: 15)
+                seedPipeline = try SteelShaderResources.backwardPipeline("steel_newton_warm_seed", in: constraintPullbackLibrary)
+            } else {
+                seedPipeline = newtonWarmSeed
+            }
             var stage: UInt32 = compound == nil ? 0 : 1
             enc.setBytes(&stage, length: 4, index: 13)
-            dispatchPairs(newtonWarmSeed)
+            dispatchPairs(seedPipeline)
             if compound != nil {
                 // Every leaf normal must be seeded before another leaf can sum the region load.
                 stage = 2
                 enc.setBytes(&stage, length: 4, index: 13)
-                dispatchPairs(newtonWarmSeed)
+                dispatchPairs(seedPipeline)
             }
         }
         if linkedFlow != nil {
@@ -3333,9 +3492,9 @@ public final class SteelMetalSolver {
                 MTLSize(width: model.worldCount, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: max(warmThreads, 32), height: 1, depth: 1))
         }
-        if let linkedFlow {
+        if linkedFlow != nil {
             p.positionPhase = 1  // Generalized warm apply already realized the seed.
-            linkedFlow.acceptWarmStart(self, enc, p, rhs: bRowRhs)
+            linkedFlow?.acceptWarmStart(self, enc, p, rhs: bRowRhs)
         }
         if contactTrees != nil && p.contactRegularization == 0 && p.frictionEnabled != 0 && p.patchWrench != 0
             && p.iterations > 0
@@ -3343,7 +3502,7 @@ public final class SteelMetalSolver {
             encodeContactTrees(&p, rhs: bRowRhs)
         }
         try splitStage("Steel position solve")
-        encodeGS(&p, rhs: bRowRhs)
+        try encodeGS(&p, rhs: bRowRhs)
 
         if let linkedFlow {
             var refinement = p
@@ -3354,7 +3513,7 @@ public final class SteelMetalSolver {
                 linkedFlow.updateCurvatureTargets(self, enc, refinement, sign: -1)
                 linkedFlow.predict(self, enc, refinement, velocity: bVOut)
                 linkedFlow.updateCurvatureTargets(self, enc, refinement, sign: 1)
-                encodeGS(&refinement, rhs: bRowRhs)
+                try encodeGS(&refinement, rhs: bRowRhs)
             }
         }
         try splitStage("Steel warm persistence")
@@ -3494,12 +3653,13 @@ public final class SteelMetalSolver {
             enc.setBuffer(bRowType, offset: 0, index: 10)
             enc.setBuffer(bRowRhsU, offset: 0, index: 11)
             enc.setBuffer(bRowSolveAux, offset: 0, index: 12)
-            dispatch(enc, velocityRhs, threads: model.worldCount * maxRows)
+            if let targetSlopes { enc.setBuffer(targetSlopes, offset: 0, index: 24) }
+            dispatch(enc, targetSlopes == nil ? velocityRhs : linearizedVelocityRhs!, threads: model.worldCount * maxRows)
 
             linkedFlow?.acceptWarmStart(self, enc, pVel)
             encodeContactTrees(&pVel, rhs: bRowRhsU)
             // GS velocity pass continues on the position lambdas + vOut.
-            encodeGS(&pVel, rhs: bRowRhsU)
+            try encodeGS(&pVel, rhs: bRowRhsU)
             if options.contactWarmStart, options.frictionModel != .steelMetal, let newtonWarmStore {
                 bindPositionParameters()
                 let buffers = [bRowBlockMeta, bRowCount, bRowType, bRowLambda, bWarmStore]
@@ -3510,6 +3670,10 @@ public final class SteelMetalSolver {
                 try splitStage("Steel kinetic drift")
                 linkedFlow.encode(self, enc, p)
             }
+            if let constraintSolutionTape, constraintSolutionTape.recordsEndpoint {
+                try constraintSolutionTape.captureIntegration(self, encoder: enc, velocity: bVSnap)
+            }
+            try recordingTape?.finishConstraintCapture(enc)
             try splitStage("Steel integration")
             encodeFrictionPatchFinish()
 
@@ -3518,6 +3682,10 @@ public final class SteelMetalSolver {
                 positionVelocity: bVSnap,
                 finalVelocity: bVOut)
         } else {
+            if let constraintSolutionTape, constraintSolutionTape.recordsEndpoint {
+                try constraintSolutionTape.captureIntegration(self, encoder: enc, velocity: bVOut)
+            }
+            try recordingTape?.finishConstraintCapture(enc)
             try splitStage("Steel integration")
             encodeFrictionPatchFinish()
             encodeIntegrate(

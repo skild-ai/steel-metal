@@ -230,3 +230,773 @@ def test_distal_torque_through_floating_branched_tree():
             seed = basis(v, axis)
             np.testing.assert_allclose(tape.backward(0 * seed, seed)["joint_torque"][0, -1],
                                        slope, atol=6e-5, rtol=.003)
+
+
+def quaternion_product(a, b):
+    return np.concatenate((
+        a[..., 3:] * b[..., :3] + b[..., 3:] * a[..., :3] + np.cross(a[..., :3], b[..., :3]),
+        a[..., 3:] * b[..., 3:] - np.sum(a[..., :3] * b[..., :3], axis=-1, keepdims=True),
+    ), axis=-1)
+
+
+@pytest.mark.parametrize("speed,sign,angular_drag", [(0., 1., 0.), (4., -1., 0.4), (22., 1., None)])
+def test_asymmetric_free_body_drift_vjp(speed, sign, angular_drag):
+    """All state/effort columns of the physical kick, midpoint drift and momentum transport."""
+    options = {} if angular_drag is None else {"angular_damping": angular_drag}
+    link = sm.Link(name="rotor", joint="free", mass=1.8, inertia=(.12, .29, .37),
+                   com=(.04, -.06, .09),
+                   parent_anchor=sm.Pose(rotation=(0., .6, 0., .8)),
+                   child_anchor=sm.Pose(position=(.02, .035, -.05), rotation=(.6, 0., 0., .8)), **options)
+    dt = .025
+    with serial(scene(link), 37, dt=dt, preset="default") as sim:
+        q, v = state(sim)
+        rotation = sign * np.array([.25, -.36, .11, .81])
+        q[:, 3:7] = rotation / np.linalg.norm(rotation)
+        v[:, :3] = [.5, -.3, .2]
+        v[:, 3:] = speed * np.array([.42, -.67, .61])
+        effort = np.zeros_like(v)
+        if speed:
+            effort[:] = [.4, -.2, .7, .8, .4, -.5]
+        widths = [.001, .003, .015]
+        for group, h in enumerate(widths):
+            for axis in range(6):
+                plus = 1 + 2 * (group * 6 + axis)
+                for row, delta in [(plus, h), (plus + 1, -h)]:
+                    if group == 0 and axis >= 3:
+                        inc = np.zeros(4)
+                        inc[axis - 3], inc[3] = np.sin(delta / 2), np.cos(delta / 2)
+                        q[row, 3:] = quaternion_product(inc, q[row, 3:])
+                    else:
+                        (q, v, effort)[group][row, axis] += delta
+        sim.set_state(q, v)
+        tape = record(sim, joint_torque=effort)
+        q1, v1 = state(sim)
+        a, b = q1[1::2, 3:].astype("d"), q1[2::2, 3:].astype("d")
+        delta = quaternion_product(a, b * [-1, -1, -1, 1])
+        angle = 2 * np.arctan2(np.linalg.norm(delta[:, :3], axis=1), delta[:, 3])
+        rotvec = delta[:, :3] * np.divide(angle, np.linalg.norm(delta[:, :3], axis=1),
+                                           out=np.full_like(angle, 2.), where=angle != 0)[:, None]
+        pose_delta = np.column_stack((q1[1::2, :3] - q1[2::2, :3], rotvec))
+        rate_delta = v1[1::2] - v1[2::2]
+        for i in range(12):
+            pose = basis(v, i % 6) if i < 6 else 0 * v
+            rate = basis(v, i % 6) if i >= 6 else 0 * v
+            gradients = tape.backward(pose, rate)
+            measured = (pose_delta @ pose[0] + rate_delta @ rate[0]) / np.repeat(2 * np.array(widths), 6)
+            actual = np.concatenate([gradients[field][0] for field in ("q_tangent", "qd", "joint_torque")])
+            np.testing.assert_allclose(actual, measured, atol=.004, rtol=.012, err_msg=f"output {i}")
+        seed = np.broadcast_to(np.arange(1, 7, dtype="f"), v.shape).copy()
+        np.testing.assert_allclose(mlx_vjp(tape, seed, -seed), np.stack(list(tape.backward(seed, -seed).values())),
+                                   atol=5e-5, rtol=3e-5)
+
+
+def test_two_rigid_drifts_in_a_held_control_interval():
+    link = sm.Link(name="first", joint="free", mass=1.1, inertia=(.12, .29, .37), angular_damping=.1)
+    model = scene(link)
+    model.add_articulation([sm.Link(name="second", joint="free", mass=.8, inertia=(.1, .18, .24))])
+    with serial(model, 3, dt=.02, preset="default") as sim:
+        q, v = state(sim)
+        v[:, 3:6] = [-7, 3, 4]
+        v[:, 9:12] = [4, -5, 8]
+        sim.set_state(q, v)
+        direction = np.zeros(12, dtype="f")
+        direction[9:] = [.5, -1, .7]
+        h = .025
+        tau = np.stack([0 * direction, h * direction, -h * direction])
+        tape = record(sim, steps=3, joint_torque=tau)
+        seed = np.zeros_like(v)
+        seed[:, 9:] = [1, -.3, .4]
+        rate = state(sim)[1]
+        grad = tape.backward(0 * v, seed)["joint_torque"][0]
+        fd = (rate[1] - rate[2]) @ seed[0] / (2 * h)
+        assert abs(fd) > .05
+        np.testing.assert_allclose(grad @ direction, fd, atol=.001, rtol=.003)
+        np.testing.assert_array_equal(grad[:6], 0)
+        np.testing.assert_allclose(mlx_vjp(tape, 0 * v, seed)[4, 0], grad, atol=5e-5, rtol=3e-5)
+
+
+@pytest.mark.parametrize("preset", ["default", "newton"])
+@pytest.mark.parametrize("coupled", [False, True])
+def test_bilateral_force_transfer_through_recorded_iterations(preset, coupled):
+    model = sm.Model(gravity=(0, 0, 0))
+    masses = [1., 1.3, .7] if coupled else [1., 1.]
+    for d, mass in enumerate(masses):
+        model.add_articulation([sm.Link(name=f"rail{d}", joint="prismatic", axis=(1, 0, 0), mass=mass)])
+    model.add_constraint(sm.Closure("fixed", 0, 1))
+    if coupled:
+        model.add_constraint(sm.Mimic(2, 1, scale=-.7))
+    n = len(masses)
+    with serial(model, 1 + 6*n, dt=.01, iterations=8, preset=preset, nesterov=True) as sim:
+        q, v = state(sim)
+        # Nonzero states exercise the recorded restart branch.
+        q[:] = np.linspace(.001, .002, n)
+        v[:] = np.linspace(.08, .12, n)
+        tau = np.zeros_like(v)
+        widths = [.00005, .0005, .05]
+        for family, (array, width) in enumerate(zip((q, v, tau), widths)):
+            for d in range(n):
+                w = 1 + 2 * (family*n + d)
+                array[w, d] += width
+                array[w+1, d] -= width
+        sim.set_state(q, v)
+        tape = record(sim, joint_torque=tau)
+        q1, v1 = state(sim)
+        for output in range(n):
+            e = basis(v, output)
+            for pose, rate, expected in [(e, 0*e, q1), (0*e, e, v1)]:
+                grad = tape.backward(pose, rate)
+                native = np.stack(list(grad.values()))
+                np.testing.assert_allclose(mlx_vjp(tape, pose, rate), native, rtol=2e-5, atol=2e-5)
+                for family, field in enumerate(("q_tangent", "qd", "joint_torque")):
+                    start = 1 + 2*family*n
+                    fd = (expected[start:start+2*n:2, output] - expected[start+1:start+2*n:2, output]) / (2*widths[family])
+                    np.testing.assert_allclose(grad[field][0], fd, rtol=.005, atol=3e-4)
+                    if output == 1 and field == "joint_torque" and expected is v1:
+                        assert abs(fd[0]) > .001
+
+
+def test_adaptive_kinetic_forward_rejects_backward_tape():
+    with serial(sm.pendulum_chain(2), 1, dt=.01, preset="default") as sim:
+        sim.step()
+        with pytest.raises(sm.UnsupportedModelError, match="select semi-implicit Euler"):
+            sim.backward_tape()
+
+
+@pytest.mark.parametrize("initial_speed", [0., .4], ids=["sticking", "sliding"])
+def test_euler_passive_joint_with_dry_friction(initial_speed):
+    model = scene(sm.Link(joint="revolute", inertia=(.05, .05, .05),
+                          passive_damping=.03, joint_friction=.02))
+    with serial(model, 3, dt=.01, iterations=8, preset="newton") as sim:
+        q, v = state(sim)
+        v.fill(initial_speed)
+        width = .004
+        sim.set_state(q, v)
+        tape = record(sim, 3, joint_torque=np.array([[0.], [width], [-width]], dtype="f"))
+        assert tape.method == "implicit_endpoint"
+        speed = state(sim)[1]
+        seed = np.ones_like(v)
+        native = tape.backward(0 * seed, seed)
+        expected = signed(speed, width)[0, 0]
+        if initial_speed == 0:
+            assert abs(expected) < 2e-6
+        else:
+            assert expected > .5
+        np.testing.assert_allclose(native["joint_torque"][0, 0], expected, atol=2e-5, rtol=.001)
+        np.testing.assert_allclose(mlx_vjp(tape, 0 * seed, seed), np.stack(list(native.values())),
+                                   atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize("dt,rate", [(.01, 1.), (.025, 18.)])
+def test_euler_chain_state_and_effort_vjp(dt, rate):
+    # Eccentric masses couple the joints and give a configuration-dependent kick.
+    model = scene(sm.Link(joint="revolute", axis=(0, 0, 1), inertia=(.1,)*3, mass=1., armature=.006),
+                  sm.Link(parent=0, joint="revolute", parent_anchor=sm.Pose((.5, 0, 0)),
+                          axis=(0, 0, 1), com=(.3, 0, 0), inertia=(.05,)*3, mass=.6, armature=.013),
+                  gravity=(0, -3., 0))
+    with serial(model, 13, dt=dt, iterations=8, preset="newton") as sim:
+        q, v = state(sim)
+        q[:] = [.41, -.67]
+        v[:] = rate * np.array([.77, -.53])
+        u = np.empty_like(v)
+        u[:] = [.6, -.3]
+        widths = [.001, .001*rate, .05]
+        for family, (array, h) in enumerate(zip((q, v, u), widths)):
+            for d in range(2):
+                w = 1 + 2*(2*family + d)
+                array[w, d] += h
+                array[w+1, d] -= h
+        sim.set_state(q, v)
+        tape = record(sim, joint_torque=u)
+        q1, v1 = state(sim)
+        for k in range(2):
+            e = basis(v, k)
+            for pose, speed, output in [(e, 0*e, q1), (0*e, e, v1)]:
+                g = tape.backward(pose, speed)
+                np.testing.assert_allclose(mlx_vjp(tape, pose, speed), np.stack(list(g.values())), atol=3e-5, rtol=2e-5)
+                for j, key in enumerate(("q_tangent", "qd", "joint_torque")):
+                    w = 1 + 4*j
+                    fd = (output[w:w+4:2, k] - output[w+1:w+4:2, k]) / (2*widths[j])
+                    np.testing.assert_allclose(g[key][0], fd, atol=.0015, rtol=.01)
+
+
+@pytest.mark.parametrize("limits", [(-np.inf, np.inf), (-4., 4.)])
+def test_euler_chain_through_four_steps(limits):
+    # The finite bounds stay inactive throughout this rollout.
+    model = scene(
+        sm.Link(joint="revolute", axis=(0, 0, 1), mass=1, inertia=(.1,) * 3, armature=.006),
+        sm.Link(parent=0, joint="revolute", parent_anchor=sm.Pose((.5, 0, 0)),
+                axis=(0, 0, 1), mass=.6, com=(.3, 0, 0), inertia=(.05,) * 3, armature=.013, limits=limits),
+        gravity=(0, -3, 0),
+    )
+    with serial(model, 13, dt=.025, iterations=8, preset="newton", contact_response="immediate") as sim:
+        q, v = state(sim)
+        q[:] = [.41, -.67]
+        v[:] = [2.31, -1.59]
+        u = np.full_like(v, [.6, -.3])
+        widths = [.0015, .01, .05]
+        for family, (values, h) in enumerate(zip((q, v, u), widths)):
+            for d in range(2):
+                plus = 1 + 4 * family + 2 * d
+                values[plus, d] += h
+                values[plus + 1, d] -= h
+        sim.set_state(q, v)
+        tape = record(sim, steps=4, joint_torque=u)
+        assert (tape.method == "implicit_endpoint") == np.isfinite(limits[0])
+        pose, rate = state(sim)
+        for axis in range(2):
+            seed = basis(v, axis)
+            for qp, vp, observed in [(seed, 0 * seed, pose), (0 * seed, seed, rate)]:
+                grad = tape.backward(qp, vp)
+                np.testing.assert_allclose(mlx_vjp(tape, qp, vp), np.stack(list(grad.values())),
+                                           rtol=3e-5, atol=2e-5)
+                for family, field in enumerate(("q_tangent", "qd", "joint_torque")):
+                    start = 1 + 4 * family
+                    fd = signed(observed[start-1:start+4], widths[family])[:, axis]
+                    np.testing.assert_allclose(grad[field][0], fd, rtol=.003, atol=.0005)
+
+
+@pytest.mark.parametrize("speed", [1., 12.])
+def test_euler_floating_tree_pullback(speed):
+    model = scene(sm.Link(name="base", joint="free", mass=1.3, com=(.12,-.08,.09), inertia=(.18,.29,.36),
+                          angular_damping=.3, parent_anchor=sm.Pose((.3,-.1,.05), (0,0,.6,.8))),
+                  sm.Link(parent=0, joint="revolute", axis=(0,1,0), parent_anchor=sm.Pose((.3,.1,-.2)),
+                          mass=.8, com=(.19,.06,-.04), inertia=(.07,.12,.16), armature=.012, limits=(-4., 4.)),
+                  gravity=(.3,-2.,-7.))
+    n = 7
+    direction = np.array([.2,-.3,.1,.4,-.5,.2,.6])
+    with serial(model, 6*n+1, dt=.013, iterations=8, preset="newton") as sim:
+        q, v = state(sim)
+        q[:] = [.1,.12,-.2, .12,-.52,.24,.81, .62]
+        q[:, 3:7] /= np.linalg.norm(q[0,3:7])
+        v[:] = speed*direction
+        u = np.empty_like(v)
+        u[:] = direction[::-1]
+        widths = [.002, .002*speed, .06]
+        for family, (array, h) in enumerate(zip((q,v,u), widths)):
+            for k in range(n):
+                first = 1+2*(family*n+k)
+                for w, delta in [(first,h),(first+1,-h)]:
+                    if family == 0 and 3 <= k < 6:
+                        inc = np.zeros(4)
+                        inc[k-3], inc[3] = np.sin(delta/2), np.cos(delta/2)
+                        q[w,3:7] = quaternion_product(inc, q[w,3:7])
+                    else:
+                        array[w,k+int(family==0 and k>=6)] += delta
+        sim.set_state(q, v)
+        tape = record(sim, joint_torque=u)
+        assert tape.method == "implicit_endpoint"
+        pose, vel = state(sim)
+        a, b = pose[1::2,3:7].astype("d"), pose[2::2,3:7].astype("d")
+        delta = quaternion_product(a, b*[-1,-1,-1,1])
+        sine = np.linalg.norm(delta[:,:3],axis=1)
+        ratio = np.divide(2*np.arctan2(sine, delta[:,3]), sine, out=np.full_like(sine,2), where=sine!=0)
+        dq = np.column_stack((pose[1::2,:3]-pose[2::2,:3],delta[:,:3]*ratio[:,None],pose[1::2,7]-pose[2::2,7]))
+        for k in range(n):
+            e = basis(v,k)
+            for qp,vp,measured in [(e,0*e,dq),(0*e,e,vel[1::2]-vel[2::2])]:
+                g = tape.backward(qp,vp)
+                np.testing.assert_allclose(mlx_vjp(tape, qp,vp), np.stack(list(g.values())), rtol=2e-5,atol=2e-5)
+                for f,key in enumerate(("q_tangent","qd","joint_torque")):
+                    fd = measured[f*n:(f+1)*n,k]/(2*widths[f])
+                    np.testing.assert_allclose(g[key][0], fd, rtol=.012,atol=.0015,err_msg=f"out {k} {key}")
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_weld_and_mimic_equilibrium_through_four_steps(warm):
+    # A single sweep retains a substantial dependence on the incoming closure impulse.
+    # The equilibrium adjoint does not differentiate that finite-iteration transient.
+    model = sm.Model(gravity=(0, 0, 0))
+    for i, mass in enumerate((1., 1.3, .7)):
+        model.add_articulation([sm.Link(name=str(i), joint="prismatic", axis=(1, 0, 0), mass=mass)])
+    model.add_constraint(sm.Closure("fixed", 0, 1))
+    model.add_constraint(sm.Mimic(2, 1, scale=-.7))
+    with serial(model, 19, dt=.01, iterations=12, nesterov=True, preset="default", contact_warmstart=warm) as sim:
+        q, v = state(sim)
+        q[:] = [.001, .0015, .002]
+        v[:] = [.08, .1, .12]
+        u = np.zeros_like(v)
+        widths = [.00005, .0005, .05]
+        for group, (array, h) in enumerate(zip((q, v, u), widths)):
+            for axis in range(3):
+                row = 1 + 6*group + 2*axis
+                array[row, axis] += h
+                array[row+1, axis] -= h
+        sim.set_state(q, v)
+        tape = record(sim, steps=4, joint_torque=u)
+        q1, v1 = state(sim)
+        for pose, rate, measured in [(basis(v, 0), 0*v, q1[:, 0]), (0*v, basis(v, 1), v1[:, 1])]:
+            g = tape.backward(pose, rate)
+            np.testing.assert_allclose(mlx_vjp(tape, pose, rate), np.stack(list(g.values())), rtol=3e-5, atol=3e-5)
+            for j, key in enumerate(("q_tangent", "qd", "joint_torque")):
+                first = 1 + 6*j
+                fd = (measured[first:first+6:2]-measured[first+1:first+6:2])/(2*widths[j])
+                np.testing.assert_allclose(g[key][0], fd, rtol=.003, atol=.0004)
+
+
+def narrow_support(width=1.):
+    # Six closely spaced contacts and a loaded joint limit leave dependent rows.
+    points = [(-.12, -.005), (-.11, -.005), (-.10, .005),
+              (.135, -.005), (.15, .0055), (.145, .005)]
+    sole = sm.Link(joint="free", mass=6, inertia=(.012, .026, .023),
+                   colliders=[sm.Collider(sm.Sphere(.1), sm.Pose((x, width*y, 0)), friction=1) for x, y in points])
+    hinge = sm.Link(parent=0, joint="revolute", axis=(0, 1, 0), limits=(-.1, .1),
+                    mass=.5, inertia=(.011, .01, .03), com=(.1, 0, 0))
+    return scene(sole, hinge, gravity=(0, 0, -9.81), ground=sm.Ground(friction=1))
+
+
+def test_loaded_narrow_support_adjoint_scales_with_loss():
+    model = narrow_support()
+    with serial(model, 1, dt=.02, iterations=8, preset="newton", nesterov=True, contact_warmstart=True,
+                max_rows_per_world=64, speculative_contact_gap_max=.004) as sim:
+        q = np.array([[0, 0, .1002, 0, 0, 0, 1, -.1006]], dtype="f")
+        v = np.array([[-.030292306, .013025875, -.04, .127116129,
+                       -.131977782, .017676258, -.150805458]], dtype="f")
+        seed = np.array([[-.073110536, .933380306, -.974522471, -.897976220,
+                          .00462716026, 1.48283839, .746810794]], dtype="f")
+        sim.set_state(q, v)
+        tape = record(sim)
+        assert tape.method == "implicit_endpoint"
+        contacts = sim.contact_forces
+        normal_force = np.abs(np.sum(contacts["force"] * contacts["normal"], axis=1))
+        assert np.count_nonzero(normal_force > 1) >= 4
+        reference, residuals = tape.backward(0 * seed, seed, return_solver_residuals=True)
+        assert residuals["adjoint_relative"][0, 0] < 1e-4
+        for scale in (.1, 10.):
+            scaled = tape.backward(0 * seed, scale * seed)
+            for key in ("q_tangent", "qd", "joint_torque"):
+                np.testing.assert_allclose(scaled[key] / scale, reference[key], rtol=5e-4, atol=4e-5)
+
+
+def test_narrow_support_reports_roundoff_acceptance():
+    # With the transverse spacing reduced, the smallest retained QR pivot is
+    # about 2.4 times the rank cutoff. The strict check rejects this loss seed.
+    with serial(narrow_support(.12), 1, dt=.02, iterations=8, nesterov=True, contact_warmstart=True,
+                max_rows_per_world=64, speculative_contact_gap_max=.004, friction_law="fixed_normal",
+                contact_regularization=0, contact_compliance=False) as sim:
+        q = np.array([[0, 0, .100057304, 0, 0, 0, 1, -.100779973]], dtype="f")
+        v = np.array([[-.0849107355, -.0673083365, .0162897203, .136003211,
+                       -.128887162, .0110652121, -.211445183]], dtype="f")
+        seed = np.array([[-.0982371196, .621723235, -2.13721633, -1.26359439,
+                          .399922997, 1.67427170, .392310441]], dtype="f")
+        sim.set_state(q, v)
+        gradients, report = record(sim).backward(0*seed, seed, return_solver_residuals=True)
+        assert report["roundoff_accepted"][0, 0]
+        assert report["adjoint_relative"][0, 0] < 1e-4
+        assert all(np.isfinite(field).all() for field in gradients.values())
+
+
+@pytest.mark.parametrize("pairs", [1, 32, 72])
+def test_drive_pullback_through_both_sides_of_contact(pairs):
+    model = sm.Model(gravity=(0, 0, 0))
+    for pair in range(pairs):
+        for side, mass in enumerate((1.4, .8)):
+            origin = (.6 * (pair % 10) + .199 * side, .6 * (pair // 10), 0)
+            model.add_articulation([sm.Link(joint="prismatic", axis=(1, 0, 0), parent_anchor=sm.Pose(origin),
+                                            mass=mass, shape=sm.Sphere(.1), friction=0, joint_friction=.0001,
+                                            stiffness=50, damping=3, effort_limit=10)])
+    with serial(model, 5, dt=.01, contacts="pipeline", max_contact_pairs_per_world=pairs + 4,
+                max_rows_per_world=8 * pairs + 8) as sim:
+        q, v = state(sim)
+        v[:] = np.tile([.13, .05], pairs)
+        sim.set_state(q, v)
+        width = .001
+        target = np.zeros_like(v)
+        target[1, ::2], target[2, ::2] = width, -width
+        target[3, 1::2], target[4, 1::2] = width, -width
+        tape = record(sim, target_pos=target)
+        assert tape.method == "implicit_endpoint" and len(sim.contact_forces) == 5 * pairs
+        fd = signed(state(sim)[1], width)
+        for side in range(2):
+            seed = np.zeros_like(v)
+            seed[:, side::2] = 1
+            impact = tape.backward(0 * v, seed)["target_pos"][0].reshape(pairs, 2)
+            # Both motors affect either slider through their shared contact.
+            assert np.all(impact[:, 1 - side] > .01)
+            np.testing.assert_allclose(impact, fd[:, side::2].T, rtol=.004, atol=2e-5)
+
+
+@pytest.mark.parametrize("closures", [26, 27, 120])
+def test_redundant_closures_across_factor_capacities(closures):
+    masses = (1., 1.3)
+    model = sm.Model(gravity=(0, 0, 0))
+    for mass in masses:
+        model.add_articulation([sm.Link(joint="prismatic", axis=(1, 0, 0), mass=mass)])
+    # Each ball emits three active rows. These systems span local QR (78),
+    # device QR (81) and CGLS (360) with rank-one mechanical mobility.
+    for _ in range(closures):
+        model.add_constraint(sm.Closure("ball", 0, 1))
+    dt = .01
+    with serial(model, 3, dt=dt, iterations=12, nesterov=True, preset="default", max_rows_per_world=384) as sim:
+        q, v = state(sim)
+        v[:] = [.2, -.15]
+        sim.set_state(q, v)
+        u = np.zeros_like(v)
+        width = .05
+        u[1, 0], u[2, 0] = width, -width
+        tape = record(sim, 2, joint_torque=u)
+        speed = state(sim)[1][:, 1]
+        seed = basis(v, 1)
+        expected = 2 * dt / sum(masses)
+        measured = signed(speed, width)[0]
+        gradient = tape.backward(0 * seed, seed)["joint_torque"][0, 0]
+        np.testing.assert_allclose([gradient, measured], expected, rtol=.001, atol=2e-5)
+
+
+@pytest.mark.parametrize("width", [0.001, 0.01])
+def test_stationary_floating_hinge_preserves_roll_rate_gradient(width):
+    model = scene(sm.Link(name="base", joint="free", mass=1.3, inertia=(.18, .29, .36)),
+                  sm.Link(parent=0, joint="revolute", axis=(0, 1, 0), mass=.8,
+                          com=(.17, .02, 0), inertia=(.07, .12, .16)))
+    with serial(model, 3, dt=.02, preset="newton") as sim:
+        q, v = state(sim)
+        v[1, 3], v[2, 3] = width, -width
+        sim.set_state(q, v)
+        tape = record(sim)
+        q1, _ = state(sim)
+        delta = quaternion_product(q1[1, 3:7].astype("d"), q1[2, 3:7] * [-1, -1, -1, 1])
+        fd = np.arctan2(delta[0], delta[3]) / width
+        assert .019 < fd < .021
+        pose = basis(v, 3)
+        for slope in (tape.backward(pose, 0*v)["qd"][0, 3], mlx_vjp(tape, pose, 0*v)[1, 0, 3]):
+            np.testing.assert_allclose(slope, fd, atol=2e-5)
+
+
+def test_independent_euler_articulations_share_a_world():
+    rotor = sm.Link(name="rotor", joint="free", mass=1.1, inertia=(.12, .29, .37))
+    chain = [
+        sm.Link(name="hinge", joint="revolute", axis=(0, 0, 1), mass=.8, inertia=(.12, .11, .1)),
+        sm.Link(name="tip", parent=0, joint="revolute", axis=(0, 1, 0), parent_anchor=sm.Pose((.3, .1, 0)),
+                com=(.15, .02, .04), mass=.7, inertia=(.07, .08, .09))]
+    model = scene(rotor)
+    model.add_articulation(chain)
+    with serial(model, 5, dt=.02, preset="newton") as sim:
+        q, v = state(sim)
+        q[:, -2:] = [.32, -.17]
+        v[:, 3:] = [3.1, -.9, 2.7, 1.2, -2.3]
+        u = np.zeros_like(v)
+        h = .025
+        for pair, axis in enumerate([4, 7]):
+            u[1+2*pair, axis] = h
+            u[2+2*pair, axis] = -h
+        sim.set_state(q, v)
+        tape = record(sim, joint_torque=u)
+        _, rate = state(sim)
+        for pair, axis in enumerate([4, 7]):
+            seed = basis(v, axis)
+            measured = (rate[1::2, axis] - rate[2::2, axis]) / (2*h)
+            assert abs(measured[pair]) > .005
+            for g in (tape.backward(0*v, seed)["joint_torque"], mlx_vjp(tape, 0*v, seed)[4]):
+                np.testing.assert_allclose(g[0, [4, 7]], measured, atol=2e-5, rtol=.002)
+
+        # At the same state, each disconnected articulation must also have its
+        # single-articulation pose, speed and control derivatives in the combined VJP.
+        pose_seed = np.broadcast_to(np.linspace(-.4, .7, 8, dtype="f"), v.shape).copy()
+        speed_seed = np.broadcast_to(np.linspace(.3, -.6, 8, dtype="f"), v.shape).copy()
+        combined = tape.backward(pose_seed, speed_seed)
+        metal = mlx_vjp(tape, pose_seed, speed_seed)
+        for isolated, coords, dofs in [(scene(rotor), slice(0, 7), slice(0, 6)),
+                                        (scene(*chain), slice(7, 9), slice(6, 8))]:
+            with serial(isolated, 5, dt=.02, preset="newton") as single:
+                single.set_state(q[:, coords], v[:, dofs])
+                only = record(single, joint_torque=u[:, dofs])
+                reference = only.backward(pose_seed[:, dofs], speed_seed[:, dofs])
+                for i, (key, values) in enumerate(reference.items()):
+                    np.testing.assert_allclose(combined[key][:, dofs], values, rtol=2e-5, atol=2e-6)
+                    np.testing.assert_allclose(metal[i, :, dofs], values, rtol=2e-5, atol=2e-6)
+
+
+def test_held_weld_accepts_list_and_double_precision_seeds():
+    model = scene(sm.Link(name="a", joint="prismatic", axis=(1, 0, 0)))
+    model.add_articulation([sm.Link(name="b", joint="prismatic", axis=(1, 0, 0))])
+    model.add_constraint(sm.Closure("fixed", 0, 1))
+    with serial(model, 1, dt=.01, iterations=2, contact_warmstart=True) as sim:
+        tape = record(sim, steps=2)
+        assert tape.method == "conditional_coulomb_with_affine_constraints"
+        pose = np.array([[.4, -.3]], dtype="f")
+        speed = np.array([[.7, .2]], dtype="f")
+        expected = tape.backward(pose, speed)
+        for q, v in [(pose.tolist(), speed.tolist()), (pose.astype("d"), speed.astype("d"))]:
+            for key, value in tape.backward(q, v).items():
+                assert value.dtype == np.float32
+                np.testing.assert_array_equal(value, expected[key])
+
+
+@pytest.mark.parametrize("steps,effort_limit", [(1, .02), (3, 100.)])
+def test_executed_linked_joint_stop(steps, effort_limit):
+    model = scene(sm.Link(joint="revolute", inertia=(.1,) * 3, armature=.006, stiffness=40,
+                          damping=3, effort_limit=effort_limit),
+                  sm.Link(parent=0, joint="revolute", parent_anchor=sm.Pose((.5, 0, 0)),
+                          mass=.6, inertia=(.05,) * 3, com=(.3, 0, 0), armature=.013,
+                          limits=(-.6, np.inf)))
+    with serial(model, 21, preset="newton", dt=.01, iterations=8, nesterov=True) as sim:
+        q, v = state(sim)
+        q[:] = [.41, -.67]
+        v[:] = [2.31, -1.59]
+        pos, vel, effort = (np.zeros_like(v) for _ in range(3))
+        pos[:, 0] = .53
+        widths = [.004, .004, .002, .02, .04]
+        for channel, values in enumerate([q, v, pos, vel, effort]):
+            for dof in range(2):
+                row = 1 + 4 * channel + 2 * dof
+                values[row, dof] += widths[channel]
+                values[row + 1, dof] -= widths[channel]
+        sim.set_state(q, v)
+        tape = record(sim, steps, target_pos=pos, target_vel=vel, joint_torque=effort)
+        pose, rate = state(sim)
+        # Step the underlying solver once more before reading the saved gradient.
+        sim.step(1)
+        seed = np.broadcast_to([.7, -.3], v.shape).astype("f").copy()
+        for endpoint, qseed, vseed in [(pose, seed, 0*v), (rate, 0*v, seed)]:
+            native = np.stack(list(tape.backward(qseed, vseed).values()))
+            external = mlx_vjp(tape, qseed, vseed)
+            np.testing.assert_allclose(external, native, rtol=.0001, atol=.00002)
+            values = endpoint @ seed[0]
+            expected = (values[1::2] - values[2::2]).reshape(5, 2) / (2*np.array(widths)[:,None])
+            np.testing.assert_allclose(native[:, 0], expected, rtol=.007, atol=.00007)
+
+@pytest.mark.parametrize("constraint", ["ball", "revolute", "fixed", "mimic"])
+@pytest.mark.parametrize("warm", [False, True])
+def test_linked_constraint_pose_and_rate_against_hard_steps(constraint, warm):
+    model = scene(sm.Link(joint="revolute", axis=(0, 1, 0), inertia=(.08, .11, .06),
+                          com=(.08, .02, 0), armature=.03),
+                  sm.Link(parent=0, joint="revolute", axis=(0, 0, 1), mass=.8,
+                          parent_anchor=sm.Pose((.28, 0, .06)),
+                          com=(.07, .01, .02), inertia=(.03, .05, .04), armature=.01))
+    if constraint == "mimic":
+        model.add_constraint(sm.Mimic(1, 0, .05, -.7))
+    else:
+        model.add_constraint(sm.Closure(constraint, -1, 1, sm.Pose((.36, .03, .08)), sm.Pose((.08, .03, .02))))
+    with serial(model, 9, preset="newton", dt=.005, iterations=8, nesterov=True,
+                contact_warmstart=warm) as sim:
+        q, v = state(sim)
+        q[:] = [.04, -.06]
+        v[:] = [.45, -.3]
+        widths = [.0006, .003]
+        for channel, values in enumerate((q, v)):
+            for axis in range(2):
+                plus = 1 + 4*channel + 2*axis
+                values[plus, axis] += widths[channel]
+                values[plus+1, axis] -= widths[channel]
+        sim.set_state(q, v)
+        tape = record(sim, 2)
+        q1, v1 = state(sim)
+        seed = np.broadcast_to([.7, -.3], v.shape).astype("f").copy()
+        for endpoint, qs, vs in [(q1, seed, v*0), (v1, v*0, seed)]:
+            native = np.stack(list(tape.backward(qs, vs).values()))
+            np.testing.assert_allclose(mlx_vjp(tape, qs, vs), native, rtol=2e-4, atol=2e-5)
+            signals = endpoint @ seed[0]
+            slope = ((signals[1::2] - signals[2::2]).reshape(2, 2)
+                     / (2*np.asarray(widths)[:, None]))
+            np.testing.assert_allclose(native[:2, 0], slope, rtol=.012, atol=.0012)
+
+
+@pytest.mark.parametrize("steps", [1, 2])
+def test_linked_contact_tape_uses_the_recorded_solver_rows(steps):
+    model = scene(
+        sm.Link(joint="revolute", axis=(0, 1, 0), inertia=(.02, .04, .08),
+                parent_anchor=sm.Pose((0, 0, .28)), com=(.07, -.02, .04), armature=.015),
+        sm.Link(joint="revolute", parent=0, axis=(0, 1, 0), mass=.7,
+                inertia=(.01, .02, .03), com=(.02, -.015, .04), armature=.009,
+                parent_anchor=sm.Pose((.32, 0, 0)), child_anchor=sm.Pose((-.15, 0, 0)),
+                shape=sm.Sphere(.12), friction=.55),
+        ground=sm.Ground(friction=.55),
+    )
+    with serial(model, 5, preset="newton", contacts="pipeline", dt=.005, iterations=8,
+                nesterov=True, friction_law="fixed_normal") as sim:
+        q, v = state(sim)
+        q[:] = [.39, -.08]
+        v[:] = [.8, -.3]
+        sim.set_state(q, v)
+        sim.step(1)
+        torque = np.zeros_like(v)
+        width = .005
+        for d in range(2):
+            torque[1 + 2*d, d] = width
+            torque[2 + 2*d, d] = -width
+        tape = record(sim, steps, joint_torque=torque)
+        seed = np.broadcast_to([.7, -.3], v.shape).astype("f").copy()
+        velocity = state(sim)[1]
+        native = tape.backward(0 * seed, seed)
+        np.testing.assert_allclose(mlx_vjp(tape, 0 * seed, seed), np.stack(list(native.values())),
+                                   rtol=2e-4, atol=2e-5)
+        fd = signed(velocity @ seed[0], width)
+        assert np.linalg.norm(fd) > .01
+        np.testing.assert_allclose(native["joint_torque"][0], fd, rtol=.01, atol=.0001)
+
+
+@pytest.mark.parametrize("passive_damping,joint_friction", [(0., 0.), (.03, .02)])
+def test_warm_contact_sequence_transfers_load_to_an_articulated_joint(
+    monkeypatch, passive_damping, joint_friction,
+):
+    # Tilt the root onto one support edge so both torque directions affect the motion.
+    # One forward step establishes warm history before recording.
+    friction = .35
+    model = scene(
+        sm.Link(joint="free", shape=sm.Box((.15, .08, .05)), inertia=(.015, .025, .03), friction=friction),
+        sm.Link(parent=0, joint="revolute", axis=(0, 1, 0), parent_anchor=sm.Pose((.13, 0, 0)),
+                child_anchor=sm.Pose((-.08, 0, 0)), shape=sm.Sphere(.05), mass=.6,
+                inertia=(.003, .006, .007), armature=.008, friction=friction,
+                passive_damping=passive_damping, joint_friction=joint_friction),
+        gravity=(0, 0, -9.81), ground=sm.Ground(friction=friction),
+    )
+    with serial(model, 5, preset="newton", contacts="pipeline", dt=.005, iterations=12,
+                nesterov=True, friction_law="fixed_normal", contact_warmstart=True) as sim:
+        q, v = state(sim)
+        q[:, 2] = .0495
+        q[:, [4, 6]] = [np.sin(.025), np.cos(.025)]
+        sim.set_state(q, v)
+        sim.step(1)
+        width = .01
+        torque = np.zeros_like(v)
+        for i, dof in enumerate([4, 6]):
+            torque[1 + 2*i, dof] = width
+            torque[2 + 2*i, dof] = -width
+        tape = record(sim, 2, joint_torque=torque)
+        seed = np.broadcast_to([.4, .31, .7, .2, .6, .7, -.9], v.shape).astype("f").copy()
+        values = state(sim)[1] @ seed[0]
+        np.testing.assert_allclose((values[1::2] - values[0]) / width, (values[0] - values[2::2]) / width,
+                                   rtol=.05, atol=.0002)
+        realized = signed(values, width)
+        assert np.all(np.abs(realized) > .005)
+        native = tape.backward(0*seed, seed)
+        np.testing.assert_allclose(native["joint_torque"][0, [4, 6]], realized, rtol=.065, atol=2e-5)
+        assert all(step.backward_gpu_seconds > 0 for step in tape.substeps)
+        expected = np.stack(list(native.values()))
+        np.testing.assert_allclose(mlx_vjp(tape, 0*seed, seed), expected,
+                                   atol=2e-5, rtol=1e-4)
+
+        import ctypes
+        import mlx.core as mx
+        from steel_metal import _native
+        from steel_metal.backward_mlx import EndpointReverseCursor, MLXRecording
+
+        buffer = ctypes.c_void_p()
+        with pytest.raises(sm.UnsupportedModelError, match="freeColumns"):
+            _native.check(_native.lib.steel_backward_recorded_buffer(
+                tape._handle, _native.BackwardBuffer.FREE_COLUMNS, ctypes.byref(buffer)))
+        recording = MLXRecording(tape)
+        assert recording.buffers == []
+        assert [x.shape for x in recording.contact] == [(5, 0), (5, 0, 3), (5, 0)]
+        vseed = mx.array(seed)
+        with monkeypatch.context() as patch:
+            def dense_columns(_):
+                pytest.fail("an immediate MLX adjoint must apply only the requested endpoint seed")
+
+            patch.setattr(MLXRecording, "_sequence_columns", staticmethod(dense_columns))
+            np.testing.assert_allclose(recording.apply(mx.zeros_like(vseed), vseed), expected,
+                                       atol=2e-5, rtol=1e-4)
+
+        def pull(vseed):
+            return recording.backward(mx.zeros_like(vseed), vseed, mx.zeros((5, 0)), mx.zeros((5, 0, 3)))
+        np.testing.assert_allclose(mx.compile(pull)(mx.array(seed)), expected, atol=2e-5, rtol=1e-4)
+        # The recorded map is linear in its seed, also inside an MLX gradient graph.
+        gradient = mx.grad(lambda v: mx.sum(pull(v)[4]))(mx.array(seed))
+        np.testing.assert_allclose(mx.sum(gradient * mx.array(seed)), expected[4].sum(), atol=2e-5)
+
+        # The intermediate pose has a loss of its own. History from the final
+        # velocity loss must still reach the first control across this pause.
+        last_seed = mx.zeros_like(vseed)
+        terminal = MLXRecording.apply_sequence([recording], last_seed, vseed)
+        middle = MLXRecording.apply_sequence([MLXRecording(tape.substeps[0])], vseed, last_seed)
+        # Start at the second plane of an MLX allocation, then read both
+        # substep outputs after their packed GPU buffer has left the call.
+        from steel_metal import _dlpack
+        from steel_metal.backward_mlx import _metal_endpoint_vjp
+
+        planes = mx.stack([vseed, last_seed, vseed])
+        mx.eval(planes)
+        shifted = planes[1:]
+        mx.eval(shifted)
+        assert _dlpack.metal_span(shifted)[1] > 0
+        packed_cursor = EndpointReverseCursor([tape])
+        packed = _metal_endpoint_vjp(shifted, 2, _native.lib.steel_backward_cursor_apply_metal,
+                                     packed_cursor._handle, 0, 2)
+        packed_cursor.close()
+        np.testing.assert_allclose(packed, terminal, atol=2e-5, rtol=1e-4)
+        cursor = EndpointReverseCursor([tape])
+        with pytest.raises(sm.UnsupportedModelError, match="next unchanged reverse interval"):
+            cursor.apply(0, 1, vseed, vseed)
+        last = cursor.apply(1, 1, last_seed, vseed)
+        first = cursor.apply(0, 1, last[0, 0] + vseed, last[0, 1])
+        np.testing.assert_allclose(last, terminal[1:], atol=2e-5, rtol=1e-4)
+        np.testing.assert_allclose(first, terminal[:1] + middle, atol=2e-5, rtol=1e-4)
+        with pytest.raises(sm.UnsupportedModelError, match="next unchanged reverse interval"):
+            cursor.apply(0, 1, vseed, vseed)
+        cursor.close()
+
+        stale = EndpointReverseCursor([tape])
+        tape.step(2, joint_torque=torque)
+        with pytest.raises(sm.UnsupportedModelError, match="next unchanged reverse interval"):
+            stale.apply(1, 1, vseed, vseed)
+        stale.close()
+
+
+
+@pytest.mark.parametrize("steps", [2, 5])
+def test_translating_an_entire_contact_trajectory_preserves_final_slip(steps):
+    model = scene(
+        sm.Link(joint="prismatic", axis=(1, 0, 0), mass=.1, inertia=(.01, .01, .01)),
+        sm.Link(parent=0, joint="prismatic", axis=(0, 0, 1), mass=1, inertia=(.01, .01, .01),
+                shape=sm.Sphere(.1), friction=.8),
+        sm.Link(parent=1, joint="revolute", axis=(0, 1, 0), mass=.1, inertia=(.01, .01, .01),
+                armature=.01),
+        ground=sm.Ground(friction=.8), gravity=(0, 0, -9.81),
+    )
+    with serial(model, 3, preset="newton", contacts="pipeline", dt=.005, iterations=4, nesterov=True,
+                friction_anchor_beta=.3, friction_law="fixed_normal", contact_warmstart=True) as sim:
+        q, v = state(sim)
+        shift = .0002
+        q[:, 0] = [0, shift, -shift]
+        q[:, 1] = .0998
+        v[:, 0] = .0001
+        sim.set_state(q, v)
+        torque = np.zeros_like(v)
+        torque[:, 0] = .1
+        tape = record(sim, steps, joint_torque=torque)
+        pose, rate = state(sim)
+        seed = np.zeros_like(v)
+        seed[:, 0] = 1
+        for endpoint, qbar, vbar, expected in [(pose, seed, 0*seed, 1.), (rate, 0*seed, seed, 0.)]:
+            fd = (endpoint[1, 0] - endpoint[2, 0]) / (2 * shift)
+            np.testing.assert_allclose(fd, expected, atol=2e-5)
+            native = tape.backward(qbar, vbar)
+            np.testing.assert_allclose(native["q_tangent"][0, 0], fd, atol=2e-5)
+            np.testing.assert_allclose(mlx_vjp(tape, qbar, vbar),
+                                       np.stack(list(native.values())), atol=2e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize("substeps", [1, 2, 5])
+def test_opt_in_solver_residuals_match_the_taped_world_and_seed(substeps):
+    model = scene(
+        sm.Link(joint="free", shape=sm.Box((.15, .08, .05)), inertia=(.015, .025, .03), friction=.35),
+        sm.Link(parent=0, joint="revolute", axis=(0, 1, 0), parent_anchor=sm.Pose((.13, 0, 0)),
+                child_anchor=sm.Pose((-.08, 0, 0)), shape=sm.Sphere(.05), mass=.6,
+                inertia=(.003, .006, .007), armature=.008, friction=.35),
+        gravity=(0, 0, -9.81), ground=sm.Ground(friction=.35),
+    )
+    with serial(model, 2, preset="newton", contacts="pipeline", iterations=2, nesterov=True,
+                friction_law="fixed_normal") as sim:
+        q, v = state(sim)
+        q[:, 2] = [.046, 1]
+        v[:, :3] = [.1, .03, -.1]
+        sim.set_state(q, v)
+        tape = record(sim, substeps)
+        seed = np.broadcast_to([.4, .31, .7, .2, .6, .7, -.9], v.shape).astype("f")
+        assert tape.method == "implicit_endpoint"
+        ordinary = tape.backward(0 * seed, seed)
+        gradients, report = tape.backward(0 * seed, seed, return_solver_residuals=True)
+        for key in ordinary:
+            np.testing.assert_allclose(gradients[key], ordinary[key], rtol=2e-5, atol=1e-6)
+        assert set(report) == {"normal_m_s", "tangent_m_s", "angular_rad_s", "adjoint_relative", "roundoff_accepted"}
+        for values in report.values():
+            assert values.shape == (substeps, 2)
+            assert np.isfinite(values).all() and (values >= 0).all()
+        for name in ("normal_m_s", "tangent_m_s", "angular_rad_s"):
+            np.testing.assert_array_equal(report[name][:, 1], 0)
+        assert report["normal_m_s"][:, 0].max() > 1e-5
+        assert report["tangent_m_s"][:, 0].max() > 1e-5
+        assert report["adjoint_relative"].max() < 1e-4
+        _, zero = tape.backward(0 * seed, 0 * seed, return_solver_residuals=True)
+        for name in ("normal_m_s", "tangent_m_s", "angular_rad_s"):
+            np.testing.assert_array_equal(zero[name], report[name])
+        np.testing.assert_array_equal(zero["adjoint_relative"], 0)
