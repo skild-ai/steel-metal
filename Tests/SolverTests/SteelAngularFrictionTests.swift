@@ -41,7 +41,7 @@ final class SteelAngularFrictionTests: XCTestCase {
         initial.q[2] = 0.1
         initial.qd = [0, 0, -1, 1, 0, 1]
         for cfm: Float in [0, 1] {
-            var options = SteelOptions.newtonSteel
+            var options = SteelOptions()
             options.iterations = 1
             options.velocityIterations = 0
             options.cfm = cfm
@@ -61,7 +61,7 @@ final class SteelAngularFrictionTests: XCTestCase {
     }
 
     static func run(_ model: SteelModel, _ initial: SteelState, _ backend: Backend, steps: Int) throws -> SteelState {
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.angularDamping = 0
         var state = initial
         switch backend {
@@ -87,7 +87,7 @@ final class SteelAngularFrictionTests: XCTestCase {
         initial.q[2] = 0.5 + gap
         initial.qd[2] = -2
         for gate in [gap.nextDown, gap] {
-            var options = SteelOptions.newtonSteel
+            var options = SteelOptions()
             options.contactMargin = 0.02
             options.contactGapGate = gate
             let expected: Float = gate < gap ? -2 : -gap / dt

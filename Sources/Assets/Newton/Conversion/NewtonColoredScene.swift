@@ -195,7 +195,6 @@ extension ColoredSceneInput.Options {
     /// the colored step does not implement is an error.
     init(newtonSolver solver: SceneSolverOptions) throws {
         self.init()
-        usesNewtonIntegration = true
         func value(_ key: String) -> JSONValue? {
             guard let value = solver.raw[key], !value.isNull else { return nil }
             return value

@@ -14,7 +14,7 @@ final class SteelAugmentedDriveParityTests: XCTestCase {
         let damping: Float = 4
         let effort: Float = 2
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.iterations = 12
 
         for (dofs, wide) in [(2, false), (2, true), (65, true)] {

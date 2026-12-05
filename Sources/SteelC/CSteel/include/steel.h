@@ -71,6 +71,10 @@
  *
  * Version 6 (from 5): STEEL_SHAPE_TORUS (4) was removed, as Newton has no
  * torus; shape type 4 is unused and rejected.
+ *
+ * Version 7 (from 6): STEEL_PRESET_NEWTON (1) was removed. STEEL_PRESET_DEFAULT
+ * is now Newton SolverSteel's defaults (semi-implicit Euler), and steel-metal's
+ * kinetic-flow integrator was removed; preset 1 is unused and rejected.
  */
 #ifndef STEEL_H
 #define STEEL_H
@@ -82,8 +86,8 @@
 extern "C" {
 #endif
 
-/* Version 1: unified C ABI for Steel Metal. */
-#define STEEL_ABI_VERSION 2u
+/* Version 3: the kinetic-flow preset is gone and "default" means the former Newton preset. */
+#define STEEL_ABI_VERSION 3u
 
 typedef int32_t steel_status;
 enum {
@@ -321,11 +325,11 @@ steel_status steel_model_get_import_report(const steel_model* model, const char*
 typedef int32_t steel_contact_response;
 enum { STEEL_RESPONSE_IMMEDIATE = 0, STEEL_RESPONSE_PROPAGATION = 1, STEEL_RESPONSE_SCENE = 2, STEEL_RESPONSE_AUTO = 3 };
 
-/* Solver option set: steel-metal's defaults, or SteelOptions.newtonSteel
-   (Newton's equations; Documentation/Modes.md). The desc's iterations and
-   velocity_iterations apply on top of either. */
+/* Solver option set: SteelOptions' defaults (Newton SolverSteel's; see
+   Documentation/Modes.md) or an imported scene's solver block. The desc's
+   iterations and velocity_iterations apply on top of either. Value 1 is unused. */
 typedef int32_t steel_options_preset;
-enum { STEEL_PRESET_DEFAULT = 0, STEEL_PRESET_NEWTON = 1, STEEL_PRESET_SCENE = 2 };
+enum { STEEL_PRESET_DEFAULT = 0, STEEL_PRESET_SCENE = 2 };
 
 /* What a step does when a world fails (row capacity overflow or non-finite
    state). Worlds never share state, so under no policy does a failed world
@@ -618,7 +622,7 @@ steel_status steel_sim_write_state(steel_sim* sim,
 
 /* Copy the complete state of world `source` (joint_q, joint_qd and all solver
    history: warm starts, friction anchors, staged contacts, row impulses,
-   closure fracture, integrator step control, mass factor) to the listed
+   closure fracture, mass factor) to the listed
    worlds on the GPU. Under identical inputs they then step bitwise as the
    source does. A target equal to the source is ignored. Inputs and reset
    templates are not copied; a failed source makes its targets failed. */
@@ -713,9 +717,9 @@ enum {
 /* out receives one status byte per world; count must equal worlds. */
 enum {
     STEEL_OBSERVE_CONTACT_FORCE = 1u,
-    /* Publishes STEEL_BUFFER_BODY_PARENT_F. Requires the serial solve mode, the
-       Newton preset's semi-implicit Euler integrator and a model without loop
-       closures; steel_sim_create fails with STEEL_ERROR_UNSUPPORTED otherwise. */
+    /* Publishes STEEL_BUFFER_BODY_PARENT_F. Requires the serial solve mode and a
+       model without loop closures; steel_sim_create fails with
+       STEEL_ERROR_UNSUPPORTED otherwise. */
     STEEL_OBSERVE_BODY_PARENT_F = 2u
 };
 typedef struct steel_contact_force {

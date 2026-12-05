@@ -52,7 +52,6 @@ extension steel_sim_desc {
             guard let scene else { throw SteelCError.invalid("scene preset requires an imported model") }
             options = scene.options
         case steel_options_preset(STEEL_PRESET_DEFAULT): options = SteelOptions()
-        case steel_options_preset(STEEL_PRESET_NEWTON): options = .newtonSteel
         default: throw SteelCError.invalid("unknown options preset \(options_preset)")
         }
         let requested = SteelObservables(rawValue: observables)

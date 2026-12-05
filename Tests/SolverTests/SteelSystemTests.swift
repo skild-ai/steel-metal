@@ -448,7 +448,10 @@ final class SteelSystemTests: XCTestCase {
                     at: F3(0, 0, 1))
             ],
             worlds: 1, gravity: .zero)
-        let solver = SteelCPUSolver(model: model)
+        // steel-metal's analytic impact targets (Newton's default is steel bias), which classify these rows.
+        var options = SteelOptions()
+        options.impactModel = .analyticTargets
+        let solver = SteelCPUSolver(model: model, options: options)
         let row = solver.rows[0]
         row.count = 1
         row.type[0] = .contact
@@ -515,6 +518,8 @@ final class SteelSystemTests: XCTestCase {
                     at: .zero),
             ], worlds: 1)
         var options = SteelOptions()
+        // steel-metal's friction law (not Newton's defaults)
+        options.frictionModel = .steelMetal
         options.iterations = 0
         options.velocityIterations = 0
         let solver = SteelCPUSolver(model: model, options: options)
@@ -556,6 +561,9 @@ final class SteelSystemTests: XCTestCase {
                     at: bodyPosition)
             ], worlds: 1)
         var options = SteelOptions()
+        // steel-metal's patch wrench, friction law (not Newton's defaults)
+        options.patchWrenchContacts = true
+        options.frictionModel = .steelMetal
         options.iterations = 32
         options.velocityIterations = 0
         options.frictionEnabled = false
@@ -616,6 +624,9 @@ final class SteelSystemTests: XCTestCase {
             ], worlds: 1)
         var options = SteelOptions()
         options.patchWrenchContacts = false
+        // steel-metal's point friction, whose contact block is one normal and two friction rows
+        // (Newton's fixed_normal patch rows do not fit four rows at all).
+        options.frictionModel = .steelMetal
         let capacity = SteelCapacity(maxRowsPerWorld: 4)
         let solver = SteelCPUSolver(
             model: model, options: options,

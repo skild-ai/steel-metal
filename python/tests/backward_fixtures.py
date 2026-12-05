@@ -13,7 +13,7 @@ DT = 0.005
 
 
 def serial(model, worlds, *, dt=DT, iterations=64, **options):
-    settings = dict(preset="newton", solve_mode="serial", contacts="auto", observables="contact_f")
+    settings = dict(solve_mode="serial", contacts="auto", observables="contact_f")
     return sm.Sim(model, worlds, dt=dt, iterations=iterations, **(settings | options))
 
 

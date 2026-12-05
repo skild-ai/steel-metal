@@ -14,7 +14,7 @@ final class SteelBackwardTapeTests: XCTestCase {
         model.groundEnabled = false
         model.jointType[1] = SteelJointType.revolute.rawValue
         let resident = try SteelResidentSolver(
-            model: model, initialState: SteelState(model: model), options: .newtonSteel)
+            model: model, initialState: SteelState(model: model), options: SteelOptions())
         try resident.run(steps: 1, dt: 0.02)
         XCTAssertThrowsError(try SteelBackwardTape(resident: resident)) { error in
             XCTAssertEqual(

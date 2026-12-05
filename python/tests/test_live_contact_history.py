@@ -16,7 +16,7 @@ def test_material_edit_preserves_an_independent_stack_warm_start(mode, contacts)
     model.add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1),
                                     parent_anchor=sm.Pose((1., 0., .10)))])
     # A single sweep makes the next stack velocity sensitive to a lost warm start.
-    with sm.Sim(model, 2, solve_mode=mode, contacts=contacts, preset="newton", dt=1/240,
+    with sm.Sim(model, 2, solve_mode=mode, contacts=contacts, dt=1/240,
                 iterations=1, contact_warmstart=True) as sim:
         for _ in range(20):
             sim.step()

@@ -6,15 +6,12 @@ import Scene
 import Dispatch
 import Foundation
 
-/// Rotation by the world angular velocity `w` over `dt`: the exact
-/// exponential, or under `SteelIntegrator.semiImplicitEuler` Newton's
-/// first-order update `normalize(r + 0.5 (w, 0) r dt)` (kernels.py
-/// `jcalc_integrate`). Metal: `steel_rotation_step`.
+/// Rotation by the world angular velocity `w` over `dt`: Newton's first-order
+/// update `normalize(r + 0.5 (w, 0) r dt)` (kernels.py `jcalc_integrate`).
+/// Metal: `steel_rotation_step`.
 @inline(__always)
-func steelRotationStep(_ r: Quat, _ w: F3, _ dt: Float, newton: Bool) -> Quat {
-    if newton { return (r + Quat(real: 0, imag: w) * r * (0.5 * dt)).normalized }
-    let angle = simd_length(w) * dt
-    return angle > 1e-9 ? (Quat(angle: angle, axis: w / simd_length(w)) * r).normalized : r
+func steelRotationStep(_ r: Quat, _ w: F3, _ dt: Float) -> Quat {
+    (r + Quat(real: 0, imag: w) * r * (0.5 * dt)).normalized
 }
 
 extension SteelCPUSolver {
@@ -29,19 +26,12 @@ extension SteelCPUSolver {
 
     /// Integrate the pose from the position pass while committing the final
     /// velocity pass in one traversal. With no velocity pass the two inputs
-    /// alias. Passive scalar trees use nonlinear kinetic drift below; the
-    /// remaining joint layouts retain their existing integration path.
+    /// alias.
     func integrate(
         _ state: inout SteelState,
         positionVelocity: [Float], finalVelocity: [Float],
         dt: Float
     ) {
-        let initial = state
-        defer {
-            integrateScalarDrift(
-                initial, into: &state, positionVelocity: positionVelocity,
-                finalVelocity: finalVelocity, dt: dt)
-        }
         state.time += Double(dt)
         precondition(
             positionVelocity.count == model.dofCount
@@ -50,12 +40,11 @@ extension SteelCPUSolver {
         // generalized velocities here can inject energy into coupled bodies.
         // Newton's semi-implicit Euler is the exception: its free-root damping
         // and first-order rotation update are reproduced exactly.
-        let newtonIntegrator = options.integrator == .semiImplicitEuler
         for j in 0..<model.jointCount {
             let type = SteelJointType(rawValue: model.jointType[j])!
             let ds = Int(model.jointQdStart[j])
             let cs = Int(model.jointQStart[j])
-            if model.jointIsPrescribed(j) && (newtonIntegrator || type != .free || !kinematicArticulations[Int(model.jointArticulation[j])]) { continue }
+            if model.jointIsPrescribed(j) { continue }
             switch type {
             case .fixed:
                 break
@@ -72,7 +61,7 @@ extension SteelCPUSolver {
                 var r = Quat(
                     ix: state.q[cs], iy: state.q[cs + 1],
                     iz: state.q[cs + 2], r: state.q[cs + 3])
-                r = steelRotationStep(r, w, dt, newton: newtonIntegrator)
+                r = steelRotationStep(r, w, dt)
                 state.q[cs] = r.imag.x
                 state.q[cs + 1] = r.imag.y
                 state.q[cs + 2] = r.imag.z
@@ -102,21 +91,7 @@ extension SteelCPUSolver {
                     iz: state.q[cs + 5], r: state.q[cs + 6])
                 // Lever from the child anchor to the COM in anchor coords.
                 let rAc = model.jointXc[j].inverse.point(model.bodyCom[child])
-                var rNew = steelRotationStep(r, w, dt, newton: newtonIntegrator)
-                let art = Int(model.jointArticulation[j])
-                let useFreeFlow = freeRotationFlows[art]
-                let initialBodyRotation = (r * model.jointXc[j].rotation.inverse).normalized
-                let effectiveInertia = model.bodyInertia[child] + F3(repeating: model.armature[ds + 3])
-                if useFreeFlow {
-                    let bodyOmega = initialBodyRotation.inverse.act(w)
-                    if let drift = SteelFreeRotation.drift(inertia: effectiveInertia, velocity: bodyOmega, dt: dt) {
-                        rNew = (initialBodyRotation * drift * model.jointXc[j].rotation).normalized
-                    } else {
-                        // Checked run reports bounded nonlinear failure as an
-                        // invalid state; never silently fall back to Euler.
-                        rNew = Quat(vector: SIMD4<Float>(repeating: .nan))
-                    }
-                }
+                let rNew = steelRotationStep(r, w, dt)
                 if isRoot {
                     // Reconstruct the anchor from the integrated COM: kills
                     // the O(ω²·|r|·dt²) drift of the linearized update.
@@ -143,17 +118,8 @@ extension SteelCPUSolver {
                     // rate, act on the stored velocity after advancing pose.
                     let material = model.bodyMotionParameters[child]
                     vFinal *= max(1 - material.y * dt, 0)
-                    if newtonIntegrator || material.x >= 0 {
-                        let angular = material.x >= 0 ? material.x : options.angularDamping
-                        wFinal *= max(1 - angular * dt, 0)
-                    }
-                }
-                if useFreeFlow {
-                    // The split velocity pass may differ from the pose pass.
-                    // Transport its own angular momentum into the new frame.
-                    let momentum = initialBodyRotation.act(effectiveInertia * initialBodyRotation.inverse.act(wFinal))
-                    let finalBodyRotation = (rNew * model.jointXc[j].rotation.inverse).normalized
-                    wFinal = finalBodyRotation.act(finalBodyRotation.inverse.act(momentum) / effectiveInertia)
+                    let angular = material.x >= 0 ? material.x : options.angularDamping
+                    wFinal *= max(1 - angular * dt, 0)
                 }
                 state.qd[ds] = vFinal.x
                 state.qd[ds + 1] = vFinal.y
@@ -168,7 +134,7 @@ extension SteelCPUSolver {
     /// Newton uses one speed scale per articulation for its scalar joint DOFs.
     /// A fused drive is excluded from both the limiting ratio and the scaling.
     private func prescaleJointVelocities(dt: Float) {
-        guard options.integrator == .semiImplicitEuler, !speedLimitedArticulations.isEmpty else { return }
+        guard !speedLimitedArticulations.isEmpty else { return }
         let fused = options.fuseJointVelocityLimits && options.velocityLimitActivationFraction.isFinite
         for art in speedLimitedArticulations {
             let joints = Int(model.articulationJointStart[art])..<Int(model.articulationJointStart[art + 1])
@@ -200,7 +166,7 @@ extension SteelCPUSolver {
         qdWork = state.qd
         prescaleJointVelocities(dt: dt)
         forwardKinematics(state)
-        inverseDynamics(state, dt: dt, freeDrift: true)
+        inverseDynamics(state, dt: dt)
         computeTau(state, dt: dt)
         var now = DispatchTime.now().uptimeNanoseconds
         lastStageTimings.forwardInverseDynamics = Double(now - stageStart) * 1e-9
@@ -223,7 +189,6 @@ extension SteelCPUSolver {
         stageStart = now
         predictor(state, dt: dt)
         evaluateJointFrictionLoads(state)
-        predictScalarDrift(state, dt: dt)
         now = DispatchTime.now().uptimeNanoseconds
         lastStageTimings.forwardInverseDynamics += Double(now - stageStart) * 1e-9
     }

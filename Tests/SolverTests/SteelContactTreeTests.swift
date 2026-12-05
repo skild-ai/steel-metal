@@ -23,6 +23,9 @@ final class SteelContactTreeTests: XCTestCase {
     }
     private var options: SteelOptions {
         var o = SteelOptions()
+        // steel-metal's patch wrench, friction law (not Newton's defaults)
+        o.patchWrenchContacts = true
+        o.frictionModel = .steelMetal
         o.contactRegularization = 0
         o.angularDamping = 0
         o.iterations = 12
@@ -325,6 +328,9 @@ final class SteelContactTreeTests: XCTestCase {
             model.groundEnabled = mode != "floating"
             if mode == "weld" { model.collisionExcluded.insert(1) }
             var options = SteelOptions()
+            // steel-metal's patch wrench, friction law (not Newton's defaults)
+            options.patchWrenchContacts = true
+            options.frictionModel = .steelMetal
             options.contactRegularization = 0
             options.angularDamping = 0
             let cpu = SteelCPUSolver(model: model, options: options)
@@ -376,6 +382,9 @@ final class SteelContactTreeTests: XCTestCase {
         }
         let model = SteelModel(articulations: parts, worlds: 1)
         var options = SteelOptions()
+        // steel-metal's patch wrench, friction law (not Newton's defaults)
+        options.patchWrenchContacts = true
+        options.frictionModel = .steelMetal
         options.contactRegularization = 0
         options.angularDamping = 0
         let cpu = SteelCPUSolver(model: model, options: options)
@@ -411,6 +420,9 @@ final class SteelContactTreeTests: XCTestCase {
                     }
                     let model = SteelModel(articulations: bodies, worlds: 1)
                     var options = SteelOptions()
+                    // steel-metal's patch wrench, friction law (not Newton's defaults)
+                    options.patchWrenchContacts = true
+                    options.frictionModel = .steelMetal
                     options.contactRegularization = 0
                     options.angularDamping = 0
                     let cpu = SteelCPUSolver(

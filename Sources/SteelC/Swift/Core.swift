@@ -304,6 +304,10 @@ final class SteelModelBuilder {
             throw SteelCError.invalid(
                 "link \(index): passive stiffness/damping need a revolute, prismatic or ball joint")
         }
+        if type == .ball && link.passive_stiffness != 0 {
+            // Newton integrates passive springs on scalar coordinates only; ball damping is kept.
+            throw SteelCError.invalid("link \(index): a ball joint takes passive damping but no passive stiffness")
+        }
         for (name, value) in [
             ("effort_limit", link.effort_limit), ("velocity_limit", link.velocity_limit),
             ("limit_lower", link.limit_lower), ("limit_upper", link.limit_upper),

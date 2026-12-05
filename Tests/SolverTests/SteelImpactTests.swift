@@ -31,7 +31,7 @@ final class SteelImpactTests: XCTestCase {
                                 pointB: p, thicknessB: 0, normal: F3(0, 0, -1), friction: 0),
                             material: RigidContactMaterial(restitution: 0))
                     }
-                    var options = SteelOptions()
+                    var options = SteelOptions.steelNative
                     options.contactRegularization = 0
                     options.angularDamping = 0
                     for backend in ["cpu", "serial"] {
@@ -58,6 +58,42 @@ final class SteelImpactTests: XCTestCase {
         }
     }
 
+    /// The default (Newton) friction patches on a hand-built model: no patch
+    /// leaf table, ground contacts on shape -1. Both backends must step it.
+    func testDefaultFrictionPatchesStepHandBuiltGroundContacts() throws {
+        let dt: Float = 1 / 120, gap: Float = 0.002
+        var model = SteelModel(
+            articulations: [SteelSystemTests.freeBox(half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 0.1 + gap))],
+            worlds: 1, gravity: F3(0, 0, -9.81))
+        model.contactBodyOfShape = [0]
+        var contacts = RigidContactStream(capacity: 4)
+        for (i, p) in [F3(-0.1, -0.1, 0), F3(0.1, -0.1, 0), F3(0.1, 0.1, 0), F3(-0.1, 0.1, 0)].enumerated() {
+            contacts.append(
+                RigidContactRecord(
+                    shapeA: 0, shapeB: -1, worldIndex: 0, feature: Int32(i), pointA: p - F3(0, 0, 0.1), thicknessA: 0,
+                    pointB: p, thicknessB: 0, normal: F3(0, 0, -1), friction: 0.5),
+                material: RigidContactMaterial(restitution: 0))
+        }
+        var heights: [Float] = []
+        for backend in ["cpu", "serial"] {
+            var state = SteelState(model: model)
+            state.qd[2] = -1
+            if backend == "cpu" {
+                try SteelCPUSolver(model: model, options: SteelOptions()).step(&state, contacts: contacts, dt: dt)
+            } else {
+                let gpu = try SteelMetalSolver(model: model, options: SteelOptions())
+                gpu.upload(state)
+                try gpu.run(steps: 1, dt: dt, contacts: contacts)
+                gpu.download(into: &state)
+            }
+            XCTAssertTrue((state.q + state.qd).allSatisfy(\.isFinite), backend)
+            XCTAssertGreaterThan(state.q[2], 0.1 - 1e-4, "no penetration: \(backend)")
+            XCTAssertLessThan(state.q[2], 0.1 + gap, "the speculative contact caught the box: \(backend)")
+            heights.append(state.q[2])
+        }
+        XCTAssertEqual(heights[0], heights[1], accuracy: 1e-5)
+    }
+
     func testPackedRotatingImpactsKeepWorldsIndependent() throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
         let box = SteelSystemTests.freeBox(
@@ -67,7 +103,7 @@ final class SteelImpactTests: XCTestCase {
         var model = SteelModel(articulations: [box, dummy], worlds: 33, gravity: .zero)
         model.groundRestitution = 1
         model.groundFriction = 0
-        var options = SteelOptions()
+        var options = SteelOptions.steelNative
         options.angularDamping = 0
         options.contactRegularization = 0
         options.velocityIterations = 0
@@ -119,7 +155,7 @@ final class SteelImpactTests: XCTestCase {
                     var model = SteelModel(articulations: [box, dummy], worlds: 1, gravity: .zero)
                     model.groundRestitution = restitution
                     model.groundFriction = 0
-                    var options = SteelOptions()
+                    var options = SteelOptions.steelNative
                     options.angularDamping = 0
                     options.frictionEnabled = false
                     options.contactRegularization = 0
@@ -209,7 +245,7 @@ final class SteelImpactTests: XCTestCase {
                 ])
             var model = SteelModel(articulations: [art], worlds: 1, gravity: F3(10, 0, 10))
             model.groundFriction = 0
-            var options = SteelOptions()
+            var options = SteelOptions.steelNative
             options.contactRegularization = 0
             options.angularDamping = 0
             options.velocityIterations = 0
@@ -271,7 +307,7 @@ final class SteelImpactTests: XCTestCase {
                     initial.qd[w * 12 + 2] = -speed
                 }
                 for metal in [false, true] {
-                    var options = SteelOptions()
+                    var options = SteelOptions.steelNative
                     options.angularDamping = 0
                     options.velocityIterations = 0
                     options.contactMargin = 0.1
@@ -335,7 +371,7 @@ final class SteelImpactTests: XCTestCase {
             for rate: Float in [60, 120, 240] {
                 for relaxation in [0, 1] {
                     for metal in [false, true] {
-                        var options = SteelOptions()
+                        var options = SteelOptions.steelNative
                         options.angularDamping = 0
                         options.contactRegularization = 0
                         options.contactMargin = 0.1
@@ -388,7 +424,7 @@ final class SteelImpactTests: XCTestCase {
                         initial.qd[w * 7] = side * 3
                     }
                     for relaxation in [0, 1] {
-                        var options = SteelOptions()
+                        var options = SteelOptions.steelNative
                         options.angularDamping = 0
                         options.velocityIterations = relaxation
                         for metal in [false, true] {
@@ -435,7 +471,7 @@ final class SteelImpactTests: XCTestCase {
             initial.qd[w * 18 + 12] = -1
         }
         for metal in [false, true] {
-            var options = SteelOptions()
+            var options = SteelOptions.steelNative
             options.angularDamping = 0
             var state = initial
             if metal {
@@ -492,7 +528,7 @@ final class SteelImpactTests: XCTestCase {
                 initial.q[w * 14 + 2] = w == 0 ? 0.6 : (w == 1 ? 0.1 : 0.1 + 3 * time - 0.5 * a * time * time)
                 initial.qd[w * 12 + 2] = w < 2 ? 0 : -3
             }
-            var options = SteelOptions()
+            var options = SteelOptions.steelNative
             options.angularDamping = 0
             options.contactMargin = 0.1
             let gpu = try SteelMetalSolver(
@@ -607,7 +643,7 @@ final class SteelImpactTests: XCTestCase {
                     var model = SteelModel(articulations: [art], worlds: 1)
                     model.groundRestitution = 1
                     model.groundFriction = 0
-                    var options = SteelOptions()
+                    var options = SteelOptions.steelNative
                     options.angularDamping = 0
                     options.velocityIterations = velocityIterations
                     let cpu = SteelCPUSolver(model: model, options: options)

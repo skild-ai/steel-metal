@@ -6,9 +6,9 @@ import Metal
 import Scene
 @testable import Solver
 
-/// `SteelOptions.newtonSteel` (Newton-compatible integration and contact/limit
+/// `SteelOptions()` (Newton-compatible integration and contact/limit
 /// treatment) and the masked history reset (Newton `reset(state, world_mask)`).
-final class SteelNewtonPresetTests: XCTestCase {
+final class SteelNewtonDefaultsTests: XCTestCase {
     /// Four revolute links with limits and implicit PD drives, started outside
     /// two limits with joint velocities: Newton's `chain_limits_drive` shape.
     static func drivenLimitedChain() -> SteelArticulation {
@@ -28,27 +28,28 @@ final class SteelNewtonPresetTests: XCTestCase {
         return SteelArticulation(bodies: Array(repeating: link, count: 4), joints: joints)
     }
 
-    func testPresetIsNewtonsSchedule() {
-        let options = SteelOptions.newtonSteel
-        XCTAssertEqual(options.integrator, .semiImplicitEuler)
+    func testDefaultsAreNewtonsSchedule() {
+        let options = SteelOptions()
         XCTAssertEqual(options.massMatrixRelativeLoad, 0)
         XCTAssertEqual(options.impactModel, .steelBias)
         XCTAssertEqual(options.jointLimitActivationGap, 0.05)
         XCTAssertEqual(options.jointLimitActivationSpeedScale, 2)
         XCTAssertEqual(options.beta, 0.2)
         XCTAssertEqual(options.contactRegularization, 0)
+        XCTAssertEqual(options.contactSpeculativeScale, 1)
+        XCTAssertEqual(options.velocityLimitActivationFraction, 0)
+        XCTAssertEqual(options.maxDepenetrationVelocity, 1e6)
+        XCTAssertEqual(options.frictionModel, .newtonFixedNormal)
+        XCTAssertEqual(options.frictionAnchorBeta, 0.2)
+        XCTAssertEqual(options.sleepQuietTime, 0.5)
+        XCTAssertTrue(options.fuseJointVelocityLimits)
+        XCTAssertTrue(options.sleepRequiresPhysicalSupport)
+        XCTAssertFalse(options.patchWrenchContacts)
         XCTAssertFalse(options.contactWarmStart)
-        // The default stays steel-metal's own behaviour.
-        let defaults = SteelOptions()
-        XCTAssertEqual(defaults.integrator, .kineticFlows)
-        XCTAssertEqual(defaults.massMatrixRelativeLoad, 1e-5)
-        XCTAssertEqual(defaults.impactModel, .analyticTargets)
-        XCTAssertTrue(defaults.contactWarmStart)
     }
 
-    /// Under the preset neither backend runs a nonlinear flow, so the CPU
-    /// oracle and Metal integrate a driven, limited chain the same way (D3).
-    func testPresetDrivenLimitedChainAgreesAcrossBackends() throws {
+    /// The CPU oracle and Metal integrate a driven, limited chain the same way (D3).
+    func testDrivenLimitedChainAgreesAcrossBackends() throws {
         let model = SteelModel(articulations: [Self.drivenLimitedChain()], worlds: 2)
         var initial = SteelState(model: model)
         for w in 0..<2 {
@@ -56,11 +57,9 @@ final class SteelNewtonPresetTests: XCTestCase {
             initial.q[w * 4 + 1] = -0.4  // outside the lower limit
             for k in 0..<4 { initial.qd[w * 4 + k] = (k % 2 == 0 ? 1.5 : -2.0) * Float(w + 1) }
         }
-        let options = SteelOptions.newtonSteel
+        let options = SteelOptions()
         let cpu = SteelCPUSolver(model: model, options: options)
-        XCTAssertFalse(cpu.scalarDriftArts.contains(true))
         let gpu = try SteelMetalSolver(model: model, options: options)
-        XCTAssertNil(gpu.linkedFlow)
         var expected = initial, actual = initial
         gpu.upload(actual)
         for step in 0..<120 {
