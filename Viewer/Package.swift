@@ -9,15 +9,18 @@ import PackageDescription
 // The root package stays simulation-only.
 //
 // Set METAL_SIM_RENDERER_PATH to point at a local metal-sim-renderer checkout during development.
-// Set STEEL_METAL_PATH in git worktrees whose folder is not named steel-metal (SwiftPM names a
-// path dependency after its folder, and a folder named "viewer" would read as a dependency cycle).
+// Resolve the parent from this manifest so SwiftPM identifies it correctly in renamed checkouts.
+// STEEL_METAL_PATH can still point at a different checkout during development.
 let environment = ProcessInfo.processInfo.environment
-let steelMetalPath = environment["STEEL_METAL_PATH"] ?? ".."
-let rendererDependency: Package.Dependency = if let localPath = environment["METAL_SIM_RENDERER_PATH"], !localPath.isEmpty {
-    .package(name: "metal-sim-renderer", path: localPath)
-} else {
-    .package(url: "https://github.com/LuckyIYI/metal-sim-renderer.git", branch: "main")
-}
+let steelMetalPath =
+    environment["STEEL_METAL_PATH"]
+    ?? URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().path
+let rendererDependency: Package.Dependency =
+    if let localPath = environment["METAL_SIM_RENDERER_PATH"], !localPath.isEmpty {
+        .package(name: "metal-sim-renderer", path: localPath)
+    } else {
+        .package(url: "https://github.com/LuckyIYI/metal-sim-renderer.git", branch: "main")
+    }
 
 let package = Package(
     name: "steel-viewer",
@@ -50,11 +53,18 @@ let package = Package(
                 .product(name: "Solver", package: "steel-metal"),
                 .product(name: "Assets", package: "steel-metal"),
             ]),
-        .executableTarget(name: "steel-viewer", dependencies: ["SteelViewer"]),
+        .target(
+            name: "SteelViewerEditor",
+            dependencies: [
+                "SteelViewer",
+                .product(name: "Scene", package: "steel-metal"),
+                .product(name: "Assets", package: "steel-metal"),
+            ], resources: [.copy("Resources/Robots")]),
+        .executableTarget(name: "steel-viewer", dependencies: ["SteelViewer", "SteelViewerEditor"]),
         .testTarget(
             name: "SteelViewerTests",
             dependencies: [
-                "SteelViewer", "SteelViewerRender",
+                "SteelViewer", "SteelViewerRender", "SteelViewerEditor",
                 .product(name: "Scene", package: "steel-metal"),
                 .product(name: "Solver", package: "steel-metal"),
                 .product(name: "Assets", package: "steel-metal"),

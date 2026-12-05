@@ -4,7 +4,7 @@
 import simd
 
 /// Contact friction law of the solve (Documentation/Friction.md).
-public enum SteelFrictionModel: String, Sendable, CaseIterable, Hashable {
+public enum SteelFrictionModel: String, Sendable, Codable, CaseIterable, Hashable {
     /// steel-metal's own law: coupled tangent disk with a static/kinetic band,
     /// slip events, Steel's material anchors and (with `patchWrenchContacts`)
     /// patch-wrench rows.
@@ -105,7 +105,7 @@ extension SteelOptions {
 
 /// `friction_combine` / `restitution_combine`, PhysX's material combine modes;
 /// `kernels.py` `combine_coefficient_pair`).
-public enum SteelMaterialCombine: Int32, Sendable, CaseIterable, Hashable {
+public enum SteelMaterialCombine: Int32, Sendable, Codable, CaseIterable, Hashable {
     case average = 0
     case min = 1
     case multiply = 2

@@ -69,7 +69,7 @@ public struct SceneDescription: Sendable {
 
     /// Solver settings. The compiler writes `contactMargin` (from the shapes' gaps) and, when free
     /// bodies set it, `angularDamping`; everything else is passed through.
-    public struct Solver: Sendable {
+    public struct Solver: Sendable, Codable {
         public var solveMode: SteelSolveMode
         public var options: SteelOptions
         public var articulatedContactResponse: SteelArticulatedContactResponse
@@ -117,8 +117,8 @@ public struct SceneDescription: Sendable {
     }
 
     /// An actuator of the source model: which joint dof it moves and how.
-    public struct Actuator: Sendable, Equatable {
-        public enum Kind: String, Sendable {
+    public struct Actuator: Sendable, Equatable, Codable {
+        public enum Kind: String, Sendable, Codable {
             /// A position servo (drive stiffness, and damping when given).
             case position
             /// A velocity servo (drive damping).
