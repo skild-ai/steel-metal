@@ -48,10 +48,16 @@ def test_row_capacity_overflow():
     ([sm.Link(axis=(0.0, 0.0, 0.0))], "axis"),
     ([sm.Link(limits=(1.0, -1.0))], "limit_lower"),
     ([sm.Link(joint="fixed", passive_damping=1.0)], "passive"),
+    ([sm.Link(), sm.Link(joint="ball", parent=0, passive_stiffness=12.0)], "no passive stiffness"),
 ])
 def test_invalid_models_are_rejected(links, message):
     with pytest.raises(sm.InvalidArgumentError, match=message):
         sm.Sim(sm.Model().add_articulation(links), worlds=1)
+
+
+def test_ball_passive_damping_is_accepted():
+    sm.Sim(sm.Model().add_articulation([sm.Link(), sm.Link(joint="ball", parent=0, passive_damping=0.7)]),
+           worlds=1).close()
 
 
 def test_invalid_sim_arguments():

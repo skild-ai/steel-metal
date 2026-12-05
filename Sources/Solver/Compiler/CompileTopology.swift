@@ -201,7 +201,7 @@ extension CompileBuilder {
     mutating func passiveMaterial(_ j: Int, type: SteelJointType) throws -> (stiffness: Float, damping: Float) {
         let dofs = d.joints[j].dofs
         guard !dofs.isEmpty else { return (0, 0) }
-        let k = dofs.map(\.passiveStiffness), c = dofs.map(\.passiveDamping), ref = dofs.map(\.springReference)
+        let k = dofs.map(\.passiveStiffness), c = dofs.map(\.passiveDamping)
         let loc = "joints[\(j)] (\(d.joints[j].name))"
         if type == .d6 { return (0, 0) }
         if type == .free || type == .fixed {
@@ -213,13 +213,12 @@ extension CompileBuilder {
             }
             return (0, 0)
         }
-        if type == .ball && zip(k, ref).contains(where: { $0 != 0 && $1 != 0 }) {
-            try report(
-                .passiveSpring, "\(loc).springReference",
-                "a ball spring's rest pose is the identity orientation")
-        }
-        if type == .ball && Set(k).count > 1 {
-            try report(.passiveSpring, loc, "a native ball spring uses isotropic stiffness")
+        if type == .ball {
+            // Newton integrates passive springs on scalar coordinates only; ball damping is kept.
+            if k.contains(where: { $0 != 0 }) {
+                try report(.passiveSpring, "\(loc).passiveStiffness", "passive spring on a ball joint")
+            }
+            return (0, Float(c[0]))
         }
         return (Float(k[0]), Float(c[0]))
     }

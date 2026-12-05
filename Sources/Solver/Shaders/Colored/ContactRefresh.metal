@@ -216,6 +216,13 @@ struct Refresh {
     // another (a row of touching spheres, a stack) waits a few rounds instead of one round per
     // link, as an order by index would make it. Consecutive contacts from one patch can bid as a
     // single job. The winning thread colors its rows in order.
+#if HAS_MESH_SDF
+    // The geometry kind of a contact's shape (narrow phase records valid shape indices).
+    uint shape_kind(uint shape) const { return uint(scene_f[SF_SHAPE + shape * 7u + 6u].x); }
+    bool touches_mesh_sdf(ManifoldContactIDs ids) const {
+        return shape_kind(ids.words.y) == geometry_mesh_sdf || shape_kind(ids.words.z) == geometry_mesh_sdf;
+    }
+#endif
     void mark_uncolored(uint first, uint stride, uint found) const {
         const Bodies bodies{scene_f};
         for (uint c = first; c < found; c += stride) {
@@ -231,14 +238,17 @@ struct Refresh {
                 const auto old = ManifoldContactIDs::from_storage(candidates[prev + 2u]);
                 bool same_patch = old.a() == ids.a() && old.b() == ids.b();
 #if HAS_MESH_SDF
-                same_patch = same_patch && all(old.words.yz == ids.words.yz);
-                if (same_patch && a >= 0 && b >= 0) {
-                    // Mesh-convex contacts come from separate triangle manifolds. Let both sides
-                    // of a grip build load during the sweep by bidding each witness separately.
-                    const uint kind_a = uint(scene_f[SF_SHAPE + ids.words.y * 7u + 6u].x);
-                    const uint kind_b = uint(scene_f[SF_SHAPE + ids.words.z * 7u + 6u].x);
-                    // NarrowPhase orders the lower geometry kind first; a plane (1) has its own vertex path.
-                    if (kind_b == geometry_mesh_sdf && kind_a > 1u && kind_a != geometry_mesh_sdf) same_patch = false;
+                // HAS_MESH_SDF is scene-wide: split runs only where a contact touches a mesh SDF,
+                // so runs of primitive contacts bid exactly as in a scene without one.
+                if (same_patch && (touches_mesh_sdf(ids) || touches_mesh_sdf(old))) {
+                    same_patch = all(old.words.yz == ids.words.yz);
+                    if (same_patch && a >= 0 && b >= 0) {
+                        // Mesh-convex contacts come from separate triangle manifolds. Let both sides
+                        // of a grip build load during the sweep by bidding each witness separately.
+                        const uint kind_a = shape_kind(ids.words.y), kind_b = shape_kind(ids.words.z);
+                        // NarrowPhase orders the lower geometry kind first; a plane (1) has its own vertex path.
+                        if (kind_b == geometry_mesh_sdf && kind_a > 1u && kind_a != geometry_mesh_sdf) same_patch = false;
+                    }
                 }
 #endif
                 if (same_patch && candidates[prev + 5u].z != never

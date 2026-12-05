@@ -50,6 +50,40 @@ final class SceneDescriptionCompileTests: XCTestCase {
         XCTAssertEqual(solver.bodyPoses(world: 1)[2], 0.019, accuracy: 1e-6)
     }
 
+    /// A scene's mesh SDF build splits contact runs by shape only for contacts that touch a mesh
+    /// SDF: a compound primitive body bids, colors and solves bit for bit as it does without an
+    /// unrelated, collision-filtered mesh SDF in the scene.
+    func testUnrelatedMeshSDFLeavesCompoundPrimitiveContactsUnchanged() throws {
+        func run(withMesh: Bool) throws -> (stages: Bool, poses: [Float]) {
+            let feet: [SceneDescription.Shape] = [-0.08, 0, 0.08].map { x in
+                .init(body: 0, pose: .translation(x, 0, -0.08), geometry: .box(halfExtents: SIMD3(0.03, 0.06, 0.03)))
+            }
+            var d = droppedBox(feet, height: 0.2)
+            let tilt = simd_quatd(angle: 0.15, axis: simd_normalize(SIMD3<Double>(1, 0.4, 0)))
+            d.joints[0] = .free("root", child: 0, pose: ScenePose(position: SIMD3(0, 0, 0.2), rotation: tilt))
+            d.joints[0].velocity = [0.3, 0, 0, 0, 0, 2]
+            d.solver.options = SteelOptions()
+            if withMesh {
+                let vertices = [F3(-0.04, -0.04, -0.02), F3(0.04, -0.04, -0.02), F3(0, 0.04, -0.02), F3(0, 0, 0.02)]
+                let mesh = SurfaceMesh(vertices: vertices, normals: [],
+                                       triangles: [(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)])
+                var far = SceneDescription.Shape(body: nil, pose: .translation(3, 3, 0.02),
+                                                 geometry: .meshSDF(try MeshSDF(mesh: mesh, resolution: 16)))
+                far.collisionGroup = 0
+                d.shapes.append(far)
+            }
+            let packed = try ColoredScenePacker.pack(try SceneCompiler.coloredInput(d))
+            let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+            let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+            try solver.advance(frames: 40, substeps: 4, dt: 1.0 / 60)
+            return (solver.stages.contains(.meshSDFContacts), solver.bodyPoses(world: 0))
+        }
+        let plain = try run(withMesh: false), meshed = try run(withMesh: true)
+        XCTAssertFalse(plain.stages)
+        XCTAssertTrue(meshed.stages)
+        XCTAssertEqual(meshed.poses, plain.poses)
+    }
+
     func testPredictiveMeshPlaneContactPreservesTangentialTravel() throws {
         let vertices = [F3(-0.04, -0.04, -0.02), F3(0.04, -0.04, -0.02),
                         F3(0, 0.04, -0.02), F3(0, 0, 0.02)]
@@ -939,6 +973,22 @@ final class SceneDescriptionCompileTests: XCTestCase {
             guard case .unsupported(let issue) = error as? SceneCompileError else { return XCTFail("\(error)") }
             XCTAssertEqual(issue.feature, .malformed)
             XCTAssertEqual(issue.location, "joints[0] (root).dofs")
+        }
+    }
+
+    /// Newton integrates passive springs on scalar coordinates only, so an authored ball stiffness
+    /// is reported rather than silently dropped; ball damping still compiles.
+    func testBallPassiveStiffnessIsRejectedAndBallDampingCompiles() throws {
+        var d = droppedBox([])
+        d.bodies.append(.box(name: "link", mass: 1, halfExtents: SIMD3(repeating: 0.1)))
+        d.joints.append(.init(name: "ball", kind: .ball, parent: 0, child: 1))
+        for i in d.joints[1].dofs.indices { d.joints[1].dofs[i].passiveDamping = 0.7 }
+        XCTAssertNoThrow(try SceneCompiler.compile(d))
+        d.joints[1].dofs[2].passiveStiffness = 12
+        XCTAssertThrowsError(try SceneCompiler.compile(d)) { error in
+            guard case .unsupported(let issue) = error as? SceneCompileError else { return XCTFail("\(error)") }
+            XCTAssertEqual(issue.feature, .passiveSpring)
+            XCTAssertEqual(issue.location, "joints[1] (ball).passiveStiffness")
         }
     }
 

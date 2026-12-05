@@ -86,8 +86,8 @@
 extern "C" {
 #endif
 
-/* Version 1: unified C ABI for Steel Metal. */
-#define STEEL_ABI_VERSION 2u
+/* Version 3: the kinetic-flow preset is gone and "default" means the former Newton preset. */
+#define STEEL_ABI_VERSION 3u
 
 typedef int32_t steel_status;
 enum {
