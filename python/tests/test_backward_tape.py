@@ -781,9 +781,18 @@ def test_warm_contact_sequence_transfers_load_to_an_articulated_joint(monkeypatc
         np.testing.assert_allclose(mlx_vjp(tape, 0*seed, seed), expected,
                                    atol=2e-5, rtol=1e-4)
 
+        import ctypes
         import mlx.core as mx
+        from steel_metal import _native
         from steel_metal.backward_mlx import MLXRecording
+
+        buffer = ctypes.c_void_p()
+        with pytest.raises(sm.UnsupportedModelError, match="freeColumns"):
+            _native.check(_native.lib.steel_backward_recorded_buffer(
+                tape._handle, _native.BackwardBuffer.FREE_COLUMNS, ctypes.byref(buffer)))
         recording = MLXRecording(tape)
+        assert recording.buffers == []
+        assert [x.shape for x in recording.contact] == [(5, 0), (5, 0, 3), (5, 0)]
         vseed = mx.array(seed)
         with monkeypatch.context() as patch:
             def dense_columns(_):

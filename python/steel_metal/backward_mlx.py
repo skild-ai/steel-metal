@@ -126,47 +126,16 @@ class MLXRecording:
         tape = steps[0]
         self.w, self.n, self.p = tape._sim.worlds, tape._sim.dofs_per_world, tape._count
         w, n, p = self.w, self.n, self.p
-        shapes = [(w, n, n), (w, p, n, 4), (w, p, 16), (w, n, 2)]
-        shapes.extend([(w, 2 * n, n), (w, n, n), (w, n, 4)])
-        indices = [
-            BackwardBuffer.FACTORS, BackwardBuffer.PROBE_JACOBIAN, BackwardBuffer.PROBE_SAMPLES,
-            BackwardBuffer.DRIVE_GAINS, BackwardBuffer.FREE_COLUMNS, BackwardBuffer.EFFECTIVE_MASS,
-            BackwardBuffer.ACTIVE_DRIVES,
-        ]
-        capacity = ctypes.c_uint32()
-        _native.check(
-            _native.lib.steel_backward_get_contact_row_capacity(
-                tape._handle, ctypes.byref(capacity)
-            )
-        )
         has_executed = getattr(_native.lib, "steel_backward_has_executed_response", None)
         executed = ctypes.c_uint32()
         if has_executed is not None:
             _native.check(has_executed(tape._handle, ctypes.byref(executed)))
-        if not executed.value or p:
-            indices.extend([BackwardBuffer.CONTACT_BASIS, BackwardBuffer.CONTACT_GEOMETRY])
-            shapes.extend([(w, capacity.value * (n + 1) + 1, 2), (w, capacity.value, n)])
-        count_rotations = getattr(_native.lib, "steel_backward_rigid_rotation_count", None)
-        if count_rotations is not None:
-            count = ctypes.c_uint32()
-            _native.check(count_rotations(tape._handle, ctypes.byref(count)))
-            if count.value:
-                indices.append(BackwardBuffer.RIGID_DRIFT)
-                shapes.append((w, count.value, 16, 4))
-        has_response = getattr(_native.lib, "steel_backward_has_constraint_response", None)
-        if has_response is not None:
-            flag = ctypes.c_uint32()
-            _native.check(has_response(tape._handle, ctypes.byref(flag)))
-            if flag.value:
-                indices.append(BackwardBuffer.CONSTRAINT_RESPONSE)
-                shapes.append((w, 2, n, n, 4))
-        self.buffers = [
-            mx.zeros(shape)
-            if 0 in shape
-            else mx.from_dlpack(_RecordedBuffer(tape, i, shape), copy=False)
-            for i, shape in zip(indices, shapes, strict=True)
-        ]
-        by_kind = dict(zip(indices, self.buffers, strict=True))
+        if tape._endpoint:
+            self.buffers = []
+            by_kind = {}
+        else:
+            by_kind = self._contact_buffers(tape, bool(executed.value))
+            self.buffers = list(by_kind.values())
         self.rigid_rotations = by_kind.get(BackwardBuffer.RIGID_DRIFT)
         self.constraint_response = by_kind.get(BackwardBuffer.CONSTRAINT_RESPONSE)
         self._executed = bool(executed.value)
@@ -193,6 +162,46 @@ class MLXRecording:
         self._tape = tape
         dt = tape._sim.dt
         self.params = mx.array([dt, dt, tape._band, tape._friction, w, p])
+
+    def _contact_buffers(self, tape, executed):
+        w, n, p = self.w, self.n, self.p
+        shapes = [(w, n, n), (w, p, n, 4), (w, p, 16), (w, n, 2)]
+        shapes.extend([(w, 2 * n, n), (w, n, n), (w, n, 4)])
+        indices = [
+            BackwardBuffer.FACTORS, BackwardBuffer.PROBE_JACOBIAN, BackwardBuffer.PROBE_SAMPLES,
+            BackwardBuffer.DRIVE_GAINS, BackwardBuffer.FREE_COLUMNS, BackwardBuffer.EFFECTIVE_MASS,
+            BackwardBuffer.ACTIVE_DRIVES,
+        ]
+        capacity = ctypes.c_uint32()
+        _native.check(
+            _native.lib.steel_backward_get_contact_row_capacity(
+                tape._handle, ctypes.byref(capacity)
+            )
+        )
+        if not executed or p:
+            indices.extend([BackwardBuffer.CONTACT_BASIS, BackwardBuffer.CONTACT_GEOMETRY])
+            shapes.extend([(w, capacity.value * (n + 1) + 1, 2), (w, capacity.value, n)])
+        count_rotations = getattr(_native.lib, "steel_backward_rigid_rotation_count", None)
+        if count_rotations is not None:
+            count = ctypes.c_uint32()
+            _native.check(count_rotations(tape._handle, ctypes.byref(count)))
+            if count.value:
+                indices.append(BackwardBuffer.RIGID_DRIFT)
+                shapes.append((w, count.value, 16, 4))
+        has_response = getattr(_native.lib, "steel_backward_has_constraint_response", None)
+        if has_response is not None:
+            flag = ctypes.c_uint32()
+            _native.check(has_response(tape._handle, ctypes.byref(flag)))
+            if flag.value:
+                indices.append(BackwardBuffer.CONSTRAINT_RESPONSE)
+                shapes.append((w, 2, n, n, 4))
+        return {
+            kind: (
+                mx.zeros(shape) if 0 in shape
+                else mx.from_dlpack(_RecordedBuffer(tape, kind, shape), copy=False)
+            )
+            for kind, shape in zip(indices, shapes, strict=True)
+        }
 
     @property
     def executed_response(self):
@@ -327,6 +336,9 @@ class MLXRecording:
     @property
     def contact(self):
         """Per-probe normal impulse, total world impulse xyz, and final substep impulse magnitude."""
+        if self.p == 0:
+            empty = mx.zeros((self.w, 0))
+            return empty, mx.zeros((self.w, 0, 3)), empty
         sample = self.buffers[2]
         normal, impulse, last = sample[..., 8], sample[..., 12:15], sample[..., 15]
         for r in self._following:

@@ -49,10 +49,13 @@ public final class SteelBackwardTape {
     }
     private let resident: SteelResidentSolver
     private let solver: SteelMetalSolver
-    private let captureFactors, captureDrives, captureProbes, accumulateLoad, backward: MTLComputePipelineState
-    private let factorBlocks, coordinates, wrappedDrives, sites, factors, gains, jacobian, samples: MTLBuffer
+    private struct ContactCapture {
+        let captureFactors, captureDrives, captureProbes, accumulateLoad: MTLComputePipelineState
+        let factorBlocks, coordinates, wrappedDrives, sites, factors, gains, jacobian, samples: MTLBuffer
+    }
+    private var contactCapture: ContactCapture?
     private struct FreeMotion {
-        let prepare, factorize, differentiate, rotation, backward, impulseForce: MTLComputePipelineState
+        let prepare, factorize, differentiate, rotation, impulseForce: MTLComputePipelineState
         let factorLanes: Int
         let tree, columns, effective, active, acceleration: MTLBuffer
     }
@@ -118,6 +121,48 @@ public final class SteelBackwardTape {
         guard w <= maxIndex / n / n, probes.count <= maxIndex / w / n else {
             throw fail("tape exceeds the device indexing range")
         }
+        func finite(_ p: SIMD3<Float>) -> Bool { p.x.isFinite && p.y.isFinite && p.z.isFinite }
+        var center = SIMD4<Float>.zero, size = SIMD4<Float>.zero
+        switch terrain {
+        case .plane(let height):
+            guard height.isFinite else { throw fail("invalid plane height") }
+            center.z = height
+        case .box(let middle, let half):
+            guard finite(middle), finite(half), half.x > 0, half.y > 0, half.z > 0 else { throw fail("invalid box") }
+            center = SIMD4(middle, 0)
+            size = SIMD4(half, 1)
+        }
+        let counts = Dictionary(grouping: probes, by: \.link).mapValues(\.count)
+        let siteData: [Site] = try probes.map { p in
+            guard (0..<b).contains(p.link),
+                (0..<w).allSatisfy({ m.articulationDofCount[Int(m.jointArticulation[$0 * b + p.link])] > 0 }),
+                finite(p.point), p.radius.isFinite, p.radius >= 0
+            else { throw fail("invalid probe link, point or radius") }
+            return Site(pointRadius: SIMD4(p.point, p.radius), body: UInt32(p.link), share: 1 / Float(counts[p.link]!))
+        }
+        self.solver = solver
+        self.resident = resident
+        self.barrierEnergy = barrierEnergy
+        dofCount = m.dofCount
+        siteCount = w * probes.count
+        config = Config(
+            worlds: UInt32(w), bodies: UInt32(b), probes: UInt32(probes.count), maxRows: UInt32(solver.maxRows),
+            duration: 0, dt: 0, band: band, friction: friction, center: center, halfSize: size, hasBodyDamping: solver.hasBodyDamping ? 1 : 0)
+        try enableFreeMotion(finiteDifference: finiteDifference)
+        if requiresContactBlocks {
+            contactCapture = try makeContactCapture(siteData)
+            try enableContactRows()
+            try enableContactGeometry(supportModes: finiteDifference)
+        }
+        if !hasExecutedResponse && SteelAffineConstraintResponse.applies(to: solver) {
+            affineConstraints = try SteelAffineConstraintResponse(solver: solver)
+            config.hasConstraintResponse = 1
+        }
+    }
+
+    private func makeContactCapture(_ siteData: [Site]) throws -> ContactCapture {
+        let m = solver.model, w = m.worldCount, n = m.dofCount / w, b = m.bodyCount / w
+        func fail(_ reason: String) -> SteelConfigurationError { .unsupported("serial backward tape: " + reason) }
         // Each native factor is local to its articulation. The contact Jacobian
         // spans both endpoints in the world's concatenated generalized coordinates.
         var blocks = Array(repeating: SIMD4<Int32>.zero, count: m.dofCount)
@@ -147,33 +192,6 @@ public final class SteelBackwardTape {
                 }
             }
         }
-        func finite(_ p: SIMD3<Float>) -> Bool { p.x.isFinite && p.y.isFinite && p.z.isFinite }
-        var center = SIMD4<Float>.zero, size = SIMD4<Float>.zero
-        switch terrain {
-        case .plane(let height):
-            guard height.isFinite else { throw fail("invalid plane height") }
-            center.z = height
-        case .box(let middle, let half):
-            guard finite(middle), finite(half), half.x > 0, half.y > 0, half.z > 0 else { throw fail("invalid box") }
-            center = SIMD4(middle, 0)
-            size = SIMD4(half, 1)
-        }
-        let counts = Dictionary(grouping: probes, by: \.link).mapValues(\.count)
-        let siteData: [Site] = try probes.map { p in
-            guard (0..<b).contains(p.link),
-                (0..<w).allSatisfy({ m.articulationDofCount[Int(m.jointArticulation[$0 * b + p.link])] > 0 }),
-                finite(p.point), p.radius.isFinite, p.radius >= 0
-            else { throw fail("invalid probe link, point or radius") }
-            return Site(pointRadius: SIMD4(p.point, p.radius), body: UInt32(p.link), share: 1 / Float(counts[p.link]!))
-        }
-        self.solver = solver
-        self.resident = resident
-        self.barrierEnergy = barrierEnergy
-        dofCount = m.dofCount
-        siteCount = w * probes.count
-        config = Config(
-            worlds: UInt32(w), bodies: UInt32(b), probes: UInt32(probes.count), maxRows: UInt32(solver.maxRows),
-            duration: 0, dt: 0, band: band, friction: friction, center: center, halfSize: size, hasBodyDamping: solver.hasBodyDamping ? 1 : 0)
         let options = MTLCompileOptions()
         options.preprocessorMacros = ["BACKWARD_DOFS": NSNumber(value: n)]
         let library = try SteelShaderResources.library(
@@ -181,17 +199,10 @@ public final class SteelBackwardTape {
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try SteelShaderResources.backwardPipeline(name, in: library)
         }
-        captureFactors = try pipeline("backward_factors")
-        captureDrives = try pipeline("backward_drives")
-        captureProbes = try pipeline("backward_probes")
-        accumulateLoad = try pipeline("backward_load")
-        backward = try pipeline("backward_backward")
         func buffer(_ bytes: Int) throws -> MTLBuffer {
             guard bytes <= solver.device.maxBufferLength,
                 let result = solver.device.makeBuffer(length: max(16, bytes), options: .storageModeShared)
-            else {
-                throw fail("tape exceeds Metal buffer capacity")
-            }
+            else { throw fail("tape exceeds Metal buffer capacity") }
             return result
         }
         func upload<T>(_ values: [T]) throws -> MTLBuffer {
@@ -199,26 +210,16 @@ public final class SteelBackwardTape {
             values.withUnsafeBytes { if let base = $0.baseAddress { memcpy(b.contents(), base, $0.count) } }
             return b
         }
-        factorBlocks = try upload(blocks)
-        coordinates = try upload(coords)
-        wrappedDrives = try upload(m.dofJoint.map { joint -> Int32 in
+        let wrapped = m.dofJoint.map { joint -> Int32 in
             solver.options.integrator != .semiImplicitEuler
                 && m.jointType[Int(joint)] == SteelJointType.revolute.rawValue ? 1 : 0
-        })
-        sites = try upload(siteData)
-        factors = try buffer(w * n * n * 4)
-        gains = try buffer(m.dofCount * 8)
-        jacobian = try buffer(siteCount * n * 16)
-        samples = try buffer(siteCount * 64)
-        try enableFreeMotion(finiteDifference: finiteDifference)
-        if requiresContactBlocks || finiteDifference {
-            try enableContactRows()
-            try enableContactGeometry(supportModes: finiteDifference)
         }
-        if executedResponse == nil && SteelAffineConstraintResponse.applies(to: solver) {
-            affineConstraints = try SteelAffineConstraintResponse(solver: solver)
-            config.hasConstraintResponse = 1
-        }
+        return try ContactCapture(
+            captureFactors: pipeline("backward_factors"), captureDrives: pipeline("backward_drives"),
+            captureProbes: pipeline("backward_probes"), accumulateLoad: pipeline("backward_load"),
+            factorBlocks: upload(blocks), coordinates: upload(coords), wrappedDrives: upload(wrapped),
+            sites: upload(siteData), factors: buffer(w * n * n * 4), gains: buffer(m.dofCount * 8),
+            jacobian: buffer(siteCount * n * 16), samples: buffer(siteCount * 64))
     }
 
     // The Metal tree is stored once, with world-local indices. Body and joint
@@ -327,6 +328,7 @@ public final class SteelBackwardTape {
         if m.jointFrictionLoadCoefficient.contains(where: { $0 != 0 }) {
             throw SteelConfigurationError.unsupported("free-motion VJP does not support load-dependent joint friction")
         }
+        if hasExecutedResponse { return }
         let compile = MTLCompileOptions()
         compile.preprocessorMacros = ["BACKWARD_DOFS": NSNumber(value: n), "BACKWARD_JOINTS": NSNumber(value: tree.count)]
         let source =
@@ -360,7 +362,7 @@ public final class SteelBackwardTape {
         freeMotion = try FreeMotion(
             prepare: pipeline("free_joint_solve"), factorize: factor,
             differentiate: pipeline("free_inverse_differential"), rotation: pipeline("free_root_rotation"),
-            backward: pipeline("backward_backward_free"), impulseForce: pipeline("backward_impulse_force"), factorLanes: lanes, tree: packed,
+            impulseForce: pipeline("backward_impulse_force"), factorLanes: lanes, tree: packed,
             columns: buffer(w * 2 * n * n * 4),
             effective: buffer(w * n * n * 4), active: buffer(w * n * 16), acceleration: buffer(w * n * 4))
         let arts = m.articulationCount / w
@@ -411,7 +413,7 @@ public final class SteelBackwardTape {
     /// Differentiate the loaded inertia, rotating contact levers and witness velocity
     /// for the fixed active set. Spherical supports use a world-fixed plane normal.
     private func enableContactGeometry(supportModes: Bool = false) throws {
-        guard let free = freeMotion, contactRows != nil, solver.hasObservedRows else {
+        guard let free = freeMotion, let capture = contactCapture, contactRows != nil, solver.hasObservedRows else {
             throw SteelConfigurationError.unsupported("contact geometry requires contact rows and solver observations")
         }
         let w = Int(config.worlds), n = dofCount / w, b = Int(config.bodies)
@@ -440,7 +442,7 @@ public final class SteelBackwardTape {
         let map = joint.contents().assumingMemoryBound(to: Int32.self)
         let size = radii.contents().assumingMemoryBound(to: Float.self)
         let tree = free.tree.contents().assumingMemoryBound(to: SIMD4<Int32>.self)
-        let probes = sites.contents().assumingMemoryBound(to: Site.self)
+        let probes = capture.sites.contents().assumingMemoryBound(to: Site.self)
         for i in 0..<b {
             map[i] = -1
             if case .sphere(let radius) = solver.model.bodyShape[i] { size[i] = radius } else { size[i] = 0 }
@@ -612,7 +614,7 @@ public final class SteelBackwardTape {
         enc.setBuffer(solver.bRowBlockMeta, offset: prefix * 4, index: index)
     }
 
-    private func captureInverseDynamics(_ enc: MTLComputeCommandEncoder, _ free: FreeMotion) {
+    private func captureInverseDynamics(_ enc: MTLComputeCommandEncoder, _ free: FreeMotion, _ capture: ContactCapture) {
         let m = solver.bModel
         var properties = FreeParameters(solver.params(dt: config.dt, velocityPass: false))
         if let geo = geometry {
@@ -624,7 +626,7 @@ public final class SteelBackwardTape {
                 [
                     solver.bRowCount, solver.bRowType, solver.bRowBlockMeta, solver.bRowJ,
                     solver.bRowLambda, solver.bRowPhi, m["dofParams"]!, solver.bQdWork, solver.bVOut,
-                    coordinates, gains, free.active, free.acceleration, m["bodyCom"]!,
+                    capture.coordinates, capture.gains, free.active, free.acceleration, m["bodyCom"]!,
                 ], dofCount)
             observedRows(enc, at: 9)
             bind(
@@ -639,12 +641,12 @@ public final class SteelBackwardTape {
             bind(
                 enc, free.prepare,
                 [
-                    factors, m["dofParams"]!, solver.bControls, solver.bQ, solver.bQdWork,
-                    solver.bVHat, coordinates, free.effective, free.active, free.acceleration,
+                    capture.factors, m["dofParams"]!, solver.bControls, solver.bQ, solver.bQdWork,
+                    solver.bVHat, capture.coordinates, free.effective, free.active, free.acceleration,
                 ], Int(config.worlds))
         }
         bind(
-            enc, free.factorize, [factors, m["dofParams"]!, free.active, free.effective],
+            enc, free.factorize, [capture.factors, m["dofParams"]!, free.active, free.effective],
             Int(config.worlds) * free.factorLanes, threadgroup: free.factorLanes == 1 ? 0 : free.factorLanes)
         Self.encodeInverseDynamics(
             solver, encoder: enc, config: &config, properties: &properties, tree: free.tree,
@@ -694,20 +696,20 @@ public final class SteelBackwardTape {
     func capture(_ enc: MTLComputeCommandEncoder, dt: Float) throws {
         guard dt == config.dt else { throw SteelConfigurationError.unsupported("tape timestep mismatch") }
         defer { encoded += 1 }
-        guard encoded == 0 else { return }
+        guard encoded == 0, let capture = contactCapture else { return }
         let m = solver.bModel
-        bind(enc, captureFactors, [solver.bL, factorBlocks, factors], factors.length / 4)
+        bind(enc, capture.captureFactors, [solver.bL, capture.factorBlocks, capture.factors], capture.factors.length / 4)
         bind(
-            enc, captureDrives,
-            [m["dofParams"]!, solver.bControls, solver.bQ, solver.bQd, coordinates, gains, wrappedDrives], dofCount
+            enc, capture.captureDrives,
+            [m["dofParams"]!, solver.bControls, solver.bQ, solver.bQd, capture.coordinates, capture.gains, capture.wrappedDrives], dofCount
         )
-        if geometry == nil, let free = freeMotion { captureInverseDynamics(enc, free) }
+        if geometry == nil, let free = freeMotion { captureInverseDynamics(enc, free, capture) }
         if siteCount > 0 {
             bind(
-                enc, captureProbes,
+                enc, capture.captureProbes,
                 [
-                    sites, solver.bBodyQ, solver.bArtOrigin, m["jointArticulation"]!, m["bodyJoint"]!,
-                    m["jointAncestor"]!, m["jointQdStart"]!, solver.bJointS, solver.bVHat, factors, jacobian, samples,
+                    capture.sites, solver.bBodyQ, solver.bArtOrigin, m["jointArticulation"]!, m["bodyJoint"]!,
+                    m["jointAncestor"]!, m["jointQdStart"]!, solver.bJointS, solver.bVHat, capture.factors, capture.jacobian, capture.samples,
                 ], siteCount)
         }
     }
@@ -722,11 +724,12 @@ public final class SteelBackwardTape {
     func collectLoad(_ enc: MTLComputeCommandEncoder, positionVelocity: MTLBuffer) {
         // The solver may integrate pose from a distinct pre-impact velocity.
         // Record its normalized quaternion increment after active rows are finalized.
+        let capture = contactCapture
         defer {
-            if let free = freeMotion {
+            if let free = freeMotion, let capture {
                 var newton: UInt32 = solver.options.integrator == .semiImplicitEuler ? 1 : 0
                 enc.setBytes(&newton, length: 4, index: 4)
-                bind(enc, free.rotation, [coordinates, positionVelocity, free.active], dofCount)
+                bind(enc, free.rotation, [capture.coordinates, positionVelocity, free.active], dofCount)
                 if let drift = rigidDrift {
                     let m = solver.bModel
                     bind(
@@ -745,7 +748,7 @@ public final class SteelBackwardTape {
                     enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 6)
                     var deferAnchors: UInt32 = deferContactSolve ? 1 : 0
                     enc.setBytes(&deferAnchors, length: 4, index: 9)
-                    enc.setBuffer(rigidDrift?.columns ?? gains, offset: 0, index: 10)
+                    enc.setBuffer(rigidDrift?.columns ?? capture.gains, offset: 0, index: 10)
                     bind(
                         enc, b.kernels.historyKernel, [b.sites, b.basis, solver.bBodyQ, free.active, b.anchorResponse],
                         Int(config.worlds * l.points) * 6)
@@ -763,7 +766,8 @@ public final class SteelBackwardTape {
             }
             if let following { solver.recordingTape = following }
         }
-        if geometry != nil, let free = freeMotion { captureInverseDynamics(enc, free) }
+        guard let capture else { return }
+        if geometry != nil, let free = freeMotion { captureInverseDynamics(enc, free, capture) }
         if let rows = contactRows, let free = freeMotion, blocks == nil || blocks?.kernels.overlay != nil {
             struct ContactOptions {
                 var stride, sharedLoads: UInt32
@@ -798,7 +802,7 @@ public final class SteelBackwardTape {
                     enc.setBytes(&extendedOnly, length: 4, index: 6)
                     enc.setBuffer(rows.basis, offset: 0, index: 7)
                     enc.setBytes(&capacity, length: 4, index: 8)
-                    bind(enc, modes.pipeline, [rows.basis, geo.sources, sites, modes.output], Int(config.worlds) * 12)
+                    bind(enc, modes.pipeline, [rows.basis, geo.sources, capture.sites, modes.output], Int(config.worlds) * 12)
                 }
                 observedRows(enc, at: 14)
                 bind(
@@ -815,17 +819,17 @@ public final class SteelBackwardTape {
             bind(enc,free.impulseForce,[history.local,free.effective,free.active,free.columns,history.inputs],
                  Int(config.worlds)*history.slots)
         }
-        if let blocks, let free = freeMotion { captureBlocks(enc, blocks, free, positionVelocity: positionVelocity) }
+        if let blocks, let free = freeMotion { captureBlocks(enc, blocks, free, capture, positionVelocity: positionVelocity) }
         guard siteCount > 0 else { return }
         enc.setBytes(&config, length: MemoryLayout<Config>.stride, index: 0)
-        enc.setBuffer(sites, offset: 0, index: 1)
+        enc.setBuffer(capture.sites, offset: 0, index: 1)
         let rows = Int(config.worlds) * solver.maxRows
         let prefix = 8 * rows + (solver.compoundPatches == nil ? 0 : SteelMetalSolver.compoundLinkWords(rows: rows))
         enc.setBuffer(solver.bRowBlockMeta, offset: prefix * 4, index: 2)
-        for (i, b) in [solver.bRowCount, solver.bRowType, solver.bRowLambda, samples, solver.bRowParent].enumerated() {
+        for (i, b) in [solver.bRowCount, solver.bRowType, solver.bRowLambda, capture.samples, solver.bRowParent].enumerated() {
             enc.setBuffer(b, offset: 0, index: 3 + i)
         }
-        solver.dispatch(enc, accumulateLoad, threads: siteCount)
+        solver.dispatch(enc, capture.accumulateLoad, threads: siteCount)
     }
 
     /// Endpoint-only hard tapes consume the solver's own contact stream. Advance
@@ -1102,7 +1106,7 @@ public final class SteelBackwardTape {
     }
 
     private func captureBlocks(
-        _ enc: MTLComputeCommandEncoder, _ b: SteelContactBlocks, _ free: FreeMotion, positionVelocity: MTLBuffer
+        _ enc: MTLComputeCommandEncoder, _ b: SteelContactBlocks, _ free: FreeMotion, _ capture: ContactCapture, positionVelocity: MTLBuffer
     ) {
         var l = b.layout, stride = UInt32(solver.rowStride)
         let m = solver.bModel, worlds = Int(config.worlds), points = Int(l.points)
@@ -1166,7 +1170,7 @@ public final class SteelBackwardTape {
         }
         if let modes = analyticSupportModes {
             enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 5)
-            bind(enc, b.kernels.modeKernel, [b.sites, b.basis, sites, modes.output], worlds * 12)
+            bind(enc, b.kernels.modeKernel, [b.sites, b.basis, capture.sites, modes.output], worlds * 12)
         }
         if let overlay = b.kernels.overlay, let geo = geometry, let rows = contactRows {
             enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 9)
@@ -1183,7 +1187,7 @@ public final class SteelBackwardTape {
                 enc.setBuffer(b.basis, offset: 0, index: 7)
                 var capacity = b.layout.slots
                 enc.setBytes(&capacity, length: 4, index: 8)
-                bind(enc, modes.pipeline, [rows.basis, geo.sources, sites, modes.output], worlds * 12)
+                bind(enc, modes.pipeline, [rows.basis, geo.sources, capture.sites, modes.output], worlds * 12)
             }
         }
     }
@@ -1222,7 +1226,8 @@ public final class SteelBackwardTape {
         guard recorded, output.count == siteCount else {
             throw SteelConfigurationError.unsupported("expected a recorded impulse per world and probe")
         }
-        let data = samples.contents().assumingMemoryBound(to: Float.self)
+        guard let capture = contactCapture else { return } // Endpoint-only tapes contain zero probes.
+        let data = capture.samples.contents().assumingMemoryBound(to: Float.self)
         for i in 0..<siteCount { output[i] = data[16 * i + 8] }
     }
 
@@ -1244,10 +1249,10 @@ public final class SteelBackwardTape {
     /// Borrowed buffers for a recorded interval, valid until the tape is recorded again.
     package func recordedBuffer(_ kind: SteelBackwardBuffer) throws -> MTLBuffer {
         let buffer: MTLBuffer? = switch kind {
-        case .factors: factors
-        case .probeJacobian: jacobian
-        case .probeSamples: samples
-        case .driveGains: gains
+        case .factors: contactCapture?.factors
+        case .probeJacobian: contactCapture?.jacobian
+        case .probeSamples: contactCapture?.samples
+        case .driveGains: contactCapture?.gains
         case .freeColumns: freeMotion?.columns
         case .effectiveMass: freeMotion?.effective
         case .activeDrives: freeMotion?.active
@@ -1360,32 +1365,25 @@ public final class SteelBackwardTape {
             throw SteelConfigurationError.unsupported(
                 "tape requires a completed recording and distinct, correctly sized Metal buffers")
         }
-        var geometrySeeds = stateSeeds
         if let executedResponse, let constraintSolution {
-            if siteCount == 0 {
-                try executedResponse.encode(
-                    solver, constraintSolution, encoder: enc, inputs: stateSeeds, output: gradients, command: command)
-                return
-            }
-            guard let zero = solver.device.makeBuffer(length: 8 * dofCount, options: .storageModeShared)
-            else { throw SteelMetalRunError.scratchAllocationFailed(name: "probe state seeds", bytes: 8 * dofCount) }
-            memset(zero.contents(), 0, zero.length)
-            geometrySeeds = zero
+            try executedResponse.encode(
+                solver, constraintSolution, encoder: enc, inputs: stateSeeds, output: gradients, command: command)
+            return
         }
+        guard let capture = contactCapture, let free = freeMotion,
+            let pipeline = geometry?.backward ?? contactRows?.backward
+        else { throw SteelConfigurationError.unsupported("missing contact backward recording") }
         let hardRows = config.maxRows
         config.maxRows = contactRowCapacity
         defer { config.maxRows = hardRows }
         bind(
-            enc, geometry?.backward ?? contactRows?.backward ?? freeMotion?.backward ?? backward,
-            [factors, jacobian, samples, gains, geometrySeeds, normalImpulseSeeds, gradients]
-                + (freeMotion.map { [$0.columns, $0.effective, $0.active] } ?? [])
+            enc, pipeline,
+            [capture.factors, capture.jacobian, capture.samples, capture.gains, stateSeeds, normalImpulseSeeds, gradients]
+                + [free.columns, free.effective, free.active]
                 + (contactRows.map { [blocks?.basis ?? $0.basis] } ?? [])
-                + (geometry.map { [blocks?.geometry ?? $0.slopes, rigidDrift?.columns ?? gains, stepResponse ?? gains] } ?? []),
+                + (geometry.map {
+                    [blocks?.geometry ?? $0.slopes, rigidDrift?.columns ?? capture.gains, stepResponse ?? capture.gains]
+                } ?? []),
             Int(config.worlds))
-        if let executedResponse, let constraintSolution {
-            try executedResponse.encode(
-                solver, constraintSolution, encoder: enc, inputs: stateSeeds, output: gradients, add: true, command: command
-            )
-        }
     }
 }
