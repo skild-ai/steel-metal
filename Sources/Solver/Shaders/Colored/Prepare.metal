@@ -1149,6 +1149,13 @@ struct Prepare {
     // single threadgroup. Produces the exact same regions, ascending links, anchor locations, and
     // carried previous-anchor matches as build_patch, while parallelizing initialization,
     // region flooding, and previous-anchor lookup across all PWG threads.
+    static inline uint sortable_float(float f) {
+        const uint bits = as_type<uint>(f);
+        return bits ^ ((bits >> 31u) != 0u ? 0xffffffffu : 0x80000000u);
+    }
+    static inline float unsortable_float(uint u) {
+        return as_type<float>(u ^ ((u >> 31u) != 0u ? 0x80000000u : 0xffffffffu));
+    }
     void build_patch_cooperative(uint worker, uint unit, bool publish) {
         const uint first_row = unit_start(unit);
         const uint n = min(unit_size(unit), MAXC - min(first_row, uint(MAXC)));
@@ -1215,7 +1222,26 @@ struct Prepare {
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         const float nearest = as_type<float>(scan_values[0]);
         const bool shared_static = group_sums[0] != 0u;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const bool fast_static_gap = shared_static && uint(NS) <= uint(MAXC);
+        if (fast_static_gap) {
+            const uint inf_key = sortable_float(INFINITY);
+            for (uint s = worker; s < uint(NS); s += PWG) {
+                store(schedule + S_SLOT + s * 26u + 18u, inf_key);
+            }
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            for (uint i = first_row + worker; i < end; i += PWG) {
+                const uint c = load(schedule + kept + i);
+                if (history_word(patch_record(next, i) + 1u) & patch_present) {
+                    const uint2 shapes = patch_shapes(c);
+                    const uint s_static = a < 0 ? shapes.x : shapes.y;
+                    atomic_fetch_min_explicit(schedule + S_SLOT + s_static * 26u + 18u,
+                                              sortable_float(contacts[5u * c].w), memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        } else {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
 
         if (sleeping) {
             if (worker == 0u) {
@@ -1278,9 +1304,14 @@ struct Prepare {
         }
 
         const bool free_angular = ANG && (a < 0 || table.kind(a) < 2u) && (b < 0 || table.kind(b) < 2u);
+        // Flat and faceted contacts form a handful of coplanar regions; a curved compound
+        // (hundreds of distinct face normals) would otherwise serialize hundreds of cooperative
+        // scans and barriers. After the deepest regions take anchors, remaining contacts keep
+        // their per-contact Coulomb friction (role = 1).
+        constexpr uint max_cooperative_groups = 16u;
         uint groups = 0u;
         uint cursor = first_row;
-        while (true) {
+        while (groups < max_cooperative_groups) {
             if (worker == 0u) {
                 while (cursor < end && as_type<uint>(rows[cursor * ROWS + PO + 3u].x) != MAXC) ++cursor;
                 shared_word = cursor;
@@ -1295,7 +1326,10 @@ struct Prepare {
             const uint2 seed_shapes = patch_shapes(cseed);
             const float2 mu_seed = shape_friction(cseed);
             float pair_gap = nearest;
-            if (shared_static) {
+            if (fast_static_gap) {
+                const uint s_static = a < 0 ? seed_shapes.x : seed_shapes.y;
+                pair_gap = unsortable_float(load(schedule + S_SLOT + s_static * 26u + 18u));
+            } else if (shared_static) {
                 float local_gap = INFINITY;
                 for (uint i = first_row + worker; i < end; i += PWG) {
                     const uint c = load(schedule + kept + i);
@@ -1334,6 +1368,16 @@ struct Prepare {
                     && friction_anchor::region(data.normal(i), seed_n, data.center(i) - seed_origin,
                                                data.mu(i), mu_seed, data.angular(i), seed_angular, r,
                                                data.has_torsion(i), seed_torsion);
+                const uint sg_any = uint(simd_any(match));
+                if ((worker & 31u) == 0u) group_sums[worker >> 5u] = sg_any;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (worker == 0u) {
+                    uint any_hit = 0u;
+                    for (uint g = 0u; g < PWG / 32u; ++g) any_hit |= group_sums[g];
+                    shared_word = any_hit;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (shared_word == 0u) continue;
                 scan_values[worker] = uint(match);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 prefix_sum(worker);
@@ -1342,14 +1386,36 @@ struct Prepare {
                 threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
             }
 
-            if (worker == 0u) {
-                data.claim(seed, seed);
-                store(schedule + S_SLOT + 17u, seed);
-                atomic_store_explicit(&shared_count, 1u, memory_order_relaxed);
-            }
-            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            uint first_a = seed;
+            uint second_a = seed;
+            uint anchors = 1u;
+            bool carry_only = false;
+            float3 loc0 = seed_origin;
+            float3 loc1 = seed_origin;
+            float region_load = 0;
 
-            if (cand_count > 0u) {
+            if (cand_count == 0u) {
+                carry_only = !data.eligible(seed);
+                if (worker == 0u) {
+                    data.claim(seed, seed);
+                    data.link(seed, end);
+                    const uint o = seed * ROWS;
+                    set_history(patch_record(next, seed) + 24u, seed);
+                    rows[o + PO].w = 0;
+                    if (carry_only) {
+                        rows[o + 2u].w = 0;
+                        rows[o + 6u].yz = 0;
+                    }
+                    region_load = rows[o + 6u].x + row_adhesive_pull(rows, o);
+                }
+            } else {
+                if (worker == 0u) {
+                    data.claim(seed, seed);
+                    store(schedule + S_SLOT + 17u, seed);
+                    atomic_store_explicit(&shared_count, 1u, memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
                 uint frontier_start = 0u, frontier_end = 1u;
                 while (frontier_start < frontier_end) {
                     for (uint k = worker; k < cand_count; k += PWG) {
@@ -1373,60 +1439,59 @@ struct Prepare {
                     frontier_start = frontier_end;
                     frontier_end = atomic_load_explicit(&shared_count, memory_order_relaxed);
                 }
-            }
 
-            if (worker == 0u) {
-                uint tail = seed;
-                for (uint k = 0; k < cand_count; ++k) {
-                    const uint i = load(schedule + S_SLOT + k * 26u + 16u);
-                    if (data.owner(i) == seed) {
-                        data.link(tail, i);
-                        tail = i;
+                if (worker == 0u) {
+                    uint tail = seed;
+                    for (uint k = 0; k < cand_count; ++k) {
+                        const uint i = load(schedule + S_SLOT + k * 26u + 16u);
+                        if (data.owner(i) == seed) {
+                            data.link(tail, i);
+                            tail = i;
+                        }
+                    }
+                    data.link(tail, end);
+                }
+                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+                // Footprint and region setup on worker 0; broadcast footprint via scan_values[0..9].
+                if (worker == 0u) {
+                    const auto fp = friction_anchor::footprint(data, seed, end, r, 0u);
+                    scan_values[0] = fp.first;
+                    scan_values[1] = fp.second;
+                    scan_values[2] = fp.count;
+                    scan_values[3] = uint(fp.carry_only);
+                    scan_values[4] = as_type<uint>(fp.location0.x);
+                    scan_values[5] = as_type<uint>(fp.location0.y);
+                    scan_values[6] = as_type<uint>(fp.location0.z);
+                    scan_values[7] = as_type<uint>(fp.location1.x);
+                    scan_values[8] = as_type<uint>(fp.location1.y);
+                    scan_values[9] = as_type<uint>(fp.location1.z);
+                    for (uint i = seed; i < end; i = data.next(i)) {
+                        const uint o = i * ROWS;
+                        set_history(patch_record(next, i) + 24u, seed);
+                        rows[o + PO].w = 0;
+                        if (!data.eligible(i)) {
+                            rows[o + 2u].w = 0;
+                            rows[o + 6u].yz = 0;
+                        }
                     }
                 }
-                data.link(tail, end);
-            }
-            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
-            // Footprint and region setup on worker 0; broadcast footprint via scan_values[0..9].
-            if (worker == 0u) {
-                const auto fp = friction_anchor::footprint(data, seed, end, r, 0u);
-                scan_values[0] = fp.first;
-                scan_values[1] = fp.second;
-                scan_values[2] = fp.count;
-                scan_values[3] = uint(fp.carry_only);
-                scan_values[4] = as_type<uint>(fp.location0.x);
-                scan_values[5] = as_type<uint>(fp.location0.y);
-                scan_values[6] = as_type<uint>(fp.location0.z);
-                scan_values[7] = as_type<uint>(fp.location1.x);
-                scan_values[8] = as_type<uint>(fp.location1.y);
-                scan_values[9] = as_type<uint>(fp.location1.z);
-                for (uint i = seed; i < end; i = data.next(i)) {
-                    const uint o = i * ROWS;
-                    set_history(patch_record(next, i) + 24u, seed);
-                    rows[o + PO].w = 0;
-                    if (!data.eligible(i)) {
-                        rows[o + 2u].w = 0;
-                        rows[o + 6u].yz = 0;
-                    }
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-
-            const uint first_a = scan_values[0];
-            const uint second_a = scan_values[1];
-            const uint anchors = scan_values[2];
-            const bool carry_only = scan_values[3] != 0u;
-            const float3 loc0 = float3(as_type<float>(scan_values[4]), as_type<float>(scan_values[5]), as_type<float>(scan_values[6]));
-            const float3 loc1 = float3(as_type<float>(scan_values[7]), as_type<float>(scan_values[8]), as_type<float>(scan_values[9]));
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float region_load = 0;
-            if (worker == 0u) {
-                for (uint i = seed; i < end; i = as_type<uint>(rows[i * ROWS + PO + 3u].y)) {
-                    if (rows[i * ROWS + PO].w != 0) continue;
-                    region_load += rows[i * ROWS + 6u].x + row_adhesive_pull(rows, i * ROWS);
-                    if (i != first_a && !(anchors == 2u && i == second_a)) {
-                        rows[i * ROWS + 6u] = float4(rows[i * ROWS + 6u].x, 0, 0, rows[i * ROWS + 6u].w);
+                first_a = scan_values[0];
+                second_a = scan_values[1];
+                anchors = scan_values[2];
+                carry_only = scan_values[3] != 0u;
+                loc0 = float3(as_type<float>(scan_values[4]), as_type<float>(scan_values[5]), as_type<float>(scan_values[6]));
+                loc1 = float3(as_type<float>(scan_values[7]), as_type<float>(scan_values[8]), as_type<float>(scan_values[9]));
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (worker == 0u) {
+                    for (uint i = seed; i < end; i = as_type<uint>(rows[i * ROWS + PO + 3u].y)) {
+                        if (rows[i * ROWS + PO].w != 0) continue;
+                        region_load += rows[i * ROWS + 6u].x + row_adhesive_pull(rows, i * ROWS);
+                        if (i != first_a && !(anchors == 2u && i == second_a)) {
+                            rows[i * ROWS + 6u] = float4(rows[i * ROWS + 6u].x, 0, 0, rows[i * ROWS + 6u].w);
+                        }
                     }
                 }
             }
@@ -1448,55 +1513,62 @@ struct Prepare {
                     : float3(0);
 
                 // Parallel scan over prev_count valid previous anchors with exact tie-breaking.
-                uint local_chosen = MAXC;
-                float local_best = INFINITY;
-                for (uint p = worker; p < prev_count; p += PWG) {
-                    const uint j = load(schedule + S_SLOT + p * 26u + 15u);
-                    const uint rec = patch_record(params.parity, j);
-                    const float2 prev_mu = as_type<float2>(uint2(history_word(rec + 22u), history_word(rec + 23u)));
-                    if ((history_word(rec + 1u) & patch_used) || any(prev_mu != mu_seed)) continue;
-                    const auto sample = previous_anchor(j, a, b, qa, true);
-                    if (dot(sample.normal, nn) < friction_anchor::normal_cosine) continue;
-                    const float3 offset = sample.center - location;
-                    const float distance = length_squared(offset);
-                    if (!friction_anchor::nearby(sample.separation, offset, nn, distance, local_best, r)
-                        || !friction_anchor::within_support(dot(sample.support, nn), current_gap, support_limit, r, carry_only)
-                        || !friction_anchor::carries(friction_anchor::transport(sample.error, sample.normal, nn), motion, nn, r)) {
-                        continue;
-                    }
-                    bool adjacent = patch_adjacent(sample.shapes, shapes, a, b);
-                    for (uint m = seed; !adjacent && m < end; m = as_type<uint>(rows[m * ROWS + PO + 3u].y)) {
-                        adjacent = patch_adjacent(sample.shapes, patch_shapes(load(schedule + kept + m)), a, b);
-                    }
-                    if (adjacent) {
-                        local_best = distance;
-                        local_chosen = j;
-                    }
-                }
-                for (uint delta = 16u; delta > 0u; delta >>= 1u) {
-                    const float od = simd_shuffle_down(local_best, delta);
-                    const uint oj = simd_shuffle_down(local_chosen, delta);
-                    if (od < local_best || (od == local_best && oj < local_chosen)) {
-                        local_best = od;
-                        local_chosen = oj;
-                    }
-                }
-                if ((worker & 31u) == 0u) {
-                    scan_values[worker >> 5u] = as_type<uint>(local_best);
-                    group_sums[worker >> 5u] = local_chosen;
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (worker == 0u) {
-                    float best = as_type<float>(scan_values[0]);
-                    uint chosen = group_sums[0];
-                    for (uint g = 1u; g < PWG / 32u; ++g) {
-                        const float od = as_type<float>(scan_values[g]);
-                        const uint oj = group_sums[g];
-                        if (od < best || (od == best && oj < chosen)) {
-                            best = od;
-                            chosen = oj;
+                uint chosen = MAXC;
+                if (prev_count > 0u) {
+                    uint local_chosen = MAXC;
+                    float local_best = INFINITY;
+                    for (uint p = worker; p < prev_count; p += PWG) {
+                        const uint j = load(schedule + S_SLOT + p * 26u + 15u);
+                        const uint rec = patch_record(params.parity, j);
+                        const float2 prev_mu = as_type<float2>(uint2(history_word(rec + 22u), history_word(rec + 23u)));
+                        if ((history_word(rec + 1u) & patch_used) || any(prev_mu != mu_seed)) continue;
+                        const auto sample = previous_anchor(j, a, b, qa, true);
+                        if (dot(sample.normal, nn) < friction_anchor::normal_cosine) continue;
+                        const float3 offset = sample.center - location;
+                        const float distance = length_squared(offset);
+                        if (!friction_anchor::nearby(sample.separation, offset, nn, distance, local_best, r)
+                            || !friction_anchor::within_support(dot(sample.support, nn), current_gap, support_limit, r, carry_only)
+                            || !friction_anchor::carries(friction_anchor::transport(sample.error, sample.normal, nn), motion, nn, r)) {
+                            continue;
+                        }
+                        bool adjacent = patch_adjacent(sample.shapes, shapes, a, b);
+                        if (!adjacent && cand_count > 0u) {
+                            for (uint m = seed; !adjacent && m < end; m = as_type<uint>(rows[m * ROWS + PO + 3u].y)) {
+                                adjacent = patch_adjacent(sample.shapes, patch_shapes(load(schedule + kept + m)), a, b);
+                            }
+                        }
+                        if (adjacent) {
+                            local_best = distance;
+                            local_chosen = j;
                         }
                     }
+                    for (uint delta = 16u; delta > 0u; delta >>= 1u) {
+                        const float od = simd_shuffle_down(local_best, delta);
+                        const uint oj = simd_shuffle_down(local_chosen, delta);
+                        if (od < local_best || (od == local_best && oj < local_chosen)) {
+                            local_best = od;
+                            local_chosen = oj;
+                        }
+                    }
+                    if ((worker & 31u) == 0u) {
+                        scan_values[worker >> 5u] = as_type<uint>(local_best);
+                        group_sums[worker >> 5u] = local_chosen;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (worker == 0u) {
+                        float best = as_type<float>(scan_values[0]);
+                        chosen = group_sums[0];
+                        for (uint g = 1u; g < PWG / 32u; ++g) {
+                            const float od = as_type<float>(scan_values[g]);
+                            const uint oj = group_sums[g];
+                            if (od < best || (od == best && oj < chosen)) {
+                                best = od;
+                                chosen = oj;
+                            }
+                        }
+                    }
+                }
+                if (worker == 0u) {
 
                     if (load(&schedule[S_META + 6u]) != 0u) enter_row(i, a, b);
                     Twist Ma[2], Mb[2];
@@ -1577,9 +1649,20 @@ struct Prepare {
                 threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
             }
         }
+        if (groups == max_cooperative_groups) {
+            for (uint i = cursor + worker; i < end; i += PWG) {
+                if (as_type<uint>(rows[i * ROWS + PO + 3u].x) == MAXC) {
+                    rows[i * ROWS + PO + 3u].x = as_type<float>(~0u);
+                    rows[i * ROWS + PO].w = 1.0f;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        }
         if (groups > 1u) {
             for (uint i = first_row + worker; i < end; i += PWG) {
-                rows[i * ROWS + PO + 3u].x = as_type<float>(as_type<uint>(rows[i * ROWS + PO + 3u].x) | patch_multi);
+                const uint g = as_type<uint>(rows[i * ROWS + PO + 3u].x);
+                if (g == ~0u) continue;
+                rows[i * ROWS + PO + 3u].x = as_type<float>(g | patch_multi);
                 rows[i * ROWS + PO + 1u].w = as_type<float>(as_type<uint>(rows[i * ROWS + PO + 1u].w) | patch_multi);
             }
         }
