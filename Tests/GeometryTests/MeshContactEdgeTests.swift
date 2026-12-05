@@ -35,7 +35,8 @@ final class MeshContactEdgeTests: XCTestCase {
         }
     }
 
-    /// The cooked field carries the same edges, in the centred frame, with unique endpoint owners.
+    /// The cooked field carries the edges without Newton's concave filter (pocket floors keep
+    /// their edges), in the centred frame, with unique endpoint owners.
     func testMeshSDFCooksContactEdges() throws {
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("Fixtures/contact-edges.json")
@@ -44,9 +45,14 @@ final class MeshContactEdgeTests: XCTestCase {
         let mesh = SurfaceMesh(vertices: star.vertices.map { F3($0[0], $0[1], $0[2]) }, normals: [],
                                triangles: star.triangles.map { ($0[0], $0[1], $0[2]) })
         let field = try MeshSDF(mesh: mesh, resolution: 32, padding: 0.002)
-        XCTAssertEqual(field.contactEdges.count, star.edges.count)
+        let unfiltered = MeshContactEdges.edges(
+            vertices: star.vertices.map { SIMD3<Double>(Double($0[0]), Double($0[1]), Double($0[2])) },
+            triangles: star.triangles.map { SIMD3<UInt32>(UInt32($0[0]), UInt32($0[1]), UInt32($0[2])) },
+            concaveFilter: false).edges
+        XCTAssertGreaterThanOrEqual(unfiltered.count, star.edges.count)
+        XCTAssertEqual(field.contactEdges.count, unfiltered.count)
         var owned = Set<SIMD3<Float>>()
-        for (edge, reference) in zip(field.contactEdges, star.edges) {
+        for (edge, reference) in zip(field.contactEdges, unfiltered.map { [Int($0.x), Int($0.y)] }) {
             let a = star.vertices[reference[0]], b = star.vertices[reference[1]]
             XCTAssertEqual(simd_distance(edge.v0 + field.center, F3(a[0], a[1], a[2])), 0, accuracy: 1e-7)
             XCTAssertEqual(simd_distance(edge.v1 + field.center, F3(b[0], b[1], b[2])), 0, accuracy: 1e-7)
