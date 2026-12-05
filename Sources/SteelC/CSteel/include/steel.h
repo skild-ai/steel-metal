@@ -666,6 +666,12 @@ steel_status steel_backward_step(steel_backward_tape* tape, uint32_t substeps, d
  * gpu_seconds, if provided, receives one duration per step. */
 steel_status steel_backward_apply_endpoint_sequence(steel_backward_tape* const* tapes, uint32_t count,
     const float* seeds, uint64_t total_dofs, float* output, double* gpu_seconds);
+/* As above, also returns max residuals over executed passes, in [count,worlds,4] order:
+ * projected normal and tangential speed (m/s), angular friction speed (rad/s),
+ * and relative L2 residual of the equilibrated active adjoint system for the supplied seed. */
+steel_status steel_backward_apply_endpoint_sequence_with_residuals(steel_backward_tape* const* tapes,
+    uint32_t count, const float* seeds, uint64_t total_dofs, float* output, double* gpu_seconds,
+    float* residuals, uint64_t residual_float_count);
 /* Same VJP with caller-synchronized Metal seeds; release the result with steel_backward_release_buffer. */
 steel_status steel_backward_apply_endpoint_sequence_metal(steel_backward_tape* const* tapes, uint32_t count,
     void* seeds, uint64_t byte_offset, uint64_t total_dofs, void** result);

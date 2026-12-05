@@ -1277,7 +1277,8 @@ public final class SteelBackwardTape {
     /// terminal impulses that the next substep actually accepted. Completing
     /// each command lets long rollouts reuse a single reverse workspace.
     package static func pullEndpoints(
-        _ tapes: [SteelBackwardTape], seeds: MTLBuffer, results: [MTLBuffer]
+        _ tapes: [SteelBackwardTape], seeds: MTLBuffer, results: [MTLBuffer],
+        residuals: UnsafeMutableBufferPointer<Float>? = nil
     ) throws -> [Double] {
         guard let first = tapes.first, tapes.count == results.count,
             tapes.allSatisfy({ $0.recorded && !$0.requiresContactBlocks && $0.resident === first.resident }),
@@ -1285,6 +1286,16 @@ public final class SteelBackwardTape {
         else { throw SteelConfigurationError.unsupported("expected consecutive endpoint tapes from one simulator") }
         let solver = first.solver
         var stored: SteelConstraintSolutionTape.StoredContactState?
+        let diagnosticBytes = solver.model.worldCount * MemoryLayout<SIMD4<Float>>.stride
+        let diagnostics = try residuals.map { out -> MTLBuffer in
+            guard out.count == tapes.count * solver.model.worldCount * 4 else {
+                throw SteelConfigurationError.unsupported("expected four solve residuals per substep and world")
+            }
+            guard let b = solver.device.makeBuffer(length: diagnosticBytes, options: .storageModeShared) else {
+                throw SteelMetalRunError.scratchAllocationFailed(name: "solve residuals", bytes: diagnosticBytes)
+            }
+            return b
+        }
         var elapsed = [Double](repeating: 0, count: tapes.count)
         for i in tapes.indices.reversed() {
             let t = tapes[i]
@@ -1292,10 +1303,11 @@ public final class SteelBackwardTape {
                 let command = solver.queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder()
             else { throw SteelMetalRunError.commandEncoderUnavailable }
             do {
+                if let diagnostics { memset(diagnostics.contents(), 0, diagnosticBytes) }
                 let initial = try response.encode(
                     solver, solution, encoder: encoder,
                     inputs: i + 1 == tapes.count ? seeds : results[i + 1], output: results[i], command: command,
-                    stored: stored, carryInterval: i > 0)
+                    stored: stored, carryInterval: i > 0, diagnostics: diagnostics)
                 if i > 0, let old = tapes[i - 1].constraintSolution {
                     stored = try solution.transferContactHistory(
                         solver, to: old, encoder: encoder, incoming: initial.impulses, targets: initial.targets,
@@ -1314,6 +1326,9 @@ public final class SteelBackwardTape {
                     message: command.error?.localizedDescription ?? "endpoint sequence pullback failed")
             }
             try response.validate()
+            if let out = residuals?.baseAddress, let diagnostics {
+                memcpy(out.advanced(by: i * solver.model.worldCount * 4), diagnostics.contents(), diagnosticBytes)
+            }
             elapsed[i] = command.gpuEndTime - command.gpuStartTime
         }
         return elapsed

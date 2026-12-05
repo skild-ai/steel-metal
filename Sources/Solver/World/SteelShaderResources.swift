@@ -105,22 +105,33 @@ public enum SteelShaderResources {
     nonisolated(unsafe) private static var libraries: [String: MTLLibrary] = [:]
     nonisolated(unsafe) private static var backwardPipelines: [ObjectIdentifier: [String: MTLComputePipelineState]] = [:]
 
-    static func backwardPipeline(_ name: String, in library: MTLLibrary) throws -> MTLComputePipelineState {
+    static func backwardPipeline(
+        _ name: String, in library: MTLLibrary, reportingSolverResiduals: Bool = false
+    ) throws -> MTLComputePipelineState {
+        let variant = reportingSolverResiduals ? name + ".residuals" : name
         let key = ObjectIdentifier(library as AnyObject)
         libraryLock.lock()
-        if let pipeline = backwardPipelines[key]?[name] {
+        if let pipeline = backwardPipelines[key]?[variant] {
             libraryLock.unlock()
             return pipeline
         }
         libraryLock.unlock()
-        guard let function = library.makeFunction(name: name) else {
+        let function: MTLFunction
+        if name == "steel_pull_constraint_solution" {
+            var enabled = reportingSolverResiduals
+            let constants = MTLFunctionConstantValues()
+            constants.setConstantValue(&enabled, type: .bool, index: 1)
+            function = try library.makeFunction(name: name, constantValues: constants)
+        } else if let plain = library.makeFunction(name: name) {
+            function = plain
+        } else {
             throw SteelConfigurationError.unsupported("missing backward kernel \(name)")
         }
         let pipeline = try library.device.makeLabeledPipeline(function)
         libraryLock.lock()
         defer { libraryLock.unlock() }
-        if let cached = backwardPipelines[key]?[name] { return cached }
-        backwardPipelines[key, default: [:]][name] = pipeline
+        if let cached = backwardPipelines[key]?[variant] { return cached }
+        backwardPipelines[key, default: [:]][variant] = pipeline
         return pipeline
     }
 

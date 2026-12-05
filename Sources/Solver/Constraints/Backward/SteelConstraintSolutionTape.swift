@@ -162,12 +162,16 @@ final class SteelConstraintSolutionTape {
         func encodePullback(
             solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, velocity: MTLBuffer,
             impulse: MTLBuffer, rhs: MTLBuffer, status: MTLBuffer, incoming: MTLBuffer, seeds: Int = 1,
-            response: MTLBuffer? = nil, jacobian: MTLBuffer? = nil, workspace: MTLBuffer? = nil
+            response: MTLBuffer? = nil, jacobian: MTLBuffer? = nil, workspace: MTLBuffer? = nil, diagnostics: MTLBuffer? = nil
         ) throws {
             guard inputs.count == 13, let nativePipeline = solver.constraintPullback,
                 let result, let solveRHS, let endSpeed
             else { throw SteelConfigurationError.unsupported("constraint solution recording is incomplete") }
-            let pipeline = try solver.factorRows && physicalJacobian != nil ? solver.physicalConstraintPullback() : nativePipeline
+            var pipeline = try solver.factorRows && physicalJacobian != nil ? solver.physicalConstraintPullback() : nativePipeline
+            if let diagnostics {
+                pipeline = try solver.constraintResidualPullback()
+                encoder.setBuffer(diagnostics, offset: 0, index: 30)
+            }
             let stride = Self.adjointWordsPerWorld(solver)
             let words = seeds * worlds * stride
             guard words <= solver.device.maxBufferLength / 4 else {
@@ -368,7 +372,8 @@ extension SteelConstraintSolutionTape {
     func encodeMotionPullback(
         _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder,
         poseSeed: MTLBuffer, speedSeed: MTLBuffer, seeds: Int = 1, speedSeedOffset: Int = 0,
-        workspace: SteelBackwardWorkspace? = nil, stored: StoredContactState? = nil, carryInterval: Bool = false
+        workspace: SteelBackwardWorkspace? = nil, stored: StoredContactState? = nil, carryInterval: Bool = false,
+        diagnostics: MTLBuffer? = nil
     ) throws -> MotionInputs {
         guard let first = passes.first, let physicalJ = first.physicalJacobian, let lib = solver.constraintPullbackLibrary
         else {
@@ -457,7 +462,7 @@ extension SteelConstraintSolutionTape {
             try pass.encodePullback(
                 solver: solver, encoder: encoder, velocity: work, impulse: impulse, rhs: rhs,
                 status: status, incoming: slip, seeds: seeds, response: response, jacobian: jacobian,
-                workspace: constraintWorkspace)
+                workspace: constraintWorkspace, diagnostics: diagnostics)
             if let jacobian {
                 try pass.accumulateTargetJacobian(solver, encoder: encoder, rhs: rhs, jacobian: jacobian, seeds: seeds)
             }

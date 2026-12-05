@@ -316,13 +316,15 @@ class BackwardTape:
         return generation.value, origins, slots
 
     @staticmethod
-    def backward_sequence(tapes, grad_q, grad_qd, *, grad_normal_impulse=None):
+    def backward_sequence(tapes, grad_q, grad_qd, *, grad_normal_impulse=None, return_solver_residuals=False):
         """Differentiate a contiguous rollout, treating anchors predating the rollout as given.
 
         Returns each substep's input cotangents in forward order. The first entry
         contains the initial state gradient. Sum control cotangents across the
         substeps over which a control was held. The same grad_normal_impulse is
         applied at every substep, as for a loss on their summed impulses.
+        On hard endpoint tapes, return_solver_residuals also returns per-world
+        contact and adjoint residuals in the same chronological order.
         """
         steps = [step for tape in tapes for step in tape.substeps]
         if not steps or any(t._sim is not steps[0]._sim for t in steps):
@@ -340,12 +342,25 @@ class BackwardTape:
             stacked = np.ascontiguousarray(np.stack([q, v]))
             output = np.empty((len(steps), 5, *shape), dtype=np.float32)
             elapsed = (ctypes.c_double * len(steps))()
-            native.check(native.lib.steel_backward_apply_endpoint_sequence(
-                handles, len(steps), _ptr(stacked), q.size, _ptr(output), elapsed))
+            args = (handles, len(steps), _ptr(stacked), q.size, _ptr(output), elapsed)
+            if return_solver_residuals:
+                apply = getattr(native.lib, "steel_backward_apply_endpoint_sequence_with_residuals", None)
+                if apply is None:
+                    raise UnsupportedModelError("solver residuals require an updated SteelC library")
+                values = np.empty((len(steps), shape[0], 4), dtype=np.float32)
+                native.check(apply(*args, _ptr(values), values.size))
+            else:
+                native.check(native.lib.steel_backward_apply_endpoint_sequence(*args))
             for step, seconds in zip(steps, elapsed):
                 step.backward_gpu_seconds = seconds
             names = ("q_tangent", "qd", "target_pos", "target_vel", "joint_torque")
-            return [dict(zip(names, step)) for step in output]
+            gradients = [dict(zip(names, step)) for step in output]
+            if return_solver_residuals:
+                fields = ("normal_m_s", "tangent_m_s", "angular_rad_s", "adjoint_relative")
+                return gradients, dict(zip(fields, np.moveaxis(values, -1, 0)))
+            return gradients
+        if return_solver_residuals:
+            raise UnsupportedModelError("solver residuals require a hard endpoint tape")
         layouts = [s._anchor_layout() for s in steps]
         history = _AnchorAdjoint(layouts, np)
         gradients = []
@@ -382,18 +397,25 @@ class BackwardTape:
             gradients.append(g)
         return gradients[::-1]
 
-    def backward(self, grad_q, grad_qd, *, grad_normal_impulse=None):
-        if self._interval > 1:
+    def backward(self, grad_q, grad_qd, *, grad_normal_impulse=None, return_solver_residuals=False):
+        """Optionally return (gradients, residuals) for a hard endpoint tape.
+
+        Residual arrays are shaped (substeps, worlds) and use the supplied loss seed.
+        """
+        if self._interval > 1 or return_solver_residuals:
             gradients = BackwardTape.backward_sequence(
-                [self], grad_q, grad_qd, grad_normal_impulse=grad_normal_impulse
+                [self], grad_q, grad_qd, grad_normal_impulse=grad_normal_impulse,
+                return_solver_residuals=return_solver_residuals,
             )
+            if return_solver_residuals:
+                gradients, residuals = gradients
             self.backward_gpu_seconds = sum(
                 t.backward_gpu_seconds for t in self.substeps
             )
             result = gradients[0].copy()
             for key in ("joint_torque", "target_pos", "target_vel"):
                 result[key] = sum(g[key] for g in gradients)
-            return result
+            return (result, residuals) if return_solver_residuals else result
         return self._backward_step(
             grad_q, grad_qd, grad_normal_impulse=grad_normal_impulse
         )

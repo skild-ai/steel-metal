@@ -220,6 +220,27 @@ public func steelBackwardApplyEndpointSequence(
     _ handles: UnsafePointer<OpaquePointer?>?, _ count: UInt32, _ seeds: UnsafePointer<Float>?, _ dofs: UInt64,
     _ output: UnsafeMutablePointer<Float>?, _ seconds: UnsafeMutablePointer<Double>?
 ) -> steel_status {
+    applyEndpointSequence(handles, count, seeds, dofs, output, seconds, residuals: nil)
+}
+
+@_cdecl("steel_backward_apply_endpoint_sequence_with_residuals")
+public func steelBackwardApplyEndpointSequenceWithResiduals(
+    _ handles: UnsafePointer<OpaquePointer?>?, _ count: UInt32, _ seeds: UnsafePointer<Float>?, _ dofs: UInt64,
+    _ output: UnsafeMutablePointer<Float>?, _ seconds: UnsafeMutablePointer<Double>?,
+    _ residuals: UnsafeMutablePointer<Float>?, _ floats: UInt64
+) -> steel_status {
+    guard let residuals, let length = Int(exactly: floats) else {
+        return steelCall { throw SteelCError.invalid("missing solve residual buffer or invalid length") }
+    }
+    return applyEndpointSequence(handles, count, seeds, dofs, output, seconds,
+                                residuals: UnsafeMutableBufferPointer(start: residuals, count: length))
+}
+
+private func applyEndpointSequence(
+    _ handles: UnsafePointer<OpaquePointer?>?, _ count: UInt32, _ seeds: UnsafePointer<Float>?, _ dofs: UInt64,
+    _ output: UnsafeMutablePointer<Float>?, _ seconds: UnsafeMutablePointer<Double>?,
+    residuals: UnsafeMutableBufferPointer<Float>?
+) -> steel_status {
     steelCall {
         guard count > 0, let handles, let seeds, let output else {
             throw SteelCError.invalid("missing endpoint sequence")
@@ -229,7 +250,7 @@ public func steelBackwardApplyEndpointSequence(
         guard dofs == first.tape.dofCount else { throw SteelCError.invalid("incorrect endpoint seed shape") }
         memcpy(first.seeds.contents(), seeds, 8 * Int(dofs))
         let elapsed = try SteelBackwardTape.pullEndpoints(
-            steps.map(\.tape), seeds: first.seeds, results: steps.map(\.result))
+            steps.map(\.tape), seeds: first.seeds, results: steps.map(\.result), residuals: residuals)
         for (i, s) in steps.enumerated() {
             memcpy(output.advanced(by: i * 5 * Int(dofs)), s.result.contents(), 20 * Int(dofs))
             seconds?[i] = elapsed[i]

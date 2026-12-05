@@ -448,6 +448,10 @@ def _load() -> ctypes.CDLL:
         "steel_backward_apply_endpoint_sequence_metal": [P(vp), ctypes.c_uint32, vp, ctypes.c_uint64, ctypes.c_uint64, P(vp)],
         "steel_backward_apply_endpoint_sequence": [P(vp), ctypes.c_uint32, P(ctypes.c_float), ctypes.c_uint64,
                                                    P(ctypes.c_float), P(ctypes.c_double)],
+        "steel_backward_apply_endpoint_sequence_with_residuals": [
+            P(vp), ctypes.c_uint32, P(ctypes.c_float), ctypes.c_uint64, P(ctypes.c_float),
+            P(ctypes.c_double), P(ctypes.c_float), ctypes.c_uint64,
+        ],
         "steel_backward_has_executed_response": [vp, P(ctypes.c_uint32)],
         "steel_backward_has_constraint_response": [vp, P(ctypes.c_uint32)],
         "steel_backward_rigid_rotation_count": [vp, P(ctypes.c_uint32)],

@@ -576,6 +576,9 @@ inline bool steel_direct_constraint_adjoint(thread const SteelConstraintAdjoint&
     return true;
 }
 
+// False in ordinary pullbacks so Metal eliminates the optional binding and reductions.
+constant bool steel_collect_residuals [[function_constant(1)]];
+
 kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                                            const device int* meta [[buffer(1)]],
                                            const device int* counts [[buffer(2)]],
@@ -606,6 +609,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                                            device float* jacobianBar [[buffer(27)]],
                                            constant uint& geometry [[buffer(28)]],
                                            const device float* incidentSpeed [[buffer(29)]],
+                                           device float4* diagnostics [[buffer(30), function_constant(steel_collect_residuals)]],
                                            threadgroup float* direct [[threadgroup(0)]],
                                            uint id [[threadgroup_position_in_grid]],
                                            uint lane [[thread_index_in_simdgroup]]) {
@@ -650,6 +654,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
 #if STEEL_FACTOR_ROWS
         steel_factor_velocity<1>(true, scratchVelocity, dofBase, n, 0, dofArt, dofArt, artWidth, factorOffsets, L);
 #endif
+        float3 peak = 0;
         for (int i = 0; i < m; ++i) {
             const int g = base + i, t = type[g];
             const bool closureRow = steel_closure_row(t);
@@ -690,6 +695,11 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
 #endif
             regularizer[i] = reg;
             float h = enabled ? 1.f / max(diag[g] + (t == ROW_CONTACT ? reg : 0.f), FLT_MIN) : 0;
+            if (steel_collect_residuals && enabled && t == ROW_CONTACT) {
+                float speed = steel_row_dot<1>(g, meta, J, dofBase, 0, scratchVelocity) + bias[g] + reg * solution[g];
+                float distance = solution[g] + steel_contact_pull(g, meta);
+                peak.x = max(peak.x, abs(min(speed, distance / h)));
+            }
             SteelConstraintProjection local = {};
             local.impulse.x = 1;
             local.usesRHS = true;
@@ -724,6 +734,10 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                         const float staticMu = max(bounds[g], friction);
                         if (steel_friction_disk_event(diag[g], diag[g + 1], flags[g], free, start, load,
                                                       friction, staticMu, predicted, sticks)) {
+                            if (steel_collect_residuals && enabled) {
+                                int component = t == ROW_ROLLING ? 2 : 1;
+                                peak[component] = max(peak[component], length(x - predicted) / h);
+                            }
                             float fraction;
                             float2 change = free - start - K * (load * friction * normalize(start));
                             steel_friction_stop_fraction(float3(start, 0), float3(change, 0), fraction);
@@ -745,6 +759,11 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                         friction = bounds[g];
                         radius = friction * load;
                     }
+                    if (steel_collect_residuals && enabled) {
+                        float2 projected = magnitude > radius ? trial * (radius / magnitude) : trial;
+                        int component = t == ROW_ROLLING ? 2 : 1;
+                        peak[component] = max(peak[component], length(x - projected) / h);
+                    }
                     float2x2 slope = float2x2(radius > 0 ? 1.f : 0.f);
                     float2 loadSlope = 0;
                     if (radius > 0 && magnitude > radius) {
@@ -762,6 +781,12 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                     ++i;
                     continue;
                 }
+                if (steel_collect_residuals && enabled) {
+                    float speed = steel_row_dot<1>(g, meta, J, dofBase, 0, scratchVelocity) + bias[g];
+                    float projected = clamp(solution[g] - h * speed, -radius, radius);
+                    int component = t == ROW_FRICTION ? 1 : 2;
+                    peak[component] = max(peak[component], abs(solution[g] - projected) / h);
+                }
                 local.impulse.x = abs(solution[g]) < radius;
                 if (local.impulse.x == 0 && radius > 0) local.load = sign(solution[g]) * friction;
             }
@@ -773,6 +798,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
             }
             projection[i] = local;
         }
+        if (steel_collect_residuals) diagnostics[id].xyz = max(diagnostics[id].xyz, peak);
         A.prepareIncidence(dofArt, artWidth);
         steel_constraint_factor_covector(true, dofBase, n, vbar, dofArt, artWidth, factorOffsets, L);
     }
@@ -807,6 +833,19 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
     // their adjoints after solving the smaller active system.
     steel_adjoint_fence();
     A.transpose(z, basis, physical, false);
+    if (steel_collect_residuals) {
+        float error2 = 0, seed2 = 0;
+        for (int i = int(lane); i < m; i += constraintAdjointLanes) {
+            if (!A.active(i)) continue;
+            float error = basis[i] - activeSeed[i];
+            error2 = fma(error, error, error2);
+            seed2 = fma(activeSeed[i], activeSeed[i], seed2);
+        }
+        error2 = simd_sum(error2);
+        seed2 = simd_sum(seed2);
+        if (lane == 0 && seed2 > 0)
+            diagnostics[id].w = max(diagnostics[id].w, sqrt(error2 / seed2));
+    }
     for (int i = int(lane); i < m; i += constraintAdjointLanes)
         z[i] = (A.active(i) ? z[i] : residual[i] - basis[i]) / scale[i];
     steel_adjoint_fence();

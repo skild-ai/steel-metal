@@ -111,6 +111,8 @@ public final class SteelMetalSolver {
     private var observationLibrary: (() throws -> MTLLibrary)?
     private var makeConstraintPullbackLibrary: ((Bool) throws -> MTLLibrary)?
     private var physicalReverse: MTLComputePipelineState?
+    private var physicalReverseLibrary: MTLLibrary?
+    private var residualPullback: MTLComputePipelineState?
     private var linearizedResponse, linearizedVelocityRhs: MTLComputePipelineState?
     weak var differentiableCollisionProducer: RigidContactGPUProducer?
     private(set) var constraintPullbackLibrary: MTLLibrary?
@@ -1536,9 +1538,23 @@ public final class SteelMetalSolver {
     func physicalConstraintPullback() throws -> MTLComputePipelineState {
         if let physicalReverse { return physicalReverse }
         guard let compile = makeConstraintPullbackLibrary else { throw SteelMetalRunError.commandBufferUnavailable }
-        let pipeline = try SteelShaderResources.backwardPipeline("steel_pull_constraint_solution", in: compile(true))
+        let library = try compile(true)
+        let pipeline = try SteelShaderResources.backwardPipeline("steel_pull_constraint_solution", in: library)
+        physicalReverseLibrary = library
         physicalReverse = pipeline
         makeConstraintPullbackLibrary = nil
+        return pipeline
+    }
+
+    /// Endpoint tapes store physical row Jacobians. Specialize the report only on first request.
+    func constraintResidualPullback() throws -> MTLComputePipelineState {
+        if let residualPullback { return residualPullback }
+        guard let library = factorRows ? physicalReverseLibrary : constraintPullbackLibrary else {
+            throw SteelMetalRunError.commandBufferUnavailable
+        }
+        let pipeline = try SteelShaderResources.backwardPipeline(
+            "steel_pull_constraint_solution", in: library, reportingSolverResiduals: true)
+        residualPullback = pipeline
         return pipeline
     }
 

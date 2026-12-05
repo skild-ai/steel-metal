@@ -755,3 +755,39 @@ def test_translating_an_entire_contact_trajectory_preserves_final_slip(steps):
             np.testing.assert_allclose(native["q_tangent"][0, 0], fd, atol=2e-5)
             np.testing.assert_allclose(mlx_vjp(tape, qbar, vbar),
                                        np.stack(list(native.values())), atol=2e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize("substeps", [1, 2])
+def test_opt_in_solver_residuals_match_the_taped_world_and_seed(substeps):
+    model = scene(
+        sm.Link(joint="free", shape=sm.Box((.15, .08, .05)), inertia=(.015, .025, .03), friction=.35),
+        sm.Link(parent=0, joint="revolute", axis=(0, 1, 0), parent_anchor=sm.Pose((.13, 0, 0)),
+                child_anchor=sm.Pose((-.08, 0, 0)), shape=sm.Sphere(.05), mass=.6,
+                inertia=(.003, .006, .007), armature=.008, friction=.35),
+        gravity=(0, 0, -9.81), ground=sm.Ground(friction=.35),
+    )
+    with serial(model, 2, preset="default", contacts="pipeline", iterations=2, nesterov=True,
+                friction_law="fixed_normal") as sim:
+        q, v = state(sim)
+        q[:, 2] = [.046, 1]
+        v[:, :3] = [.1, .03, -.1]
+        sim.set_state(q, v)
+        tape = record(sim, substeps)
+        seed = np.broadcast_to([.4, .31, .7, .2, .6, .7, -.9], v.shape).astype("f")
+        ordinary = tape.backward(0 * seed, seed)
+        gradients, report = tape.backward(0 * seed, seed, return_solver_residuals=True)
+        for key in ordinary:
+            np.testing.assert_allclose(gradients[key], ordinary[key], rtol=2e-5, atol=1e-6)
+        assert set(report) == {"normal_m_s", "tangent_m_s", "angular_rad_s", "adjoint_relative"}
+        for values in report.values():
+            assert values.shape == (substeps, 2)
+            assert np.isfinite(values).all() and (values >= 0).all()
+        for name in ("normal_m_s", "tangent_m_s", "angular_rad_s"):
+            np.testing.assert_array_equal(report[name][:, 1], 0)
+        assert report["normal_m_s"][:, 0].max() > 1e-5
+        assert report["tangent_m_s"][:, 0].max() > 1e-5
+        assert report["adjoint_relative"].max() < 1e-4
+        _, zero = tape.backward(0 * seed, 0 * seed, return_solver_residuals=True)
+        for name in ("normal_m_s", "tangent_m_s", "angular_rad_s"):
+            np.testing.assert_array_equal(zero[name], report[name])
+        np.testing.assert_array_equal(zero["adjoint_relative"], 0)

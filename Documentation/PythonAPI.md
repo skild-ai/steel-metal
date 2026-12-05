@@ -43,3 +43,10 @@ with sm.Sim(sm.free_box(), worlds=1, preset="newton", contacts="pipeline") as si
 ```
 
 Contact gradients depend on the active contact configuration. Use `tape.contact_solve_diagnostics` to inspect solver residuals. [Tape API](../python/steel_metal/backward_tape.py) · [MLX pullback](../python/steel_metal/backward_mlx.py)
+
+For a hard endpoint tape, request residuals with `gradients, residuals = tape.backward(q_seed, qd_seed, return_solver_residuals=True)`. The same keyword works on `BackwardTape.backward_sequence`. Each float32 array has shape `(substeps, worlds)` in chronological order. Each entry is the maximum over executed solve passes.
+
+- `normal_m_s`, `tangent_m_s` and `angular_rad_s` measure contact normal, tangential friction and rolling/spin friction equations at the recorded forward solution. They measure the projected impulse correction divided by its row step size, in m/s or rad/s. A channel is zero when the solver executed no rows of that family. Joint, drive and auxiliary patch equations are outside these three channels.
+- `adjoint_relative` measures the relative L2 residual of the equilibrated active linear system for the supplied loss seed. A zero active seed contributes zero. This measures linear solve accuracy. Agreement with the derivative of the finite forward iteration also depends on forward convergence and contact mode stability.
+
+Requesting the report selects a diagnostic Metal specialization for that backward call. Both forward stepping and ordinary GPU pullbacks omit the residual reductions and report buffer.
