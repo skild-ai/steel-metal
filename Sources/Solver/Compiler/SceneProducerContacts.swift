@@ -154,15 +154,6 @@ extension CompileBuilder {
                 sceneShape: i, sceneBody: s.body, shape: shape, size: size, pose: pose,
                 hull: hull, friction: 0, restitution: 0, group: 0)
         }
-        func hullCollider(_ points: [F3]) throws -> ProducerShapePlan.Collider {
-            let vertices = try hullVertices(points, location: loc)
-            var lo = F3(repeating: .infinity), hi = F3(repeating: -.infinity)
-            for v in vertices {
-                lo = simd_min(lo, v)
-                hi = simd_max(hi, v)
-            }
-            return collider(.box, simd_max(hi - lo, F3(repeating: 1e-6)), hull: vertices)
-        }
         switch s.geometry {
         case .rectangularPlane(let h):
             return collider(.box, F3(Float(2 * h.x), Float(2 * h.y), 0))
@@ -182,34 +173,31 @@ extension CompileBuilder {
             result.meshSDF = field
             return result
         case .convexHull(let hull):
-            var result = try hullCollider(hull.vertices)
-            // Small inline hulls retain their existing canonical feature ordering. Larger
-            // Newton exports already carry indexed faces; rebuilding these from their vertex
-            // clouds would discard the source polygons and require quadratic preprocessing.
-            if result.hull.count > ConvexAssetLimits.maximumVerticesPerHull {
-                let supplied = result.hull.count == hull.vertices.count && !hull.facePlanes.isEmpty
-                let polyhedron = supplied ? hull : try ConvexHull(points: result.hull)
-                result.hull = polyhedron.vertices
-                result.faceLoops = ConvexFaceLoops(planes: polyhedron.facePlanes,
-                    starts: polyhedron.faceStart, indices: polyhedron.faceVertices)
+            let polyhedron = try producerHull(hull, location: loc)
+            var lo = F3(repeating: .infinity), hi = F3(repeating: -.infinity)
+            for vertex in polyhedron.vertices {
+                lo = simd_min(lo, vertex)
+                hi = simd_max(hi, vertex)
             }
+            var result = collider(.box, simd_max(hi - lo, F3(repeating: 1e-6)), hull: polyhedron.vertices)
+            result.faceLoops = ConvexFaceLoops(planes: polyhedron.facePlanes,
+                starts: polyhedron.faceStart, indices: polyhedron.faceVertices)
             return result
         }
     }
 
-    /// Hull vertices within `options.maxHullVertices`: reduced from inside (reported as `hullSize`)
-    /// when there are more.
-    mutating func hullVertices(_ points: [F3], location: String) throws -> [F3] {
+    /// Keep the authored boundary unless the caller explicitly requests a smaller support map.
+    mutating func producerHull(_ source: ConvexHull, location: String) throws -> ConvexHull {
         let limit = options.maxHullVertices
-        guard points.count > limit else { return points }
-        let hull = try ConvexHullBuilder.hull(of: points)
-        guard hull.vertices.count > limit else { return hull.vertices }
+        guard source.vertices.count > limit else { return try source.collisionBoundary() }
+        let hull = try ConvexHullBuilder.hull(of: source.vertices)
+        guard hull.vertices.count > limit else { return hull }
         let (reduced, deviation) = try ConvexHullBuilder.reduced(hull, maxVertices: limit)
         try report(
             .hullSize, "\(location).geometry",
             "\(hull.vertices.count) hull vertices; the producers take at most \(limit) (lenient: reduced to \(reduced.vertices.count) support points, original vertices up to \(String(format: "%.2g", deviation)) m outside)"
         )
-        return reduced.vertices
+        return reduced
     }
 
     // MARK: - Binding

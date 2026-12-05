@@ -126,6 +126,30 @@ final class ConvexNarrowPhaseTests: XCTestCase {
         assertWitnessInvariant(manifold.contacts[0], accuracy: 2.0e-4)
     }
 
+    func testIndexedFacePlanesFollowVerticesIntoTheCenteredFrame() throws {
+        let hull = try ConvexHull(points: [.zero, F3(4, 0, 0), F3(0, 2, 0), F3(0, 0, 1)])
+        let offset = F3(repeating: 1_000_000)
+        let vertices = hull.vertices.map { $0 + offset }
+        let center = stableConvexSupportCenter(vertices)
+        var loops = ConvexFaceLoops(planes: hull.facePlanes.map {
+            SIMD4($0.x, $0.y, $0.z, $0.w + simd_dot(F3($0.x, $0.y, $0.z), offset))
+        }, starts: hull.faceStart, indices: hull.faceVertices)
+        let boundary = try ConvexGPUUploadBuilder.sourceTopology(loops, vertices: vertices, center: center, id: "tetra")
+        for (i, face) in boundary.faces.enumerated() {
+            XCTAssertEqual(face.vertices, Array(hull.face(i)))
+            for index in face.vertices {
+                XCTAssertEqual(simd_dot(face.normal, vertices[Int(index)] - center), face.distance, accuracy: 1e-5)
+            }
+        }
+
+        // A distinct authored offset survives the coordinate change.
+        loops.planes[0].w += 4
+        let shifted = try ConvexGPUUploadBuilder.sourceTopology(loops, vertices: vertices, center: center, id: "offset")
+        let p = loops.planes[0], length = simd_length(F3(p.x, p.y, p.z))
+        let expected = Double(p.w) / Double(length) - simd_dot(SIMD3<Double>(shifted.faces[0].normal), SIMD3<Double>(center))
+        XCTAssertEqual(shifted.faces[0].distance, Float(expected), accuracy: 1e-6)
+    }
+
     func testAsymmetricTetraUsesInteriorSeedAcrossAnalyticOrderings() throws {
         // Its AABB midpoint (2, 1, 0.5) is outside x/4+y/2+z<=1.
         // The vertex mean (1, 0.5, 0.25) is a guaranteed interior point.

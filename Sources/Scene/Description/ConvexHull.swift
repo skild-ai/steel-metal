@@ -27,6 +27,16 @@ public struct ConvexHull: Sendable, Equatable {
         self = try ConvexHullBuilder.hull(of: points)
     }
 
+    /// Preserve complete indexed faces. Point clouds and incomplete face tables need a new boundary.
+    package func collisionBoundary() throws -> Self {
+        guard facePlanes.count >= 4, faceStart.count == facePlanes.count + 1,
+            faceStart.first == 0, faceStart.last.map(Int.init) == faceVertices.count,
+            zip(faceStart, faceStart.dropFirst()).allSatisfy({ Int($1) - Int($0) >= 3 }),
+            faceVertices.allSatisfy({ Int($0) < vertices.count })
+        else { return try Self(points: vertices) }
+        return self
+    }
+
     public var faceCount: Int { max(faceStart.count - 1, 0) }
 
     /// The vertex indices of face `f`.
