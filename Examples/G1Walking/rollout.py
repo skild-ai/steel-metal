@@ -50,6 +50,8 @@ class WalkTrainer(M1mic):
         self.nominal = mx.array(self.meta["default_joint_pos"])
         self.scale = mx.array(self.meta["action_scale"])
         self.tapes = [self.steel.backward_tape() for _ in range(c.horizon)]
+        if any(t.method != "implicit_endpoint" for t in self.tapes):
+            raise ValueError("G1 training requires the implicit endpoint backward method")
         self.wm, self.wm_b, self.opt_wm = {}, {}, {}
         self.finish_actor = mx.compile(self._pi_update_fn)
         self.score_seeds = mx.compile(mx.value_and_grad(self._score, argnums=(0, 1)))

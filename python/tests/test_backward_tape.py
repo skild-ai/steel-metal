@@ -372,7 +372,7 @@ def test_euler_passive_joint_with_dry_friction(initial_speed):
         width = .004
         sim.set_state(q, v)
         tape = record(sim, 3, joint_torque=np.array([[0.], [width], [-width]], dtype="f"))
-        assert tape._endpoint
+        assert tape.method == "implicit_endpoint"
         speed = state(sim)[1]
         seed = np.ones_like(v)
         native = tape.backward(0 * seed, seed)
@@ -441,7 +441,7 @@ def test_euler_chain_through_four_steps(limits):
                 values[plus + 1, d] -= h
         sim.set_state(q, v)
         tape = record(sim, steps=4, joint_torque=u)
-        assert tape._endpoint == np.isfinite(limits[0])
+        assert (tape.method == "implicit_endpoint") == np.isfinite(limits[0])
         pose, rate = state(sim)
         for axis in range(2):
             seed = basis(v, axis)
@@ -484,7 +484,7 @@ def test_euler_floating_tree_pullback(speed):
                         array[w,k+int(family==0 and k>=6)] += delta
         sim.set_state(q, v)
         tape = record(sim, joint_torque=u)
-        assert tape._endpoint
+        assert tape.method == "implicit_endpoint"
         pose, vel = state(sim)
         a, b = pose[1::2,3:7].astype("d"), pose[2::2,3:7].astype("d")
         delta = quaternion_product(a, b*[-1,-1,-1,1])
@@ -503,6 +503,8 @@ def test_euler_floating_tree_pullback(speed):
 
 @pytest.mark.parametrize("warm", [False, True])
 def test_weld_and_mimic_equilibrium_through_four_steps(warm):
+    # A single sweep retains a substantial dependence on the incoming closure impulse.
+    # The equilibrium adjoint does not differentiate that finite-iteration transient.
     model = sm.Model(gravity=(0, 0, 0))
     for i, mass in enumerate((1., 1.3, .7)):
         model.add_articulation([sm.Link(name=str(i), joint="prismatic", axis=(1, 0, 0), mass=mass)])
@@ -531,15 +533,19 @@ def test_weld_and_mimic_equilibrium_through_four_steps(warm):
                 np.testing.assert_allclose(g[key][0], fd, rtol=.003, atol=.0004)
 
 
-def test_loaded_narrow_support_adjoint_scales_with_loss():
+def narrow_support(width=1.):
     # Six closely spaced contacts and a loaded joint limit leave dependent rows.
     points = [(-.12, -.005), (-.11, -.005), (-.10, .005),
               (.135, -.005), (.15, .0055), (.145, .005)]
     sole = sm.Link(joint="free", mass=6, inertia=(.012, .026, .023),
-                   colliders=[sm.Collider(sm.Sphere(.1), sm.Pose((x, y, 0)), friction=1) for x, y in points])
+                   colliders=[sm.Collider(sm.Sphere(.1), sm.Pose((x, width*y, 0)), friction=1) for x, y in points])
     hinge = sm.Link(parent=0, joint="revolute", axis=(0, 1, 0), limits=(-.1, .1),
                     mass=.5, inertia=(.011, .01, .03), com=(.1, 0, 0))
-    model = scene(sole, hinge, gravity=(0, 0, -9.81), ground=sm.Ground(friction=1))
+    return scene(sole, hinge, gravity=(0, 0, -9.81), ground=sm.Ground(friction=1))
+
+
+def test_loaded_narrow_support_adjoint_scales_with_loss():
+    model = narrow_support()
     with serial(model, 1, dt=.02, iterations=8, preset="newton", nesterov=True, contact_warmstart=True,
                 max_rows_per_world=64, speculative_contact_gap_max=.004) as sim:
         q = np.array([[0, 0, .1002, 0, 0, 0, 1, -.1006]], dtype="f")
@@ -549,7 +555,7 @@ def test_loaded_narrow_support_adjoint_scales_with_loss():
                           .00462716026, 1.48283839, .746810794]], dtype="f")
         sim.set_state(q, v)
         tape = record(sim)
-        assert tape._endpoint
+        assert tape.method == "implicit_endpoint"
         contacts = sim.contact_forces
         normal_force = np.abs(np.sum(contacts["force"] * contacts["normal"], axis=1))
         assert np.count_nonzero(normal_force > 1) >= 4
@@ -559,6 +565,24 @@ def test_loaded_narrow_support_adjoint_scales_with_loss():
             scaled = tape.backward(0 * seed, scale * seed)
             for key in ("q_tangent", "qd", "joint_torque"):
                 np.testing.assert_allclose(scaled[key] / scale, reference[key], rtol=5e-4, atol=4e-5)
+
+
+def test_narrow_support_reports_roundoff_acceptance():
+    # With the transverse spacing reduced, the smallest retained QR pivot is
+    # about 2.4 times the rank cutoff. The strict check rejects this loss seed.
+    with serial(narrow_support(.12), 1, dt=.02, iterations=8, nesterov=True, contact_warmstart=True,
+                max_rows_per_world=64, speculative_contact_gap_max=.004, friction_law="fixed_normal",
+                contact_regularization=0, contact_compliance=False) as sim:
+        q = np.array([[0, 0, .100057304, 0, 0, 0, 1, -.100779973]], dtype="f")
+        v = np.array([[-.0849107355, -.0673083365, .0162897203, .136003211,
+                       -.128887162, .0110652121, -.211445183]], dtype="f")
+        seed = np.array([[-.0982371196, .621723235, -2.13721633, -1.26359439,
+                          .399922997, 1.67427170, .392310441]], dtype="f")
+        sim.set_state(q, v)
+        gradients, report = record(sim).backward(0*seed, seed, return_solver_residuals=True)
+        assert report["roundoff_accepted"][0, 0]
+        assert report["adjoint_relative"][0, 0] < 1e-4
+        assert all(np.isfinite(field).all() for field in gradients.values())
 
 
 @pytest.mark.parametrize("pairs", [1, 32, 72])
@@ -580,7 +604,7 @@ def test_drive_pullback_through_both_sides_of_contact(pairs):
         target[1, ::2], target[2, ::2] = width, -width
         target[3, 1::2], target[4, 1::2] = width, -width
         tape = record(sim, target_pos=target)
-        assert tape._endpoint and len(sim.contact_forces) == 5 * pairs
+        assert tape.method == "implicit_endpoint" and len(sim.contact_forces) == 5 * pairs
         fd = signed(state(sim)[1], width)
         for side in range(2):
             seed = np.zeros_like(v)
@@ -591,14 +615,14 @@ def test_drive_pullback_through_both_sides_of_contact(pairs):
             np.testing.assert_allclose(impact, fd[:, side::2].T, rtol=.004, atol=2e-5)
 
 
-@pytest.mark.parametrize("closures", [16, 17, 120])
+@pytest.mark.parametrize("closures", [26, 27, 120])
 def test_redundant_closures_across_factor_capacities(closures):
     masses = (1., 1.3)
     model = sm.Model(gravity=(0, 0, 0))
     for mass in masses:
         model.add_articulation([sm.Link(joint="prismatic", axis=(1, 0, 0), mass=mass)])
-    # Three rows per closure straddle 48 emitted rows. At 120 closures even
-    # the active system needs the overflow factorization, and still has rank one.
+    # Each ball emits three active rows. These systems span local QR (78),
+    # device QR (81) and CGLS (360) with rank-one mechanical mobility.
     for _ in range(closures):
         model.add_constraint(sm.Closure("ball", 0, 1))
     dt = .01
@@ -687,6 +711,7 @@ def test_held_weld_accepts_list_and_double_precision_seeds():
     model.add_constraint(sm.Closure("fixed", 0, 1))
     with serial(model, 1, dt=.01, iterations=2, contact_warmstart=True) as sim:
         tape = record(sim, steps=2)
+        assert tape.method == "conditional_coulomb_with_affine_constraints"
         pose = np.array([[.4, -.3]], dtype="f")
         speed = np.array([[.7, .2]], dtype="f")
         expected = tape.backward(pose, speed)
@@ -957,11 +982,12 @@ def test_opt_in_solver_residuals_match_the_taped_world_and_seed(substeps):
         sim.set_state(q, v)
         tape = record(sim, substeps)
         seed = np.broadcast_to([.4, .31, .7, .2, .6, .7, -.9], v.shape).astype("f")
+        assert tape.method == "implicit_endpoint"
         ordinary = tape.backward(0 * seed, seed)
         gradients, report = tape.backward(0 * seed, seed, return_solver_residuals=True)
         for key in ordinary:
             np.testing.assert_allclose(gradients[key], ordinary[key], rtol=2e-5, atol=1e-6)
-        assert set(report) == {"normal_m_s", "tangent_m_s", "angular_rad_s", "adjoint_relative"}
+        assert set(report) == {"normal_m_s", "tangent_m_s", "angular_rad_s", "adjoint_relative", "roundoff_accepted"}
         for values in report.values():
             assert values.shape == (substeps, 2)
             assert np.isfinite(values).all() and (values >= 0).all()

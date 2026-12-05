@@ -9,7 +9,39 @@ import XCTest
 @testable import Solver
 
 final class SteelConstraintSolutionTapeTests: XCTestCase {
-    func testSweepWorkspaceWaitsForItsOwningCommand() throws {
+    func testDiagonalRailFrictionDiskPullback() throws {
+        // A diagonal slider has K = [[1,1],[1,1]]. Only b along (1,1) is reachable.
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let source = try "#define STEEL_OBSERVE 1\n#define STEEL_RECORD_PULLBACK 1\n" + SteelShaderResources.serialSource() + "\n"
+            + SteelShaderResources.source("Serial/ConstraintSolutionBackward") + """
+                kernel void rail_disk_pull(device float4* out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+                    float2x2 K(float2(1), float2(1));
+                    float2 b = i == 0 ? float2(-0.2f) : float2(-2.f);
+                    float2 x = i == 0 ? float2(0.1f) : normalize(float2(1));
+                    out[i] = float4(steel_event_disk_pull(K, b, x, 1.f, float2(1,0)), 0);
+                }
+                """
+        let library = try device.makeLibrary(source: source, options: nil)
+        let kernel = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name: "rail_disk_pull")))
+        let out = try XCTUnwrap(device.makeBuffer(length: 32, options: .storageModeShared))
+        let queue = try XCTUnwrap(device.makeCommandQueue()), command = try XCTUnwrap(queue.makeCommandBuffer())
+        let enc = try XCTUnwrap(command.makeComputeCommandEncoder())
+        enc.setComputePipelineState(kernel)
+        enc.setBuffer(out, offset: 0, index: 0)
+        enc.dispatchThreads(MTLSize(width: 2, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 2, height: 1, depth: 1))
+        enc.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertEqual(command.status, .completed)
+        let g = out.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        XCTAssertEqual(g[0].x, -0.25, accuracy: 1e-6)
+        XCTAssertEqual(g[0].y, -0.25, accuracy: 1e-6)
+        XCTAssertEqual(g[0].z, 0)
+        XCTAssertEqual(g[1].x + g[1].y, 0, accuracy: 1e-6)
+        XCTAssertEqual(g[1].z, sqrt(0.5), accuracy: 1e-6)
+    }
+
+    func testBackwardWorkspaceWaitsForItsOwningCommand() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let firstQueue = try XCTUnwrap(device.makeCommandQueue()),
             secondQueue = try XCTUnwrap(device.makeCommandQueue())

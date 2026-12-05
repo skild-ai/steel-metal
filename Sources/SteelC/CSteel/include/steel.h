@@ -668,7 +668,8 @@ steel_status steel_backward_apply_endpoint_sequence(steel_backward_tape* const* 
     const float* seeds, uint64_t total_dofs, float* output, double* gpu_seconds);
 /* As above, also returns max residuals over executed passes, in [count,worlds,4] order:
  * projected normal and tangential speed (m/s), angular friction speed (rad/s),
- * and relative L2 residual of the equilibrated active adjoint system for the supplied seed. */
+ * and relative L2 residual of the equilibrated active adjoint system for the supplied seed.
+ * A [count,worlds,5] buffer additionally receives 1 if any pass needed the roundoff allowance. */
 steel_status steel_backward_apply_endpoint_sequence_with_residuals(steel_backward_tape* const* tapes,
     uint32_t count, const float* seeds, uint64_t total_dofs, float* output, double* gpu_seconds,
     float* residuals, uint64_t residual_float_count);

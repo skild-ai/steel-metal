@@ -543,6 +543,7 @@ public final class SteelBackwardTape {
         guard encoded == substeps, resident.lastRunFailures.isEmpty else {
             throw SteelConfigurationError.unsupported("incomplete or failed tape interval")
         }
+        try affineConstraints?.validate(worlds: solver.model.worldCount)
         constraintSolution?.finishRecording()
         recorded = true
     }
@@ -600,6 +601,7 @@ public final class SteelBackwardTape {
         guard first.resident.lastRunFailures.isEmpty && tapes.allSatisfy({ $0.encoded == 1 }) else {
             throw SteelConfigurationError.unsupported("incomplete grouped tape recording")
         }
+        for tape in tapes { try tape.affineConstraints?.validate(worlds: solver.model.worldCount) }
         for tape in tapes {
             tape.constraintSolution?.finishRecording()
             tape.recorded = true
@@ -1327,9 +1329,11 @@ public final class SteelBackwardTape {
             else { throw SteelConfigurationError.unsupported("expected the next unchanged reverse interval") }
             let solver = tapes[start].solver
             let diagnosticBytes = solver.model.worldCount * MemoryLayout<SIMD4<Float>>.stride
+            let worldSteps = results.count * solver.model.worldCount
+            let fields = residuals?.count == 5 * worldSteps ? 5 : 4
             let diagnostics = try residuals.map { out -> MTLBuffer in
-                guard out.count == results.count * solver.model.worldCount * 4 else {
-                    throw SteelConfigurationError.unsupported("expected four solve residuals per substep and world")
+                guard out.count == worldSteps * fields else {
+                    throw SteelConfigurationError.unsupported("expected four residuals and an optional roundoff flag per substep and world")
                 }
                 guard let b = solver.device.makeBuffer(length: diagnosticBytes, options: .storageModeShared) else {
                     throw SteelMetalRunError.scratchAllocationFailed(name: "solve residuals", bytes: diagnosticBytes)
@@ -1351,7 +1355,15 @@ public final class SteelBackwardTape {
                 }
                 try response.validate()
                 if let out = residuals?.baseAddress, let diagnostics {
-                    memcpy(out.advanced(by: i * solver.model.worldCount * 4), diagnostics.contents(), diagnosticBytes)
+                    let samples = diagnostics.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+                    for world in 0..<solver.model.worldCount {
+                        let v = samples[world], row = out.advanced(by: (i * solver.model.worldCount + world) * fields)
+                        row[0] = v.x
+                        row[1] = v.y
+                        row[2] = v.z
+                        row[3] = abs(v.w)
+                        if fields == 5 { row[4] = v.w.sign == .minus ? 1 : 0 }
+                    }
                 }
                 elapsed[i] = command.gpuEndTime - command.gpuStartTime
             }

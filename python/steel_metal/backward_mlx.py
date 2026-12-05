@@ -187,10 +187,8 @@ class MLXRecording:
         tape = steps[0]
         self.w, self.n, self.p = tape._sim.worlds, tape._sim.dofs_per_world, tape._count
         w, n, p = self.w, self.n, self.p
-        has_executed = getattr(_native.lib, "steel_backward_has_executed_response", None)
         executed = ctypes.c_uint32()
-        if has_executed is not None:
-            _native.check(has_executed(tape._handle, ctypes.byref(executed)))
+        _native.check(_native.lib.steel_backward_has_executed_response(tape._handle, ctypes.byref(executed)))
         if tape._endpoint:
             self.buffers = []
             by_kind = {}
@@ -249,13 +247,9 @@ class MLXRecording:
             if count.value:
                 indices.append(BackwardBuffer.RIGID_DRIFT)
                 shapes.append((w, count.value, 16, 4))
-        has_response = getattr(_native.lib, "steel_backward_has_constraint_response", None)
-        if has_response is not None:
-            flag = ctypes.c_uint32()
-            _native.check(has_response(tape._handle, ctypes.byref(flag)))
-            if flag.value:
-                indices.append(BackwardBuffer.CONSTRAINT_RESPONSE)
-                shapes.append((w, 2, n, n, 4))
+        if tape._affine:
+            indices.append(BackwardBuffer.CONSTRAINT_RESPONSE)
+            shapes.append((w, 2, n, n, 4))
         return {
             kind: (
                 mx.zeros(shape) if 0 in shape

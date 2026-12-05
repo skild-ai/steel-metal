@@ -69,26 +69,27 @@ template <typename Impulses, typename Cotangents> inline void steel_constraint_l
 inline float3 steel_event_disk_pull(float2x2 K, float2 b, float2 x, float radius, float2 seed) {
     if (!(radius > 0))
         return 0;
-    const float2 freeResidual = -b - K * x;
-    float eta = dot(freeResidual, x) / max(dot(x, x), FLT_MIN);
-    float2 interior;
+    const float trace = K[0][0] + K[1][1];
     const float determinant = max(0.f, K[0][0] * K[1][1] - K[0][1] * K[0][1]);
-    const bool boundary = !steel_friction_disk_interior(K[0][0], K[1][1], K[0][1], determinant, b, radius, interior);
-    if (boundary && dot(x, x) == 0)
-        return 0;
-    if (!boundary)
-        eta = 0;
-    const float det = determinant + eta * (K[0][0] + K[1][1] + eta);
-    const float2x2 H = float2x2(float2(K[1][1] + eta, -K[1][0]), float2(-K[0][1], K[0][0] + eta)) / det;
-    float2 db = -(H * seed);
-    float dr = 0;
-    if (boundary) {
-        const float2 z = H * x;
-        const float scale = dot(z, seed) / dot(x, z);
-        db += z * scale;
-        dr = radius * scale;
+    float2 free;
+    if (steel_friction_disk_interior(K[0][0], K[1][1], K[0][1], determinant, b, radius, free)) {
+        const float2 inverseSeed = float2(K[1][1] * seed.x - K[1][0] * seed.y,
+                                          K[0][0] * seed.y - K[0][1] * seed.x) / determinant;
+        return float3(-inverseSeed, 0);
     }
-    return float3(db, dr);
+    const float magnitude = length(x);
+    if (determinant == 0 && magnitude < radius * (1.f - 1e-5f)) {
+        // Sticking on a rail: K+ = K / trace(K)^2 on its reachable tangent.
+        return trace > 0 ? float3(-(K * seed / trace) / trace, 0) : float3(0);
+    }
+    if (!(magnitude > 0)) return 0;
+    const float2 u = x / magnitude, t = float2(-u.y, u.x);
+    const float eta = max(0.f, dot(-b - K * x, u) / magnitude);
+    // Eliminate the radial equality before solving the one tangent equation.
+    const float stiffness = dot(t, K * t) + eta;
+    if (!(stiffness > 0)) return 0;
+    const float tangent = dot(t, seed) / stiffness;
+    return float3(-t * tangent, dot(seed, u) - tangent * dot(t, K * u));
 }
 
 struct SteelConstraintProjection {
@@ -367,8 +368,8 @@ template <bool Wide = false> inline float steel_constraint_dot(int n, const devi
 // equations are redundant. A stationary residual may contain a nullspace
 // component, so check both the residual and its image under A.
 template <bool Wide = false>
-inline bool steel_solve_constraint_adjoint(thread const SteelConstraintAdjoint& A, const device float* b,
-                                          device float* x, device float* scratch, device float* physical) {
+inline bool steel_solve_constraint_adjoint(thread const SteelConstraintAdjoint& A, int activeCount, const device float* b,
+                                          device float* x, device float* scratch, device float* physical, thread bool& usedRoundoff) {
     const int n = A.rows, lane = A.lane;
     device float* residual = scratch;
     device float* normal = residual + n;
@@ -389,7 +390,7 @@ inline bool steel_solve_constraint_adjoint(thread const SteelConstraintAdjoint& 
     const float threshold = relative * relative * seedSquared;
     for (int i = lane; i < n; i += steel_adjoint_lanes<Wide>())
         direction[i] = normal[i];
-    for (int k = 0; k < min(max(4 * n, 32), 384); ++k) {
+    for (int k = 0; k < min(max(4 * activeCount, 32), 384); ++k) {
         if (beta <= threshold * operatorSquared) {
             // Verify the original operator because the recursive residual can
             // lose accuracy after a long or ill-conditioned solve.
@@ -407,7 +408,7 @@ inline bool steel_solve_constraint_adjoint(thread const SteelConstraintAdjoint& 
         A.transpose<Wide>(direction, image, physical);
         float square = steel_constraint_dot<Wide>(n, image, image, lane);
         float directionSquared = steel_constraint_dot<Wide>(n, direction, direction, lane);
-        if (!(square > 0 && directionSquared > 0)) return false;
+        if (!(square > 0 && directionSquared > 0)) break;
         operatorSquared = max(operatorSquared, square / directionSquared);
         float alpha = beta / square;
         for (int i = lane; i < n; i += steel_adjoint_lanes<Wide>()) {
@@ -426,7 +427,17 @@ inline bool steel_solve_constraint_adjoint(thread const SteelConstraintAdjoint& 
     for (int i = lane; i < n; i += steel_adjoint_lanes<Wide>()) residual[i] = b[i] - image[i];
     if (steel_constraint_dot<Wide>(n, residual, residual, lane) <= threshold) return true;
     A.forward<Wide>(residual, normal, rowSpeed);
-    return steel_constraint_dot<Wide>(n, normal, normal, lane) <= threshold * operatorSquared;
+    const float normal2 = steel_constraint_dot<Wide>(n, normal, normal, lane);
+    if (normal2 <= threshold * operatorSquared) return true;
+    const float r2 = steel_constraint_dot<Wide>(n, residual, residual, lane);
+    // Each Krylov direction supplies a lower bound on the operator norm.
+    // Recheck the explicit residual at float precision when cancellation in A^T x
+    // exceeds the strict tolerance, including for inconsistent least-squares seeds.
+    const float normA = sqrt(operatorSquared);
+    const float normX = sqrt(steel_constraint_dot<Wide>(n, x, x, lane));
+    const float bound = sqrt(threshold) + 2.f * FLT_EPSILON * normA * normX;
+    usedRoundoff = normA > 0 && isfinite(bound) && (sqrt(r2) <= bound || sqrt(normal2) / normA <= bound);
+    return usedRoundoff;
 }
 
 // Assemble the active contact system directly from its sparse response rows.
@@ -737,20 +748,39 @@ inline bool steel_direct_constraint_adjoint(thread const SteelConstraintAdjoint&
     return true;
 }
 
-inline bool steel_check_direct_adjoint(thread const SteelConstraintAdjoint& A, const device float* seed,
+template <bool Wide> inline bool steel_check_direct_adjoint(thread const SteelConstraintAdjoint& A, const device float* seed,
                                        const device float* adjoint, device float* scratch, device float* physical,
                                        float operatorNorm) {
     if (!(operatorNorm > 0)) return operatorNorm == 0;
-    A.transpose(adjoint, scratch, physical);
-    for (int i = A.lane; i < A.rows; i += constraintAdjointLanes) scratch[i] = seed[i] - scratch[i];
-    float residualSquared = steel_constraint_dot(A.rows, scratch, scratch, A.lane);
-    float seedSquared = steel_constraint_dot(A.rows, seed, seed, A.lane);
+    A.transpose<Wide>(adjoint, scratch, physical);
+    for (int i = A.lane; i < A.rows; i += steel_adjoint_lanes<Wide>()) scratch[i] = seed[i] - scratch[i];
+    float residualSquared = steel_constraint_dot<Wide>(A.rows, scratch, scratch, A.lane);
+    float seedSquared = steel_constraint_dot<Wide>(A.rows, seed, seed, A.lane);
     float relative = max(1e-5f, float(A.rows) * FLT_EPSILON);
     float threshold = relative * relative * seedSquared;
     if (residualSquared <= threshold) return true;
-    A.forward(scratch, scratch + A.rows, scratch + 2 * A.rows);
-    return steel_constraint_dot(A.rows, scratch + A.rows, scratch + A.rows, A.lane)
+    A.forward<Wide>(scratch, scratch + A.rows, scratch + 2 * A.rows);
+    return steel_constraint_dot<Wide>(A.rows, scratch + A.rows, scratch + A.rows, A.lane)
         <= threshold * operatorNorm * operatorNorm;
+}
+
+template <bool Wide, typename Workspace>
+inline bool steel_refine_constraint_adjoint(thread const SteelConstraintAdjoint& A, const device float* seed,
+                                           device float* z, device float* basis, device float* physical,
+                                           Workspace qr, int capacity, int count, int lane,
+                                           threadgroup float* reductions, thread float& operatorNorm) {
+    device float* correction = basis + 3 * MAX_ROWS;
+    device float* defect = basis + 4 * MAX_ROWS;
+    for (int attempt = 0; ; ++attempt) {
+        if (steel_check_direct_adjoint<Wide>(A, seed, z, basis, physical, operatorNorm)) return true;
+        if (attempt == 3) return false;
+        A.transpose<Wide>(z, basis, physical);
+        for (int i = lane; i < A.rows; i += steel_adjoint_lanes<Wide>()) defect[i] = seed[i] - basis[i];
+        steel_adjoint_fence<Wide>();
+        steel_direct_constraint_adjoint<Wide>(A, defect, correction, qr, capacity, count, lane, reductions, operatorNorm);
+        for (int i = lane; i < A.rows; i += steel_adjoint_lanes<Wide>()) z[i] += correction[i];
+        steel_adjoint_fence<Wide>();
+    }
 }
 
 // False in ordinary pullbacks so Metal eliminates the optional binding and reductions.
@@ -1009,45 +1039,31 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     float operatorNorm = 0;
-    bool factorized = false;
+    bool factorized = false, converged = false;
     if (activeCount > directCapacity && activeCount <= overflowCapacity) {
         device float* overflow = scratch + p.worldCount * sparseWords + world * denseWords;
         factorized = steel_direct_constraint_adjoint<true>(
             A, activeSeed, z, overflow, overflowCapacity, activeCount, lane, reductions, operatorNorm);
+        if (factorized) converged = steel_refine_constraint_adjoint<true>(
+            A, activeSeed, z, basis, physical, overflow, overflowCapacity, activeCount, lane, reductions, operatorNorm);
         threadgroup_barrier(mem_flags::mem_device);
     }
     // The overflow dispatch already has four SIMD groups. Use them all for
     // the matrix-free products when the active matrix exceeds the QR workspace.
+    bool usedRoundoff = false;
     const bool usedWideIteration = overflowCapacity && activeCount > overflowCapacity;
-    if (usedWideIteration && !steel_solve_constraint_adjoint<true>(A, activeSeed, z, basis, physical)) {
+    if (usedWideIteration && !steel_solve_constraint_adjoint<true>(A, activeCount, activeSeed, z, basis, physical, usedRoundoff)) {
         if (lane == 0) status[id] = -2;
         return;
     }
     if (!preparesRows) return;
-    if (activeCount <= directCapacity)
+    if (activeCount <= directCapacity) {
         factorized = steel_direct_constraint_adjoint<false>(
             A, activeSeed, z, direct, directCapacity, activeCount, lane, reductions, operatorNorm);
-    bool converged = usedWideIteration
-        || (factorized && steel_check_direct_adjoint(A, activeSeed, z, basis, physical, operatorNorm));
-    // Solve again for the directly measured residual before switching to the
-    // iterative least-squares solver. Use the same contact equations and
-    // tolerance for every refinement and verify against the sparse operator.
-    if (!converged && factorized && activeCount <= directCapacity) {
-        device float* correction = basis + 3 * MAX_ROWS;
-        device float* defect = basis + 4 * MAX_ROWS;
-        for (int refine = 0; refine < 3 && !converged; ++refine) {
-            A.transpose(z, basis, physical);
-            for (int i = int(lane); i < m; i += constraintAdjointLanes)
-                defect[i] = activeSeed[i] - basis[i];
-            steel_adjoint_fence();
-            steel_direct_constraint_adjoint<false>(
-                A, defect, correction, direct, directCapacity, activeCount, lane, reductions, operatorNorm);
-            for (int i = int(lane); i < m; i += constraintAdjointLanes)
-                z[i] += correction[i];
-            steel_adjoint_fence();
-            converged = steel_check_direct_adjoint(A, activeSeed, z, basis, physical, operatorNorm);
-        }
+        if (factorized) converged = steel_refine_constraint_adjoint<false>(
+            A, activeSeed, z, basis, physical, direct, directCapacity, activeCount, lane, reductions, operatorNorm);
     }
+    converged |= usedWideIteration;
     if (!converged && factorized && isfinite(operatorNorm) && operatorNorm > 0) {
         // After refinement, account for cancellation in A^T z. The residual
         // still has to be consistent with machine precision in the operator.
@@ -1066,8 +1082,9 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
             converged = isfinite(normalErr) && normalErr / operatorNorm <=
                 max(1e-5f, float(m) * FLT_EPSILON) * normB + roundoff;
         }
+        usedRoundoff = converged;
     }
-    if (!converged && !steel_solve_constraint_adjoint(A, activeSeed, z, basis, physical)) {
+    if (!converged && !steel_solve_constraint_adjoint(A, activeCount, activeSeed, z, basis, physical, usedRoundoff)) {
         if (lane == 0) status[id] = -2;
         return;
     }
@@ -1085,8 +1102,11 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
         }
         error2 = simd_sum(error2);
         seed2 = simd_sum(seed2);
-        if (lane == 0 && seed2 > 0)
-            diagnostics[id].w = max(diagnostics[id].w, sqrt(error2 / seed2));
+        if (lane == 0 && seed2 > 0) {
+            float prior = diagnostics[id].w;
+            float peakError = max(abs(prior), sqrt(error2 / seed2));
+            diagnostics[id].w = copysign(peakError, usedRoundoff ? -1.f : prior);
+        }
     }
     for (int i = int(lane); i < m; i += constraintAdjointLanes)
         z[i] = (A.active(i) ? z[i] : residual[i] - basis[i]) / scale[i];
@@ -1172,7 +1192,7 @@ kernel void steel_reverse_row_targets(constant uint4& layout [[buffer(0)]],
 }
 
 // For an affine bilateral row, the same generated J maps dq to the signed gap
-// and dv to the row speed. Contract the actual sweep VJP into columns shared by
+// and dv to the row speed. Contract the active constraint VJP into columns shared by
 // native and external GPU consumers. Different seeds never share mutable state.
 struct SteelAffineSeeds {
     uint worlds, dofs, rows, first;
@@ -1243,9 +1263,11 @@ kernel void steel_affine_response_columns(constant SteelAffineSeeds& p [[buffer(
                                          const device int* status [[buffer(6)]],
                                          device float4* output [[buffer(7)]],
                                          device float4* stored [[buffer(8)]],
+                                         device int* recordedStatus [[buffer(9)]],
                                          uint index [[thread_position_in_grid]]) {
     uint d = index % p.dofs, replica = index / p.dofs, w = replica % p.worlds;
     uint seed = p.first + replica / p.worlds;
+    if (d == 0) recordedStatus[seed * p.worlds + w] = status[replica];
     uint dest = (w * 2 * p.dofs + seed) * p.dofs + d;
     if (seed >= 2*p.dofs) {
         output = stored;

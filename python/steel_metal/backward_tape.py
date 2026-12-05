@@ -127,10 +127,19 @@ class BackwardTape:
         self.support_modes = finite_difference
         self._subtapes = []
         self._endpoint = False
-        if not probes and hasattr(native.lib, "steel_backward_apply_endpoint_sequence"):
+        if not all(hasattr(native.lib, symbol) for symbol in (
+            "steel_backward_apply_endpoint_sequence", "steel_backward_has_executed_response",
+            "steel_backward_has_constraint_response",
+        )):
+            self.close()
+            raise UnsupportedModelError("backward tapes require a matching SteelC library")
+        if not probes:
             flag = ctypes.c_uint32()
             native.check(native.lib.steel_backward_has_executed_response(self._handle, ctypes.byref(flag)))
             self._endpoint = bool(flag.value)
+        affine = ctypes.c_uint32()
+        native.check(native.lib.steel_backward_has_constraint_response(self._handle, ctypes.byref(affine)))
+        self._affine = bool(affine.value)
         self._batch = None
         self._constructor = (list(probes), plane_height, box, band, friction)
         self._barrier_energy = contact_barrier_energy
@@ -146,6 +155,15 @@ class BackwardTape:
 
     def __del__(self):
         self.close()
+
+    @property
+    def method(self):
+        """State pullback selected by the native solver for this tape."""
+        if self._endpoint:
+            return "implicit_endpoint"
+        if self._affine:
+            return "conditional_coulomb_with_affine_constraints"
+        return "conditional_coulomb"
 
     def step(self, substeps=None, **inputs):
         """Advance the normal serial simulation and replace the recorded interval.
@@ -347,7 +365,7 @@ class BackwardTape:
                 apply = getattr(native.lib, "steel_backward_apply_endpoint_sequence_with_residuals", None)
                 if apply is None:
                     raise UnsupportedModelError("solver residuals require an updated SteelC library")
-                values = np.empty((len(steps), shape[0], 4), dtype=np.float32)
+                values = np.empty((len(steps), shape[0], 5), dtype=np.float32)
                 native.check(apply(*args, _ptr(values), values.size))
             else:
                 native.check(native.lib.steel_backward_apply_endpoint_sequence(*args))
@@ -357,7 +375,9 @@ class BackwardTape:
             gradients = [dict(zip(names, step)) for step in output]
             if return_solver_residuals:
                 fields = ("normal_m_s", "tangent_m_s", "angular_rad_s", "adjoint_relative")
-                return gradients, dict(zip(fields, np.moveaxis(values, -1, 0)))
+                report = dict(zip(fields, np.moveaxis(values[..., :4], -1, 0)))
+                report["roundoff_accepted"] = values[..., 4].astype(bool)
+                return gradients, report
             return gradients
         if return_solver_residuals:
             raise UnsupportedModelError("solver residuals require a hard endpoint tape")

@@ -30,6 +30,7 @@ struct SteelStepHistory {
 /// systems. The response uses the recorded active rows and their shared coordinates.
 final class SteelAffineConstraintResponse {
     let columns: MTLBuffer
+    private let recordedStatus: MTLBuffer
     let history: SteelStepHistory?
     private let seedStored, gatherStored: MTLComputePipelineState
     private let seedWorlds, seedRows, seedVelocity, pack: MTLComputePipelineState
@@ -91,6 +92,11 @@ final class SteelAffineConstraintResponse {
         else { throw SteelConfigurationError.unsupported("bilateral response exceeds Metal buffer capacity") }
         columns = buffer
         let slots = solver.options.contactWarmStart ? 6 * solver.model.closureBodyA.count / solver.model.worldCount : 0
+        let statusBytes = (2 * n + slots) * solver.model.worldCount * MemoryLayout<Int32>.stride
+        guard let statuses = solver.device.makeBuffer(length: statusBytes, options: .storageModeShared) else {
+            throw SteelMetalRunError.scratchAllocationFailed(name: "affine solve status", bytes: statusBytes)
+        }
+        recordedStatus = statuses
         let worlds = solver.model.worldCount, capacity = worlds * solver.maxRows
         let constraintWords = worlds * SteelConstraintSolutionTape.Pass.adjointWordsPerWorld(solver)
         let bytesPerSeed = 4 * (worlds + 2 * total + 8 * capacity + constraintWords)
@@ -105,6 +111,14 @@ final class SteelAffineConstraintResponse {
             history = try SteelStepHistory(solver, slots: slots)
         } else {
             history = nil
+        }
+    }
+
+    func validate(worlds: Int) throws {
+        let codes = UnsafeBufferPointer(start: recordedStatus.contents().assumingMemoryBound(to: Int32.self),
+                                        count: recordedStatus.length / MemoryLayout<Int32>.stride)
+        if let i = codes.firstIndex(of: -2) {
+            throw SteelMetalRunError.executionFailed(status: -2, message: "affine constraint adjoint failed in world \(i % worlds), seed \(i / worlds)")
         }
     }
 
@@ -163,7 +177,7 @@ final class SteelAffineConstraintResponse {
             }
             bind([
                 first.inputs[1], first.inputs[0], solver.bRowJ, targets, velocity, status, columns,
-                history?.local ?? columns,
+                history?.local ?? columns, recordedStatus,
             ])
             solver.dispatch(encoder, pack, threads: total * seeds)
         }
