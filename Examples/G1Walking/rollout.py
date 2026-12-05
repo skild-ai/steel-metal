@@ -147,7 +147,8 @@ class WalkTrainer(M1mic):
         drot = mm3(skew(dr), R)
         arm, darm = offset(R, self.com), offset(drot, self.com)
         return (
-            p + dp - darm,
+            # The Euler tape translates the free joint origin. Only its velocity is at the COM.
+            p + dp,
             R + drot,
             v + dv - mx.linalg.cross(dw, arm) - mx.linalg.cross(w, darm),
             w + dw,

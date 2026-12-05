@@ -20,6 +20,30 @@ class TrainingKernelTests(unittest.TestCase):
     def array(self, shape):
         return mx.array(self.rng.standard_normal(shape).astype(np.float32))
 
+    def test_free_root_tangent_matches_recorded_coordinates(self):
+        from types import SimpleNamespace
+        from m1mic.mdp import unflatten_state
+        from rollout import WalkTrainer
+        from steel_scene import tracking_state
+
+        com = mx.array([.12, -.08, .09])
+        order = mx.array([0])
+        trainer = SimpleNamespace(com=com, to_tracker=order)
+        q = mx.array([[.3, .2, .7, 0., 0., 0., 1., .1]])
+        v = mx.array([[.1, .2, .3, .4, -.5, .6, .2]])
+        state = tracking_state(q, v, com, order)
+        tangent = mx.zeros((1, 14)).at[:, 3].add(1)
+        _, derivative = mx.jvp(lambda x: WalkTrainer._lift(trainer, state, x),
+                               [mx.zeros_like(tangent)], [tangent])
+        eps = .001
+        def rotated(sign):
+            angle = sign * eps / 2
+            quat = mx.array([[np.sin(angle), 0., 0., np.cos(angle)]], dtype=q.dtype)
+            pose = mx.concatenate((q[:, :3], quat, q[:, 7:]), axis=1)
+            return unflatten_state(tracking_state(pose, v, com, order))
+        for actual, plus, minus in zip(derivative, rotated(1), rotated(-1), strict=True):
+            np.testing.assert_allclose(np.asarray(actual), np.asarray((plus-minus)/(2*eps)), atol=3e-5)
+
     def test_link_motion_and_pullback(self):
         meta = load_meta()
         reference = Kinematics(meta)
