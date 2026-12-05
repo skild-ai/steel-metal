@@ -8,14 +8,6 @@ import Solver
 @testable import Solver
 import XCTest
 
-/// Known colored mesh SDF miss, present on main before the Newton defaults: a second bearing
-/// face inside the speculative gap (the raised pad, the end stop past the wall contacts) gets
-/// no effective contact within the step. Strict: the assertion reports once it passes.
-private func knownMeshFaceMiss(_ enabled: Bool = true, _ assertions: () -> Void) {
-    guard enabled else { return assertions() }
-    XCTExpectFailure("colored mesh SDF misses a second bearing face inside the speculative gap", failingBlock: assertions)
-}
-
 final class MeshSDFImpactTests: XCTestCase {
     private func surface(_ rings: [(Float, Float)], resolution: Int = 160, padding: Float = 0.006) throws -> MeshSDF {
         let vertices = rings.flatMap { r, z in
@@ -120,13 +112,10 @@ final class MeshSDFImpactTests: XCTestCase {
         for height in [0.0, 0.001] {
             let mesh = try stepPads(steppedPadScene(top: top, bottom: bottom, iterations: 32, height: height, nesterov: true),
                                     dt: 0.005, device: device)
-            let landing = height > 0
-            knownMeshFaceMiss(landing) {
-                checkSpeculative("SteppedPads angle (32 iterations, height \(height))", mesh.angle, original: 0...0.0001, relaxed: 0...0.0005)
-            }
-            knownMeshFaceMiss(landing) { XCTAssertLessThan(mesh.displacement, 0.000005, "height \(height)") }
+            checkSpeculative("SteppedPads angle (32 iterations, height \(height))", mesh.angle, original: 0...0.0001, relaxed: 0...0.0005)
+            XCTAssertLessThan(mesh.displacement, 0.000005, "height \(height)")
             XCTAssertTrue(mesh.bearing.contains { $0.point.x < 0 }, "height \(height)")
-            knownMeshFaceMiss(landing) { XCTAssertTrue(mesh.bearing.contains { $0.point.x > 0 }, "height \(height)") }
+            XCTAssertTrue(mesh.bearing.contains { $0.point.x > 0 }, "height \(height)")
             if height == 0 { XCTAssertEqual(mesh.reaction, load, accuracy: 0.005) }
 
             let coarse = try stepPads(steppedPadScene(top: top, bottom: bottom, iterations: 8, height: height, nesterov: true),
@@ -135,9 +124,7 @@ final class MeshSDFImpactTests: XCTestCase {
             XCTAssertTrue(coarse.bearing.contains { $0.point.x < 0 }, "height \(height)")
             XCTAssertTrue(coarse.bearing.contains { $0.point.x > 0 }, "height \(height)")
             XCTAssertLessThan(coarse.angle, 3 * boxes.angle + 0.0001, "height \(height)")
-            knownMeshFaceMiss(landing) {
-                XCTAssertLessThan(coarse.displacement, 3 * boxes.displacement + 0.000005, "height \(height)")
-            }
+            XCTAssertLessThan(coarse.displacement, 3 * boxes.displacement + 0.000005, "height \(height)")
             if height == 0 { checkSpeculative("SteppedPads reaction vs boxes", coarse.reaction - boxes.reaction, original: -0.005...0.005, relaxed: -0.02...0.02) }
         }
     }
@@ -199,12 +186,10 @@ final class MeshSDFImpactTests: XCTestCase {
         XCTAssertTrue(mesh.bearing.contains { $0.point.x > 0 })
         let boxes = try land(boxes: true, iterations: 8, nesterov: false)
         let worst = { (values: [Float]) in values.map(abs).max() ?? 0 }
-        knownMeshFaceMiss {
-            checkSpeculative("OffCenterLanding worst closure", worst(mesh.closest), original: 0...(3 * worst(boxes.closest) + 0.000005), relaxed: 0...0.0001)
-        }
+        checkSpeculative("OffCenterLanding worst closure", worst(mesh.closest), original: 0...(3 * worst(boxes.closest) + 0.000005), relaxed: 0...0.0001)
 
         let converged = try land(boxes: false, iterations: 256, nesterov: true)
-        knownMeshFaceMiss { for value in converged.closest { XCTAssertEqual(value, 0, accuracy: 0.000005) } }
+        for value in converged.closest { XCTAssertEqual(value, 0, accuracy: 0.000005) }
     }
 
     /// A square pin clears the lip and must hit the floor in the same substep.
@@ -265,9 +250,7 @@ final class MeshSDFImpactTests: XCTestCase {
             let frame = solver.bodyFrame(0)
             let orientation = simd_quatf(vector: frame.orientation)
             let lowest = try XCTUnwrap(pin.vertices.map { (frame.position + orientation.act($0)).z }.min())
-            knownMeshFaceMiss {
-                checkSpeculative("SlidingPin lowest (angle \(angle), offset \(wallOffset))", lowest, original: -0.0102...(-0.0098), relaxed: -0.011...(-0.005))
-            }
+            checkSpeculative("SlidingPin lowest (angle \(angle), offset \(wallOffset))", lowest, original: -0.0102...(-0.0098), relaxed: -0.011...(-0.005))
             checkSpeculative("SlidingPin lateral (angle \(angle), offset \(wallOffset))", hypot(frame.position.x, frame.position.y), original: 0...(Float(wallOffset) + 0.0001), relaxed: 0...(Float(wallOffset) + 0.0006))
         }
     }
