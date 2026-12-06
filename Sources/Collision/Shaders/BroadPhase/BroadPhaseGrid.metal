@@ -197,6 +197,12 @@ inline bool bpPairAllowed(thread const BroadphaseItem& a,
 
 // One global against a producer: 1 and the pair written at `slot` when they may meet and their
 // bounds overlap.
+inline bool bpWithinPlaneBound(thread const BroadphaseItem& shape, thread const BroadphaseItem& plane,
+                               float3 shapeMinusPlane, device const float4* posAng, constant CollisionParams& P) {
+    float3 n = q_rotate(posAng[plane.owner], float3(as_type<float2>(plane.reserved), plane.localCenterRadius.w));
+    return !(dot(shapeMinusPlane, n) > shape.localCenterRadius.w + P.collisionMargin);
+}
+
 inline uint bpGlobalPair(thread const BroadphaseItem& itemA,
                          uint a,
                          float3 pa,
@@ -221,8 +227,7 @@ inline uint bpGlobalPair(thread const BroadphaseItem& itemA,
         const bool first = (itemA.flags & ITEM_PLANE) != 0u;
         const BroadphaseItem plane = first ? itemA : itemB;
         const BroadphaseItem shape = first ? itemB : itemA;
-        float3 n = q_rotate(posAng[plane.owner], float3(as_type<float2>(plane.reserved), plane.localCenterRadius.w));
-        if (dot(first ? -dp : dp, n) > shape.localCenterRadius.w + P.collisionMargin) return 0u;
+        if (!bpWithinPlaneBound(shape, plane, first ? -dp : dp, posAng, P)) return 0u;
     } else if (dot(dp, dp) > r * r) return 0u;
     if (emit && slot < P.maxPairs)
         pairs[slot] = uint2(min(a, b), max(a, b));
@@ -409,16 +414,8 @@ kernel void bp_emit_pairs(device const float4* posLin [[buffer(0)]],
 
 // Record demand, clip the pair count to capacity and write the indirect
 // dispatch arguments of the per-pair kernels (one thread per pair, 64 wide).
-kernel void bp_finalize_pairs(device const uint* pairCounts [[buffer(0)]],
-                              device const uint* pairStarts [[buffer(1)]],
-                              device atomic_uint* counters [[buffer(2)]],
-                              device uint* dispatchArgs [[buffer(3)]],
-                              constant CollisionParams& P [[buffer(4)]],
-                              uint gid [[thread_position_in_grid]]) {
-    if (gid != 0u)
-        return;
-    uint producers = P.numHashed + P.numGlobals;
-    uint n = producers == 0 ? 0 : pairStarts[producers - 1] + pairCounts[producers - 1];
+inline void bpWritePairCount(uint n, constant CollisionParams& P,
+                             device atomic_uint* counters, device uint* dispatchArgs) {
     atomic_store_explicit(&counters[CTR_PAIR_CANDIDATES], n, memory_order_relaxed);
     n = min(n, P.maxPairs);
     atomic_store_explicit(&counters[CTR_PAIRS], n, memory_order_relaxed);
@@ -433,4 +430,63 @@ kernel void bp_finalize_pairs(device const uint* pairCounts [[buffer(0)]],
     dispatchArgs[6] = n;
     dispatchArgs[7] = 1;
     dispatchArgs[8] = 1;
+}
+
+// Compact one bounded batch in the grid's original order. Keep the live
+// half-space gate on the compound bound, before narrow-phase leaf tests.
+kernel void bp_plane_schedule(device const uint4* schedule [[buffer(0)]],
+                              device const BroadphaseItem* items [[buffer(1)]],
+                              device const float4* posLin [[buffer(2)]],
+                              device const float4* posAng [[buffer(3)]],
+                              device uint2* pairs [[buffer(4)]],
+                              device atomic_uint* counters [[buffer(5)]],
+                              device uint* dispatchArgs [[buffer(6)]],
+                              constant uint& count [[buffer(7)]], constant CollisionParams& P [[buffer(8)]],
+                              uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                              uint group [[simdgroup_index_in_threadgroup]], uint width [[threads_per_threadgroup]],
+                              uint groups [[simdgroups_per_threadgroup]]) {
+    threadgroup uint offsets[32], total;
+    if (tid == 0) total = 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint base = 0; base < count; base += width) {
+        uint4 candidate = 0;
+        uint keep = 0;
+        if (base + tid < count) {
+            candidate = schedule[base + tid];
+            BroadphaseItem shape = items[candidate.x], plane = items[candidate.y];
+            float3 d = bpItemCenter(posLin, posAng, shape) - bpItemCenter(posLin, posAng, plane);
+            keep = uint((posLin[shape.owner].w > 0 || posLin[plane.owner].w > 0)
+                        && bpWithinPlaneBound(shape, plane, d, posAng, P));
+        }
+        uint prefix = simd_prefix_exclusive_sum(keep), kept = simd_sum(keep);
+        if (lane == 0) offsets[group] = kept;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            uint next = total;
+            for (uint g = 0; g < groups; ++g) {
+                uint size = offsets[g];
+                offsets[g] = next;
+                next += size;
+            }
+            total = next;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint slot = offsets[group] + prefix;
+        if (keep && slot < P.maxPairs) pairs[slot] = candidate.zw;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) bpWritePairCount(total, P, counters, dispatchArgs);
+}
+
+kernel void bp_finalize_pairs(device const uint* pairCounts [[buffer(0)]],
+                              device const uint* pairStarts [[buffer(1)]],
+                              device atomic_uint* counters [[buffer(2)]],
+                              device uint* dispatchArgs [[buffer(3)]],
+                              constant CollisionParams& P [[buffer(4)]],
+                              uint gid [[thread_position_in_grid]]) {
+    if (gid != 0u)
+        return;
+    uint producers = P.numHashed + P.numGlobals;
+    uint n = producers == 0 ? 0 : pairStarts[producers - 1] + pairCounts[producers - 1];
+    bpWritePairCount(n, P, counters, dispatchArgs);
 }

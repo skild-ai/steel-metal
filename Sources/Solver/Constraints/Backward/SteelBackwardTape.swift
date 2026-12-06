@@ -49,6 +49,7 @@ public final class SteelBackwardTape {
     private let factorBlocks, coordinates, wrappedDrives, sites, factors, gains, jacobian, samples: MTLBuffer
     private struct FreeMotion {
         let prepare, factorize, differentiate, rotation, backward: MTLComputePipelineState
+        let factorLanes: Int
         let tree, columns, effective, active, acceleration: MTLBuffer
     }
     private var freeMotion: FreeMotion?
@@ -295,10 +296,22 @@ public final class SteelBackwardTape {
         }
         let packed = try buffer(tree.count * MemoryLayout<SIMD4<Int32>>.stride)
         tree.withUnsafeBytes { _ = memcpy(packed.contents(), $0.baseAddress!, $0.count) }
+        let groupedFactor = (8...64).contains(n) && solver.device.maxThreadgroupMemoryLength >= n * n * 4
+            ? try pipeline("free_effective_factor_group") : nil
+        let factor: MTLComputePipelineState
+        let lanes: Int
+        if let groupedFactor, groupedFactor.threadExecutionWidth == 32 {
+            factor = groupedFactor
+            lanes = 32
+        } else {
+            factor = try pipeline("free_effective_factor")
+            lanes = 1
+        }
         freeMotion = try FreeMotion(
-            prepare: pipeline("free_joint_solve"), factorize: pipeline("free_effective_factor"),
+            prepare: pipeline("free_joint_solve"), factorize: factor,
             differentiate: pipeline("free_inverse_differential"), rotation: pipeline("free_root_rotation"),
-            backward: pipeline("backward_backward_free"), tree: packed, columns: buffer(w * 2 * n * n * 4),
+            backward: pipeline("backward_backward_free"), factorLanes: lanes, tree: packed,
+            columns: buffer(w * 2 * n * n * 4),
             effective: buffer(w * n * n * 4), active: buffer(w * n * 16), acceleration: buffer(w * n * 4))
         recorded = false
     }
@@ -557,7 +570,7 @@ public final class SteelBackwardTape {
         }
         bind(
             enc, free.factorize, [factors, m["dofParams"]!, free.active, free.effective],
-            Int(config.worlds))
+            Int(config.worlds) * free.factorLanes, threadgroup: free.factorLanes == 1 ? 0 : free.factorLanes)
         enc.setBytes(&config, length: MemoryLayout<Config>.stride, index: 0)
         let inputs = [
             free.tree, solver.bBodyQ, solver.bBodyComWorld, m["jointXc"]!, m["bodyCom"]!,
@@ -795,10 +808,19 @@ public final class SteelBackwardTape {
             history.deviceAnchors = try SteelDeviceContactAnchors(device: solver.device, points: points, worlds: worlds)
         }
         history.generation += 1
-        let b = try SteelContactBlocks(
-            solver: solver, library: library, generation: history.generation, points: points, dt: dt,
-            deviceAnchors: history.deviceAnchors)
-        blocks = b
+        let b: SteelContactBlocks
+        if let previous = blocks, let device = previous.deviceTape,
+            device.anchors === history.deviceAnchors, previous.layout.dt == dt,
+            previous.kernels.overlay == nil
+        {
+            try previous.prepareNextDeviceRecording(generation: history.generation)
+            b = previous
+        } else {
+            b = try SteelContactBlocks(
+                solver: solver, library: library, generation: history.generation, points: points, dt: dt,
+                deviceAnchors: history.deviceAnchors)
+            blocks = b
+        }
         blockHistory = history
         deferContactSolve = batch && solver.device.argumentBuffersSupport == .tier2
             && analyticSupportModes == nil && b.kernels.overlay == nil
@@ -820,7 +842,7 @@ public final class SteelBackwardTape {
         bind(enc, b.kernels.packSites,
             [candidates.header, pairWorlds, storage.pairContactCounts, storage.records, geometry.shapes,
              solver.bBodyQ, tape.anchors.buffer, b.sites, tape.fresh, tape.lineage, tape.invalid],
-            Int(config.worlds))
+            Int(config.worlds) * 32, threadgroup: 32)
         enc.endEncoding()
     }
 
@@ -977,7 +999,7 @@ public final class SteelBackwardTape {
             [
                 solver.bRowCount, solver.bRowType, solver.bRowBlockMeta, solver.bRowJ, solver.bRowLambda,
                 free.effective, free.active, solver.bVOut, b.incidentVelocity,
-            ], worlds)
+            ], worlds * b.kernels.incidentLanes, threadgroup: b.kernels.incidentLanes == 1 ? 0 : 32)
         enc.setBytes(&l, length: MemoryLayout<SteelBlockLayout>.stride, index: 7)
         bind(
             enc, b.kernels.responses, [b.basis, free.effective, free.active, b.incidentVelocity, b.sites, b.bias],

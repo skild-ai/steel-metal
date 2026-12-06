@@ -123,6 +123,7 @@ struct SteelContactBatchEntry {
 }
 
 struct SteelContactBlockKernels {
+    let incidentLanes: Int
     let witnesses, incident, responses, solve, anchorStatus: MTLComputePipelineState
     let historyKernel, modeKernel, velocityColumns: MTLComputePipelineState
     let headers, batchSolve, batchAnchors: MTLComputePipelineState
@@ -141,7 +142,15 @@ struct SteelContactBlockKernels {
         velocityColumns = try pipeline("block_velocity_columns")
         anchorStatus = try pipeline("block_anchor_status")
         witnesses = try pipeline("block_witnesses")
-        incident = try pipeline("block_incident")
+        let n = solver.model.dofCount / solver.model.worldCount
+        let grouped = (8...64).contains(n) ? try pipeline("block_incident_group") : nil
+        if let grouped, grouped.threadExecutionWidth == 32 {
+            incident = grouped
+            incidentLanes = 32
+        } else {
+            incident = try pipeline("block_incident")
+            incidentLanes = 1
+        }
         responses = try pipeline("block_responses")
         solve = try pipeline("block_coulomb")
         headers = try pipeline("block_headers")
@@ -149,7 +158,7 @@ struct SteelContactBlockKernels {
         retainAnchors = try pipeline("block_retain_anchors")
         batchSolve = try pipeline("block_batch_solve")
         batchAnchors = try pipeline("block_batch_anchors")
-        guard solve.threadExecutionWidth == 32, batchSolve.threadExecutionWidth == 32 else {
+        guard packSites.threadExecutionWidth == 32, solve.threadExecutionWidth == 32, batchSolve.threadExecutionWidth == 32 else {
             throw SteelConfigurationError.unsupported("the contact adjoint requires 32-lane Metal SIMD groups")
         }
     }
@@ -164,7 +173,20 @@ final class SteelContactBlocks {
     let kernels: SteelContactBlockKernels
     let sites, basis, geometry, birth, incidentVelocity, bias, errors, status, anchorResponse: MTLBuffer
     var scratch: MTLBuffer?
-    let generation: UInt64
+    private let scratchBytes: Int
+    var generation: UInt64
+
+    /// Per-tape output buffers are borrowed until the next recording. The
+    /// nonlinear solve's temporary memory is still released at batch completion.
+    func prepareNextDeviceRecording(generation: UInt64) throws {
+        if scratch == nil {
+            guard let buffer = sites.device.makeBuffer(length: scratchBytes, options: .storageModeShared)
+            else { throw SteelConfigurationError.unsupported("conditional contact workspace exceeds device capacity") }
+            scratch = buffer
+        }
+        self.generation = generation
+    }
+
     let keys: [SteelContactAnchorKey?]
     var lineage: [SteelContactAnchor?]
     let current: [SteelContactAnchor?]
@@ -205,7 +227,9 @@ final class SteelContactBlocks {
         birth = try allocate(w * points * 6 * n, 4)
         incidentVelocity = try allocate(w * n, 4)
         bias = try allocate(w * k, 4)
-        scratch = try allocate(k > 32 ? w * (2 * k * k + 10 * k) : 1, 4)
+        let workspace = try allocate(k > 32 ? w * (2 * k * k + 10 * k) : 1, 4)
+        scratch = workspace
+        scratchBytes = workspace.length
         errors = try allocate(w, 4)
         status = try allocate(w * points, 4)
         if let deviceAnchors {

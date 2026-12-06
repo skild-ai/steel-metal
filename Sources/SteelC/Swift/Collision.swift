@@ -51,7 +51,7 @@ struct SteelCollisionPipeline {
     /// colliding with its parent; the ground is shared by all worlds.
     init(
         builder: SteelCollisionGeometry, worlds: Int, dt: Float, margin: Float, linkFriction: [Float]?,
-        device: MTLDevice, minimumGap: Float = 0
+        device: MTLDevice, minimumGap: Float = 0, contactPairBudget: Int? = nil
     ) throws {
         origins = Array(repeating: .zero, count: worlds); sources = []
         let links = builder.links, shapes = builder.shapes
@@ -133,7 +133,7 @@ struct SteelCollisionPipeline {
         if minimumGap > 0 { scene.expandContactQuery(to: minimumGap) }
         let filter = RigidCollisionFilter(excludedShapePairs: excludedShapePairs)
         do {
-            producer = try RigidContactGPUProducer(scene: scene, device: device, maxPairsPerBody: 32, filter: filter)
+            producer = try RigidContactGPUProducer(scene: scene, device: device, maxPairsPerBody: 32, contactPairBudget: contactPairBudget, filter: filter)
             try producer.configureRigidContactExport(
                 shapes: identities,
                 worldOrigins: Array(repeating: .zero, count: worlds))

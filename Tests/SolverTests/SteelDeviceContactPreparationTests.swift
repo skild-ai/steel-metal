@@ -14,6 +14,62 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
         }
     }
 
+    func testReusedDeviceTapeClearsInactiveContactsAndRecoversFromOverflow() throws {
+        let slider = SteelArticulation(
+            bodies: [SteelBody(mass: 1, inertia: F3(repeating: 0.1))],
+            joints: [SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(0, 0, 1))])
+        var model = SteelModel(articulations: [slider], worlds: 1, gravity: .zero)
+        model.groundEnabled = false
+        let resident = try SteelResidentSolver(model: model, initialState: SteelState(model: model), options: .newtonSteel)
+        let tape = try SteelBackwardTape(resident: resident)
+        let history = SteelContactAnchorHistory()
+        let device = resident.device
+        let geometry = try SteelDeviceContactGeometry(device: device, bodies: [0], leaves: [])
+        // The last active slot crosses the SIMD-group boundary; the stream is unsorted.
+        let capacity = 35
+        let points = (0..<Int32(capacity)).reversed().map { feature in
+            RigidContactRecord(shapeA: 0, shapeB: -1, worldIndex: 0, feature: feature,
+                pointA: F3(Float(feature), 0, 0.01), thicknessA: 0, pointB: F3(Float(feature), 0, 0),
+                thicknessB: 0, normal: F3(0, 0, -1), friction: 0)
+        }
+        let counts = buffer([UInt32(capacity)], device: device)
+        let storage = RigidContactMetalStorage(
+            records: buffer(points, device: device),
+            materials: buffer(points.map { _ in RigidContactMaterial(restitution: 0) }, device: device),
+            pairContactCounts: counts, pairShapes: buffer([SIMD2<Int32>(0, -1)], device: device),
+            pairFeatures: buffer(points.map(\.feature), device: device),
+            pairWorlds: buffer([Int32(0)], device: device), pairCapacity: 1, contactStride: capacity)
+        let header = buffer([UInt32(1), 1, 0, 0], device: device)
+        let batch = RigidContactMetalBatch(storage: storage, header: header)
+        func record(_ count: UInt32) throws {
+            let emitted: UInt32 = count == 0 ? 0 : 1
+            header.contents().assumingMemoryBound(to: UInt32.self).update(repeating: emitted, count: 2)
+            counts.contents().storeBytes(of: count, as: UInt32.self)
+            let step = UInt64(resident.solver.stepCounter), dt: Float = 0.005
+            try tape.prepareDeviceContactBlocks(points: capacity, history: history, step: step, dt: dt, batch: false)
+            try tape.record(substeps: 1, dt: dt) {
+                try resident.run(steps: 1, dt: dt, beforeStep: { command, _, _ in
+                    try tape.encodeDeviceContactBlocks(into: command, candidates: batch, geometry: geometry)
+                })
+            }
+            try tape.finishContactBlocks(step: step + 1)
+        }
+        try record(UInt32(capacity))
+        let birth = try tape.recordedBuffer(.anchorBirth)
+        let values = UnsafeBufferPointer(start: birth.contents().assumingMemoryBound(to: Float.self), count: 6 * capacity)
+        XCTAssertTrue(values.suffix(6).contains { $0 != 0 })
+        try record(1)
+        XCTAssertTrue(try tape.recordedBuffer(.anchorBirth) === birth)
+        XCTAssertTrue(values[..<6].contains { $0 != 0 })
+        XCTAssertTrue(values[6...].allSatisfy { $0 == 0 })
+        XCTAssertThrowsError(try record(UInt32(capacity + 1))) {
+            XCTAssertEqual($0 as? SteelConfigurationError, .unsupported("invalid or overflowing device contact candidates"))
+        }
+        try record(0)
+        XCTAssertTrue(try tape.recordedBuffer(.anchorBirth) === birth)
+        XCTAssertTrue(values.allSatisfy { $0 == 0 })
+    }
+
     func testDevicePreparationPreservesSerialPhysicsThroughPairChurn() throws {
         var scene = PhysicsScene(name: "resident-contact-history")
         for i in 0..<3 {

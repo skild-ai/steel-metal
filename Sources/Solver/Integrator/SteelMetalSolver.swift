@@ -111,6 +111,10 @@ public final class SteelMetalSolver {
     private let compiledCoupledFrictionMode: UInt32
     public let observables: SteelObservables
     var bObservationTime: MTLBuffer?
+    /// `.bodyParentForce` only: the published wrenches, six floats per body (shared), and
+    /// six float4 per body that steel_dynamics fills for steel_parent_wrenches.
+    var bBodyParentForce, bParentWrenchBodies: MTLBuffer?
+    let parentWrenches: MTLComputePipelineState?
     private var observationLibrary: (() throws -> MTLLibrary)?
     private var tapeRowBytes = 0
     var hasObservedRows: Bool { !observables.isEmpty || observationLibrary == nil }
@@ -792,6 +796,7 @@ public final class SteelMetalSolver {
         updateSleep = try pipeline("steel_update_sleep")
         publishPrescribedMotion = model.kinematicRotations.isEmpty ? nil : try pipeline("steel_publish_prescribed_motion")
         dynamics = try pipeline("steel_dynamics")
+        parentWrenches = observables.contains(.bodyParentForce) ? try pipeline("steel_parent_wrenches") : nil
         groupedMassFactor = groupedArticulations.isEmpty ? nil : try MassFactorDispatch(
             pipeline: pipeline(sparseMassPlan == nil ? "steel_group_mass_factor" : "steel_sparse_mass_factor"),
             count: groupedArticulations.count, sparseWarps: sparseMassPlan?.warpsPerGroup ?? 0)
@@ -1010,6 +1015,19 @@ public final class SteelMetalSolver {
             let sa = articulationSize(a), sb = articulationSize(b)
             return sa != sb ? sa > sb : a < b
         }.map { UInt32($0) }
+        if assemblesMassInThreadgroup && dynamicsJoints <= 64 {
+            var depth = [Int32](repeating: 0, count: model.jointCount + model.articulationCount)
+            for art in 0..<model.articulationCount {
+                let start = Int(model.articulationJointStart[art])
+                for j in start..<Int(model.articulationJointStart[art + 1]) where j != start {
+                    let parent = Int(model.jointAncestor[j])
+                    // Even disjoint roots use the first link's COM as the motion origin.
+                    depth[j] = parent < start ? 1 : depth[parent] + 1
+                    depth[model.jointCount + art] = max(depth[model.jointCount + art], depth[j])
+                }
+            }
+            bModel["publishJointDepth"] = makeBuf(depth)
+        }
         bModel["articulationOrder"] = makeBuf(articulationOrder)
         artLStartHost = lStart.map(Int.init)
 
@@ -1271,6 +1289,10 @@ public final class SteelMetalSolver {
         let linkWords = compounds ? Self.compoundLinkWords(rows: rowsTotal) : 0
         bRowBlockMeta = makeZeros(count: rowsTotal * 8 + linkWords + observationWords, stride: 4)
         bObservationTime = observables.isEmpty ? nil : makeZeros(count: model.worldCount, stride: 4)
+        if parentWrenches != nil {
+            bBodyParentForce = makeZeros(count: model.bodyCount * 6, stride: 4)
+            bParentWrenchBodies = makeZeros(count: model.bodyCount * 6, stride: 16)
+        }
         // Allocated below for the propagation response only.
         bRowBodies = makeZeros(count: 1, stride: 8)
         bWarmStore = makeZeros(
@@ -1408,6 +1430,7 @@ public final class SteelMetalSolver {
             + "#define STEEL_PRESCALE_JOINT_VELOCITIES \(hasVelocityLimits ? 1 : 0)\n"
             + "#define STEEL_DRIVE_VELOCITY_LIMITS \(hasLimitedDrive ? 1 : 0)\n"
             + "#define STEEL_PREDICT_CONTACTS \(predictsContacts ? 1 : 0)\n"
+            + "#define STEEL_PARENT_WRENCH \(observables.contains(.bodyParentForce) ? 1 : 0)\n"
             + "#define STEEL_COMPOUND_PATCH \(hasCompoundPatches ? 1 : 0)\n"
             + "#define STEEL_SHAPE_ANGULAR \(hasShapeAngularFriction ? 1 : 0)\n"
             + "#define STEEL_ARTICULATED_TORSION \(hasArticulatedTorsion ? 1 : 0)\n"
@@ -1615,6 +1638,7 @@ public final class SteelMetalSolver {
         state.preconditionLayout(for: model)
         invalidateMassMatrix()
         invalidateObservations(worlds: 0..<model.worldCount)
+        clearBodyParentForces(worlds: 0..<model.worldCount)
         if resetSolverHistory { resetHistory() }
         func copy(
             _ data: [Float], to buffer: MTLBuffer,
@@ -1643,6 +1667,7 @@ public final class SteelMetalSolver {
     /// without recompiling the model or reallocating Metal resources.
     public func resetHistory() {
         invalidateObservations(worlds: 0..<model.worldCount)
+        clearBodyParentForces(worlds: 0..<model.worldCount)
         linkedFlow?.reset()
         invalidateMassMatrix()
         for buffer in [
@@ -2455,7 +2480,8 @@ public final class SteelMetalSolver {
             enc = try encodeStep(
                 enc, dt: dt,
                 refreshMass: needsMassRefresh(dt: dt),
-                contactInterval: interval, reusesContacts: step % interval != 0, contacts: contacts)
+                contactInterval: interval, reusesContacts: step % interval != 0,
+                publishesParentWrenches: step == steps - 1, contacts: contacts)
             if SteelGPUDebugLabels.enabled { enc.popDebugGroup() }
             massFactorTimeStep = dt
             stepCounter += 1
@@ -2687,6 +2713,7 @@ public final class SteelMetalSolver {
         contactInterval: Int = 1,
         reusesContacts: Bool = false,
         posesPublished: Bool = false,
+        publishesParentWrenches: Bool = true,
         contacts contactSource: SteelStepContacts = .primitives
     ) throws
         -> MTLComputeCommandEncoder
@@ -2846,6 +2873,7 @@ public final class SteelMetalSolver {
         enc.setBuffer(M("artWorld"), offset: 0, index: 26)
         enc.setBuffer(M("worldGravity"), offset: 0, index: 27)
         if let scratch = bModel["largeDynamicsScratch"] { enc.setBuffer(scratch, offset: 0, index: 28) }
+        if let bParentWrenchBodies { enc.setBuffer(bParentWrenchBodies, offset: 0, index: 29) }
         let dynamicsCount = contactProbeBatch?.nominalArticulations ?? model.articulationCount
         dispatch(enc, dynamics, threads: dynamicsCount, threadgroup: dynamicsSingleThreadgroup ? 1 : 0)
         if runGroupFactor, let massFactor {
@@ -3499,6 +3527,22 @@ public final class SteelMetalSolver {
             encodeIntegrate(
                 positionVelocity: bVOut,
                 finalVelocity: bVOut)
+        }
+        // Only the run's last substep publishes, unless sleeping can freeze an articulation on an
+        // earlier one: a sleeping articulation keeps the wrenches of its last awake substep.
+        if publishesParentWrenches || options.sleepEnabled, let parentWrenches, let bParentWrenchBodies,
+            let bBodyParentForce
+        {
+            // Newton's post-solve parent wrenches, while joint S, qdWork and the poses still
+            // describe the start of this substep.
+            bindPositionParameters()
+            let buffers = [
+                M("artJointStart"), M("jointParent"), M("jointChild"), M("jointQdStart"), bJointS, bQdWork, bVOut,
+                M("bodyInertia"), bArtOrigin, M("artWorld"), M("jointArticulation"), bRowCount, bRowType, bRowLambda,
+                bRowBlockMeta, bArtAsleep, bParentWrenchBodies, bBodyParentForce,
+            ]
+            for (index, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 1) }
+            dispatch(enc, parentWrenches, threads: model.articulationCount)
         }
         recordingTape?.collectLoad(enc, positionVelocity: needsVelocitySolve ? bVSnap : bVOut)
         if debugGroups { enc.popDebugGroup() }

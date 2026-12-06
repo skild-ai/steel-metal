@@ -22,7 +22,7 @@ final class CollisionShaderLibrary {
     static let kernelNames: Set<String> = [
         "scan_blocks", "scan_block_sums", "scan_add_offsets", "scan_prepare_pairs",
         "bp_count", "bp_scatter", "bp_rank_cells", "bp_count_pairs", "bp_emit_pairs",
-        "bp_finalize_pairs", "bp_count_hierarchy_pairs", "bp_emit_hierarchy_pairs",
+        "bp_plane_schedule", "bp_finalize_pairs", "bp_count_hierarchy_pairs", "bp_emit_hierarchy_pairs",
         "bp_finalize_hierarchy_pairs",
         "rigid_contact_export", "rigid_contact_export_header", "rigid_contact_flag_pairs",
         "rigid_contact_flag_extra_rows",
@@ -104,6 +104,7 @@ final class CollisionShaderLibrary {
             + (try text(Self.pairLibraryFiles.compactMap { name in urls.first { $0.lastPathComponent == name } }))
             + layout
         let options = MTLCompileOptions()
+        options.useMetal31()
         if #available(macOS 15.0, iOS 18.0, *) {
             options.mathMode = .fast
         } else {

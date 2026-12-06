@@ -439,10 +439,14 @@ public final class SteelResidentSolver {
             if errorBits & 16 != 0 { stickyLegacyCapacity = .init(repeating: 8, count: model.worldCount + 1) }
             let fatal = solver.capacity.constraintFamilies == nil || solver.articulatedTorsionK != nil ? errorBits : errorBits & ~UInt32(16)
             guard fatal == 0 else {
-                failure = SteelMetalRunError.invalidContactBuffers(
-                    "resident contact preparation failed (bits \(errorBits): "
-                        + "\(producer?.rigidContactFailure().map { "\($0)" } ?? preparation.producerFailure)); restore state"
-                )
+                if let producerError = producer?.rigidContactFailure(), errorBits == 16 {
+                    failure = producerError
+                } else {
+                    failure = SteelMetalRunError.invalidContactBuffers(
+                        "resident contact preparation failed (bits \(errorBits): "
+                            + "\(producer?.rigidContactFailure().map { "\($0)" } ?? preparation.producerFailure)); restore state"
+                    )
+                }
                 throw failure!
             }
             let invalid = Int(solver.bInvalidExternalContact.contents().assumingMemoryBound(to: UInt32.self).pointee)
@@ -1095,7 +1099,10 @@ public final class SteelResidentSolver {
                         stageEncoder: sampler != nil && step == 0 ? { try? stageEncoder($0, step) } : nil,
                         dt: dt, refreshMass: resetMask != nil || solver.needsMassRefresh(dt: dt),
                         contactInterval: interval, reusesContacts: !collides && producer != nil,
-                        posesPublished: collides, contacts: stepContacts)
+                        posesPublished: collides,
+                        publishesParentWrenches: step == steps - 1
+                            || (afterStep != nil && (step + 1) % afterStepInterval == 0),
+                        contacts: stepContacts)
                     last.endEncoding()
                 } catch {
                     // Without a stage callback encodeStep retains this encoder.

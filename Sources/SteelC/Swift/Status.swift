@@ -52,11 +52,15 @@ func steelStatus(for error: Error) -> steel_status {
 /// Run a C entry point body, turning thrown errors into status codes.
 @inline(__always)
 func steelCall(_ body: () throws -> Void) -> steel_status {
-    do {
-        try body()
-        return steel_status(STEEL_OK)
-    } catch {
-        return steelStatus(for: error)
+    // C and Python callers run no autorelease pool, and Metal returns command buffers and encoders
+    // autoreleased; each retains the buffers it used. Without a pool per call they were never released.
+    autoreleasepool {
+        do {
+            try body()
+            return steel_status(STEEL_OK)
+        } catch {
+            return steelStatus(for: error)
+        }
     }
 }
 

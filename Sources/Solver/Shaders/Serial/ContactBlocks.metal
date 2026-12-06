@@ -53,9 +53,8 @@ inline float3 block_local(int body, float3 x, device const Pose* poses) {
     return block_rotate(float4(-p.q.xyz, p.q.w), x - p.p.xyz);
 }
 
-// Each lane writes one compact world in stable shape/feature order. For the
-// bounded scenes on this path it is cheaper to scan pair IDs than to read the
-// stream back or create a device-wide sort and prefix sum.
+// One SIMD group packs each world. Preserve stream order for equal keys so
+// contact slots and persistent friction anchors remain deterministic.
 kernel void block_pack_sites(constant Config& c [[buffer(0)]],
                              device const uint* header [[buffer(1)]],
                              device const int* pairWorld [[buffer(2)]],
@@ -69,71 +68,81 @@ kernel void block_pack_sites(constant Config& c [[buffer(0)]],
                              device BlockAnchor* lineage [[buffer(10)]],
                              device uint* invalid [[buffer(11)]],
                              constant BlockPackLayout& l [[buffer(12)]],
-                             uint w [[thread_position_in_grid]]) {
-    if (w >= c.worlds)
-        return;
+                             uint w [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_threadgroup]]) {
     sites += w * l.points;
     fresh += w * l.points;
     previous += w * l.points;
     lineage += w * l.points;
     uint n = 0;
-    uint bad = uint(header[0] != header[1] || header[2] != 0 || header[0] > l.pairs);
-    for (uint p = 0; !bad && p < header[0]; ++p) {
-        if (pairWorld[p] != int(w))
-            continue;
-        uint count = pairCounts[p];
-        if (count > l.stride || n + count > l.points) {
-            bad = 1;
+    bool bad = header[0] != header[1] || header[2] != 0 || header[0] > l.pairs;
+    // Stage record indices and keys in the output scratch before filling anchors.
+    for (uint tile = 0; !bad && tile < header[0]; tile += 32) {
+        uint pair = tile + lane;
+        uint count = pair < header[0] && pairWorld[pair] == int(w) ? pairCounts[pair] : 0;
+        if (simd_any(count > l.stride || count > l.points)) {
+            bad = true;
             break;
         }
-        for (uint k = 0; k < count; ++k) {
-            BlockContactRecord r = records[p * l.stride + k];
-            float norm = dot(r.normal.xyz, r.normal.xyz);
-            if (r.key.z != int(w) || any(r.key.xy < -1) || any(r.key.xy >= int(l.shapes))
-                || !all(isfinite(r.a)) || !all(isfinite(r.b)) || !all(isfinite(r.normal))
-                || r.normal.w < 0 || abs(norm - 1) >= .001f) {
-                bad = 1;
-                continue;
-            }
-            int2 bodies = int2(-1);
-            float2 radii = 0;
-            for (uint j = 0; j < 2; ++j) {
-                if (r.key[j] < 0)
-                    continue;
-                uint2 shape = shapes[r.key[j]];
-                bodies[j] = as_type<int>(shape.x);
-                radii[j] = as_type<float>(shape.y);
-            }
-            if (any(bodies < -1) || any(bodies >= int(c.bodies))) {
-                bad = 1;
-                continue;
-            }
-            BlockSite site = {};
-            site.key = r.key;
-            site.ids = int4(bodies, 0, 1);
-            site.a = r.a;
-            site.b = r.b;
-            site.normal = float4(-r.normal.xyz, l.friction * r.normal.w);
-            site.radii.xy = radii;
-            uint index = n++;
-            while (index > 0 && block_key_less(site.key, sites[index - 1].key)) {
-                sites[index] = sites[index - 1];
-                --index;
-            }
-            sites[index] = site;
+        uint total = simd_sum(count);
+        if (total > l.points - n) {
+            bad = true;
+            break;
         }
+        uint start = n + simd_prefix_exclusive_sum(count);
+        for (uint j = 0; j < count; ++j) {
+            uint index = pair * l.stride + j;
+            fresh[start + j].ordinal = int(index);
+            fresh[start + j].key = records[index].key;
+        }
+        n += total;
     }
-    invalid[w] = bad;
-    if (bad)
-        n = 0;
-    uint end = 0;
-    float energy = 0;
-    for (uint p = 0; p < n; ++p) {
-        device BlockSite& s = sites[p];
-        if (p == end) {
-            for (++end; end < n && all(sites[end].key.xy == s.key.xy); ++end) {}
-            energy = l.energy / float(end - p);
+    simdgroup_barrier(mem_flags::mem_device);
+    bool invalidRecord = false;
+    for (uint i = lane; i < n; i += 32) {
+        BlockContactRecord r = records[fresh[i].ordinal];
+        float norm = dot(r.normal.xyz, r.normal.xyz);
+        if (r.key.z != int(w) || any(r.key.xy < -1) || any(r.key.xy >= int(l.shapes))
+            || !all(isfinite(r.a)) || !all(isfinite(r.b)) || !all(isfinite(r.normal))
+            || r.normal.w < 0 || abs(norm - 1) >= .001f) {
+            invalidRecord = true;
+            continue;
         }
+        int2 bodies = int2(-1);
+        float2 radii = 0;
+        for (uint j = 0; j < 2; ++j) {
+            if (r.key[j] < 0) continue;
+            uint2 shape = shapes[r.key[j]];
+            bodies[j] = as_type<int>(shape.x);
+            radii[j] = as_type<float>(shape.y);
+        }
+        if (any(bodies < -1) || any(bodies >= int(c.bodies))) {
+            invalidRecord = true;
+            continue;
+        }
+        BlockSite site = {};
+        site.key = r.key;
+        site.ids = int4(bodies, 0, 1);
+        site.a = r.a;
+        site.b = r.b;
+        site.normal = float4(-r.normal.xyz, l.friction * r.normal.w);
+        site.radii.xy = radii;
+        uint rank = 0, featureCount = 0;
+        for (uint j = 0; j < n; ++j) {
+            int4 key = fresh[j].key;
+            bool samePair = all(key.xy == r.key.xy);
+            rank += uint(block_key_less(key, r.key) || (samePair && key.w == r.key.w && j < i));
+            featureCount += uint(samePair);
+        }
+        site.settings = float4(l.energy / float(featureCount), l.gain, l.materialAnchor, 0);
+        sites[rank] = site;
+    }
+    bad |= simd_any(invalidRecord);
+    if (lane == 0) invalid[w] = uint(bad);
+    if (bad) n = 0;
+    simdgroup_barrier(mem_flags::mem_device);
+    for (uint p = lane; p < n; p += 32) {
+        device BlockSite& s = sites[p];
         int a = s.ids.x < 0 ? -1 : int(w * c.bodies) + s.ids.x;
         int b = s.ids.y < 0 ? -1 : int(w * c.bodies) + s.ids.y;
         float3 normal = s.normal.xyz;
@@ -156,9 +165,8 @@ kernel void block_pack_sites(constant Config& c [[buffer(0)]],
         s.anchorA = anchor.localA;
         s.anchorB = anchor.localB;
         s.ids.z = int(lineage[p].retained);
-        s.settings = float4(energy, l.gain, l.materialAnchor, 0);
     }
-    for (uint p = n; p < l.points; ++p) {
+    for (uint p = n + lane; p < l.points; p += 32) {
         sites[p] = BlockSite{};
         fresh[p] = BlockAnchor{};
         lineage[p] = BlockAnchor{};
@@ -324,6 +332,54 @@ kernel void block_incident(constant Config& c [[buffer(0)]],
     for (int j = 0; j < N; j++)
         incident[w * N + j] = velocity[w * N + j] - force[j];
 }
+
+#if BACKWARD_DOFS >= 8 && BACKWARD_DOFS <= 64
+kernel void block_incident_group(constant Config& c [[buffer(0)]],
+                           device const int* counts [[buffer(1)]],
+                           device const int* types [[buffer(2)]],
+                           device const int* meta [[buffer(3)]],
+                           device const float* jac [[buffer(4)]],
+                           device const float* lambda [[buffer(5)]],
+                           device const float* factor [[buffer(6)]],
+                           device const float4* active [[buffer(7)]],
+                           device const float* velocity [[buffer(8)]],
+                           device float* incident [[buffer(9)]],
+                           constant uint& stride [[buffer(10)]],
+                           uint w [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup float x[N];
+    device const float* L = factor + w * N * N;
+    for (int j = int(lane); j < N; j += 32) {
+        float force = 0;
+        for (int i = 0; i < counts[w]; ++i) {
+            uint r = w * c.maxRows + i;
+            int kind = types[r];
+            if (kind == 0 || kind == 2 || kind == 11 || kind == 12 || kind == 14)
+                force += joint_row(jac, meta, r, j, w * N, stride) * lambda[r];
+        }
+        x[j] = active[w * N + j].w > 0 ? 0 : force;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int k = N - 1; k >= 0; --k) {
+        float pivot = simd_broadcast(lane == uint(k % 32) ? x[k] / L[k * N + k] : 0.0f, ushort(k % 32));
+        if (lane == uint(k % 32))
+            x[k] = pivot;
+        for (int j = int(lane); j < k; j += 32)
+            x[j] -= L[k * N + j] * pivot;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // Eliminating one pivot at a time preserves the scalar sum order.
+    for (int k = 0; k < N; ++k) {
+        float pivot = simd_broadcast(lane == uint(k % 32) ? x[k] / L[k * N + k] : 0.0f, ushort(k % 32));
+        if (lane == uint(k % 32))
+            incident[w * N + k] = velocity[w * N + k] - pivot;
+        for (int j = k + 1 + int(lane); j < N; j += 32)
+            x[j] -= L[j * N + k] * pivot;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+#endif
 
 kernel void block_responses(constant Config& c [[buffer(0)]],
                             device float2* basis [[buffer(1)]],

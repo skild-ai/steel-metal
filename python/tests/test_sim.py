@@ -3,6 +3,9 @@
 
 """Stepping, world independence, determinism, masked reset and controls."""
 
+import gc
+import weakref
+
 import numpy as np
 import pytest
 
@@ -119,3 +122,20 @@ def test_position_drive_tracks_target():
         for _ in range(120):
             sim.step()
         np.testing.assert_allclose(sim.joint_q.numpy(), target, atol=1e-2)
+
+
+def test_a_dropped_sim_is_freed_and_exported_views_keep_its_memory():
+    sim = sm.Sim(sm.pendulum_chain(2), worlds=2)
+    sim.step(4)
+    view = sim.joint_q.numpy()
+    expected = view.copy()
+    sim_ref, native_ref = weakref.ref(sim), weakref.ref(sim._native)
+    sim.close()
+    del sim
+    gc.collect()
+    assert sim_ref() is None  # its own cached views no longer keep the Sim alive
+    assert native_ref() is not None  # the exported view keeps the simulator's memory
+    np.testing.assert_array_equal(view, expected)
+    del view
+    gc.collect()
+    assert native_ref() is None  # the last view is gone: the native simulator is destroyed

@@ -127,12 +127,13 @@ public struct RigidContactBinding {
 
     /// The Metal producer, configured with the export identities.
     public func makeGPUProducer(
-        maxPairsPerBody: Int = Self.defaultMaxPairsPerBody, maxContactPairsPerBody: Int = 12, device: MTLDevice? = nil, broadPhase: RigidBroadPhase = .automatic
+        maxPairsPerBody: Int = Self.defaultMaxPairsPerBody, maxContactPairsPerBody: Int = 12,
+        contactPairBudget: Int? = nil, device: MTLDevice? = nil, broadPhase: RigidBroadPhase = .automatic
     ) throws -> RigidContactGPUProducer {
         let layout = try identities.map { try ContactExportLayout(identities: $0, worldOrigins: worldOrigins, scene: scene) }
         let producer = try RigidContactGPUProducer(
             scene: scene, device: device, maxPairsPerBody: maxPairsPerBody,
-            maxContactPairsPerBody: maxContactPairsPerBody, filter: filter, exportLayout: layout)
+            maxContactPairsPerBody: maxContactPairsPerBody, contactPairBudget: contactPairBudget, filter: filter, exportLayout: layout)
         if let layout {
             try producer.configureRigidContactExport(shapes: layout.identities, worldOrigins: layout.worldOrigins, broadPhase: broadPhase)
         } else if broadPhase == .precomputed {

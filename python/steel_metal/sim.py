@@ -25,6 +25,59 @@ def _is_mlx(value: Any) -> bool:
     return type(value).__module__.startswith("mlx")
 
 
+class _NativeSim:
+    """Owns a native simulator: destroyed once the Sim and every view or DLPack export of its
+    memory are gone. Buffers, their views and exports refer to this owner and never to the Sim:
+    NumPy and MLX arrays keep what they reference alive without the garbage collector seeing it,
+    so a Sim reachable from an array it holds (a cached view, a queued MLX input) could never be
+    collected."""
+
+    def __init__(self, handle: ctypes.c_void_p):
+        self.handle = handle
+        self.closed = False
+
+    def check_open(self) -> None:
+        if self.closed:
+            raise InvalidArgumentError("Sim is closed")
+
+    def __del__(self):
+        handle = getattr(self, "handle", None)
+        if handle:
+            native.lib.steel_sim_synchronize(handle)  # finish queued steps; a failure no longer matters
+            native.lib.steel_sim_destroy(handle)
+            self.handle = None
+
+
+class _Export:
+    """The DLPack producer of a Buffer's memory. MLX keeps the producer of a zero-copy import
+    alive for the life of the array, so the array a Buffer caches is imported from this object,
+    which holds only the native owner, rather than from the Buffer itself."""
+
+    def __init__(self, owner: _NativeSim, address: int, mtl_buffer: int, byte_offset: int,
+                 shape: tuple[int, ...], writable: bool):
+        self._owner = owner
+        self.address, self.mtl_buffer, self.byte_offset = address, mtl_buffer, byte_offset
+        self.shape, self.writable = shape, writable
+
+    def __dlpack_device__(self) -> tuple[int, int]:
+        return (_dlpack.KDL_METAL, 0)
+
+    def __dlpack__(self, *, stream=None, max_version=None, dl_device=None, copy=None):
+        self._owner.check_open()
+        if copy:
+            raise BufferError("steel_metal buffers export without copying only")
+        cpu = dl_device is not None and tuple(dl_device)[0] == _dlpack.KDL_CPU
+        if dl_device is not None and not cpu and tuple(dl_device) != (_dlpack.KDL_METAL, 0):
+            raise BufferError(f"cannot export to DLPack device {dl_device}")
+        versioned = max_version is not None and max_version[0] >= 1
+        if cpu:  # unified memory: the same bytes through their CPU address
+            return _dlpack.export_capsule(data=self.address, device=(_dlpack.KDL_CPU, 0), shape=self.shape,
+                                          owner=self._owner, versioned=versioned, read_only=not self.writable)
+        return _dlpack.export_capsule(data=self.mtl_buffer, device=(_dlpack.KDL_METAL, 0), shape=self.shape,
+                                      byte_offset=self.byte_offset, owner=self._owner, versioned=versioned,
+                                      read_only=not self.writable)
+
+
 class Buffer:
     """A float32 array owned by a Sim, in shared Metal memory: the solver's
     own state or control memory, not a copy.
@@ -40,7 +93,7 @@ class Buffer:
     def __init__(self, sim: "Sim", name: str):
         desc = native.BufferDesc()
         native.check(native.lib.steel_sim_get_buffer(sim._handle, native.BUFFER[name], ctypes.byref(desc)))
-        self._sim = sim
+        self._owner = sim._native  # not the Sim: arrays that keep this Buffer alive must not keep the Sim
         self.name = name
         self.shape = tuple(int(desc.shape[i]) for i in range(desc.ndim))
         self.dtype = np.float32
@@ -51,10 +104,12 @@ class Buffer:
         self.byte_offset = int(desc.byte_offset)  # of element 0 in mtl_buffer
         count = int(np.prod(self.shape))
         storage = (ctypes.c_float * max(count, 1)).from_address(self.address)
-        storage._steel_owner = sim  # numpy views keep the Sim (and its memory) alive
+        storage._steel_owner = sim._native  # numpy views keep the simulator's memory alive
         view = np.ctypeslib.as_array(storage)[:count].reshape(self.shape)
         view.flags.writeable = self.writable
         self._numpy = view
+        self._export = _Export(self._owner, self.address, self.mtl_buffer, self.byte_offset, self.shape,
+                               self.writable)
         self._mlx = None
 
     def __repr__(self) -> str:
@@ -63,7 +118,7 @@ class Buffer:
 
     def numpy(self) -> np.ndarray:
         """Zero-copy ndarray view. Outputs are read-only views."""
-        self._sim._check_open()
+        self._owner.check_open()
         return self._numpy
 
     def __array__(self, dtype=None, copy=None):
@@ -76,30 +131,18 @@ class Buffer:
 
         The same array object is returned every time. Holding it here keeps
         MLX from donating this memory to the output of an operation."""
-        self._sim._check_open()
+        self._owner.check_open()
         if self._mlx is None:
             import mlx.core as mx
 
-            self._mlx = mx.from_dlpack(self, copy=False)
+            self._mlx = mx.from_dlpack(self._export, copy=False)
         return self._mlx
 
     def __dlpack_device__(self) -> tuple[int, int]:
-        return (_dlpack.KDL_METAL, 0)
+        return self._export.__dlpack_device__()
 
     def __dlpack__(self, *, stream=None, max_version=None, dl_device=None, copy=None):
-        self._sim._check_open()
-        if copy:
-            raise BufferError("steel_metal buffers export without copying only")
-        cpu = dl_device is not None and tuple(dl_device)[0] == _dlpack.KDL_CPU
-        if dl_device is not None and not cpu and tuple(dl_device) != (_dlpack.KDL_METAL, 0):
-            raise BufferError(f"cannot export to DLPack device {dl_device}")
-        versioned = max_version is not None and max_version[0] >= 1
-        if cpu:  # unified memory: the same bytes through their CPU address
-            return _dlpack.export_capsule(data=self.address, device=(_dlpack.KDL_CPU, 0), shape=self.shape,
-                                          owner=self._sim, versioned=versioned, read_only=not self.writable)
-        return _dlpack.export_capsule(data=self.mtl_buffer, device=(_dlpack.KDL_METAL, 0), shape=self.shape,
-                                      byte_offset=self.byte_offset, owner=self._sim, versioned=versioned,
-                                      read_only=not self.writable)
+        return self._export.__dlpack__(stream=stream, max_version=max_version, dl_device=dl_device, copy=copy)
 
 
 @dataclass(frozen=True)
@@ -241,6 +284,10 @@ class Sim:
     Joints and links are addressed by name: ``joint("elbow")``,
     ``joint_index``, ``dof_slice``, ``coord_slice``, ``set_targets``; ``links``
     lists the layout of every link.
+    ``collision_pair_budget`` caps the total number of manifolds the serial GPU
+    collision producer allocates across the batch. It is independent of the
+    solver's per-world pair limit and the broad-phase candidate capacity.
+    Exceeding the aggregate budget reports a batch capacity failure.
     """
 
     OUTPUTS = ("joint_q", "joint_qd", "body_position", "body_rotation")
@@ -250,6 +297,7 @@ class Sim:
                  iterations: int = 12, velocity_iterations: int = 0,
                  contact_response: Optional[str] = None, preset: str = "default", on_failure: str = "raise",
                  max_rows_per_world: int = 64, max_contact_pairs_per_world: int = 16,
+                 collision_pair_budget: Optional[int] = None,
                  articulation_constraint_max: Optional[int] = None, free_body_constraint_max: Optional[int] = None,
                  propagation_constraint_max: Optional[int] = None,
                  world_parameters: Optional[WorldParameters] = None, contacts: str = "auto",
@@ -296,10 +344,10 @@ class Sim:
                 raise InvalidArgumentError("sleep_steps must be in [1, 4294967295]")
             desc.sleep_steps = int(sleep_steps)
         names = {observables} if isinstance(observables, str) else set(observables)
-        unknown = names - {"contact_f", "body_awake"}
+        unknown = names - {"contact_f", "body_awake", "body_parent_f"}
         if unknown:
             raise InvalidArgumentError(f"unknown observables: {sorted(unknown)}")
-        desc.observables = int("contact_f" in names)
+        desc.observables = sum(bit for name, bit in native.OBSERVE.items() if name in names)
         desc.friction_law = native.FRICTION_LAW[friction_law]
         desc.dt = float(dt)
         desc.contact_response = native.CONTACT_RESPONSE[contact_response]
@@ -310,6 +358,11 @@ class Sim:
         desc.velocity_iterations = int(velocity_iterations)
         desc.max_rows_per_world = int(max_rows_per_world)
         desc.max_contact_pairs_per_world = int(max_contact_pairs_per_world)
+        if collision_pair_budget is not None:
+            if (isinstance(collision_pair_budget, bool) or not isinstance(collision_pair_budget, (int, np.integer))
+                    or not 1 <= collision_pair_budget <= 0xFFFFFFFF):
+                raise InvalidArgumentError("collision_pair_budget must be a positive uint32")
+            desc.collision_pair_budget = collision_pair_budget
         keep = []  # parameter arrays stay alive until the sim is created
         if world_parameters is not None:
             links = model.link_count
@@ -384,6 +437,7 @@ class Sim:
         finally:
             model._release(model_handle)
         self._handle = handle
+        self._native = _NativeSim(handle)
         self.solve_mode = solve_mode
         self._pending: list = []  # MLX inputs of queued (wait=False) steps
         self.model = model  # what each world contains (the viewer draws its links)
@@ -402,6 +456,8 @@ class Sim:
         self.shapes_per_world = int(info.shapes_per_world)
         self.contact_pipeline = native.CONTACT_NAMES[int(info.contact_pipeline)]
         self._buffers = {name: Buffer(self, name) for name in self.OUTPUTS + self.INPUTS if name != "body_wrench"}
+        if "body_parent_f" in names:
+            self._buffers["body_parent_f"] = Buffer(self, "body_parent_f")
         layouts = []
         for index in range(self.links_per_world):
             out = native.LinkInfo()
@@ -428,22 +484,24 @@ class Sim:
     def close(self) -> None:
         """Release the simulator. Views exported earlier keep the memory alive."""
         self._closed = True
+        if hasattr(self, "_native"):
+            self._native.closed = True
 
     def _check_open(self) -> None:
         if getattr(self, "_closed", False):
             raise InvalidArgumentError("Sim is closed")
+
+    def __del__(self):
+        # Queued steps read their MLX inputs on the GPU: hold them until those steps are done.
+        native_sim = getattr(self, "_native", None)
+        if getattr(self, "_pending", None) and native_sim is not None and native_sim.handle:
+            native.lib.steel_sim_synchronize(native_sim.handle)  # a failure no longer matters
 
     def __enter__(self) -> "Sim":
         return self
 
     def __exit__(self, *exc) -> None:
         self.close()
-
-    def __del__(self):
-        handle = getattr(self, "_handle", None)
-        if handle:
-            native.lib.steel_sim_destroy(handle)
-            self._handle = None
 
     # -- buffers ----------------------------------------------------------
     @property
@@ -1059,6 +1117,24 @@ class Sim:
         """
         rows = self.contact_forces
         return np.concatenate((rows["force"], rows["torque"]), axis=1)
+
+    @property
+    def body_parent_f(self) -> Buffer:
+        """Incoming parent-joint wrenches of the latest substep [worlds, links_per_world, 6] (output).
+
+        Newton's ``body_parent_f``: the wrench each link receives from its parent (or the world)
+        through its joint. Force xyz [N] then torque xyz [N m] about the link's center of mass,
+        world axes. It is the inverse dynamics of the solved motion less gravity, ``body_wrench``
+        (except on kinematic links, as in Newton) and the solved contact forces on the link's
+        subtree; drives, limits and joint torques act through the motion. A sleeping link keeps its
+        last value. ``reset``, ``reset_history`` and ``set_state`` zero the affected worlds;
+        ``branch`` and ``restore`` copy it with the rest of the state. Request it with
+        ``observables="body_parent_f"`` (serial solver, ``preset="newton"``).
+        """
+        self._check_open()
+        if "body_parent_f" not in self._buffers:
+            raise InvalidArgumentError("body_parent_f was not requested at construction")
+        return self._buffers["body_parent_f"]
 
     @property
     def body_awake(self) -> np.ndarray:

@@ -217,6 +217,9 @@ public enum ColoredScenePacker {
             throw ColoredSceneError.unsupported("disabling an articulation tree joint")
         }
         if let reason = options.contactPreparationError { throw ColoredSceneError.unsupported(reason) }
+        guard !options.observables.contains(.bodyParentForce) else {
+            throw ColoredSceneError.unsupported("body_parent_f; use the serial solver")
+        }
         let bodyCount = input.bodies.count, jointCount = joints.count
         let substeps = input.substeps, iterations = input.iterations
         guard substeps <= Capacity.substeps else {
@@ -526,9 +529,9 @@ public enum ColoredScenePacker {
                 guard rotor.count == 6, rotor.allSatisfy({ $0.isFinite && $0 >= 0 }) else {
                     throw ColoredSceneError.unsupported("free joint \(j) requires six finite nonnegative armatures")
                 }
-                let active = !isKinematic(joint.child) && rotor.contains { $0 > 0 }
-                sceneFloats.set(Array(rotor[0..<3]) + [active ? 1 : 0] + Array(rotor[3..<6]) + [0]
-                    + quaternion(array(joint.parentFrame)), at: o)
+                let active: Double = !isKinematic(joint.child) && rotor.contains { $0 > 0 } ? 1 : 0
+                let record: [Double] = Array(rotor[0..<3]) + [active] + Array(rotor[3..<6]) + [0]
+                sceneFloats.set(record + quaternion(array(joint.parentFrame)), at: o)
             }
         }
 

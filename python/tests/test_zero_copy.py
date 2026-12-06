@@ -4,6 +4,7 @@
 """Zero-copy sharing with numpy and MLX: same memory, observed from both sides."""
 
 import gc
+import weakref
 
 import numpy as np
 import pytest
@@ -34,6 +35,55 @@ def test_numpy_view_keeps_memory_alive():
     del s
     gc.collect()
     np.testing.assert_array_equal(view, expected)
+
+
+def _refs(sim):
+    return weakref.ref(sim), weakref.ref(sim._native)
+
+
+def test_cached_mlx_view_does_not_keep_a_dropped_sim():
+    exports = _dlpack.live_exports()
+    sim = sm.Sim(sm.pendulum_chain(2), worlds=1, preset="newton")
+    sim.joint_q.mlx()  # cached on the Buffer, not held here
+    sim_ref, owner_ref = _refs(sim)
+    del sim
+    gc.collect()
+    assert sim_ref() is None and owner_ref() is None
+    assert _dlpack.live_exports() == exports
+
+    sim = sm.Sim(sm.pendulum_chain(2), worlds=1, preset="newton")
+    sim.step(4)
+    expected = sim.joint_q.numpy().copy()
+    q = sim.joint_q.mlx()  # held by the caller: keeps the memory, not the Sim
+    sim_ref, owner_ref = _refs(sim)
+    del sim
+    gc.collect()
+    assert sim_ref() is None and owner_ref() is not None
+    np.testing.assert_array_equal(np.array(q), expected)
+    del q
+    gc.collect()
+    assert owner_ref() is None and _dlpack.live_exports() == exports
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_queued_mlx_input_does_not_keep_a_dropped_sim(held):
+    exports = _dlpack.live_exports()
+    sim = sm.Sim(sm.pendulum_chain(2), worlds=1, preset="newton")
+    tau = mx.from_dlpack(sim.joint_q, copy=False)  # imported from the Buffer itself
+    sim.step(wait=False, joint_torque=tau)
+    sim_ref, owner_ref = _refs(sim)
+    if not held:
+        del tau
+    del sim
+    gc.collect()
+    assert sim_ref() is None  # dropping it waited for the queued step and released its input
+    if held:
+        assert owner_ref() is not None  # the caller's array still views the simulator's memory
+        mx.eval(tau * 2)
+        del tau
+        mx.synchronize()  # MLX releases an operation's inputs when its command buffer completes
+        gc.collect()
+    assert owner_ref() is None and _dlpack.live_exports() == exports
 
 
 def test_mlx_import_is_zero_copy(sim):

@@ -161,6 +161,7 @@ extension SteelMetalSolver: SteelMaskedResettableSolver {
         let worlds = mask.selectedWorlds
         guard !worlds.isEmpty else { return }
         invalidateObservations(worlds: worlds)
+        clearBodyParentForces(worlds: worlds)
         // The factor of every world is refreshed every step at the default
         // interval; a longer interval refreshes all worlds at the next step.
         if options.massMatrixInterval > 1 { invalidateMassMatrix() }

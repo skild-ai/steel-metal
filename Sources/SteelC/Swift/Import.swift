@@ -191,7 +191,7 @@ extension SteelCollisionPipeline {
     /// frictions (domain randomization) written into the colliders of the dynamic bodies.
     init(
         binding: RigidContactBinding, model: SteelModel, linkFriction: [Float]?, device: MTLDevice,
-        minimumGap: Float = 0
+        minimumGap: Float = 0, contactPairBudget: Int? = nil
     ) throws {
         var scene = binding.scene
         if minimumGap > 0 { scene.expandContactQuery(to: minimumGap) }
@@ -207,7 +207,7 @@ extension SteelCollisionPipeline {
         }
         do {
             let producer = try RigidContactGPUProducer(
-                scene: scene, device: device, maxPairsPerBody: 32, filter: binding.filter)
+                scene: scene, device: device, maxPairsPerBody: 32, contactPairBudget: contactPairBudget, filter: binding.filter)
             if let identities = binding.identities {
                 try producer.configureRigidContactExport(shapes: identities, worldOrigins: binding.worldOrigins)
             }

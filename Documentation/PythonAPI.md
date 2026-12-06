@@ -12,6 +12,7 @@ Build a model with `sm.Model` and `sm.Link`, use a helper such as `sm.free_box()
 | `joint_qd` | (worlds, DOFs) | Generalized velocities. A free joint has six DOFs. |
 | `body_position`, `body_rotation` | (worlds, links, 4) | World-space body poses. Read the first three position elements and all four quaternion elements. |
 | `target_pos`, `target_vel`, `joint_torque` | (worlds, DOFs) | Writable control inputs. Joint targets use DOF layout even when coordinate counts differ. |
+| `body_parent_f` | (worlds, links, 6) | With `observables="body_parent_f"`: the wrench each link receives from its parent through its joint in the last substep, Newton's `body_parent_f`. Force xyz [N], then torque xyz [N·m] about the link's center of mass, in world axes. |
 
 Use `sim.joint_names` and `sim.joint("elbow")` for named views. `sim.set_targets({"elbow": 0.3})` sets a position target for an authored drive. Use `sim.step(joint_torque=array)` to apply generalized efforts directly.
 
@@ -23,7 +24,9 @@ Use `sim.joint_names` and `sim.joint("elbow")` for named views. `sim.set_targets
 
 - `reset(mask)` restores selected worlds to their reset states. `reset_history(mask)` clears solver history while retaining published coordinates and velocities. For serial rollout branching, `snapshot` and `restore` capture and reinstate state, and `branch(source, targets)` copies one world into other replicas.
 - `set_gravity`, `set_body_inertia`, `set_body_mass_properties`, `update_joint_dof` and `update_shape_material` change supported parameters between steps. The optional `world` argument selects a replica. `set_body_inertia` sets principal moments along a link's compiled axes; `set_body_mass_properties` sets the mass, the center of mass and the full inertia tensor in the frame the link was authored in. With `update_mass_matrix_interval` greater than one, the serial solver refreshes the cached mass factor of every world in the batch at the next step after a mass-property edit, or after a `branch` or `restore` onto worlds with different mass properties, so untouched worlds can step slightly differently than without the edit. The colored solver refreshes only the edited worlds. [Newton parity and edit limits](NewtonFeatureParity.md)
-- Request `observables="contact_f"` to read contact forces or `"body_awake"` to read sleeping state. The default failure policy raises on a failed step. For serial batches, `on_failure="isolate"` leaves failed worlds flagged in `sim.failed`, and `"reset"` restores them. [Collision](Collision.md)
+- Request `observables="contact_f"` to read contact forces, `"body_awake"` to read sleeping state or `"body_parent_f"` to read joint reaction wrenches. A tuple requests several. `body_parent_f` is the inverse dynamics of the solved motion less gravity, `body_wrench` (except on kinematic links, as in Newton) and the contact forces on the link's subtree, so drives, limits and joint torques act through the motion. It requires the serial solver with Newton's semi-implicit Euler integrator (`preset="newton"`, or `"scene"` for a Newton scene folder) and a model without loop closures, and adds no work unless requested. [Newton feature parity](NewtonFeatureParity.md)
+- The default failure policy raises on a failed step. For serial batches, `on_failure="isolate"` leaves failed worlds flagged in `sim.failed`, and `"reset"` restores them. [Collision](Collision.md)
+- For serial batches using the GPU collision pipeline (`contacts="pipeline"`, or `contacts="auto"` when meshes or convex hulls select it), `collision_pair_budget` caps the aggregate manifold and export buffers across all worlds independently of `max_contact_pairs_per_world`. Exceeding it raises `CapacityError`.
 
 ## Serial backward tape
 

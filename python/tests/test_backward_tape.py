@@ -10,6 +10,49 @@ import steel_metal as sm
 from backward_fixtures import DT, assert_state, basis, mlx_vjp, record, scene, serial, signed, state
 
 
+@pytest.mark.parametrize("links", [9, 35])
+def test_grouped_effective_mass_pullback(links):
+    # Both sides of a 32-lane group, with off-diagonal articulated coupling.
+    with serial(sm.pendulum_chain(links, stiffness=0.8, damping=0.03), 3, dt=.002) as sim:
+        q = np.tile(np.linspace(-.2, .2, links, dtype="f"), (3, 1))
+        v = np.tile(np.linspace(.1, -.1, links, dtype="f"), (3, 1))
+        direction = np.sin(np.arange(links) + .5).astype("f")
+        seed = np.tile(np.cos(np.arange(links) + .25).astype("f"), (3, 1))
+        sim.set_state(q, v)
+        tape = record(sim)
+        grad = tape.backward(np.zeros_like(q), seed)["joint_torque"][0]
+        sim.set_state(q, v)
+        width = .1
+        sim.step(joint_torque=np.array([0 * direction, width * direction, -width * direction]))
+        realized = signed(state(sim)[1], width)[0] @ seed[0]
+        np.testing.assert_allclose(grad @ direction, realized, rtol=.02, atol=3e-5)
+
+
+@pytest.mark.parametrize("links", [16, 35])
+def test_mlx_parallel_free_columns_match_native(links):
+    mx = pytest.importorskip("mlx.core")
+    from steel_metal.backward_mlx import MLXRecording, recorded_vjp
+
+    with serial(sm.pendulum_chain(links), 3, dt=.002) as sim:
+        rng = np.random.default_rng(17)
+        pose, rate, qseed, vseed = rng.normal(0, .2, (4, 3, links)).astype("f")
+        sim.set_state(pose, rate)
+        tape = record(sim)
+        small = mlx_vjp(tape, qseed, vseed)
+        native = np.stack(list(tape.backward(qseed, vseed).values()))
+        np.testing.assert_allclose(small, native, rtol=2e-5, atol=1e-5)
+
+        # Repeat the very same tape across enough worlds to use the scalar MLX path.
+        view = MLXRecording(tape)
+        worlds = 129
+        ids = mx.arange(worlds) % sim.worlds
+        buffers = [b[ids] if b.size else mx.zeros((worlds, *b.shape[1:]), b.dtype) for b in view.buffers]
+        params = mx.concatenate([view.params[:4], mx.array([worlds, 0], mx.float32)])
+        large = recorded_vjp(buffers, params, mx.array(qseed)[ids], mx.array(vseed)[ids],
+                             mx.zeros((worlds, 0)), mx.zeros((worlds, 0, 3)))
+        np.testing.assert_array_equal(small.view("u4"), np.asarray(large[:, :sim.worlds]).view("u4"))
+
+
 @pytest.mark.parametrize("steps", [1, 4])
 def test_free_swing_control_pullback_and_tape_reuse(steps):
     with serial(sm.pendulum_chain(2, stiffness=0.8, damping=0.03), 2, dt=.002) as sim:

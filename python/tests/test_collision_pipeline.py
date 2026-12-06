@@ -132,6 +132,20 @@ def test_contact_pair_capacity_fails_only_that_world():
                 sim.step()
 
 
+def test_collision_pair_budget_bounds_the_batch():
+    model = sm.Model(ground=sm.Ground())
+    model.add_articulation([free_body(sm.Sphere(0.05), height=0.049, name="ball")])
+    options = dict(worlds=2, dt=DT, contacts="pipeline")
+    with sm.Sim(model, **options) as automatic, sm.Sim(model, collision_pair_budget=2, **options) as bounded:
+        for _ in range(3):
+            automatic.step()
+            bounded.step()
+        np.testing.assert_array_equal(bounded.joint_q.numpy(), automatic.joint_q.numpy())
+    with sm.Sim(model, collision_pair_budget=1, **options) as bounded:
+        with pytest.raises(sm.CapacityError, match="2 pairs with contacts exceed the collision producer capacity 1"):
+            bounded.step()
+
+
 def test_branch_and_snapshot_replay_bitwise_with_the_pipeline():
     sim = sm.Sim(pushing_arm(), worlds=3, dt=DT, substeps=SUBSTEPS)
     sim.set_targets({"shoulder": -0.3, "elbow": 0.4})

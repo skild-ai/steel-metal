@@ -29,7 +29,10 @@
  *   state), steel_sim_branch and steel_sim_restore, and are stable otherwise.
  *   The body poses are always the forward kinematics of JOINT_Q. Do not write
  *   outputs directly: the state functions validate, clear history and
- *   refresh poses.
+ *   refresh poses. The BODY_PARENT_F observable is written by steel_sim_step;
+ *   steel_sim_branch and steel_sim_restore copy it with the state, and the
+ *   other state functions above (and steel_sim_reset_history) zero it for the
+ *   worlds they change.
  * - Inputs (TARGET_POS, TARGET_VEL, JOINT_TORQUE) are read by steel_sim_step on
  *   the GPU. The caller may write them at any time while no call is executing;
  *   the sim never writes them, except when copying a bound device input into
@@ -80,7 +83,7 @@ extern "C" {
 #endif
 
 /* Version 1: unified C ABI for Steel Metal. */
-#define STEEL_ABI_VERSION 1u
+#define STEEL_ABI_VERSION 2u
 
 typedef int32_t steel_status;
 enum {
@@ -404,6 +407,9 @@ typedef struct steel_sim_desc {
     float body_pair_cell_size;           /* NaN inherits; positive cell width in metres */
     float speculative_contact_gap_max;   /* NaN inherits; nonnegative prediction distance in metres */
     uint32_t observables;                /* STEEL_OBSERVE_* mask, default zero */
+    /* Serial pipeline manifold budget across all worlds. Zero selects automatic sizing.
+       Exceeding the aggregate budget fails the batch. The per-world solver limit is independent. */
+    uint32_t collision_pair_budget;
 } steel_sim_desc;
 
 /* Defaults: 1 world, dt 1/240, serial solve mode, auto contact response, default options,
@@ -483,7 +489,17 @@ enum {
     /* input [worlds, links_per_world, 6]: world force xyz [N] and torque xyz
        about the body centre of mass [N m]. Held until overwritten. */
     STEEL_BUFFER_BODY_WRENCH = 7,
-    STEEL_BUFFER_COUNT = 8
+    /* output [worlds, links_per_world, 6], only with STEEL_OBSERVE_BODY_PARENT_F:
+       Newton's body_parent_f of the last substep, the wrench each link receives
+       from its parent (or the world) through its joint. World force xyz [N],
+       then torque xyz about the link's centre of mass [N m]. It is the inverse
+       dynamics of the solved motion less gravity, BODY_WRENCH (except on
+       kinematic links, as in Newton) and the solved contact forces on the
+       link's subtree; drives, limits and joint torques act through the
+       motion. A sleeping link keeps its last value. Resets and state writes
+       zero it; branch and restore copy it with the state. */
+    STEEL_BUFFER_BODY_PARENT_F = 8,
+    STEEL_BUFFER_COUNT = 9
 };
 
 typedef int32_t steel_dtype;
@@ -709,7 +725,13 @@ enum {
                                         were dropped in that substep */
 };
 /* out receives one status byte per world; count must equal worlds. */
-enum { STEEL_OBSERVE_CONTACT_FORCE = 1u };
+enum {
+    STEEL_OBSERVE_CONTACT_FORCE = 1u,
+    /* Publishes STEEL_BUFFER_BODY_PARENT_F. Requires the serial solve mode, the
+       Newton preset's semi-implicit Euler integrator and a model without loop
+       closures; steel_sim_create fails with STEEL_ERROR_UNSUPPORTED otherwise. */
+    STEEL_OBSERVE_BODY_PARENT_F = 2u
+};
 typedef struct steel_contact_force {
     int32_t world, body_a, body_b, shape_a, shape_b;
     uint32_t feature;

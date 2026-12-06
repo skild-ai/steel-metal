@@ -21,7 +21,7 @@ func unbox<T: AnyObject>(_ handle: OpaquePointer?, _ type: T.Type) throws -> T {
 
 private func release<T: AnyObject>(_ handle: OpaquePointer?, _ type: T.Type) {
     guard let handle else { return }
-    Unmanaged<T>.fromOpaque(UnsafeRawPointer(handle)).release()
+    autoreleasepool { Unmanaged<T>.fromOpaque(UnsafeRawPointer(handle)).release() }
 }
 
 // MARK: - Model

@@ -237,6 +237,15 @@ inline float4 contact_pullback(Sample s, thread const Config& c, float3 seed, fl
     return float4(vBar, normalBar * (mass * gateSlope * positive - scale * recovery / c.duration));
 }
 
+// Advertise the optional split contraction to MLX bindings loading this shader.
+#define STEEL_BACKWARD_SPLIT_COLUMNS 1
+inline void contract_free_motion_column(uint w, int d, uint total, device const float* columns, device float* out) {
+    float product = 0;
+    for (int j = 0; j < N; ++j)
+        product += columns[(w * 2 * N + d) * N + j] * out[4 * total + w * N + j];
+    out[(d / N) * total + w * N + (d % N)] -= product;
+}
+
 // Shared by the serial command encoder and the MLX Metal stream.
 inline void backward_vjp(thread const Config& c,
                       device const float* factors,
@@ -252,12 +261,11 @@ inline void backward_vjp(thread const Config& c,
                       device const float* freeFactors = nullptr,
                       device const float4* freeGains = nullptr,
                       device const float2* contactRows = nullptr,
-                      device const float* geometry = nullptr
+                      device const float* geometry = nullptr,
 #if BACKWARD_CONTACT_FD
-                      ,
-                      device const float* supportDifference = nullptr
+                      device const float* supportDifference = nullptr,
 #endif
-) {
+                      bool contractColumns = true) {
     if (w >= c.worlds)
         return;
     uint base = w * N, total = c.worlds * N;
@@ -297,9 +305,11 @@ inline void backward_vjp(thread const Config& c,
                 supportSeeds[mode] += supportDifference[(w * 12 + mode) * N + d] * kick[d];
     }
 #endif
-    for (int d = 0; d < N; ++d)
-        adj[d] = kick[d];
-    inverse_mass(L, adj);
+    if (!contactRows && c.probes > 0) {
+        for (int d = 0; d < N; ++d)
+            adj[d] = kick[d];
+        inverse_mass(L, adj);
+    }
     // Only the post-solve state seed goes through the contact projection.
     // Probe impulse losses below already differentiate incoming velocity.
     if (contactRows) {
@@ -387,12 +397,9 @@ inline void backward_vjp(thread const Config& c,
                 out[base + d] += freeGains[base + d].z * eta;
                 out[total + base + d] -= eta;
             }
-        for (int d = 0; d < 2 * N; ++d) {
-            float dotProduct = 0;
-            for (int j = 0; j < N; ++j)
-                dotProduct += freeColumns[(w * 2 * N + d) * N + j] * out[4 * total + base + j];
-            out[(d / N) * total + base + (d % N)] -= dotProduct;
-        }
+        if (contractColumns)
+            for (int d = 0; d < 2 * N; ++d)
+                contract_free_motion_column(w, d, total, freeColumns, out);
     }
 }
 

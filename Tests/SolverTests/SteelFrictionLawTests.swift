@@ -58,8 +58,8 @@ final class SteelFrictionLawTests: XCTestCase {
                 dense.download(into: &denseState)
                 try gpu.run(steps: 1, dt: 1 / 240)
                 gpu.download(into: &gpuState)
-                let difference = zip(gpuState.q + gpuState.qd, denseState.q + denseState.qd)
-                    .map { abs($0 - $1) }.max() ?? 0
+                let actual: [Float] = gpuState.q + gpuState.qd, expected: [Float] = denseState.q + denseState.qd
+                let difference = zip(actual, expected).map { abs($0 - $1) }.max() ?? 0
                 XCTAssertLessThanOrEqual(difference, 2e-4, "anchorBeta=\(anchorBeta), frame=\(frame)")
             }
         }

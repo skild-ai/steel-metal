@@ -22,6 +22,7 @@ enum MeshSDFGPUCook {
     private static let pipeline: Pipeline? = {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { return nil }
         let options = MTLCompileOptions()
+        options.useMetal31()
         if #available(macOS 15.0, *) {
             options.mathMode = .safe
         } else {

@@ -125,16 +125,15 @@ public enum SteelShaderResources {
     /// `device.makeLibrary(source:options:)` through a process-wide cache keyed
     /// by device, source and compile options, so a second solver of the same
     /// configuration does not compile again. Libraries are immutable and may
-    /// be shared by any number of solvers.
+    /// be shared by any number of solvers. Every library compiles with Metal
+    /// 3.1 (`useMetal31`), whatever language `options` asks for.
     static func library(device: MTLDevice, source: String, options: MTLCompileOptions?) throws -> MTLLibrary {
+        let options = options ?? MTLCompileOptions()
+        options.useMetal31()
         var key = "\(device.registryID)"
-        if let options {
-            let macros = (options.preprocessorMacros ?? [:]).map { "\($0.key)=\($0.value)" }.sorted()
-            key += "|\(options.fastMathEnabled)|\(options.languageVersion.rawValue)|" + macros.joined(separator: ",")
-            if #available(macOS 15.0, iOS 18.0, *) { key += "|\(options.mathMode.rawValue)" }
-        } else {
-            key += "|default"
-        }
+        let macros = (options.preprocessorMacros ?? [:]).map { "\($0.key)=\($0.value)" }.sorted()
+        key += "|\(options.fastMathEnabled)|\(options.languageVersion.rawValue)|" + macros.joined(separator: ",")
+        if #available(macOS 15.0, iOS 18.0, *) { key += "|\(options.mathMode.rawValue)" }
         key += "|" + source
         libraryLock.lock()
         if let cached = libraries[key] {

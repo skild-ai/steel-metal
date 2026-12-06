@@ -132,6 +132,51 @@ final class BatchedWorldTests: XCTestCase {
         }
     }
 
+    func testPlaneScheduleMatchesGridOrderAcrossCompoundReplicas() throws {
+        try CollisionTestSupport.requireMetal()
+        var scene = PhysicsScene(name: "compound on plane")
+        var ids: [RigidContactShapeIdentity] = []
+        var movers: [Int] = []
+        // Exercise multiple scan tiles and deliberately author feet out of BVH order.
+        let worlds = 40
+        for world in 0..<worlds {
+            scene.addBody(size: F3(1, 1, 0), density: 0, friction: 1, position: .zero)
+            scene.colliders[scene.colliders.count - 1].isInfinitePlane = true
+            let body = scene.addBody(size: F3(repeating: 0.1), density: 200, friction: 1,
+                                     position: F3(0, 0, 0.049), shape: .sphere)
+            movers.append(body)
+            for x: Float in [0.3, -0.2, 0.1] {
+                scene.addCollider(body: body, size: F3(repeating: 0.1), localPosition: F3(x, 0, 0), shape: .sphere)
+            }
+            for shape in 0..<5 { ids.append(.init(shape: Int32(shape), world: Int32(world))) }
+        }
+        let grid = try RigidContactGPUProducer(scene: scene)
+        let automatic = try RigidContactGPUProducer(scene: scene)
+        let origins = [F3](repeating: .zero, count: worlds)
+        try grid.configureRigidContactExport(shapes: ids, worldOrigins: origins, broadPhase: .spatialGrid)
+        try automatic.configureRigidContactExport(shapes: ids, worldOrigins: origins)
+        for height: Float in [0.04, 1, 0.049] {
+            let poses = movers.enumerated().map { w, body in
+                BodyPoseRecord(body: body, position: F3(0, 0, w.isMultiple(of: 3) ? 1 : height),
+                               rotation: CollisionTestSupport.identity)
+            }
+            try grid.setBodyStates(poses)
+            try automatic.setBodyStates(poses)
+            let a = try grid.detectRigidContactsMetal(), b = try automatic.detectRigidContactsMetal()
+            XCTAssertEqual(a.pairCount, height == 1 ? 0 : 4 * (worlds - 14))
+            XCTAssertEqual(a.pairCount, b.pairCount)
+            XCTAssertEqual(a.candidatePairCount, b.candidatePairCount)
+            func shapeOrder(_ buffer: MTLBuffer, _ count: Int) -> [SIMD2<Int32>] {
+                Array(UnsafeBufferPointer(start: buffer.contents().assumingMemoryBound(to: SIMD2<Int32>.self),
+                                          count: count))
+            }
+            XCTAssertEqual(shapeOrder(a.pairShapes, a.pairCount), shapeOrder(b.pairShapes, b.pairCount))
+            let expected = try grid.detectRigidContacts(capacity: 512)
+            let actual = try automatic.detectRigidContacts(capacity: 512)
+            XCTAssertEqual(actual.records.prefix(actual.count), expected.records.prefix(expected.count))
+        }
+    }
+
     func testPrecomputedPairsFollowPoseChangesAndRespectFilters() throws {
         try CollisionTestSupport.requireMetal()
         let (scene, ids) = Self.batchedScene()

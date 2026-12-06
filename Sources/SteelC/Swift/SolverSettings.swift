@@ -56,7 +56,9 @@ extension steel_sim_desc {
         default: throw SteelCError.invalid("unknown options preset \(options_preset)")
         }
         let requested = SteelObservables(rawValue: observables)
-        guard requested.isSubset(of: .contactForce) else { throw SteelCError.invalid("unknown observable flag") }
+        guard requested.isSubset(of: [.contactForce, .bodyParentForce]) else {
+            throw SteelCError.invalid("unknown observable flag")
+        }
         options.observables = requested
         switch friction_law {
         case steel_friction_law(STEEL_FRICTION_PRESET): break
