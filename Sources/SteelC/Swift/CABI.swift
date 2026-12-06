@@ -459,6 +459,25 @@ public func steelSimSetBodyInertia(_ sim: OpaquePointer?, _ world: Int32, _ link
     }
 }
 
+@_cdecl("steel_sim_set_body_mass_properties")
+public func steelSimSetBodyMassProperties(_ sim: OpaquePointer?, _ world: Int32, _ link: UInt32,
+                                          _ mass: UnsafePointer<Float>?, _ com: UnsafePointer<Float>?,
+                                          _ inertia: UnsafePointer<Float>?) -> steel_status {
+    steelCall {
+        guard world >= -1 else { throw SteelCError.invalid("invalid world") }
+        let tensor = inertia.map { m in
+            simd_float3x3(rows: [SIMD3(m[0], m[1], m[2]), SIMD3(m[3], m[4], m[5]), SIMD3(m[6], m[7], m[8])])
+        }
+        let update = SteelMassPropertiesUpdate(mass: mass?.pointee, com: com.map { SIMD3($0[0], $0[1], $0[2]) },
+                                               inertia: tensor)
+        do { try update.validate() } catch let error as SteelConfigurationError {
+            throw SteelCError.invalid(error.description)
+        }
+        try unbox(sim, SteelSimulation.self).setBodyMassProperties(
+            Int(link), update, world: world >= 0 ? Int(world) : nil)
+    }
+}
+
 @_cdecl("steel_sim_set_gravity_at_world")
 public func steelSimSetGravityAtWorld(
     _ sim: OpaquePointer?, _ world: UInt32, _ xyz: UnsafePointer<Float>?

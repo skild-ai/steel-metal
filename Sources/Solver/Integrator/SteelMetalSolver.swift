@@ -92,7 +92,11 @@ public typealias SteelMetalContactStream = Scene.RigidContactMetalStream
 /// so command overhead amortizes across the batch. Numerics mirror
 /// `SteelCPUSolver` (the oracle); parity is enforced by tests.
 public final class SteelMetalSolver {
-    public internal(set) var model: SteelModel
+    public internal(set) var model: SteelModel { didSet { modelRevision &+= 1 } }
+    /// Counts changes to `model`.
+    private(set) var modelRevision = 0
+    /// Frames of bodies whose mass properties were edited, in the edits' frame (`setBodyMassProperties`).
+    var authoredBodyFrames: [Int: SteelAuthoredBodyFrames] = [:]
     public let capacity: SteelCapacity
     public let contactStorage: SteelContactStorage
     var hasJointPositionLimits: Bool

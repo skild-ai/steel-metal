@@ -373,6 +373,24 @@ public final class SteelResidentSolver {
         try solver.setBodyInertia(bodies, mass: mass, inertia: inertia)
     }
 
+    /// Replace the mass, centre of mass or inertia tensor of selected bodies between completed
+    /// runs (`SteelMetalSolver.setBodyMassProperties`), then republish the body poses.
+    @discardableResult
+    public func setBodyMassProperties(
+        _ bodies: [Int], _ update: SteelMassPropertiesUpdate, principalRotations: [Quat]? = nil
+    ) throws -> Quat? {
+        try checkUsable("body mass property update")
+        let frame = try solver.setBodyMassProperties(bodies, update, principalRotations: principalRotations)
+        if update.com != nil || update.inertia != nil {
+            try submit { command in
+                let encoder = try computeEncoder(command)
+                encodePoses(into: encoder)
+                encoder.endEncoding()
+            }
+        }
+        return frame
+    }
+
     /// Change gravity after pending runs have completed, keeping every world's state and controls.
     public func setWorldGravity(_ vectors: [SIMD3<Float>]) throws {
         try checkUsable("gravity update")
@@ -707,6 +725,43 @@ public final class SteelResidentSolver {
         ops.state + ops.carried
     }
 
+    private lazy var jointsByWorld = model.jointsByWorld
+    private var modelKeys: (revision: Int, keys: [Int: SteelWorldModelKey]) = (-1, [:])
+
+    /// The model values world `w`'s history is built from (cached until the model changes).
+    private func modelKey(_ w: Int) -> SteelWorldModelKey {
+        if modelKeys.revision != solver.modelRevision { modelKeys = (solver.modelRevision, [:]) }
+        if let key = modelKeys.keys[w] { return key }
+        let key = model.worldModelKey(w, joints: jointsByWorld[w])
+        modelKeys.keys[w] = key
+        return key
+    }
+
+    /// Contact history in link frames and the warm starts built on it.
+    private var contactHistory: [SteelResidentSegment] {
+        let names: Set = [
+            "warm pairs", "friction anchors", "staged contacts", "occupied pair slots", "row impulses",
+            "position impulses", "Newton friction patches", "compound friction patches", "Newton warm contact normals",
+        ]
+        return ops.history.filter { names.contains($0.name) }
+    }
+
+    /// History copied into `targets` was built from the models in `keys` (one per target). Model
+    /// edits can leave worlds with different mass properties or link frames: a copied mass factor
+    /// is then refreshed at the next step, and contact history, kept in link frames, is cleared.
+    private func encodeModelMismatch(
+        _ targets: [Int], keys: [SteelWorldModelKey], into encoder: MTLComputeCommandEncoder
+    ) throws -> Bool {
+        let current = targets.map(modelKey)
+        let turned = zip(targets, zip(keys, current)).filter { $0.1.0.frames != $0.1.1.frames }.map(\.0)
+        if !turned.isEmpty {
+            ops.encodeClear(
+                contactHistory, mask: try maskBuffer(turned), worlds: model.worldCount,
+                stamp: solver.stepCounter, consumeMask: false, into: encoder)
+        }
+        return zip(keys, current).contains { $0.mass != $1.mass }
+    }
+
     /// Configure a scratch batch for signed support translations and incident velocities.
     public func enableContactProbeBatch(
         base: Int, feet: [Int], gap: Float, speed: Float, directions: [F3]? = nil
@@ -731,7 +786,10 @@ public final class SteelResidentSolver {
     /// every world in `targets` on the GPU: under the same controls, each
     /// target then steps bitwise as `source` does. A target equal to `source`
     /// is left as is. Controls and reset templates are not copied; a failed
-    /// source makes its targets failed.
+    /// source makes its targets failed. A target whose mass properties differ
+    /// from the source's after per-world model edits refreshes its mass factor
+    /// at the next step (with `massMatrixInterval > 1`, every world does), and
+    /// one whose link frames differ starts with cleared contact history.
     public func branch(from source: Int, to targets: [Int]) throws {
         try checkUsable("branch")
         let segments = try carriedSegments("branching")
@@ -741,16 +799,20 @@ public final class SteelResidentSolver {
         guard !targets.isEmpty else { return }
         let sources = try indexBuffer(Array(repeating: source, count: targets.count), "branch source")
         let destinations = try indexBuffer(targets, "branch targets")
+        var refreshMass = false
         try submit { command in
             let encoder = try computeEncoder(command)
             ops.encodeCopy(
                 ops.worldToWorld(segments), buffers: segments.map(\.buffer), rows: targets.count,
                 sourceWorlds: sources, targetWorlds: destinations, delta: 0, into: encoder)
+            refreshMass = try encodeModelMismatch(
+                targets, keys: Array(repeating: modelKey(source), count: targets.count), into: encoder)
             encodePoses(into: encoder)
             encoder.endEncoding()
         }
         solver.invalidateObservations(worlds: targets)
         for w in targets { failed[w] = failed[source] }
+        if refreshMass && options.massMatrixInterval > 1 { solver.invalidateMassMatrix() }
     }
 
     /// Capture the complete state of `worlds` (all worlds when nil) into
@@ -780,7 +842,7 @@ public final class SteelResidentSolver {
         }
         return SteelResidentSnapshot(
             worlds: worlds, step: solver.stepCounter, time: solver.simulationTime, owner: ObjectIdentifier(self),
-            buffers: buffers, failed: worlds.map { failed[$0] })
+            buffers: buffers, failed: worlds.map { failed[$0] }, modelKeys: worlds.map(modelKey))
     }
 
     /// Write a snapshot back: row i into `worlds[i]` (default: the worlds it
@@ -789,7 +851,9 @@ public final class SteelResidentSolver {
     /// capture, so a restored world replays bitwise what followed the
     /// snapshot. With `massMatrixInterval > 1` that holds only when the shift
     /// is a multiple of the interval; otherwise every world refreshes its mass
-    /// factor at the next step.
+    /// factor at the next step. The same refresh follows when a target's mass
+    /// properties differ from those its snapshot row was taken with, and a
+    /// target whose link frames differ gets cleared contact history (see `branch`).
     public func restore(_ snapshot: SteelResidentSnapshot, worlds: [Int]? = nil) throws {
         try checkUsable("restore")
         guard snapshot.owner == ObjectIdentifier(self) else { throw SteelResidentError.foreignSnapshot }
@@ -810,12 +874,14 @@ public final class SteelResidentSolver {
         let delta = solver.stepCounter - snapshot.step
         let sources = try indexBuffer(rows, "snapshot rows")
         let destinations = try indexBuffer(targets, "restore worlds")
+        var refreshMass = false
         try submit { command in
             let encoder = try computeEncoder(command)
             ops.encodeCopy(
                 ops.fromCompact(segments, snapshot.buffers),
                 buffers: segments.map(\.buffer) + snapshot.buffers, rows: targets.count,
                 sourceWorlds: sources, targetWorlds: destinations, delta: delta, into: encoder)
+            refreshMass = try encodeModelMismatch(targets, keys: rows.map { snapshot.modelKeys[$0] }, into: encoder)
             encodePoses(into: encoder, time: restoreTime)
             encoder.endEncoding()
         }
@@ -823,7 +889,7 @@ public final class SteelResidentSolver {
         solver.invalidateObservations(worlds: targets)
         for (w, row) in zip(targets, rows) { failed[w] = snapshot.failed[row] }
         let interval = max(options.massMatrixInterval, 1)
-        if interval > 1 && delta % interval != 0 { solver.invalidateMassMatrix() }
+        if interval > 1 && (delta % interval != 0 || refreshMass) { solver.invalidateMassMatrix() }
     }
 
     // MARK: - Runs

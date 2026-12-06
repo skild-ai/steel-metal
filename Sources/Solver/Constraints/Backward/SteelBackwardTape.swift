@@ -80,6 +80,16 @@ public final class SteelBackwardTape {
     public let dofCount, siteCount: Int  // totals over worlds
     public var forwardGPUTime: Double { resident.lastGPUTime }
 
+    /// Move probe `index` to `point` in its link's compiled frame, e.g. after a mass property edit
+    /// turned that frame. Takes effect from the next recording; call between recordings.
+    public func moveProbe(_ index: Int, to point: SIMD3<Float>) throws {
+        guard (0..<Int(config.probes)).contains(index), point.x.isFinite, point.y.isFinite, point.z.isFinite else {
+            throw SteelConfigurationError.unsupported("invalid probe index or point")
+        }
+        let site = sites.contents().assumingMemoryBound(to: Site.self) + index
+        site.pointee.pointRadius = SIMD4(point, site.pointee.pointRadius.w)
+    }
+
     public init(
         resident: SteelResidentSolver, probes: [SteelFootProbe] = [], terrain: SteelProbeTerrain = .plane(height: 0),
         band: Float = 0.04, friction: Float = 0.8, barrierEnergy: Float = 0.00001,

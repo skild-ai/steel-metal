@@ -132,14 +132,20 @@ public final class SteelResidentSnapshot {
     let owner: ObjectIdentifier
     let buffers: [MTLBuffer]
     let failed: [Bool]
+    /// The model each row's history was built from.
+    let modelKeys: [SteelWorldModelKey]
 
-    init(worlds: [Int], step: Int, time: Double, owner: ObjectIdentifier, buffers: [MTLBuffer], failed: [Bool]) {
+    init(
+        worlds: [Int], step: Int, time: Double, owner: ObjectIdentifier, buffers: [MTLBuffer], failed: [Bool],
+        modelKeys: [SteelWorldModelKey]
+    ) {
         self.worlds = worlds
         self.step = step
         self.time = time
         self.owner = owner
         self.buffers = buffers
         self.failed = failed
+        self.modelKeys = modelKeys
     }
 
     /// Bytes of GPU memory held.

@@ -841,7 +841,14 @@ final class SteelSimulation {
     /// Orientation of the principal-inertia frame in the authored link frame.
     func linkPrincipalRotation(_ link: Int) throws -> Quat {
         guard (0..<linksPerWorld).contains(link) else { throw SteelCError.invalid("link index out of range") }
-        return principalRotation.isEmpty ? Quat(ix: 0, iy: 0, iz: 0, r: 1) : principalRotation[link]
+        guard !principalRotation.isEmpty else { return Quat(ix: 0, iy: 0, iz: 0, r: 1) }
+        // Inertia tensor edits can give the worlds different principal frames.
+        let frames = stride(from: link, to: principalRotation.count, by: linksPerWorld).map { principalRotation[$0] }
+        guard frames.allSatisfy({ $0.vector == frames[0].vector }) else {
+            throw SteelCError(
+                Int32(STEEL_ERROR_UNSUPPORTED), "link \(link) has different principal axes in different worlds")
+        }
+        return frames[0]
     }
 
     private let model: SteelModel
@@ -1468,6 +1475,29 @@ final class SteelSimulation {
             let selected = world.map { [$0] } ?? Array(0..<worlds)
             try resident.setBodyInertia(selected.map { $0 * linksPerWorld + body }, mass: mass, inertia: inertia)
         }
+    }
+
+    /// Mass properties in the authored link frame. A tensor whose principal axes differ from the
+    /// link's compiled ones turns the compiled frame onto them; the principal rotations follow.
+    func setBodyMassProperties(_ body: Int, _ update: SteelMassPropertiesUpdate, world: Int?) throws {
+        guard (0..<linksPerWorld).contains(body), world.map({ (0..<worlds).contains($0) }) ?? true else {
+            throw SteelCError.invalid("body or world is out of range")
+        }
+        let identity = Quat(real: 1, imag: .zero)
+        if let colored {
+            let frame = principalRotation.isEmpty ? identity : principalRotation[body]
+            try colored.solver.setBodyMassProperties(body, update, principalRotation: frame, world: world)
+            return
+        }
+        let bodies = (world.map { [$0] } ?? Array(0..<worlds)).map { $0 * linksPerWorld + body }
+        let frames = bodies.map { principalRotation.isEmpty ? identity : principalRotation[$0] }
+        guard let frame = try resident.setBodyMassProperties(bodies, update, principalRotations: frames),
+              !(principalRotation.isEmpty && frame.vector == identity.vector) else { return }
+        if principalRotation.isEmpty { principalRotation = Array(repeating: identity, count: worlds * linksPerWorld) }
+        let turned = bodies.filter { principalRotation[$0].vector != frame.vector }
+        for b in bodies { principalRotation[b] = frame }
+        // Tape contact anchors are kept in link frames; tapes move their probes at the next recording.
+        if !turned.isEmpty { invalidateAnchors(in: turned.map { $0 / linksPerWorld }) }
     }
 
     private var currentGravity: [SIMD3<Float>] = []
