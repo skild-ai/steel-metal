@@ -204,6 +204,7 @@ class SimDesc(ctypes.Structure):
         ("speculative_contact_gap_max", ctypes.c_float),
         ("observables", ctypes.c_uint32),
         ("collision_pair_budget", ctypes.c_uint32),
+        ("mass_matrix_relative_load", ctypes.c_float),
     ]
 
 

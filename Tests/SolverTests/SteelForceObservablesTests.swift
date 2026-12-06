@@ -69,6 +69,7 @@ final class SteelForceObservablesTests: XCTestCase {
         initial.qd[6] = -1
         var options = SteelOptions()
         options.velocityIterations = 0
+        options.massMatrixRelativeLoad = 0  // exact Newton values: unloaded H
         options.frictionAnchorBeta = 0
         options.observables = [.contactForce]
         for contacts in try forceOutputs(model: model, initial: initial, options: options) {

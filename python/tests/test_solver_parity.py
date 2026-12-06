@@ -22,7 +22,8 @@ def test_contact_supports_the_tip_of_a_160_joint_chain(mode):
         for i in range(depth)
     ])
     with sm.Sim(model, 1, solve_mode=mode, dt=dt,
-                contact_regularization=0., observables=("contact_f",)) as sim:
+                contact_regularization=0., mass_matrix_relative_load=0.,  # exact: unloaded H
+                observables=("contact_f",)) as sim:
         sim.step(4)
         # The freely extending joints let every other body fall. The ground
         # supports exactly the mass of the distal sphere.
@@ -213,7 +214,7 @@ def test_live_drive_effort_limit_matches_pinned_newton(mode, augmented, initial_
         sm.Link(joint="prismatic", axis=(1., 0., 0.), mass=2., armature=.1, stiffness=400., damping=15.,
                 effort_limit=initial_cap, clamp_explicit_drive_effort=augmented)])
     with sm.Sim(model, 2, solve_mode=mode, dt=1/120, iterations=16,
-                update_mass_matrix_interval=100) as sim:
+                update_mass_matrix_interval=100, mass_matrix_relative_load=0) as sim:  # pinned Newton: unloaded H
         sim.step(1)
         sim.update_joint_dof(0, effort=1., world=1)
         sim.step(1, target_pos=.3, target_vel=.2)
@@ -815,6 +816,7 @@ def test_live_joint_friction(mode):
 
 @pytest.mark.parametrize("option", [
     "contact_regularization", "sleep_quiet_time", "contact_warmstart_decay", "friction_anchor_beta",
+    "mass_matrix_relative_load",
 ])
 def test_negative_one_float_override_is_rejected(option):
     model = sm.Model().add_articulation([sm.Link(joint="free", shape=sm.Sphere(.05))])

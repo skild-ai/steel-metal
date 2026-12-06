@@ -86,7 +86,8 @@
 extern "C" {
 #endif
 
-/* Version 3: the kinetic-flow preset is gone and "default" means the former Newton preset. */
+/* Version 3: the kinetic-flow preset is gone and "default" means the former Newton preset;
+   steel_sim_desc gained mass_matrix_relative_load. */
 #define STEEL_ABI_VERSION 3u
 
 typedef int32_t steel_status;
@@ -414,6 +415,9 @@ typedef struct steel_sim_desc {
     /* Serial pipeline manifold budget across all worlds. Zero selects automatic sizing.
        Exceeding the aggregate budget fails the batch. The per-world solver limit is independent. */
     uint32_t collision_pair_budget;
+    /* Relative diagonal load of the factored mass matrix, H + load * diag(H). NaN inherits the
+       preset's 1e-5; 0 factors H itself, as Newton does. Finite, >= 0. */
+    float mass_matrix_relative_load;
 } steel_sim_desc;
 
 /* Defaults: 1 world, dt 1/240, serial solve mode, auto contact response, default options,

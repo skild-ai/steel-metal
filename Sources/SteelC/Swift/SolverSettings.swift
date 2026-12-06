@@ -104,6 +104,9 @@ extension steel_sim_desc {
         if let v = try nonNegativeFinite(speculative_contact_gap_max, name: "speculative_contact_gap_max") {
             options.speculativeContactGapMax = v
         }
+        if let v = try nonNegativeFinite(mass_matrix_relative_load, name: "mass_matrix_relative_load") {
+            options.massMatrixRelativeLoad = v
+        }
         if body_pair_reduction != -1 {
             options.contactReductionPolicy = try flag(body_pair_reduction, preset: false, name: "body_pair_reduction")
                 ? .spatialExtremes : .allWitnesses

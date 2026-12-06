@@ -30,7 +30,7 @@ final class SteelNewtonDefaultsTests: XCTestCase {
 
     func testDefaultsAreNewtonsSchedule() {
         let options = SteelOptions()
-        XCTAssertEqual(options.massMatrixRelativeLoad, 0)
+        XCTAssertEqual(options.massMatrixRelativeLoad, 1.0e-5)  // the one deliberate departure
         XCTAssertEqual(options.impactModel, .steelBias)
         XCTAssertEqual(options.jointLimitActivationGap, 0.05)
         XCTAssertEqual(options.jointLimitActivationSpeedScale, 2)

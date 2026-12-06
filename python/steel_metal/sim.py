@@ -289,6 +289,8 @@ class Sim:
     collision producer allocates across the batch. It is independent of the
     solver's per-world pair limit and the broad-phase candidate capacity.
     Exceeding the aggregate budget reports a batch capacity failure.
+    ``mass_matrix_relative_load`` loads the factored mass matrix as
+    ``H + load * diag(H)``; the default is 1e-5, and 0 factors ``H`` as Newton does.
     """
 
     OUTPUTS = ("joint_q", "joint_qd", "body_position", "body_rotation")
@@ -316,6 +318,7 @@ class Sim:
                  speculative_contact_gap_max: Optional[float] = None,
                  body_pair_reduction: Optional[bool] = None, body_pair_cell_size: Optional[float] = None,
                  update_mass_matrix_interval: Optional[int] = None,
+                 mass_matrix_relative_load: Optional[float] = None,
                  contact_regularization: Optional[float] = None, observables=(), contact_probe_kernels: bool = False):
         if contact_response is None:
             contact_response = "scene" if preset == "scene" else "auto"
@@ -401,6 +404,7 @@ class Sim:
             "free_rigid_rolling_friction": free_rigid_rolling_friction,
             "body_pair_cell_size": body_pair_cell_size,
             "speculative_contact_gap_max": speculative_contact_gap_max,
+            "mass_matrix_relative_load": mass_matrix_relative_load,
         }
         for name, value in float_overrides.items():
             if value is not None:

@@ -732,8 +732,12 @@ public struct SteelOptions: Sendable {
     public static let contactEndGapSlop: Float = 1.0e-6
 
     /// Relative diagonal load of the factored mass matrix:
-    /// `H + massMatrixRelativeLoad * diag(H)`. Newton factors `H` itself (0).
-    public var massMatrixRelativeLoad: Float = 0
+    /// `H + massMatrixRelativeLoad * diag(H)`. Newton factors `H` itself (0)
+    /// with compensated float pairs; the float32 factor here keeps 10 ppm,
+    /// without which a long free chain's near-singular tip mode (normalized
+    /// pivot about 1e-5) goes non-finite in about 20 s at 240 Hz. Exact-Newton
+    /// parity tests set 0.
+    public var massMatrixRelativeLoad: Float = 1.0e-5
     /// How contact and joint-limit rows treat arrivals within the step.
     public var impactModel: SteelImpactModel = .steelBias
     /// Joint-limit rows are built only when `q` is within

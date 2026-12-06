@@ -16,6 +16,7 @@ final class SteelAugmentedDriveParityTests: XCTestCase {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         var options = SteelOptions()
         options.iterations = 12
+        options.massMatrixRelativeLoad = 0  // exact Newton values: unloaded H
 
         for (dofs, wide) in [(2, false), (2, true), (65, true)] {
             let body = SteelBody(mass: mass, inertia: F3(repeating: 1), shape: .none)

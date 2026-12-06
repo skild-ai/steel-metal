@@ -103,6 +103,7 @@ final class SteelSerialConstraintParityTests: XCTestCase {
         initial.qd = [1.5, -0.2, 0.7]
         var options = SteelOptions()
         options.iterations = 3
+        options.massMatrixRelativeLoad = 0  // exact Newton values: unloaded H
         let baseline = try compare(model, options: options, initial: initial)
         options.nesterovMomentum = true
         let accelerated = try compare(model, options: options, initial: initial)

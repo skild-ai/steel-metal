@@ -131,7 +131,7 @@ def test_dense_chain_matches_known_mass_matrix(joints):
     mass = upstream.T @ (inertia[:, None] * upstream) + np.diag(armature)
     torque, seed = np.random.default_rng(joints).uniform(-1, 1, (2, 3, joints)).astype("f")
     epsilon = .01
-    with serial(scene(*links), 6, iterations=12) as sim:
+    with serial(scene(*links), 6, iterations=12, mass_matrix_relative_load=0) as sim:  # the exact H
         tape = record(sim, joint_torque=epsilon * np.concatenate((torque, -torque)))
         rate = state(sim)[1]
         np.testing.assert_allclose((rate[:3] - rate[3:]) / (2 * epsilon),
