@@ -323,8 +323,10 @@ final class SceneDescriptionCompileTests: XCTestCase {
     /// boxes. At eight iterations the solve has not converged, and the colour
     /// order decides whether the leftover error sinks the block into the floor
     /// or the platen into the block, so the mesh pair is held to the boxes'
-    /// worst violation of either kind. Once the solve has converged it must
-    /// hold the floor to a tenth of a millimetre and leave no platen overlap.
+    /// worst violation of either kind. 128 iterations is still short of
+    /// convergence (the floor there moves by tens of micrometres with contact
+    /// layout), so at 256 iterations it must hold the floor as the boxes do,
+    /// to a tenth of a millimetre, and keep the platen overlap under 1.5 mm.
     func testInclinedLinkPressesMeshAgainstPlane() throws {
         let blockSize = F3(0.04, 0.025, 0.018), platenSize = F3(0.04, 0.04, 0.012)
         let block = try boxField(blockSize), platen = try boxField(platenSize)
@@ -368,10 +370,10 @@ final class SceneDescriptionCompileTests: XCTestCase {
         let mesh8 = try press(mesh: true, iterations: 8), boxes8 = try press(mesh: false, iterations: 8)
         XCTAssertLessThanOrEqual(worst(mesh8), 1.25 * worst(boxes8) + 0.000005,
                                  "8 iterations: mesh \(mesh8), boxes \(boxes8)")
-        let mesh = try press(mesh: true, iterations: 128), boxes = try press(mesh: false, iterations: 128)
-        XCTAssertGreaterThanOrEqual(mesh.floor, 1.25 * boxes.floor - 0.000005, "128 iterations")
-        XCTAssertLessThan(mesh.overlap, 0.0015, "128 iterations")
-        XCTAssertGreaterThanOrEqual(mesh.floor, -0.0001, "128 iterations")
+        let mesh = try press(mesh: true, iterations: 256), boxes = try press(mesh: false, iterations: 256)
+        XCTAssertGreaterThanOrEqual(mesh.floor, 1.25 * boxes.floor - 0.000005, "256 iterations")
+        XCTAssertLessThan(mesh.overlap, 0.0015, "256 iterations")
+        XCTAssertGreaterThanOrEqual(mesh.floor, -0.0001, "256 iterations")
     }
 
     private func squareSleeve() throws -> MeshSDF {
