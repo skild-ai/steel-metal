@@ -1,11 +1,9 @@
 """Train the G1 motion tracker from a fresh actor, critic and replay buffer."""
 
 import argparse
-import ctypes
 import json
 import os
 import time
-from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -15,19 +13,7 @@ import numpy as np
 from m1mic.config import Config
 from m1mic.runtime import RunLog
 from rollout import WalkTrainer
-
-objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
-objc.objc_autoreleasePoolPush.restype = ctypes.c_void_p
-objc.objc_autoreleasePoolPop.argtypes = [ctypes.c_void_p]
-
-
-@contextmanager
-def autorelease_pool():
-    pool = objc.objc_autoreleasePoolPush()
-    try:
-        yield
-    finally:
-        objc.objc_autoreleasePoolPop(pool)
+from walk_workers import WalkWorkers, autorelease_pool
 
 
 def main():
@@ -92,6 +78,7 @@ def main():
         **asdict(cfg),
         "collection_engine": "steel",
         "world_model": None,
+        "feedback_schedule": "metal_events",
         "mirror_policy": args.mirror_policy,
         "solver_commit": os.environ.get("STEEL_SOLVER_COMMIT", "unknown"),
         "preset": "newton",
@@ -123,14 +110,15 @@ def main():
     run.init()
     log = RunLog(run, cfg, time.time(), meta)
     try:
-        log.checkpoint(0, 0.0, 0)
-        run.warmup(cfg.warmup_steps)
-        for step in range(1, cfg.iterations + 1):
-            with autorelease_pool():
-                stats = run.iteration()
-                if run.nonfinite or not np.isfinite([stats["pi"], stats["v"], stats["gn"]]).all():
-                    raise FloatingPointError(f"Nonfinite actor or critic update at step {step}")
-                log.add(step, stats)
+        with WalkWorkers() as run.workers:
+            log.checkpoint(0, 0.0, 0)
+            run.warmup(cfg.warmup_steps)
+            for step in range(1, cfg.iterations + 1):
+                with autorelease_pool():
+                    stats = run.iteration()
+                    if run.nonfinite or not np.isfinite([stats["pi"], stats["v"], stats["gn"]]).all():
+                        raise FloatingPointError(f"Nonfinite actor or critic update at step {step}")
+                    log.add(step, stats)
     finally:
         log.close()
         for tape in run.tapes:

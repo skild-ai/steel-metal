@@ -913,6 +913,11 @@ def test_warm_contact_sequence_transfers_load_to_an_articulated_joint(
                                      packed_cursor._handle, 0, 2)
         packed_cursor.close()
         np.testing.assert_allclose(packed, terminal, atol=2e-5, rtol=1e-4)
+        host = EndpointReverseCursor([tape])
+        with pytest.raises(ValueError, match="float32"):
+            host.apply_host(0, 2, np.zeros((2, *seed.shape), np.float64))
+        np.testing.assert_array_equal(host.apply_host(0, 2, np.asarray(shifted)), np.asarray(packed))
+        host.close()
         cursor = EndpointReverseCursor([tape])
         with pytest.raises(sm.UnsupportedModelError, match="next unchanged reverse interval"):
             cursor.apply(0, 1, vseed, vseed)
@@ -923,6 +928,13 @@ def test_warm_contact_sequence_transfers_load_to_an_articulated_joint(
         with pytest.raises(sm.UnsupportedModelError, match="next unchanged reverse interval"):
             cursor.apply(0, 1, vseed, vseed)
         cursor.close()
+        host = EndpointReverseCursor([tape])
+        last_host = host.apply_host(1, 1, np.asarray(shifted))
+        first_host = host.apply_host(0, 1, np.stack([last_host[0, 0] + seed, last_host[0, 1]]))
+        np.testing.assert_array_equal(first_host, np.asarray(first))
+        # The returned first interval stays valid after reusing the cursor's scratch.
+        np.testing.assert_array_equal(last_host, np.asarray(last))
+        host.close()
 
         stale = EndpointReverseCursor([tape])
         tape.step(2, joint_torque=torque)

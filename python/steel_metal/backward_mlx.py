@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import Lock
 
 import mlx.core as mx
+import numpy as np
 
 from . import _dlpack, _native
 from ._native import BackwardBuffer
@@ -162,6 +163,25 @@ class EndpointReverseCursor:
             return _metal_endpoint_vjp(
                 seeds, count, _native.lib.steel_backward_cursor_apply_metal, self._handle, start, count,
             )
+
+    def apply_host(self, start, count, seeds):
+        """Consume (2, worlds, DOFs) NumPy seeds and return synchronized NumPy gradients."""
+        if (
+            not isinstance(seeds, np.ndarray)
+            or seeds.shape != (2, self._worlds, self._dofs)
+            or seeds.dtype != np.float32
+        ):
+            raise ValueError("expected float32 pose and velocity seeds shaped (2, worlds, DOFs)")
+        with self._lock:
+            if not self._handle or start < 0 or count <= 0 or start + count > self._count:
+                raise ValueError("expected an open cursor and a nonempty interval within the recording")
+            if not hasattr(_native.lib, "steel_backward_cursor_apply_host"):
+                raise UnsupportedModelError("host endpoint cursors require an updated SteelC library")
+            seeds = np.ascontiguousarray(seeds)
+            out = np.empty((count, 5, self._worlds, self._dofs), dtype=np.float32)
+            _native.check(_native.lib.steel_backward_cursor_apply_host(
+                self._handle, start, count, seeds.ctypes.data, self._worlds * self._dofs, out.ctypes.data))
+            return out
 
     def close(self):
         with self._lock:
