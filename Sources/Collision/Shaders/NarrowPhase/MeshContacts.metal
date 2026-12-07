@@ -783,8 +783,9 @@ struct MeshPairQuery {
         }
         // Unlike Newton, an owned endpoint as deep as the winner within the search precision is a
         // contact of its own: a face lying flat on another keeps its corners, which one point of
-        // an edge at a single depth cannot represent.
-        const float tie = .5f * min(precision, .5f * length(field(targetSide).cell.xyz));
+        // an edge at a single depth cannot represent. Without surface margins the tie still covers
+        // an edge tilted by up to 10 µrad, so a face flat to float rounding keeps its corners.
+        const float tie = max(.5f * min(precision, .5f * length(field(targetSide).cell.xyz)), 2.e-5f * halfLength);
         for (uint part = 1u; part <= 2u; ++part) {
             const float depth = part == 1u ? ends.x : ends.y;
             if (part == endpoint || (owned & part) == 0u || !(depth <= gap + tie) || !(depth <= reach)) continue;

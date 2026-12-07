@@ -60,4 +60,36 @@ final class MeshContactOwnershipTests: XCTestCase {
         XCTAssertEqual(near(position + lowR), 1, "the owner reports its deeper end")
         XCTAssertEqual(near(position + lowP), 0, "no edge that owns p finds it deepest")
     }
+
+    /// A face lying flat keeps its corners when it is tilted by a few microradians and the shapes
+    /// have no surface margin: an owned endpoint ties its edge's winner within a floor that does
+    /// not depend on the margins.
+    func testANearlyFlatFaceKeepsItsCornersWithoutMargins() throws {
+        try CollisionTestSupport.requireMetal()
+        let half: Float = 0.02
+        let slab = try MeshSDF(mesh: boxMesh(F3(0.1, 0.1, 0.01)), resolution: 64, padding: 0.004)
+        let cube = try MeshSDF(mesh: boxMesh(F3(repeating: half)), resolution: 32, padding: 0.004)
+        // 2 µrad about an axis along no edge, so no bottom edge is level.
+        let rotation = Quat(angle: 2e-6, axis: simd_normalize(F3(1, 2, 0)))
+        let bottom = (0..<4).map { i in rotation.act(F3(i & 1 == 0 ? -half : half, i & 2 == 0 ? -half : half, -half)) }
+        // The lowest corner 1 mm into the slab's top face (z = 0).
+        let position = F3(0, 0, -0.001 - bottom.map(\.z).min()!)
+        var scene = PhysicsScene(name: "face resting on a face")
+        scene.settings.collisionMargin = 0.0005
+        let s = scene.addBody(size: slab.size, density: 0, friction: 0, position: F3(0, 0, -0.01), collisionEnabled: false)
+        let c = scene.addBody(size: cube.size, density: 1, friction: 0, position: position, rotation: rotation,
+                              collisionEnabled: false)
+        scene.colliders.append(.init(body: s, meshSDF: slab, friction: 0))
+        scene.colliders.append(.init(body: c, meshSDF: cube, friction: 0))
+        for (name, stream) in [("GPU", try CollisionTestSupport.gpuContacts(scene)),
+                               ("CPU", try CollisionTestSupport.cpuContacts(scene))] {
+            let contacts = CollisionTestSupport.world(stream, scene: scene)
+            for corner in bottom {
+                let reported = contacts.filter {
+                    min(simd_distance($0.pointA, position + corner), simd_distance($0.pointB, position + corner)) < 1e-4
+                }
+                XCTAssertEqual(reported.count, 1, "\(name): corner \(corner)")
+            }
+        }
+    }
 }

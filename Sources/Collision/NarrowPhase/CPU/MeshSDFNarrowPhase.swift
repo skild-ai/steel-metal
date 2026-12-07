@@ -173,14 +173,14 @@ extension CPUNarrowPhase {
                     let v0 = offset + rotation.act(edge.v0), v1 = offset + rotation.act(edge.v1)
                     for found in edgeContacts(targetField, v0, v1, owned: edge.owned, reach: margin,
                                               precision: surfaceMargins) {
-                    let outward = targetPose.orientation.act(found.direction)
-                    let point = targetPose.position + targetPose.orientation.act(found.local)
-                    let onTarget = point - found.gap * outward
-                    let candidate = MeshCandidate(
-                        pointA: side == 0 ? point : onTarget, pointB: side == 0 ? onTarget : point,
-                        normal: side == 0 ? -outward : outward, id: side << 28 | index << 2 | Int(found.endpoint))
-                    reduction.offerTiered(candidate, inner: candidate.gap < inner, owner: sourcePose,
-                                          ownerSize: ownerSize, ownerGrid: ownerGrid)
+                        let outward = targetPose.orientation.act(found.direction)
+                        let point = targetPose.position + targetPose.orientation.act(found.local)
+                        let onTarget = point - found.gap * outward
+                        let candidate = MeshCandidate(
+                            pointA: side == 0 ? point : onTarget, pointB: side == 0 ? onTarget : point,
+                            normal: side == 0 ? -outward : outward, id: side << 28 | index << 2 | Int(found.endpoint))
+                        reduction.offerTiered(candidate, inner: candidate.gap < inner, owner: sourcePose,
+                                              ownerSize: ownerSize, ownerGrid: ownerGrid)
                     }
                 }
             }
@@ -335,7 +335,9 @@ extension CPUNarrowPhase {
         if (endpoint == 0 || owned & endpoint != 0) && gap <= reach {
             found.append(edgeContact(field, local, gap, endpoint))
         }
-        let tie = 0.5 * min(precision, 0.5 * length(field.cellSize))
+        // Without surface margins the tie still covers an edge tilted by up to 10 µrad, so a face
+        // flat to float rounding keeps its corners.
+        let tie = max(0.5 * min(precision, 0.5 * length(field.cellSize)), 2e-5 * halfLength)
         for part: UInt32 in [1, 2] where part != endpoint && owned & part != 0 {
             let depth = part == 1 ? ends.x : ends.y
             if depth <= gap + tie, depth <= reach { found.append(edgeContact(field, part == 1 ? v0 : v1, depth, part)) }
