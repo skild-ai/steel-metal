@@ -1,4 +1,4 @@
-"""Differentiate a closed-loop 16-control rollout on the hard Steel trajectory."""
+"""Differentiate a closed-loop policy rollout on the hard Steel trajectory."""
 
 from contextlib import closing
 

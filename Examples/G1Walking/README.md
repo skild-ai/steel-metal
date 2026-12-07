@@ -6,7 +6,7 @@ On an Apple silicon Mac with Xcode Command Line Tools and uv, run the training e
 ./Examples/G1Walking/train --output "$HOME/Documents/SteelPolicyData/G1Walking/my-run"
 ```
 
-The default seed-0 recipe uses 5,000 updates, 64 collection worlds and 24 actor worlds. Each actor rollout spans 16 controls at 50 Hz. Steel advances two 10 ms Euler substeps per control with four serial PGS sweeps per substep, Nesterov acceleration and contact warm starting. The actor, critic and replay buffer start fresh.
+The default seed-0 recipe uses 5,000 updates, 64 collection worlds and 24 actor worlds. Each actor rollout spans 16 controls at 50 Hz. Steel advances two 10 ms Euler substeps per control with four serial PGS sweeps per substep, Nesterov acceleration and contact warm starting. The actor, critic and replay buffer start fresh. Set `--actor-worlds` to choose how many independent starts contribute to each update and `--horizon` to choose how many controls precede the critic bootstrap.
 
 Four sweeps reproduce the fast training recipe. The implicit adjoint assumes converged constraints on the recorded contact branch. Increase convergence with `--solver-iterations 32` when checking derivatives against hard steps.
 

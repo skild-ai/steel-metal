@@ -34,6 +34,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, help="A new directory for checkpoints and logs")
     parser.add_argument("--updates", type=int, default=5000)
+    parser.add_argument("--actor-worlds", type=int, default=24, help="Independent replay starts per actor update")
+    parser.add_argument("--horizon", type=int, default=16, help="Controls before the terminal critic bootstrap")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--warm-start", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--nesterov", action=argparse.BooleanOptionalAction, default=True)
@@ -50,6 +52,11 @@ def main():
     if args.solver_iterations < 1:
         parser.error("--solver-iterations must be positive")
 
+    if args.actor_worlds < 1 or args.horizon < 1:
+        parser.error("--actor-worlds and --horizon must be positive")
+    if args.actor_worlds * args.horizon < Config.critic_minibatches:
+        parser.error("The rollout must have at least one transition per critic minibatch")
+
     out = args.output or (
         Path.home() / "Documents/SteelPolicyData/G1Walking" / datetime.now().strftime("%Y%m%d-%H%M%S")
     )
@@ -57,8 +64,8 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     cfg = Config(
         num_envs=64,
-        pi_batch=24,
-        horizon=16,
+        pi_batch=args.actor_worlds,
+        horizon=args.horizon,
         buffer_steps=512,
         wm_batch=128,
         wm_hidden="512,512,512",
