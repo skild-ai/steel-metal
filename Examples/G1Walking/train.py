@@ -36,6 +36,10 @@ def main():
     parser.add_argument("--updates", type=int, default=5000)
     parser.add_argument("--actor-worlds", type=int, default=24, help="Independent replay starts per actor update")
     parser.add_argument("--horizon", type=int, default=16, help="Controls before the terminal critic bootstrap")
+    parser.add_argument(
+        "--replay-steps", type=int, default=512,
+        help="Number of collection controls retained per world for sampling rollout starts",
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--warm-start", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--nesterov", action=argparse.BooleanOptionalAction, default=True)
@@ -52,6 +56,8 @@ def main():
     if args.solver_iterations < 1:
         parser.error("--solver-iterations must be positive")
 
+    if args.replay_steps < 1:
+        parser.error("--replay-steps must be positive")
     if args.actor_worlds < 1 or args.horizon < 1:
         parser.error("--actor-worlds and --horizon must be positive")
     if args.actor_worlds * args.horizon < Config.critic_minibatches:
@@ -66,7 +72,7 @@ def main():
         num_envs=64,
         pi_batch=args.actor_worlds,
         horizon=args.horizon,
-        buffer_steps=512,
+        buffer_steps=args.replay_steps,
         wm_batch=128,
         wm_hidden="512,512,512",
         enc_hidden="512,256,128",

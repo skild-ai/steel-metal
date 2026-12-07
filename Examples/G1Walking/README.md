@@ -8,6 +8,8 @@ On an Apple silicon Mac with Xcode Command Line Tools and uv, run the training e
 
 The default seed-0 recipe uses 5,000 updates, 64 collection worlds and 24 actor worlds. Each actor rollout spans 16 controls at 50 Hz. Steel advances two 10 ms Euler substeps per control with four serial PGS sweeps per substep, Nesterov acceleration and contact warm starting. The actor, critic and replay buffer start fresh. Set `--actor-worlds` to choose how many independent starts contribute to each update and `--horizon` to choose how many controls precede the critic bootstrap.
 
+The replay buffer retains 512 collection controls per world by default. With 64 warmup controls and 2.5 collection controls per update, `--replay-steps 12564` retains every collection state in a 5,000-update run. The actor still samples the same number of starts and computes each gradient through its own Steel rollout.
+
 Four sweeps reproduce the fast training recipe. The implicit adjoint assumes converged constraints on the recorded contact branch. Increase convergence with `--solver-iterations 32` when checking derivatives against hard steps.
 
 The actor receives the discounted tracking reward, soft survival and a terminal critic value. The trainer records the actual policy actions and Steel states. It evaluates local loss derivatives in a batch, then walks backward through all controls. Each control carries state, observation-history and persistent-contact gradients into the preceding control. The resulting action gradients feed a single batched MLX policy update.
