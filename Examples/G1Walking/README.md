@@ -17,3 +17,13 @@ The actor receives the discounted tracking reward, soft survival and a terminal 
 The launcher builds this checkout’s Steel library and verifies the training walk against the upstream checksum. Training code and motion data are cached in `~/Library/Caches/steel-metal/g1-walk`. Set `STEEL_WALK_CACHE` to use a different directory. Logs and actor checkpoints go in the requested new output directory.
 
 The tracking task and learning code come from M1Mimic-MLX, derived from XMimic. The included patch exposes the Steel simulator and actor-update hooks. The G1 walk is retargeted from Ubisoft La Forge’s LAFAN1 motion data. Ubisoft licenses the original data under [CC BY-NC-ND 4.0](https://github.com/ubisoft/ubisoft-laforge-animation-dataset/blob/master/license.txt). [Pinned M1Mimic-MLX](https://github.com/VittorioPastore/m1mic-mlx/tree/55e15ed1b5a2619d67670679e090cdec9fa3f86d) · [License](LICENSE.m1mic) · [Retargeted motion dataset](https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset)
+
+Use the left/right weight-sharing recipe with the same tracking objective and a single actor evaluation per control.
+
+```sh
+./Examples/G1Walking/train --mirror-policy --actor-worlds 16 --horizon 16 \
+  --physics-substeps 2 --solver-iterations 4 --updates 5000 \
+  --output "$HOME/Documents/SteelPolicyData/G1Walking/mirrored-seed0"
+```
+
+The G1 actor shares weights between left and right joints, including the sign changes for roll and yaw. Each update projects the actor gradient onto this symmetry before clipping and pools the observation and goal statistics for both sides. The critic still learns from the hard Steel trajectories. The exported policy uses the standard checkpoint format and runs in the existing player.

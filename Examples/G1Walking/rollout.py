@@ -3,7 +3,7 @@
 from contextlib import closing
 
 import mlx.core as mx
-from m1mic import nets
+from m1mic import nets, optim
 from m1mic.algorithm import M1mic
 from m1mic.mdp import unflatten_state
 from m1mic.rot import mm3, skew
@@ -22,7 +22,9 @@ from tracking_fk import TrackingKinematics
 
 
 class WalkTrainer(M1mic):
-    def __init__(self, config, *, warm_start, nesterov, solver_iterations=4, physics_substeps=2):
+    def __init__(self, config, *, warm_start, nesterov, solver_iterations=4, physics_substeps=2, mirror_policy=False):
+        self.mirror_policy = mirror_policy
+        self.reflection = None
         self.options = {
             "warm_start": warm_start,
             "nesterov": nesterov,
@@ -44,6 +46,13 @@ class WalkTrainer(M1mic):
     def init(self):
         super().init()
         c = self.cfg
+        if self.mirror_policy:
+            from policy_symmetry import G1Reflection
+
+            self.reflection = G1Reflection(self.meta, self.mirror, self.pi, c.hist, c.goal_frames)
+            self.pi = self.reflection.project(self.pi, initialize=True)
+            self.opt_pi = optim.init(self.pi, self.pi_mask)
+            self.avg = self.pi, self.pi_b
         self.steel = hard_simulator(self.meta, c.pi_batch, **self.options)
         self.to_steel, self.to_tracker = joint_permutations(self.steel, self.meta)
         self.com = root_com(self.meta)
@@ -74,6 +83,12 @@ class WalkTrainer(M1mic):
                 axis=1,
             )
         )
+
+    def project_policy(self, parameters):
+        return self.reflection.project(parameters) if self.reflection is not None else parameters
+
+    def project_policy_normalizers(self, buffers):
+        return self.reflection.balance_statistics(buffers) if self.reflection is not None else buffers
 
     def _label_fn(self, wm_b, s, s1, f1, a, a_prev, xi, cmd=None):
         state = unflatten_state(s1)

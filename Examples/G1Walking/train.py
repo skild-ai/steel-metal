@@ -40,6 +40,7 @@ def main():
         "--replay-steps", type=int, default=512,
         help="Number of collection controls retained per world for sampling rollout starts",
     )
+    parser.add_argument("--mirror-policy", action="store_true", help="Share actor weights across left and right G1 motions")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--warm-start", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--nesterov", action=argparse.BooleanOptionalAction, default=True)
@@ -91,6 +92,7 @@ def main():
         **asdict(cfg),
         "collection_engine": "steel",
         "world_model": None,
+        "mirror_policy": args.mirror_policy,
         "solver_commit": os.environ.get("STEEL_SOLVER_COMMIT", "unknown"),
         "preset": "newton",
         "backward_method": "single_pass_implicit_endpoint",
@@ -116,6 +118,7 @@ def main():
         nesterov=args.nesterov,
         solver_iterations=args.solver_iterations,
         physics_substeps=args.physics_substeps,
+        mirror_policy=args.mirror_policy,
     )
     run.init()
     log = RunLog(run, cfg, time.time(), meta)
