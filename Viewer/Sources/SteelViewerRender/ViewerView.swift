@@ -3,13 +3,16 @@
 
 import SwiftUI
 
+// Use the property wrapper with Command Line Tools SDKs that omit the SwiftUI State macro plug-in.
+package typealias ViewState<Value> = SwiftUI.State<Value>
+
 /// The window's content: the Metal view, the HUD (top left) and the playback controls (bottom).
 /// Keys: space plays and pauses, the right arrow steps one frame, R resets, C resets the camera.
 /// With `onMenu`, the controls start with a Menu button (the gallery uses it to go back).
 public struct ViewerView: View {
     @ObservedObject var model: PlayerModel
     let onMenu: (() -> Void)?
-    @State private var showsSettings = false
+    @ViewState private var showsSettings = false
 
     public init(model: PlayerModel, onMenu: (() -> Void)? = nil) {
         self.model = model
@@ -28,7 +31,7 @@ public struct ViewerView: View {
 
     private var stage: some View {
         ZStack {
-            MetalView(stage: model.stage)
+            ViewerCanvas(stage: model.stage)
             VStack(alignment: .leading) {
                 HUDView(status: model.status)
                 Spacer()
@@ -55,11 +58,33 @@ public struct ViewerView: View {
     }
 }
 
-private struct MetalView: NSViewRepresentable {
+package struct ViewerCanvas: View {
+    package init(stage: ViewerStage, onDelete: (() -> Void)? = nil, onClick: ((PointerRay) -> Void)? = nil) {
+        self.stage = stage
+        self.onDelete = onDelete
+        self.onClick = onClick
+    }
+
+    let onDelete: (() -> Void)?
+    let onClick: ((PointerRay) -> Void)?
     let stage: ViewerStage
 
+    package var body: some View { MetalView(stage: stage, onDelete: onDelete, onClick: onClick) }
+}
+
+private struct MetalView: NSViewRepresentable {
+    let stage: ViewerStage
+    let onDelete: (() -> Void)?
+    let onClick: ((PointerRay) -> Void)?
+
     func makeNSView(context: Context) -> OrbitMTKView { OrbitMTKView(stage: stage) }
-    func updateNSView(_ view: OrbitMTKView, context: Context) {}
+    func updateNSView(_ view: OrbitMTKView, context: Context) {
+        view.onDelete = onDelete
+        view.onClick = onClick
+        view.isPaused = onClick != nil
+        view.enableSetNeedsDisplay = onClick != nil
+        if onClick != nil { view.needsDisplay = true }
+    }
 }
 
 private struct HUDView: View {

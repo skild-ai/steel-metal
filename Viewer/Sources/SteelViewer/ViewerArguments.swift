@@ -9,6 +9,7 @@ import SteelViewerRender
 public struct ViewerArguments {
     public enum Command: Equatable {
         case help
+        case edit(URL?)
         /// A file or folder opened by the loader registered for the command (`ContentLoaders`).
         case load(String, URL)
         /// The scene folders listed in a directory's `index.json`, as cards that open in the
@@ -57,6 +58,7 @@ public struct ViewerArguments {
         return """
             usage:
             \(loaders)
+              steel-viewer edit [robot.xml]               start an empty editor with an optional MJCF catalog entry
               steel-viewer gallery <directory>            the scenes listed in <directory>/index.json
 
             options:
@@ -96,6 +98,11 @@ public struct ViewerArguments {
         var parsed: ViewerArguments
         switch command {
         case "help", "--help", "-h": return ViewerArguments(command: .help)
+        case "edit":
+            guard rest.count <= 1, rest.first?.hasPrefix("-") != true else {
+                throw fail("edit accepts one optional MJCF robot path")
+            }
+            return ViewerArguments(command: .edit(rest.first.map { URL(fileURLWithPath: $0) }))
         case "gallery":
             guard let target = rest.popFirst(), !target.hasPrefix("-"), rest.isEmpty else {
                 throw fail("gallery requires one scene catalog directory")

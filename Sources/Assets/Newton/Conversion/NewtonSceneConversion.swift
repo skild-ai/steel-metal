@@ -172,6 +172,7 @@ struct NewtonSceneConverter {
         d.shapes = try (0..<scene.shapes.count).map { try convertShape($0, settings: settings) }
         if let issue = scene.hullOnlyMeshIssue { note(issue.feature, issue.location, issue.detail) }
         d.excludedShapePairs = doc.filters.map { SceneDescription.ShapePair($0.a, $0.b) }
+        d.actuators = doc.metalActuators ?? []
         d.visuals = try NewtonSceneVisuals.visuals(of: scene)
         d.camera = scene.rendering.document.camera.map { .init(eye: $0.eye.simd, target: $0.target.simd) }
         return d.resolvingPassthroughBodies()
@@ -328,7 +329,7 @@ struct NewtonSceneConverter {
         let authored = s.restitution ?? 0
         let restitution = settings.restitution && authored.isFinite ? min(max(authored, 0), 1) : 0
         var shape = SceneDescription.Shape(
-            name: "shape\(i)", body: s.body >= 0 ? s.body : nil, pose: pose(s.xf),
+            name: s.label ?? "shape\(i)", body: s.body >= 0 ? s.body : nil, pose: pose(s.xf),
             geometry: try geometry(i),
             material: .init(friction: s.mu * settings.frictionScale, restitution: restitution))
         shape.material.contactDimension = condim

@@ -4,7 +4,7 @@
 import simd
 import Utils
 
-public struct SteelObservables: OptionSet, Sendable {
+public struct SteelObservables: OptionSet, Sendable, Codable {
     public let rawValue: UInt32
     public init(rawValue: UInt32) { self.rawValue = rawValue }
 

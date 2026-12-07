@@ -37,6 +37,8 @@ public struct SimulationContent {
     /// `controlSubsteps` substeps, and the solver holds its commands in between.
     public var controlSubsteps: Int
     public var controller: Controller?
+    /// Maps authored bodies to solver bodies for picking an object in an imported description.
+    package var solverBodyOfDescriptionBody: [Int] = []
     public var visuals: VisualScene
     /// Which bodies the mouse spring may pull, for content from a model.
     public var draggable: DragPolicy
