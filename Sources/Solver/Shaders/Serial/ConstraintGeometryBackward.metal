@@ -66,6 +66,12 @@ inline SteelRowEndpointJet steel_row_endpoint_jet(constant Params& P,
     return jet;
 }
 
+// Empty articulations can share their DOF start with the following articulation.
+// Only a nonempty row block at that start contains its Jacobian cotangents.
+inline int steel_geometry_block(const device int* rowMeta, int dofStart) {
+    return rowMeta[1] > 0 && rowMeta[0] == dofStart ? 0 : 1;
+}
+
 kernel void steel_closure_geometry_pull(constant Params& P [[buffer(0)]],
                                         const device int* topo [[buffer(1)]],
                                         const device int* count [[buffer(2)]],
@@ -104,7 +110,7 @@ kernel void steel_closure_geometry_pull(constant Params& P [[buffer(0)]],
             if (body < 0)
                 continue;
             int joint = bodyJoint[body], art = jointArt[joint];
-            int slot = meta[8 * r] == T_ADS(art) ? 0 : 1;
+            int slot = steel_geometry_block(meta + 8 * r, T_ADS(art));
             end[side] = steel_row_endpoint_jet(P, topo, axes, centers, poses, com, childFrames, joint, art, inputJoint,
                                                d, xpoint(poses[body], side == 0 ? closure.rA.xyz : closure.rB.xyz),
                                                jacobian + item * ROW_STRIDE + slot * BLOCK_DOFS);
@@ -349,7 +355,7 @@ kernel void steel_footprint_location_bar(constant Params& P [[buffer(0)]],
             const int body = contacts[r].bodies[side];
             if (body < 0) continue;
             const int joint = bodyJoint[body], art = jointArt[joint], start = T_ADS(art);
-            const uint slot = start == meta[8 * (r + k)] ? 0 : 1;
+            const uint slot = steel_geometry_block(meta + 8 * (r + k), start);
             const device float* weights = jacobian + (i + k) * ROW_STRIDE + slot * BLOCK_DOFS;
             float3 omega = 0;
             for (int j = joint; j >= 0; j = T_JA(j))
@@ -528,7 +534,7 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
             if (body < 0)
                 continue;
             int joint = bodyJoint[body], art = jointArt[joint];
-            int slot = T_ADS(art) == meta[8 * r] ? 0 : 1;
+            int slot = steel_geometry_block(meta + 8 * r, T_ADS(art));
             ends[side] = steel_row_endpoint_jet(P, topo, axes, centers, poses, com, childFrames, joint, art, inputJoint,
                                                 d, at[side], jacobian + row * ROW_STRIDE + slot * BLOCK_DOFS);
             float3 lever = surface[side].xyz - at[side];

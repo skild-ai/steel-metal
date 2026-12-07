@@ -579,6 +579,36 @@ def test_d6_passive_spring_uses_each_axis():
             np.testing.assert_allclose(grad["q_tangent"][0], expected[:, d], atol=.00003)
 
 
+@pytest.mark.parametrize("fixed_first", [True, False])
+def test_loaded_hinge_angle_derivative_with_fixed_articulation(fixed_first):
+    # The fixed plane and the free root share a DOF start when the plane comes first.
+    plane = [sm.Link(joint="fixed", shape=sm.Plane(), friction=.7)]
+    arm = [
+        sm.Link(joint="free", mass=1.5, inertia=(.16, .13, .2)),
+        sm.Link(parent=0, joint="revolute", axis=(0, 1, 0), mass=1, inertia=(.03, .04, .05),
+                com=(.2, 0, -.08), friction=.7,
+                colliders=[sm.Collider(sm.Sphere(.1), sm.Pose((.4, .06, -.18)))]),
+    ]
+    first, second = (plane, arm) if fixed_first else (arm, plane)
+    model = scene(*first, gravity=(0, 0, -9.81)).add_articulation(second)
+    with serial(model, 5, dt=.01, iterations=128, body_pair_reduction=True) as sim:
+        q, v = state(sim)
+        q[:] = [0, 0, .405, 0, 0, 0, 1, .4]
+        v[:] = [.8, 1.2, -1, .3, -.7, .55, 1.25]
+        widths = np.array([.0005, .002])
+        q[1::2, -1] += widths
+        q[2::2, -1] -= widths
+        sim.set_state(q, v)
+        tape = record(sim)
+        assert tape.method == "implicit_endpoint"
+        contacts = sim.contact_forces
+        np.testing.assert_array_equal(np.sort(contacts["world"]), np.arange(5))
+        assert np.all(np.linalg.norm(contacts["force"], axis=1) > 1)
+        measured = signed(state(sim)[1][:, -1], widths)
+        gradient = tape.backward(0 * v, basis(v, -1))["q_tangent"][0, -1]
+        np.testing.assert_allclose(gradient, measured, rtol=.001, atol=.001)
+
+
 @pytest.mark.parametrize("preset,angle,fixed_first", [
     ("newton", 0., False), ("default", 0., True),
     ("newton", .4, True), ("default", -.6, False),
