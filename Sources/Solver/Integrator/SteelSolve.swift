@@ -2797,6 +2797,11 @@ extension SteelCPUSolver {
                 // applies to point and patch contacts on every articulation topology.
                 // A blocked tangent still belongs to the disk; its response floor
                 // must not route the other tangent through a different material law.
+                var relaxSupportFriction = false
+                var previousPair = -1, peakPair = -1
+                var previousDelta = SIMD2<Float>.zero, peakDelta = SIMD2<Float>.zero
+                var peakSquared: Float = 0
+                var reversed = false
                 @inline(never)
                 func tangentBlock(_ first: Int) -> Bool {
                     // A sliding pair follows its normal; a rolling pair (Newton's
@@ -2895,6 +2900,28 @@ extension SteelCPUSolver {
                         {
                             candidate = event.impulse
                             sliding = !event.sticking
+                        }
+                    }
+
+                    if !propagationWorld && !unbiased && options.frictionModel == .newtonFixedNormal
+                        && r.type[first] == .friction {
+                        if relaxSupportFriction {
+                            let limit = max((sliding ? dynamicMu : staticMu) * normal, simd_length(candidate))
+                            candidate = old + 0.5 * (candidate - old)
+                            let magnitude = simd_length(candidate)
+                            if magnitude > limit { candidate *= limit / magnitude }
+                        } else {
+                            let delta = candidate - old
+                            let squared = simd_length_squared(delta)
+                            if first == previousPair {
+                                let shorterStep = min(squared, simd_length_squared(previousDelta))
+                                reversed = simd_length_squared(delta + previousDelta) < 0.25 * shorterStep
+                            }
+                            if squared > peakSquared {
+                                peakSquared = squared
+                                peakPair = first
+                                peakDelta = delta
+                            }
                         }
                     }
 
@@ -3337,6 +3364,12 @@ extension SteelCPUSolver {
                     var momentumStep = 0
                     for iteration in 0..<iterations {
                         frictionActive = iteration >= frictionStart
+                        previousPair = peakPair
+                        previousDelta = peakDelta
+                        peakPair = -1
+                        peakSquared = 0
+                        relaxSupportFriction = relaxSupportFriction || reversed
+                        reversed = false
                         if accelerate && iteration > 0 {
                             var alignment: Float = 0
                             for i in 0..<m {
