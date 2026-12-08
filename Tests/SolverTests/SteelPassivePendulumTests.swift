@@ -111,7 +111,11 @@ final class SteelPassivePendulumTests: XCTestCase {
 
     }
 
-    func testCPUProductionPendulumDoesNotBlowUp() throws {
+    /// Semi-implicit Euler (Newton's integrator) gains energy when the light
+    /// links whip around the heavy tip and the step is too coarse to follow
+    /// them: at 240 Hz this chain reaches 7 energy scales here and 15 in pinned
+    /// Newton SolverSteel (6c9fa07, GPU). At 480 Hz both stay within 0.05.
+    func testCPUProductionPendulumKeepsItsEnergyAt480Hz() throws {
         try checkCPUProductionPendulum(scale: 1)
     }
 
@@ -141,9 +145,9 @@ final class SteelPassivePendulumTests: XCTestCase {
         let completedPenetration = penetrationSampler(scene: scene, compiled: compiled)
         var peak = initial, peakPenetration = 0.0
         var timings: [Double] = []
-        let interval = Double(Float(1.0 / 240))
+        let interval = Double(Float(1.0 / 480))
         var remaining = interval
-        var elapsed = 0.0, nextAudit = 0.5, nextPenetration = 0.1
+        var elapsed = 0.0, nextAudit = 0.1, nextPenetration = 0.1
         var step = 0
         while elapsed < duration {
             let start = DispatchTime.now().uptimeNanoseconds
@@ -168,16 +172,13 @@ final class SteelPassivePendulumTests: XCTestCase {
                 let energy = audit.measure(cpu, state).energy
                 peak = max(peak, energy)
                 XCTAssertTrue(energy.isFinite)
-                // Semi-implicit Euler does not conserve energy: at 240 Hz this
-                // chain swings about 10% of its energy scale with no contact, and
-                // the producer's variable substeps add bursts. Only an explosion,
-                // an order of magnitude like the rope test's, is a defect. The
-                // cost line reports the peak gain in energy scales.
-                if !energy.isFinite || energy > initial + 10 * energyScale {
+                // Measured peak gain at 480 Hz: 0.04 energy scales. A whole
+                // energy scale is the step error the 240 Hz run shows.
+                if !energy.isFinite || energy > initial + energyScale {
                     return XCTFail(
-                        "CPU pendulum blew up at substep \(step): \(energy) vs \(initial)")
+                        "CPU pendulum gained energy at substep \(step), \(elapsed) s: \(energy) vs \(initial), scale \(energyScale)")
                 }
-                nextAudit += 0.5
+                nextAudit += 0.1
             }
         }
         timings.sort()

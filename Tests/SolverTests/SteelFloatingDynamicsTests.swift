@@ -81,7 +81,6 @@ final class SteelFloatingDynamicsTests: XCTestCase {
                 model.authoredLinearDamping = drag
                 var options = SteelOptions()
                 options.angularDamping = 0
-                options.massMatrixRelativeLoad = 0  // exact Newton values: unloaded H
                 let reader = SteelCPUSolver(model: model, options: options)
                 let audit = SteelIntegrationAuditTests()
                 let gpu = try SteelMetalSolver(

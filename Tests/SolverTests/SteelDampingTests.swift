@@ -330,7 +330,7 @@ final class SteelDampingTests: XCTestCase {
                             for a in bodies.indices {
                                 let context =
                                     "\(metal ? "metal" : "cpu") drag=\(drag) rate=\(rate) g=\(acceleration) v=\(speeds[w]) body=\(a)"
-                                // Existing relative mass-factor loading is 1e-5.
+                                // The tolerance covers float32 rounding of the mass factor.
                                 XCTAssertEqual(
                                     state.qd[w * 18 + a * 6 + (angular ? 5 : 2)], expected, accuracy: 5e-5, context)
                             }

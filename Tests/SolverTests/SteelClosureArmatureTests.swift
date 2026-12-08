@@ -46,7 +46,6 @@ final class SteelClosureArmatureTests: XCTestCase {
         o.angularDamping = 0
         o.closureCompliance = 0
         o.closureComplianceSoft = 0
-        o.massMatrixRelativeLoad = 0  // exact Newton values: unloaded H
         return o
     }
 

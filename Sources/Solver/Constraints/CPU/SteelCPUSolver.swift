@@ -1178,9 +1178,9 @@ public final class SteelCPUSolver {
         // Factor B + εI, not B with only a post-hoc pivot clamp. A clamp can
         // leave the remaining Schur complement indefinite: the next column
         // then divides by sqrt(ε) and grows without bound on almost-free
-        // twist modes (fine cords are the concrete case). Relative diagonal
-        // loading bounds the normalized mass condition at about 1/ε while
-        // changing well-resolved inertia by only ten parts per million.
+        // twist modes (fine cords are the concrete case). An optional
+        // relative diagonal load (massMatrixRelativeLoad, 0 by default as in
+        // Newton) bounds the normalized mass condition at about 1/load.
         let normalizedFloor: Float = 1e-5
         for j in 0..<n {
             let invScaleJ = 1 / scale[j]

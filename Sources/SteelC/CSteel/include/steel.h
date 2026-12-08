@@ -76,7 +76,7 @@
  * is now Newton SolverSteel's defaults (semi-implicit Euler), and steel-metal's
  * kinetic-flow integrator was removed; preset 1 is unused and rejected.
  * steel_sim_desc gained mass_matrix_relative_load (NaN inherits the preset's
- * 1e-5; 0 factors the mass matrix unloaded, as Newton does). The define stayed
+ * 0, which factors the mass matrix unloaded, as Newton does). The define stayed
  * at 2 through versions 3 to 6, so 7 is the first value a loader can tell
  * apart from version 2.
  */
@@ -419,7 +419,7 @@ typedef struct steel_sim_desc {
        Exceeding the aggregate budget fails the batch. The per-world solver limit is independent. */
     uint32_t collision_pair_budget;
     /* Relative diagonal load of the factored mass matrix, H + load * diag(H). NaN inherits the
-       preset's 1e-5; 0 factors H itself, as Newton does. Finite, >= 0. */
+       preset's 0, which factors H itself, as Newton does. Finite, >= 0. */
     float mass_matrix_relative_load;
 } steel_sim_desc;
 

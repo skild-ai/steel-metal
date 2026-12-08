@@ -290,7 +290,7 @@ class Sim:
     solver's per-world pair limit and the broad-phase candidate capacity.
     Exceeding the aggregate budget reports a batch capacity failure.
     ``mass_matrix_relative_load`` loads the factored mass matrix as
-    ``H + load * diag(H)``; the default is 1e-5, and 0 factors ``H`` as Newton does.
+    ``H + load * diag(H)``; the default 0 factors ``H`` as Newton does.
     """
 
     OUTPUTS = ("joint_q", "joint_qd", "body_position", "body_rotation")
