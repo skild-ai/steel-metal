@@ -13,6 +13,57 @@ A folder contains `scene.json` and `scene.bin`. The JSON describes bodies, joint
 
 A binary reference such as `{"off": 32, "n": 6}` starts at byte 32 and spans six four-byte elements, ending at byte 56. The field determines whether those elements are little-endian float32 or uint32. Offsets must be four-byte aligned and the range must fit the file. [Binary reader](../Sources/Assets/Newton/IO/SceneBinary.swift)
 
+## Saving an imported model from Swift
+
+Import a model and write its initial scene to a new folder in an existing directory:
+
+```swift
+import Assets
+
+let scene = try MJCFImporter().load(modelURL).scene
+try SceneFolderWriter.write(scene, to: destinationURL)
+let saved = try SteelScene.load(from: destinationURL)
+```
+
+You can move the resulting folder as a unit. The writer embeds visual triangles and convex hulls in
+`scene.bin`, including geometry that came from an external mesh. It keeps shape and visual colors,
+local transforms, joint coordinates and velocities, body poses and the initial camera. It only
+publishes the new folder after validating its contents. An existing destination is preserved.
+
+The initial writer supports a single serial world with boxes, planes, spheres, capsules, cylinders and convex hulls. Curved colliders carry their analytic dimensions and a fallback hull. Mesh visuals are embedded. The optional `steel_metal_actuators` metadata records the names, joint and DOF indices, kinds, gears and control ranges of imported actuators. Their physical drives are stored in the standard joint arrays. Unsupported geometry, source equality records and passthrough bodies produce an error. This API exports an initial configuration.
+
+The writer stores the clock, iterations, joint drive/limit settings, `baumgarte`, `contact_speculative_scale`,
+`velocity_limit_activation_fraction` and `contact_warmstart` in the standard Newton fields.
+The optional top-level `steel_metal_solver` object records `frictionModel`, `impactModel`
+and `massMatrixRelativeLoad`. Additional entries preserve authored options that differ from the settings obtained
+by reading the standard fields. Keys match the Swift option names. A null clears an optional value and
+`"Infinity"` denotes an unbounded gap. Direct Metal folder imports restore these settings and reject unknown keys. An `integrator` entry from
+earlier folders is accepted only as `"semiImplicitEuler"`, the one integrator left. Folders without the
+extension keep their existing Newton defaults.
+
+Texture references, UVs and baked playback belong to
+the source format and are currently absent from `SceneDescription`. Saving from that description
+preserves the mesh geometry and color only. The MJCF importer currently ignores texture assets.
+
+## Saving an existing Newton folder with its textures
+
+```swift
+try SceneFolderWriter.write(from: sourceFolder, to: destinationURL)
+```
+
+This overload copies `scene.bin` and the files referenced by `shapes[].mesh` and
+`visuals[].mesh`. It keeps mesh and texture bytes, UVs, baked playback, and additional JSON
+metadata. Copied asset references point inside the destination. Textures on inline meshes and on
+external meshes both resolve relative to the original scene folder.
+
+For an exporter that shares meshes or textures between sibling scenes, pass the common directory
+as `assetRoot`. By default, the allowed root is the source scene folder. Absolute paths and
+references resolving outside the selected root are rejected.
+
+```swift
+try SceneFolderWriter.write(from: sourceFolder, to: destinationURL, assetRoot: libraryFolder)
+```
+
 ## Mesh SDF grid
 
 A `MESH` shape with `mesh` data cooks its distance field on the reference engine's grid:

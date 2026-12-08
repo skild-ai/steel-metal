@@ -445,7 +445,7 @@ public struct SteelArticulation: Sendable {
 /// immutable for a solver's lifetime because they size CPU buffers and Metal
 /// shader specializations.
 /// Newton reservation limits for each world. Omit these limits to use a single shared row pool.
-public struct SteelConstraintFamilyLimits: Sendable, Equatable {
+public struct SteelConstraintFamilyLimits: Sendable, Codable, Equatable {
     public var articulation: Int
     public var freeBody: Int
     public var propagation: Int?
@@ -456,6 +456,23 @@ public struct SteelConstraintFamilyLimits: Sendable, Equatable {
         self.freeBody = freeBody
         self.propagation = propagation
     }
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let articulation = try values.decode(Int.self, forKey: .articulation)
+        let freeBody = try values.decode(Int.self, forKey: .freeBody)
+        let propagation = try values.decodeIfPresent(Int.self, forKey: .propagation)
+        let maximum = Int(Int32.max)
+        guard articulation > 0, freeBody > 0, freeBody <= maximum, articulation <= maximum - freeBody,
+            (propagation ?? 1) > 0,
+            (propagation ?? (articulation + freeBody)) <= maximum - articulation - freeBody
+        else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .articulation, in: values,
+                debugDescription: "Constraint row capacities must be positive and fit the row index.")
+        }
+        self.init(articulation: articulation, freeBody: freeBody, propagation: propagation)
+    }
+
     public var effectivePropagation: Int { propagation ?? (articulation + freeBody) }
 }
 
@@ -600,7 +617,7 @@ public struct SteelIterationBudget: Sendable, Equatable {
 }
 
 /// Treatment of contact and joint-limit arrivals within a step.
-public enum SteelImpactModel: String, Sendable, CaseIterable, Hashable {
+public enum SteelImpactModel: String, Sendable, Codable, CaseIterable, Hashable {
     /// Analytic displacement and terminal-velocity targets, with a terminal
     /// pass for worlds that have an arrival.
     case analyticTargets
@@ -616,7 +633,7 @@ public enum SteelImpactModel: String, Sendable, CaseIterable, Hashable {
 /// forced terminal pass, the speed-aware limit gate, `fixed_normal` friction with persistent
 /// friction patches (`friction_anchor_beta=0.2`) and `contact_warmstart=False` (see
 /// Documentation/Modes.md and Documentation/Friction.md).
-public struct SteelOptions: Sendable {
+public struct SteelOptions: Sendable, Codable {
     /// Compile the support-perturbation kernels for a dedicated serial contact probe batch.
     public var contactProbeKernels = false
     public var constraintFamilies: SteelConstraintFamilyLimits?
