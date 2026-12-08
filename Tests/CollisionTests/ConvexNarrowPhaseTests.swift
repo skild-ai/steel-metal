@@ -150,6 +150,26 @@ final class ConvexNarrowPhaseTests: XCTestCase {
         XCTAssertEqual(shifted.faces[0].distance, Float(expected), accuracy: 1e-6)
     }
 
+    func testNearlyPlanarFaceKeepsItsVerticesBehindItsPlane() throws {
+        var corners: [F3] = []
+        for x: Float in [0, 0.1] { for y: Float in [0, 0.1] { for z: Float in [0, 0.1] { corners.append(F3(x, y, z)) } } }
+        let hull = try ConvexHull(points: corners)
+        let quads = hull.facePlanes.indices.filter { (f: Int) -> Bool in hull.face(f).count == 4 }
+        let face = try XCTUnwrap(quads.first)
+        let plane = hull.facePlanes[face], normal = F3(plane.x, plane.y, plane.z)
+        // One vertex of the quad lies 20 µm outside the authored plane, within a merge tolerance.
+        var vertices = hull.vertices
+        let lifted = Int(hull.face(face).first!)
+        vertices[lifted] += normal * 2e-5
+        let center = stableConvexSupportCenter(vertices)
+        let loops = ConvexFaceLoops(planes: hull.facePlanes, starts: hull.faceStart, indices: hull.faceVertices)
+        let boundary = try ConvexGPUUploadBuilder.sourceTopology(loops, vertices: vertices, center: center, id: "box")
+        let result = boundary.faces[face]
+        let heights = result.vertices.map { simd_dot(result.normal, vertices[Int($0)] - center) }
+        XCTAssertEqual(result.distance, heights.max()!, accuracy: 1e-6)
+        for height in heights { XCTAssertLessThanOrEqual(height, result.distance + 1e-6) }
+    }
+
     func testAsymmetricTetraUsesInteriorSeedAcrossAnalyticOrderings() throws {
         // Its AABB midpoint (2, 1, 0.5) is outside x/4+y/2+z<=1.
         // The vertex mean (1, 0.5, 0.25) is a guaranteed interior point.
