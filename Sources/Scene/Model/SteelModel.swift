@@ -611,8 +611,9 @@ public enum SteelImpactModel: String, Sendable, CaseIterable, Hashable {
     case steelBias
 }
 
-/// Solver options. The defaults are Newton `SolverSteel`'s constructor defaults: semi-implicit
-/// Euler, no diagonal load, Steel's contact and limit bias without analytic impact targets or a
+/// Solver options. The defaults are Newton `SolverSteel`'s constructor defaults except one: semi-implicit
+/// Euler, a 10 ppm relative diagonal load on the factored mass matrix (Newton factors `H` itself;
+/// set `massMatrixRelativeLoad = 0` to match), Steel's contact and limit bias without analytic impact targets or a
 /// forced terminal pass, the speed-aware limit gate, `fixed_normal` friction with persistent
 /// friction patches (`friction_anchor_beta=0.2`) and `contact_warmstart=False` (see
 /// Documentation/Modes.md and Documentation/Friction.md).
@@ -732,11 +733,10 @@ public struct SteelOptions: Sendable {
     public static let contactEndGapSlop: Float = 1.0e-6
 
     /// Relative diagonal load of the factored mass matrix:
-    /// `H + massMatrixRelativeLoad * diag(H)`. Newton factors `H` itself (0)
-    /// with compensated float pairs; the float32 factor here keeps 10 ppm,
-    /// without which a long free chain's near-singular tip mode (normalized
-    /// pivot about 1e-5) goes non-finite in about 20 s at 240 Hz. Exact-Newton
-    /// parity tests set 0.
+    /// `H + massMatrixRelativeLoad * diag(H)`. Newton factors `H` itself (0).
+    /// The default keeps 10 ppm: without it, a long free chain's near-singular
+    /// tip mode (normalized pivot about 1e-5) goes non-finite in about 20 s at
+    /// 240 Hz. Exact-Newton parity tests set 0.
     public var massMatrixRelativeLoad: Float = 1.0e-5
     /// How contact and joint-limit rows treat arrivals within the step.
     public var impactModel: SteelImpactModel = .steelBias
@@ -807,6 +807,12 @@ public struct SteelOptions: Sendable {
     }
 
     public init() {}
+
+    /// The former Newton preset. Newton's constructor defaults are now
+    /// `SteelOptions()`, apart from its 10 ppm mass-matrix load; set
+    /// `massMatrixRelativeLoad = 0` as well for the old values exactly.
+    @available(*, deprecated, renamed: "init()", message: "SteelOptions() now has Newton's defaults")
+    public static var newtonSteel: SteelOptions { SteelOptions() }
 }
 
 /// Flattened multi-world model. Worlds are independent islands (batched RL

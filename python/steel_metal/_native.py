@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .errors import raise_for_status
 
-ABI_VERSION = 3
+ABI_VERSION = 7
 
 
 class BackwardRecordFlag(IntFlag):

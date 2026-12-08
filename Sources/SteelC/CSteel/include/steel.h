@@ -75,6 +75,10 @@
  * Version 7 (from 6): STEEL_PRESET_NEWTON (1) was removed. STEEL_PRESET_DEFAULT
  * is now Newton SolverSteel's defaults (semi-implicit Euler), and steel-metal's
  * kinetic-flow integrator was removed; preset 1 is unused and rejected.
+ * steel_sim_desc gained mass_matrix_relative_load (NaN inherits the preset's
+ * 1e-5; 0 factors the mass matrix unloaded, as Newton does). The define stayed
+ * at 2 through versions 3 to 6, so 7 is the first value a loader can tell
+ * apart from version 2.
  */
 #ifndef STEEL_H
 #define STEEL_H
@@ -86,9 +90,8 @@
 extern "C" {
 #endif
 
-/* Version 3: the kinetic-flow preset is gone and "default" means the former Newton preset;
-   steel_sim_desc gained mass_matrix_relative_load. */
-#define STEEL_ABI_VERSION 3u
+/* See the version history above. */
+#define STEEL_ABI_VERSION 7u
 
 typedef int32_t steel_status;
 enum {

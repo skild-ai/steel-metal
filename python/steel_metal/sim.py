@@ -320,6 +320,9 @@ class Sim:
                  update_mass_matrix_interval: Optional[int] = None,
                  mass_matrix_relative_load: Optional[float] = None,
                  contact_regularization: Optional[float] = None, observables=(), contact_probe_kernels: bool = False):
+        if preset == "newton":
+            raise InvalidArgumentError('preset="newton" was removed: the default preset is now Newton SolverSteel\'s '
+                                       'defaults, so drop the argument or pass preset="default"')
         if contact_response is None:
             contact_response = "scene" if preset == "scene" else "auto"
         for name, value, table in (("contact_response", contact_response, native.CONTACT_RESPONSE),

@@ -69,7 +69,7 @@ def test_invalid_sim_arguments():
     with pytest.raises(sm.InvalidArgumentError, match="preset"):
         sm.Sim(model, worlds=1, preset="fastest")
     # The defaults are Newton's: there is no separate "newton" preset.
-    with pytest.raises(sm.InvalidArgumentError, match="preset"):
+    with pytest.raises(sm.InvalidArgumentError, match='preset="default"'):
         sm.Sim(model, worlds=1, preset="newton")
     with pytest.raises(sm.InvalidArgumentError, match="no links"):
         sm.Sim(sm.Model(), worlds=1)

@@ -171,7 +171,8 @@ final class SteelPassivePendulumTests: XCTestCase {
                 // Semi-implicit Euler does not conserve energy: at 240 Hz this
                 // chain swings about 10% of its energy scale with no contact, and
                 // the producer's variable substeps add bursts. Only an explosion,
-                // an order of magnitude like the rope test's, is a defect.
+                // an order of magnitude like the rope test's, is a defect. The
+                // cost line reports the peak gain in energy scales.
                 if !energy.isFinite || energy > initial + 10 * energyScale {
                     return XCTFail(
                         "CPU pendulum blew up at substep \(step): \(energy) vs \(initial)")
@@ -183,7 +184,8 @@ final class SteelPassivePendulumTests: XCTestCase {
         print(
             "CPU_PENDULUM_COST_MS", scale, "mean", timings.reduce(0, +) / Double(timings.count),
             "p99", timings[Int(Double(timings.count - 1) * 0.99)], "max", timings.last!,
-            "penetration", peakPenetration, "peakEnergy", peak, "initialEnergy", initial, "steps", step, "frameMs",
+            "penetration", peakPenetration, "peakEnergy", peak, "initialEnergy", initial,
+            "peakGainOverScale", (peak - initial) / energyScale, "steps", step, "frameMs",
             timings.reduce(0, +) / (duration * 60))
         XCTAssertLessThanOrEqual(peakPenetration, 0.01, "completed-pose self penetration")
     }
