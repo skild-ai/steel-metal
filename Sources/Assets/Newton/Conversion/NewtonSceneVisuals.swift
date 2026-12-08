@@ -47,7 +47,7 @@ enum NewtonSceneVisuals {
             out.append(
                 SceneDescription.Visual(
                     name: "visual\(index)", body: visual.body >= 0 ? visual.body : nil, pose: pose,
-                    geometry: geometry, color: visual.color.simd))
+                    geometry: geometry, color: visual.color.simd, object: visual.object))
         }
         return out
     }

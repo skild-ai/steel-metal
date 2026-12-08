@@ -31,6 +31,8 @@ public struct ViewerArguments {
     public var worlds = 1
     public var runsController = true
     public var paused = false
+    /// Nil selects the drawing from the asset.
+    public var drawsCollision: Bool?
     public var headless: Headless?
     /// Window diagnostics: `--quit-after`, `--capture-gputrace`, `--capture-frames`.
     public var window = WindowOptions()
@@ -63,6 +65,7 @@ public struct ViewerArguments {
               --mode <m>          serial (default): the solver for batches of worlds; colored: one world
                                   as fast as a frame can go, for files and scene folders (on Metal)
               --backend <b>       \(backends) (default metal)
+              --geometry <view>   auto (default), visual, or collision
               --paused            open paused (space plays, right arrow steps one frame)
               --no-controller     disable baked target playback for scene folders
               --worlds <n>        batched copies, drawn on a grid (default 1)
@@ -133,6 +136,13 @@ public struct ViewerArguments {
                     throw fail("--mode: serial or colored, got \(text)")
                 }
                 parsed.mode = mode
+            case "--geometry":
+                switch try value(flag) {
+                case "auto": parsed.drawsCollision = nil
+                case "visual": parsed.drawsCollision = false
+                case "collision": parsed.drawsCollision = true
+                default: throw fail("--geometry expects auto, visual, or collision")
+                }
             case "--paused": parsed.paused = true
             case "--no-controller":
                 parsed.runsController = false

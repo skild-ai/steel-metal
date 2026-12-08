@@ -172,15 +172,15 @@ extension SteelCPUSolver {
         lastStageTimings.forwardInverseDynamics = Double(now - stageStart) * 1e-9
         // Mass-matrix reuse across substeps (Newton
         // update_mass_matrix_interval): H(q) drifts slowly and L persists.
-        if massFactorTimeStep != dt
-            || stepCounter % max(options.massMatrixInterval, 1) == 0
-        {
+        let fullRefresh = massFactorTimeStep != dt || stepCounter % max(options.massMatrixInterval, 1) == 0
+        if fullRefresh || !pendingMassWorlds.isEmpty {
+            let worlds = fullRefresh ? nil : pendingMassWorlds
             stageStart = now
-            massMatrix()
+            massMatrix(worlds: worlds)
             now = DispatchTime.now().uptimeNanoseconds
             lastStageTimings.massMatrix = Double(now - stageStart) * 1e-9
             stageStart = now
-            factorize()
+            factorize(worlds: worlds)
             massFactorTimeStep = dt
             now = DispatchTime.now().uptimeNanoseconds
             lastStageTimings.factorization = Double(now - stageStart) * 1e-9

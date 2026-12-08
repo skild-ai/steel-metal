@@ -96,6 +96,7 @@ final class GalleryThumbnails: ObservableObject {
             try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
         }
         guard let rendered = modified(file(of: entry)) else { return false }
+        guard let built = modified(viewer), built <= rendered else { return false }
         let folder = index.folder(of: entry)
         return ["scene.json", "scene.bin"].allSatisfy { name in
             modified(folder.appendingPathComponent(name)).map { $0 <= rendered } ?? false

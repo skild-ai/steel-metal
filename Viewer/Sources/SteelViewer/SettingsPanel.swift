@@ -12,19 +12,24 @@ struct SettingsPanel: View {
     @ObservedObject var model: SettingsModel
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                solver
-                Divider()
-                scene
-                Divider()
-                rendering
-                if !model.content.notes.isEmpty {
+        VStack(alignment: .leading, spacing: 0) {
+            ObjectProperties(model: model)
+                .padding(14)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    solver
                     Divider()
-                    notes
+                    scene
+                    Divider()
+                    rendering
+                    if !model.content.notes.isEmpty {
+                        Divider()
+                        notes
+                    }
                 }
+                .padding(12)
             }
-            .padding(12)
         }
         .font(.system(.callout))
         .frame(width: 300)
@@ -152,13 +157,6 @@ struct SettingsPanel: View {
                     Text("Worlds: \(model.choices.worlds)")
                 }
             }
-            if model.content.collisionVisuals != nil {
-                Toggle(
-                    "Draw collision shapes instead of visuals",
-                    isOn: Binding(
-                        get: { model.drawsCollision },
-                        set: { model.reload(choices: model.choices, drawsCollision: $0) }))
-            }
             if let error = model.reloadError {
                 Text(error).font(.caption).foregroundStyle(.red)
             }
@@ -170,6 +168,13 @@ struct SettingsPanel: View {
     private var rendering: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Rendering").font(.headline)
+            if model.content.collisionVisuals != nil {
+                Toggle(
+                    "Show collision shapes",
+                    isOn: Binding(
+                        get: { model.drawsCollision },
+                        set: model.showCollisionShapes))
+            }
             Picker("Resolution", selection: $model.quality.resolutionScale) {
                 Text("50%").tag(0.5)
                 Text("75%").tag(0.75)
@@ -209,6 +214,7 @@ extension ViewerStage {
     /// Installs the settings panel for a concurrently played session.
     func installSettingsPanel(player: ConcurrentSessionPlayer) {
         let model = SettingsModel(stage: self, player: player)
+        objectClicked = { [weak model] ray, doubleClick in model?.click(at: ray, doubleClick: doubleClick) }
         settingsPanel = { AnyView(SettingsPanel(model: model)) }
     }
 }

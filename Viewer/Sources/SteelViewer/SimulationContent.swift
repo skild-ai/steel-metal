@@ -48,6 +48,26 @@ public struct SimulationContent {
     /// The collision shapes, drawn instead of `visuals` when asked (scene descriptions; nil when the
     /// visuals already are the collision shapes).
     public var collisionVisuals: VisualScene?
+    public var startsWithCollisionShapes: Bool { collisionVisuals?.hasConvexDecomposition == true }
+
+    @MainActor
+    func makeRenderScene(
+        device: MTLDevice, poses: [Transform], collision: Bool, textures: SceneTextures? = nil
+    ) throws -> RenderScene {
+        let shown: VisualScene
+        if collision {
+            guard let collisionVisuals else {
+                throw ViewerError.rendering("the scene has no collision geometry to display")
+            }
+            shown = collisionVisuals
+        } else {
+            shown = visuals
+        }
+        let library = try textures ?? SceneTextures(device: device, images: visuals.textureImages)
+        return try RenderScene(
+            device: device, visuals: shown, worlds: worlds, poses: poses, textures: library,
+            reserveMeshAnchor: visuals.needsMeshAnchor || collisionVisuals?.needsMeshAnchor == true)
+    }
     /// Builds this content again with other choices (solve mode, world count),
     /// which resets the simulation; nil when the source cannot.
     public var reload: ((ContentChoices) throws -> SimulationContent)?

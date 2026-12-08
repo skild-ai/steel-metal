@@ -287,8 +287,9 @@ extension SteelCPUSolver {
     }
 
     private func finishModelEdit(_ edit: SteelLiveModelEdit, bodies: [Int]) {
-        edit.finish(refreshMass: invalidateMassMatrix, invalidate: {
-            invalidateContactHistory($0, worlds: Set(bodies.map { Int(model.bodyWorld[$0]) }))
+        let worlds = Set(bodies.map { Int(model.bodyWorld[$0]) })
+        edit.finish(refreshMass: { invalidateMassMatrix(worlds: worlds) }, invalidate: {
+            invalidateContactHistory($0, worlds: worlds)
         }, wake: {})
     }
 
@@ -397,8 +398,9 @@ extension SteelMetalSolver {
     }
 
     private func finishModelEdit(_ edit: SteelLiveModelEdit, bodies: [Int]) {
-        edit.finish(refreshMass: invalidateMassMatrix, invalidate: {
-            invalidateContactHistory($0, worlds: Set(bodies.map { Int(model.bodyWorld[$0]) }))
+        let worlds = Set(bodies.map { Int(model.bodyWorld[$0]) })
+        edit.finish(refreshMass: { invalidateMassMatrix(worlds: worlds) }, invalidate: {
+            invalidateContactHistory($0, worlds: worlds)
         }, wake: { wake(bodies: bodies, holdSteps: 1) })
     }
 

@@ -143,6 +143,8 @@ extension ColoredSceneInput {
                     shape.round = Round(isCapsule: primitive.kind == 2, radius: primitive.r, halfHeight: primitive.h)
                 }
             }
+            shape.object = scene.rendering.document.shapeStyles[i].object
+            shape.sourceIndex = i
             shape.gap = source.resolvedGap
             shape.surfaceMargin = source.margin ?? 0
             shape.adhesion = source.adhesion ?? 0

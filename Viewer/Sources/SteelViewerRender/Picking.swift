@@ -25,19 +25,34 @@ extension VisualScene {
         origin: SIMD3<Float>, direction: SIMD3<Float>, poses: [Transform], offsets: [SIMD3<Float>],
         accepts: (_ world: Int, _ body: Int) -> Bool
     ) -> PickHit? {
+        guard let hit = pickShape(origin: origin, direction: direction, poses: poses, offsets: offsets, accepts: {
+            guard case .body(let body) = $1.attachment else { return false }
+            return accepts($0, body)
+        }), case .body(let body) = shapes[hit.index].attachment else { return nil }
+        return PickHit(world: hit.world, body: body, point: hit.point, distance: hit.distance)
+    }
+
+    /// Frontmost displayed shape, including fixed meshes. The point is in its world's coordinates.
+    public func pickShape(
+        origin: SIMD3<Float>, direction: SIMD3<Float>, poses: [Transform], offsets: [SIMD3<Float>],
+        accepts: (Int, VisualShape) -> Bool = { _, _ in true }
+    ) -> (world: Int, index: Int, point: SIMD3<Float>, distance: Float)? {
         let direction = simd_normalize(direction)
-        var best: PickHit?
+        var best: (world: Int, index: Int, point: SIMD3<Float>, distance: Float)?
         for (world, offset) in offsets.enumerated() {
             let rayOrigin = origin - offset
-            for shape in shapes {
-                guard case .body(let body) = shape.attachment, poses.indices.contains(world * bodiesPerWorld + body),
-                    accepts(world, body)
-                else { continue }
-                let frame = (poses[world * bodiesPerWorld + body] * shape.transform).inverse
+            for (index, shape) in shapes.enumerated() where accepts(world, shape) {
+                var transform = shape.transform
+                if case .body(let body) = shape.attachment {
+                    let pose = world * bodiesPerWorld + body
+                    guard poses.indices.contains(pose) else { continue }
+                    transform = poses[pose] * transform
+                }
+                let frame = transform.inverse
                 let o = frame.point(rayOrigin), d = frame.vector(direction)
                 guard let t = shape.geometry.intersect(origin: o, direction: d), t < (best?.distance ?? .infinity)
                 else { continue }
-                best = PickHit(world: world, body: body, point: rayOrigin + t * direction, distance: t)
+                best = (world, index, rayOrigin + t * direction, t)
             }
         }
         return best

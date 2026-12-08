@@ -310,7 +310,18 @@ public final class SteelCPUSolver {
     }
 
     var stepCounter = 0
-    var massFactorTimeStep: Float?
+    var pendingMassWorlds = Set<Int>()
+    var massFactorTimeStep: Float? {
+        didSet {
+            if !pendingMassWorlds.isEmpty { pendingMassWorlds.removeAll(keepingCapacity: true) }
+        }
+    }
+
+    func invalidateMassMatrix(worlds: Set<Int>) {
+        guard massFactorTimeStep != nil, !worlds.isEmpty else { return }
+        pendingMassWorlds.formUnion(worlds)
+        if pendingMassWorlds.count == model.worldCount { invalidateMassMatrix() }
+    }
 
     /// Invalidate cached mass factors after an externally authored pose edit.
     /// Ordinary integration retains the explicit `massMatrixInterval` policy.
@@ -1094,8 +1105,10 @@ public final class SteelCPUSolver {
     // Stage 1d — CRBA mass matrix (composite inertia + ancestor chains)
     // ════════════════════════════════════════════════════════════════════
 
-    func massMatrix() {
-        for art in 0..<model.articulationCount { massMatrix(art: art) }
+    func massMatrix(worlds: Set<Int>? = nil) {
+        for art in 0..<model.articulationCount where worlds?.contains(Int(model.articulationWorld[art])) ?? true {
+            massMatrix(art: art)
+        }
     }
 
     func massMatrix(art: Int) {
@@ -1153,8 +1166,9 @@ public final class SteelCPUSolver {
     // Stage 2/3 — Cholesky, trisolve, predictor
     // ════════════════════════════════════════════════════════════════════
 
-    func factorize() {
+    func factorize(worlds: Set<Int>? = nil) {
         for art in 0..<model.articulationCount {
+            if let worlds, !worlds.contains(Int(model.articulationWorld[art])) { continue }
             choleskyInPlace(
                 from: H[art], into: &L[art], scale: &factorScale,
                 n: Int(model.articulationDofCount[art]))

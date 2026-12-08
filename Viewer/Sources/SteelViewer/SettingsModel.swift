@@ -3,6 +3,7 @@
 
 import Combine
 import Foundation
+import Scene
 import Solver
 import SteelViewerRender
 
@@ -24,6 +25,8 @@ public final class SettingsModel: ObservableObject {
     }
     @Published public private(set) var choices: ContentChoices
     @Published public private(set) var drawsCollision = false
+    @Published private(set) var selectedObject: InspectedObject?
+    @Published private(set) var frictionOverrides: [ContactObject: Float]
     private var timer: Timer?
     /// The content as loaded or last reloaded (with its own visuals, not the collision shapes).
     private var baseContent: SimulationContent
@@ -32,9 +35,11 @@ public final class SettingsModel: ObservableObject {
         self.stage = stage
         let snapshot = player.snapshot
         settings = snapshot.settings
+        frictionOverrides = snapshot.frictionOverrides
         baseContent = player.content
         quality = stage.quality
         choices = player.content.choices
+        drawsCollision = player.drawsCollision
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
@@ -54,6 +59,25 @@ public final class SettingsModel: ObservableObject {
         player?.apply(new)
     }
 
+    func click(at ray: PointerRay, doubleClick: Bool) {
+        guard doubleClick || selectedObject != nil, let player else { return }
+        let hit = player.object(at: ray, showsGround: stage.rendererOptions.showsGroundPlane)
+        if doubleClick, let hit {
+            selectedObject = hit
+            stage.showsSettings = true
+        } else if hit == nil || hit?.isGround == true {
+            selectedObject = nil
+        }
+    }
+
+    func setFriction(_ value: Float?, for selection: InspectedObject) {
+        guard selection == selectedObject, let object = selection.object, let player,
+            player.objectFriction[object] != nil, frictionOverrides[object] != value
+        else { return }
+        frictionOverrides[object] = value
+        player.runner.send(.setFriction(object, value))
+    }
+
     func refresh() {
         guard let player else { return }
         let snapshot = player.snapshot
@@ -63,18 +87,25 @@ public final class SettingsModel: ObservableObject {
         if snapshot.lastApplied != lastApplied { lastApplied = snapshot.lastApplied }
     }
 
-    /// Builds the content again with `choices` and draws its visuals or its collision shapes;
-    /// this resets the simulation. The current solver settings are carried over where they fit.
-    public func reload(choices new: ContentChoices, drawsCollision collision: Bool) {
-        guard let current = player else { return }
+    /// Switches drawing and picking while the runner keeps the current simulation.
+    public func showCollisionShapes(_ on: Bool) {
+        guard let player else { return }
         do {
-            var content = baseContent
-            if new != choices {
-                guard baseContent.canReload else { return }
-                content = try baseContent.reloaded(new)
-            }
-            var shown = content
-            if collision, let shapes = content.collisionVisuals { shown.visuals = shapes }
+            try player.showCollisionShapes(on)
+            stage.refreshSceneOptions()
+            drawsCollision = on
+            reloadError = nil
+        } catch {
+            reloadError = "\(error)"
+        }
+    }
+
+    /// Rebuilds content for new solver choices and carries over the current display and settings.
+    public func reload(choices new: ContentChoices, drawsCollision collision: Bool) {
+        guard new != choices else { return showCollisionShapes(collision) }
+        guard let current = player, baseContent.canReload else { return }
+        do {
+            let content = try baseContent.reloaded(new)
             // Another mode starts from the content's own settings, on Metal for the colored step,
             // keeping only the gravity scale; the same mode keeps the current settings.
             var next = settings
@@ -83,9 +114,11 @@ public final class SettingsModel: ObservableObject {
                 next.gravityScale = settings.gravityScale
             }
             let player = try ConcurrentSessionPlayer.make(
-                shown, settings: next, playing: current.isPlaying,
-                speed: current.speed, textures: stage.textures)
+                content, settings: next, playing: current.isPlaying,
+                speed: current.speed, textures: stage.textures, drawsCollision: collision)
             try stage.replace(player: player)
+            selectedObject = nil
+            frictionOverrides = player.snapshot.frictionOverrides
             settings = next
             baseContent = content
             choices = new

@@ -177,6 +177,9 @@ public struct ColoredSceneInput: Sendable {
     }
 
     public struct Shape: Sendable {
+        /// Object name shared with authored visuals, and the original collider index before filtering.
+        public var object: String?
+        public var sourceIndex: Int?
         /// The body the shape is fixed to, or -1 for the world.
         public var body: Int
         /// The shape's frame in its body's frame.

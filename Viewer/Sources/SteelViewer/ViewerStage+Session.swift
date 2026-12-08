@@ -11,10 +11,10 @@ extension ViewerStage {
     /// a `ConcurrentSessionPlayer` stepping on a thread of its own (the window).
     public static func session(
         _ content: SimulationContent, backend: SteelBackend, playing: Bool,
-        concurrent: Bool = false
+        concurrent: Bool = false, drawsCollision: Bool? = nil
     ) throws -> ViewerStage {
         try session(
-            SimulationSession(content: content, backend: backend), of: content, playing: playing, concurrent: concurrent
+            SimulationSession(content: content, backend: backend), of: content, playing: playing, concurrent: concurrent, drawsCollision: drawsCollision
         )
     }
 
@@ -22,15 +22,15 @@ extension ViewerStage {
     /// main thread, since packing and compiling a scene takes a while).
     public static func session(
         _ session: SimulationSession, of content: SimulationContent, playing: Bool,
-        concurrent: Bool = false
+        concurrent: Bool = false, drawsCollision: Bool? = nil
     ) throws -> ViewerStage {
         guard let device = MTLCreateSystemDefaultDevice() else { throw ViewerError.rendering("no Metal device") }
-        let scene = try RenderScene(
-            device: device, visuals: content.visuals, worlds: content.worlds,
-            poses: session.bodyPoses())
+        let collision = drawsCollision ?? content.startsWithCollisionShapes
+        let scene = try content.makeRenderScene(device: device, poses: session.bodyPoses(), collision: collision)
         let player: Player =
             concurrent
-            ? try ConcurrentSessionPlayer(session: session, content: content, renderScene: scene, playing: playing)
+            ? try ConcurrentSessionPlayer(
+                session: session, content: content, renderScene: scene, playing: playing, drawsCollision: collision)
             : SessionPlayer(session: session, renderScene: scene, playing: playing)
         let stage = try ViewerStage(player: player, device: device)
         if let player = player as? ConcurrentSessionPlayer { stage.installSettingsPanel(player: player) }
