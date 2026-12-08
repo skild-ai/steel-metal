@@ -28,7 +28,7 @@ Use `sim.joint_names` and `sim.joint("elbow")` for named views. `sim.set_targets
 
 ## Serial backward tape
 
-The tape records the ordinary serial step. For articulated models that use adaptive kinetic flow, select semi-implicit Euler with `preset="newton"` before creating a tape. For supported immediate constraints it differentiates the final active equations. Pose and velocity seeds use tangent-space DOFs per world, so a quaternion rotation takes three seed entries. For a sequence of actions, use one tape per action and `backward_sequence` to propagate gradients through contact history.
+The tape records the ordinary serial step. A recorded step runs kernels from a separately compiled library, so its state can differ from an unrecorded step at float32 roundoff; compare the two with a tolerance, not bitwise. For articulated models that use adaptive kinetic flow, select semi-implicit Euler with `preset="newton"` before creating a tape. For supported immediate constraints it differentiates the final active equations. Pose and velocity seeds use tangent-space DOFs per world, so a quaternion rotation takes three seed entries. For a sequence of actions, use one tape per action and `backward_sequence` to propagate gradients through contact history.
 
 ```python
 import numpy as np

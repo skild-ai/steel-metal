@@ -10,25 +10,31 @@ import XCTest
 
 final class SteelConstraintSolutionTapeTests: XCTestCase {
     func testDiagonalRailFrictionDiskPullback() throws {
-        // A diagonal slider has K = [[1,1],[1,1]]. Only b along (1,1) is reachable.
+        // A slider along d has K = d d^T. Only b along d is reachable. Threads 0 and 1 use the
+        // exact diagonal K = [[1,1],[1,1]]; threads 2 and 3 a 10 degree rail, whose float32
+        // determinant keeps a few ulps instead of reaching zero.
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let source = try "#define STEEL_OBSERVE 1\n#define STEEL_RECORD_PULLBACK 1\n" + SteelShaderResources.serialSource() + "\n"
             + SteelShaderResources.source("Serial/ConstraintSolutionBackward") + """
                 kernel void rail_disk_pull(device float4* out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
-                    float2x2 K(float2(1), float2(1));
-                    float2 b = i == 0 ? float2(-0.2f) : float2(-2.f);
-                    float2 x = i == 0 ? float2(0.1f) : normalize(float2(1));
+                    // The angle is computed at run time: a folded constant can round det(K) to exactly zero.
+                    float angle = float(i / 2 * 10) * M_PI_F / 180;
+                    float2 d = i < 2 ? float2(1) : float2(cos(angle), sin(angle));
+                    float2x2 K(d * d.x, d * d.y);
+                    bool sticks = i % 2 == 0;
+                    float2 b = sticks ? (i < 2 ? -0.2f : -0.4f) * d : -2.f * d;
+                    float2 x = sticks ? (i < 2 ? 0.1f : 0.4f) * d : normalize(d);
                     out[i] = float4(steel_event_disk_pull(K, b, x, 1.f, float2(1,0)), 0);
                 }
                 """
         let library = try device.makeLibrary(source: source, options: nil)
         let kernel = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name: "rail_disk_pull")))
-        let out = try XCTUnwrap(device.makeBuffer(length: 32, options: .storageModeShared))
+        let out = try XCTUnwrap(device.makeBuffer(length: 64, options: .storageModeShared))
         let queue = try XCTUnwrap(device.makeCommandQueue()), command = try XCTUnwrap(queue.makeCommandBuffer())
         let enc = try XCTUnwrap(command.makeComputeCommandEncoder())
         enc.setComputePipelineState(kernel)
         enc.setBuffer(out, offset: 0, index: 0)
-        enc.dispatchThreads(MTLSize(width: 2, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 2, height: 1, depth: 1))
+        enc.dispatchThreads(MTLSize(width: 4, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 4, height: 1, depth: 1))
         enc.endEncoding()
         command.commit()
         command.waitUntilCompleted()
@@ -39,6 +45,13 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         XCTAssertEqual(g[0].z, 0)
         XCTAssertEqual(g[1].x + g[1].y, 0, accuracy: 1e-6)
         XCTAssertEqual(g[1].z, sqrt(0.5), accuracy: 1e-6)
+        // 10 degree rail: sticking gives -K+ e_x = -cos10 d; sliding moves only across the rail.
+        let c = Float(cos(Double.pi / 18)), s = Float(sin(Double.pi / 18))
+        XCTAssertEqual(g[2].x, -c * c, accuracy: 1e-5)
+        XCTAssertEqual(g[2].y, -c * s, accuracy: 1e-5)
+        XCTAssertEqual(g[2].z, 0)
+        XCTAssertEqual(c * g[3].x + s * g[3].y, 0, accuracy: 1e-5)
+        XCTAssertEqual(g[3].z, c, accuracy: 1e-5)
     }
 
     func testBackwardWorkspaceWaitsForItsOwningCommand() throws {

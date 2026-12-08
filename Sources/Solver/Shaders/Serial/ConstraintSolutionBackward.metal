@@ -71,16 +71,19 @@ inline float3 steel_event_disk_pull(float2x2 K, float2 b, float2 x, float radius
         return 0;
     const float trace = K[0][0] + K[1][1];
     const float determinant = max(0.f, K[0][0] * K[1][1] - K[0][1] * K[0][1]);
+    // A rank-one K at an off-axis angle leaves a few float32 ulps in the determinant, so test it
+    // relative to trace^2 rather than against zero.
+    const bool singular = !(determinant > 16.f * FLT_EPSILON * trace * trace);
+    const float magnitude = length(x);
+    if (singular && magnitude < radius * (1.f - 1e-5f)) {
+        // Sticking on a rail: K+ = K / trace(K)^2 on its reachable tangent.
+        return trace > 0 ? float3(-(K * seed / trace) / trace, 0) : float3(0);
+    }
     float2 free;
-    if (steel_friction_disk_interior(K[0][0], K[1][1], K[0][1], determinant, b, radius, free)) {
+    if (!singular && steel_friction_disk_interior(K[0][0], K[1][1], K[0][1], determinant, b, radius, free)) {
         const float2 inverseSeed = float2(K[1][1] * seed.x - K[1][0] * seed.y,
                                           K[0][0] * seed.y - K[0][1] * seed.x) / determinant;
         return float3(-inverseSeed, 0);
-    }
-    const float magnitude = length(x);
-    if (determinant == 0 && magnitude < radius * (1.f - 1e-5f)) {
-        // Sticking on a rail: K+ = K / trace(K)^2 on its reachable tangent.
-        return trace > 0 ? float3(-(K * seed / trace) / trace, 0) : float3(0);
     }
     if (!(magnitude > 0)) return 0;
     const float2 u = x / magnitude, t = float2(-u.y, u.x);
