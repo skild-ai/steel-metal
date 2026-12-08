@@ -76,7 +76,8 @@ public enum SceneMouseDrag: Codable, Equatable, Sendable {
 }
 
 /// One visual: a mesh or a flat-shaded hull, in the frame `xf` of body `body` (-1: world).
-public struct SceneVisual: Decodable, Sendable {
+public struct SceneVisual: Codable, Sendable {
+    public var label: String?
     public var object: String?
     public var body: Int
     public var xf: SceneTransform

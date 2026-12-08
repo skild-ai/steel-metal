@@ -677,19 +677,8 @@ public final class SteelCPUSolver {
     public func worldBodyStates(_ state: SteelState) -> [SteelBodyState] {
         updateBodyMotion(state)
         return (0..<model.bodyCount).map { body in
-            if let twist = model.passthroughTwists[body] {
-                let com = bodyQ[body].rotation.act(model.bodyCom[body])
-                return SteelBodyState(pose: bodyQ[body], linearVelocity: twist.linear - simd_cross(twist.angular, com),
-                                      angularVelocity: twist.angular)
-            }
             let art = Int(model.jointArticulation[jointOfBody(body)])
-            let spatial = bodyV[body]
-            let relative = bodyQ[body].position - articulationOrigin[art]
-            return SteelBodyState(
-                pose: bodyQ[body],
-                linearVelocity: spatial.lin
-                    + simd_cross(spatial.ang, relative),
-                angularVelocity: spatial.ang)
+            return model.worldBodyState(body, pose: bodyQ[body], velocity: bodyV[body], origin: articulationOrigin[art])
         }
     }
 
@@ -754,42 +743,6 @@ public final class SteelCPUSolver {
     // Stage 1 — forward kinematics
     // ════════════════════════════════════════════════════════════════════
 
-    func jointTransform(_ j: Int, q: [Float]) -> Transform {
-        let type = SteelJointType(rawValue: model.jointType[j])!
-        let qs = Int(model.jointQStart[j])
-        switch type {
-        case .prismatic:
-            return Transform(
-                position: model.jointAxis[j] * q[qs],
-                rotation: Quat(real: 1, imag: .zero))
-        case .revolute:
-            return Transform(
-                position: .zero,
-                rotation: Quat(angle: q[qs], axis: model.jointAxis[j]))
-        case .fixed:
-            return .identity
-        case .ball:
-            return Transform(
-                position: .zero,
-                rotation: Quat(
-                    ix: q[qs], iy: q[qs + 1],
-                    iz: q[qs + 2], r: q[qs + 3]))
-        case .d6:
-            let ds = Int(model.jointQdStart[j]), de = Int(model.jointQdStart[j + 1])
-            let linearEnd = ds + Int(model.jointD6LinearDofCount[j])
-            var pose = Transform.identity
-            for d in ds..<linearEnd { pose.position += model.solveAxis(d) * q[qs + d - ds] }
-            for d in linearEnd..<de { pose.rotation *= Quat(angle: q[qs + d - ds], axis: model.solveAxis(d)) }
-            return pose
-        case .free:
-            return Transform(
-                position: F3(q[qs], q[qs + 1], q[qs + 2]),
-                rotation: Quat(
-                    ix: q[qs + 3], iy: q[qs + 4],
-                    iz: q[qs + 5], r: q[qs + 6]))
-        }
-    }
-
     func forwardKinematics(_ state: SteelState) {
         for art in 0..<model.articulationCount {
             forwardKinematics(state, art: art)
@@ -797,23 +750,7 @@ public final class SteelCPUSolver {
     }
 
     func forwardKinematics(_ state: SteelState, art: Int) {
-        do {
-            let jStart = Int(model.articulationJointStart[art])
-            let jEnd = Int(model.articulationJointStart[art + 1])
-            for j in jStart..<jEnd {
-                let parent = Int(model.jointParent[j])
-                let child = Int(model.jointChild[j])
-                var xwpj = model.jointXp[j]
-                if parent >= 0 { xwpj = bodyQ[parent] * xwpj }
-                let xj = jointTransform(j, q: state.q)
-                let xwc = xwpj * xj * model.jointXc[j].inverse
-                bodyQ[child] = xwc
-                bodyComWorld[child] = xwc.point(model.bodyCom[child])
-            }
-            // Origin = root body COM (articulation-local solve frame anchor).
-            let rootChild = Int(model.jointChild[jStart])
-            articulationOrigin[art] = bodyComWorld[rootChild]
-        }
+        articulationOrigin[art] = model.forwardKinematics(state, art: art, bodyQ: &bodyQ, bodyComWorld: &bodyComWorld)
     }
 
     // ════════════════════════════════════════════════════════════════════
@@ -847,75 +784,10 @@ public final class SteelCPUSolver {
             let type = SteelJointType(rawValue: model.jointType[j])!
             let parent = Int(model.jointParent[j])
             let child = Int(model.jointChild[j])
-            let ds = Int(model.jointQdStart[j])
-
-            var xwpj = model.jointXp[j]
-            if parent >= 0 { xwpj = bodyQ[parent] * xwpj }
-            let anchorLocal = xwpj.position - origin
-            let rot = xwpj.rotation
-
-            var vj = SpatialVector.zero
-            var slideVelocity = F3.zero
-            var angularBias = F3.zero
-            switch type {
-            case .prismatic:
-                let axis = rot.act(model.jointAxis[j])
-                // Pure translation has no lever term.
-                jointS[ds] = SpatialVector(lin: axis, ang: .zero)
-                vj = qdWork[ds] * jointS[ds]
-            case .revolute:
-                let axis = rot.act(model.jointAxis[j])
-                jointS[ds] = SpatialVector(lin: .zero, ang: axis)
-                    .twistTranslated(destMinusSource: -anchorLocal)
-                vj = qdWork[ds] * jointS[ds]
-            case .fixed:
-                break
-            case .ball:
-                for a in 0..<3 {
-                    var e = F3.zero
-                    e[a] = 1
-                    let axis = rot.act(e)
-                    jointS[ds + a] = SpatialVector(lin: .zero, ang: axis)
-                        .twistTranslated(destMinusSource: -anchorLocal)
-                    vj = vj + qdWork[ds + a] * jointS[ds + a]
-                }
-            case .d6:
-                let de = Int(model.jointQdStart[j + 1])
-                let cs = Int(model.jointQStart[j])
-                let linearEnd = ds + Int(model.jointD6LinearDofCount[j])
-                let pivot = anchorLocal + rot.act(jointTransform(j, q: state.q).position)
-                var chain = rot
-                for d in ds..<de {
-                    let localAxis = model.solveAxis(d)
-                    if d < linearEnd {
-                        let axis = rot.act(localAxis)
-                        jointS[d] = SpatialVector(lin: axis, ang: .zero)
-                        slideVelocity += axis * qdWork[d]
-                    } else {
-                        let axis = chain.act(localAxis)
-                        jointS[d] = SpatialVector(lin: simd_cross(axis, -pivot), ang: axis)
-                        angularBias += simd_cross(vj.ang, axis * qdWork[d])
-                        chain *= Quat(angle: state.q[cs + d - ds], axis: localAxis)
-                    }
-                    vj = vj + qdWork[d] * jointS[d]
-                }
-            case .free:
-                // Public convention: (v_com_world, ω_world), with the
-                // basis rotated by the authored root-anchor rotation.
-                for a in 0..<3 {
-                    var e = F3.zero
-                    e[a] = 1
-                    let axis = rot.act(e)
-                    jointS[ds + a] = SpatialVector(lin: axis, ang: .zero)
-                    jointS[ds + 3 + a] = SpatialVector(lin: .zero, ang: axis)
-                }
-                let vLocal = F3(qdWork[ds], qdWork[ds + 1], qdWork[ds + 2])
-                let wLocal = F3(
-                    qdWork[ds + 3], qdWork[ds + 4],
-                    qdWork[ds + 5])
-                vj = SpatialVector(lin: rot.act(vLocal), ang: rot.act(wLocal))
-            }
-
+            var jointFrame = model.jointXp[j]
+            if parent >= 0 { jointFrame = bodyQ[parent] * jointFrame }
+            let (vj, slideVelocity, angularBias) = model.jointMotion(
+                j, q: state.q, rates: qdWork, frame: jointFrame, origin: origin, subspace: &jointS)
             let vParent = parent >= 0 ? bodyV[parent] : .zero
             let aParent = parent >= 0 ? bodyA[parent] : .zero
             let v = vParent + vj
@@ -972,7 +844,7 @@ public final class SteelCPUSolver {
         if type == .prismatic {
             slide = joint.rotation.act(model.jointAxis[j]) * state.q[Int(model.jointQStart[j])]
         } else if type == .d6 {
-            slide = joint.rotation.act(jointTransform(j, q: state.q).position)
+            slide = joint.rotation.act(model.jointTransform(j, q: state.q).position)
         } else {
             slide = .zero
         }
