@@ -299,9 +299,9 @@ final class SteelModeParityTests: XCTestCase {
             configuration: .propagation, capacity: capacity)
         var state = initial
         for _ in 0..<40 { cpu.step(&state, dt: 1.0 / 240) }
-        // Free boxes and sliders share the CPU integrator; the revolute arm
-        // uses Metal's adaptive kinetic integration, so compare the others.
-        for d in 0..<(36 + 3) {
+        // CPU and Metal integrate every DOF the same way, the revolute arm
+        // included.
+        for d in 0..<dofsPerWorld {
             for w in 0..<2 {
                 XCTAssertEqual(
                     serial.qd[w * dofsPerWorld + d], state.qd[w * dofsPerWorld + d],
