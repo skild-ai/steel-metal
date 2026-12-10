@@ -71,6 +71,14 @@
  *
  * Version 6 (from 5): STEEL_SHAPE_TORUS (4) was removed, as Newton has no
  * torus; shape type 4 is unused and rejected.
+ *
+ * Version 7 (from 6): STEEL_PRESET_NEWTON (1) was removed. STEEL_PRESET_DEFAULT
+ * is now Newton SolverSteel's defaults (semi-implicit Euler), and steel-metal's
+ * kinetic-flow integrator was removed; preset 1 is unused and rejected.
+ * steel_sim_desc gained mass_matrix_relative_load (NaN inherits the preset's
+ * 0, which factors the mass matrix unloaded, as Newton does). The define stayed
+ * at 2 through versions 3 to 6, so 7 is the first value a loader can tell
+ * apart from version 2.
  */
 #ifndef STEEL_H
 #define STEEL_H
@@ -82,8 +90,8 @@
 extern "C" {
 #endif
 
-/* Version 1: unified C ABI for Steel Metal. */
-#define STEEL_ABI_VERSION 2u
+/* See the version history above. */
+#define STEEL_ABI_VERSION 7u
 
 typedef int32_t steel_status;
 enum {
@@ -321,11 +329,11 @@ steel_status steel_model_get_import_report(const steel_model* model, const char*
 typedef int32_t steel_contact_response;
 enum { STEEL_RESPONSE_IMMEDIATE = 0, STEEL_RESPONSE_PROPAGATION = 1, STEEL_RESPONSE_SCENE = 2, STEEL_RESPONSE_AUTO = 3 };
 
-/* Solver option set: steel-metal's defaults, or SteelOptions.newtonSteel
-   (Newton's equations; Documentation/Modes.md). The desc's iterations and
-   velocity_iterations apply on top of either. */
+/* Solver option set: SteelOptions' defaults (Newton SolverSteel's; see
+   Documentation/Modes.md) or an imported scene's solver block. The desc's
+   iterations and velocity_iterations apply on top of either. Value 1 is unused. */
 typedef int32_t steel_options_preset;
-enum { STEEL_PRESET_DEFAULT = 0, STEEL_PRESET_NEWTON = 1, STEEL_PRESET_SCENE = 2 };
+enum { STEEL_PRESET_DEFAULT = 0, STEEL_PRESET_SCENE = 2 };
 
 /* What a step does when a world fails (row capacity overflow or non-finite
    state). Worlds never share state, so under no policy does a failed world
@@ -410,6 +418,9 @@ typedef struct steel_sim_desc {
     /* Serial pipeline manifold budget across all worlds. Zero selects automatic sizing.
        Exceeding the aggregate budget fails the batch. The per-world solver limit is independent. */
     uint32_t collision_pair_budget;
+    /* Relative diagonal load of the factored mass matrix, H + load * diag(H). NaN inherits the
+       preset's 0, which factors H itself, as Newton does. Finite, >= 0. */
+    float mass_matrix_relative_load;
 } steel_sim_desc;
 
 /* Defaults: 1 world, dt 1/240, serial solve mode, auto contact response, default options,
@@ -618,7 +629,7 @@ steel_status steel_sim_write_state(steel_sim* sim,
 
 /* Copy the complete state of world `source` (joint_q, joint_qd and all solver
    history: warm starts, friction anchors, staged contacts, row impulses,
-   closure fracture, integrator step control, mass factor) to the listed
+   closure fracture, mass factor) to the listed
    worlds on the GPU. Under identical inputs they then step bitwise as the
    source does. A target equal to the source is ignored. Inputs and reset
    templates are not copied; a failed source makes its targets failed. */
@@ -713,9 +724,9 @@ enum {
 /* out receives one status byte per world; count must equal worlds. */
 enum {
     STEEL_OBSERVE_CONTACT_FORCE = 1u,
-    /* Publishes STEEL_BUFFER_BODY_PARENT_F. Requires the serial solve mode, the
-       Newton preset's semi-implicit Euler integrator and a model without loop
-       closures; steel_sim_create fails with STEEL_ERROR_UNSUPPORTED otherwise. */
+    /* Publishes STEEL_BUFFER_BODY_PARENT_F. Requires the serial solve mode and a
+       model without loop closures; steel_sim_create fails with
+       STEEL_ERROR_UNSUPPORTED otherwise. */
     STEEL_OBSERVE_BODY_PARENT_F = 2u
 };
 typedef struct steel_contact_force {

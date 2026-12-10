@@ -3035,7 +3035,7 @@ struct Prepare {
         for (uint a = worker; a < NA; a += PWG) {
             prepare_articulation(a);
         }
-        if ((VLIM_FREE || NEWTON_INTEGRATION) && params.free_speed_limits) {
+        if (params.free_speed_limits) {
             gate_free_body_limits(worker);
         }
 
@@ -3288,7 +3288,7 @@ struct Prepare {
     uint articulation_owner(uint a) const { return family_owner(links.link_body(links.articulation(a).x)); }
 
     uint speed_dofs() const { return VLIM_ON ? uint(ND) : 0u; }
-    bool free_speeds() const { return (VLIM_FREE || NEWTON_INTEGRATION) && params.free_speed_limits; }
+    bool free_speeds() const { return params.free_speed_limits; }
     uint stream_length(uint stream) const {
         if (stream == stream_joints) return 4u * ND + NLOOP + NMIMIC + NPIN;
         if (stream == stream_contacts) return min(load(counters + 1u), uint(MAXC));

@@ -38,6 +38,9 @@ final class SteelSlidingTreeTests: XCTestCase {
                     }
                     let model = SteelModel(articulations: parts, worlds: 1, gravity: reference.gravity)
                     var options = SteelOptions()
+                    // steel-metal's patch wrench, friction law (not Newton's defaults)
+                    options.patchWrenchContacts = true
+                    options.frictionModel = .steelMetal
                     options.angularDamping = 0
                     // This audit exercises the hard-contact tree solve explicitly.
                     options.contactRegularization = 0

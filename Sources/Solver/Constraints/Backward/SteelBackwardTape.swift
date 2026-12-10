@@ -46,7 +46,7 @@ public final class SteelBackwardTape {
     private let resident: SteelResidentSolver
     private let solver: SteelMetalSolver
     private let captureFactors, captureDrives, captureProbes, accumulateLoad, backward: MTLComputePipelineState
-    private let factorBlocks, coordinates, wrappedDrives, sites, factors, gains, jacobian, samples: MTLBuffer
+    private let factorBlocks, coordinates, sites, factors, gains, jacobian, samples: MTLBuffer
     private struct FreeMotion {
         let prepare, factorize, differentiate, rotation, backward: MTLComputePipelineState
         let factorLanes: Int
@@ -185,10 +185,6 @@ public final class SteelBackwardTape {
         }
         factorBlocks = try upload(blocks)
         coordinates = try upload(coords)
-        wrappedDrives = try upload(m.dofJoint.map { joint -> Int32 in
-            solver.options.integrator != .semiImplicitEuler
-                && m.jointType[Int(joint)] == SteelJointType.revolute.rawValue ? 1 : 0
-        })
         sites = try upload(siteData)
         factors = try buffer(w * n * n * 4)
         gains = try buffer(m.dofCount * 8)
@@ -249,16 +245,7 @@ public final class SteelBackwardTape {
             }
             return SIMD4(m.jointAncestor[j], m.jointChild[j], kind, m.jointQdStart[j])
         }
-        let constantScalarMass = (0..<m.articulationCount).allSatisfy { a in
-            let begin = Int(m.articulationJointStart[a]), end = Int(m.articulationJointStart[a + 1])
-            return (begin..<end).allSatisfy { j in
-                let k = m.jointType[j]
-                return k == SteelJointType.fixed.rawValue || k == SteelJointType.prismatic.rawValue
-                    || (m.articulationDofCount[a] == 1 && k == SteelJointType.revolute.rawValue)
-            }
-        }
-        guard solver.options.integrator == .semiImplicitEuler || constantScalarMass,
-            tree.allSatisfy({ ($0.z != 3 || $0.x < 0) }),
+        guard tree.allSatisfy({ ($0.z != 3 || $0.x < 0) }),
             !solver.hasPrescribedMotion, m.authoredLinearDamping == 0, m.authoredAngularDamping == 0,
             m.jointFriction.allSatisfy({ $0 <= 0 }), m.jointFrictionLoadCoefficient.allSatisfy({ $0 == 0 }),
             m.passiveStiffness.allSatisfy({ $0 == 0 }), m.passiveDamping.allSatisfy({ $0 == 0 }),
@@ -583,7 +570,7 @@ public final class SteelBackwardTape {
         bind(enc, captureFactors, [solver.bL, factorBlocks, factors], factors.length / 4)
         bind(
             enc, captureDrives,
-            [m["dofParams"]!, solver.bControls, solver.bQ, solver.bQd, coordinates, gains, wrappedDrives], dofCount
+            [m["dofParams"]!, solver.bControls, solver.bQ, solver.bQd, coordinates, gains], dofCount
         )
         if geometry == nil, let free = freeMotion { captureInverseDynamics(enc, free) }
         if siteCount > 0 {

@@ -20,7 +20,7 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
             joints: [SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(0, 0, 1))])
         var model = SteelModel(articulations: [slider], worlds: 1, gravity: .zero)
         model.groundEnabled = false
-        let resident = try SteelResidentSolver(model: model, initialState: SteelState(model: model), options: .newtonSteel)
+        let resident = try SteelResidentSolver(model: model, initialState: SteelState(model: model), options: SteelOptions())
         let tape = try SteelBackwardTape(resident: resident)
         let history = SteelContactAnchorHistory()
         let device = resident.device
@@ -335,7 +335,7 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
         }
         let compiled = try SteelSceneCompiler.compile(from: scene)
         let producer = try RigidContactGPUProducer(scene: scene)
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.contactWarmStart = true
         let resident = try SteelResidentSolver(
             model: compiled.model, initialState: compiled.initialState,
@@ -479,6 +479,9 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
         let resident = try SteelResidentSolver(
             model: compiled.model, initialState: compiled.initialState,
             producer: producer, bodyTargets: compiled.bodyMap.sceneBodyOfSteelBody, worldOrigins: [.zero])
+        // The reference detects contacts every substep. Newton re-derives reused witnesses from
+        // body-local points, which differ from fresh detection by rounding, so match its cadence.
+        resident.contactCadence = .everySubstep
         enum Abort: Error { case test }
         XCTAssertThrowsError(
             try resident.run(
@@ -525,9 +528,13 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
                     .init(shape: 0, world: -1),
                     .init(shape: 1, world: 0), .init(shape: 1, world: 1), .init(shape: 1, world: 2),
                 ], worldOrigins: origins)
-            return try SteelResidentSolver(
+            let solver = try SteelResidentSolver(
                 model: compiled.model, initialState: compiled.initialState,
                 producer: producer, bodyTargets: [1, 2, 3], worldOrigins: origins)
+            // A reset run collides every substep; the others must too to agree bitwise, since
+            // Newton's reused witnesses differ from fresh detection by rounding.
+            solver.contactCadence = .everySubstep
+            return solver
         }
         let reset = try make(), uninterrupted = try make(), fresh = try make()
         try reset.run(steps: 10, dt: 1 / 240)
@@ -593,7 +600,7 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
         func run(_ cadence: SteelContactCadence) throws -> SteelState {
             let producer = FixedPair(base: try RigidContactGPUProducer(scene: scene, device: device), batch: batch)
             let solver = try SteelResidentSolver(model: compiled.model, initialState: initial, producer: producer,
-                bodyTargets: compiled.bodyMap.sceneBodyOfSteelBody, worldOrigins: [.zero], options: .newtonSteel)
+                bodyTargets: compiled.bodyMap.sceneBodyOfSteelBody, worldOrigins: [.zero], options: SteelOptions())
             solver.contactCadence = cadence
             try solver.run(steps: 4, dt: 1 / 120)
             var result = initial
@@ -616,7 +623,7 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
         for i in scene.colliders.indices { scene.colliders[i].contactGap = 0.005 }
         let compiled = try SteelSceneCompiler.compile(from: scene, worlds: 1)
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.contactGapGate = 0
         func run(_ cadence: SteelContactCadence) throws -> SteelState {
             let solver = try SteelResidentSolver(

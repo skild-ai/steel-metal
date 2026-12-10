@@ -31,7 +31,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         let field = try MeshSDF(mesh: mesh, resolution: 24)
         let shape = SceneDescription.Shape(body: 0, pose: .translation(-0.15, -0.1, -0.03), geometry: .meshSDF(field))
         var description = droppedBox([shape], height: 0.019)
-        description.solver.options = .newtonSteel
+        description.solver.options = SteelOptions()
         description.solver.options.observables = [.contactForce]
         description.solver.options.contactReductionPolicy = .allWitnesses
         let input = try SceneCompiler.coloredInput(description)
@@ -50,6 +50,40 @@ final class SceneDescriptionCompileTests: XCTestCase {
         XCTAssertEqual(solver.bodyPoses(world: 1)[2], 0.019, accuracy: 1e-6)
     }
 
+    /// A scene's mesh SDF build splits contact runs by shape only for contacts that touch a mesh
+    /// SDF: a compound primitive body bids, colors and solves bit for bit as it does without an
+    /// unrelated, collision-filtered mesh SDF in the scene.
+    func testUnrelatedMeshSDFLeavesCompoundPrimitiveContactsUnchanged() throws {
+        func run(withMesh: Bool) throws -> (stages: Bool, poses: [Float]) {
+            let feet: [SceneDescription.Shape] = [-0.08, 0, 0.08].map { x in
+                .init(body: 0, pose: .translation(x, 0, -0.08), geometry: .box(halfExtents: SIMD3(0.03, 0.06, 0.03)))
+            }
+            var d = droppedBox(feet, height: 0.2)
+            let tilt = simd_quatd(angle: 0.15, axis: simd_normalize(SIMD3<Double>(1, 0.4, 0)))
+            d.joints[0] = .free("root", child: 0, pose: ScenePose(position: SIMD3(0, 0, 0.2), rotation: tilt))
+            d.joints[0].velocity = [0.3, 0, 0, 0, 0, 2]
+            d.solver.options = SteelOptions()
+            if withMesh {
+                let vertices = [F3(-0.04, -0.04, -0.02), F3(0.04, -0.04, -0.02), F3(0, 0.04, -0.02), F3(0, 0, 0.02)]
+                let mesh = SurfaceMesh(vertices: vertices, normals: [],
+                                       triangles: [(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)])
+                var far = SceneDescription.Shape(body: nil, pose: .translation(3, 3, 0.02),
+                                                 geometry: .meshSDF(try MeshSDF(mesh: mesh, resolution: 16)))
+                far.collisionGroup = 0
+                d.shapes.append(far)
+            }
+            let packed = try ColoredScenePacker.pack(try SceneCompiler.coloredInput(d))
+            let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+            let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+            try solver.advance(frames: 40, substeps: 4, dt: 1.0 / 60)
+            return (solver.stages.contains(.meshSDFContacts), solver.bodyPoses(world: 0))
+        }
+        let plain = try run(withMesh: false), meshed = try run(withMesh: true)
+        XCTAssertFalse(plain.stages)
+        XCTAssertTrue(meshed.stages)
+        XCTAssertEqual(meshed.poses, plain.poses)
+    }
+
     func testPredictiveMeshPlaneContactPreservesTangentialTravel() throws {
         let vertices = [F3(-0.04, -0.04, -0.02), F3(0.04, -0.04, -0.02),
                         F3(0, 0.04, -0.02), F3(0, 0, 0.02)]
@@ -60,7 +94,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         var description = droppedBox([shape], height: 0.032)
         description.gravity = .zero
         description.joints[0].velocity = [0.2, 0, -2, 0, 0, 0]
-        description.solver.options = .newtonSteel
+        description.solver.options = SteelOptions()
         // The face starts 12 mm clear and would descend 20 mm this step.
         // Request the normal constraint over that travel. Surface friction
         // starts in the authored contact band, after the initial free flight.
@@ -139,7 +173,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
             .init(body: nil, geometry: .meshSDF(field), material: .init(friction: 0)),
             .init(body: 0, geometry: .meshSDF(field), material: .init(friction: 0))
         ]
-        scene.solver.options = .newtonSteel
+        scene.solver.options = SteelOptions()
         scene.solver.options.iterations = 8
         return scene
     }
@@ -252,7 +286,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
                 scene.joints.append(slide)
                 scene.shapes.append(.init(body: body, geometry: .box(halfExtents: padHalf)))
             }
-            scene.solver.options = .newtonSteel
+            scene.solver.options = SteelOptions()
             scene.solver.options.iterations = 8
             scene.solver.options.frictionAnchorBeta = 0
             scene.solver.options.contactWarmStart = true
@@ -286,8 +320,13 @@ final class SceneDescriptionCompileTests: XCTestCase {
 
     /// A 0.8 kg driven platen presses a 35 g block into the ground. The 23:1
     /// coupling needs many iterations to hold the floor even with analytic
-    /// boxes. The mesh pair must hold it as those boxes do, at eight iterations
-    /// and when the solve has converged to a tenth of a millimetre.
+    /// boxes. At eight iterations the solve has not converged, and the colour
+    /// order decides whether the leftover error sinks the block into the floor
+    /// or the platen into the block, so the mesh pair is held to the boxes'
+    /// worst violation of either kind. 128 iterations is still short of
+    /// convergence (the floor there moves by tens of micrometres with contact
+    /// layout), so at 256 iterations it must hold the floor as the boxes do,
+    /// to a tenth of a millimetre, and keep the platen overlap under 1.5 mm.
     func testInclinedLinkPressesMeshAgainstPlane() throws {
         let blockSize = F3(0.04, 0.025, 0.018), platenSize = F3(0.04, 0.04, 0.012)
         let block = try boxField(blockSize), platen = try boxField(platenSize)
@@ -306,7 +345,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
                         .init(body: 0, geometry: mesh ? .meshSDF(block) : .box(halfExtents: SIMD3<Double>(blockSize) / 2)),
                         .init(body: 1, pose: .init(rotation: tilt),
                               geometry: mesh ? .meshSDF(platen) : .box(halfExtents: SIMD3<Double>(platenSize) / 2))]
-            d.solver.options = .newtonSteel
+            d.solver.options = SteelOptions()
             d.solver.options.iterations = iterations
             d.solver.options.nesterovMomentum = true
             d.solver.options.contactWarmStart = true
@@ -327,12 +366,14 @@ final class SceneDescriptionCompileTests: XCTestCase {
             }
             return (minFloor, maxOverlap)
         }
-        for iterations in [8, 128] {
-            let mesh = try press(mesh: true, iterations: iterations), boxes = try press(mesh: false, iterations: iterations)
-            XCTAssertGreaterThanOrEqual(mesh.floor, 1.25 * boxes.floor - 0.000005, "\(iterations) iterations")
-            XCTAssertLessThan(mesh.overlap, 0.0015, "\(iterations) iterations")
-            if iterations == 128 { XCTAssertGreaterThanOrEqual(mesh.floor, -0.0001) }
-        }
+        func worst(_ r: (floor: Float, overlap: Float)) -> Float { max(-r.floor, r.overlap) }
+        let mesh8 = try press(mesh: true, iterations: 8), boxes8 = try press(mesh: false, iterations: 8)
+        XCTAssertLessThanOrEqual(worst(mesh8), 1.25 * worst(boxes8) + 0.000005,
+                                 "8 iterations: mesh \(mesh8), boxes \(boxes8)")
+        let mesh = try press(mesh: true, iterations: 256), boxes = try press(mesh: false, iterations: 256)
+        XCTAssertGreaterThanOrEqual(mesh.floor, 1.25 * boxes.floor - 0.000005, "256 iterations")
+        XCTAssertLessThan(mesh.overlap, 0.0015, "256 iterations")
+        XCTAssertGreaterThanOrEqual(mesh.floor, -0.0001, "256 iterations")
     }
 
     private func squareSleeve() throws -> MeshSDF {
@@ -364,7 +405,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
             description.gravity = .zero
             description.joints[0] = .free("root", child: 0, pose: .translation(x, 0, 0))
             description.shapes = [.init(body: nil, geometry: .meshSDF(socket)), .init(body: 0, geometry: .sphere(radius: 0.008))]
-            description.solver.options = .newtonSteel
+            description.solver.options = SteelOptions()
             description.solver.options.observables = [.contactForce]
             let input = try SceneCompiler.coloredInput(description)
             let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
@@ -392,14 +433,16 @@ final class SceneDescriptionCompileTests: XCTestCase {
         scene.joints = [.free("shaft", child: 0, pose: .translation(0, 0, 0.046))]
         scene.joints[0].velocity = [0, 0, -0.3, 0, 0, 0]
         scene.shapes = [.init(body: nil, geometry: .meshSDF(sleeve)), .init(body: 0, geometry: .meshSDF(shaft))]
-        scene.solver.options = .newtonSteel
+        scene.solver.options = SteelOptions()
         scene.solver.options.observables = [.contactForce]
         scene.solver.options.iterations = 8
         let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
         let solver = try ColoredSolver(scene: packed, device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
         try solver.advance(frames: 1, substeps: 1, dt: 0.01)
         checkSpeculative("ClearShaft height", solver.bodyFrame(0).position.z, original: 0.042995...0.043005, relaxed: 0.042995...0.0465)
-        checkSpeculative("ClearShaft lateral", simd_length(SIMD2(solver.bodyFrame(0).position.x, solver.bodyFrame(0).position.y)), original: 0...0.000005, relaxed: 0...0.00015)
+        // Tied corners keep every rim corner, so the speculative rim force is
+        // near symmetric: 0.035 mm of drift where Newton's edge contacts give 0.15 mm.
+        checkSpeculative("ClearShaft lateral", simd_length(SIMD2(solver.bodyFrame(0).position.x, solver.bodyFrame(0).position.y)), original: 0...0.000005, relaxed: 0...0.00005)
         checkSpeculative("ClearShaft rim force", solver.contactForces().map { simd_length($0.wrench.force) }.max() ?? 0, original: 0...0.001, relaxed: 0...0.5)
 
         // Starting at rest under load gives the same unconstrained displacement.
@@ -438,7 +481,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
                                   rotation: simd_quatd(angle: 0.004, axis: SIMD3(1, 0, 0)))
             scene.joints = [.free("root", child: 0, pose: start)]
             scene.shapes = [.ground(friction: 0.75), .init(body: 0, geometry: geometry)]
-            scene.solver.options = .newtonSteel
+            scene.solver.options = SteelOptions()
             scene.solver.options.iterations = iterations
             scene.solver.options.nesterovMomentum = true
             scene.solver.options.contactWarmStart = true
@@ -499,7 +542,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         } else {
             scene.shapes = [.init(body: nil, geometry: .meshSDF(sleeve)), .init(body: 0, geometry: .meshSDF(pin))]
         }
-        scene.solver.options = .newtonSteel
+        scene.solver.options = SteelOptions()
         scene.solver.options.frictionAnchorBeta = 0
         scene.solver.options.contactWarmStart = true
         scene.solver.options.iterations = 4
@@ -563,7 +606,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         description.joints[0].velocity = [0.015, -0.01, -0.15, 0.2, 0.1, 1.5]
         description.shapes = [.init(body: nil, geometry: .meshSDF(sleeve), material: material),
                               .init(body: 0, geometry: .meshSDF(pin), material: material)]
-        description.solver.options = .newtonSteel
+        description.solver.options = SteelOptions()
         description.solver.options.frictionAnchorBeta = 0
         description.solver.options.frictionModel = .steelMetal
         description.solver.options.contactWarmStart = true
@@ -589,7 +632,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         var d = SceneDescription(name: "two different local models")
         d.worldCount = 2
         d.gravity = .zero
-        d.solver.options = .newtonSteel
+        d.solver.options = SteelOptions()
         d.solver.options.observables = [.contactForce]
         func body(_ name: String, world: Int) -> SceneDescription.Body {
             var body = SceneDescription.Body.box(name: name, mass: 1, halfExtents: SIMD3(repeating: 0.05))
@@ -682,7 +725,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         d.timing.frameDuration = 1 / 128
         d.timing.substeps = 1
         d.worldGravities = [SIMD3(2, 0, 0), SIMD3(0, -3, 0)]
-        d.solver.options = .newtonSteel
+        d.solver.options = SteelOptions()
         let compiled = try SceneCompiler.compile(d)
         let cpu = SteelCPUSolver(model: compiled.model, options: compiled.options, capacity: compiled.capacity)
         var state = compiled.initialState
@@ -725,7 +768,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         var d = SceneDescription(name: "stationary collision with copied body state")
         d.timing.frameDuration = 1.0 / 240
         d.timing.substeps = 1
-        d.solver.options = .newtonSteel
+        d.solver.options = SteelOptions()
         d.solver.options.observables = [.contactForce]
         d.bodies = [.box(name: "sphere", mass: 1, halfExtents: SIMD3(repeating: 0.1)),
                     .box(name: "platform", mass: 5, halfExtents: SIMD3(1, 1, 0.1))]
@@ -942,9 +985,33 @@ final class SceneDescriptionCompileTests: XCTestCase {
         }
     }
 
+    /// Newton integrates passive springs on scalar coordinates only, so an authored ball stiffness
+    /// is reported rather than silently dropped, by the serial and the colored compiler alike;
+    /// ball damping still compiles in both.
+    func testBallPassiveStiffnessIsRejectedAndBallDampingCompiles() throws {
+        var d = droppedBox([])
+        d.bodies.append(.box(name: "link", mass: 1, halfExtents: SIMD3(repeating: 0.1)))
+        d.joints.append(.init(name: "ball", kind: .ball, parent: 0, child: 1))
+        for i in d.joints[1].dofs.indices { d.joints[1].dofs[i].passiveDamping = 0.7 }
+        XCTAssertNoThrow(try SceneCompiler.compile(d))
+        let damped = try SceneCompiler.coloredInput(d)
+        XCTAssertTrue(damped.joints.flatMap(\.dofs).contains { $0.passiveDamping == 0.7 })
+        d.joints[1].dofs[2].passiveStiffness = 12
+        let compilers: [(String, () throws -> Void)] = [
+            ("serial", { _ = try SceneCompiler.compile(d) }), ("colored", { _ = try SceneCompiler.coloredInput(d) }),
+        ]
+        for (name, compile) in compilers {
+            XCTAssertThrowsError(try compile(), name) { error in
+                guard case .unsupported(let issue) = error as? SceneCompileError else { return XCTFail("\(name): \(error)") }
+                XCTAssertEqual(issue.feature, .passiveSpring, name)
+                XCTAssertEqual(issue.location, "joints[1] (ball).passiveStiffness", name)
+            }
+        }
+    }
+
     func testPrescribedLoopParentKeepsItsOwnArticulation() throws {
         var d = SceneDescription(name: "prescribed loop parent")
-        d.solver.options = .newtonSteel
+        d.solver.options = SteelOptions()
         d.bodies = ["driver", "slider"].map { .box(name: $0, mass: 1, halfExtents: SIMD3(repeating: 0.1)) }
         d.bodies[0].kinematic = true
         d.joints = [

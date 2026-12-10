@@ -13,7 +13,7 @@ G = 9.81
 
 
 def _sim(model, worlds=1, observables="body_parent_f"):
-    return sm.Sim(model, worlds, preset="newton", nesterov=False, dt=1 / 240, iterations=32, observables=observables)
+    return sm.Sim(model, worlds, nesterov=False, dt=1 / 240, iterations=32, observables=observables)
 
 
 def test_hanging_chain_carries_the_weight_below_each_joint():
@@ -91,11 +91,13 @@ def test_state_operations_keep_each_reading_with_its_world():
         assert np.any(view[1] != 0)
 
 
-def test_body_parent_f_needs_a_request_and_the_serial_newton_solver():
+def test_body_parent_f_needs_a_request_and_the_serial_solver():
     chain = sm.pendulum_chain(2)
     with _sim(chain, observables=()) as sim, pytest.raises(sm.InvalidArgumentError):
         sim.body_parent_f
-    with pytest.raises(sm.UnsupportedModelError, match="semi-implicit Euler"):
-        sm.Sim(chain, 1, observables="body_parent_f")
+    # The default preset is Newton's integration, so it publishes the forces.
+    with sm.Sim(chain, 1, observables="body_parent_f") as sim:
+        sim.step(1)
+        assert np.isfinite(sim.body_parent_f.numpy()).all()
     with pytest.raises(sm.UnsupportedModelError, match="colored"):
-        sm.Sim(chain, 1, solve_mode="colored", preset="newton", observables="body_parent_f")
+        sm.Sim(chain, 1, solve_mode="colored", observables="body_parent_f")

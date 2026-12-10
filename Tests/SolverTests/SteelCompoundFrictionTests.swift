@@ -20,7 +20,7 @@ final class SteelCompoundFrictionTests: XCTestCase {
         model.groundEnabled = true
         var state = SteelState(model: model)
         state.q[2] = 0.04
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.iterations = 12
         options.contactWarmStart = true
         options.frictionAnchorBeta = 0.2
@@ -80,7 +80,7 @@ final class SteelCompoundFrictionTests: XCTestCase {
         model.groundEnabled = false
         var state = SteelState(model: model)
         state.q[9] = 0.159
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.iterations = 8
         options.contactWarmStart = true
         options.frictionAnchorBeta = 0.2

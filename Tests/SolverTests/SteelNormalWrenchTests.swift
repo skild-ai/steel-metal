@@ -174,6 +174,9 @@ final class SteelNormalWrenchTests: XCTestCase {
             model.bodyCom[0] = F3(0.03, -0.02, 0.01)
             model.bodyInertia[0] = F3(0.0004, 0.1, 0.02)
             var options = SteelOptions()
+            // steel-metal's patch wrench, friction law (not Newton's defaults)
+            options.patchWrenchContacts = true
+            options.frictionModel = .steelMetal
             options.iterations = 1
             options.velocityIterations = 0
             options.angularDamping = 0

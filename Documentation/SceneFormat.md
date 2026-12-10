@@ -34,10 +34,11 @@ The initial writer supports a single serial world with boxes, planes, spheres, c
 
 The writer stores the clock, iterations, joint drive/limit settings, `baumgarte`, `contact_speculative_scale`,
 `velocity_limit_activation_fraction` and `contact_warmstart` in the standard Newton fields.
-The optional top-level `steel_metal_solver` object records `integrator`, `frictionModel`, `impactModel`
+The optional top-level `steel_metal_solver` object records `frictionModel`, `impactModel`
 and `massMatrixRelativeLoad`. Additional entries preserve authored options that differ from the settings obtained
 by reading the standard fields. Keys match the Swift option names. A null clears an optional value and
-`"Infinity"` denotes an unbounded gap. Direct Metal folder imports restore these settings. Folders without the
+`"Infinity"` denotes an unbounded gap. Direct Metal folder imports restore these settings and reject unknown keys. An `integrator` entry from
+earlier folders is accepted only as `"semiImplicitEuler"`, the one integrator left. Folders without the
 extension keep their existing Newton defaults.
 
 Texture references, UVs and baked playback belong to

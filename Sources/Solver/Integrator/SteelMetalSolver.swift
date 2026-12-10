@@ -238,11 +238,9 @@ public final class SteelMetalSolver {
     /// steel_gs_solve's indices of the packed rows (meta, entries, floats, flags, ints, impulses).
     static let packedRowIndices = [2, 17, 27, 28, 29, 30]
     let copyDofs: MTLComputePipelineState
-    var linkedFlow: SteelLinkedFlow?
     var pinchBlocks: SteelPinchBlocks?
     let integrate: MTLComputePipelineState
     let warmSeed: MTLComputePipelineState
-    let warmApplyGeneralized: MTLComputePipelineState
     let warmClearActiveHistory: MTLComputePipelineState
     let warmStoreK: MTLComputePipelineState
     let fractureK: MTLComputePipelineState?
@@ -333,7 +331,6 @@ public final class SteelMetalSolver {
         var frictionAnchorBeta: Float = 0
         var frictionCombine: UInt32 = 0
         var restitutionCombine: UInt32 = 0
-        var newtonIntegrator: UInt32 = 0
         var groundTorsional: Float = 0
         var groundAdhesion: Float = 0
         var groundRolling: Float = 0
@@ -371,8 +368,6 @@ public final class SteelMetalSolver {
     var readsBodyWrenches = false
     var bBodyQ, bBodyComWorld, bArtOrigin: MTLBuffer
     var bJointS, bBodyIs, bQdWork, bVHat, bVOut, bVSnap, bL: MTLBuffer
-    let bCentroidalBias: MTLBuffer
-    let hasCentroidalTranslation: Bool
     var bBodySpeed: MTLBuffer
     /// Initial world angular velocity and physical angular bias, only for
     /// models whose closure rotors couple distinct articulation metrics.
@@ -489,9 +484,9 @@ public final class SteelMetalSolver {
         if capacity.constraintFamilies?.propagation != nil && articulatedContactResponse != .propagation {
             throw SteelConfigurationError.unsupported("propagation_constraint_max requires propagation")
         }
-        let model = model.integrated(by: options.integrator)
+        let model = model.integrated()
         try model.validateContactPatchLeaves()
-        if let reason = model.mimicUnsupportedReason() {
+        if let reason = model.mimicUnsupportedReason() ?? model.passiveMaterialUnsupportedReason() {
             throw SteelConfigurationError.unsupported(reason)
         }
         let torsion = model.hasContactTorsion
@@ -562,9 +557,8 @@ public final class SteelMetalSolver {
         // Newton point friction cannot use the direct wrench-tree accelerator.
         let useContactTrees = steelSupportsContactTreeLayout(model) && options.frictionModel == .steelMetal
             && !options.nesterovMomentum
-        let linkedEligibility = SteelLinkedFlow.eligibility(model)
         factorRows =
-            articulatedContactResponse != .propagation && !linkedEligibility.contains(true) && !useContactTrees && !hasKinematicBodies
+            articulatedContactResponse != .propagation && !useContactTrees && !hasKinematicBodies
             && ProcessInfo.processInfo.environment["STEEL_ROWS"] != "dense"
         // Independent narrow worlds can fill SIMD lanes with useful work.
         // Bound private velocity storage; wider articulations keep one SIMD
@@ -642,7 +636,6 @@ public final class SteelMetalSolver {
             ? Self.alignedFloatBytes(capacity.maxRowsPerWorld) : 0
         let rowStride = 2 * rowBlockDofs
         self.model = model
-        hasCentroidalTranslation = model.centroidalTranslationFlows.contains(true)
         hasJointPositionLimits = model.hasScalarPositionLimits
         self.contactStorage = contactStorage
         self.options = options
@@ -690,10 +683,7 @@ public final class SteelMetalSolver {
         let hasClosureRotors = model.closureArmature.contains { $0 > 0 } || model.closureDamping.contains { $0 > 0 }
         let dynamicsBlockDofs = rowBlockDofs
         let dynamicsWorldDofs = serialWorldDofs
-        let dynamicsCentroidal = hasCentroidalTranslation
-        let hasBodyDamping = options.integrator == .semiImplicitEuler || model.bodyMotionParameters.contains { $0.x >= 0 || $0.y > 0 }
         usesBodyCorrectionLimits = model.bodyMotionParameters.contains { $0.z > 0 }
-        let hasBodyDepenetration = options.integrator == .semiImplicitEuler || usesBodyCorrectionLimits
         let hasJointFrictionLoad = model.jointFrictionLoadCoefficient.contains { $0 > 0 }
         // Eligible 24-64 DOF articulations with a homogeneous tree topology use a
         // sparse SIMD-group-per-articulation factor in shared memory at any batch
@@ -709,7 +699,6 @@ public final class SteelMetalSolver {
         if (minGroupDofs...64).contains(widest) && !hasJointFrictionLoad {
             var candidates: [UInt32] = []
             for a in 0..<model.articulationCount where !prescribed[a]
-                && (!linkedEligibility[a] || model.articulationRootIsFree[a] == 0)
                 && Int(model.articulationDofCount[a]) >= minGroupDofs {
                 candidates.append(UInt32(a))
             }
@@ -724,7 +713,6 @@ public final class SteelMetalSolver {
         } else if widest > 64 && !hasJointFrictionLoad {
             let parents = model.dofParentLocal
             for a in 0..<model.articulationCount where !prescribed[a]
-                && (!linkedEligibility[a] || model.articulationRootIsFree[a] == 0)
                 && Int(model.articulationDofCount[a]) > 64 {
                 let first = Int(model.articulationDofStart[a]), count = Int(model.articulationDofCount[a])
                 var depth = [Int](repeating: 0, count: count)
@@ -742,8 +730,7 @@ public final class SteelMetalSolver {
         dynamicsSingleThreadgroup = assemblesMassInThreadgroup && model.articulationCount <= Self.denseMassBatchLimit
         let hasGeneralJoints = model.jointType.contains(SteelJointType.d6.rawValue)
         // Live drive gains and effort bounds can activate a velocity-limited drive.
-        let liveScalarDOFs = options.integrator == .semiImplicitEuler
-            && model.jointType.contains { SteelJointType(rawValue: $0)?.hasScalarCoordinates == true }
+        let liveScalarDOFs = model.jointType.contains { SteelJointType(rawValue: $0)?.hasScalarCoordinates == true }
         usesPassiveMaterial = model.passiveStiffness.contains { $0 > 0 } || model.passiveDamping.contains { $0 > 0 }
         prescalesJointVelocities = model.velocityLimit.contains { $0 > 0 && $0.isFinite }
         clampsDrivenVelocities = model.hasLimitedDrive
@@ -764,15 +751,12 @@ public final class SteelMetalSolver {
             smallGroupMass: (assemblesMassInThreadgroup && sparseMassPlan == nil) || needsProbeDenseFactor,
             sparseGroupMass: sparseMassPlan,
             hasGeneralJoints: hasGeneralJoints, hasJointFrictionLoad: hasJointFrictionLoad,
-            hasBodyDamping: hasBodyDamping, hasBodyDepenetration: hasBodyDepenetration,
             hasKinematicBodies: supportsPrescription, constraintFamilies: capacity.constraintFamilies,
             hasBreakableClosures: hasBreakableClosures,
             hasScaledGravity: model.bodyGravityScale.contains { $0 != 1 },
             hasClosureRotors: hasClosureRotors, hasMimics: !model.mimicConstraints.isEmpty,
             hasNesterov: options.nesterovMomentum, lateFriction: options.contactFrictionPositionIterations >= 0,
             hasKinematicRotation: !model.kinematicRotations.isEmpty || contactProbeLibrary, contactProbeLibrary: contactProbeLibrary,
-            hasFreeRotationFlow: model.freeRotationFlows.contains(true),
-            hasCentroidalTranslation: dynamicsCentroidal, hasLinkedFlow: linkedEligibility.contains(true),
             hasContactTree: useContactTrees,
             hasPassiveMaterial: hasCompiledPassiveMaterial,
             hasPropagation: articulatedContactResponse == .propagation, hasAdhesion: adhesive, hasArticulatedTorsion: torsion,
@@ -847,7 +831,6 @@ public final class SteelMetalSolver {
         copyDofs = try pipeline("steel_copy_dofs")
         integrate = try pipeline("steel_integrate")
         warmSeed = try pipeline("steel_warm_seed")
-        warmApplyGeneralized = try pipeline("steel_warm_apply_generalized")
         warmClearActiveHistory = try pipeline(
             "steel_warm_clear_active_history")
         warmStoreK = try pipeline("steel_warm_store")
@@ -890,13 +873,9 @@ public final class SteelMetalSolver {
         bModel["worldGravity"] = gravityState.usesAuthored
             ? makeBuf(gravityByArticulation.map { SIMD4($0, 0) })
             : makeZeros(count: model.articulationCount, stride: MemoryLayout<SIMD4<Float>>.stride)
-        let freeFlow = model.freeRotationFlows
-        let centroidalFlow = model.centroidalTranslationFlows
         let groupedSet = Set(groupedArticulations)
         let rootFlags = model.articulationRootIsFree.enumerated().map {
-            $0.element | (freeFlow[$0.offset] ? 2 : 0) | (centroidalFlow[$0.offset] ? 4 : 0)
-                | (linkedEligibility[$0.offset] ? 8 : 0) | (prescribed[$0.offset] ? 16 : 0)
-                | (groupedSet.contains(UInt32($0.offset)) ? 32 : 0)
+            $0.element | (prescribed[$0.offset] ? 16 : 0) | (groupedSet.contains(UInt32($0.offset)) ? 32 : 0)
         }
         bModel["artRootIsFree"] = makeBuf(rootFlags)
         if !groupedArticulations.isEmpty { bModel["groupedMassFactorArticulations"] = makeBuf(groupedArticulations) }
@@ -924,12 +903,12 @@ public final class SteelMetalSolver {
         bModel["jointAxis"] = makeBuf(packedJointAxes)
         bModel["bodyMass"] = makeBuf(model.bodyMass)
         bModel["bodyResponds"] = makeBuf(bodyHasResponseDof.map { $0 ? UInt32(1) : 0 })
-        if hasBodyDepenetration { bModel["bodyMotionParams"] = makeBuf(model.bodyMotionParameters) }
+        bModel["bodyMotionParams"] = makeBuf(model.bodyMotionParameters)
         // Use the existing float4's spare component: no additional binding,
         // allocation or dispatch for per-body gravity.
         bModel["bodyInertia"] = makeBuf(zip(model.bodyInertia, model.bodyGravityScale).map { SIMD4($0.0, $0.1) })
         var packedBodyCom = zip(model.bodyCom, model.bodyMotionParameters).map { SIMD4($0.0, $0.1.w) }
-        if hasBodyDamping { packedBodyCom += model.bodyMotionParameters }
+        packedBodyCom += model.bodyMotionParameters
         bModel["bodyCom"] = makeBuf(packedBodyCom)
         bModel["bodyFriction"] = makeBuf(model.bodyFriction)
         let radii = model.bodyShape.map(\.patchRadius)
@@ -1198,9 +1177,6 @@ public final class SteelMetalSolver {
         bBodyComWorld = makeZeros(count: model.bodyCount, stride: 16)
         bArtOrigin = makeZeros(count: model.articulationCount, stride: 16)
         bJointS = makeZeros(count: model.dofCount * 6, stride: 4)
-        bCentroidalBias = makeZeros(
-            count: hasCentroidalTranslation
-                ? model.articulationCount + (largeDynamics ? model.jointCount * 3 : 0) : 1, stride: 16)
         bBodyIs = makeZeros(count: model.bodyCount * 16, stride: 4)
         bBodySpeed = makeZeros(count: model.bodyCount * (options.speculativeContactGapMax == nil ? 1 : 7), stride: 4)
         if options.speculativeContactGapMax != nil {
@@ -1370,7 +1346,6 @@ public final class SteelMetalSolver {
             repeating: nil, count: externalPairCapacity)
         externalActiveIdentities.removeAll(keepingCapacity: true)
         externalReservedIdentities = Array(repeating: false, count: externalPairCapacity)
-        if linkedEligibility.contains(true) { linkedFlow = try SteelLinkedFlow(self) }
         // Automatically enable GPU-resident pinch blocks for both articulated contact responses
         // (immediate and propagation) whenever any world holds >= 2 moving articulations
         // (including free bodies) and world DOFs fit threadgroup SRAM (<= 1024 DOFs/world).
@@ -1419,7 +1394,7 @@ public final class SteelMetalSolver {
         dynamicsDofs: Int? = nil, dynamicsJoints: Int = 32, smallGroupMass: Bool = false,
         sparseGroupMass: SparseMassPlan? = nil,
         hasGeneralJoints: Bool = false, hasJointFrictionLoad: Bool = false,
-        hasBodyDamping: Bool = false, hasBodyDepenetration: Bool = false, hasKinematicBodies: Bool = false,
+        hasKinematicBodies: Bool = false,
         constraintFamilies: SteelConstraintFamilyLimits? = nil,
         hasBreakableClosures: Bool = false,
         hasScaledGravity: Bool = false,
@@ -1427,9 +1402,6 @@ public final class SteelMetalSolver {
         hasMimics: Bool = false,
         hasNesterov: Bool = false, lateFriction: Bool = false,
         hasKinematicRotation: Bool = false, contactProbeLibrary: Bool = false,
-        hasFreeRotationFlow: Bool = false,
-        hasCentroidalTranslation: Bool = false,
-        hasLinkedFlow: Bool = false,
         hasContactTree: Bool = false,
         hasPassiveMaterial: Bool = false,
         hasPropagation: Bool = false,
@@ -1472,8 +1444,6 @@ public final class SteelMetalSolver {
             + "#define STEEL_DEVICE_DYNAMICS_SCRATCH \(max(dynamicsDofs ?? max(blockDofs, 32), dynamicsJoints) > privateDynamicsWidth ? 1 : 0)\n"
             + "#define STEEL_HAS_GENERAL_JOINTS \(hasGeneralJoints ? 1 : 0)\n"
             + "#define STEEL_HAS_JOINT_FRICTION_LOAD \(hasJointFrictionLoad ? 1 : 0)\n"
-            + "#define STEEL_HAS_BODY_DAMPING \(hasBodyDamping ? 1 : 0)\n"
-            + "#define STEEL_HAS_BODY_DEPENETRATION \(hasBodyDepenetration ? 1 : 0)\n"
             + "#define STEEL_HAS_KINEMATIC_BODIES \(hasKinematicBodies ? 1 : 0)\n"
             + "#define STEEL_SERIAL_WORLD_DOFS \(serialWorldDofs)\n"
             + "#define STEEL_DEVICE_SOLVE_LAMBDAS \(deviceSolveLambdas ? 1 : 0)\n"
@@ -1489,11 +1459,6 @@ public final class SteelMetalSolver {
             + "#define STEEL_HAS_MIMICS " + (hasMimics ? "1\n" : "0\n")
             + "#define STEEL_LATE_FRICTION \(lateFriction ? 1 : 0)\n"
             + "#define STEEL_HAS_NESTEROV " + (hasNesterov ? "1\n" : "0\n")
-            + "#define STEEL_HAS_FREE_ROTATION_FLOW "
-            + (hasFreeRotationFlow ? "1\n" : "0\n")
-            + "#define STEEL_HAS_CENTROIDAL_TRANSLATION "
-            + (hasCentroidalTranslation ? "1\n" : "0\n")
-            + "#define STEEL_HAS_LINKED_FLOW " + (hasLinkedFlow ? "1\n" : "0\n")
             + "#define STEEL_HAS_CONTACT_TREE " + (hasContactTree ? "1\n" : "0\n")
             + "#define STEEL_FACTOR_ROWS " + (factorRows ? "1\n" : "0\n")
             + "#define STEEL_WORLD_LANES \(worldLanes)\n"
@@ -1611,7 +1576,6 @@ public final class SteelMetalSolver {
         p.frictionAnchorBeta = options.frictionAnchorBeta
         p.frictionCombine = UInt32(options.frictionCombine.rawValue)
         p.restitutionCombine = UInt32(options.restitutionCombine.rawValue)
-        p.newtonIntegrator = options.integrator == .semiImplicitEuler ? 1 : 0
         p.hasBodyWrenches = readsBodyWrenches ? 1 : 0
         p.groundTorsional = model.groundAngularFriction.x
         p.groundAdhesion = model.groundAdhesion
@@ -1691,7 +1655,6 @@ public final class SteelMetalSolver {
     public func resetHistory() {
         invalidateObservations(worlds: 0..<model.worldCount)
         clearBodyParentForces(worlds: 0..<model.worldCount)
-        linkedFlow?.reset()
         invalidateMassMatrix()
         for buffer in [
             bWarmStore, bPositionLambda, bRowLambda,
@@ -2902,7 +2865,6 @@ public final class SteelMetalSolver {
         enc.setBuffer(bArtOrigin, offset: 0, index: 14)
         enc.setBuffer(bJointS, offset: 0, index: 15)
         enc.setBuffer(bBodyIs, offset: 0, index: 16)
-        if hasCentroidalTranslation { enc.setBuffer(bCentroidalBias, offset: 0, index: 23) }
         enc.setBuffer(bQdWork, offset: 0, index: 17)
         enc.setBuffer(bVHat, offset: 0, index: 18)
         enc.setBuffer(bL, offset: 0, index: 19)
@@ -3353,7 +3315,6 @@ public final class SteelMetalSolver {
                 MTLSize(width: tgs, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: worldLanes * worldsPerTg, height: 1, depth: 1))
         }
-        linkedFlow?.predict(self, enc, p)
         copyDofsInto(bVOut, from: bVHat)
         if !options.contactWarmStart {
             enc.setComputePipelineState(fillZero)
@@ -3376,11 +3337,6 @@ public final class SteelMetalSolver {
         enc.setBuffer(bPatchFrictionAnchor, offset: 0, index: 8)
         enc.setBuffer(bRowSolveAux, offset: 0, index: 9)
         enc.setBuffer(bRowRest, offset: 0, index: 10)
-        if let linkedFlow {
-            enc.setBuffer(linkedFlow.stageVelocity, offset: 0, index: 11)
-            enc.setBuffer(bRowJ, offset: 0, index: 12)
-            enc.setBuffer(bRowRhs, offset: 0, index: 13)
-        }
         dispatch(enc, warmSeed, threads: model.worldCount * maxRows)
         if options.contactWarmStart, options.frictionModel != .steelMetal, let newtonWarmSeed, let bNewtonWarmNormals {
             bindPositionParameters()
@@ -3397,29 +3353,6 @@ public final class SteelMetalSolver {
                 dispatchPairs(newtonWarmSeed)
             }
         }
-        if linkedFlow != nil {
-            // The linked flow realizes the seed here, in row order, before
-            // accepting the warm start.
-            enc.setComputePipelineState(warmApplyGeneralized)
-            bindPositionParameters()
-            enc.setBuffer(bRowBlockMeta, offset: 0, index: 1)
-            enc.setBuffer(bRowLambda, offset: 0, index: 2)
-            enc.setBuffer(bRowY, offset: 0, index: 3)
-            enc.setBuffer(bVOut, offset: 0, index: 4)
-            enc.setBuffer(bRowCount, offset: 0, index: 5)
-            // One thread per world coordinate (up to the pipeline's limit).
-            let worldDofs = model.dofCount / max(model.worldCount, 1)
-            let warmThreads = min(
-                (worldDofs + 31) / 32 * 32,
-                warmApplyGeneralized.maxTotalThreadsPerThreadgroup / 32 * 32)
-            enc.dispatchThreadgroups(
-                MTLSize(width: model.worldCount, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: max(warmThreads, 32), height: 1, depth: 1))
-        }
-        if let linkedFlow {
-            p.positionPhase = 1  // Generalized warm apply already realized the seed.
-            linkedFlow.acceptWarmStart(self, enc, p, rhs: bRowRhs)
-        }
         if contactTrees != nil && p.contactRegularization == 0 && p.frictionEnabled != 0 && p.patchWrench != 0
             && p.iterations > 0
         {
@@ -3431,18 +3364,6 @@ public final class SteelMetalSolver {
         try splitStage("Steel position solve")
         encodeGS(&p, rhs: bRowRhs)
 
-        if let linkedFlow {
-            var refinement = p
-            refinement.positionPhase = 2
-            refinement.iterations = min(refinement.iterations, 2)
-            linkedFlow.beginContactCorrection(self, enc, refinement)
-            for _ in 0..<2 {
-                linkedFlow.updateCurvatureTargets(self, enc, refinement, sign: -1)
-                linkedFlow.predict(self, enc, refinement, velocity: bVOut)
-                linkedFlow.updateCurvatureTargets(self, enc, refinement, sign: 1)
-                encodeGS(&refinement, rhs: bRowRhs)
-            }
-        }
         try splitStage("Steel warm persistence")
 
         // Persist POSITION-pass lambdas for next frame's warm start,
@@ -3524,18 +3445,6 @@ public final class SteelMetalSolver {
             enc.setBuffer(bRunDiagnostics, offset: 0, index: 17)
             enc.setBuffer(M("bodyInertia"), offset: 0, index: 18)
             enc.setBuffer(M("dofParams"), offset: 0, index: 19)
-            if hasCentroidalTranslation {
-                enc.setBuffer(M("topo"), offset: 0, index: 20)
-                enc.setBuffer(M("jointXp"), offset: 0, index: 21)
-                enc.setBuffer(M("jointAxis"), offset: 0, index: 22)
-                enc.setBuffer(M("bodyMass"), offset: 0, index: 23)
-                enc.setBuffer(bBodyComWorld, offset: 0, index: 24)
-                enc.setBuffer(bJointS, offset: 0, index: 25)
-                enc.setBuffer(bCentroidalBias, offset: 0, index: 26)
-                enc.setBuffer(linkedFlow?.centroidalTargets ?? bCentroidalBias, offset: 0, index: 28)
-                enc.setBuffer(bVHat, offset: 0, index: 27)
-            }
-            enc.setBuffer(linkedFlow?.acceleration ?? bVOut, offset: 0, index: 29)
             enc.setBuffer(bArtAsleep, offset: 0, index: 30)
             dispatch(enc, integrate, threads: model.articulationCount)
         }
@@ -3559,7 +3468,7 @@ public final class SteelMetalSolver {
             }
         }
 
-        let needsVelocitySolve = options.velocityIterations > 0 || needsImpactPass || linkedFlow != nil
+        let needsVelocitySolve = options.velocityIterations > 0 || needsImpactPass
         if needsVelocitySolve {
             // vSnap = vOut
             enc.setComputePipelineState(copyDofs)
@@ -3582,7 +3491,6 @@ public final class SteelMetalSolver {
             enc.setBuffer(bRowSolveAux, offset: 0, index: 12)
             dispatch(enc, velocityRhs, threads: model.worldCount * maxRows)
 
-            linkedFlow?.acceptWarmStart(self, enc, pVel)
             encodeContactTrees(&pVel, rhs: bRowRhsU)
             // GS velocity pass continues on the position lambdas + vOut.
             encodeGS(&pVel, rhs: bRowRhsU)
@@ -3591,10 +3499,6 @@ public final class SteelMetalSolver {
                 let buffers = [bRowBlockMeta, bRowCount, bRowType, bRowLambda, bWarmStore]
                 for (i, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: i + 1) }
                 dispatch(enc, newtonWarmStore, threads: model.worldCount * maxRows)
-            }
-            if let linkedFlow {
-                try splitStage("Steel kinetic drift")
-                linkedFlow.encode(self, enc, p)
             }
             try splitStage("Steel integration")
             encodeFrictionPatchFinish()

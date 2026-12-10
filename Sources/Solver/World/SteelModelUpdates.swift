@@ -208,18 +208,6 @@ extension SteelModel {
         }
     }
 
-    fileprivate func checkedSpecialization(_ edited: Self) throws -> Self {
-        if !kineticFlowsDisabled {
-            guard freeRotationFlows == edited.freeRotationFlows,
-                  centroidalTranslationFlows == edited.centroidalTranslationFlows,
-                  scalarKineticArticulations == edited.scalarKineticArticulations,
-                  SteelLinkedFlow.eligibility(self) == SteelLinkedFlow.eligibility(edited) else {
-                throw SteelConfigurationError.unsupported("model update changes the compiled kinetic flow")
-            }
-        }
-        return edited
-    }
-
     fileprivate func replacingDOFs(_ dofs: [Int], _ update: SteelJointDOFUpdate) throws -> Self {
         try update.validate()
         guard dofs.allSatisfy({ armature.indices.contains($0) }) else {
@@ -244,7 +232,7 @@ extension SteelModel {
             if let v = update.stiffness { edited.targetKe[d] = v }
             if let v = update.damping { edited.targetKd[d] = v }
         }
-        return try checkedSpecialization(edited)
+        return edited
     }
 
     fileprivate func replacingFrames(_ bodies: [Int], _ update: SteelLinkFrameUpdate) throws -> Self {
@@ -257,7 +245,7 @@ extension SteelModel {
             if let p = update.parent { edited.jointXp[j] = p }
             if let c = update.child { edited.jointXc[j] = c }
         }
-        return try checkedSpecialization(edited)
+        return edited
     }
 
     fileprivate func replacingBodyInertia(_ bodies: [Int], mass: Float, inertia: F3) throws -> Self {
@@ -270,7 +258,7 @@ extension SteelModel {
             edited.bodyMass[b] = mass
             edited.bodyInertia[b] = inertia
         }
-        return try checkedSpecialization(edited)
+        return edited
     }
 }
 

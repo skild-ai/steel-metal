@@ -43,7 +43,7 @@ def _refs(sim):
 
 def test_cached_mlx_view_does_not_keep_a_dropped_sim():
     exports = _dlpack.live_exports()
-    sim = sm.Sim(sm.pendulum_chain(2), worlds=1, preset="newton")
+    sim = sm.Sim(sm.pendulum_chain(2), worlds=1)
     sim.joint_q.mlx()  # cached on the Buffer, not held here
     sim_ref, owner_ref = _refs(sim)
     del sim
@@ -51,7 +51,7 @@ def test_cached_mlx_view_does_not_keep_a_dropped_sim():
     assert sim_ref() is None and owner_ref() is None
     assert _dlpack.live_exports() == exports
 
-    sim = sm.Sim(sm.pendulum_chain(2), worlds=1, preset="newton")
+    sim = sm.Sim(sm.pendulum_chain(2), worlds=1)
     sim.step(4)
     expected = sim.joint_q.numpy().copy()
     q = sim.joint_q.mlx()  # held by the caller: keeps the memory, not the Sim
@@ -68,7 +68,7 @@ def test_cached_mlx_view_does_not_keep_a_dropped_sim():
 @pytest.mark.parametrize("held", [False, True])
 def test_queued_mlx_input_does_not_keep_a_dropped_sim(held):
     exports = _dlpack.live_exports()
-    sim = sm.Sim(sm.pendulum_chain(2), worlds=1, preset="newton")
+    sim = sm.Sim(sm.pendulum_chain(2), worlds=1)
     tau = mx.from_dlpack(sim.joint_q, copy=False)  # imported from the Buffer itself
     sim.step(wait=False, joint_torque=tau)
     sim_ref, owner_ref = _refs(sim)

@@ -27,6 +27,9 @@ final class SteelAffinePatchTests: XCTestCase {
                     normal: F3(0, 0, -1), friction: 0), material: RigidContactMaterial(restitution: 0))
         }
         var options = SteelOptions()
+        // steel-metal's patch wrench, friction law (not Newton's defaults)
+        options.patchWrenchContacts = true
+        options.frictionModel = .steelMetal
         options.frictionEnabled = false
         options.contactRegularization = 0
         options.angularDamping = 0
@@ -36,12 +39,14 @@ final class SteelAffinePatchTests: XCTestCase {
         gpu.upload(state)
         try gpu.run(steps: 1, dt: 0.01, contacts: contacts)
         gpu.download(into: &state)
-        XCTAssertEqual(state.qd[2], 0.01, accuracy: 2e-6)
-        XCTAssertEqual(state.qd[3], 0.03, accuracy: 2e-6)
-        XCTAssertEqual(state.qd[4], 0.02, accuracy: 2e-6)
+        // Each witness recovers beta * gap / dt.
+        let rate = options.beta / 0.01
+        XCTAssertEqual(state.qd[2], 0.001 * rate, accuracy: 2e-6)
+        XCTAssertEqual(state.qd[3], 0.003 * rate, accuracy: 2e-6)
+        XCTAssertEqual(state.qd[4], 0.002 * rate, accuracy: 2e-6)
         for p in points {
             let gap: Float = -0.001 + 0.002 * p.x - 0.003 * p.y
-            XCTAssertEqual(state.qd[2] + p.y * state.qd[3] - p.x * state.qd[4] + 10 * gap, 0, accuracy: 2e-6)
+            XCTAssertEqual(state.qd[2] + p.y * state.qd[3] - p.x * state.qd[4] + rate * gap, 0, accuracy: 2e-6)
         }
     }
     func testTiltedHardPatchPreservesWitnessEquationsOnCPU() throws {
@@ -65,6 +70,7 @@ final class SteelAffinePatchTests: XCTestCase {
         var answers: [[Float]] = []
         for patch in [false, true] {
             var options = SteelOptions()
+            options.frictionModel = .steelMetal  // steel-metal's friction law (not Newton's default)
             options.frictionEnabled = false
             options.contactRegularization = 0
             options.angularDamping = 0
@@ -78,9 +84,10 @@ final class SteelAffinePatchTests: XCTestCase {
                 XCTAssertEqual(solver.rows[0].type[1], .patchMoment)
                 // Offset support must retain the slope target, not force the
                 // pressure center to the geometric center as an extra equality.
-                XCTAssertEqual(solver.vOut[2], 0.01, accuracy: 2e-6)
-                XCTAssertEqual(solver.vOut[3], 0.03, accuracy: 2e-6)
-                XCTAssertEqual(solver.vOut[4], 0.02, accuracy: 2e-6)
+                let rate = options.beta / dt
+                XCTAssertEqual(solver.vOut[2], 0.001 * rate, accuracy: 2e-6)
+                XCTAssertEqual(solver.vOut[3], 0.003 * rate, accuracy: 2e-6)
+                XCTAssertEqual(solver.vOut[4], 0.002 * rate, accuracy: 2e-6)
             }
             for contact in contacts {
                 let p = contact.pointA

@@ -61,7 +61,7 @@ final class SteelContactProbeBatch {
             feet.allSatisfy({ model.articulationDofCount[Int(model.jointArticulation[$0])] > 0 })
         else { throw SteelConfigurationError.unsupported("support probes require moving links and stationary terrain") }
         // Logical strides of each replicated field. Metal allocations can be
-        // padded. The centroidal buffer also has private scratch after its first plane.
+        // padded.
         let dofs = model.dofCount / worlds
         var dynamics: [(MTLBuffer, Int)] = [
             (solver.bL, dofs * dofs), (solver.bBodyQ, n * 8), (solver.bBodyComWorld, n * 4),
@@ -69,7 +69,6 @@ final class SteelContactProbeBatch {
             (solver.bVHat, dofs), (solver.bBodySpeed, n),
         ]
         if let observed = solver.bObservationTime { dynamics.append((observed, 1)) }
-        if solver.hasCentroidalTranslation { dynamics.append((solver.bCentroidalBias, arts * 4)) }
         guard dynamics.allSatisfy({ $0.1 <= $0.0.length / MemoryLayout<Float>.stride / worlds }) else {
             throw SteelConfigurationError.unsupported("invalid contact probe dynamics buffer layout")
         }

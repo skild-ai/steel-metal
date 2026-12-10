@@ -8,7 +8,9 @@ import Scene
 @testable import Solver
 
 final class SteelDampingTests: XCTestCase {
-    func testChangingRootDragRefreshesCachedMass() throws {
+    /// Newton damps the free root after integration: w *= 1 - rate * dt.
+    /// A rate changed between steps applies from the next step.
+    func testChangingRootDragAppliesFromTheNextStep() throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
 
         let body = SteelArticulation(
@@ -40,53 +42,74 @@ final class SteelDampingTests: XCTestCase {
                 cpu.options.angularDamping = 3
                 for _ in 0..<2 { try cpu.stepChecked(&state, dt: 1 / 60) }
             }
-            XCTAssertEqual(state.qd[5], 4 * exp(-6.0 / 60), accuracy: 3e-5)
+            XCTAssertEqual(state.qd[5], 4 * (1 - 3.0 / 60) * (1 - 3.0 / 60), accuracy: 3e-5)
         }
     }
 
-    func testAngularDragDoesNotAccelerateCompositeCOM() throws {
-        try checkAngularDragCOM(strong: false)
+    /// Authored body drag acts in the articulated solve, so on an assembly
+    /// whose root is far from its COM it stays passive and keeps momentum.
+    func testAuthoredDragDoesNotAccelerateCompositeCOM() throws {
+        try checkAuthoredDragCOM(drag: 3, linear: 0, convergent: false)
     }
 
+    /// One step whose linear drag removes 92% of the motion (rate * dt = 2.5).
+    /// The drag time is exact for the linear law; the momentum it leaves is
+    /// the pose update's truncation, second order in dt: halving the step
+    /// quarters it (the measured ratio is 3.98).
     func testStrongMixedDragMomentumAccuracy() throws {
-        try checkAngularDragCOM(strong: true)
+        try checkAuthoredDragCOM(drag: 3, linear: 600, convergent: true)
     }
 
-    private func checkAngularDragCOM(strong: Bool) throws {
-        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+    private static let offsetAssembly = SteelArticulation(
+        bodies: [
+            SteelBody(mass: 0.01, inertia: F3(repeating: 0.01)),
+            SteelBody(mass: 100, inertia: F3(repeating: 0.01)),
+        ],
+        joints: [
+            SteelJoint(type: .free, parent: -1, child: 0, armature: 0),
+            SteelJoint(
+                type: .fixed, parent: 0, child: 1,
+                parentAnchor: Transform(position: F3(10, 0, 0), rotation: Quat(real: 1, imag: .zero))),
+        ])
 
-        let assembly = SteelArticulation(
-            bodies: [
-                SteelBody(mass: 0.01, inertia: F3(repeating: 0.01)),
-                SteelBody(mass: 100, inertia: F3(repeating: 0.01)),
-            ],
-            joints: [
-                SteelJoint(type: .free, parent: -1, child: 0, armature: 0),
-                SteelJoint(
-                    type: .fixed, parent: 0, child: 1,
-                    parentAnchor: Transform(position: F3(10, 0, 0), rotation: Quat(real: 1, imag: .zero))),
-            ])
+    private func offsetAssemblyModel(angular: Float, linear: Float) -> (SteelModel, SteelState) {
         let dummy = SteelArticulation(
             bodies: [SteelBody(mass: 1, inertia: F3(repeating: 1))],
             joints: [SteelJoint(type: .free, parent: -1, child: 0, armature: 0)])
-        let cases: [(Bool, Float, Float)] =
-            strong
-            ? [(false, 600, 3), (true, 3, 600)]
-            : [(false, 0, 0), (false, 3, 0), (true, 3, 0)]
-        for (authored, drag, linear) in cases {
-            var model = SteelModel(articulations: [assembly, dummy], worlds: 1, gravity: .zero)
-            model.groundEnabled = false
-            model.authoredAngularDamping = authored ? drag : 0
-            model.authoredLinearDamping = linear
+        var model = SteelModel(articulations: [Self.offsetAssembly, dummy], worlds: 1, gravity: .zero)
+        model.groundEnabled = false
+        model.authoredAngularDamping = angular
+        model.authoredLinearDamping = linear
+        var initial = SteelState(model: model)
+        // The root moves so the composite COM is at rest while it turns slowly.
+        initial.qd[1] = -0.4 * 100 * 10 / 100.01
+        initial.qd[5] = 0.4
+        return (model, initial)
+    }
+
+    private func stepOnce(_ model: SteelModel, _ options: SteelOptions, _ initial: SteelState, metal: Bool,
+                          dt: Float = 1 / 240, steps: Int = 1) throws -> SteelState {
+        var state = initial
+        if metal {
+            let gpu = try SteelMetalSolver(model: model, options: options, capacity: SteelCapacity(maxRowsPerWorld: 16))
+            gpu.upload(state)
+            try gpu.run(steps: steps, dt: dt)
+            gpu.download(into: &state)
+        } else {
+            let cpu = SteelCPUSolver(model: model, options: options)
+            for _ in 0..<steps { try cpu.stepChecked(&state, dt: dt) }
+        }
+        return state
+    }
+
+    private func checkAuthoredDragCOM(drag: Float, linear: Float, convergent: Bool) throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+        for (angular, linearRate) in [(Float(0), Float(0)), (drag, linear)] {
+            let (model, initial) = offsetAssemblyModel(angular: angular, linear: linearRate)
             var options = SteelOptions()
-            options.angularDamping = authored ? 0 : drag
+            options.angularDamping = 0
             options.iterations = 0
             options.velocityIterations = 0
-            var initial = SteelState(model: model)
-            // Slow rotation separates the drag defect from H02's nonlinear
-            // integration error. The zero-drag control must pass these gates.
-            initial.qd[1] = -0.4 * 100 * 10 / 100.01
-            initial.qd[5] = 0.4
             let reader = SteelCPUSolver(model: model, options: options)
             func measure(_ state: SteelState) -> (Float, F3) {
                 reader.updateBodyMotion(state)
@@ -102,24 +125,40 @@ final class SteelDampingTests: XCTestCase {
             }
             let before = measure(initial)
             for metal in [false, true] {
-                var state = initial
-                if metal {
-                    let gpu = try SteelMetalSolver(
-                        model: model, options: options,
-                        capacity: SteelCapacity(maxRowsPerWorld: 16))
-
-                    gpu.upload(state)
-                    try gpu.run(steps: 1, dt: 1 / 240)
-                    gpu.download(into: &state)
+                let after = measure(try stepOnce(model, options, initial, metal: metal))
+                let label = "metal \(metal) angular \(angular) linear \(linearRate)"
+                let error = length(after.1 - before.1)
+                XCTAssertLessThanOrEqual(after.0, before.0 * 1.001, label)
+                if convergent && linearRate > 0 {
+                    let half = measure(try stepOnce(model, options, initial, metal: metal, dt: 1 / 480, steps: 2))
+                    XCTAssertLessThan(length(half.1 - before.1), 0.3 * error, label)
                 } else {
-                    try SteelCPUSolver(model: model, options: options).stepChecked(&state, dt: 1 / 240)
+                    XCTAssertLessThan(error, 0.01, label)
                 }
-                let after = measure(state)
-                print(
-                    "ANGULAR_DRAG_COM mode=\(metal ? "metal" : "cpu") authored=\(authored) drag=\(drag) linear=\(linear) energyBefore=\(before.0) after=\(after.0) momentumError=\(length(after.1-before.1))"
-                )
-                XCTAssertLessThanOrEqual(after.0, before.0 * 1.001)
-                XCTAssertLessThan(length(after.1 - before.1), 0.01)
+            }
+        }
+    }
+
+    /// The solver's fallback root rate is Newton's: it scales the free root's
+    /// angular velocity by max(1 - rate * dt, 0) after the pose advances and
+    /// leaves the root's linear velocity and pose alone. With the root far
+    /// from the COM this moves the COM, as it does in Newton.
+    func testFallbackRootDragScalesRootSpinAfterIntegration() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+        for (rate, linear) in [(Float(3), Float(0)), (600, 3)] {
+            let (model, initial) = offsetAssemblyModel(angular: 0, linear: linear)
+            var options = SteelOptions()
+            options.iterations = 0
+            options.velocityIterations = 0
+            for metal in [false, true] {
+                options.angularDamping = 0
+                let free = try stepOnce(model, options, initial, metal: metal)
+                options.angularDamping = rate
+                let damped = try stepOnce(model, options, initial, metal: metal)
+                let scale = max(1 - rate / 240, 0)
+                for i in 0..<7 { XCTAssertEqual(damped.q[i], free.q[i], accuracy: 1e-6, "metal \(metal) q[\(i)]") }
+                for i in 0..<3 { XCTAssertEqual(damped.qd[i], free.qd[i], accuracy: 1e-5, "metal \(metal) v[\(i)]") }
+                for i in 3..<6 { XCTAssertEqual(damped.qd[i], scale * free.qd[i], accuracy: 1e-6, "metal \(metal) w[\(i)]") }
             }
         }
     }
@@ -291,7 +330,7 @@ final class SteelDampingTests: XCTestCase {
                             for a in bodies.indices {
                                 let context =
                                     "\(metal ? "metal" : "cpu") drag=\(drag) rate=\(rate) g=\(acceleration) v=\(speeds[w]) body=\(a)"
-                                // Existing relative mass-factor loading is 1e-5.
+                                // The tolerance covers float32 rounding of the mass factor.
                                 XCTAssertEqual(
                                     state.qd[w * 18 + a * 6 + (angular ? 5 : 2)], expected, accuracy: 5e-5, context)
                             }
@@ -310,11 +349,11 @@ final class SteelDampingTests: XCTestCase {
         model.authoredAngularDamping = 60
         var state = compiled.initialState
         state.qd = [7, -3, 4]
-        let cpu = SteelCPUSolver(model: model)
+        let cpu = SteelCPUSolver(model: model, options: SteelOptions())
         let h: Float = 0.02
         cpu.prepareStep(state, dt: h)
         let actual = cpu.vHat
-        let reference = SteelCPUSolver(model: model)
+        let reference = SteelCPUSolver(model: model, options: SteelOptions())
         func acceleration(_ velocity: [Float]) -> [Float] {
             var sample = state
             sample.qd = velocity
@@ -364,7 +403,7 @@ final class SteelDampingTests: XCTestCase {
             XCTAssertEqual(model.articulationCount, scale)
             XCTAssertEqual(model.dofCount, 7 * scale)
             XCTAssertEqual(model.authoredAngularDamping, 3)
-            let reader = SteelCPUSolver(model: model)
+            let reader = SteelCPUSolver(model: model, options: SteelOptions())
             reader.updateBodyMotion(compiled.initialState)
             for art in 0..<scale {
                 var momentum = F3.zero
@@ -383,7 +422,11 @@ final class SteelDampingTests: XCTestCase {
 
         let compiled = try SteelSceneCompiler.compile(from: spinningPairs(2), gravity: .zero)
         let model = compiled.model
-        let reader = SteelCPUSolver(model: model)
+        // The scene's authored drag only: Newton's fallback root rate moves
+        // the COM of an offset root (testFallbackRootDragScalesRootSpinAfterIntegration).
+        var options = SteelOptions()
+        options.angularDamping = 0
+        let reader = SteelCPUSolver(model: model, options: options)
         func centers(_ state: SteelState) -> [F3] {
             reader.updateBodyMotion(state)
             return (0..<2).map { art in
@@ -398,10 +441,10 @@ final class SteelDampingTests: XCTestCase {
             let gpu =
                 metal
                 ? try SteelMetalSolver(
-                    model: model,
+                    model: model, options: options,
                     capacity: SteelCapacity(maxRowsPerWorld: 16)) : nil
 
-            let cpu = gpu == nil ? SteelCPUSolver(model: model) : nil
+            let cpu = gpu == nil ? SteelCPUSolver(model: model, options: options) : nil
             gpu?.upload(state)
             for _ in 0..<480 {
                 if let gpu {

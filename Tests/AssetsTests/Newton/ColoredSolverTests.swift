@@ -334,7 +334,6 @@ final class ColoredSolverTests: XCTestCase {
         input.gravity = SIMD3(0, 0, -9.81)
         input.substeps = 4
         input.iterations = 8
-        input.options.usesNewtonIntegration = true
 
         // Low-inertia revolute link where dt * passiveDamping / I >> 2 (unstable under explicit damping).
         let inertia: [Double] = [1e-6, 0, 0, 0, 1e-6, 0, 0, 0, 1e-6]

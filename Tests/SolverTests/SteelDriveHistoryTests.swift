@@ -126,7 +126,7 @@ final class SteelDriveHistoryTests: XCTestCase {
                 cpu.resetHistory()
                 gpu?.resetHistory()
                 try step(0.002)
-                // Nonzero accelerations include the solver's 10 ppm mass loading.
+                // Nonzero accelerations come from float32 rounding of the mass factor.
                 for v in state.qd { XCTAssertEqual(v, -0.02, accuracy: 5e-7) }
                 // A changed target must be solved afresh, not treated as an
                 // applied force. One scalar sweep reaches the opposite cap.

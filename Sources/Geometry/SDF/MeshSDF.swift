@@ -177,9 +177,13 @@ public final class MeshSDF: Sendable, Equatable {
         self.spatialTriangleOrder = queries.spatialTriangleOrder
         self.topology = field.topology
         // Edges are selected on the mesh as given, before welding and degenerate removal.
+        // Unlike Newton, concave edges between fully concave corners are kept: they are the
+        // only features of a pocket or bore floor, and without them a body whose every edge
+        // is nearer a side wall never sees the floor and passes through it.
         let sourceVertices = mesh.vertices.map { SIMD3<Double>($0) }
         let sourceTriangles = mesh.triangles.map { SIMD3<UInt32>(UInt32($0.0), UInt32($0.1), UInt32($0.2)) }
-        let (edges, canonical) = MeshContactEdges.edges(vertices: sourceVertices, triangles: sourceTriangles)
+        let (edges, canonical) = MeshContactEdges.edges(
+            vertices: sourceVertices, triangles: sourceTriangles, concaveFilter: false)
         var owner = Set<Int>()
         self.contactEdges = edges.map { e in
             let ownsFirst = owner.insert(canonical[Int(e.x)]).inserted

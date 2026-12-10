@@ -120,8 +120,11 @@ final class SteelInputValidationTests: XCTestCase {
         XCTAssertEqual(gpu.debugSnapshot().positionImpulses, history)
         try gpu.run(steps: 1, dt: 1 / 240)
         gpu.download(into: &after)
+        // The same accepted calls (contacts are detected once per run, so 3 + 1 steps is not
+        // one run of 4); the rejected ones in between changed nothing.
         let reference = try SteelMetalSolver(model: model)
-        try reference.run(steps: 4, dt: 1 / 240)
+        try reference.run(steps: 3, dt: 1 / 240)
+        try reference.run(steps: 1, dt: 1 / 240)
         var expected = SteelState(model: model)
         reference.download(into: &expected)
         XCTAssertEqual(after.q, expected.q)

@@ -181,9 +181,8 @@ extension SceneCompiler {
         report: (SceneCompileIssue) throws -> Void
     ) throws -> CompiledSolverSettings {
         let raw = solver.raw
-        // Newton's integration and contact/limit treatment (semi-implicit Euler, no diagonal load,
-        // Steel's bias without impact targets, speed-aware limit gate); scene values override below.
-        var o = SteelOptions.newtonSteel
+        // SteelOptions' defaults are Newton SolverSteel's; scene values override below.
+        var o = SteelOptions()
         func number(_ key: String) -> Double? { raw[key]?.doubleValue }
         func bool(_ key: String) -> Bool? { raw[key]?.boolValue }
         func string(_ key: String) -> String? { raw[key]?.stringValue }

@@ -25,23 +25,6 @@ Geometry decides on the GPU whether to emit wrench rows or all point witnesses.
 support-hull size on tipping rows. Every newly emitted contact layout clears
 field 6 before writing its meaning.
 
-Floating-tree COM integration uses root flag bit 2 (value 4), independently
-of the isolated-body angular flow in bit 1. Models without eligible trees
-compile out the feature. Fused dynamics stores one `float4` of convective
-linear momentum rate per articulation; the existing integration dispatch
-uses subtree first moments in bounded thread-local storage to recover root
-translation and velocity at the new configuration. No new dispatch or
-world-size routing rule is introduced. Constraint-stage poses remain intact
-for collision history and impulse diagnostics.
-
-Linked kinetic integration selects supported trees, including floating roots,
-controls and limits, from immutable topology (root flag bit3). Forces use the
-current pose. Position and physical terminal velocities follow separate clocks;
-the kinetic ABA transports terminal velocity along the positional path using
-a bilinear response with the same inertia factors. Uniform free translation
-bypasses relative diagonal loading when root translational armature is zero
-and body gravity scales are one.
-
 `rowCount` has four per-world slices: emitted rows, demanded rows, active impacts
 and active contact corrections. A correction world stops extra sweeps when its
 projected normal displacement change fits the numerical budget. At most two
@@ -54,13 +37,6 @@ baseline is zero; the terminal baseline retains frozen drive impulses, including
 their contact cross term. A rejected terminal contact seed must not erase motor
 work. Curvature updates exclude drive and velocity-limit rows. Authored compliance
 and explicitly configured contact regularization participate in the comparison.
-
-Full and per-world resets clear the adaptive interval and failure status;
-a plain state upload preserves solver history unless explicitly reset.
-`Serial/LinkedDynamics.metal` and `Serial/LinkedFlow.metal` compile with the common prelude of
-`Serial/Solver.metal` and use private per-thread scratch, one thread per articulation.
-Kinetic ABA includes authored armature, not the
-numerical diagonal loading retained in force/contact response factors.
 
 Patch normal force and tipping moments share a three-coordinate cone solve.
 An initial scalar normal update supplies the tangent load; the coupled support

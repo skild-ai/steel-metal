@@ -17,7 +17,7 @@ final class SteelJointFrictionTests: XCTestCase {
 
     static func run(_ model: SteelModel, _ initial: SteelState, _ backend: Backend, steps: Int) throws -> SteelState {
         var state = initial
-        let options = SteelOptions.newtonSteel
+        let options = SteelOptions()
         switch backend {
         case .cpu:
             let solver = SteelCPUSolver(model: model, options: options)

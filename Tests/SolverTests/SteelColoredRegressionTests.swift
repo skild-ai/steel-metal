@@ -38,7 +38,7 @@ final class SteelColoredRegressionTests: XCTestCase {
     }
 
     func testFrictionAnchorsCarryBetweenShapesOfUnequalFriction() throws {
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.frictionAnchorBeta = 0.2
         options.contactWarmStart = true
         options.iterations = 12
@@ -64,7 +64,7 @@ final class SteelColoredRegressionTests: XCTestCase {
         ])
         let model = SteelModel(articulations: [hung], worlds: 1, gravity: F3(0, 0, -10))
         var input = try ColoredSceneInput(name: "fractured pin", model: model, state: SteelState(model: model),
-                                          options: .newtonSteel, frameDuration: Double(dt), substeps: 1)
+                                          options: SteelOptions(), frameDuration: Double(dt), substeps: 1)
         var pin = ColoredSceneInput.Closure(bodyA: -1, bodyB: 0, anchorA: SIMD3(0, 0, 1.2), anchorB: SIMD3(0, 0, 0.2))
         pin.fracture = 50
         pin.fractureCountsForce = true
@@ -91,7 +91,7 @@ final class SteelColoredRegressionTests: XCTestCase {
         }
         let model = SteelModel(articulations: [hung(at: 0), hung(at: 2)], worlds: 1, gravity: F3(0, 0, -10))
         var input = try ColoredSceneInput(name: "budgeted pins", model: model, state: SteelState(model: model),
-                                          options: .newtonSteel, frameDuration: Double(dt), substeps: 1)
+                                          options: SteelOptions(), frameDuration: Double(dt), substeps: 1)
         var off = ColoredSceneInput.Closure(bodyA: -1, bodyB: 0, anchorA: SIMD3(0, 0, 1.2), anchorB: SIMD3(0, 0, 0.2))
         off.enabled = false
         let on = ColoredSceneInput.Closure(bodyA: -1, bodyB: 1, anchorA: SIMD3(2, 0, 1.2), anchorB: SIMD3(0, 0, 0.2))
@@ -116,7 +116,7 @@ final class SteelColoredRegressionTests: XCTestCase {
         model.groundEnabled = true
         var traces: [[Float]] = []
         for observed in [false, true] {
-            var options = SteelOptions.newtonSteel
+            var options = SteelOptions()
             options.observables = observed ? [.contactForce] : []
             options.sleepEnabled = true
             options.sleepSteps = 1

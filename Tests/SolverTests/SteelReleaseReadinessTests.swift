@@ -21,6 +21,10 @@ final class SteelReleaseReadinessTests: XCTestCase {
         model.groundEnabled = false
         model.contactBodyOfShape = [0, -1]
         var options = SteelOptions()
+        // steel-metal's patch wrench, friction law, warm start (not Newton's defaults)
+        options.patchWrenchContacts = true
+        options.frictionModel = .steelMetal
+        options.contactWarmStart = true
         options.iterations = 0
         options.velocityIterations = 0
         options.angularDamping = 0
@@ -266,7 +270,9 @@ final class SteelReleaseReadinessTests: XCTestCase {
             var initial = SteelState(model: model)
             initial.appliedTau[0] = 100
             let dt: Float = 0.02
-            let expectedVelocity = (100 - cap) * dt / 2
+            // Newton reads a nonpositive effort limit as unbounded: cap 0 is the implicit PD
+            // step v = tau dt / (m + kd dt + ke dt^2); a positive cap bounds the drive's force.
+            let expectedVelocity = cap > 0 ? (100 - cap) * dt / 2 : 100 * dt / (2 + 100 * dt + 10_000 * dt * dt)
             var state = initial
             let cpu = SteelCPUSolver(model: model)
             try cpu.stepChecked(&state, dt: dt)
@@ -350,7 +356,6 @@ final class SteelReleaseReadinessTests: XCTestCase {
             bodies: [body], joints: [SteelJoint(type: .free, parent: -1, child: 0)])
         let model = SteelModel(articulations: [free], worlds: 2, gravity: .zero)
         var options = SteelOptions()
-        options.integrator = .semiImplicitEuler
         options.massMatrixInterval = 12
         let solver = SteelCPUSolver(model: model, options: options)
         var state = SteelState(model: model)

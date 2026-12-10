@@ -91,7 +91,9 @@ final class SteelMetalSolverTests: XCTestCase {
         }
     }
 
-    func testBallJointUsesExponentialMapOnCPUAndMetal() throws {
+    /// Newton's first-order rotation update, `normalize(r + 0.5 (w, 0) r dt)` (kernels.py
+    /// `jcalc_integrate`), from the identity: `normalize(1, w dt / 2)`.
+    func testBallJointUsesNewtonFirstOrderRotationOnCPUAndMetal() throws {
         let art = SteelArticulation(
             bodies: [SteelBody(mass: 1, inertia: F3(repeating: 0.2))],
             joints: [SteelJoint(type: .ball, parent: -1, child: 0)])
@@ -113,9 +115,7 @@ final class SteelMetalSolverTests: XCTestCase {
         metal.download(into: &metalState)
 
         let w = F3(3, -4, 5)
-        let expected = Quat(
-            angle: simd_length(w) * dt,
-            axis: w / simd_length(w))
+        let expected = Quat(real: 1, imag: 0.5 * dt * w).normalized
         let expectedQ = [
             expected.imag.x, expected.imag.y,
             expected.imag.z, expected.real,
@@ -420,6 +420,9 @@ final class SteelMetalSolverTests: XCTestCase {
             gravity: F3(tangentGravity, tangentGravity, -normalGravity))
         model.groundFriction = mu
         var options = SteelOptions()
+        // steel-metal's patch wrench, friction law (not Newton's defaults)
+        options.patchWrenchContacts = true
+        options.frictionModel = .steelMetal
         options.iterations = 1
         options.velocityIterations = 0
 
@@ -472,6 +475,9 @@ final class SteelMetalSolverTests: XCTestCase {
             gravity: tangentGravity + F3(0, 0, -normalGravity))
         model.groundFriction = mu
         var options = SteelOptions()
+        // steel-metal's patch wrench, friction law (not Newton's defaults)
+        options.patchWrenchContacts = true
+        options.frictionModel = .steelMetal
         options.iterations = 1
         options.velocityIterations = 0
 
@@ -570,6 +576,8 @@ final class SteelMetalSolverTests: XCTestCase {
             ],
             worlds: 1)
         var options = SteelOptions()
+        // steel-metal's friction law (not Newton's defaults)
+        options.frictionModel = .steelMetal
         options.patchWrenchContacts = false
         let gpu = try SteelMetalSolver(
             model: model, options: options,
@@ -909,6 +917,8 @@ final class SteelMetalSolverTests: XCTestCase {
         model.groundEnabled = false
         model.contactBodyOfShape = [0, -1]
         var options = SteelOptions()
+        // steel-metal's warm start (not Newton's defaults)
+        options.contactWarmStart = true
         options.iterations = 0
         options.velocityIterations = 0
         options.frictionEnabled = false

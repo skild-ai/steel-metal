@@ -177,7 +177,7 @@ public enum ColoredScenePacker {
             "F_GRID_Z", "PAIR_CELL_MASKS", "PACK_MANIFOLDS", "REDUCE_RUNS", "ADHESION", "ADHO", "DADH",
             "MASS_INTERVAL", "A_MASS_DT", "A_MASS_AXES", "A_MASS_ARM", "A_MASS_DIAG",
             "REFRESH_SPHERE_PLANE", "HAS_PREDICT_CONTACTS", "F_PREDICT_CAP", "HAS_LOCAL_GRAVITY", "SF_LOCAL_GRAVITY", "HAS_FREE_ARMATURE", "SF_FREE_ARMATURE", "HAS_CURVED", "CURVED_QUERY_STATUS", "GLOBAL_CONTACT_WORLDS", "SU_CONTACT_WORLD", "FAMILY_STATUS", "FAMILY_WORLDS", "FAMILY_FLAGS", "SU_FAMILY_OWNER", "FAMILY_RESPONDS_GLOBAL", "FAMILY_PROP", "FAMILY_A", "FAMILY_F", "FAMILY_P", "OBSERVE", "OBS_CONTACT", "DOBS", 
-            "DENSE_CONE", "DCONE", "NEWTON_INTEGRATION", "CLIP_AUGMENTED_DRIVE", "STABLE_ABA",
+            "DENSE_CONE", "DCONE", "CLIP_AUGMENTED_DRIVE", "STABLE_ABA",
             // Closures between bodies; a scene without any adds nothing to the tables.
             "NPIN", "NPINCOL", "PINR", "F_PIN_GAMMA", "SF_PIN", "SU_PINCOL", "PIN_HINGES", "SF_PIN_AXIS",
         ],
@@ -331,7 +331,7 @@ public enum ColoredScenePacker {
                                 ? source.velocityLimit : -1))
                     targetVelocities.append(source.targetVelocity)
                 }
-                if options.usesNewtonIntegration && type == JointType.d6 && dofCount - joint.linearDofs == 2 {
+                if type == JointType.d6 && dofCount - joint.linearDofs == 2 {
                     let k = joint.linearDofs, first = dof + k
                     let basis = SteelD6AngularPair(SIMD3<Float>(joint.dofs[k].axis), SIMD3<Float>(joint.dofs[k + 1].axis)).basis
                     dofs[first].axis = array(SIMD3<Double>(basis.first))
@@ -488,8 +488,7 @@ public enum ColoredScenePacker {
             joints[j].dofs.contains { $0.armature > 0 }
         }
         let freeArmatureTable = reserve("SF_FREE_ARMATURE", hasFreeArmature ? 3 * bodyCount : 0, in: &floatOffsets)
-        let hasLinearDamping = options.usesNewtonIntegration || input.bodies.contains { $0.linearDamping > 0 }
-        let linearDampingTable = reserve("SF_LINEAR_DAMPING", hasLinearDamping ? (bodyCount + 3) / 4 : 0, in: &floatOffsets)
+        let linearDampingTable = reserve("SF_LINEAR_DAMPING", (bodyCount + 3) / 4, in: &floatOffsets)
         if let cap = options.speculativeContactGapMax, !cap.isFinite || cap < 0 {
             throw ColoredSolverError.scene("speculative_contact_gap_max must be finite and nonnegative")
         }
@@ -707,9 +706,7 @@ public enum ColoredScenePacker {
             let body = input.bodies[b]
             sceneFloats.values[o + 31] = Float((body.kinematic ? 1 : 0) | (body.gravityDisabled ? 2 : 0) | (body.advancesKinematicPose ? 4 : 0))
             sceneFloats.values[o + 15] = Float(body.angularDamping)
-            if hasLinearDamping {
-                sceneFloats.values[4 * linearDampingTable + b] = Float(body.linearDamping)
-            }
+            sceneFloats.values[4 * linearDampingTable + b] = Float(body.linearDamping)
             sceneFloats.values[o + 19] = body.maxLinearSpeed > 0 ? Float(body.maxLinearSpeed) : -1
             sceneFloats.values[o + 23] = body.maxAngularSpeed > 0 ? Float(body.maxAngularSpeed) : -1
             sceneFloats.values[o + 27] = Float(body.maxDepenetrationSpeed)
@@ -1163,8 +1160,7 @@ public enum ColoredScenePacker {
             "VLIM_FREE": input.bodies.contains { $0.maxLinearSpeed > 0 || $0.maxAngularSpeed > 0 } ? 1 : 0,
             "JT_REVOLUTE": JointType.revolute, "JT_PRISMATIC": JointType.prismatic, "JT_BALL": JointType.ball,
             "JT_FIXED": JointType.fixed, "JT_FREE": JointType.free, "JT_D6": JointType.d6, "JT_DISTANCE": JointType.distance,
-            "BODY_LINEAR_DAMPING": hasLinearDamping ? 1 : 0,
-            "NEWTON_INTEGRATION": options.usesNewtonIntegration ? 1 : 0,
+
             "PER_DOF_DRIVE_MODE": dofs.contains { $0.driveAsRow != nil } ? 1 : 0,
             "CLIP_AUGMENTED_DRIVE": dofs.contains { $0.clampsExplicitDriveEffort } ? 1 : 0,
             "FRICTION_COMBINE": Double(options.frictionCombine.rawValue),

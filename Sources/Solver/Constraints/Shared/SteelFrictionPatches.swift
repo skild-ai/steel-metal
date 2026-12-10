@@ -370,21 +370,25 @@ extension SteelCPUSolver {
         }
         let leafCount = model.contactBodyOfShape.count
         let base = model.contactPatchLeaves.count == leafCount ? 0 : pair.world * leafCount
-        func leaf(_ shape: Int32) -> SteelContactPatchLeaf {
-            model.contactPatchLeaves[base + Int(shape)]
+        // A hand-built model may carry no leaf table, and the ground plane is
+        // shape -1: those contacts keep their own friction and no adjacency.
+        func leaf(_ shape: Int32) -> SteelContactPatchLeaf? {
+            let i = base + Int(shape)
+            return shape >= 0 && model.contactPatchLeaves.indices.contains(i) ? model.contactPatchLeaves[i] : nil
         }
         func adjacent(_ lhs: SIMD2<Int32>?, _ rhs: SIMD2<Int32>?) -> Bool {
             guard let lhs, let rhs else { return lhs == rhs }
             func side(_ x: Int32, _ y: Int32, body: Int) -> Bool {
                 if x == y { return true }
                 guard body >= 0 else { return false }
-                let p = leaf(x), q = leaf(y), sum = p.radius + q.radius
+                guard let p = leaf(x), let q = leaf(y) else { return false }
+                let sum = p.radius + q.radius
                 return simd_length_squared(p.center - q.center) <= (1 + 1e-5) * sum * sum
             }
             return side(lhs.x, rhs.x, body: a) && side(lhs.y, rhs.y, body: b)
         }
         let material = contacts.indices.map { c in
-            shapes[c].map { SIMD2(leaf($0.x).dynamicFriction, leaf($0.y).dynamicFriction) }
+            shapes[c].flatMap { s in leaf(s.x).flatMap { p in leaf(s.y).map { SIMD2(p.dynamicFriction, $0.dynamicFriction) } } }
                 ?? SIMD2(repeating: contacts[c].friction)
         }
         let angular = external ? contacts.map { freeRigidAngularFriction($0, pairId: $0.identity / SteelWarmLayout.contactsPerPair) } : []
