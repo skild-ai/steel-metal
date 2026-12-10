@@ -35,7 +35,6 @@ final class SceneFolderSolverTests: XCTestCase {
         custom.solver.options.contactSpeculativeScale = 0.75
         custom.solver.options.velocityLimitActivationFraction = 0.57
         custom.solver.options.contactWarmStart = false
-        custom.solver.options.integrator = .semiImplicitEuler
         custom.solver.options.impactModel = .steelBias
         custom.solver.options.frictionModel = .newtonFixedNormal
         custom.solver.options.massMatrixRelativeLoad = 0.003
@@ -58,7 +57,7 @@ final class SceneFolderSolverTests: XCTestCase {
             let file = url.appendingPathComponent("scene.json")
             let doc = try JSONDecoder().decode([String: JSONValue].self, from: Data(contentsOf: file))
             let native = try XCTUnwrap(doc["steel_metal_solver"]?.objectValue)
-            XCTAssertEqual(native["integrator"], .string(before.integrator.rawValue))
+            XCTAssertNil(native["integrator"])
             XCTAssertEqual(native["frictionModel"], .string(before.frictionModel.rawValue))
             XCTAssertEqual(native["impactModel"], .string(before.impactModel.rawValue))
             XCTAssertNotNil(native["massMatrixRelativeLoad"])
@@ -69,7 +68,9 @@ final class SceneFolderSolverTests: XCTestCase {
 
     func testPortableFieldsRemainEditableAndLegacyFoldersKeepNewtonDefaults() throws {
         let url = folder()
-        try SceneFolderWriter.write(scene(), to: url)
+        var authored = scene()
+        authored.solver.options.frictionModel = .steelMetal  // not Newton's default
+        try SceneFolderWriter.write(authored, to: url)
         let file = url.appendingPathComponent("scene.json")
         var doc = try JSONDecoder().decode([String: JSONValue].self, from: Data(contentsOf: file))
         var solver = try XCTUnwrap(doc["solver"]?.objectValue)
@@ -90,7 +91,6 @@ final class SceneFolderSolverTests: XCTestCase {
         XCTAssertEqual(legacy.contactSpeculativeScale, 1)
         XCTAssertEqual(legacy.velocityLimitActivationFraction, 0)
         XCTAssertFalse(legacy.contactWarmStart)
-        XCTAssertEqual(legacy.integrator, .semiImplicitEuler)
         XCTAssertEqual(legacy.frictionModel, .newtonFixedNormal)
         XCTAssertEqual(legacy.massMatrixRelativeLoad, 0)
     }
@@ -101,7 +101,8 @@ final class SceneFolderSolverTests: XCTestCase {
         let file = url.appendingPathComponent("scene.json")
         var doc = try JSONDecoder().decode([String: JSONValue].self, from: Data(contentsOf: file))
         let invalid: [[String: JSONValue]] = [
-            ["beta": .number(0.2)], ["impactModel": .string("unknown")],
+            ["beta": .number(0.2)], ["impactModel": .string("unknown")], ["integrator": .string("kineticFlows")],
+            ["notAnOption": .number(1)],
             ["constraintFamilies": .object(["articulation": .number(-1), "freeBody": .number(4)])],
         ]
         for fields in invalid {
@@ -109,5 +110,18 @@ final class SceneFolderSolverTests: XCTestCase {
             try JSONEncoder().encode(doc).write(to: file)
             XCTAssertThrowsError(try SceneCompiler.compile(SteelScene.load(from: url)))
         }
+    }
+
+    func testFoldersRecordingSemiImplicitEulerStillOpen() throws {
+        let url = folder()
+        try SceneFolderWriter.write(scene(), to: url)
+        let file = url.appendingPathComponent("scene.json")
+        var doc = try JSONDecoder().decode([String: JSONValue].self, from: Data(contentsOf: file))
+        var native = try XCTUnwrap(doc["steel_metal_solver"]?.objectValue)
+        let expected = try snapshot(SceneCompiler.compile(SteelScene.load(from: url)).options)
+        native["integrator"] = .string("semiImplicitEuler")
+        doc["steel_metal_solver"] = .object(native)
+        try JSONEncoder().encode(doc).write(to: file)
+        XCTAssertEqual(try snapshot(SceneCompiler.compile(SteelScene.load(from: url)).options), expected)
     }
 }

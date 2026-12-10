@@ -39,7 +39,7 @@ final class SceneFolderKinematicsTests: XCTestCase {
         XCTAssertEqual(restored.joints.first?.velocity, root.velocity)
     }
 
-    func testArticulatedBodyOrderAndD6TwistsMatchEachIntegrator() throws {
+    func testArticulatedBodyOrderAndD6TwistsMatchTheSolver() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -54,15 +54,13 @@ final class SceneFolderKinematicsTests: XCTestCase {
         joint.position = [0.5, 0.3, 0.8]
         joint.velocity = [-1, 0.25, 2]
         scene.joints = [.fixed("Mount", parent: nil, child: 1, parentFrame: .translation(0, 2, 3)), joint]
-        var angularVelocities = [SIMD3<Double>]()
-        for integrator in [SteelIntegrator.kineticFlows, .semiImplicitEuler] {
-            scene.solver.options.integrator = integrator
+        do {
             let compiled = try SceneCompiler.compile(scene)
             let solver = try SteelCPUSolver(
                 model: compiled.model, options: compiled.options, configuration: compiled.configuration,
                 capacity: compiled.capacity)
             let expected = compiled.bodyStates(solver.worldBodyStates(compiled.initialState))
-            let destination = folder.appendingPathComponent(integrator.rawValue)
+            let destination = folder.appendingPathComponent("scene")
             try SceneFolderWriter.write(scene, to: destination)
             let bodies = try SteelScene.load(from: destination).bodies
             let twists = try XCTUnwrap(bodies.twist)
@@ -76,8 +74,6 @@ final class SceneFolderKinematicsTests: XCTestCase {
                 XCTAssertLessThan(
                     simd_distance(twists[index].angular, SIMD3<Double>(expected[index].angularVelocity)), 1e-5)
             }
-            angularVelocities.append(twists[0].angular)
         }
-        XCTAssertGreaterThan(simd_distance(angularVelocities[0], angularVelocities[1]), 0.1)
     }
 }

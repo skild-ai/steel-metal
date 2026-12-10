@@ -19,7 +19,7 @@ final class SteelParentWrenchTests: XCTestCase {
     private func at(_ position: F3) -> Transform { Transform(position: position, rotation: Quat(real: 1, imag: .zero)) }
 
     private var options: SteelOptions {
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.observables = [.bodyParentForce]
         options.iterations = 32
         return options
@@ -349,9 +349,6 @@ final class SteelParentWrenchTests: XCTestCase {
             }
         }
         let model = chain(2)
-        var kinetic = SteelOptions()
-        kinetic.observables = [.bodyParentForce]
-        rejects(try SteelMetalSolver(model: model, options: kinetic), "kinetic flows")
         // The chain's tip pinned back to the world.
         let pin = SteelLoopClosure(
             bodyA: -1, bodyB: 1, rA: F3(2 * length, 0, 2), rB: F3(length, 0, 0), lockRotation: false)

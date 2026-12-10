@@ -264,8 +264,9 @@ class Sim:
     See Documentation/PythonAPI.md for colored mode's feature limits.
 
     Serial solver configuration (Newton's names, Documentation/Modes.md):
-    ``contact_response`` "immediate" or "propagation", ``preset`` "default" or
-    "newton" (``SteelOptions.newtonSteel``). ``on_failure`` is what a step does
+    ``contact_response`` "immediate" or "propagation", ``preset`` "default"
+    (Newton ``SolverSteel``'s defaults) or "scene" (an imported model's solver
+    block). ``on_failure`` is what a step does
     when a world fails (row capacity or non-finite state): "raise" (the step
     raises; stepping raises SimFailedError until the failed worlds are
     restored), "isolate" (flag them in ``failed`` and keep going) or "reset"
@@ -288,6 +289,8 @@ class Sim:
     collision producer allocates across the batch. It is independent of the
     solver's per-world pair limit and the broad-phase candidate capacity.
     Exceeding the aggregate budget reports a batch capacity failure.
+    ``mass_matrix_relative_load`` loads the factored mass matrix as
+    ``H + load * diag(H)``; the default 0 factors ``H`` as Newton does.
     """
 
     OUTPUTS = ("joint_q", "joint_qd", "body_position", "body_rotation")
@@ -315,7 +318,11 @@ class Sim:
                  speculative_contact_gap_max: Optional[float] = None,
                  body_pair_reduction: Optional[bool] = None, body_pair_cell_size: Optional[float] = None,
                  update_mass_matrix_interval: Optional[int] = None,
+                 mass_matrix_relative_load: Optional[float] = None,
                  contact_regularization: Optional[float] = None, observables=(), contact_probe_kernels: bool = False):
+        if preset == "newton":
+            raise InvalidArgumentError('preset="newton" was removed: the default preset is now Newton SolverSteel\'s '
+                                       'defaults, so drop the argument or pass preset="default"')
         if contact_response is None:
             contact_response = "scene" if preset == "scene" else "auto"
         for name, value, table in (("contact_response", contact_response, native.CONTACT_RESPONSE),
@@ -400,6 +407,7 @@ class Sim:
             "free_rigid_rolling_friction": free_rigid_rolling_friction,
             "body_pair_cell_size": body_pair_cell_size,
             "speculative_contact_gap_max": speculative_contact_gap_max,
+            "mass_matrix_relative_load": mass_matrix_relative_load,
         }
         for name, value in float_overrides.items():
             if value is not None:
@@ -1091,7 +1099,7 @@ class Sim:
         subtree; drives, limits and joint torques act through the motion. A sleeping link keeps its
         last value. ``reset``, ``reset_history`` and ``set_state`` zero the affected worlds;
         ``branch`` and ``restore`` copy it with the rest of the state. Request it with
-        ``observables="body_parent_f"`` (serial solver, ``preset="newton"``).
+        ``observables="body_parent_f"`` (serial solver).
         """
         self._check_open()
         if "body_parent_f" not in self._buffers:

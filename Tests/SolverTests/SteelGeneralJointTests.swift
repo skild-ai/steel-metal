@@ -53,7 +53,7 @@ final class SteelGeneralJointTests: XCTestCase {
         XCTAssertEqual(actual.qd[255], 0.02, accuracy: 0.0001)
         compare(actual, expected, tolerance: 0.0001)
 
-        // Exercise the default integrator as well as the Newton specialization.
+        // Exercise the default options as well.
         let native = try SteelMetalSolver(model: exact)
         native.upload(initial)
         try native.run(steps: 1, dt: 0.01)
@@ -92,7 +92,7 @@ final class SteelGeneralJointTests: XCTestCase {
         let (cpu, metal, gpu) = try runMatched(model, initial: initial, steps: 2, dt: 0.01)
         XCTAssertEqual(gpu.groupedMassFactorCount, 1)
         let input = try ColoredSceneInput(name: "300 sliders", model: model, state: initial,
-            options: .newtonSteel, frameDuration: 0.01, substeps: 1)
+            options: SteelOptions(), frameDuration: 0.01, substeps: 1)
         let colored = try ColoredSolver(scene: ColoredScenePacker.pack(input),
             device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
         try colored.uploadControls(initial)
@@ -116,7 +116,7 @@ final class SteelGeneralJointTests: XCTestCase {
         var state = SteelState(model: model)
         state.appliedTau = (0..<count).map { $0 % 2 == 0 ? 4 : -2 }
         let input = try ColoredSceneInput(name: "273 independent sliders", model: model, state: state,
-            options: .newtonSteel, frameDuration: 0.01, substeps: 1)
+            options: SteelOptions(), frameDuration: 0.01, substeps: 1)
         let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input),
             device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
         try solver.uploadControls(state)
@@ -171,7 +171,6 @@ final class SteelGeneralJointTests: XCTestCase {
         initial.targetPos[1] = -0.4
         initial.qd = [1, 0.3, 0.9]
         var options = SteelOptions()
-        options.integrator = .semiImplicitEuler
         let reference = SteelCPUSolver(model: model, options: options)
         let pose = reference.worldBodyStates(initial)[0].pose
         let expectedRotation = Quat(angle: 0.4, axis: F3(1, 0, 0)) * Quat(angle: -0.3, axis: F3(0, 0, 1))
@@ -245,15 +244,11 @@ final class SteelGeneralJointTests: XCTestCase {
         model.groundEnabled = false
         var initial = SteelState(model: model)
         initial.qd = [0.2, -0.9, 0, 0, 0.8, 0]
-        for integrator in SteelIntegrator.allCases {
-            let (expected, actual, _) = try runMatched(model, initial: initial, steps: 1, dt: 0.01) {
-                $0.integrator = integrator
-            }
-            XCTAssertEqual(actual.qd[0], 0.2 * 0.98, accuracy: 0.0001)
-            XCTAssertEqual(actual.qd[1], -0.3 * 0.98, accuracy: 0.0001)
-            XCTAssertEqual(actual.qd[4], 0.5 * 0.96, accuracy: 0.0001)
-            compare(actual, expected, tolerance: 0.0001)
-        }
+        let (expected, actual, _) = try runMatched(model, initial: initial, steps: 1, dt: 0.01)
+        XCTAssertEqual(actual.qd[0], 0.2 * 0.98, accuracy: 0.0001)
+        XCTAssertEqual(actual.qd[1], -0.3 * 0.98, accuracy: 0.0001)
+        XCTAssertEqual(actual.qd[4], 0.5 * 0.96, accuracy: 0.0001)
+        compare(actual, expected, tolerance: 0.0001)
     }
 
     func testPrescribedJointKeepsItsInputWhileTheNeighborAccelerates() throws {
@@ -345,7 +340,6 @@ final class SteelGeneralJointTests: XCTestCase {
         configure: (inout SteelOptions) -> Void = { _ in }
     ) throws -> (SteelState, SteelState, SteelMetalSolver) {
         var options = SteelOptions()
-        options.integrator = .semiImplicitEuler
         options.angularDamping = 0
         options.iterations = 8
         options.velocityIterations = 2

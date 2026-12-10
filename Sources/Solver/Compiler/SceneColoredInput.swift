@@ -65,6 +65,7 @@ extension SceneCompiler {
         var bounded = false
         input.joints = try order.map { j in
             let source = description.joints[j], location = "joints[\(j)] (\(source.name))"
+            if let issue = builder.ballSpringIssue(j) { throw SceneCompileError.unsupported(issue) }
             let kind: ColoredSceneInput.JointKind
             var linearDofs = 0
             switch source.kind {

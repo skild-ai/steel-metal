@@ -48,10 +48,16 @@ def test_row_capacity_overflow():
     ([sm.Link(axis=(0.0, 0.0, 0.0))], "axis"),
     ([sm.Link(limits=(1.0, -1.0))], "limit_lower"),
     ([sm.Link(joint="fixed", passive_damping=1.0)], "passive"),
+    ([sm.Link(), sm.Link(joint="ball", parent=0, passive_stiffness=12.0)], "no passive stiffness"),
 ])
 def test_invalid_models_are_rejected(links, message):
     with pytest.raises(sm.InvalidArgumentError, match=message):
         sm.Sim(sm.Model().add_articulation(links), worlds=1)
+
+
+def test_ball_passive_damping_is_accepted():
+    sm.Sim(sm.Model().add_articulation([sm.Link(), sm.Link(joint="ball", parent=0, passive_damping=0.7)]),
+           worlds=1).close()
 
 
 def test_invalid_sim_arguments():
@@ -62,6 +68,9 @@ def test_invalid_sim_arguments():
         sm.Sim(model, worlds=1, dt=0.0)
     with pytest.raises(sm.InvalidArgumentError, match="preset"):
         sm.Sim(model, worlds=1, preset="fastest")
+    # The defaults are Newton's: there is no separate "newton" preset.
+    with pytest.raises(sm.InvalidArgumentError, match='preset="default"'):
+        sm.Sim(model, worlds=1, preset="newton")
     with pytest.raises(sm.InvalidArgumentError, match="no links"):
         sm.Sim(sm.Model(), worlds=1)
 
@@ -95,7 +104,7 @@ def test_model_above_former_256_dof_limit():
     links = [sm.Link(parent=i - 1, joint="prismatic", axis=(1, 0, 0), mass=1,
                      inertia=(1, 1, 1), armature=1) for i in range(count)]
     model = sm.Model(gravity=(0, 0, 0)).add_articulation(links)
-    with sm.Sim(model, worlds=1, dt=0.01, preset="newton") as sim:
+    with sm.Sim(model, worlds=1, dt=0.01) as sim:
         # Each joint carries its subtree mass under a common unit acceleration.
         effort = sim.joint_torque.numpy()[0]
         effort[:] = np.arange(count, 0, -1)

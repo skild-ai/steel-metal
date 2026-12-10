@@ -36,7 +36,7 @@ final class SteelContactParityTests: XCTestCase {
         model.contactBodyOfShape = [0, -1]
         let stream = pointContact(bodyPoint: .zero, worldPoint: .zero)
         func check(_ k: Int, _ velocities: Int, _ gap: Float, _ expectedX: Float, _ rowCount: Int) throws {
-            var options = SteelOptions.newtonSteel
+            var options = SteelOptions()
             options.iterations = 2
             options.velocityIterations = velocities
             options.angularDamping = 0
@@ -73,7 +73,7 @@ final class SteelContactParityTests: XCTestCase {
         var model = freeBody(gravity: F3(2, 0, -10))
         model.contactBodyOfShape = [0, -1]
         let stream = pointContact(bodyPoint: .zero, worldPoint: .zero)
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.iterations = 2
         options.velocityIterations = 0
         options.contactWarmStart = true
@@ -122,7 +122,7 @@ final class SteelContactParityTests: XCTestCase {
         let afterNormal = incoming - (incoming.z / normalResponse.z) * normalResponse
         var impulses: [F3] = []
         for mode in [SteelFrictionModel.newtonBisection, .newtonBisectionDeSaxce, .newtonCoulombNewton] {
-            var settings = SteelOptions.newtonSteel
+            var settings = SteelOptions()
             settings.iterations = 1
             settings.velocityIterations = 0
             settings.angularDamping = 0
@@ -165,7 +165,7 @@ final class SteelContactParityTests: XCTestCase {
         let point = F3(0.6, 0.35, -0.45)
         let stream = pointContact(bodyPoint: point, worldPoint: point)
         func velocity(_ mode: SteelFrictionModel) throws -> [Float] {
-            var options = SteelOptions.newtonSteel
+            var options = SteelOptions()
             options.iterations = 1
             options.frictionModel = mode
             options.frictionAnchorBeta = 0
@@ -186,7 +186,7 @@ final class SteelContactParityTests: XCTestCase {
 
     func testCPUReportsMetalContactLawsBeforeStepping() throws {
         let model = freeBody()
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.frictionModel = .newtonBisection
         XCTAssertThrowsError(try SteelCPUSolver(model: model, options: options, configuration: .immediate))
         let solver = SteelCPUSolver(model: model)
@@ -197,11 +197,11 @@ final class SteelContactParityTests: XCTestCase {
 
         var adhesive = model
         adhesive.groundAdhesion = 2
-        XCTAssertThrowsError(try SteelCPUSolver(model: adhesive, options: .newtonSteel, configuration: .immediate))
+        XCTAssertThrowsError(try SteelCPUSolver(model: adhesive, options: SteelOptions(), configuration: .immediate))
     }
 
     func testContactLawRejectsIncompatibleSolverSettings() throws {
-        var serial = SteelOptions.newtonSteel
+        var serial = SteelOptions()
         serial.sleepEnabled = true
         XCTAssertThrowsError(try SteelMetalSolver(
             model: freeBody(), options: serial, articulatedContactResponse: .propagation)
@@ -220,7 +220,7 @@ final class SteelContactParityTests: XCTestCase {
         let state = SteelState(model: model)
         var colored = try ColoredSceneInput(
             name: "incompatible contact laws", model: model, state: state,
-            options: .newtonSteel, frameDuration: Double(dt), substeps: 1)
+            options: SteelOptions(), frameDuration: Double(dt), substeps: 1)
         colored.options.frictionMode = .bisection
         colored.options.frictionAnchorBeta = nil
         colored.options.regularization = 0.02
@@ -293,7 +293,7 @@ final class SteelContactParityTests: XCTestCase {
     }
 
     func testSerialAdhesivePointHoldsInTensionAndReleasesOutsidePairGap() throws {
-        var settings = SteelOptions.newtonSteel
+        var settings = SteelOptions()
         settings.iterations = 4
         settings.velocityIterations = 0
         settings.contactWarmStart = true
@@ -335,7 +335,7 @@ final class SteelContactParityTests: XCTestCase {
             var model = freeBody(position: F3(0, 0, 0.01 + gap), gravity: F3(4, 0, 10), sphere: true)
             model.bodyAdhesion = [9]
             model.groundAdhesion = 13
-            var options = SteelOptions.newtonSteel
+            var options = SteelOptions()
             options.contactMargin = 0.004
             options.iterations = 8
             options.velocityIterations = 0

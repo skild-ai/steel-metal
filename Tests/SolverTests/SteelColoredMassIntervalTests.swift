@@ -31,7 +31,7 @@ final class SteelColoredMassIntervalTests: XCTestCase {
         var state = SteelState(model: model)
         state.q[1] = 1
         state.qd[1] = radialRate
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.massMatrixInterval = interval
         options.frictionAnchorBeta = 0
         options.velocityIterations = 0
@@ -65,7 +65,7 @@ final class SteelColoredMassIntervalTests: XCTestCase {
         var initial = SteelState(model: model)
         initial.qd = [2, 2, 2, 0, 0, 2, 0, 0, 0, 2]
         for (cfm, sequenced): (Float, Bool) in [(0, false), (1, false), (1, true)] {
-            var options = SteelOptions.newtonSteel
+            var options = SteelOptions()
             options.cfm = cfm
             options.angularDamping = 0
             options.iterations = 1
@@ -101,7 +101,7 @@ final class SteelColoredMassIntervalTests: XCTestCase {
         var state = SteelState(model: model)
         state.q = [0, 1, 0, 1]
         state.qd = [0, radialRate, 0, radialRate]
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.massMatrixInterval = 100
         var input = try ColoredSceneInput(name: "two radial sliders", model: model, state: state, options: options, frameDuration: Double(dt), substeps: 1)
         input.localWorldCount = 2

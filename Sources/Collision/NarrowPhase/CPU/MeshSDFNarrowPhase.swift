@@ -103,23 +103,25 @@ extension CPUNarrowPhase {
                   rank: Self.rank(-gap), c)
         }
 
-        /// A mesh-mesh edge candidate. Every candidate competes for the spatial slots, an inner one
-        /// outranking any outer one (rank: the inner flag over the top 21 ordered-score bits); only
-        /// inner candidates take the deepest slot of their bin and a voxel slot, the cell taken in
-        /// the frame and size of the mesh that owns the edge.
+        /// A mesh-mesh edge candidate. It competes for the spatial slots, the deepest slot of its bin
+        /// and a voxel slot (the cell taken in the frame and size of the mesh that owns the edge),
+        /// an inner one outranking any outer one in each (rank: the inner flag over the top 21
+        /// ordered-score bits). Unlike Newton, outer candidates take the deepest and voxel slots
+        /// that no inner one holds: a face approaching another inside the speculative gap is
+        /// otherwise outranked spatially by farther, wider edges and gets no contact.
         mutating func offerTiered(
             _ c: MeshCandidate, inner: Bool, owner: (position: F3, orientation: Quat),
             ownerSize: F3, ownerGrid: SIMD3<Int>
         ) {
             let point = c.point, gap = c.gap
             let bin = Self.bin(c.normal), base = bin * (Self.directions + 1)
+            let tier: UInt32 = inner ? 1 << 21 : 0
             for (i, score) in spatialScores(point, bin: bin).enumerated() {
-                offer(base + i, rank: (inner ? 1 << 21 : 0) | Self.orderedScore(score) >> 11, c)
+                offer(base + i, rank: tier | Self.orderedScore(score) >> 11, c)
             }
-            guard inner else { return }
-            offer(base + Self.directions, rank: Self.rank(-gap), c)
+            offer(base + Self.directions, rank: tier | Self.orderedScore(-gap) >> 11, c)
             offer(Self.voxelSlot(point, center: owner.position, orientation: owner.orientation, size: ownerSize,
-                                 grid: ownerGrid), rank: Self.rank(-gap), c)
+                                 grid: ownerGrid), rank: tier | Self.orderedScore(-gap) >> 11, c)
         }
 
         /// Each winner once, at its first slot, in slot order.
@@ -169,16 +171,17 @@ extension CPUNarrowPhase {
                 let ownerGrid = MeshReduction.voxelGrid(ownerSize)
                 for (index, edge) in source.meshEdges.prefix(0x03ff_ffff).enumerated() {
                     let v0 = offset + rotation.act(edge.v0), v1 = offset + rotation.act(edge.v1)
-                    guard let found = edgeContact(targetField, v0, v1, owned: edge.owned, reach: margin,
-                                                  precision: surfaceMargins) else { continue }
-                    let outward = targetPose.orientation.act(found.direction)
-                    let point = targetPose.position + targetPose.orientation.act(found.local)
-                    let onTarget = point - found.gap * outward
-                    let candidate = MeshCandidate(
-                        pointA: side == 0 ? point : onTarget, pointB: side == 0 ? onTarget : point,
-                        normal: side == 0 ? -outward : outward, id: side << 28 | index << 2 | Int(found.endpoint))
-                    reduction.offerTiered(candidate, inner: candidate.gap < inner, owner: sourcePose,
-                                          ownerSize: ownerSize, ownerGrid: ownerGrid)
+                    for found in edgeContacts(targetField, v0, v1, owned: edge.owned, reach: margin,
+                                              precision: surfaceMargins) {
+                        let outward = targetPose.orientation.act(found.direction)
+                        let point = targetPose.position + targetPose.orientation.act(found.local)
+                        let onTarget = point - found.gap * outward
+                        let candidate = MeshCandidate(
+                            pointA: side == 0 ? point : onTarget, pointB: side == 0 ? onTarget : point,
+                            normal: side == 0 ? -outward : outward, id: side << 28 | index << 2 | Int(found.endpoint))
+                        reduction.offerTiered(candidate, inner: candidate.gap < inner, owner: sourcePose,
+                                              ownerSize: ownerSize, ownerGrid: ownerGrid)
+                    }
                 }
             }
         } else {
@@ -312,22 +315,40 @@ extension CPUNarrowPhase {
     /// is (0 interior, 1 `v0`, 2 `v1`). An edge whose midpoint is past half its length plus the
     /// reach has none, as a penetration that fails the inner cull of a 1-Lipschitz field, and an
     /// endpoint the edge does not own (each corner is reported by its one owning edge).
-    private static func edgeContact(_ field: MeshSDF, _ v0: F3, _ v1: F3, owned: UInt32, reach: Float,
-                                    precision: Float) -> (local: F3, gap: Float, direction: F3, endpoint: UInt32)? {
+    /// An edge's contacts: the search winner, and (unlike Newton) each owned endpoint as deep as
+    /// it within the search precision, so a face lying flat on another keeps its corners.
+    private static func edgeContacts(_ field: MeshSDF, _ v0: F3, _ v1: F3, owned: UInt32, reach: Float,
+                                     precision: Float) -> [(local: F3, gap: Float, direction: F3, endpoint: UInt32)] {
         let center = 0.5 * (v0 + v1)
         let midpoint = sampleClamped(field, center)
         let halfLength = 0.5 * distance(v0, v1)
-        guard midpoint <= halfLength + reach else { return nil }
-        var (gap, local, endpoint) = edgeSearch(field, v0, v1, midpoint, precision: precision)
+        guard midpoint <= halfLength + reach else { return [] }
+        let (gap, local, endpoint, ends) = edgeSearch(field, v0, v1, midpoint, precision: precision)
         if gap < precision {
             let cull = halfLength + precision
             let upper = field.origin + F3(field.dimensions &- 1) * field.cellSize
             if length_squared(center - simd_clamp(center, field.origin, upper)) > cull * cull || midpoint > cull {
-                return nil
+                return []
             }
         }
-        if endpoint != 0, owned & endpoint == 0 { return nil }
-        guard gap <= reach else { return nil }
+        var found: [(local: F3, gap: Float, direction: F3, endpoint: UInt32)] = []
+        if (endpoint == 0 || owned & endpoint != 0) && gap <= reach {
+            found.append(edgeContact(field, local, gap, endpoint))
+        }
+        // Without surface margins the tie still covers an edge tilted by up to 10 µrad, so a face
+        // flat to float rounding keeps its corners.
+        let tie = max(0.5 * min(precision, 0.5 * length(field.cellSize)), 2e-5 * halfLength)
+        for part: UInt32 in [1, 2] where part != endpoint && owned & part != 0 {
+            let depth = part == 1 ? ends.x : ends.y
+            if depth <= gap + tie, depth <= reach { found.append(edgeContact(field, part == 1 ? v0 : v1, depth, part)) }
+        }
+        return found
+    }
+
+    /// One edge contact at `local` with the field's gap there.
+    private static func edgeContact(_ field: MeshSDF, _ local: F3, _ gap: Float, _ endpoint: UInt32)
+        -> (local: F3, gap: Float, direction: F3, endpoint: UInt32) {
+        var gap = gap
         var direction = contactGradient(field, local)
         if gap < 0, length_squared(direction) < 1e-6 {
             // Inside the mesh where the field has no usable gradient (a medial point): the exact
@@ -349,7 +370,7 @@ extension CPUNarrowPhase {
     /// for the pair), then both endpoints, since a nonconvex field can have a deeper well at
     /// either end. `endpoint` is 0 for an interior point, 1 for v0 and 2 for v1.
     private static func edgeSearch(_ field: MeshSDF, _ v0: F3, _ v1: F3, _ midpoint: Float, precision: Float)
-        -> (gap: Float, point: F3, endpoint: UInt32) {
+        -> (gap: Float, point: F3, endpoint: UInt32, ends: SIMD2<Float>) {
         let golden: Float = 0.381966011
         let edge = v1 - v0
         let length2 = length_squared(edge)
@@ -412,6 +433,6 @@ extension CPUNarrowPhase {
         if f0 < best { (bestT, best, endpoint) = (0, f0, 1) }
         let f1 = f(1)
         if f1 < best { (bestT, best, endpoint) = (1, f1, 2) }
-        return (best, v0 + edge * bestT, endpoint)
+        return (best, v0 + edge * bestT, endpoint, SIMD2(f0, f1))
     }
 }

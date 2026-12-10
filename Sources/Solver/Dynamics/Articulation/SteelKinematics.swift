@@ -151,7 +151,7 @@ extension SteelModel {
 extension CompiledScene {
     /// Authored body poses and COM twists reconstructed without allocating a dynamics or contact solver.
     package func initialBodyStates() -> [SceneBodyState] {
-        let model = model.integrated(by: options.integrator)
+        let model = model.integrated()
         var poses = Array(repeating: Transform.identity, count: model.bodyCount)
         var coms = Array(repeating: F3.zero, count: model.bodyCount)
         var velocities = Array(repeating: SpatialVector.zero, count: model.bodyCount)

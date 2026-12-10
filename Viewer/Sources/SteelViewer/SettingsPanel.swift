@@ -89,7 +89,7 @@ struct SettingsPanel: View {
                     get: { model.settings.preset }, set: { preset in model.change { $0.preset = preset } })
             ) {
                 Text("as loaded").tag(SimulationSettings.Preset.loaded)
-                Text("Newton SolverSteel").tag(SimulationSettings.Preset.newtonSteel)
+                Text("defaults").tag(SimulationSettings.Preset.defaults)
             }
             HStack {
                 Text("Gravity")

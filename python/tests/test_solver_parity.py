@@ -21,8 +21,9 @@ def test_contact_supports_the_tip_of_a_160_joint_chain(mode):
                 shape=sm.Sphere(.1) if i == depth - 1 else None)
         for i in range(depth)
     ])
-    with sm.Sim(model, 1, solve_mode=mode, dt=dt, preset="newton",
-                contact_regularization=0., observables=("contact_f",)) as sim:
+    with sm.Sim(model, 1, solve_mode=mode, dt=dt,
+                contact_regularization=0.,
+                observables=("contact_f",)) as sim:
         sim.step(4)
         # The freely extending joints let every other body fall. The ground
         # supports exactly the mass of the distal sphere.
@@ -40,7 +41,7 @@ def test_contact_supports_the_tip_of_a_160_joint_chain(mode):
 def test_colored_history_reset_preserves_published_state_forces_controls_and_clock():
     model = sm.Model(gravity=(0, 0, -10), ground=sm.Ground()).add_articulation([
         sm.Link(joint="free", shape=sm.Sphere(.1), parent_anchor=sm.Pose((0, 0, .1)))])
-    with sm.Sim(model, 2, solve_mode="colored", preset="newton", dt=.01, observables=["contact_f"]) as sim:
+    with sm.Sim(model, 2, solve_mode="colored", dt=.01, observables=["contact_f"]) as sim:
         sim.step(4, joint_torque=np.zeros((2, 6), np.float32))
         q, v = sim.joint_q.numpy().copy(), sim.joint_qd.numpy().copy()
         positions, t = sim.body_position.numpy().copy(), sim.time
@@ -83,7 +84,7 @@ def test_contact_friction_position_budget_and_gap(mode, budget, gap, expected):
     model.add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1), friction=.5,
                                     parent_anchor=sm.Pose(position=(0., 0., .1)),
                                     inertia=(1., 1., 1.), armature=0.)])
-    with sm.Sim(model, 1, dt=.01, preset="newton", solve_mode=mode, iterations=2,
+    with sm.Sim(model, 1, dt=.01, solve_mode=mode, iterations=2,
                 contact_warmstart=False, friction_anchor_beta=0., contact_friction_position_iterations=budget,
                 contact_friction_gap_max=gap) as sim:
         sim.step(1)
@@ -106,33 +107,33 @@ def test_python_contact_law_and_tensile_force(law):
     model = sm.Model(gravity=(0, 0, .5), ground=sm.Ground(adhesion=2.0))
     model.add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1), inertia=(.1, .1, .1),
                                     parent_anchor=sm.Pose(position=(0, 0, .1)))])
-    with sm.Sim(model, 1, dt=.005, friction_law=law, preset="newton", contact_regularization=0) as sim:
+    with sm.Sim(model, 1, dt=.005, friction_law=law, contact_regularization=0) as sim:
         for _ in range(40):
             sim.step(1)
         assert abs(float(sim.body_position.numpy()[0, 0, 2]) - .1) < .001
 
 
+# Sleep needs physical support (Newton's rule, see
+# test_reference_sleep_requires_actual_support_in_zero_gravity), so the wake
+# tests use a slider on a fixed root: a supported island that sleeps in zero g.
+def _supported_slider(mass=1.):
+    return sm.Model(gravity=(0., 0., 0.)).add_articulation([
+        sm.Link(joint="fixed"), sm.Link(joint="prismatic", parent=0, axis=(1., 0., 0.), mass=mass,
+                                        inertia=(mass, mass, mass))])
+
+
 @pytest.mark.parametrize("mode", ["serial", "colored"])
-def test_body_wrench_wakes_one_world_and_adds_to_free_joint_force(mode):
-    model = sm.Model(gravity=(0, 0, 0)).add_articulation([
-        sm.Link(joint="free", mass=2., inertia=(2., 2., 2.), angular_damping=0.)])
-    with sm.Sim(model, 2, solve_mode=mode, dt=.01, sleeping=True, sleep_steps=2) as sim:
+def test_body_wrench_wakes_one_world_and_adds_to_its_joint_force(mode):
+    with sm.Sim(_supported_slider(2.), 2, solve_mode=mode, dt=.01, sleeping=True, sleep_steps=2) as sim:
         for _ in range(4):
             sim.step(1)
-        np.testing.assert_array_equal(sim.body_awake, [[False], [False]])
-        assert sim.body_wrench.shape == (2, 1, 6)
-        sim.body_wrench.numpy()[1, 0] = [4., 0., 0., 0., 0., 2.]
-        tau = np.zeros((2, 6), np.float32)
-        tau[1, 1] = 2.
+        np.testing.assert_array_equal(sim.body_awake[:, 1], [False, False])
+        assert sim.body_wrench.shape == (2, 2, 6)
+        sim.body_wrench.numpy()[1, 1] = [4., 0., 0., 0., 0., 2.]
         sim.step(1)
-        expected = np.array([[0.] * 6, [.02, 0., 0., 0., 0., .01]])
-        np.testing.assert_allclose(sim.joint_qd.numpy(), expected, atol=2e-6)
-        np.testing.assert_array_equal(sim.body_awake, [[False], [True]])
-        sim.step(1, joint_torque=tau)
-        combined = 2 * expected + tau * .005
-        np.testing.assert_allclose(sim.joint_qd.numpy(), combined, atol=2e-6)
-        sim.step(1, body_wrench=0., joint_torque=0.)
-        np.testing.assert_allclose(sim.joint_qd.numpy(), combined, atol=2e-6)
+        # Only the slider's axis takes the wrench: dt * 4 / 2.
+        np.testing.assert_allclose(sim.joint_qd.numpy()[:, 0], [0., .02], atol=2e-6)
+        np.testing.assert_array_equal(sim.body_awake[:, 1], [False, True])
 
 
 @pytest.mark.parametrize("mode,contacts", [("serial", "built-in"), ("serial", "pipeline"), ("colored", "auto")])
@@ -140,7 +141,7 @@ def test_live_shape_friction_stays_world_local_and_survives_reset(mode, contacts
     model = sm.Model(gravity=(2, 0, -10), ground=sm.Ground(friction=0.))
     model.add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1), friction=0., inertia=(1., 1., 1.),
                                     parent_anchor=sm.Pose(position=(0., 0., .1)))])
-    with sm.Sim(model, 2, dt=.01, preset="newton", solve_mode=mode, contacts=contacts,
+    with sm.Sim(model, 2, dt=.01, solve_mode=mode, contacts=contacts,
                 iterations=4, friction_anchor_beta=0.) as sim:
         sim.step(1)
         q = sim.joint_q.numpy()
@@ -168,7 +169,7 @@ def test_live_shape_restitution_changes_the_next_impact(mode, contacts):
     model = sm.Model(gravity=(0, 0, 0), ground=sm.Ground(friction=0., restitution=0.))
     model.add_articulation([sm.Link(joint="free", mass=1., shape=sm.Sphere(.1), restitution=0.,
                                     inertia=(1., 1., 1.), parent_anchor=sm.Pose(position=(0., 0., .1)))])
-    with sm.Sim(model, 2, dt=.005, solve_mode=mode, contacts=contacts, preset="newton") as sim:
+    with sm.Sim(model, 2, dt=.005, solve_mode=mode, contacts=contacts) as sim:
         q = sim.joint_q.numpy().copy()
         qd = sim.joint_qd.numpy().copy()
         qd[:, 2] = -2.
@@ -185,7 +186,7 @@ def test_changed_joint_frames_match_fresh_factor_off_cadence(mode):
     # The analytic hinge response checks the parallel-axis shift of the selected world.
     model = sm.Model(gravity=(0, 0, 0)).add_articulation([
         sm.Link(joint="revolute", mass=2., inertia=(.25, .25, .25))])
-    with sm.Sim(model, 2, solve_mode=mode, preset="newton", dt=.01, update_mass_matrix_interval=100) as sim:
+    with sm.Sim(model, 2, solve_mode=mode, dt=.01, update_mass_matrix_interval=100) as sim:
         sim.step(1)
         q, qd, time = sim.joint_q.numpy().copy(), sim.joint_qd.numpy().copy(), sim.time
         sim.update_link_frames(0, parent=sm.Pose((.1, 0, 0)), child=sm.Pose((-.5, 0, 0)), world=1)
@@ -212,7 +213,7 @@ def test_live_drive_effort_limit_matches_pinned_newton(mode, augmented, initial_
     model = sm.Model(gravity=(0., 0., 0.)).add_articulation([
         sm.Link(joint="prismatic", axis=(1., 0., 0.), mass=2., armature=.1, stiffness=400., damping=15.,
                 effort_limit=initial_cap, clamp_explicit_drive_effort=augmented)])
-    with sm.Sim(model, 2, solve_mode=mode, preset="newton", dt=1/120, iterations=16,
+    with sm.Sim(model, 2, solve_mode=mode, dt=1/120, iterations=16,
                 update_mass_matrix_interval=100) as sim:
         sim.step(1)
         sim.update_joint_dof(0, effort=1., world=1)
@@ -233,7 +234,7 @@ def test_live_dof_properties_refresh_without_reset(mode):
     model = sm.Model(gravity=(0, 0, 0)).add_articulation([
         sm.Link(joint="prismatic", axis=(1., 0., 0.), mass=2., inertia=(1., 1., 1.),
                 armature=1., stiffness=1., damping=.5, passive_damping=.1)])
-    with sm.Sim(model, 2, solve_mode=mode, preset="newton", dt=.01) as sim:
+    with sm.Sim(model, 2, solve_mode=mode, dt=.01) as sim:
         sim.step(1, joint_torque=3., target_pos=0.)
         q, qd = sim.joint_q.numpy(), sim.joint_qd.numpy()
         before = q.copy(), qd.copy(), sim.time
@@ -250,7 +251,7 @@ def test_live_dof_properties_refresh_without_reset(mode):
 def test_live_inertia_refreshes_only_selected_world_and_keeps_state(mode):
     model = sm.Model(gravity=(0, 0, 0)).add_articulation([
         sm.Link(joint="free", mass=1., inertia=(1., 1., 1.), angular_damping=0.)])
-    with sm.Sim(model, 2, solve_mode=mode, preset="newton", dt=.01) as sim:
+    with sm.Sim(model, 2, solve_mode=mode, dt=.01) as sim:
         positions = sim.joint_q.numpy()
         velocity = sim.joint_qd.numpy()
         sim.step(1, body_wrench=[2., 0., 0., 0., 0., 3.])
@@ -277,7 +278,7 @@ def test_local_world_gravity_drives_free_and_articulated_bodies_after_reset(mode
     model.add_articulation([sm.Link(joint="fixed", mass=2.)])
     model.add_articulation([sm.Link(joint="prismatic", axis=(1, 0, 0), mass=1., gravity_scale=0.)])
     initial = np.array([[0., -4., 0.], [0., 0., 9.], [-3., 0., 0.]], np.float32)
-    with sm.Sim(model, 3, solve_mode=mode, dt=.01, preset="newton",
+    with sm.Sim(model, 3, solve_mode=mode, dt=.01,
                 world_parameters=sm.WorldParameters(gravity=initial)) as sim:
         def check(gravity):
             sim.step(1)
@@ -296,14 +297,13 @@ def test_local_world_gravity_drives_free_and_articulated_bodies_after_reset(mode
 
 @pytest.mark.parametrize("mode", ["serial", "colored"])
 def test_local_gravity_edit_wakes_only_changed_world(mode):
-    model = sm.Model(gravity=(0., 0., 0.)).add_articulation([sm.Link(joint="free")])
-    with sm.Sim(model, 2, solve_mode=mode, dt=.01, sleeping=True, sleep_steps=2) as sim:
+    with sm.Sim(_supported_slider(), 2, solve_mode=mode, dt=.01, sleeping=True, sleep_steps=2) as sim:
         for _ in range(4):
             sim.step(1)
-        np.testing.assert_array_equal(sim.body_awake, [[False], [False]])
+        np.testing.assert_array_equal(sim.body_awake[:, 1], [False, False])
         sim.set_gravity([2., 0., 0.], world=1)
         sim.step(1)
-        np.testing.assert_array_equal(sim.body_awake, [[False], [True]])
+        np.testing.assert_array_equal(sim.body_awake[:, 1], [False, True])
         np.testing.assert_allclose(sim.joint_qd.numpy()[:, 0], [0., .02], atol=2e-6)
 
 
@@ -329,7 +329,7 @@ def test_speculative_gate_matches_newton_closing_speed_and_gap(mode, source):
         for x in (0.,separation):
             model.add_articulation([sm.Link(joint="free", colliders=[sm.Collider(sm.Sphere(.1),gap=gap)],
                                             parent_anchor=sm.Pose((x,0.,0.)))])
-        with sm.Sim(model, 1, dt=dt, solve_mode=mode, contacts=source, preset="newton",
+        with sm.Sim(model, 1, dt=dt, solve_mode=mode, contacts=source,
                     speculative_contact_gap_max=cap, observables=["contact_f"]) as sim:
             velocity = np.zeros_like(sim.joint_qd.numpy())
             velocity[0,0] = speed
@@ -343,7 +343,7 @@ def test_rotating_box_predicts_only_the_approaching_edge(mode, source):
     model = sm.Model(gravity=(0.,0.,0.),ground=sm.Ground(gap=0.)).add_articulation([
         sm.Link(joint="free",colliders=[sm.Collider(sm.Box((.3,.12,.1)),gap=0.)],
                 parent_anchor=sm.Pose((0.,0.,.12)))])
-    with sm.Sim(model,1,dt=.04,solve_mode=mode,contacts=source,preset="newton",speculative_contact_gap_max=.05,
+    with sm.Sim(model,1,dt=.04,solve_mode=mode,contacts=source,speculative_contact_gap_max=.05,
                 observables=["contact_f"]) as sim:
         velocity = np.zeros_like(sim.joint_qd.numpy())
         velocity[0,4] = 3.
@@ -367,7 +367,7 @@ def test_compound_body_reduction_keeps_material_boundaries(mode):
         model = sm.Model(ground=sm.Ground()).add_articulation([sm.Link(joint="free", parent_anchor=sm.Pose((0.,0.,.097)),
             colliders=[sm.Collider(sm.Sphere(.1), pose=sm.Pose((x,y,0.)), friction=middle if i==4 else .1)
                        for i,(x,y) in enumerate(positions)])])
-        with sm.Sim(model, 1, solve_mode=mode, preset="newton", body_pair_cell_size=2. if grouped else None, body_pair_reduction=grouped,
+        with sm.Sim(model, 1, solve_mode=mode, body_pair_cell_size=2. if grouped else None, body_pair_reduction=grouped,
                     observables=["contact_f"]) as sim:
             sim.step()
             return len(sim.contact_forces)
@@ -378,7 +378,7 @@ def test_compound_body_reduction_keeps_material_boundaries(mode):
 def test_runtime_iterations_change_the_next_step_without_reset(mode):
     model = sm.Model(gravity=(0., 0., -10.), ground=sm.Ground())
     model.add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1), parent_anchor=sm.Pose((0., 0., .099)))])
-    with sm.Sim(model, 1, solve_mode=mode, preset="newton", iterations=8) as sim:
+    with sm.Sim(model, 1, solve_mode=mode, iterations=8) as sim:
         sim.step()
         before = sim.joint_q.numpy().copy()
         clock = sim.time
@@ -394,17 +394,17 @@ def test_runtime_iterations_change_the_next_step_without_reset(mode):
 
 
 def test_sleep_transition_step_matches_modes():
-    model = sm.Model(gravity=(0, 0, 0)).add_articulation([sm.Link(joint="free", shape=sm.Sphere(.05))])
+    model = _supported_slider()
     masks = {}
     for mode in ("serial", "colored"):
         with sm.Sim(model, 1, solve_mode=mode, dt=1/256, sleeping=True, sleep_steps=4) as sim:
             flags = []
             for step in range(8):
-                force = np.zeros((1, 6), dtype=np.float32)
+                force = np.zeros((1, 1), dtype=np.float32)
                 if step == 5:
                     force[0, 0] = 3
                 sim.step(1, joint_torque=force)
-                flags.append(bool(sim.body_awake[0, 0]))
+                flags.append(bool(sim.body_awake[0, 1]))
             masks[mode] = flags
     assert masks["serial"] == masks["colored"] == [True, True, True, False, False, True, True, True]
 
@@ -415,7 +415,7 @@ def test_each_shape_sets_its_own_contact_generation_distance(mode, contacts):
     for x, gap in [(0, .025), (2, .004)]:
         model.add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1),
                                         parent_anchor=sm.Pose((x, 0, .12)), gap=gap)])
-    with sm.Sim(model, 1, solve_mode=mode, contacts=contacts, preset="newton", observables=["contact_f"]) as sim:
+    with sm.Sim(model, 1, solve_mode=mode, contacts=contacts, observables=["contact_f"]) as sim:
         sim.step()
         found = sim.contact_forces
         assert len(found) == 1
@@ -428,7 +428,7 @@ def test_rectangular_plane_has_an_edge_and_two_sides(mode):
     for x, z in [(0., .099), (.7, .099), (0., -.099)]:
         model.add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1), parent_anchor=sm.Pose((x, 0, z)))])
     model.filter((1, 0), (3, 0))
-    with sm.Sim(model, 1, solve_mode=mode, preset="newton", observables=["contact_f"], dt=1/240) as sim:
+    with sm.Sim(model, 1, solve_mode=mode, observables=["contact_f"], dt=1/240) as sim:
         sim.step()
         found = sim.contact_forces
         assert len(found) == 2
@@ -441,7 +441,7 @@ def test_infinite_plane_with_local_transform_supports_body_far_from_origin(mode)
     model = sm.Model(gravity=(-10, 0, 0)).add_articulation([sm.Link(joint="fixed", colliders=[wall])])
     model.add_articulation([sm.Link(joint="free", mass=1, shape=sm.Sphere(.1),
                                     parent_anchor=sm.Pose((2.1, 3_000_000, 0)))])
-    with sm.Sim(model, 1, solve_mode=mode, preset="newton", observables=["contact_f"], dt=1/240) as sim:
+    with sm.Sim(model, 1, solve_mode=mode, observables=["contact_f"], dt=1/240) as sim:
         for _ in range(16):
             sim.step()
         found = sim.contact_forces
@@ -455,7 +455,7 @@ def test_contact_observation_balances_weight(mode):
     model = sm.Model(ground=sm.Ground()).add_articulation([
         sm.Link(joint="free", mass=2, inertia=(.1, .1, .1), shape=sm.Sphere(.1),
                 parent_anchor=sm.Pose(position=(0, 0, .1)))])
-    with sm.Sim(model, 1, solve_mode=mode, observables=["contact_f"], preset="newton",
+    with sm.Sim(model, 1, solve_mode=mode, observables=["contact_f"],
                 contact_regularization=0, dt=1/240) as sim:
         sim.step(4)
         contacts = sim.contact_forces
@@ -480,7 +480,7 @@ def test_torsion_rejects_incompatible_configuration(mode, option, reason):
         sm.Link(joint="free"),
         sm.Link(joint="fixed", parent=0, shape=sm.Sphere(.1), min_torsional_patch_radius=.2)])
     with pytest.raises(sm.SteelError, match=reason):
-        sm.Sim(model, 1, solve_mode=mode, preset="newton", contact_response="propagation", **option)
+        sm.Sim(model, 1, solve_mode=mode, contact_response="propagation", **option)
 
 
 @pytest.mark.parametrize("mode", ["serial", "colored"])
@@ -489,7 +489,7 @@ def test_torsion_rejects_free_only_and_unrepresentable_radius(mode):
         model = sm.Model(ground=sm.Ground()).add_articulation([
             sm.Link(joint="free", shape=sm.Sphere(.1), min_torsional_patch_radius=radius)])
         with pytest.raises(sm.SteelError, match=reason):
-            sm.Sim(model, 1, solve_mode=mode, preset="newton")
+            sm.Sim(model, 1, solve_mode=mode)
 
 
 @pytest.mark.parametrize("mode", ["serial", "colored"])
@@ -497,7 +497,7 @@ def test_torsion_capacity_loss_raises_even_with_warnings_disabled(mode):
     model = sm.Model(ground=sm.Ground()).add_articulation([
         sm.Link(joint="free"),
         sm.Link(joint="fixed", parent=0, shape=sm.Sphere(.1), min_torsional_patch_radius=.2)])
-    with sm.Sim(model, 1, solve_mode=mode, preset="newton", contact_response="propagation",
+    with sm.Sim(model, 1, solve_mode=mode, contact_response="propagation",
                 propagation_constraint_max=1) as sim:
         sim.set_state([[0., 0., .1, 0., 0., 0., 1.]], [[0., 0., 0., 0., 0., 3.]])
         with pytest.raises(sm.CapacityError, match="capacity"):
@@ -514,7 +514,7 @@ def test_torsion_in_a_warm_started_mixed_patch(mode):
                             friction=.5, min_torsional_patch_radius=radius),
                 sm.Collider(sm.Sphere(.1), sm.Pose(position=(.02, 0., .1)), friction=.5),
                 sm.Collider(sm.Sphere(.1), sm.Pose(position=(-.02, 0., .1)), friction=.5)])])
-        with sm.Sim(model, 1, solve_mode=mode, preset="newton", dt=.01,
+        with sm.Sim(model, 1, solve_mode=mode, dt=.01,
                     friction_anchor_beta=.2, contact_warmstart=True) as sim:
             sim.set_state([[0., 0., -.00001, 0., 0., 0., 1.]], [[0., 0., 0., 0., 0., 3.]])
             for _ in range(4):
@@ -539,7 +539,7 @@ def test_colored_torsion_spends_each_contact_planes_own_load(anchors):
             sm.Link(joint="fixed", parent=0, angular_damping=0, colliders=[
                 sm.Collider(sm.Sphere(.1), sm.Pose(position=(.1, 0, 0)), group=1, friction=.5),
                 sm.Collider(sm.Sphere(.1), sm.Pose(position=(0, 0, .1)), group=2, friction=.5)])])
-        with sm.Sim(model, 1, solve_mode="colored", preset="newton", friction_anchor_beta=anchors,
+        with sm.Sim(model, 1, solve_mode="colored", friction_anchor_beta=anchors,
                     dt=.01, iterations=32, contact_friction_position_iterations=1, observables="contact_f") as sim:
             sim.set_state([[0., 0., 0., 0., 0., 0., 1.]], [[0., 0., 0., 1., 0., 1.]])
             sim.step()
@@ -562,7 +562,7 @@ def test_colored_torsion_spends_each_contact_planes_own_load(anchors):
 def test_free_spin_uses_shape_material_or_explicit_override(mode, contacts, override):
     model = sm.Model(ground=sm.Ground(torsional_friction=.2), gravity=(0, 0, -10)).add_articulation([
         sm.Link(joint="free", shape=sm.Sphere(.1), angular_damping=0, torsional_friction=.05)])
-    with sm.Sim(model, 1, solve_mode=mode, preset="newton", dt=.01, contacts=contacts,
+    with sm.Sim(model, 1, solve_mode=mode, dt=.01, contacts=contacts,
                 free_rigid_torsional_friction=override) as sim:
         sim.set_state([[0, 0, .1, 0, 0, 0, 1]], [[0, 0, 0, 0, 0, 3]])
         sim.step(1)
@@ -573,12 +573,12 @@ def test_free_spin_uses_shape_material_or_explicit_override(mode, contacts, over
 def test_compliance_requires_per_contact_material_arrays_in_serial():
     model = sm.Model(ground=sm.Ground()).add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1))])
     with pytest.raises(sm.UnsupportedModelError, match="per-contact hydroelastic material arrays"):
-        sm.Sim(model, 1, preset="newton", contact_compliance=True)
-    with sm.Sim(model, 1, solve_mode="colored", preset="newton", contact_compliance=True) as sim:
+        sm.Sim(model, 1, contact_compliance=True)
+    with sm.Sim(model, 1, solve_mode="colored", contact_compliance=True) as sim:
         sim.step(1)
         assert np.isfinite(sim.joint_qd.numpy()).all()
     with pytest.raises(sm.InvalidArgumentError, match="contact_friction_position_iterations"):
-        sm.Sim(model, 1, solve_mode="colored", preset="newton", contact_compliance=True,
+        sm.Sim(model, 1, solve_mode="colored", contact_compliance=True,
                contact_friction_position_iterations=0)
 
 
@@ -634,7 +634,7 @@ def test_prescribed_platform_supports_sleep_and_wakes_on_motion(mode):
     model = sm.Model().add_articulation([
         sm.Link(joint="free", kinematic=True, shape=sm.Box((1, 1, .1)))])
     model.add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1))])
-    with sm.Sim(model, 1, solve_mode=mode, preset="newton", dt=1/240,
+    with sm.Sim(model, 1, solve_mode=mode, dt=1/240,
                 sleeping=True, sleep_steps=8) as sim:
         q = np.zeros((1, 14), np.float32)
         q[0, [6, 13]] = 1
@@ -654,7 +654,7 @@ def test_prescribed_platform_supports_sleep_and_wakes_on_motion(mode):
 
 def test_reference_sleep_requires_actual_support_in_zero_gravity():
     model = sm.Model(gravity=(0, 0, 0)).add_articulation([sm.Link(joint="free", shape=sm.Sphere(.02))])
-    with sm.Sim(model, 1, preset="newton", sleeping=True, sleep_steps=2) as sim:
+    with sm.Sim(model, 1, sleeping=True, sleep_steps=2) as sim:
         sim.step(4)
         assert sim.body_awake[0, 0]
 
@@ -663,7 +663,7 @@ def test_reference_sleep_requires_actual_support_in_zero_gravity():
 def test_reference_fixed_root_island_sleeps_at_half_second(mode):
     model = sm.Model(gravity=(0, 0, 0)).add_articulation([
         sm.Link(joint="fixed"), sm.Link(joint="revolute", parent=0, shape=sm.Sphere(.04))])
-    with sm.Sim(model, 1, solve_mode=mode, preset="newton", sleeping=True, dt=.125) as sim:
+    with sm.Sim(model, 1, solve_mode=mode, sleeping=True, dt=.125) as sim:
         sim.step(3)
         assert sim.body_awake[0, 1]
         sim.step()
@@ -681,7 +681,7 @@ def test_free_gyroscopic_predictor_matches_newton_with_external_torque(mode, ang
     model = sm.Model(gravity=(0, 0, 0)).add_articulation([
         sm.Link(joint="free", mass=1, inertia=(.07, .11, .15),
                 armature=(0, 0, 0, *angular_armature), angular_damping=0)])
-    with sm.Sim(model, 1, solve_mode=mode, preset="newton", dt=1/120) as sim:
+    with sm.Sim(model, 1, solve_mode=mode, dt=1/120) as sim:
         velocity = np.array([[0, 0, 0, 90, -55, 20]], dtype=np.float32)
         sim.set_state(sim.joint_q.numpy().copy(), velocity)
         torque = np.array([[[0, 0, 0, 1.5, .2, -1.1]]], dtype=np.float32)
@@ -698,7 +698,7 @@ def test_free_armature_anisotropic_wrench_and_effort(mode):
     dt = .001
     model = sm.Model(gravity=(0, 0, 0)).add_articulation([
         sm.Link(joint="free", mass=2, inertia=(3, 4, 5), armature=arm, com=(.03, -.02, .01), angular_damping=0)])
-    with sm.Sim(model, 1, solve_mode=mode, preset="newton", dt=dt) as sim:
+    with sm.Sim(model, 1, solve_mode=mode, dt=dt) as sim:
         sim.step(1, joint_torque=effort.reshape(1, 6), body_wrench=wrench.reshape(1, 1, 6))
         acceleration = (effort + wrench) / (physical + arm)
         np.testing.assert_allclose(sim.joint_qd.numpy()[0] / dt, acceleration, atol=.0005)
@@ -716,7 +716,7 @@ def test_ordered_articulated_contact_repeats_across_anchored_steps():
     model.add_articulation(links)
 
     def replay():
-        with sm.Sim(model, 1, solve_mode="colored", contact_response="propagation", preset="newton",
+        with sm.Sim(model, 1, solve_mode="colored", contact_response="propagation",
                     friction_anchor_beta=.2, contact_warmstart=True,
                     observables=["contact_f"]) as sim:
             velocities = sim.joint_qd.numpy().copy()
@@ -748,7 +748,7 @@ def test_capacity_keeps_first_contact_run_to_run(mode, response, family):
     velocity[0, 2::6] = -.5
 
     def step_at_capacity():
-        with sm.Sim(model, 1, solve_mode=mode, contact_response=response, preset="newton",
+        with sm.Sim(model, 1, solve_mode=mode, contact_response=response,
                     friction_anchor_beta=0., **{f"{family}_constraint_max": 3}) as sim:
             sim.set_state(sim.joint_q.numpy().copy(), velocity)
             sim.step()
@@ -765,7 +765,7 @@ def test_capacity_keeps_first_contact_run_to_run(mode, response, family):
 ])
 def test_family_capacity_and_reset(mode, response, family):
     model = sm.free_box(height=.099)
-    with sm.Sim(model, 2, preset="newton", solve_mode=mode, contact_response=response,
+    with sm.Sim(model, 2, solve_mode=mode, contact_response=response,
                 friction_anchor_beta=0., **{f"{family}_constraint_max": 3}) as sim:
         q = sim.joint_q.numpy().copy()
         q[1, 2] += 2
@@ -785,7 +785,7 @@ def test_family_capacity_drops_dense_drive(mode):
     for axis in range(2):
         model.add_articulation([sm.Link(joint="prismatic", axis=(0, 0, 1),
             parent_anchor=sm.Pose((2 * axis, 0, 0)), stiffness=100., effort_limit=10.)])
-    with sm.Sim(model, 1, solve_mode=mode, preset="newton", articulation_constraint_max=1) as sim:
+    with sm.Sim(model, 1, solve_mode=mode, articulation_constraint_max=1) as sim:
         sim.step(target_pos=np.ones((1, 2), np.float32))
         sim.step()
         rates = sim.joint_qd.numpy()[0]
@@ -798,7 +798,7 @@ def test_live_joint_friction(mode):
     # The 1 kg horizontal slider carries 10 N on its bearing with a 0.01 load-dependent coefficient.
     model = sm.Model(gravity=(0, 0, -10)).add_articulation([
         sm.Link(joint="prismatic", mass=1., axis=(1., 0., 0.), joint_friction_load_coefficient=.01)])
-    with sm.Sim(model, 2, solve_mode=mode, preset="newton", dt=1/256, iterations=16) as sim:
+    with sm.Sim(model, 2, solve_mode=mode, dt=1/256, iterations=16) as sim:
         sim.step(1)
         sim.joint_torque.numpy()[:, 0] = 2.
         reference = None
@@ -816,6 +816,7 @@ def test_live_joint_friction(mode):
 
 @pytest.mark.parametrize("option", [
     "contact_regularization", "sleep_quiet_time", "contact_warmstart_decay", "friction_anchor_beta",
+    "mass_matrix_relative_load",
 ])
 def test_negative_one_float_override_is_rejected(option):
     model = sm.Model().add_articulation([sm.Link(joint="free", shape=sm.Sphere(.05))])
@@ -842,7 +843,7 @@ def test_d6_link_info_reports_driven_axis():
 @pytest.mark.parametrize("links,worlds", [(3, 2), (32, 2), (32, 129)])
 def test_off_cadence_mass_edit_preserves_the_other_worlds_factor(links, worlds):
     model = sm.pendulum_chain(links)
-    opts = dict(preset="newton", dt=.005, update_mass_matrix_interval=12,
+    opts = dict(dt=.005, update_mass_matrix_interval=12,
                 max_rows_per_world=8, max_contact_pairs_per_world=1)
     torque = np.tile(np.resize([2., -3., 1.], links), (worlds, 1)).astype(np.float32)
     pose = np.tile(np.resize([.2, -.8, .7], links), (worlds, 1)).astype(np.float32)
@@ -863,7 +864,7 @@ def test_off_cadence_mass_edit_preserves_the_other_worlds_factor(links, worlds):
 
 @pytest.mark.parametrize("copy", ["branch", "restore"])
 def test_copied_state_carries_a_pending_factor_refresh(copy):
-    with sm.Sim(sm.pendulum_chain(3), 3, preset="newton", update_mass_matrix_interval=12) as sim:
+    with sm.Sim(sm.pendulum_chain(3), 3, update_mass_matrix_interval=12) as sim:
         sim.step(3)
         sim.set_state(np.array([[.2, -.8, .7]], np.float32), worlds=[0])
         if copy == "branch":

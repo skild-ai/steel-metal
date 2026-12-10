@@ -52,7 +52,6 @@ extension steel_sim_desc {
             guard let scene else { throw SteelCError.invalid("scene preset requires an imported model") }
             options = scene.options
         case steel_options_preset(STEEL_PRESET_DEFAULT): options = SteelOptions()
-        case steel_options_preset(STEEL_PRESET_NEWTON): options = .newtonSteel
         default: throw SteelCError.invalid("unknown options preset \(options_preset)")
         }
         let requested = SteelObservables(rawValue: observables)
@@ -104,6 +103,9 @@ extension steel_sim_desc {
 
         if let v = try nonNegativeFinite(speculative_contact_gap_max, name: "speculative_contact_gap_max") {
             options.speculativeContactGapMax = v
+        }
+        if let v = try nonNegativeFinite(mass_matrix_relative_load, name: "mass_matrix_relative_load") {
+            options.massMatrixRelativeLoad = v
         }
         if body_pair_reduction != -1 {
             options.contactReductionPolicy = try flag(body_pair_reduction, preset: false, name: "body_pair_reduction")

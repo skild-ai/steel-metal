@@ -31,7 +31,6 @@ final class SteelDynamicsThroughputTests: XCTestCase {
         XCTAssertEqual(joints.count, 132)
         XCTAssertEqual(model.articulationDofCount.first, 128)
         var options = SteelOptions()
-        options.integrator = .semiImplicitEuler
         let solver = try SteelMetalSolver(model: model, options: options,
             capacity: SteelCapacity(maxRowsPerWorld: 16, maxContactPairsPerWorld: 1))
         var initial = SteelState(model: model)

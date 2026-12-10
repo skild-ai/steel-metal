@@ -241,8 +241,6 @@ public struct ColoredSceneInput: Sendable {
         public var jointLimitActivationGap: Double?
         public var jointLimitActivationSpeedScale: Double?
         public var driveRows = false, activeVelocityDrives = false
-        /// Newton applies passive damping as a generalized force on the current joint rate.
-        public var usesNewtonIntegration = false
 
         public var frictionMode = FrictionMode.fixedNormal
         /// Last-substep force outputs to retain.

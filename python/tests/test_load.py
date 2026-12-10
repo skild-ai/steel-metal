@@ -156,7 +156,7 @@ def test_link_frame_edits_on_a_loaded_model_use_its_description_frames(tmp_path,
     # Writing back the authored frames must leave the model unchanged.
     path = tmp_path / "tilted.urdf"
     path.write_text(ROTATED_INERTIA_URDF)
-    with sm.Sim(sm.load(path, fixed_base=True), 2, solve_mode=mode, preset="newton", dt=1 / 240) as sim:
+    with sm.Sim(sm.load(path, fixed_base=True), 2, solve_mode=mode, dt=1 / 240) as sim:
         arm = next(l for l in sim.links if l.name == "arm")
         target = np.full((2, 1), .8, np.float32)
         sim.step(1, target_pos=target)
