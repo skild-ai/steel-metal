@@ -4,8 +4,6 @@
 """Evaluate a recorded serial pullback on MLX's own Metal stream."""
 
 import ctypes
-from functools import lru_cache
-from pathlib import Path
 from threading import Lock
 
 import mlx.core as mx
@@ -47,70 +45,6 @@ class _RecordedBuffer:
     def __del__(self):
         if self.ptr:
             _native.lib.steel_backward_release_buffer(self.ptr)
-
-
-@lru_cache(maxsize=32)
-def kernel(n, support_fd, parallel_columns=False, rigid=False, constrained=False):
-    shader = (
-        Path(_native.shader_directory()) / "Serial/BackwardTape.metal"
-    ).read_text()
-    inputs = [
-        "mass",
-        "jac",
-        "samples",
-        "gains",
-        "seeds",
-        "normal",
-        "vectors",
-        "params",
-        "columns",
-        "effective",
-        "active",
-        "rows",
-        "geometry",
-    ]
-    if support_fd:
-        inputs.append("supportDifference")
-    if rigid:
-        inputs.append("rigidDrift")
-    if constrained:
-        inputs.append("constraintResponse")
-    return mx.fast.metal_kernel(
-        name=f"steel_scene_vjp_{n}" + ("_fd" if support_fd else "") + ("_columns" if parallel_columns else "") + ("_drift" if rigid else "") + ("_constraints" if constrained else ""),
-        input_names=inputs,
-        output_names=["out"],
-        header=f"#define BACKWARD_DOFS {n}\n#define BACKWARD_CONTACT_FD {int(support_fd)}\n"
-        + shader,
-        source=f"""
-        Config c = {{}};
-        {"c.rigidRotations = rigidDrift_shape[1];" if rigid else ""}
-        {"c.hasConstraintResponse = 1;" if constrained else ""}
-        c.worlds = uint(params[4]);
-        c.probes = uint(params[5]);
-        c.maxRows = (rows_shape[1] - 1) / (N + 1);
-        c.duration = params[0]; c.dt = params[1]; c.band = params[2]; c.friction = params[3];
-        constexpr bool cooperative = {str(parallel_columns).lower()};
-        uint world = cooperative ? threadgroup_position_in_grid.x : thread_position_in_grid.x;
-        if (!cooperative || thread_index_in_threadgroup == 0) {{
-            backward_vjp(c, mass, (device const float4*)jac, (device const Sample*)samples,
-                         (device const float2*)gains, seeds, normal, vectors, out, world,
-                         columns, effective, (device const float4*)active, (device const float2*)rows,
-                         geometry{", supportDifference" if support_fd else ""}
-            #if STEEL_BACKWARD_SPLIT_COLUMNS
-                         , !cooperative{", (device const float4*)rigidDrift" if rigid else ", nullptr" if constrained else ""}{", (device const float4*)constraintResponse" if constrained else ""}
-            #endif
-                         );
-        }}
-        #if STEEL_BACKWARD_SPLIT_COLUMNS
-        if (cooperative) {{
-            // The solve produces one force cotangent shared by every Jacobian column.
-            threadgroup_barrier(mem_flags::mem_device);
-            for (int d = int(thread_index_in_threadgroup); d < 2 * N; d += 32)
-                contract_free_motion_column(world, d, c.worlds * N, columns, out);
-        }}
-        #endif
-        """,
-    )
 
 
 def _endpoint_seeds(worlds, dofs, pose_seed, velocity_seed):
@@ -467,118 +401,11 @@ class MLXRecording:
             raise ValueError(
                 "support_difference requires a recording with finite_difference=True"
             )
-        endpoint = None
-        if self.executed_response is not None:
-            seeds = mx.stack([pose_seed, velocity_seed])
-            if seeds.shape != (2, self.w, self.n) or seeds.dtype != mx.float32:
-                raise ValueError("expected float32 tangent seeds shaped (worlds, DOFs)")
-            endpoint = mx.einsum("swi,wsicj->cwj", seeds, self.executed_response)
-            if self.p == 0:
-                if normal_seed.shape != (self.w, 0) or impulse_seed.shape != (self.w, 0, 3):
-                    raise ValueError("invalid probe seed shape")
-                return endpoint
-            pose_seed, velocity_seed = mx.zeros_like(pose_seed), mx.zeros_like(velocity_seed)
-        measured = recorded_vjp(
-            self.buffers[:9],
-            self.params,
-            pose_seed,
-            velocity_seed,
-            normal_seed,
-            impulse_seed,
-            rigid_rotations=self.rigid_rotations,
-            constraint_response=self.constraint_response,
-            support_difference=support_difference,
-        )
-        return measured if endpoint is None else measured + endpoint
-
-
-def recorded_vjp(
-    buffers,
-    params,
-    pose_seed,
-    velocity_seed,
-    normal_seed,
-    impulse_seed,
-    *,
-    rigid_rotations=None,
-    constraint_response=None,
-    support_difference=None,
-):
-    """Apply a scene VJP. Optional recorded responses can be supplied by name."""
-    if len(buffers) < 9:
-        raise ValueError("expected nine base recording buffers")
-    if len(buffers) > 9:
-        # Older callers append optional arrays to the base list in this order.
-        if any(x is not None for x in (rigid_rotations, constraint_response, support_difference)):
-            raise ValueError("supply optional buffers either by name or in the recording")
-        tail = iter(buffers[9:])
-        item = next(tail)
-        if item.ndim == 4:
-            rigid_rotations, item = item, next(tail, None)
-        if item is not None and item.ndim == 5:
-            constraint_response, item = item, next(tail, None)
-        support_difference = item
-        if next(tail, None) is not None:
-            raise ValueError("unexpected trailing recording buffers")
-    w, p, n, _ = buffers[1].shape
-    seeds = mx.stack((pose_seed, velocity_seed))
-    if (
-        seeds.shape != (2, w, n)
-        or normal_seed.shape != (w, p)
-        or impulse_seed.shape != (w, p, 3)
-    ):
-        raise ValueError("invalid MLX tape cotangent shapes")
-    inputs = [seeds, normal_seed, impulse_seed]
-    if any(x.dtype != mx.float32 for x in inputs):
-        raise ValueError("MLX tape cotangents must be float32")
-
-    # MLX declares inputs shorter than eight elements in Metal's constant address space.
-    # The shared native kernel takes device pointers, including for single-world recordings.
-    def device_array(a):
-        if a.size == 0:
-            return mx.zeros(8, dtype=a.dtype)
-        if a.size < 8:
-            # Repeat complete worlds so row-capacity metadata stays valid.
-            return mx.concatenate([a] * ((8 + a.size - 1) // a.size), axis=0)
-        return a
-
-    arrays = [device_array(a) for a in [*buffers[:4], *inputs]]
-    arguments = [*arrays, params]
-    support_fd = support_difference is not None
-    if support_fd and (
-        p < 2
-        or p % 2
-        or support_difference.shape not in ((w, 8, n), (w, 12, n))
-        or support_difference.dtype != mx.float32
-    ):
-        raise ValueError(
-            "expected two equally sampled supports with four or six float32 contact columns each"
-        )
-    arguments.extend(device_array(a) for a in buffers[4:9])
-    if support_fd:
-        difference = support_difference
-        if difference.shape == (w, 8, n):
-            # Four-column callers supply a vertical gap derivative.
-            modes = difference.reshape(w, 2, 4, n)
-            zeros = mx.zeros((w, 2, 2, n), dtype=mx.float32)
-            difference = mx.concatenate((zeros, modes), axis=2).reshape(w, 12, n)
-        arguments.append(device_array(difference))
-    # Small batches have too few independent worlds to occupy the GPU. Assign
-    # one SIMD group to each world and share its column contractions across lanes.
-    parallel_columns = 16 <= n <= 64 and w <= 128
-    if rigid_rotations is not None:
-        if rigid_rotations.ndim != 4 or rigid_rotations.shape[0] != w or rigid_rotations.shape[2:] != (16, 4):
-            raise ValueError("invalid rigid drift tape shape")
-        arguments.append(rigid_rotations)
-    if constraint_response is not None:
-        if constraint_response.shape != (w, 2, n, n, 4):
-            raise ValueError("invalid executed constraint response shape")
-        arguments.append(constraint_response)
-    compiled = kernel(n, support_fd, parallel_columns, rigid_rotations is not None, constraint_response is not None)
-    return compiled(
-        inputs=arguments,
-        output_shapes=[(5, w, n)],
-        output_dtypes=[mx.float32],
-        grid=(w * (32 if parallel_columns else 1), 1, 1),
-        threadgroup=(32, 1, 1),
-    )[0]
+        if self.executed_response is None:
+            raise UnsupportedModelError("recording requires the implicit endpoint response")
+        seeds = mx.stack([pose_seed, velocity_seed])
+        if seeds.shape != (2, self.w, self.n) or seeds.dtype != mx.float32:
+            raise ValueError("expected float32 tangent seeds shaped (worlds, DOFs)")
+        if normal_seed.shape != (self.w, 0) or impulse_seed.shape != (self.w, 0, 3):
+            raise ValueError("invalid probe seed shape")
+        return mx.einsum("swi,wsicj->cwj", seeds, self.executed_response)

@@ -11,23 +11,8 @@ private final class BackwardTapeHandle {
     let sim: SteelSimulation
     let tape: SteelBackwardTape
     let band: Float
-    func detector() throws -> SteelSimulation.BackwardContactDetector? {
-        try tape.requiresContactBlocks ? sim.backwardContactDetector(gap: band) : nil
-    }
-    func prepare(_ detector: SteelSimulation.BackwardContactDetector?, step: UInt64, batch: Bool = false) throws {
-        guard let detector else {
-            tape.prepareEndpoint(history: sim.backwardAnchors, step: step)
-            return
-        }
-        if let device = detector.deviceTape {
-            try tape.prepareDeviceContactBlocks(
-                points: device.points, history: sim.backwardAnchors, step: step, dt: sim.dt, batch: batch)
-        } else {
-            let candidates = try sim.contactCandidates(detector)
-            try tape.prepareContactBlocks(
-                candidates, shapeBodies: detector.pipeline.contactBodyOfShape, shapes: detector.pipeline.patchLeaves,
-                history: sim.backwardAnchors, step: step, dt: sim.dt, batch: batch)
-        }
+    func prepare(step: UInt64) {
+        tape.prepareEndpoint(history: sim.backwardAnchors, step: step)
     }
     let queue: MTLCommandQueue
     let seeds, impulseSeeds, result: MTLBuffer
@@ -107,13 +92,10 @@ public func steelBackwardStep(
         guard substeps == 1 else {
             throw SteelCError.invalid("a native tape records one physics substep; use a sequence for held controls")
         }
-        let detector = try p.detector()
-        try p.prepare(detector, step: p.sim.substepCount)
+        p.prepare(step: p.sim.substepCount)
         try p.tape.record(substeps: Int(substeps), dt: p.sim.dt, blockingStep: true) {
-            try p.sim.step(
-                Int(substeps), recordContacts: detector.flatMap { $0.deviceTape == nil ? nil : [($0, p.tape)] } ?? [])
+            try p.sim.step(Int(substeps))
         }
-        try p.tape.finishContactBlocks(step: p.sim.substepCount)
         gpuSeconds?.pointee = p.tape.forwardGPUTime
     }
 }
@@ -138,55 +120,23 @@ public func steelBackwardStepSequence(
         }
         var elapsed = 0.0
         func record() throws {
-            let batched = flags & deferContactSolve != 0
             let refresh = flags & heldInterval == 0
-            // Cache at most the two detector variants that can be held by one command.
-            if sequence.count > 1, Set(sequence.map(\.band)).count <= 2 {
-                let detectors = try sequence.map { try $0.detector() }
-                if detectors.allSatisfy({ $0 == nil }) || detectors.allSatisfy({ $0?.deviceTape != nil }) {
-                    let start = first.sim.substepCount
-                    var tapes: [SteelBackwardTape] = []
-                    do {
-                        for (i, (p, detector)) in zip(sequence, detectors).enumerated() {
-                            let step = start + UInt64(i)
-                            try p.prepare(detector, step: step, batch: batched)
-                            tapes.append(p.tape)
-                            p.sim.backwardAnchors.expectNext(step + 1)
-                        }
-                        try SteelBackwardTape.recordSequence(tapes, dt: first.sim.dt, everySubstep: refresh,
-                                                              blockingStep: true) {
-                            let contacts = zip(detectors, tapes).compactMap { detector, tape in
-                                detector.map { ($0, tape) }
-                            }
-                            try first.sim.step(sequence.count, recordContacts: contacts)
-                        }
-                        for (i, tape) in tapes.enumerated() {
-                            try tape.finishContactBlocks(step: start + UInt64(i + 1))
-                        }
-                        elapsed = first.tape.forwardGPUTime
-                    } catch {
-                        if !tapes.isEmpty { first.sim.backwardAnchors.invalidate() }
-                        for tape in tapes { tape.discardRecording() }
-                        throw error
-                    }
-                    return
+            let start = first.sim.substepCount
+            var tapes: [SteelBackwardTape] = []
+            do {
+                for (i, p) in sequence.enumerated() {
+                    let step = start + UInt64(i)
+                    p.prepare(step: step)
+                    tapes.append(p.tape)
                 }
-            }
-            for (index, p) in sequence.enumerated() {
-                let detector = try p.detector()
-                try p.prepare(detector, step: p.sim.substepCount, batch: batched)
-                let next = index + 1 < sequence.count
-                    ? try sequence[index + 1].detector()
-                    : batched ? detector : nil
-                try SteelBackwardTape.recordSequence(
-                    [p.tape], dt: p.sim.dt, everySubstep: refresh, blockingStep: true
-                ) {
-                    try p.sim.step(
-                        1, recordContacts: detector.flatMap { $0.deviceTape == nil ? nil : [($0, p.tape)] } ?? [],
-                        prefetchBackwardCandidates: next?.deviceTape == nil ? next : nil)
+                try SteelBackwardTape.recordSequence(tapes, dt: first.sim.dt, everySubstep: refresh, blockingStep: true) {
+                    try first.sim.step(sequence.count)
                 }
-                try p.tape.finishContactBlocks(step: p.sim.substepCount)
-                elapsed += p.tape.forwardGPUTime
+                elapsed = first.tape.forwardGPUTime
+            } catch {
+                if !tapes.isEmpty { first.sim.backwardAnchors.invalidate() }
+                for tape in tapes { tape.discardRecording() }
+                throw error
             }
         }
         if flags & heldInterval != 0 {
@@ -202,7 +152,7 @@ public func steelBackwardStepSequence(
 public func steelBackwardFinishBatch(_ handles: UnsafePointer<OpaquePointer?>?, _ count: UInt32) -> steel_status {
     steelCall {
         guard let handles, count > 0 else { throw SteelCError.invalid("empty backward batch") }
-        try SteelBackwardTape.finishBatch((0..<Int(count)).map { try unbox(handles[$0], BackwardTapeHandle.self).tape })
+        _ = try (0..<Int(count)).map { try unbox(handles[$0], BackwardTapeHandle.self) }
     }
 }
 
@@ -543,9 +493,9 @@ public func steelBackwardAnchorLineage(
     steelCall {
         guard let generation, let origins, let indices else { throw SteelCError.invalid("missing anchor outputs") }
         try unbox(handle, BackwardTapeHandle.self).tape.copyAnchorLineage(
-            &generation.pointee,
-            UnsafeMutableBufferPointer(start: origins, count: Int(count)),
-            UnsafeMutableBufferPointer(start: indices, count: Int(count)))
+            generation: &generation.pointee,
+            origins: UnsafeMutableBufferPointer(start: origins, count: Int(count)),
+            indices: UnsafeMutableBufferPointer(start: indices, count: Int(count)))
     }
 }
 
