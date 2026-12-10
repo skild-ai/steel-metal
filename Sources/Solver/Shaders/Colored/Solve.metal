@@ -1904,7 +1904,7 @@ struct Solve {
     // another with a barrier between them, then propagation and velocity limits.
     void start_sweep(uint worker, uint mode, uint iteration, uint phase) {
         // Newton warm-start replays saved impulses only. Joint rows start at the first requested sweep.
-        const bool solve_joints = phase != phase_contacts && (!NEWTON_INTEGRATION || mode == solve_rows);
+        const bool solve_joints = phase != phase_contacts && mode == solve_rows;
         for (uint a = worker; solve_joints && a < NA; a += solve_threads) {
             solve_joint_rows(a, false, true);
         }
@@ -1922,7 +1922,7 @@ struct Solve {
             threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        if (!NEWTON_INTEGRATION || mode == solve_rows) dense_phase(worker, solve_rows, iteration, phase);
+        if (mode == solve_rows) dense_phase(worker, solve_rows, iteration, phase);
         if (NPIN != 0u && phase != phase_joints) {
             solve_closures(worker, mode);
         }
@@ -2096,7 +2096,7 @@ struct Solve {
         }
     }
     void finish_sweep(uint worker, uint mode, uint phase) {
-        const bool solve_limits = phase != phase_contacts && (!NEWTON_INTEGRATION || mode == solve_rows);
+        const bool solve_limits = phase != phase_contacts && mode == solve_rows;
         for (uint a = worker; a < NA; a += solve_threads) {
             propagate_contact_impulses(a);
             if (solve_limits) {
@@ -2105,7 +2105,7 @@ struct Solve {
         }
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if ((!NEWTON_INTEGRATION || solve_limits) && (VLIM_FREE || NEWTON_INTEGRATION) && params.free_speed_limits) {
+        if (solve_limits && params.free_speed_limits) {
             limit_free_body_velocities(worker);
 #if BIG
             threadgroup_barrier(mem_flags::mem_device);
@@ -2122,7 +2122,7 @@ struct Solve {
     // Free-body velocity limits: a per-axis box on the linear and angular velocity, pushed back
     // through the body's response, with no state.
     void limit_free_body_velocities(uint worker) {
-        if (!(VLIM_FREE || NEWTON_INTEGRATION) || !params.free_speed_limits) {
+        if (!params.free_speed_limits) {
             return;
         }
         const Bodies table = bodies();

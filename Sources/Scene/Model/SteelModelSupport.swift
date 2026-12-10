@@ -4,11 +4,13 @@
 import simd
 import Utils
 
-public struct SteelObservables: OptionSet, Sendable {
+public struct SteelObservables: OptionSet, Sendable, Codable {
     public let rawValue: UInt32
     public init(rawValue: UInt32) { self.rawValue = rawValue }
 
     public static let contactForce = Self(rawValue: 1 << 0)
+    /// Newton's `body_parent_f`: each body's incoming parent-joint wrench (serial solver only).
+    public static let bodyParentForce = Self(rawValue: 1 << 1)
 }
 
 /// External collider support used by Newton's persistent friction patches.

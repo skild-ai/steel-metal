@@ -88,7 +88,7 @@ final class SteelFrictionAnchorHistoryTests: XCTestCase {
     }
 
     private var settings: SteelOptions {
-        var o = SteelOptions.newtonSteel
+        var o = SteelOptions()
         o.frictionAnchorBeta = 0.2
         o.contactWarmStart = true
         o.iterations = 12

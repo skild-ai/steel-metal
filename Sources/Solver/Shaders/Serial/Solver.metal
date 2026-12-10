@@ -7,9 +7,6 @@
 #endif
 using namespace metal;
 
-#ifndef STEEL_HAS_LINKED_FLOW
-#define STEEL_HAS_LINKED_FLOW 0
-#endif
 
 // Steel Metal backend — throughput-oriented batched pipeline.
 //
@@ -195,9 +192,7 @@ struct Params {
     // SteelMaterialCombine of the built-in collision's coefficients.
     uint frictionCombine;
     uint restitutionCombine;
-    // SteelIntegrator.semiImplicitEuler: Newton's first-order rotation update
-    // and explicit free-root damping after integration (no root drag in the solve).
-    uint newtonIntegrator;
+
     // Free-rigid (torsional, rolling) friction of the ground [m] and Newton's
     // free_rigid_*_friction overrides (negative: none).
     float groundTorsional, groundAdhesion, groundRolling;
@@ -671,9 +666,6 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
                            device float* Lbuf [[buffer(19)]], // art: D*D
                            const device float* bodyRadius [[buffer(21)]],
                            device float* bodySpeed [[buffer(22)]],
-#if STEEL_HAS_CENTROIDAL_TRANSLATION
-                           device float4* centroidalBias [[buffer(23)]],
-#endif
 #if STEEL_HAS_CLOSURE_ROTORS
                            device float4* closureMotion [[buffer(20)]],
 #endif
@@ -685,6 +677,9 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
                            const device float4* worldGravity [[buffer(27)]],
 #if STEEL_DEVICE_DYNAMICS_SCRATCH
                            device float* scratch [[buffer(28)]],
+#endif
+#if STEEL_PARENT_WRENCH
+                           device float4* parentWrenchBodies [[buffer(29)]],
 #endif
                            uint orderIndex [[thread_position_in_grid]]) {
     if (orderIndex >= P.articulationCount)
@@ -704,25 +699,9 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
     const int n = T_ADC(art);
     const float dt = P.dt;
     const float3 gravity = P.hasWorldGravity ? worldGravity[art].xyz : float3(P.gravityX, P.gravityY, P.gravityZ);
-    // Common theta gives H+theta*C even when linear/root/body rates differ.
-    const bool kineticFlow = STEEL_HAS_LINKED_FLOW && (T_ARF(art) & 8) != 0;
-    // Newton's integrator damps the free root after integration instead.
-    float rootRate = P.newtonIntegrator != 0 ? 0.0f : P.angularDamping;
-#if STEEL_HAS_BODY_DAMPING
-    if (bodyCom[P.bodyCount + T_JC(jStart)].x >= 0)
-        rootRate = 0.0f;
-#endif
-    float dampingTime = steel_drag_time(max(max(P.linearDamping, P.jointAngularDamping), rootRate), P.dt);
-    // Uniform translation is an exact invariant of a free articulation. Split
-    // gravity and the corresponding linear drag from the loaded mass solve:
-    // diagonal loading must not turn free fall into internal joint motion.
-#if STEEL_HAS_SCALED_GRAVITY
-    const bool uniformTranslation = false;
-#else
-    const bool uniformTranslation =
-        kineticFlow && (T_ARF(art) & 1) && D_ARM(dofBase) == 0 && D_ARM(dofBase + 1) == 0 && D_ARM(dofBase + 2) == 0;
-#endif
-    float3 translationVelocity = 0;
+    // Common theta gives H+theta*C even when linear/body rates differ.
+    // Newton's integrator damps the free root after integration, not in the solve.
+    float dampingTime = steel_drag_time(max(P.linearDamping, P.jointAngularDamping), P.dt);
 
     // Preserve incoming momentum. Authored speed bounds participate in the
     // coupled constraint solve, including release of inactive limit impulses.
@@ -732,7 +711,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
     }
 
 #if STEEL_PRESCALE_JOINT_VELOCITIES
-    if (P.newtonIntegrator != 0 && P.prescalesJointVelocities) {
+    if (P.prescalesJointVelocities) {
         float ratio = 1;
         for (int pass = 0; pass < 2; ++pass) {
             for (int j = jStart; j < jEnd; ++j) {
@@ -776,9 +755,6 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
     float bodyV[STEEL_DYNAMICS_JOINTS][6];
     float bodyAacc[STEEL_DYNAMICS_JOINTS][6];
     float bias[STEEL_DYNAMICS_JOINTS][6];
-#endif
-#if STEEL_HAS_CENTROIDAL_TRANSLATION
-    float3 linearBias = 0;
 #endif
     for (int j = jStart; j < jEnd; j++) {
         int li = j - jStart;
@@ -894,10 +870,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
         float3 jl = float3(vj[0], vj[1], vj[2]), ja = float3(vj[3], vj[4], vj[5]);
         float3 wp = float3(vp[3], vp[4], vp[5]), alphaP = float3(ap[3], ap[4], ap[5]);
         float3 linear, angular;
-        if (kineticFlow) {
-            linear = 0;
-            angular = 0;
-        } else if (t == JOINT_FREE) {
+        if (t == JOINT_FREE) {
             if (parent < 0) {
                 linear = 0;
                 angular = 0;
@@ -930,10 +903,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
         float4 rotation = bodyQ[child].q;
         float3 principal = bodyInertia[child].xyz;
         float m = bodyMass[child];
-#if STEEL_HAS_CENTROIDAL_TRANSLATION
-        if (T_ARF(art) & 4)
-            linearBias += m * linear;
-#endif
+
         // Compute physical force at the COM, avoiding cancellation between
         // large origin-centered inertia/Coriolis terms on distant rotors.
         float3 vCom = vl + cross(va, comLocal);
@@ -946,15 +916,9 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
         float3 aAngular = float3(a[3], a[4], a[5]);
         float3 aCom = float3(a[0], a[1], a[2]);
         float3 momentum = qrot(rotation, principal * qrot(qconj(rotation), va));
-        float rootDrag = parent < 0 && t == JOINT_FREE ? rootRate : 0;
-        float angularRate = max(max(rootDrag, P.jointAngularDamping), 0.0f);
+        float angularRate = max(P.jointAngularDamping, 0.0f);
         float angularScale = 1 + dampingTime * angularRate;
-        float3 torque = qrot(rotation, principal * qrot(qconj(rotation), aAngular))
-#if STEEL_HAS_FREE_ROTATION_FLOW
-                        + ((kineticFlow || (T_ARF(art) & 2)) ? float3(0) : cross(va, momentum));
-#else
-                        + (kineticFlow ? float3(0) : cross(va, momentum));
-#endif
+        float3 torque = qrot(rotation, principal * qrot(qconj(rotation), aAngular)) + cross(va, momentum);
         torque += angularRate * momentum;
         float linearScale = 1 + dampingTime * max(P.linearDamping, 0.0f);
         float drag = m * max(P.linearDamping, 0.0f);
@@ -965,10 +929,20 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
 #else
         float3 force = m * (aCom - gravity) + drag * vCom;
 #endif
+#if STEEL_PARENT_WRENCH
+        float3 parentForceBias = force, parentTorqueBias = torque;
+#endif
         if (P.hasBodyWrenches) {
             const device packed_float3* wrench = (const device packed_float3*)(ctrlIn + 3 * P.dofCount + 6 * child);
             force -= float3(wrench[0]);
             torque -= float3(wrench[1]);
+#if STEEL_PARENT_WRENCH
+            // Newton leaves a kinematic body's applied wrench out of its net wrench.
+            if (bodyCom[child].w == 0) {
+                parentForceBias = force;
+                parentTorqueBias = torque;
+            }
+#endif
         }
         // Bias torque remains at the body COM throughout backward RNEA.
         float3x3 R =
@@ -989,6 +963,15 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
         closureMotion[child * 2] = float4(v[3], v[4], v[5], 0);
         closureMotion[child * 2 + 1] = float4(a[3], a[4], a[5], 0);
 #endif
+#if STEEL_PARENT_WRENCH
+        // steel_parent_wrenches rebuilds each body's load from the start-of-substep bias,
+        // pose and loaded inertia that this solve uses.
+        device float4* record = parentWrenchBodies + 6 * child;
+        record[0] = float4(parentForceBias, m * linearScale);
+        record[1] = float4(parentTorqueBias, angularScale);
+        record[2] = float4(comLocal, 0);
+        record[3] = rotation;
+#endif
     }
 
 #if STEEL_HAS_KINEMATIC_BODIES
@@ -1005,10 +988,6 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
         return;
     }
 #endif
-#if STEEL_HAS_CENTROIDAL_TRANSLATION
-    if (T_ARF(art) & 4)
-        centroidalBias[art] = float4(linearBias, 0);
-#endif
     // ── backward RNEA + drives ─────────────────────────────────────────
 #if STEEL_DEVICE_DYNAMICS_SCRATCH
     device float* tauLocal = scratch + 24u * P.jointCount + dofBase;
@@ -1018,117 +997,64 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
     float driveK[MAX_DOFS];
 #endif
     {
-        if (kineticFlow) {
-            if (uniformTranslation) {
-                for (int k = 0; k < 3; k++) {
-                    const device float* S = jointS + 6 * (dofBase + k);
-                    translationVelocity += float3(S[0], S[1], S[2]) * qd[dofBase + k];
-                }
-            }
-            for (int k = 0; k < n; k++)
-                tauLocal[k] = S_TAU(dofBase + k);
-            for (int j = jStart; j < jEnd; j++) {
-                int body = T_JC(j);
-                float3 w = 0, v = 0;
-                for (int ancestor = j; ancestor >= jStart; ancestor = T_JA(ancestor))
-                    for (int d = T_JQD(ancestor); d < T_JQD(ancestor + 1); d++) {
-                        const device float* S = jointS + 6 * d;
-                        v += float3(S[0], S[1], S[2]) * qd[d];
-                        w += float3(S[3], S[4], S[5]) * qd[d];
-                    }
-                float3 arm = bodyComWorld[body].xyz - origin;
-                v += cross(w, arm);
-                float4 rotation = bodyQ[body].q;
-                float3 momentum = qrot(rotation, bodyInertia[body].xyz * qrot(qconj(rotation), w));
-                float rootDrag = T_JP(j) < 0 && T_JT(j) == JOINT_FREE ? rootRate : 0;
-                float3 force = bodyMass[body]
-                               * (uniformTranslation ? -max(P.linearDamping, 0.0f) * (v - translationVelocity)
-                                                     : gravity * bodyInertia[body].w - max(P.linearDamping, 0.0f) * v);
-                float3 torque = -max(max(rootDrag, P.jointAngularDamping), 0.0f) * momentum;
-                if (P.hasBodyWrenches) {
-                    const device packed_float3* wrench = (const device packed_float3*)(ctrlIn + 3 * P.dofCount + 6 * body);
-                    force += float3(wrench[0]);
-                    torque += float3(wrench[1]);
-                }
-                torque += cross(arm, force);
-                for (int ancestor = j; ancestor >= jStart; ancestor = T_JA(ancestor))
-                    for (int d = T_JQD(ancestor); d < T_JQD(ancestor + 1); d++) {
-                        const device float* S = jointS + 6 * d;
-                        tauLocal[d - dofBase] +=
-                            dot(float3(S[0], S[1], S[2]), force) + dot(float3(S[3], S[4], S[5]), torque);
-                    }
-            }
-        } else {
 #if STEEL_DEVICE_DYNAMICS_SCRATCH
-            device float (*ft)[6] = subtreeForce;
+        device float (*ft)[6] = subtreeForce;
 #else
-            float ft[STEEL_DYNAMICS_JOINTS > 64 ? STEEL_DYNAMICS_JOINTS : 64][6];
+        float ft[STEEL_DYNAMICS_JOINTS > 64 ? STEEL_DYNAMICS_JOINTS : 64][6];
 #endif
-            for (int li = 0; li < jEnd - jStart; li++)
-                for (int k = 0; k < 6; k++)
-                    ft[li][k] = 0;
-            for (int j = jEnd - 1; j >= jStart; j--) {
-                int li = j - jStart;
-                int parent = T_JP(j);
-                float f[6];
-                for (int k = 0; k < 6; k++)
-                    f[k] = bias[li][k] + ft[li][k];
-                int ds = T_JQD(j), de = T_JQD(j + 1), child = T_JC(j), type = T_JT(j);
-                float3 childArm = qrot(bodyQ[child].q, bodyCom[child].xyz - jointXc[j].p.xyz);
-                float3 comLocal = bodyComWorld[child].xyz - origin;
-                float3 force = float3(f[0], f[1], f[2]), torque = float3(f[3], f[4], f[5]);
-                for (int d = ds; d < de; ++d) {
-                    const device float* S = jointS + d * 6;
-                    float3 angular = float3(S[3], S[4], S[5]);
-                    float3 linear = (type == JOINT_REVOLUTE || type == JOINT_BALL) ? cross(angular, childArm)
-                                    : type == JOINT_FREE ? float3(S[0], S[1], S[2]) + cross(angular, comLocal)
-                                                         : float3(S[0], S[1], S[2]);
+        for (int li = 0; li < jEnd - jStart; li++)
+            for (int k = 0; k < 6; k++)
+                ft[li][k] = 0;
+        for (int j = jEnd - 1; j >= jStart; j--) {
+            int li = j - jStart;
+            int parent = T_JP(j);
+            float f[6];
+            for (int k = 0; k < 6; k++)
+                f[k] = bias[li][k] + ft[li][k];
+            int ds = T_JQD(j), de = T_JQD(j + 1), child = T_JC(j), type = T_JT(j);
+            float3 childArm = qrot(bodyQ[child].q, bodyCom[child].xyz - jointXc[j].p.xyz);
+            float3 comLocal = bodyComWorld[child].xyz - origin;
+            float3 force = float3(f[0], f[1], f[2]), torque = float3(f[3], f[4], f[5]);
+            for (int d = ds; d < de; ++d) {
+                const device float* S = jointS + d * 6;
+                float3 angular = float3(S[3], S[4], S[5]);
+                float3 linear = (type == JOINT_REVOLUTE || type == JOINT_BALL) ? cross(angular, childArm)
+                                : type == JOINT_FREE ? float3(S[0], S[1], S[2]) + cross(angular, comLocal)
+                                                     : float3(S[0], S[1], S[2]);
 #if STEEL_HAS_GENERAL_JOINTS
-                    if (type == JOINT_D6)
-                        linear += cross(angular, comLocal);
+                if (type == JOINT_D6)
+                    linear += cross(angular, comLocal);
 #endif
-                    tauLocal[d - dofBase] = -(dot(linear, force) + dot(angular, torque)) + S_TAU(d);
-                }
-                if (parent >= 0) {
-                    int lp = T_JA(j) - jStart;
-                    float3 shifted = torque
-                                     + cross(steel_child_com_offset(j, P, topo, jointXp, jointXc, jointAxis, bodyCom, q,
-                                                                    bodyQ, bodyComWorld),
-                                             force);
-                    for (int k = 0; k < 3; ++k) {
-                        ft[lp][k] += force[k];
-                        ft[lp][3 + k] += shifted[k];
-                    }
+                tauLocal[d - dofBase] = -(dot(linear, force) + dot(angular, torque)) + S_TAU(d);
+            }
+            if (parent >= 0) {
+                int lp = T_JA(j) - jStart;
+                float3 shifted = torque
+                                 + cross(steel_child_com_offset(j, P, topo, jointXp, jointXc, jointAxis, bodyCom, q,
+                                                                bodyQ, bodyComWorld),
+                                         force);
+                for (int k = 0; k < 3; ++k) {
+                    ft[lp][k] += force[k];
+                    ft[lp][3 + k] += shifted[k];
                 }
             }
         }
-// Same passive material update as CPU: dt*C + dt^2*K augments H.
-// Ball stiffness uses a principal-log torque and positive isotropic tangent.
+// Same passive material update as CPU: dt*C augments H; scalar springs act explicitly.
 #if STEEL_HAS_PASSIVE_MATERIAL
         if (P.usesPassiveMaterial) {
             for (int d = 0; d < n; d++) {
                 float k = D_PK(dofBase + d), c = max(D_PC(dofBase + d), 0.0f);
                 // Newton integrates positive passive damping implicitly (dt*c on the mass diagonal)
                 // and passive springs explicitly (newton-physics/newton#5010).
-                driveK[d] = P.newtonIntegrator != 0 ? dt * c : dt * c + dt * dt * k;
-                tauLocal[d] -= (P.newtonIntegrator != 0 ? c : c + dt * k) * incomingRate[dofBase + d];
+                driveK[d] = dt * c;
+                tauLocal[d] -= c * incomingRate[dofBase + d];
             }
             for (int j = jStart; j < jEnd; j++) {
                 if (T_JQD(j + 1) == T_JQD(j))
                     continue;
+                // Newton integrates passive springs explicitly on scalar coordinates only.
                 int d = T_JQD(j), c = T_JQS(j), t = T_JT(j);
-                if (t == JOINT_BALL) {
-                    float k = D_PK(d);
-                    if (k <= 0 || P.newtonIntegrator != 0)
-                        continue;
-                    float4 r = float4(S_Q(c), S_Q(c + 1), S_Q(c + 2), S_Q(c + 3));
-                    if (r.w < 0)
-                        r = -r;
-                    float angle = length(r.xyz);
-                    float3 error = angle > 1e-7f ? r.xyz * (2 * atan2(angle, r.w) / angle) : 2 * r.xyz;
-                    for (int a = 0; a < 3; a++)
-                        tauLocal[d - dofBase + a] -= k * error[a];
-                } else if (steel_scalar_dofs(t)) {
+                if (steel_scalar_dofs(t)) {
                     for (int k = d; k < steel_scalar_end(d, T_JQD(j + 1)); ++k)
                         tauLocal[k - dofBase] -= D_PK(k) * (S_Q(c + k - d) - dofParams[DOF_SPRING_REFERENCE * P.dofCount + k]);
                 }
@@ -1279,7 +1205,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
         vHat[g] = qdWork[g] + x[d] * dt;
     }
     // Newton corrects only a single responding FREE body, before contact impulses.
-    if (P.newtonIntegrator && n == 6 && jEnd == jStart + 1 && (T_ARF(art) & 1)) {
+    if (n == 6 && jEnd == jStart + 1 && (T_ARF(art) & 1)) {
         const int body = T_JC(jStart);
         const float3 inertia = bodyInertia[body].xyz;
         const int d = dofBase + 3;
@@ -1296,14 +1222,7 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
             for (int k = 0; k < 3; ++k) vHat[d+k] = corrected[k];
         }
     }
-    if (uniformTranslation) {
-        const float drag = max(P.linearDamping, 0.0f);
-        const float3 delta = (gravity - drag * translationVelocity) * (dt / (1 + dampingTime * drag));
-        for (int k = 0; k < 3; k++) {
-            const device float* S = jointS + 6 * (dofBase + k);
-            vHat[dofBase + k] += dot(float3(S[0], S[1], S[2]), delta);
-        }
-    }
+
 #if STEEL_HAS_KINEMATIC_BODIES
     if (P.hasPrescribedMotion) for (int j = jStart; j < jEnd; ++j)
         if (bodyCom[T_JC(j)].w != 0)
@@ -1858,84 +1777,6 @@ kernel void steel_publish_prescribed_motion(
 }
 #endif
 
-#if STEEL_HAS_CENTROIDAL_TRANSLATION
-// Sum the COM Jacobian by subtree first moments. This uses O(joints + DOFs)
-// work and the same bounded per-articulation storage as fused dynamics.
-inline float4 steel_centroidal_momenta(constant Params& P,
-                                       const device int* topo,
-#if STEEL_DEVICE_DYNAMICS_SCRATCH
-                                       device float4* scratch,
-#endif
-                                       const device float* mass,
-                                       const device float4* worldCom,
-                                       const device float* jointS,
-                                       const device float* positionVelocity,
-                                       const device float* finalVelocity,
-                                       const device float* initialVelocity,
-                                       uint art,
-                                       thread float3& positionMomentum,
-                                       thread float3& finalMomentum,
-                                       thread float3& initialMomentum) {
-    int start = T_AJS(art), end = T_AJS(art + 1);
-    float3 origin = worldCom[T_JC(start)].xyz;
-#if STEEL_DEVICE_DYNAMICS_SCRATCH
-    device float4* subtree = scratch + start;
-#else
-    float4 subtree[STEEL_DYNAMICS_JOINTS];
-#endif
-    for (int j = start; j < end; ++j) {
-        int body = T_JC(j);
-        float m = mass[body];
-        subtree[j - start] = float4(m * (worldCom[body].xyz - origin), m);
-    }
-    for (int j = end - 1; j > start; --j)
-        subtree[T_JA(j) - start] += subtree[j - start];
-    const float4 centerMass = subtree[0];
-    positionMomentum = 0;
-    finalMomentum = 0;
-    initialMomentum = 0;
-    for (int j = start; j < end; ++j) {
-        float4 aggregate = subtree[j - start];
-        for (int d = T_JQD(j); d < T_JQD(j + 1); ++d) {
-            const device float* s = jointS + 6 * d;
-            float3 jac = aggregate.w * float3(s[0], s[1], s[2]) + cross(float3(s[3], s[4], s[5]), aggregate.xyz);
-            positionMomentum += jac * positionVelocity[d];
-            finalMomentum += jac * finalVelocity[d];
-            initialMomentum += jac * initialVelocity[d];
-        }
-    }
-    return float4(origin + centerMass.xyz / centerMass.w, centerMass.w);
-}
-
-// Recover root translation and its velocity at the new joint configuration.
-// Keep the constraint-stage geometry intact for contacts and diagnostics.
-inline void steel_centroidal_reconstruct(constant Params& P,
-                                         const device int* topo,
-#if STEEL_DEVICE_DYNAMICS_SCRATCH
-                                         device float4* scratch,
-#endif
-                                         const device XForm* xp,
-                                         const device XForm* xc,
-                                         const device float4* axes,
-                                         const device float4* com,
-                                         const device float* mass,
-                                         device float* q,
-                                         device float* qd,
-                                         uint art,
-                                         float3 targetCenter,
-                                         float3 targetMomentum) {
-    int start = T_AJS(art), end = T_AJS(art + 1);
-#if STEEL_DEVICE_DYNAMICS_SCRATCH
-    device float4* subtree = scratch + start;
-    device XForm* poses = reinterpret_cast<device XForm*>(scratch + P.jointCount) + start;
-#else
-    XForm poses[STEEL_DYNAMICS_JOINTS];
-    float4 subtree[STEEL_DYNAMICS_JOINTS];
-#endif
-    steel_reconstruct_root<float3,float4,XForm>(P, topo, xp, xc, axes, com, mass, q, qd, start, end,
-                                                targetCenter, targetMomentum, poses, subtree);
-}
-#endif
 
 // The recorded mass pullback reads the same packed articulation topology.
 #if !STEEL_RECORD_PULLBACK
@@ -2658,9 +2499,7 @@ kernel void steel_reduce_contacts(constant Params& P [[buffer(0)]],
     }
 }
 
-// Newton reconstructs material witnesses from both current body transforms, with
-// the two thicknesses along the original world normal. On the native integrator,
-// after a detection each active witness
+// After a detection each active witness
 // keeps its offset from its body's origin in world axes, and the pair keeps
 // the tangential part of its witness separation. A substep that reuses the
 // contact set moves each witness with its body's translation (Box2D-style
@@ -2671,7 +2510,10 @@ kernel void steel_reduce_contacts(constant Params& P [[buffer(0)]],
 // would read as slip. Only the normal separation (the gap) follows the
 // motion; rotation within the reuse interval enters through the row
 // velocities. The normal keeps its world direction and the slot its feature
-// tag, so rows and warm-start slots are unchanged.
+// tag, so rows and warm-start slots are unchanged. Newton has no reuse interval
+// (it reconstructs material witnesses, which turn with the body); turning them
+// here would move a rolling body's lever arm off the contact for the whole
+// interval and pump energy into the roll.
 struct StagedLocal {
     float4 offsetA;
     float4 offsetB;
@@ -2697,25 +2539,11 @@ kernel void steel_contacts_capture_local(constant Params& P [[buffer(0)]],
             local[pair * SLOTS_PER_PAIR + k].tangentSeparation.w = 0;
             continue;
         }
+        (void)sources; (void)records; (void)external;
         const float3 n = c.normal.xyz, separation = c.pointB.xyz - c.pointA.xyz;
-        if (P.newtonIntegrator) {
-            float thicknessA = 0, thicknessB = 0;
-            if (external) {
-                const device RigidContactRecordGPU& record = records[sources[pair] * SLOTS_PER_PAIR + k];
-                thicknessA = record.pointAThickness.w;
-                thicknessB = record.pointBThickness.w;
-            }
-            float3 pa = c.pointA.xyz - n * thicknessA, pb = c.pointB.xyz + n * thicknessB;
-            if (a >= 0) pa = qrot(qconj(bodyQ[a].q), pa - bodyQ[a].p.xyz);
-            if (b >= 0) pb = qrot(qconj(bodyQ[b].q), pb - bodyQ[b].p.xyz);
-            local[pair * SLOTS_PER_PAIR + k] = StagedLocal{float4(pa, thicknessA), float4(pb, thicknessB), float4(0, 0, 0, 1)};
-            continue;
-        }
         StagedLocal l = StagedLocal{c.pointA, c.pointB, float4(separation - n * dot(n, separation), 1)};
-        if (a >= 0)
-            l.offsetA = float4(c.pointA.xyz - bodyQ[a].p.xyz, 0);
-        if (b >= 0)
-            l.offsetB = float4(c.pointB.xyz - bodyQ[b].p.xyz, 0);
+        if (a >= 0) l.offsetA = float4(c.pointA.xyz - bodyQ[a].p.xyz, 0);
+        if (b >= 0) l.offsetB = float4(c.pointB.xyz - bodyQ[b].p.xyz, 0);
         local[pair * SLOTS_PER_PAIR + k] = l;
     }
 }
@@ -2737,15 +2565,6 @@ kernel void steel_contacts_refresh(constant Params& P [[buffer(0)]],
         // A gated slot stays captured: it gets rows on the substeps its gap is within the gate.
         if (gated ? l.tangentSeparation.w == 0 : c.normal.w == 0)
             continue;
-        if (P.newtonIntegrator) {
-            const float3 pa = a >= 0 ? xpoint(bodyQ[a], l.offsetA.xyz) : l.offsetA.xyz;
-            const float3 pb = b >= 0 ? xpoint(bodyQ[b], l.offsetB.xyz) : l.offsetB.xyz;
-            c.pointA.xyz = pa + c.normal.xyz * l.offsetA.w;
-            c.pointB.xyz = pb - c.normal.xyz * l.offsetB.w;
-            if (gated)
-                c.normal.w = dot(c.pointB.xyz - c.pointA.xyz, c.normal.xyz) <= P.contactGapGate ? 1 : 0;
-            continue;
-        }
         // Static sides keep their world witness (stored as is).
         const float3 pointA = a >= 0 ? bodyQ[a].p.xyz + l.offsetA.xyz : l.offsetA.xyz;
         const float3 pointB = b >= 0 ? bodyQ[b].p.xyz + l.offsetB.xyz : l.offsetB.xyz;
@@ -3603,8 +3422,7 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
             if (count >= min(int(MAX_ROWS), int(STEEL_DENSE_CAP)))
                 continue;
             float error = controls[d] - q[cs + d - ds];
-            if (t == JOINT_REVOLUTE && P.newtonIntegrator == 0)
-                error -= 6.28318530718f * floor((error + 3.14159265359f) / 6.28318530718f);
+
             BEGIN_ROW();
             int gi = w * MAX_ROWS + count;
             rowBlockMeta[gi * 8] = artBase;
@@ -4460,7 +4278,6 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
 // region anchors, at the anchor location, with the coefficient divided by
 // the anchor count, the region's normal rows as load and the bias
 // frictionAnchorBeta * displacement / dt. Regions are contiguous.
-#if STEEL_HAS_BODY_DEPENETRATION
 inline float steel_pair_depenetration(constant Params& P, const device float4* bodyMotion, int a, int b) {
     if (!P.usesBodyCorrectionLimits) return P.maxDepenetrationVelocity;
     float cap = INFINITY;
@@ -4470,7 +4287,6 @@ inline float steel_pair_depenetration(constant Params& P, const device float4* b
         cap = min(cap, bodyMotion[b].z > 0 ? bodyMotion[b].z : P.maxDepenetrationVelocity);
     return cap;
 }
-#endif
 
 kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
                                       device StagedPair* staged [[buffer(1)]],
@@ -4504,9 +4320,7 @@ kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
                                       device FrictionPatchPair* patches [[buffer(27)]],
                                       const device float4* bodyAngular [[buffer(28)]],
                                       const device float2* staticAngular [[buffer(29)]],
-#if STEEL_HAS_BODY_DEPENETRATION
                                       const device float4* bodyMotion [[buffer(30)]],
-#endif
                                       uint pair [[thread_position_in_grid]]) {
     if (pair >= P.pairCount)
         return;
@@ -4645,9 +4459,7 @@ kernel void steel_friction_patch_fill(constant Params& P [[buffer(0)]],
 #if STEEL_OBSERVE
             steel_observed_rows(P, rowBlockMeta)[gi].ids.z = int(pair * SLOTS_PER_PAIR) + p.slot[c];
 #endif
-#if STEEL_HAS_BODY_DEPENETRATION
                 rowBlockMeta[gi * 8 + 7] = as_type<int>(steel_pair_depenetration(P, bodyMotion, pairBodyA[pair], pairBodyB[pair]));
-#endif
 #if STEEL_COUPLED_MODE
             uint mode = STEEL_COUPLED_MODE;
             const bool free = steel_free_rigid_or_static(bodies[0], bodyAngular)
@@ -5055,9 +4867,7 @@ kernel void steel_pair_count(constant Params& P [[buffer(0)]],
                              const device float4* bodyAngular [[buffer(15)]],
                              const device float2* staticAngular [[buffer(16)]],
                              // Optional per-body depenetration parameters.
-#if STEEL_HAS_BODY_DEPENETRATION
                              const device float4* bodyMotion [[buffer(17)]],
-#endif
                              uint pair [[thread_position_in_grid]]) {
     if (pair >= P.pairCount)
         return;
@@ -5104,9 +4914,7 @@ kernel void steel_pair_count(constant Params& P [[buffer(0)]],
         return;
     }
     float depenetration = P.maxDepenetrationVelocity;
-#if STEEL_HAS_BODY_DEPENETRATION
     depenetration = steel_pair_depenetration(P, bodyMotion, pairBodyA[pair], pairBodyB[pair]);
-#endif
     int nRows = P.frictionEnabled ? 3 : 1;
     int cnt = 0;
     int active = 0;
@@ -5659,9 +5467,7 @@ kernel void steel_pair_fill(constant Params& P [[buffer(0)]],
                             const device int* artDofCount [[buffer(10)]],
                             const device float4* artOrigin [[buffer(11)]],
                             const device float* jointS [[buffer(12)]],
-#if STEEL_HAS_BODY_DEPENETRATION
                             const device float4* bodyMotion [[buffer(13)]],
-#endif
                             device int* rowBlockMeta [[buffer(14)]],
                             device float* rowJ [[buffer(15)]],
                             device float* rowPhi [[buffer(16)]],
@@ -5977,9 +5783,7 @@ kernel void steel_pair_fill(constant Params& P [[buffer(0)]],
             rowBlockMeta[gi * 8 + 4] = pairIdentity[pair] * WARM_ROWS_PER_PAIR + POINT_WARM_ROWS_PER_PAIR + r;
             if (r == 0) {
                 rowType[gi] = ROW_CONTACT;
-#if STEEL_HAS_BODY_DEPENETRATION
                 rowBlockMeta[gi * 8 + 7] = as_type<int>(steel_pair_depenetration(P, bodyMotion, pairBodyA[pair], pairBodyB[pair]));
-#endif
                 rowPhi[gi] = gapTarget.x;
                 rowMu[gi] = fric;
                 rowRest[gi] = rest;
@@ -6141,9 +5945,7 @@ kernel void steel_pair_fill(constant Params& P [[buffer(0)]],
 #if STEEL_OBSERVE
                 steel_observed_rows(P, rowBlockMeta)[gi].ids.z = int(pair * SLOTS_PER_PAIR) + k;
 #endif
-#if STEEL_HAS_BODY_DEPENETRATION
                 rowBlockMeta[gi * 8 + 7] = as_type<int>(steel_pair_depenetration(P, bodyMotion, pairBodyA[pair], pairBodyB[pair]));
-#endif
                 rowPhi[gi] = phi;
                 rowMu[gi] = c.material.x;
                 rowRest[gi] = c.material.y;
@@ -6349,10 +6151,8 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
     device float* Y = rowY + gi * ROW_STRIDE;
 
     float depenetration = P.maxDepenetrationVelocity;
-#if STEEL_HAS_BODY_DEPENETRATION
     if (rowType[gi] == ROW_CONTACT)
         depenetration = as_type<float>(rowBlockMeta[gi * 8 + 7]);
-#endif
 
     float diag = P.cfm;
     bool firstTangent = (rowType[gi] == ROW_FRICTION || rowType[gi] == ROW_ROLLING) && int(i) + 1 < rowCount[w]
@@ -6476,7 +6276,7 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
 #if STEEL_DRIVE_VELOCITY_LIMITS
         if (P.clampsDrivenVelocities) rowBlockMeta[gi * 8 + 6] = as_type<int>(diag); // unsoftened speed-clamp diagonal
 #endif
-        diag += rowMuOut[gi] - (P.newtonIntegrator != 0 ? P.cfm : 0.0f);
+        diag += rowMuOut[gi] - P.cfm;
     }
 #if STEEL_HAS_CLOSURE_ROTORS
     if (rowType[gi] == ROW_ROTOR)
@@ -8039,7 +7839,7 @@ inline void steel_solve_scalar_row(int i,
         solveDiag = diag + alpha;
     }
     float delta = -residual / solveDiag;
-    float relaxation = t == ROW_DRIVE && P.newtonIntegrator != 0 ? 1.0f : P.omega;
+    float relaxation = t == ROW_DRIVE ? 1.0f : P.omega;
     float neu = old + relaxation * delta;
     float deltaImpulse = 0;
 
@@ -8955,11 +8755,6 @@ kernel void steel_warm_seed(constant Params& P [[buffer(0)]],
                             device PatchFrictionAnchor* patchAnchors [[buffer(8)]],
                             const device float* rowContactFlags [[buffer(9)]],
                             const device float* rowRest [[buffer(10)]],
-#if STEEL_HAS_LINKED_FLOW
-                            const device float* positionDelta [[buffer(11)]],
-                            const device float* rowJ [[buffer(12)]],
-                            device float* positionRhs [[buffer(13)]],
-#endif
 #if STEEL_RECORD_PULLBACK
                             device SteelWarmTransfer* transfer [[buffer(14)]],
                             constant uint& warmEnabled [[buffer(15)]],
@@ -8970,20 +8765,6 @@ kernel void steel_warm_seed(constant Params& P [[buffer(0)]],
     if (w >= P.worldCount || (int)i >= rowCount[w])
         return;
     uint gi = w * MAX_ROWS + i;
-#if STEEL_HAS_LINKED_FLOW
-    // Compensate only geometric position rows. Motor impulses are determined
-    // at the force clock, including a velocity-only motor's implicit damping.
-    if (steel_curvature_row(rowType[gi])) {
-        float shift = 0;
-        for (int slot = 0; slot < 2; slot++)
-            for (int d = 0; d < rowBlockMeta[gi * 8 + slot * 2 + 1]; d++) {
-                int k = rowBlockMeta[gi * 8 + slot * 2] + d;
-                shift += rowJ[gi * ROW_STRIDE + slot * BLOCK_DOFS + d] * positionDelta[k];
-            }
-        if (shift != 0)
-            positionRhs[gi] += shift;
-    }
-#endif
     int id = rowBlockMeta[gi * 8 + 4];
     float lambda = id >= 0 ? warmStore[id] : 0.0f;
     int type = rowType[gi];
@@ -9043,61 +8824,6 @@ kernel void steel_warm_seed(constant Params& P [[buffer(0)]],
     transfer[gi] = {float4(slope, 0, 0, 0), int4(drive ? int(i) : id, -1, int(drive), int(terminal))};
 #endif
     rowLambda[gi] = lambda;
-}
-
-// The ordered warm start: every coordinate receives its rows' impulses in
-// row order, which keeps the float sums those of a serial walk. One thread
-// owns one coordinate of the world at a time and keeps it in a register;
-// each SIMD group reads 32 rows' metadata at once and broadcasts it, so the
-// walk costs no device read-modify-write chain per row. The explicit fma is
-// the contraction the serial walk compiled to: results are bitwise equal.
-kernel void steel_warm_apply_generalized(constant Params& P [[buffer(0)]],
-                                         const device int* rowBlockMeta [[buffer(1)]],
-                                         const device float* rowLambda [[buffer(2)]],
-                                         const device float* rowY [[buffer(3)]],
-                                         device float* velocity [[buffer(4)]],
-                                         const device int* rowCount [[buffer(5)]],
-                                         uint w [[threadgroup_position_in_grid]],
-                                         uint local [[thread_position_in_threadgroup]],
-                                         uint threads [[threads_per_threadgroup]],
-                                         uint lane [[thread_index_in_simdgroup]]) {
-    if (w >= P.worldCount)
-        return;
-    const int end = rowCount[w];
-    const int nD = int(P.dofCount / P.worldCount);
-    const int dofBase = int(w) * nD;
-    for (int first = 0; first < nD; first += int(threads)) {
-        const int coordinate = dofBase + first + int(local);
-        const bool owns = first + int(local) < nD;
-        float v = owns ? velocity[coordinate] : 0.0f;
-        for (int base = 0; base < end; base += 32) {
-            // Lane j loads row base + j; zero lambda marks an absent row.
-            const int mine = base + int(lane);
-            const uint mineGi = w * MAX_ROWS + uint(mine);
-            const float myLambda = mine < end ? rowLambda[mineGi] : 0.0f;
-            int4 myMeta = int4(0);
-            if (myLambda != 0) {
-                myMeta = int4(rowBlockMeta[mineGi * 8], rowBlockMeta[mineGi * 8 + 1], rowBlockMeta[mineGi * 8 + 2],
-                              rowBlockMeta[mineGi * 8 + 3]);
-            }
-            const int count = min(32, end - base);
-            for (int j = 0; j < count; j++) {
-                const float lambda = simd_shuffle(myLambda, ushort(j));
-                const int4 meta = simd_shuffle(myMeta, ushort(j));
-                if (lambda == 0 || !owns)
-                    continue;
-                const device float* Y = rowY + (w * MAX_ROWS + uint(base + j)) * ROW_STRIDE;
-                const int d0 = coordinate - meta.x;
-                if (d0 >= 0 && d0 < meta.y)
-                    v = fma(Y[d0], lambda, v);
-                const int d1 = coordinate - meta.z;
-                if (d1 >= 0 && d1 < meta.w)
-                    v = fma(Y[BLOCK_DOFS + d1], lambda, v);
-            }
-        }
-        if (owns)
-            velocity[coordinate] = v;
-    }
 }
 
 kernel void steel_warm_store(constant Params& P [[buffer(0)]],
@@ -9208,14 +8934,10 @@ kernel void steel_copy_dofs(const device float* src [[buffer(0)]],
 // ════════════════════════════════════════════════════════════════════════
 
 
-
 // Rotation by the world angular velocity w over dt (SteelIntegrate.swift
-// steelRotationStep): the exact exponential, or Newton's first-order update
-// normalize(r + 0.5 (w, 0) r dt) under SteelIntegrator.semiImplicitEuler.
-inline float4 steel_rotation_step(constant Params& P, float4 r, float3 w, float dt) {
-    if (P.newtonIntegrator != 0)
-        return normalize(r + 0.5f * dt * qmul(float4(w, 0), r));
-    return steel_exponential_rotation<float, float3, float4>(r, w, dt);
+// steelRotationStep): Newton's first-order update normalize(r + 0.5 (w, 0) r dt).
+inline float4 steel_rotation_step(float4 r, float3 w, float dt) {
+    return normalize(r + 0.5f * dt * qmul(float4(w, 0), r));
 }
 
 kernel void steel_integrate(constant Params& P [[buffer(0)]],
@@ -9238,18 +8960,7 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
                             device atomic_uint* runDiagnostics [[buffer(17)]],
                             const device float4* bodyInertia [[buffer(18)]],
                             const device float* dofParams [[buffer(19)]],
-#if STEEL_HAS_CENTROIDAL_TRANSLATION
-                            const device int* topo [[buffer(20)]],
-                            const device XForm* jointXp [[buffer(21)]],
-                            const device float4* jointAxis [[buffer(22)]],
-                            const device float* bodyMass [[buffer(23)]],
-                            const device float4* worldCom [[buffer(24)]],
-                            const device float* jointS [[buffer(25)]],
-                            device float4* centroidalBias [[buffer(26)]],
-                            const device float* predictedVelocity [[buffer(27)]],
-                            const device float4* kineticCentroidal [[buffer(28)]],
-#endif
-                            const device float* kineticVelocity [[buffer(29)]],
+
                             const device uint* artAsleep [[buffer(30)]],
                             uint art [[thread_position_in_grid]]) {
     if (art >= P.articulationCount)
@@ -9268,7 +8979,7 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
     }
 #if STEEL_HAS_KINEMATIC_BODIES
     const bool prescribed = (artRootIsFree[art] & 16) != 0;
-    if (prescribed && P.newtonIntegrator != 0)
+    if (prescribed)
         return;
 #else
     constexpr bool prescribed = false;
@@ -9282,49 +8993,17 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
             qd[d] = 0;
         return;
     }
-    const device float* finalVelocity = (artRootIsFree[art] & 8) != 0 ? kineticVelocity : solvedVelocity;
+    const device float* finalVelocity = solvedVelocity;
     const float dt = P.dt;
     const int jStart = artJointStart[art];
     const int jEnd = artJointStart[art + 1];
 
-#if STEEL_HAS_CENTROIDAL_TRANSLATION
-    bool centroidal = (artRootIsFree[art] & 4) != 0;
-    float3 targetCenter = 0, targetMomentum = 0;
-    if (centroidal) {
-        if ((artRootIsFree[art] & 8) != 0) {
-            targetCenter = kineticCentroidal[2 * art].xyz;
-            targetMomentum = kineticCentroidal[2 * art + 1].xyz;
-        } else {
-            float3 positionMomentum, finalMomentum, initialMomentum;
-            float4 centerMass =
-                steel_centroidal_momenta(P, topo,
-#if STEEL_DEVICE_DYNAMICS_SCRATCH
-                                         centroidalBias + P.articulationCount,
-#endif
-                                         bodyMass, worldCom, jointS, positionVelocity, finalVelocity, qd, art,
-                                         positionMomentum, finalMomentum, initialMomentum);
-            float theta = steel_drag_time(max(max(P.linearDamping, P.jointAngularDamping), P.angularDamping), dt);
-            float3 bias = dt / (1 + theta * P.linearDamping) * centroidalBias[art].xyz;
-            bool unconstrained = true;
-            for (int d = artDofStart[art]; d < artDofStart[art + 1]; ++d)
-                unconstrained = unconstrained && positionVelocity[d] == predictedVelocity[d]
-                                && finalVelocity[d] == predictedVelocity[d];
-            float3 displacement =
-                unconstrained ? (dt * initialMomentum
-                                 + steel_drag_time(P.linearDamping, dt) * (positionMomentum + bias - initialMomentum))
-                                    / centerMass.w
-                              : dt / centerMass.w * (positionMomentum + bias);
-            targetCenter = centerMass.xyz + displacement;
-            targetMomentum = finalMomentum + bias;
-        }
-    }
-#endif
     for (int j = jStart; j < jEnd; j++) {
         int t = jointType[j];
         int ds = jointQdStart[j];
         int cs = jointQStart[j];
 #if STEEL_HAS_KINEMATIC_BODIES
-        if (bodyCom[jointChild[j]].w != 0 && (P.newtonIntegrator || !prescribed)) continue;
+        if (bodyCom[jointChild[j]].w != 0) continue;
 #endif
         if (t == JOINT_FIXED)
             continue;
@@ -9341,7 +9020,7 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
 #endif
         } else if (t == JOINT_BALL) {
             float3 w = float3(positionVelocity[ds], positionVelocity[ds + 1], positionVelocity[ds + 2]);
-            float4 r = steel_rotation_step(P, float4(q[cs], q[cs + 1], q[cs + 2], q[cs + 3]), w, dt);
+            float4 r = steel_rotation_step(float4(q[cs], q[cs + 1], q[cs + 2], q[cs + 3]), w, dt);
             q[cs] = r.x;
             q[cs + 1] = r.y;
             q[cs + 2] = r.z;
@@ -9360,18 +9039,7 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
             float4 r = float4(q[cs + 3], q[cs + 4], q[cs + 5], q[cs + 6]);
             int child = jointChild[j];
             float3 rAc = xpoint(xinv(jointXc[j]), bodyCom[child].xyz);
-            float4 rNew = steel_rotation_step(P, r, w, dt);
-#if STEEL_HAS_FREE_ROTATION_FLOW
-            bool useFreeFlow = (artRootIsFree[art] & 2) != 0;
-            float4 initialBodyRotation = normalize(qmul(r, qconj(jointXc[j].q)));
-            float3 effectiveInertia = bodyInertia[child].xyz + dofParams[ds + 3];
-            if (useFreeFlow) {
-                float3 bodyOmega = qrot(qconj(initialBodyRotation), w);
-                float3x3 unused;
-                float4 drift = rigid_drift::drift<false>(effectiveInertia, bodyOmega, dt, unused);
-                rNew = normalize(qmul(qmul(initialBodyRotation, drift), jointXc[j].q));
-            }
-#endif
+            float4 rNew = steel_rotation_step(r, w, dt);
             if (isRoot) {
                 float3 xComNew = p + qrot(r, rAc) + v * dt;
                 p = xComNew - qrot(rNew, rAc);
@@ -9390,26 +9058,11 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
             // Newton (kernels.py jcalc_integrate): explicit root damping after
             // the pose update, clamped at zero like PhysX.
             if (isRoot && !prescribed) {
-#if STEEL_HAS_BODY_DAMPING
                 float4 material = bodyCom[P.bodyCount + child];
                 vStore *= max(1 - material.y * dt, 0.0f);
-                if (P.newtonIntegrator != 0 || material.x >= 0) {
-                    float angular = material.x >= 0 ? material.x : P.angularDamping;
-                    wStore *= max(1 - angular * dt, 0.0f);
-                }
-#else
-                if (P.newtonIntegrator != 0)
-                    wStore *= max(1 - P.angularDamping * dt, 0.0f);
-#endif
+                float angular = material.x >= 0 ? material.x : P.angularDamping;
+                wStore *= max(1 - angular * dt, 0.0f);
             }
-#if STEEL_HAS_FREE_ROTATION_FLOW
-            if (useFreeFlow) {
-                float3 momentum =
-                    qrot(initialBodyRotation, effectiveInertia * qrot(qconj(initialBodyRotation), wStore));
-                float4 finalBodyRotation = normalize(qmul(rNew, qconj(jointXc[j].q)));
-                wStore = qrot(finalBodyRotation, qrot(qconj(finalBodyRotation), momentum) / effectiveInertia);
-            }
-#endif
             qd[ds] = vStore.x;
             qd[ds + 1] = vStore.y;
             qd[ds + 2] = vStore.z;
@@ -9418,15 +9071,6 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
             qd[ds + 5] = wStore.z;
         }
     }
-#if STEEL_HAS_CENTROIDAL_TRANSLATION
-    if (centroidal)
-        steel_centroidal_reconstruct(P, topo,
-#if STEEL_DEVICE_DYNAMICS_SCRATCH
-                                     centroidalBias + P.articulationCount,
-#endif
-                                     jointXp, jointXc, jointAxis, bodyCom, bodyMass, q, qd, art, targetCenter,
-                                     targetMomentum);
-#endif
     bool invalid = false;
     for (int j = jStart; j < jEnd; j++) {
         for (int c = jointQStart[j]; c < jointQStart[j + 1]; c++)
@@ -9437,6 +9081,121 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
     if (invalid)
         atomic_store_explicit(runDiagnostics + world * 4 + 2, 1u, memory_order_relaxed);
 }
+
+#if STEEL_PARENT_WRENCH && STEEL_OBSERVE
+// Rows whose impulses act on bodies as Cartesian loads: contact normal, friction, rolling, spin
+// and torsion rows, and the patch moment rows. Joint-space rows act through the acceleration.
+inline bool steel_body_load_row(int type) {
+    return type == ROW_CONTACT || type == ROW_FRICTION || type == ROW_PATCH_MOMENT || type == ROW_PATCH_TIPPING
+           || type == ROW_ROLLING || type == ROW_SPIN || type == ROW_TORSION;
+}
+
+// Newton's eval_post_solve_parent_wrenches: the wrench each body receives through its inbound
+// joint, from inverse dynamics of the substep's solved motion. A body's load is its loaded
+// inertia times the solved acceleration, measured from the velocities the dynamics started from
+// (after velocity-limit prescaling), plus the bias steel_dynamics formed (Coriolis, gravity, drag,
+// and body wrenches except on kinematic bodies, as Newton's _compute_body_net_wrench), less the
+// solved impulse / dt of each contact row on it. Joint-space rows
+// (drives, limits, joint friction, mimics) enter through the acceleration. Subtrees accumulate
+// child to parent. One thread per articulation owns its bodies' six float4 of `bodies`:
+// 0-3 written by steel_dynamics, 4-5 scratch. Output per body: force xyz [N], then torque xyz
+// [N m] about the body COM, world axes.
+kernel void steel_parent_wrenches(constant Params& P [[buffer(0)]],
+                                  const device int* artJointStart [[buffer(1)]],
+                                  const device int* jointParent [[buffer(2)]],
+                                  const device int* jointChild [[buffer(3)]],
+                                  const device int* jointQdStart [[buffer(4)]],
+                                  const device float* jointS [[buffer(5)]],
+                                  const device float* qdWork [[buffer(6)]],
+                                  const device float* solvedVelocity [[buffer(7)]],
+                                  const device float4* bodyInertia [[buffer(8)]],
+                                  const device float4* artOrigin [[buffer(9)]],
+                                  const device int* artWorld [[buffer(10)]],
+                                  const device int* jointArticulation [[buffer(11)]],
+                                  const device int* rowCount [[buffer(12)]],
+                                  const device int* rowType [[buffer(13)]],
+                                  const device float* rowLambda [[buffer(14)]],
+                                  device int* rowBlockMeta [[buffer(15)]],
+                                  const device uint* artAsleep [[buffer(16)]],
+                                  device float4* bodies [[buffer(17)]],
+                                  device float* parentForce [[buffer(18)]],
+                                  uint art [[thread_position_in_grid]]) {
+    if (art >= P.articulationCount)
+        return;
+    // A sleeping articulation keeps the wrenches it last published, as Newton freezes them.
+    if (artAsleep[art] != 0)
+        return;
+    const int jStart = artJointStart[art], jEnd = artJointStart[art + 1];
+    const float invDt = 1.0f / P.dt;
+    // Spatial acceleration about the articulation origin from the solved joint accelerations;
+    // the velocity-product terms are in the bias.
+    for (int j = jStart; j < jEnd; ++j) {
+        const int parent = jointParent[j], child = jointChild[j];
+        float3 linear = parent >= 0 ? bodies[6 * parent + 4].xyz : float3(0);
+        float3 angular = parent >= 0 ? bodies[6 * parent + 5].xyz : float3(0);
+        for (int d = jointQdStart[j]; d < jointQdStart[j + 1]; ++d) {
+            const float qdd = (solvedVelocity[d] - qdWork[d]) * invDt;
+            const device float* S = jointS + 6 * d;
+            linear += float3(S[0], S[1], S[2]) * qdd;
+            angular += float3(S[3], S[4], S[5]) * qdd;
+        }
+        bodies[6 * child + 4] = float4(linear, 0);
+        bodies[6 * child + 5] = float4(angular, 0);
+    }
+    // Each body's own load at its COM. Children no longer need their parent's acceleration.
+    for (int j = jStart; j < jEnd; ++j) {
+        const int child = jointChild[j];
+        device float4* body = bodies + 6 * child;
+        const float3 com = body[2].xyz, alpha = body[5].xyz;
+        const float4 rotation = body[3];
+        const float3 inertial = qrot(rotation, bodyInertia[child].xyz * qrot(qconj(rotation), alpha));
+        body[4] = float4(body[0].w * (body[4].xyz + cross(alpha, com)) + body[0].xyz, 0);
+        body[5] = float4(body[1].w * inertial + body[1].xyz, 0);
+    }
+    // Contact rows of this world that act on this articulation's bodies.
+    const int world = artWorld[art];
+    const float3 origin = artOrigin[art].xyz;
+    const device SteelObservedRow* observed = steel_observed_rows(P, rowBlockMeta);
+    const int first = world * MAX_ROWS, count = min(rowCount[world], MAX_ROWS);
+    for (int i = 0; i < count; ++i) {
+        const int r = first + i;
+        if (!steel_body_load_row(rowType[r]) || rowLambda[r] == 0)
+            continue;
+        const SteelObservedRow row = observed[r];
+        for (int side = 0; side < 2; ++side) {
+            // Body b is the child of joint b (SteelMetalSolver bodyJoint).
+            const int body = side == 0 ? row.ids.x : row.ids.y;
+            if (body < 0 || jointArticulation[body] != int(art))
+                continue;
+            // The row acts along `direction` on A at pointA and opposite on B at pointB.
+            const float3 load = (side == 0 ? 1.0f : -1.0f) * (rowLambda[r] * invDt) * row.direction.xyz;
+            device float4* target = bodies + 6 * body;
+            if (row.ids.w != 0) {
+                target[5] -= float4(load, 0);
+                continue;
+            }
+            const float3 lever = (side == 0 ? row.pointA.xyz : row.pointB.xyz) - origin - target[2].xyz;
+            target[4] -= float4(load, 0);
+            target[5] -= float4(cross(lever, load), 0);
+        }
+    }
+    // Children first: publish each subtree's load and move it to the parent's COM.
+    for (int j = jEnd - 1; j >= jStart; --j) {
+        const int parent = jointParent[j], child = jointChild[j];
+        const float3 force = bodies[6 * child + 4].xyz, torque = bodies[6 * child + 5].xyz;
+        device float* out = parentForce + 6 * child;
+        for (int k = 0; k < 3; ++k) {
+            out[k] = force[k];
+            out[3 + k] = torque[k];
+        }
+        if (parent >= 0) {
+            const float3 lever = bodies[6 * child + 2].xyz - bodies[6 * parent + 2].xyz;
+            bodies[6 * parent + 4] += float4(force, 0);
+            bodies[6 * parent + 5] += float4(torque + cross(lever, force), 0);
+        }
+    }
+}
+#endif
 
 #if STEEL_HAS_CONTACT_TREE
 // Direct hard-contact tree arithmetic and component certification.

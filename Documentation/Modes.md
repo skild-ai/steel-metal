@@ -8,7 +8,7 @@ Both Metal solvers advance joint coordinates and velocities. A substep computes 
 | Serial | Propagation | Contacts update body velocities. Each sweep propagates those impulses through the articulation. Same-articulation contacts use dense rows. Serial propagation rejects loop closures. |
 | Colored | Propagation | Independent contacts run in parallel within a color. Shared responding bodies impose an order between colors. Compatible copies of a scene can be batched. |
 
-Choose `solve_mode="serial"` or `"colored"` when constructing a Python `Sim`. For comparisons with Newton, use `preset="newton"` or Swift’s `SteelOptions.newtonSteel`. The serial preset selects semi-implicit Euler, Newton’s contact bias and fixed-normal friction, and disables impulse warm starts by default. [Newton feature parity](NewtonFeatureParity.md) · [Contact materials](Friction.md)
+Choose `solve_mode="serial"` or `"colored"` when constructing a Python `Sim`. The default options (`preset="default"`, Swift’s `SteelOptions()`) are Newton `SolverSteel`’s: semi-implicit Euler, Newton’s contact bias and fixed-normal friction, with impulse warm starts off. [Newton feature parity](NewtonFeatureParity.md) · [Contact materials](Friction.md)
 
 ## Swift
 
@@ -21,7 +21,7 @@ import Solver
 let sphere = SteelBody(mass: 1, inertia: F3(repeating: 0.004), shape: .sphere(radius: 0.1))
 let tree = SteelArticulation(bodies: [sphere], joints: [.init(type: .free, parent: -1, child: 0)])
 let model = SteelModel(articulations: [tree], worlds: 1)
-let solver = try SteelMetalSolver(model: model, options: .newtonSteel)
+let solver = try SteelMetalSolver(model: model, options: SteelOptions())
 
 var state = SteelState(model: model)
 state.q[2] = 1

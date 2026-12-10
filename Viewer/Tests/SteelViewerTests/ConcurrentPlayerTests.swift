@@ -124,6 +124,45 @@ final class ConcurrentPlayerTests: XCTestCase {
         }
     }
 
+    func testConvexGeometrySwitchKeepsPublishedPosesAndSolver() throws {
+        // Only the colliders need an anchor. Both views must bind the same pose ring.
+        let hull = try ConvexHull(points: [.zero, SIMD3(0.1, 0, 0), SIMD3(0, 0.1, 0), SIMD3(0, 0, 0.1)])
+        var d = SceneDescription(name: "two pieces")
+        d.bodies = [.box(name: "moving", mass: 1, halfExtents: SIMD3(repeating: 0.1))]
+        d.joints = [.free("moving", child: 0, pose: .translation(0, 0, 1))]
+        d.shapes = [
+            .ground(), .init(body: 0, geometry: .convexHull(hull)),
+            .init(body: 0, pose: .translation(0.2, 0, 0), geometry: .convexHull(hull)),
+            .init(body: nil, pose: .translation(2, 0, 0), geometry: .convexHull(hull)),
+        ]
+        d.visuals = [.init(body: 0, geometry: .shape(.sphere(radius: 0.12)))]
+        for i in 1..<d.shapes.count { d.shapes[i].visible = false }
+        let content = try SimulationContent.description(d)
+        let stage = try ViewerStage.session(content, backend: .metal, playing: false, concurrent: true)
+        let player = try XCTUnwrap(stage.player as? ConcurrentSessionPlayer)
+        defer { player.stop() }
+        let settings = SettingsModel(stage: stage, player: player)
+        XCTAssertTrue(settings.drawsCollision)
+        let pieces = player.renderScene.visuals.shapes.filter { $0.attachment == .body(0) }
+        XCTAssertEqual(pieces.count, 2)
+        XCTAssertNotEqual(pieces[0].color, pieces[1].color)
+        guard case .mesh(let vertices, let triangles, _) = pieces[0].geometry else { return XCTFail("expected hull") }
+        XCTAssertEqual(vertices.count, 4)
+        XCTAssertEqual(triangles.count, 4)
+        player.stepOnce()
+        try wait(player) { $0.frame == 1 }
+        player.advance(wallSeconds: 0)
+        let poses = try XCTUnwrap(player.renderScene.shownPoses)
+        for collision in [false, true] {
+            settings.reload(choices: settings.choices, drawsCollision: collision)
+            XCTAssertNil(settings.reloadError)
+            XCTAssertTrue(stage.player === player)
+            XCTAssertTrue(player.renderScene.shownPoses === poses)
+            XCTAssertEqual(player.snapshot.frame, 1)
+            XCTAssertEqual(player.renderScene.visuals.shapes.count, collision ? 3 : 1)
+        }
+    }
+
     func testSettingsPanelReloadsWithOtherWorldsAndKeepsSolverSettings() throws {
         let content = try Fixtures.folder(Fixtures.sceneIO("ragdoll"))
         let stage = try ViewerStage.session(content, backend: .metal, playing: false, concurrent: true)

@@ -34,7 +34,7 @@ final class SteelForceObservablesTests: XCTestCase {
         var model = SteelModel(articulations: [.init(bodies: [body], joints: [joint])], worlds: 1, gravity: .zero)
         model.contactBodyOfShape = [0, -1]
         model.groundEnabled = false
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.contactGapGate = 0
         options.observables = [.contactForce]
         var initial = SteelState(model: model)
@@ -67,7 +67,7 @@ final class SteelForceObservablesTests: XCTestCase {
         var initial = SteelState(model: model)
         initial.qd[0] = 2
         initial.qd[6] = -1
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.velocityIterations = 0
         options.frictionAnchorBeta = 0
         options.observables = [.contactForce]
@@ -101,7 +101,7 @@ final class SteelForceObservablesTests: XCTestCase {
         model.armature[1] = 3
         var state = SteelState(model: model)
         state.qd[1] = -1 // first root approaches along world +X, its negative local Y
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.velocityIterations = 0
         options.frictionAnchorBeta = 0
         options.observables = [.contactForce]
@@ -124,7 +124,7 @@ final class SteelForceObservablesTests: XCTestCase {
         model.groundEnabled = false
         var state = SteelState(model: model)
         state.bodyWrenches = [0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 4]
-        let solver = SteelCPUSolver(model: model, options: .newtonSteel)
+        let solver = SteelCPUSolver(model: model, options: SteelOptions())
         try solver.stepChecked(&state, dt: dt)
         // Inertia about the hinge is 1 + 2 + 2*1². Applied moment is 6*1 + 4.
         XCTAssertEqual(state.qd[0], 2 * dt, accuracy: 2e-6)
@@ -144,7 +144,7 @@ final class SteelForceObservablesTests: XCTestCase {
                 armature: 0)
         ])
         let model = SteelModel(articulations: [fixed, free], worlds: 1, gravity: F3(0, 0, -10))
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.observables = [.contactForce]
         let input = try ColoredSceneInput(
             name: "Independent observations", model: model, state: SteelState(model: model), options: options,

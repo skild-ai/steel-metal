@@ -51,7 +51,7 @@ public final class SteelBackwardTape {
     private let solver: SteelMetalSolver
     private struct ContactCapture {
         let captureFactors, captureDrives, captureProbes, accumulateLoad: MTLComputePipelineState
-        let factorBlocks, coordinates, wrappedDrives, sites, factors, gains, jacobian, samples: MTLBuffer
+        let factorBlocks, coordinates, sites, factors, gains, jacobian, samples: MTLBuffer
     }
     private var contactCapture: ContactCapture?
     private struct FreeMotion {
@@ -210,14 +210,10 @@ public final class SteelBackwardTape {
             values.withUnsafeBytes { if let base = $0.baseAddress { memcpy(b.contents(), base, $0.count) } }
             return b
         }
-        let wrapped = m.dofJoint.map { joint -> Int32 in
-            solver.options.integrator != .semiImplicitEuler
-                && m.jointType[Int(joint)] == SteelJointType.revolute.rawValue ? 1 : 0
-        }
         return try ContactCapture(
             captureFactors: pipeline("backward_factors"), captureDrives: pipeline("backward_drives"),
             captureProbes: pipeline("backward_probes"), accumulateLoad: pipeline("backward_load"),
-            factorBlocks: upload(blocks), coordinates: upload(coords), wrappedDrives: upload(wrapped),
+            factorBlocks: upload(blocks), coordinates: upload(coords),
             sites: upload(siteData), factors: buffer(w * n * n * 4), gains: buffer(m.dofCount * 8),
             jacobian: buffer(siteCount * n * 16), samples: buffer(siteCount * 64))
     }
@@ -274,31 +270,7 @@ public final class SteelBackwardTape {
     /// Analytic one-substep inverse-dynamics differential for Newton joint trees.
     private func enableFreeMotion(finiteDifference: Bool) throws {
         let m = solver.model, w = Int(config.worlds), n = dofCount / w
-        guard solver.linkedFlow == nil else {
-            throw SteelConfigurationError.unsupported(
-                "backward tape does not support adaptive kinetic flow; select semi-implicit Euler (the newton preset in Python)")
-        }
         let tree = Self.jointTree(m)
-        let isolated = m.freeRotationFlows
-        let supportedDrift = (0..<m.articulationCount).allSatisfy { a in
-            if isolated[a] { return true }
-            let begin = Int(m.articulationJointStart[a]), end = Int(m.articulationJointStart[a + 1])
-            return (begin..<end).allSatisfy { j in
-                let k = m.jointType[j]
-                if k == SteelJointType.ball.rawValue && end == begin + 1 {
-                    let body = Int(m.jointChild[j]), inertia = m.bodyInertia[body]
-                    return m.jointXc[j].position == m.bodyCom[body]
-                        && inertia.x == inertia.y && inertia.x == inertia.z
-                }
-                return k == SteelJointType.fixed.rawValue || k == SteelJointType.prismatic.rawValue
-                    || (m.articulationDofCount[a] == 1 && k == SteelJointType.revolute.rawValue)
-            }
-        }
-        let scalarIntegration = m.jointType.allSatisfy {
-            $0 == SteelJointType.fixed.rawValue || $0 == SteelJointType.prismatic.rawValue
-                || $0 == SteelJointType.revolute.rawValue
-        }
-        let scalarSolve = solver.options.integrator != .semiImplicitEuler && !supportedDrift && scalarIntegration
         // Dry joint friction has a bounded solve row even in a contact-free tree.
         // The hard endpoint also handles coupled rotating trees with authored rows.
         // Explicit probes and independent rigid contacts keep their existing tape.
@@ -311,17 +283,14 @@ public final class SteelBackwardTape {
             || m.limitLower.contains(where: \.isFinite) || m.limitUpper.contains(where: \.isFinite)
             || !m.closureBodyA.isEmpty || !m.mimicConstraints.isEmpty
         let hasDryJointFriction = m.jointFriction.contains { $0 > 0 }
-        let eulerEndpoint = solver.options.integrator == .semiImplicitEuler
-            && (hasDryJointFriction || (rotatingTree && authoredRows))
-        if (eulerEndpoint || scalarSolve) && siteCount == 0 && !finiteDifference
+        let eulerEndpoint = hasDryJointFriction || (rotatingTree && authoredRows)
+        if eulerEndpoint && siteCount == 0 && !finiteDifference
             && solver.articulatedContactResponse == .immediate
             && !solver.options.sleepEnabled
         {
             executedResponse = try SteelExecutedStepResponse(solver)
         }
-        guard
-            solver.options.integrator == .semiImplicitEuler || supportedDrift || executedResponse != nil,
-            tree.allSatisfy({ ($0.z != 3 || $0.x < 0) }),
+        guard tree.allSatisfy({ ($0.z != 3 || $0.x < 0) }),
             !solver.hasPrescribedMotion, m.authoredLinearDamping == 0, m.authoredAngularDamping == 0,
             w <= Int(UInt32.max) / 2 / n / n
         else {
@@ -368,25 +337,6 @@ public final class SteelBackwardTape {
             impulseForce: pipeline("backward_impulse_force"), factorLanes: lanes, tree: packed,
             columns: buffer(w * 2 * n * n * 4),
             effective: buffer(w * n * n * 4), active: buffer(w * n * 16), acceleration: buffer(w * n * 4))
-        let arts = m.articulationCount / w
-        let rootSlots = (0..<arts).filter { art in (0..<w).contains { isolated[$0 * arts + art] } }
-        if !rootSlots.isEmpty {
-            config.rigidRotations = UInt32(rootSlots.count)
-            let entries: [SIMD4<UInt32>] = (0..<w).flatMap { world in
-                rootSlots.map { local in
-                    let art = world * arts + local
-                    let j = Int(m.articulationJointStart[art])
-                    return SIMD4(UInt32(j), UInt32(m.jointChild[j]), UInt32(m.jointQdStart[j] + 3), isolated[art] ? 1 : 0)
-                }
-            }
-            let ids = try buffer(entries.count * MemoryLayout<SIMD4<UInt32>>.stride)
-            entries.withUnsafeBytes { raw in _ = memcpy(ids.contents(), raw.baseAddress!, raw.count) }
-            let driftSource = try ["Shared/GyroscopicVelocity", "Shared/FreeRotation", "Serial/BackwardTape",
-                                   "Serial/RigidDriftBackward"].map { try SteelShaderResources.source($0) }.joined(separator: "\n")
-            let lib = try SteelShaderResources.library(device: solver.device, source: driftSource, options: compile)
-            rigidDrift = try (SteelShaderResources.backwardPipeline("capture_rigid_drift", in: lib),
-                              ids, buffer(entries.count * 16 * 16))
-        }
         recorded = false
     }
 
@@ -674,7 +624,7 @@ public final class SteelBackwardTape {
             counts = SIMD4(p.bodyCount, p.dofCount, p.hasBodyWrenches, p.iterations)
             stops = SIMD4(p.beta, p.limitGap, p.limitSpeedScale, p.cfm)
             rootAngularDamping = p.angularDamping
-            newtonIntegrator = p.newtonIntegrator
+            newtonIntegrator = 1  // Every path integrates with Newton's semi-implicit Euler.
         }
     }
 
@@ -710,7 +660,7 @@ public final class SteelBackwardTape {
         bind(enc, capture.captureFactors, [solver.bL, capture.factorBlocks, capture.factors], capture.factors.length / 4)
         bind(
             enc, capture.captureDrives,
-            [m["dofParams"]!, solver.bControls, solver.bQ, solver.bQd, capture.coordinates, capture.gains, capture.wrappedDrives], dofCount
+            [m["dofParams"]!, solver.bControls, solver.bQ, solver.bQd, capture.coordinates, capture.gains], dofCount
         )
         if geometry == nil, let free = freeMotion { captureInverseDynamics(enc, free, capture) }
         if siteCount > 0 {
@@ -736,7 +686,7 @@ public final class SteelBackwardTape {
         let capture = contactCapture
         defer {
             if let free = freeMotion, let capture {
-                var newton: UInt32 = solver.options.integrator == .semiImplicitEuler ? 1 : 0
+                var newton: UInt32 = 1
                 enc.setBytes(&newton, length: 4, index: 4)
                 bind(enc, free.rotation, [capture.coordinates, positionVelocity, free.active], dofCount)
                 if let drift = rigidDrift {

@@ -7,6 +7,16 @@ import Scene
 @testable import Solver
 
 final class SteelContactPressureTests: XCTestCase {
+    /// steel-metal's patch wrench, friction law and warm-started history (not Newton's defaults),
+    /// whose transfer between representations these tests check.
+    static var patchHistoryOptions: SteelOptions {
+        var o = SteelOptions()
+        o.patchWrenchContacts = true
+        o.frictionModel = .steelMetal
+        o.contactWarmStart = true
+        return o
+    }
+
     func testLoadedContactSwitchingAcrossBackends() throws {
         var model = SteelModel(
             articulations: [
@@ -23,7 +33,7 @@ final class SteelContactPressureTests: XCTestCase {
                     pointB: p, thicknessB: 0, normal: F3(0, 0, -1), friction: 0),
                 material: RigidContactMaterial(restitution: 0))
         }
-        var options = SteelOptions()
+        var options = Self.patchHistoryOptions
         options.contactRegularization = 0
         options.frictionEnabled = false
         options.iterations = 1
@@ -93,7 +103,7 @@ final class SteelContactPressureTests: XCTestCase {
                 SteelSystemTests.freeBox(
                     half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 0.1))
             ], worlds: 1)
-        let solver = SteelCPUSolver(model: model)
+        let solver = SteelCPUSolver(model: model, options: Self.patchHistoryOptions)
         let state = SteelState(model: model)
         solver.prepareStep(state, dt: 0.01)
         // Interior witness biases the arithmetic mean away from the support
@@ -130,7 +140,7 @@ final class SteelContactPressureTests: XCTestCase {
                 SteelSystemTests.freeBox(
                     half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 0.1))
             ], worlds: 1)
-        let solver = SteelCPUSolver(model: model)
+        let solver = SteelCPUSolver(model: model, options: Self.patchHistoryOptions)
         let state = SteelState(model: model)
         solver.prepareStep(state, dt: 0.01)
         let contacts = [F3(-0.1, -0.1, 0), F3(0.1, -0.1, 0), F3(0.1, 0.1, 0), F3(-0.1, 0.1, 0)]

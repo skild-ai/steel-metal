@@ -117,8 +117,8 @@ public struct SceneDescription: Sendable {
     }
 
     /// An actuator of the source model: which joint dof it moves and how.
-    public struct Actuator: Sendable, Equatable {
-        public enum Kind: String, Sendable {
+    public struct Actuator: Sendable, Equatable, Codable {
+        public enum Kind: String, Sendable, Codable {
             /// A position servo (drive stiffness, and damping when given).
             case position
             /// A velocity servo (drive damping).

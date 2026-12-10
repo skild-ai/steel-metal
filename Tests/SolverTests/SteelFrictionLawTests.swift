@@ -22,7 +22,7 @@ final class SteelFrictionLawTests: XCTestCase {
         let model = SteelModel(articulations: [art, art], worlds: 33, gravity: F3(0, 0, -10))
         XCTAssertTrue(steelSupportsContactTreeLayout(model))
         for anchorBeta: Float in [0, 0.2] {
-            var options = SteelOptions.newtonSteel
+            var options = SteelOptions()
             options.frictionAnchorBeta = anchorBeta
             options.iterations = 8
             options.velocityIterations = 1
@@ -75,7 +75,7 @@ final class SteelFrictionLawTests: XCTestCase {
         var model = SteelModel(articulations: [fixed, free, free], worlds: 1)
         model.groundEnabled = false
         model.contactBodyOfShape = [1, -1]
-        let gpu = try SteelMetalSolver(model: model, options: .newtonSteel)
+        let gpu = try SteelMetalSolver(model: model, options: SteelOptions())
         gpu.upload(SteelState(model: model))
         var contacts = RigidContactStream(capacity: 1)
         contacts.append(
@@ -104,6 +104,7 @@ final class SteelFrictionLawTests: XCTestCase {
         model.groundEnabled = false
         model.contactBodyOfShape = [0, -1]
         var options = SteelOptions()
+        options.frictionModel = .steelMetal  // steel-metal's friction law (Newton's default is fixed_normal)
         options.iterations = 2
         options.velocityIterations = 1
         options.contactRegularization = 0
@@ -193,7 +194,7 @@ final class SteelFrictionLawTests: XCTestCase {
         // contribute to the normal speed through the off-center contact.
         let normal: Float = 1 / (1 + 0.1 * 0.1 / 0.02 + 0.1 * 0.4 / 0.02)
         for sweeps in [32, 33] {
-            var options = SteelOptions.newtonSteel
+            var options = SteelOptions()
             options.iterations = sweeps
             options.velocityIterations = 0
             options.frictionAnchorBeta = 0
@@ -228,6 +229,7 @@ final class SteelFrictionLawTests: XCTestCase {
         model.groundEnabled = false
         model.contactBodyOfShape = [1, -1]
         var options = SteelOptions()
+        options.frictionModel = .steelMetal  // steel-metal's friction law (Newton's default is fixed_normal)
         options.iterations = 2
         options.velocityIterations = 1
         options.contactRegularization = 0
@@ -273,6 +275,7 @@ final class SteelFrictionLawTests: XCTestCase {
             model.groundEnabled = false
             model.contactBodyOfShape = [0, -1]
             var options = SteelOptions()
+            options.frictionModel = .steelMetal  // steel-metal's friction law (Newton's default is fixed_normal)
             options.iterations = 16
             options.velocityIterations = 1
             options.contactRegularization = 0
@@ -325,6 +328,7 @@ final class SteelFrictionLawTests: XCTestCase {
         model.contactBodyOfShape = [0, -1]
         XCTAssertTrue(steelSupportsContactTreeLayout(model))
         var options = SteelOptions()
+        options.frictionModel = .steelMetal  // steel-metal's friction law (Newton's default is fixed_normal)
         options.iterations = 12
         options.velocityIterations = 1
         options.contactRegularization = 0
@@ -371,6 +375,7 @@ final class SteelFrictionLawTests: XCTestCase {
         model.groundEnabled = false
         model.contactBodyOfShape = [0, -1]
         var options = SteelOptions()
+        options.frictionModel = .steelMetal  // steel-metal's friction law (Newton's default is fixed_normal)
         options.iterations = 1
         options.contactRegularization = 0
         var contacts = RigidContactStream(capacity: 1)
@@ -519,6 +524,7 @@ final class SteelFrictionLawTests: XCTestCase {
         model.contactBodyOfShape = [articulated ? 1 : 0, -1]
         let dofs = model.dofCount / worlds
         var options = SteelOptions()
+        options.frictionModel = .steelMetal  // steel-metal's friction law (Newton's default is fixed_normal)
         options.iterations = 2
         options.velocityIterations = 1
         options.contactRegularization = 0
@@ -704,11 +710,11 @@ final class SteelFrictionLawTests: XCTestCase {
                 XCTAssertEqual(length(p), 0.7 * snapshot.positionImpulses[0], accuracy: 2e-5)
                 XCTAssertEqual(normalizedCross, 0, accuracy: 2e-5, backend)
                 if !articulated {
-                    // The subsequent torque-free drift changes omega, while
-                    // preserving the angular momentum delivered by the contact.
-                    let orientation = Quat(ix: state.q[3], iy: state.q[4], iz: state.q[5], r: state.q[6])
+                    // Newton solves velocities at the step's starting pose (the identity here) and
+                    // only then updates the orientation, so the angular momentum the contact
+                    // delivered is I omega in that frame.
                     let omega = F3(state.qd[3], state.qd[4], state.qd[5])
-                    let momentum = orientation.act(model.bodyInertia[0] * orientation.inverse.act(omega))
+                    let momentum = model.bodyInertia[0] * omega
                     var impulse = F3.zero
                     for row in 0..<3 {
                         for k in 0..<3 {
@@ -740,6 +746,8 @@ final class SteelFrictionLawTests: XCTestCase {
         let down = Quat(angle: atan(Float(0.5)), axis: F3(0, 1, 0)).act(F3(1, 0, 0))
         let acceleration = abs(scene.settings.gravity) * (0.5 - 0.25) / sqrt(1.25)
         var options = SteelOptions()
+        options.frictionModel = .steelMetal  // steel-metal's friction law (Newton's default is fixed_normal)
+        options.patchWrenchContacts = true
         options.iterations = 12
         options.velocityIterations = 1
         options.contactRegularization = 0

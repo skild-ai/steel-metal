@@ -81,6 +81,8 @@ extension VisualScene {
     ) {
         var shapes: [VisualShape] = []
         var ground: Float?
+        var floorObject: ContactObject?
+        var pieces = ConvexPieceColors()
 
         // Where something in the frame `pose` of description body `body` (nil: world) goes.
         func place(_ body: Int?, _ pose: ScenePose) -> (VisualShape.Attachment, Transform)? {
@@ -101,13 +103,15 @@ extension VisualScene {
             shapes.append(
                 VisualShape(
                     attachment: attachment, geometry: geometry, transform: transform,
-                    color: SIMD3<Float>(visual.color), texture: textures[visual.name]))
+                    color: SIMD3<Float>(visual.color), texture: textures[visual.name], object: visual.object))
             bodiesWithVisuals.insert(visual.body)
         }
 
         var drawnBodies = bodiesWithVisuals
         for (index, shape) in d.shapes.enumerated() {
+            if collisionOnly && shape.collisionGroup == 0 { continue }
             if ground == nil, shape.geometry == .plane, shape.body == nil, Self.facesUp(shape.pose) {
+                floorObject = ContactObject(body: nil, object: shape.object, shapeIndex: index)
                 ground = Float(shape.pose.position.z)
                 continue
             }
@@ -120,18 +124,24 @@ extension VisualScene {
             if shape.geometry == .plane {
                 frame = transform * Transform(position: F3(0, 0, -0.01), rotation: Quat(real: 1, imag: .zero))
             }
+            var color = shape.color.map { SIMD3<Float>($0) } ?? Self.palette(index)
+            if collisionOnly, shape.isConvexMeshCollider {
+                color = pieces.next(body: shape.body ?? -1, base: shape.color.map { SIMD3<Float>($0) })
+            }
             shapes.append(
                 VisualShape(
-                    attachment: attachment, geometry: Self.geometry(shape.geometry), transform: frame,
-                    color: shape.color.map { SIMD3<Float>($0) } ?? Self.palette(index)))
+                    attachment: attachment, geometry: Self.geometry(shape.geometry), transform: frame, color: color,
+                    object: shape.object, shapeIndex: index))
             drawnBodies.insert(shape.body)
         }
 
-        shapes.append(contentsOf: undrawn(drawnBodies))
+        if !collisionOnly { shapes.append(contentsOf: undrawn(drawnBodies)) }
         let camera = d.camera.map { VisualCamera(eye: SIMD3<Float>($0.eye), target: SIMD3<Float>($0.target)) }
         self.init(
             bodiesPerWorld: bodiesPerWorld, shapes: shapes, camera: camera, showsGround: ground != nil,
             groundHeight: ground ?? 0)
+        groundObject = floorObject
+        hasConvexDecomposition = pieces.hasCompound
     }
 
     /// The renderer's form of a description geometry: primitives analytically, cylinders and cones

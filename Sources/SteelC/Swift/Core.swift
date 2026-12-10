@@ -304,6 +304,10 @@ final class SteelModelBuilder {
             throw SteelCError.invalid(
                 "link \(index): passive stiffness/damping need a revolute, prismatic or ball joint")
         }
+        if type == .ball && link.passive_stiffness != 0 {
+            // Newton integrates passive springs on scalar coordinates only; ball damping is kept.
+            throw SteelCError.invalid("link \(index): a ball joint takes passive damping but no passive stiffness")
+        }
         for (name, value) in [
             ("effort_limit", link.effort_limit), ("velocity_limit", link.velocity_limit),
             ("limit_lower", link.limit_lower), ("limit_upper", link.limit_upper),
@@ -910,6 +914,9 @@ final class SteelSimulation {
                 desc.friction_law != STEEL_FRICTION_MATERIAL,
                 desc.link_mass_scale == nil, desc.link_friction == nil, desc.drive_gain_scale == nil
             else { throw Self.unsupportedColored("the requested simulation configuration") }
+            guard !options.observables.contains(.bodyParentForce) else {
+                throw Self.unsupportedColored("body_parent_f")
+            }
             var defaults = steel_sim_desc()
             steel_sim_desc_init(&defaults)
             guard desc.max_rows_per_world == defaults.max_rows_per_world,
@@ -1161,6 +1168,11 @@ final class SteelSimulation {
         case STEEL_BUFFER_JOINT_TORQUE: return (buffers.inputs, 2 * dofBlock, [worlds, dofsPerWorld], true)
         case STEEL_BUFFER_BODY_POSITION: return (buffers.xyz, 0, [worlds, linksPerWorld, 4], false)
         case STEEL_BUFFER_BODY_ROTATION: return (buffers.xyzw, 0, [worlds, linksPerWorld, 4], false)
+        case STEEL_BUFFER_BODY_PARENT_F:
+            guard observables.contains(.bodyParentForce), let buffer = try resident.bodyParentForceBuffer else {
+                throw SteelCError.invalid("body_parent_f was not requested at construction")
+            }
+            return (buffer, 0, [worlds, linksPerWorld, 6], false)
         default: throw SteelCError.invalid("unknown buffer id \(id)")
         }
     }

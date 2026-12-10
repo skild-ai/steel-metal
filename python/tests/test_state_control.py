@@ -16,7 +16,7 @@ WORLDS = 6
 
 @pytest.fixture(scope="module")
 def box_sim():
-    """Sliding boxes: friction anchors and warm starts carry history."""
+    """Sliding boxes: friction anchors carry history once they stick."""
     sim = sm.Sim(sm.free_box(half_extents=(0.1, 0.1, 0.05), height=0.05), worlds=WORLDS, substeps=2)
     yield sim
     sim.close()
@@ -61,7 +61,9 @@ def test_reset_is_immediate_and_replays(boxes):
 
 
 def test_state_alone_is_not_enough_history_is(boxes):
-    rollout(boxes, 15)
+    # The defaults do not warm start, so the history is the friction anchors,
+    # which exist once the boxes have stopped sliding (about 20 steps).
+    rollout(boxes, 30)
     q, qd = boxes.joint_q.numpy()[0].copy(), boxes.joint_qd.numpy()[0].copy()
     boxes.branch(0, [1, 2])
     boxes.set_state(q, qd, worlds=[3])  # same state, cleared history
@@ -184,7 +186,7 @@ def test_solve_configuration():
     model = sm.free_box(half_extents=(0.1, 0.1, 0.05), height=0.05)
     with pytest.raises(sm.InvalidArgumentError, match="contact_response"):
         sm.Sim(model, worlds=1, contact_response="dense")
-    with sm.Sim(model, worlds=2, contact_response="propagation", preset="newton") as sim:
+    with sm.Sim(model, worlds=2, contact_response="propagation") as sim:
         for _ in range(30):
             sim.step()
         np.testing.assert_allclose(sim.joint_q.numpy()[:, 2], 0.05, atol=5e-3)

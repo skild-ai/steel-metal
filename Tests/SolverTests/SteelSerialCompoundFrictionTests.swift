@@ -18,7 +18,7 @@ final class SteelSerialCompoundFrictionTests: XCTestCase {
         model.contactPatchLeaves = centers.enumerated().map { leaf, x in
             .init(center: F3(x, 0, 0), radius: simd_length(F3(repeating: 0.04)), dynamicFriction: leaf == 4 ? 0.85 : 0.6)
         } + [.init(center: .zero, radius: 1e6, dynamicFriction: 0.6)]
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.contactReductionPolicy = .allWitnesses
         options.frictionAnchorBeta = 0.2
         options.contactWarmStart = true
@@ -110,7 +110,7 @@ final class SteelSerialCompoundFrictionTests: XCTestCase {
             let model = try SteelSceneCompiler.compile(from: scene, worlds: 1).model
             let floor = scene.colliders.count - 1
             XCTAssertEqual(model.contactBodyOfShape[disabled], Int32.min)
-            var options = SteelOptions.newtonSteel
+            var options = SteelOptions()
             options.contactReductionPolicy = .allWitnesses
             options.frictionAnchorBeta = 0.2
             let gpu = try SteelMetalSolver(model: model, options: options, contactStorage: .externalOnly)
@@ -139,7 +139,7 @@ final class SteelSerialCompoundFrictionTests: XCTestCase {
         model.contactBodyOfShape = [0, -1]
         model.contactPatchLeaves = [.init(center: .zero, radius: 0.1, dynamicFriction: 0.6),
                                     .init(center: .zero, radius: 1e6, dynamicFriction: 0.6)]
-        let engine = try SteelMetalSolver(model: model, options: .newtonSteel, contactStorage: .externalOnly)
+        let engine = try SteelMetalSolver(model: model, options: SteelOptions(), contactStorage: .externalOnly)
         var initial = SteelState(model: model)
         initial.q[2] = 0.04
         engine.upload(initial)
@@ -172,7 +172,7 @@ final class SteelSerialCompoundFrictionTests: XCTestCase {
         let binding = try RigidContactBinding(template: scene, bodyOfSolverBody: [foot], worlds: 2)
         let producer = try RigidContactGPUProducer(scene: binding.scene, filter: binding.filter)
         try producer.configureRigidContactExport(shapes: XCTUnwrap(binding.identities), worldOrigins: binding.worldOrigins)
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.contactWarmStart = true
         options.contactReductionPolicy = .allWitnesses
         let engine = try SteelResidentSolver(model: model, initialState: compiled.initialState,

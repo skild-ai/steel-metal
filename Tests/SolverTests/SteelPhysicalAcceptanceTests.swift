@@ -78,6 +78,9 @@ final class SteelPhysicalAcceptanceTests: XCTestCase {
         var options = SteelOptions()
         options.angularDamping = 0
         options.contactRegularization = 0
+        // steel-metal's contact warm start (not Newton's default): two cold
+        // iterations rest at the Baumgarte depth, about 0.5 mm here.
+        options.contactWarmStart = true
         options.iterations = 2
         options.velocityIterations = 1
         let duration: Float = 5, dt: Float = 1 / 240

@@ -81,7 +81,7 @@ def main():
         "feedback_schedule": "metal_events",
         "mirror_policy": args.mirror_policy,
         "solver_commit": os.environ.get("STEEL_SOLVER_COMMIT", "unknown"),
-        "preset": "newton",
+        "preset": "default",
         "backward_method": "single_pass_implicit_endpoint",
         "physics_substeps": args.physics_substeps,
         "physics_dt_s": 0.02 / args.physics_substeps,

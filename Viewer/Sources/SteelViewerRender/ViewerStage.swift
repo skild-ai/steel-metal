@@ -8,7 +8,7 @@ import MetalSimRenderer
 /// Connects a `Player` to the renderer: before every frame the renderer draws (in a window or
 /// headless), the stage lets the player advance by the elapsed wall-clock time.
 @MainActor
-public final class ViewerStage: GPUSimRendererSource {
+public final class ViewerStage: ObservableObject, GPUSimRendererSource {
     public private(set) var player: Player
     public let renderer: GPUSimRenderer
     /// The last failure the renderer reported.
@@ -80,7 +80,12 @@ public final class ViewerStage: GPUSimRendererSource {
         }
         player.stop()
         player = new
-        quality.apply(to: &rendererOptions, sceneHasGround: new.renderScene.visuals.showsGround)
+        refreshSceneOptions()
+    }
+
+    /// Reapplies ground visibility after the player changes its drawing.
+    public func refreshSceneOptions() {
+        quality.apply(to: &rendererOptions, sceneHasGround: player.renderScene.visuals.showsGround)
     }
 
     /// Called when `quality.resolutionScale` changes (the window's view resizes its drawable).
@@ -88,6 +93,9 @@ public final class ViewerStage: GPUSimRendererSource {
 
     /// The settings panel's content, when the player has settings (installed by `SteelViewer`).
     public var settingsPanel: (() -> AnyView)?
+    @Published public var showsSettings = false
+    /// A completed primary click in the viewport. Drags are handled by the camera or mouse spring.
+    public var objectClicked: ((_ ray: PointerRay, _ doubleClick: Bool) -> Void)?
 
     /// The camera the stage started with: the scene's view, framing every world.
     public func resetCamera() {

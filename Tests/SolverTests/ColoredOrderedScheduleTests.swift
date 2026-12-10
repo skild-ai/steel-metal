@@ -39,7 +39,7 @@ final class ColoredOrderedScheduleTests: XCTestCase {
         ]))
         var model = SteelModel(articulations: articulations, worlds: 1, gravity: F3(0, 0, -10))
         model.groundEnabled = true
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.frictionAnchorBeta = 0
         options.contactFrictionGapMax = 0
         configure(&options)

@@ -263,6 +263,9 @@ final class SteelPatchFrictionTests: XCTestCase {
             ], worlds: 1)
         model.groundFriction = 0.6
         var options = SteelOptions()
+        // steel-metal's patch wrench, friction law (not Newton's defaults)
+        options.patchWrenchContacts = true
+        options.frictionModel = .steelMetal
         options.contactRegularization = 0
         options.angularDamping = 0
         options.iterations = 12

@@ -59,6 +59,10 @@ final class SteelWrenchHistoryTests: XCTestCase {
                 for fromPatch in [false, true] {
                     for backend in backends {
                         var options = SteelOptions()
+                        // steel-metal's warm-started history and point friction rows (not Newton's
+                        // defaults): the history this test writes and its row layout.
+                        options.contactWarmStart = true
+                        options.frictionModel = .steelMetal
                         options.iterations = 0
                         options.velocityIterations = 0
                         options.contactRegularization = 0

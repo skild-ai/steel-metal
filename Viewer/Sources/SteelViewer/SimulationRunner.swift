@@ -26,6 +26,7 @@ public final class SimulationRunner: @unchecked Sendable {
         case drag(F3)
         case release
         case apply(SimulationSettings)
+        case setFriction(ContactObject, Float?)
     }
 
     /// The session's status after the last frame, for the HUD.
@@ -41,6 +42,7 @@ public final class SimulationRunner: @unchecked Sendable {
         /// Why the session stopped, or why the last settings change was refused.
         public var error: String?
         public var settingsError: String?
+        public var frictionOverrides: [ContactObject: Float] = [:]
         /// The path actually running (`SimulationSession.solverPath`).
         public var solverPath = ""
         /// What the session did on its own (`SimulationSession.notices`).
@@ -71,6 +73,7 @@ public final class SimulationRunner: @unchecked Sendable {
         shared = Snapshot(
             time: session.time, frame: session.frame, statistics: session.statistics,
             settings: session.settings, isPlaying: playing, speed: 1)
+        shared.frictionOverrides = session.frictionOverrides
         shared.solverPath = session.solverPath
         commands = [.setPlaying(playing)]
     }
@@ -174,6 +177,14 @@ public final class SimulationRunner: @unchecked Sendable {
                 case .grab(let spring): try? session.grab(spring)
                 case .drag(let target): session.drag(to: target)
                 case .release: session.release()
+                case .setFriction(let object, let value):
+                    do {
+                        try session.setContactFriction(value, for: object)
+                        condition.withLock { shared.frictionOverrides = session.frictionOverrides }
+                        setSettingsError(nil)
+                    } catch {
+                        setSettingsError("\(error)")
+                    }
                 case .apply(let settings):
                     do {
                         try session.apply(settings)

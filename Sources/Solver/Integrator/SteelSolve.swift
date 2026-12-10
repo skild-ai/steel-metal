@@ -1232,11 +1232,7 @@ extension SteelCPUSolver {
                 let ke = model.targetKe[d], kd = model.targetKd[d]
                 let gain = ke * dt + kd
                 guard !model.clampsExplicitDriveEffort[d], cap.isFinite, cap > 0, gain > 0 else { continue }
-                var error = state.targetPos[d] - state.q[cs + d - ds]
-                if type == .revolute && options.integrator != .semiImplicitEuler {
-                    let twoPi = 2 * Float.pi
-                    error -= twoPi * ((error + .pi) / twoPi).rounded(.down)
-                }
+                let error = state.targetPos[d] - state.q[cs + d - ds]
                 let art = Int(model.jointArticulation[j])
                 let world = Int(model.articulationWorld[art])
                 let base = Int(model.articulationDofStart[art])
@@ -2361,7 +2357,7 @@ extension SteelCPUSolver {
                 }
                 if r.type[i] == .drive {
                     d += r.mu[i]
-                    if options.integrator == .semiImplicitEuler { d -= options.cfm }
+                    d -= options.cfm
                 } else if r.type[i] == .rotor {
                     d += r.mu[i]
                 }
@@ -2473,10 +2469,6 @@ extension SteelCPUSolver {
         let n = width
         if kinematicArticulations[art] {
             for d in 0..<width { x[base + d] = 0 }
-            return
-        }
-        if !preciseFactors.isEmpty && !preciseFactors[art].isEmpty {
-            solvePhysicalMass(art: art, values: x, base: base, count: n)
             return
         }
         let Lm = L[art]
@@ -3211,8 +3203,7 @@ extension SteelCPUSolver {
                     }
                     let delta = -residual / solveDiag
                     let old = r.lambda[i]
-                    let relaxation: Float = r.type[i] == .drive && options.integrator == .semiImplicitEuler
-                        ? 1 : options.omega
+                    let relaxation: Float = r.type[i] == .drive ? 1 : options.omega
                     var new = old + relaxation * delta
                     var deltaImpulse: Float
 
@@ -3413,46 +3404,6 @@ extension SteelCPUSolver {
         }  // propagationVelocity.withUnsafeMutableBufferPointer
     }
 
-    /// A position-recovery impulse is only a candidate terminal warm start.
-    /// Compare it with the force kick (plus frozen motor impulses), rather
-    /// than carrying positive recovery work into the physical velocity.
-    func acceptWarmStart(unbiased: Bool, activeWorlds: [Bool]? = nil) {
-        var baseline = vHat
-        if unbiased {
-            for r in rows {
-                for i in 0..<r.count where r.type[i] == .drive {
-                    for side in 0..<2 {
-                        let start = Int(r.blockStart[i][side]), width = Int(r.blockWidth[i][side])
-                        for d in 0..<width {
-                            baseline[start + d] += r.Y[i * rowStride + side * blockDofs + d] * r.lambda[i]
-                        }
-                    }
-                }
-            }
-        }
-        let midpoint = zip(baseline, vOut).map { 0.5 * ($0 + $1) }
-        for w in 0..<model.worldCount {
-            let r = rows[w]
-            if let activeWorlds, !activeWorlds[w] { continue }
-            var objective = 0.0
-            for i in 0..<r.count where !unbiased || r.type[i] != .drive {
-                var value = (unbiased ? r.rhsUnbiased[i] : r.rhs[i]) + rowDotVelocity(w, i, midpoint)
-                if r.type[i] == .drive || r.type[i] == .bilateral || r.type[i] == .rotor {
-                    value += 0.5 * r.mu[i] * r.lambda[i]
-                }
-                if !unbiased && r.type[i] == .contact && r.contactFlags[i] & Self.contactHardTarget == 0 {
-                    value += 0.5 * options.contactRegularization * max(r.diag[i] - options.cfm, 0) * r.lambda[i]
-                }
-                objective += Double(r.lambda[i]) * Double(value)
-            }
-            if objective > 0 {
-                for i in 0..<r.count where !unbiased || r.type[i] != .drive { r.lambda[i] = 0 }
-                let width = model.dofCount / model.worldCount
-                for d in w * width..<(w + 1) * width { vOut[d] = baseline[d] }
-            }
-        }
-    }
-
     // ════════════════════════════════════════════════════════════════════
     // Full constraint solve: rows → position GS → (optional velocity pass)
     // → integrate.
@@ -3540,7 +3491,6 @@ extension SteelCPUSolver {
                 }
             }
         }
-        if budget.positionIterations > 0 && !scalarDriftJoints.isEmpty { acceptWarmStart(unbiased: false) }
         for w in 0..<model.worldCount {
             let solvedRows: Set<Int> =
                 budget.positionIterations > 0
@@ -3618,15 +3568,6 @@ extension SteelCPUSolver {
             start = DispatchTime.now().uptimeNanoseconds
             vSnap = vOut
             computeVelocityPassRhs(dt: dt)
-            if !scalarDriftJoints.isEmpty {
-                let active = rows.map { r in
-                    budget.velocityIterations > 0
-                        || (0..<r.count).contains {
-                            r.contactFlags[$0] & Self.contactImpact != 0
-                        }
-                }
-                acceptWarmStart(unbiased: true, activeWorlds: active)
-            }
             for w in 0..<model.worldCount {
                 let worldImpact = (0..<rows[w].count).contains(where: {
                     rows[w].contactFlags[$0] & Self.contactImpact != 0
@@ -3661,14 +3602,14 @@ extension SteelCPUSolver {
             // Integrate positions from the position-pass velocity; commit the
             // velocity-pass result as the final generalized velocity.
             start = now
-            integrateSolvedVelocity(
+            integrate(
                 &state, positionVelocity: vSnap,
                 finalVelocity: vOut, dt: dt)
             now = DispatchTime.now().uptimeNanoseconds
             lastStageTimings.integration = Double(now - start) * 1e-9
         } else {
             start = DispatchTime.now().uptimeNanoseconds
-            integrateSolvedVelocity(&state, positionVelocity: vOut, finalVelocity: vOut, dt: dt)
+            integrate(&state, positionVelocity: vOut, finalVelocity: vOut, dt: dt)
             now = DispatchTime.now().uptimeNanoseconds
             lastStageTimings.integration = Double(now - start) * 1e-9
         }

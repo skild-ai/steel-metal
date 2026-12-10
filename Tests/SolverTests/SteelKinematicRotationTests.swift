@@ -59,6 +59,10 @@ final class SteelKinematicRotationTests: XCTestCase {
         o.iterations = 8
         o.velocityIterations = 2
         o.contactRegularization = 0
+        // The surface's contact response, not Newton's free-root drag after integration, under
+        // steel-metal's static/dynamic friction law (Newton's default is fixed_normal).
+        o.angularDamping = 0
+        o.frictionModel = .steelMetal
         var state = initial ?? SteelState(model: model)
         if backend == "cpu" {
             try SteelCPUSolver(model: model, options: o).step(&state, contacts: contacts, dt: dt)
@@ -211,6 +215,9 @@ final class SteelKinematicRotationTests: XCTestCase {
         let h: Float = 0.01
         let expected = F3(cos(2 * h), sin(2 * h), 0)
         var options = SteelOptions()
+        // steel-metal's patch wrench, friction law (not Newton's defaults)
+        options.patchWrenchContacts = true
+        options.frictionModel = .steelMetal
         options.contactRegularization = 0
         let c = contacts(patch: true, friction: 50, staticFriction: 100)
         let cpu = SteelCPUSolver(model: m, options: options)
