@@ -21,6 +21,10 @@ final class SteelReleaseReadinessTests: XCTestCase {
         model.groundEnabled = false
         model.contactBodyOfShape = [0, -1]
         var options = SteelOptions()
+        // steel-metal's patch wrench, friction law, warm start (not Newton's defaults)
+        options.patchWrenchContacts = true
+        options.frictionModel = .steelMetal
+        options.contactWarmStart = true
         options.iterations = 0
         options.velocityIterations = 0
         options.angularDamping = 0
@@ -266,7 +270,9 @@ final class SteelReleaseReadinessTests: XCTestCase {
             var initial = SteelState(model: model)
             initial.appliedTau[0] = 100
             let dt: Float = 0.02
-            let expectedVelocity = (100 - cap) * dt / 2
+            // Newton reads a nonpositive effort limit as unbounded: cap 0 is the implicit PD
+            // step v = tau dt / (m + kd dt + ke dt^2); a positive cap bounds the drive's force.
+            let expectedVelocity = cap > 0 ? (100 - cap) * dt / 2 : 100 * dt / (2 + 100 * dt + 10_000 * dt * dt)
             var state = initial
             let cpu = SteelCPUSolver(model: model)
             try cpu.stepChecked(&state, dt: dt)
@@ -344,6 +350,24 @@ final class SteelReleaseReadinessTests: XCTestCase {
             XCTAssertEqual(worlds, [0])
         }
     }
+    func testScopedEditKeepsOtherCPUMassFactorsUntilTheirScheduledRefresh() throws {
+        let body = SteelBody(mass: 1, inertia: F3(0.1, 0.2, 0.3))
+        let free = SteelArticulation(
+            bodies: [body], joints: [SteelJoint(type: .free, parent: -1, child: 0)])
+        let model = SteelModel(articulations: [free], worlds: 2, gravity: .zero)
+        var options = SteelOptions()
+        options.massMatrixInterval = 12
+        let solver = SteelCPUSolver(model: model, options: options)
+        var state = SteelState(model: model)
+        state.qd = [0, 0, 0, 1, 2, 3, 0, 0, 0, 1, 2, 3]
+        for _ in 0..<5 { solver.step(&state, dt: 0.005) }
+        let before = solver.L
+        try solver.setBodyInertia([1], mass: 2, inertia: F3(0.2, 0.4, 0.6))
+        solver.step(&state, dt: 0.005)
+        XCTAssertEqual(solver.L[0], before[0])
+        XCTAssertNotEqual(solver.L[1], before[1])
+    }
+
     func testMassReuseRefreshesForChangedTimeStepAndStateUpload() throws {
         let art = SteelArticulation(
             bodies: [SteelBody(mass: 2, inertia: F3(repeating: 0.2))],

@@ -230,7 +230,7 @@ final class SteelBallChainDoubleReferenceTests: XCTestCase {
                     base: Int(model.articulationDofStart[art]))
             }
             let actual = cpu.tau
-            let expected = oracle.acceleration(input).flatMap { [$0.x, $0.y, $0.z] }
+            let expected = oracle.acceleration(input, loading: Double(options.massMatrixRelativeLoad)).flatMap { [$0.x, $0.y, $0.z] }
             let numerator = zip(actual, expected).reduce(0.0) { $0 + pow(Double($1.0) - $1.1, 2) }
             let denominator = expected.reduce(1.0) { $0 + $1 * $1 }
             XCTAssertLessThan(sqrt(numerator / denominator), 0.002, "links=\(links)")

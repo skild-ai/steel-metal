@@ -209,7 +209,7 @@ def test_curved_primitive_contacts_resolve_subfacet_penetration(mode):
                                             shape=sm.Sphere(.1), gap=0)])
             if gap < 0:
                 expected[tile] = normal
-    with sm.Sim(model, 1, solve_mode=mode, preset="newton", observables=["contact_f"], dt=.001) as sim:
+    with sm.Sim(model, 1, solve_mode=mode, observables=["contact_f"], dt=.001) as sim:
         sim.step()
         rows = sim.contact_forces
         hit = set()

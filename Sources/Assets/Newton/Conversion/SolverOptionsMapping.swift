@@ -164,10 +164,25 @@ extension SceneCompiler {
         _ scene: SteelScene, dt: Double, acceptsColoredSolveMode: Bool = false,
         report: (SceneCompileIssue) throws -> Void
     ) throws -> CompiledSolverSettings {
-        let raw = scene.solver.raw
-        // Newton's integration and contact/limit treatment (semi-implicit Euler, no diagonal load,
-        // Steel's bias without impact targets, speed-aware limit gate); scene values override below.
-        var o = SteelOptions.newtonSteel
+        var settings = try solverSettings(
+            scene.solver, iterations: scene.document.iterations, dt: dt,
+            acceptsColoredSolveMode: acceptsColoredSolveMode, report: report)
+        try scene.validateTorsionDevice(
+            propagation: settings.articulatedContactResponse == "propagation"
+                || scene.solver.string("contact_response") == "propagation_colored")
+        if let overrides = scene.document.metalSolver {
+            settings.options = try SceneFolderSolver.applying(overrides, to: settings.options)
+        }
+        return settings
+    }
+
+    static func solverSettings(
+        _ solver: SceneSolverOptions, iterations: Int, dt: Double, acceptsColoredSolveMode: Bool = false,
+        report: (SceneCompileIssue) throws -> Void
+    ) throws -> CompiledSolverSettings {
+        let raw = solver.raw
+        // SteelOptions' defaults are Newton SolverSteel's; scene values override below.
+        var o = SteelOptions()
         func number(_ key: String) -> Double? { raw[key]?.doubleValue }
         func bool(_ key: String) -> Bool? { raw[key]?.boolValue }
         func string(_ key: String) -> String? { raw[key]?.stringValue }
@@ -184,15 +199,15 @@ extension SceneCompiler {
         if let reason = o.contactPreparationError {
             throw SceneCompileError.unsupported(.init(.solverOption, "solver", reason))
         }
-        o.iterations = scene.document.iterations
-        if let sub = scene.solver.integer("iterations"), sub != scene.document.iterations {
+        o.iterations = iterations
+        if let sub = solver.integer("iterations"), sub != iterations {
             try reject(
                 "iterations",
-                "solver.iterations (\(sub)) differs from the top-level iterations (\(scene.document.iterations)); the top-level value is the one sim.js and the exporter use"
+                "solver.iterations (\(sub)) differs from the top-level iterations (\(iterations)); the top-level value is the one sim.js and the exporter use"
             )
         }
         o.fuseJointVelocityLimits = bool("fuse_joint_velocity_limits") ?? true
-        o.velocityIterations = scene.solver.integer("velocity_iterations") ?? 0
+        o.velocityIterations = solver.integer("velocity_iterations") ?? 0
         // Defaults that differ between Newton Steel and Steel: always written.
         o.contactRegularization = Float(number("contact_regularization") ?? 0)  // Steel 0.01
         o.beta = Float(number("baumgarte") ?? 0.2)  // Steel 0.1
@@ -203,7 +218,7 @@ extension SceneCompiler {
         o.velocityLimitActivationFraction = Float(number("velocity_limit_activation_fraction") ?? 0)  // Steel 0.9
         // `deterministic` is accepted and ignored: every run repeats bit for bit. So is
         // `propagation_color_order`: every colored scene colors its contacts the same way.
-        if let interval = scene.solver.integer("update_mass_matrix_interval"), interval >= 1 {
+        if let interval = solver.integer("update_mass_matrix_interval"), interval >= 1 {
             o.massMatrixInterval = interval
         } else if raw["update_mass_matrix_interval"] != nil {
             try reject("update_mass_matrix_interval", "requires a positive integer")
@@ -223,7 +238,7 @@ extension SceneCompiler {
         o.maxDepenetrationVelocity = SceneCompiler.unboundedDepenetrationVelocity
 
         let legacyColored = string("contact_response") == "propagation_colored"
-        let solveMode = scene.solver.newtonSelectors.mode
+        let solveMode = solver.newtonSelectors.mode
         switch solveMode {
         case "serial": break
         case "colored" where acceptsColoredSolveMode: break
@@ -234,19 +249,18 @@ extension SceneCompiler {
         if legacyColored && !colored {
             try reject("contact_response", SceneCompiler.coloredUnsupported)
         }
-        var response = scene.solver.newtonSelectors.response
+        var response = solver.newtonSelectors.response
         if colored && response != "propagation" {
             try reject("articulated_contact_response", "colored solve mode requires propagation")
             response = "propagation"
         }
-        try scene.validateTorsionDevice(propagation: response == "propagation" || legacyColored)
         // warn_constraint_overflow is accepted and ignored: the overflow flags report overflow.
         let capacityKeys = ["articulation_constraint_max", "free_body_constraint_max", "propagation_constraint_max"]
         if capacityKeys.contains(where: { raw[$0] != nil && raw[$0]?.isNull == false }) {
             func limit(_ index: Int, fallback: Int?) throws -> Int? {
                 let key = capacityKeys[index]
                 guard let value = raw[key], !value.isNull else { return fallback }
-                guard let n = scene.solver.integer(key), n > 0, n <= Int(UInt16.max) else {
+                guard let n = solver.integer(key), n > 0, n <= Int(UInt16.max) else {
                     try reject(key, "requires a positive packed row capacity")
                     return fallback
                 }

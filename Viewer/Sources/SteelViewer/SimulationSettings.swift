@@ -15,8 +15,8 @@ public struct SimulationSettings: Equatable, Sendable {
     public enum Preset: String, CaseIterable, Sendable {
         /// The options the content was loaded with (the demo's or the scene's).
         case loaded
-        /// Newton `SolverSteel`'s defaults (`SteelOptions.newtonSteel`).
-        case newtonSteel
+        /// `SteelOptions()`: Newton `SolverSteel`'s defaults.
+        case defaults
     }
 
     /// Solver substeps per frame; a positive multiple of the content's control substeps.
@@ -84,7 +84,7 @@ public struct SimulationSettings: Equatable, Sendable {
 
     /// The solver options: the preset's, with these iteration counts and regularization.
     public func options(loaded: SteelOptions) -> SteelOptions {
-        var options = preset == .newtonSteel ? SteelOptions.newtonSteel : loaded
+        var options = preset == .defaults ? SteelOptions() : loaded
         options.iterations = iterations
         options.velocityIterations = velocityIterations
         options.contactRegularization = contactRegularization

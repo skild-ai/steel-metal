@@ -3,6 +3,8 @@
 
 import Foundation
 import MetalSimRenderer
+import Scene
+import Solver
 import simd
 import SteelViewer
 import SteelViewerRender
@@ -14,6 +16,40 @@ final class ColoredSessionTests: XCTestCase {
     private func content(_ folder: URL) throws -> SimulationContent {
         let entry = try XCTUnwrap(ContentLoaders.entry("scene"))
         return try entry.content(ContentLoadRequest(url: folder), mode: .colored)
+    }
+
+    func testObjectFrictionChangesAnActiveSlideAndSurvivesReset() throws {
+        let half = SIMD3<Double>(0.15, 0.1, 0.05)
+        var description = SceneDescription(name: "slide")
+        description.bodies = [.box(name: "box", mass: 1, halfExtents: half)]
+        description.joints = [.free("box", child: 0, pose: .translation(0, 0, half.z))]
+        description.joints[0].velocity = [1.5, 0, 0, 0, 0, 0]
+        description.shapes = [.ground(friction: 0.5), .init(body: 0, geometry: .box(halfExtents: half), material: .init(friction: 0.5))]
+        let input = try SceneCompiler.coloredInput(description)
+        let content = SimulationContent(name: "slide", scene: input, visuals: VisualScene(description: description))
+        let session = try SimulationSession(content: content, backend: .metal)
+
+        func slide(_ friction: Float?) throws -> Float {
+            try session.reset()
+            try session.setContactFriction(nil, for: .body(0))
+            try session.step(frames: 2)
+            let before = session.bodyPoses()[0].position
+            try session.setContactFriction(friction, for: .body(0))
+            XCTAssertEqual(session.bodyPoses()[0].position, before)
+            XCTAssertEqual(session.frame, 2)
+            try session.step(frames: 28)
+            return session.bodyPoses()[0].position.x
+        }
+
+        let low = try slide(0)
+        let authored = try slide(nil)
+        let high = try slide(2)
+        XCTAssertGreaterThan(low, authored)
+        XCTAssertGreaterThan(authored, high)
+        try session.reset()
+        try session.step(frames: 30)
+        XCTAssertLessThan(session.bodyPoses()[0].position.x, authored)
+        XCTAssertThrowsError(try session.setContactFriction(.nan, for: .body(0)))
     }
 
     /// The solve mode is a reload choice: a scene folder loads again in the other mode,

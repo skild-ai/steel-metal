@@ -1249,6 +1249,27 @@ public final class ColoredSolver {
         encoder.dispatchThreadgroups(groups!, threadsPerThreadgroup: dispatch.threads)
     }
 
+    /// Change all colliders of one rigid object between steps. Passing nil restores each
+    /// collider's authored coefficient. Like step submission, call on the solver's owning thread.
+    public func setContactFriction(_ value: Float?, for object: ContactObject) throws {
+        guard batchWorlds == 1 else {
+            throw ColoredSolverError.scene("per-object friction requires a single world because batched worlds share materials")
+        }
+        if let value, !value.isFinite || value < 0 {
+            throw ColoredSolverError.scene("contact friction must be finite and nonnegative")
+        }
+        guard let entries = scene.frictionEntries[object] else {
+            throw ColoredSolverError.scene("this object has no collision material")
+        }
+        waitUntilIdle()
+        let buffer = buffers[.sceneFloats]!
+        let records = buffer.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        let base = Int(scene.constants["SF_SHAPE"]!)
+        for entry in entries {
+            records[base + entry.index * ColoredPackedScene.shapeStride].z = value ?? entry.original
+        }
+    }
+
     /// Waits for every committed frame to finish.
     public func waitUntilIdle() {
         for _ in 0..<Self.framesInFlight { inFlight.wait() }

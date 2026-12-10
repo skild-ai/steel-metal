@@ -41,7 +41,7 @@ final class SteelRestitutionTests: XCTestCase {
         var initial = SteelState(model: model)
         initial.q[2] = 0.1 + 0.002
         initial.qd[2] = -2
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.angularDamping = 0
         let dt: Float = 1.0 / 240
         for metal in [false, true] {

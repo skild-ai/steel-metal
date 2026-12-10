@@ -158,7 +158,6 @@ def hard_simulator(
         dt=CONTROL_DT / physics_substeps,
         substeps=physics_substeps,
         iterations=solver_iterations,
-        preset="newton",
         contacts="pipeline",
         max_rows_per_world=256,
         max_contact_pairs_per_world=12,

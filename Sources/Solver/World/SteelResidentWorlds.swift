@@ -121,7 +121,7 @@ public enum SteelResidentStateSlot: Sendable {
 
 /// The complete per-world state of some worlds at one step: q, qd and every
 /// piece of solver history (warm starts, friction anchors, staged contacts,
-/// row impulses, closure fracture, integrator step control, mass
+/// row impulses, closure fracture, mass
 /// factor). Held in GPU memory; restore it with `SteelResidentSolver.restore`.
 public final class SteelResidentSnapshot {
     /// The worlds it was taken from, in row order.
@@ -132,13 +132,16 @@ public final class SteelResidentSnapshot {
     let owner: ObjectIdentifier
     let buffers: [MTLBuffer]
     let failed: [Bool]
+    let pendingMassRows: Set<Int>
 
-    init(worlds: [Int], step: Int, time: Double, owner: ObjectIdentifier, buffers: [MTLBuffer], failed: [Bool]) {
+    init(worlds: [Int], step: Int, time: Double, owner: ObjectIdentifier, buffers: [MTLBuffer], failed: [Bool],
+         pendingMassRows: Set<Int>) {
         self.worlds = worlds
         self.step = step
         self.time = time
         self.owner = owner
         self.buffers = buffers
+        self.pendingMassRows = pendingMassRows
         self.failed = failed
     }
 
@@ -265,13 +268,6 @@ final class SteelResidentWorldOps {
             name: "closure fracture", buffer: closureRecords, base: 0,
             stride: closures * closureWords, width: closures * closureWords,
             kind: .rearm, record: closureWords, field: 18, aux: 23)
-        var linked: [S] = []
-        if let flow = solver.linkedFlow {
-            linked = [
-                S(name: "kinetic failure", buffer: flow.failed, base: 0, stride: arts, width: arts),
-                S(name: "kinetic interval", buffer: flow.suggested, base: 0, stride: arts, width: arts),
-            ]
-        }
         let sleeping = [
             S(name: "sleep state", buffer: solver.bSleepState, base: 0, stride: arts * 4, width: arts * 4),
             S(name: "asleep", buffer: solver.bArtAsleep, base: 0, stride: arts, width: arts),
@@ -292,7 +288,7 @@ final class SteelResidentWorldOps {
             let width = pairs * SteelMetalSolver.slotsPerPair * 4
             newtonHistory.append(S(name: "Newton warm contact normals", buffer: normals, base: 0, stride: width, width: width))
         }
-        var clearList = newtonHistory + [warmPairs, warmClosures, anchors, rowLambda, positionLambda, rearm] + sleeping + linked
+        var clearList = newtonHistory + [warmPairs, warmClosures, anchors, rowLambda, positionLambda, rearm] + sleeping
         if let preparation {
             clearList.append(
                 S(
@@ -304,17 +300,19 @@ final class SteelResidentWorldOps {
         if let clock = solver.bObservationTime {
             clearList.append(S(name: "force observations", buffer: clock, base: 0, stride: 1, width: 1))
         }
+        // body_parent_f describes a world's last substep: a reset or state write zeroes it, and
+        // branching, snapshots and restores carry it with the state it belongs to.
+        var outputs: [S] = []
+        if let wrenches = solver.bBodyParentForce {
+            let width = model.bodyCount / worlds * 6
+            outputs.append(S(name: "parent wrenches", buffer: wrenches, base: 0, stride: width, width: width))
+        }
+        clearList += outputs
         history = clearList.filter { $0.width > 0 }
 
         var broken = rearm
         broken.kind = .field
         var extra = [broken, S(name: "mass factor", buffer: solver.bL, base: 0, stride: lPerWorld, width: lPerWorld)]
-        if let flow = solver.linkedFlow {
-            extra.append(
-                S(
-                    name: "projected curvature", buffer: flow.previousProjection, base: 0,
-                    stride: rows, width: rows))
-        }
         if let preparation {
             // Pair slots are world-local (identity = world * pairs + slot):
             // staged contacts and patch support are indexed by the compacted
@@ -337,7 +335,8 @@ final class SteelResidentWorldOps {
                     width: pairs * SteelMetalSolver.slotsPerPair * 2),
             ]
         }
-        carried = (newtonHistory + [warmPairs, warmClosures, anchors, rowLambda, positionLambda] + sleeping + linked + extra)
+        carried = (newtonHistory + [warmPairs, warmClosures, anchors, rowLambda, positionLambda] + sleeping + extra
+            + outputs)
             .filter { $0.width > 0 }
 
         var starts: [UInt32] = []

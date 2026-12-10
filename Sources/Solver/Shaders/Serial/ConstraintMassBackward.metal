@@ -102,11 +102,8 @@ kernel void steel_mass_body_momenta(constant Params& P [[buffer(0)]],
             lin += factor * steel_screw_linear(axes, d, center);
             ang += factor * float3(axes[2 * d + 1]);
         }
-    float rootRate = P.newtonIntegrator ? 0.f : P.angularDamping;
-#if STEEL_HAS_BODY_DAMPING
-    if (com[P.bodyCount + T_JC(root)].x >= 0)
-        rootRate = 0;
-#endif
+    // Newton applies root angular damping after integration, not in the drag.
+    float rootRate = 0.f;
     float dragTime = steel_drag_time(max(max(P.linearDamping, P.jointAngularDamping), rootRate), P.dt);
     float angularRate = max(P.jointAngularDamping, joint == uint(root) && T_JT(joint) == JOINT_FREE ? rootRate : 0.f);
     float4 rotation = poses[body].q;

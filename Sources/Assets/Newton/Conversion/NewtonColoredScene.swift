@@ -143,6 +143,8 @@ extension ColoredSceneInput {
                     shape.round = Round(isCapsule: primitive.kind == 2, radius: primitive.r, halfHeight: primitive.h)
                 }
             }
+            shape.object = scene.rendering.document.shapeStyles[i].object
+            shape.sourceIndex = i
             shape.gap = source.resolvedGap
             shape.surfaceMargin = source.margin ?? 0
             shape.adhesion = source.adhesion ?? 0
@@ -195,7 +197,6 @@ extension ColoredSceneInput.Options {
     /// the colored step does not implement is an error.
     init(newtonSolver solver: SceneSolverOptions) throws {
         self.init()
-        usesNewtonIntegration = true
         func value(_ key: String) -> JSONValue? {
             guard let value = solver.raw[key], !value.isNull else { return nil }
             return value

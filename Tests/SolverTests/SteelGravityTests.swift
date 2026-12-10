@@ -65,9 +65,9 @@ final class SteelGravityTests: XCTestCase {
         let gravity = [F3(0, -4, 0), F3(0, 0, 9), F3(-3, 0, 0)]
         try model.setWorldGravity(gravity)
         let dt: Float = 0.01
-        let cpu = SteelCPUSolver(model: model, options: .newtonSteel)
+        let cpu = SteelCPUSolver(model: model, options: SteelOptions())
         var host = SteelState(model: model), device = host
-        let gpu = try SteelMetalSolver(model: model, options: .newtonSteel)
+        let gpu = try SteelMetalSolver(model: model, options: SteelOptions())
         gpu.upload(device)
         try cpu.stepChecked(&host, dt: dt)
         try gpu.run(steps: 1, dt: dt)

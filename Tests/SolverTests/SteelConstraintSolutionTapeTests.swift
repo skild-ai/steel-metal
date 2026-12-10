@@ -95,7 +95,6 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
                 worlds: 17, gravity: .zero)
             model.groundEnabled = false
             var options = SteelOptions()
-            options.integrator = .semiImplicitEuler
             options.iterations = 8
             options.velocityIterations = 8
             options.nesterovMomentum = true
@@ -318,8 +317,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
             for w in 0..<3 {
                 model.armature[w * n] = 0.1 + (w == 1 ? h : (w == 2 ? -h : 0))
             }
-            var options = SteelOptions.newtonSteel
-            options.integrator = SteelOptions().integrator
+            var options = SteelOptions()
             options.iterations = 3
             options.velocityIterations = 0
             options.closureExtraIterations = weld ? 2 : 0
@@ -393,8 +391,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
             for (w, delta) in [Float(0), h, -h].enumerated() {
                 model.jointAxis[w * joints] = simd_normalize(F3(1, 0, 0.2 + delta))
             }
-            var options = SteelOptions.newtonSteel
-            options.integrator = SteelOptions().integrator
+            var options = SteelOptions()
             options.iterations = 4
             options.velocityIterations = 0
             options.nesterovMomentum = true
@@ -576,7 +573,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         }
         for beta: Float in [0, 0.2] {
             func sample(_ change: Float, turn: Float = 0) throws -> (Float, Float, Float) {
-                var options = SteelOptions.newtonSteel
+                var options = SteelOptions()
                 options.frictionAnchorBeta = beta
                 options.iterations = 4
                 options.contactWarmStart = true
@@ -630,8 +627,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         let tree = SteelArticulation(bodies: [ball], joints: [.init(type: .free, parent: -1, child: 0)])
         var model = SteelModel(articulations: [tree], worlds: 3, gravity: F3(0, 0, -9.81))
         model.groundEnabled = true
-        var options = SteelOptions.newtonSteel
-        options.integrator = SteelOptions().integrator
+        var options = SteelOptions()
         options.iterations = 8
         options.velocityIterations = 8
         let solver = try SteelMetalSolver(model: model, options: options)
@@ -696,8 +692,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         let tree = SteelArticulation(bodies: [body], joints: [.init(type: .free, parent: -1, child: 0)])
         var model = SteelModel(articulations: [tree], worlds: 3, gravity: F3(0, 0, -9.81))
         model.groundEnabled = true
-        var options = SteelOptions.newtonSteel
-        options.integrator = SteelOptions().integrator
+        var options = SteelOptions()
         options.iterations = 8
         options.velocityIterations = 8
         let solver = try SteelMetalSolver(model: model, options: options)
@@ -759,8 +754,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
             ])
         var model = SteelModel(articulations: [slider], worlds: 3, gravity: F3(0, 0, -9.81))
         model.groundEnabled = true
-        var options = SteelOptions.newtonSteel
-        options.integrator = SteelOptions().integrator
+        var options = SteelOptions()
         options.iterations = 8
         options.velocityIterations = 8
         let solver = try SteelMetalSolver(model: model, options: options)
@@ -849,8 +843,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
                 ])
             var model = SteelModel(articulations: plane ? [roots] : [roots, obstacle], worlds: 5, gravity: .zero)
             model.groundEnabled = plane
-            var options = SteelOptions.newtonSteel
-            options.integrator = .semiImplicitEuler
+            var options = SteelOptions()
             options.iterations = 8
             // Resolve the terminal velocity reference independently of the
             // finite residual left by the production iteration budget.
@@ -911,7 +904,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         let joint = SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(0, 0, 1))
         let articulation = SteelArticulation(bodies: [body], joints: [joint])
         let model = SteelModel(articulations: [articulation], worlds: 2, gravity: F3(0, 0, -10))
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.iterations = 8
         options.velocityIterations = 0
         options.nesterovMomentum = true
@@ -957,7 +950,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         }
         let worlds = 9, n = masses.count
         let model = SteelModel(articulations: bodies, worlds: worlds)
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         // A 30:1 stack at the normal step budget still has residual velocity.
         // Use a converged reference here to isolate the equilibrium derivative.
         options.iterations = 128
@@ -1099,7 +1092,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         let weld = SteelLoopClosure(bodyA: 0, bodyB: 1, rA: .zero, rB: .zero, lockRotation: true)
         var model = SteelModel(articulations: [moving, moving], worlds: 13, gravity: .zero, closures: [weld])
         model.groundEnabled = false
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.iterations = 8
         options.nesterovMomentum = true
         for terminal in [0, 8] {
@@ -1141,7 +1134,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         let joint = SteelJoint(type: .free, parent: -1, child: 0)
         let moving = SteelArticulation(bodies: [body], joints: [joint])
         let model = SteelModel(articulations: [moving], worlds: 3)
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.iterations = 8
         options.velocityIterations = 0
         options.nesterovMomentum = true
@@ -1178,7 +1171,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         ]
         let model = SteelModel(
             articulations: [SteelArticulation(bodies: bodies, joints: joints)], worlds: 15, gravity: .zero)
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.iterations = 8
         options.velocityIterations = 0
         options.nesterovMomentum = true
@@ -1224,6 +1217,8 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         options.contactRegularization = 0
         options.patchWrenchContacts = false
         options.angularDamping = 0
+        // Static and dynamic coefficients differ only under Steel's friction law.
+        options.frictionModel = .steelMetal
         let solver = try SteelMetalSolver(model: model, options: options)
         var contacts = RigidContactStream(capacity: 1)
         contacts.append(

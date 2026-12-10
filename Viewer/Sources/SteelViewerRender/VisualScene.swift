@@ -16,12 +16,23 @@ public struct VisualScene {
     /// Simulated bodies per world.
     public var bodiesPerWorld: Int
     public var shapes: [VisualShape]
+    /// The source has multiple convex collision pieces attached to the same body or world.
+    public var hasConvexDecomposition = false
+    /// World-fixed triangle meshes use an identity pose in the renderer.
+    public var needsMeshAnchor: Bool {
+        shapes.contains {
+            if case .mesh = $0.geometry { return $0.attachment == .world }
+            return false
+        }
+    }
     public var camera: VisualCamera?
     /// The floor is the renderer's checkered ground plane (the scene's own floor is not drawn).
     public var showsGround: Bool
     /// The floor's height in the simulation frame. The renderer's ground lies at z = 0, so a
     /// `RenderScene` draws everything, camera included, `groundHeight` lower.
     public var groundHeight: Float
+    /// Contact material of the world-fixed plane drawn as ground.
+    public var groundObject: ContactObject?
 
     public init(
         bodiesPerWorld: Int, shapes: [VisualShape], camera: VisualCamera?, showsGround: Bool, groundHeight: Float = 0
@@ -54,6 +65,14 @@ public struct VisualShape {
         case world
     }
 
+    public var contactObject: ContactObject? {
+        switch attachment {
+        case .body(let body): return .body(body)
+        case .world: return ContactObject(body: nil, object: objectName, shapeIndex: shapeIndex)
+        }
+    }
+    private let shapeIndex: Int?
+    public var objectName: String?
     public var attachment: Attachment
     public var geometry: VisualGeometry
     /// Shape frame relative to the attachment frame.
@@ -65,8 +84,10 @@ public struct VisualShape {
 
     public init(
         attachment: Attachment, geometry: VisualGeometry, transform: Transform = .identity,
-        color: SIMD3<Float>, texture: VisualTexture? = nil
+        color: SIMD3<Float>, texture: VisualTexture? = nil, object: String? = nil, shapeIndex: Int? = nil
     ) {
+        self.shapeIndex = shapeIndex
+        objectName = object
         self.attachment = attachment
         self.geometry = geometry
         self.transform = transform

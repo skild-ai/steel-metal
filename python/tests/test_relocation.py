@@ -27,7 +27,7 @@ print(float(sim.joint_q.numpy()[0, 2]))
 arm = sm.Sim(sm.free_box(), worlds=1, contacts="pipeline")  # the collision pipeline compiles its own shaders
 arm.step()
 assert arm.contact_pipeline == "pipeline"
-with sm.Sim(sm.free_box(), worlds=1, preset="newton") as recorded:
+with sm.Sim(sm.free_box(), worlds=1) as recorded:
     tape = recorded.backward_tape()
     tape.step(1)
     seed = np.ones((1, recorded.dofs_per_world), dtype=np.float32)

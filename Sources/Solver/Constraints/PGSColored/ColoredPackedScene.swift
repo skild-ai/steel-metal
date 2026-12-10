@@ -93,6 +93,21 @@ public struct ColoredPackedScene: Sendable {
         }
     }
 
+    static let shapeStride = 7
+    struct FrictionEntry: Sendable {
+        let index: Int
+        let original: Float
+    }
+    var frictionEntries: [ContactObject: [FrictionEntry]] = [:]
+
+    /// Authored friction range for each selectable object, including compounds with mixed materials.
+    public var objectFriction: [ContactObject: ClosedRange<Float>] {
+        frictionEntries.mapValues { values in
+            let first = values[0].original
+            return values.reduce(first...first) { min($0.lowerBound, $1.original)...max($0.upperBound, $1.original) }
+        }
+    }
+
     public var name: String
     /// Scene constants by name. Names starting with `F_` are floats; the rest are unsigned integers.
     var constants: [String: Double]

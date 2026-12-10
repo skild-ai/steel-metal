@@ -177,6 +177,9 @@ public struct ColoredSceneInput: Sendable {
     }
 
     public struct Shape: Sendable {
+        /// Object name shared with authored visuals, and the original collider index before filtering.
+        public var object: String?
+        public var sourceIndex: Int?
         /// The body the shape is fixed to, or -1 for the world.
         public var body: Int
         /// The shape's frame in its body's frame.
@@ -238,8 +241,6 @@ public struct ColoredSceneInput: Sendable {
         public var jointLimitActivationGap: Double?
         public var jointLimitActivationSpeedScale: Double?
         public var driveRows = false, activeVelocityDrives = false
-        /// Newton applies passive damping as a generalized force on the current joint rate.
-        public var usesNewtonIntegration = false
 
         public var frictionMode = FrictionMode.fixedNormal
         /// Last-substep force outputs to retain.

@@ -58,7 +58,7 @@ final class MeshSDFImpactTests: XCTestCase {
         scene.shapes = [.init(body: nil, geometry: .meshSDF(bottom), material: material),
                         .init(body: 0, geometry: .meshSDF(top), material: material)]
         for index in scene.shapes.indices { scene.shapes[index].gap = 0.002 }
-        scene.solver.options = .newtonSteel
+        scene.solver.options = SteelOptions()
         scene.solver.options.iterations = iterations
         scene.solver.options.nesterovMomentum = nesterov
         scene.solver.options.observables = [.contactForce]
@@ -113,18 +113,18 @@ final class MeshSDFImpactTests: XCTestCase {
             let mesh = try stepPads(steppedPadScene(top: top, bottom: bottom, iterations: 32, height: height, nesterov: true),
                                     dt: 0.005, device: device)
             checkSpeculative("SteppedPads angle (32 iterations, height \(height))", mesh.angle, original: 0...0.0001, relaxed: 0...0.0005)
-            XCTAssertLessThan(mesh.displacement, 0.000005)
-            XCTAssertTrue(mesh.bearing.contains { $0.point.x < 0 })
-            XCTAssertTrue(mesh.bearing.contains { $0.point.x > 0 })
+            XCTAssertLessThan(mesh.displacement, 0.000005, "height \(height)")
+            XCTAssertTrue(mesh.bearing.contains { $0.point.x < 0 }, "height \(height)")
+            XCTAssertTrue(mesh.bearing.contains { $0.point.x > 0 }, "height \(height)")
             if height == 0 { XCTAssertEqual(mesh.reaction, load, accuracy: 0.005) }
 
             let coarse = try stepPads(steppedPadScene(top: top, bottom: bottom, iterations: 8, height: height, nesterov: true),
                                       dt: 0.01, device: device)
             let boxes = try stepPads(steppedBoxScene(iterations: 8, height: height), dt: 0.01, device: device)
-            XCTAssertTrue(coarse.bearing.contains { $0.point.x < 0 })
-            XCTAssertTrue(coarse.bearing.contains { $0.point.x > 0 })
-            XCTAssertLessThan(coarse.angle, 3 * boxes.angle + 0.0001)
-            XCTAssertLessThan(coarse.displacement, 3 * boxes.displacement + 0.000005)
+            XCTAssertTrue(coarse.bearing.contains { $0.point.x < 0 }, "height \(height)")
+            XCTAssertTrue(coarse.bearing.contains { $0.point.x > 0 }, "height \(height)")
+            XCTAssertLessThan(coarse.angle, 3 * boxes.angle + 0.0001, "height \(height)")
+            XCTAssertLessThan(coarse.displacement, 3 * boxes.displacement + 0.000005, "height \(height)")
             if height == 0 { checkSpeculative("SteppedPads reaction vs boxes", coarse.reaction - boxes.reaction, original: -0.005...0.005, relaxed: -0.02...0.02) }
         }
     }
@@ -159,7 +159,7 @@ final class MeshSDFImpactTests: XCTestCase {
                                 .init(body: 0, geometry: .meshSDF(moving), material: material)]
             }
             for i in scene.shapes.indices { scene.shapes[i].gap = 0.002 }
-            scene.solver.options = .newtonSteel
+            scene.solver.options = SteelOptions()
             scene.solver.options.iterations = iterations
             scene.solver.options.nesterovMomentum = nesterov
             scene.solver.options.observables = [.contactForce]
@@ -210,7 +210,7 @@ final class MeshSDFImpactTests: XCTestCase {
         scene.shapes = [.init(body: nil, geometry: .meshSDF(pocket), material: material),
                         .init(body: 0, geometry: .meshSDF(pin), material: material)]
         for shape in scene.shapes.indices { scene.shapes[shape].gap = 0.005 }
-        scene.solver.options = .newtonSteel
+        scene.solver.options = SteelOptions()
         scene.solver.options.iterations = 8
         scene.solver.options.observables = [.contactForce]
         let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
@@ -237,7 +237,7 @@ final class MeshSDFImpactTests: XCTestCase {
         scene.shapes = [.init(body: nil, geometry: .meshSDF(socket), material: material),
                         .init(body: 0, geometry: .meshSDF(pin), material: material)]
         for i in scene.shapes.indices { scene.shapes[i].gap = 0.005 }
-        scene.solver.options = .newtonSteel
+        scene.solver.options = SteelOptions()
         scene.solver.options.iterations = 8
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         // Offset the final trial into the side wall before the axial impact.
@@ -268,7 +268,7 @@ final class MeshSDFImpactTests: XCTestCase {
         scene.shapes = [.init(body: nil, geometry: .meshSDF(guide), material: material),
                         .init(body: 0, geometry: .meshSDF(pin), material: material)]
         for i in scene.shapes.indices { scene.shapes[i].gap = 0.005 }
-        scene.solver.options = .newtonSteel
+        scene.solver.options = SteelOptions()
         scene.solver.options.iterations = 8
         let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
         let solver = try ColoredSolver(scene: packed, device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
@@ -295,7 +295,7 @@ final class MeshSDFImpactTests: XCTestCase {
         scene.shapes = [.init(body: nil, geometry: .meshSDF(pocket), material: material),
                         .init(body: 0, geometry: .meshSDF(pin), material: material)]
         for i in scene.shapes.indices { scene.shapes[i].gap = 0.005 }
-        scene.solver.options = .newtonSteel
+        scene.solver.options = SteelOptions()
         scene.solver.options.nesterovMomentum = true
         scene.solver.options.observables = [.contactForce]
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
@@ -341,7 +341,7 @@ final class MeshSDFImpactTests: XCTestCase {
             scene.joints = [joint]
             scene.shapes = [.init(body: nil, geometry: .meshSDF(plate)), .init(body: 0, geometry: .meshSDF(pin))]
             for i in scene.shapes.indices { scene.shapes[i].gap = 0.005 }
-            scene.solver.options = .newtonSteel
+            scene.solver.options = SteelOptions()
             scene.solver.options.iterations = 8
             scene.solver.options.frictionAnchorBeta = 0
             scene.solver.options.observables = [.contactForce]
@@ -391,7 +391,7 @@ final class MeshSDFImpactTests: XCTestCase {
             scene.joints.append(.free("block", child: 3, pose: .translation(0, 0, 0.2)))
             scene.shapes.append(.init(body: 3, geometry: part))
             for i in scene.shapes.indices { scene.shapes[i].gap = 0.005 }
-            scene.solver.options = .newtonSteel
+            scene.solver.options = SteelOptions()
             scene.solver.options.iterations = iterations
             scene.solver.options.frictionAnchorBeta = 0
             scene.solver.options.contactWarmStart = true
@@ -438,7 +438,7 @@ final class MeshSDFImpactTests: XCTestCase {
                 scene.shapes = [.init(body: nil, geometry: .plane, material: material),
                                 .init(body: 0, geometry: geometry, material: material)]
                 for index in scene.shapes.indices { scene.shapes[index].gap = 0.005 }
-                scene.solver.options = .newtonSteel
+                scene.solver.options = SteelOptions()
                 scene.solver.options.iterations = iterations
                 scene.solver.options.nesterovMomentum = nesterov
                 let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
@@ -478,7 +478,7 @@ final class MeshSDFImpactTests: XCTestCase {
                                 .init(body: 0, geometry: .meshSDF(tip), material: material)]
                 for index in scene.shapes.indices { scene.shapes[index].gap = 0.005 }
                 if reverse { scene.shapes.reverse() }
-                scene.solver.options = .newtonSteel
+                scene.solver.options = SteelOptions()
                 scene.solver.options.iterations = 8
                 let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
                 let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)

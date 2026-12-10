@@ -1378,18 +1378,16 @@ kernel void steel_euler_endpoint_pull(constant Params& P [[buffer(0)]],
         float4 before(q[c], q[c + 1], q[c + 2], q[c + 3]);
         float3 point = xpoint(xinv(childAnchor[joint]), com[child].xyz);
         float3 armBefore = qrot(before, point);
-        float3 armAfter = qrot(steel_rotation_step(P, before, omega, P.dt), point);
+        float3 armAfter = qrot(steel_rotation_step(before, omega, P.dt), point);
         float3 translationBar(poseSeed[k - 3], poseSeed[k - 2], poseSeed[k - 1]);
         initialArmBar = cross(armBefore, translationBar);
         rotationBar -= cross(armAfter, translationBar);
         float linearDamping = 1;
         float angularDrag = P.angularDamping;
-#if STEEL_HAS_BODY_DAMPING
         float4 material = com[P.bodyCount + child];
         linearDamping = max(1 - P.dt * material.y, 0.0f);
         if (material.x >= 0)
             angularDrag = material.x;
-#endif
         angularDamping = max(1 - P.dt * angularDrag, 0.0f);
         for (int d = k - 3; d < k; ++d)
             terminal[d] = linearDamping * speedSeed[d] + (separate ? 0 : P.dt * poseSeed[d]);

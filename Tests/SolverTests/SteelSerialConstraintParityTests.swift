@@ -58,7 +58,7 @@ final class SteelSerialConstraintParityTests: XCTestCase {
     func testMimicOffsetNegativeRatioAndReplicas() throws {
         var model = slideChain([F3(1, 0, 0), F3(0, 1, 0)], worlds: 2)
         model.mimicConstraints = [mimic(1, 0, offset: 0.1, scale: -0.5), mimic(3, 2, offset: 0.2, scale: 0.3)]
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.iterations = 1
         var initial = SteelState(model: model)
         initial.q = [0.2, -0.1, 0.1, 0.4]
@@ -85,7 +85,7 @@ final class SteelSerialConstraintParityTests: XCTestCase {
         let tilt = Quat(angle: 0.35, axis: F3(0, 1, 0))
         initial.q = [0.02, -0.03, 0.04, tilt.imag.x, tilt.imag.y, tilt.imag.z, tilt.real]
         initial.qd[5] = 1
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.iterations = 4
         options.angularDamping = 0
         let result = try compare(model, options: options, initial: initial, steps: 60, accuracy: 5e-4)
@@ -101,7 +101,7 @@ final class SteelSerialConstraintParityTests: XCTestCase {
         model.mimicConstraints = [mimic(1, 0), mimic(2, 1)]
         var initial = SteelState(model: model)
         initial.qd = [1.5, -0.2, 0.7]
-        var options = SteelOptions.newtonSteel
+        var options = SteelOptions()
         options.iterations = 3
         let baseline = try compare(model, options: options, initial: initial)
         options.nesterovMomentum = true

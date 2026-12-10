@@ -24,6 +24,7 @@ public final class RenderScene {
     public let camera: VisualCamera
     /// Where each world is drawn relative to the simulation frame: its place in the grid of
     /// batched worlds, lowered by the floor's height so the floor meets the renderer's ground.
+    private let gridSpacing: Float
     public let worldOffsets: [SIMD3<Float>]
     /// What lowers the floor to the renderer's ground at z = 0: (0, 0, -groundHeight) when the
     /// ground is shown, else zero. The camera and every world are drawn moved by it.
@@ -41,13 +42,10 @@ public final class RenderScene {
     ///     must be among them.
     public init(
         device: MTLDevice, visuals: VisualScene, worlds: Int, poses: [Transform], spacing: Float? = nil,
-        textures: SceneTextures? = nil
+        textures: SceneTextures? = nil, reserveMeshAnchor: Bool = false
     ) throws {
         precondition(worlds >= 1)
-        let needsAnchor = visuals.shapes.contains {
-            if case .mesh = $0.geometry, $0.attachment == .world { return true }
-            return false
-        }
+        let needsAnchor = reserveMeshAnchor || visuals.needsMeshAnchor
         let anchor = needsAnchor ? visuals.bodiesPerWorld : nil
         renderBodiesPerWorld = visuals.bodiesPerWorld + (needsAnchor ? 1 : 0)
         anchorBody = anchor
@@ -102,8 +100,8 @@ public final class RenderScene {
         let extent = bounds.upper - bounds.lower
         let floor = SIMD3<Float>(0, 0, visuals.showsGround ? -visuals.groundHeight : 0)
         floorOffset = floor
-        let grid = WorldGrid.offsets(
-            worlds: worlds, spacing: spacing ?? WorldGrid.spacing(extent: SIMD2(extent.x, extent.y)))
+        gridSpacing = spacing ?? WorldGrid.spacing(extent: SIMD2(extent.x, extent.y))
+        let grid = WorldGrid.offsets(worlds: worlds, spacing: gridSpacing)
         worldOffsets = grid.map { $0 + floor }
         var camera = Self.framing(visuals.camera, bounds: bounds, offsets: grid)
         camera.target += floor
@@ -120,6 +118,20 @@ public final class RenderScene {
         packedPositions = Array(repeating: SIMD4(0, 0, 0, 0), count: worlds * renderBodiesPerWorld)
         packedRotations = Array(repeating: SIMD4(0, 0, 0, 1), count: worlds * renderBodiesPerWorld)
         try update(poses: poses)
+    }
+
+    /// Builds the other drawing of the same simulation in the current pose-buffer layout.
+    public func replacingVisuals(with visuals: VisualScene) throws -> RenderScene {
+        let poses =
+            shownPoses?.poses()
+            ?? (0..<(worlds * visuals.bodiesPerWorld)).map { body in
+                let i = body / visuals.bodiesPerWorld * renderBodiesPerWorld + body % visuals.bodiesPerWorld
+                return Transform(
+                    position: simd_make_float3(packedPositions[i]), rotation: Quat(vector: packedRotations[i]))
+            }
+        return try RenderScene(
+            device: textures.device, visuals: visuals, worlds: worlds, poses: poses,
+            spacing: gridSpacing, textures: textures, reserveMeshAnchor: anchorBody != nil)
     }
 
     /// Copies solver body poses (world-major, `worlds * visuals.bodiesPerWorld`) into the scene.

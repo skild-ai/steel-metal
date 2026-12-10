@@ -12,7 +12,7 @@ import Scene
 // contact and closure warm-start impulses, friction-patch anchors (Steel's and
 // Newton's persistent friction patches), built-in
 // contact feature slots, external pair identities, row and position impulses,
-// broken-closure state, sleep state and Metal's kinetic-flow step control.
+// broken-closure state and sleep state.
 
 /// Newton's mask layout: `world_count + 1` entries, the last one for global
 /// (world -1) articulations, which Steel does not have; `world_count` entries
@@ -107,7 +107,7 @@ extension SteelCPUSolver: SteelMaskedResettableSolver {
     func applyHistoryReset(_ mask: SteelWorldResetMask, explicitMask: Bool) {
         let worlds = mask.selectedWorlds
         guard !worlds.isEmpty else { return }
-        if options.massMatrixInterval > 1 { invalidateMassMatrix() }
+        invalidateMassMatrix(worlds: worlds)
         frictionPatchHistory = frictionPatchHistory.filter { !worlds.contains($0.key.world) }
         let rowsPerPair = SteelWarmLayout.rowsPerPair
         let contactsPerPair = SteelWarmLayout.contactsPerPair
@@ -161,9 +161,8 @@ extension SteelMetalSolver: SteelMaskedResettableSolver {
         let worlds = mask.selectedWorlds
         guard !worlds.isEmpty else { return }
         invalidateObservations(worlds: worlds)
-        // The factor of every world is refreshed every step at the default
-        // interval; a longer interval refreshes all worlds at the next step.
-        if options.massMatrixInterval > 1 { invalidateMassMatrix() }
+        clearBodyParentForces(worlds: worlds)
+        invalidateMassMatrix(worlds: worlds)
         let rowsPerPair = SteelWarmLayout.rowsPerPair
         let warm = bWarmStore.contents().assumingMemoryBound(to: Float.self)
         let anchorBytes = Self.patchFrictionAnchorStride
@@ -236,14 +235,6 @@ extension SteelMetalSolver: SteelMaskedResettableSolver {
             flags?[model.worldCount] = 0
         }
         let arts = (0..<model.articulationCount).filter { worlds.contains(Int(model.articulationWorld[$0])) }
-        if let linkedFlow {
-            let failed = linkedFlow.failed.contents().assumingMemoryBound(to: UInt32.self)
-            let interval = linkedFlow.suggested.contents().assumingMemoryBound(to: Float.self)
-            for art in arts {
-                failed[art] = 0
-                interval[art] = 0
-            }
-        }
         let sleep = bSleepState.contents().assumingMemoryBound(to: SIMD4<UInt32>.self)
         let asleep = bArtAsleep.contents().assumingMemoryBound(to: UInt32.self)
         for art in arts {

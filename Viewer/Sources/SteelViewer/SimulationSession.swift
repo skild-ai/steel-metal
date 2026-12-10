@@ -37,6 +37,30 @@ public final class SimulationSession {
     public private(set) var lastApplied: String?
 
     private var solver: any SteelSolving
+    public private(set) var frictionOverrides: [ContactObject: Float] = [:]
+
+    /// Per-object editing requires independent material storage for the displayed world.
+    public var objectFriction: [ContactObject: ClosedRange<Float>] {
+        guard worlds == 1, let colored = solver as? ColoredSolver, colored.batchWorlds == 1 else { return [:] }
+        return colored.scene.objectFriction
+    }
+
+    public func setContactFriction(_ value: Float?, for object: ContactObject) throws {
+        guard worlds == 1, let colored = solver as? ColoredSolver else {
+            throw ViewerError.invalidArgument("live contact friction requires single-world Colored mode")
+        }
+        try colored.setContactFriction(value, for: object)
+        frictionOverrides[object] = value
+    }
+
+    private func restoreFriction(on solver: any SteelSolving) throws {
+        guard !frictionOverrides.isEmpty else { return }
+        guard let colored = solver as? ColoredSolver else {
+            throw ViewerError.invalidArgument("this solver cannot restore live contact friction")
+        }
+        for (object, value) in frictionOverrides { try colored.setContactFriction(value, for: object) }
+    }
+
     private var controlStep = 0
     /// The joint-space forces the spring added at the last substep, removed before the next, for
     /// solvers that do not pull bodies themselves.
@@ -121,6 +145,7 @@ public final class SimulationSession {
         do {
             try content.controller?.prepare(for: layout)
             try solver.upload(state)
+            try restoreFriction(on: solver)
         } catch {
             throw ViewerError.simulation("reset: \(error)")
         }
@@ -150,7 +175,7 @@ public final class SimulationSession {
     public var solverPath: String {
         var parts = [settings.solverName]
         if settings.mode == .serial { parts.append("\(settings.articulatedContactResponse.rawValue) response") }
-        if settings.preset == .newtonSteel { parts.append("Newton SolverSteel options") }
+        if settings.preset == .defaults { parts.append("default options") }
         if settings.gravityScale != 1 { parts.append(String(format: "gravity %.2fx", settings.gravityScale)) }
         parts.append(solver.contactPath)
         return parts.joined(separator: ", ")
@@ -184,7 +209,9 @@ public final class SimulationSession {
             lastApplied = "applied from the next frame"
         } else {
             solver.download(into: &state)
-            solver = try content.makeSolver(settings: new, state: state, capacity: capacity)
+            let replacement = try content.makeSolver(settings: new, state: state, capacity: capacity)
+            try restoreFriction(on: replacement)
+            solver = replacement
             if content.restartsOnRebuild {
                 state = content.initialState
                 frame = 0
@@ -290,7 +317,9 @@ public final class SimulationSession {
                     throw stop("frame \(frame): \(error)")
                 }
                 capacity = capacity.grown(toFit: demanded)
-                solver = try content.makeSolver(settings: settings, state: state, capacity: capacity)
+                let replacement = try content.makeSolver(settings: settings, state: state, capacity: capacity)
+                try restoreFriction(on: replacement)
+                solver = replacement
                 statistics.rowCapacityRegrowths += 1
             }
         }

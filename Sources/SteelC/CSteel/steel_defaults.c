@@ -75,6 +75,7 @@ void steel_sim_desc_init(steel_sim_desc* desc) {
     desc->body_pair_reduction = -1;
     desc->body_pair_cell_size = NAN;
     desc->speculative_contact_gap_max = NAN;
+    desc->mass_matrix_relative_load = NAN;
 }
 
 void steel_shape_desc_init(steel_shape_desc* desc) {

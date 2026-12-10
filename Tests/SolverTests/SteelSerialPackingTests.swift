@@ -13,7 +13,7 @@ final class SteelSerialPackingTests: XCTestCase {
         let body = SteelSystemTests.freeBox(half: F3(repeating: 0.1), mass: 1, at: .zero)
         for (articulations, entries, width) in [([body], 6, 8), ([body, body], 12, 16)] {
             let model = SteelModel(articulations: articulations, worlds: 2)
-            let solver = try SteelMetalSolver(model: model, options: .newtonSteel)
+            let solver = try SteelMetalSolver(model: model, options: SteelOptions())
             XCTAssertTrue(solver.factorRows)
             XCTAssertEqual(solver.longestFactorRow, entries)
             XCTAssertEqual(solver.rowBlockDofs, width)
@@ -30,7 +30,7 @@ final class SteelSerialPackingTests: XCTestCase {
             model.limitLower[w * 25 + 24] = -0.01
             model.limitUpper[w * 25 + 24] = 0.01
         }
-        let gpu = try SteelMetalSolver(model: model, options: .newtonSteel)
+        let gpu = try SteelMetalSolver(model: model, options: SteelOptions())
         XCTAssertTrue(gpu.factorRows)
         XCTAssertEqual(gpu.serialWorldDofs, 25)
         var state = SteelState(model: model)
@@ -63,7 +63,7 @@ final class SteelSerialPackingTests: XCTestCase {
             if let original { setenv("STEEL_LAYOUT", original, 1) }
             else { unsetenv("STEEL_LAYOUT") }
         }
-        let gpu = try SteelMetalSolver(model: model, options: .newtonSteel)
+        let gpu = try SteelMetalSolver(model: model, options: SteelOptions())
         XCTAssertTrue(gpu.factorRows)
         XCTAssertEqual(gpu.serialWorldDofs, 64)
         var state = SteelState(model: model)

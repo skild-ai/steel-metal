@@ -4,7 +4,6 @@
 // The colored narrow phase. Ordinary pairs: one threadgroup of 32 threads per candidate pair runs
 // the shared packed narrow phase (SteelCollision/Shaders/PackedNarrowPhase.metal). Mesh SDF pairs:
 // one threadgroup of up to eight SIMD groups per pair runs SteelCollision's mesh query (MeshContacts.metal), below.
-constant uint geometry_mesh_sdf = 11u;
 
 // The colored step's view of its packed tables, for the shared narrow phase: hull and shape
 // records in scene_f/scene_u, shape poses in `poses`, and contacts written to `raw` (the layout in
@@ -232,16 +231,23 @@ struct ColoredMeshPairs {
     // detection (each shape's reach, the bodies' relative travel, half a frame of free fall).
     // This bounds which candidates are examined; `emit` then keeps the contacts that can close.
     float candidate_threshold(uint sa, uint sb) const {
+        const float gap = min(scene.shape_field(sa, 0u).w + scene.shape_field(sb, 0u).w, scene.params.contact_gap);
+#if !HAS_PREDICT_CONTACTS && !GLOBAL_CONTACT_WORLDS
+        // A row beyond the authored gap cannot be solved on this substep. Keep it out of the
+        // reduction when there is no later substep to reuse it on.
+        if (scene.params.detection_slack < 0.f || scene.params.substep + 1u >= scene.params.substeps) {
+            return gap + surface_margin(sa, sb);
+        }
+#endif
         const int body_a = int(scene.shape_field(sa, 0u).x), body_b = int(scene.shape_field(sb, 0u).x);
         const float3 va = body_a >= 0 ? scene.twists[uint(body_a) * 2u].xyz : float3(0);
         const float3 vb = body_b >= 0 ? scene.twists[uint(body_b) * 2u].xyz : float3(0);
-        const float gap = scene.shape_field(sa, 0u).w + scene.shape_field(sb, 0u).w;
         const float gravity = max(length(world_gravity(scene.params, scene.poses, scene.scene_f, body_a)),
                                   length(world_gravity(scene.params, scene.poses, scene.scene_f, body_b)));
         const float dt = interval();
         const float closing = scene.poses[P_SHAPE + sa * 2u].w + scene.poses[P_SHAPE + sb * 2u].w
                             + (length(vb - va) + 0.5f * gravity * dt) * dt;
-        return min(gap, scene.params.contact_gap) + closing + surface_margin(sa, sb);
+        return gap + closing + surface_margin(sa, sb);
     }
 
     NPCShape shape_at(uint shape) const {

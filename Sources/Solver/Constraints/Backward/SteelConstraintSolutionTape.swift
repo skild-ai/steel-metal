@@ -69,7 +69,7 @@ final class SteelConstraintSolutionTape {
     }
 
     func captureIntegration(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, velocity: MTLBuffer) throws {
-        if solver.options.integrator == .semiImplicitEuler && solver.model.jointType.contains(where: {
+        if solver.model.jointType.contains(where: {
             $0 == SteelJointType.ball.rawValue || $0 == SteelJointType.free.rawValue
         }) {
             eulerCoordinates = try Self.snapshot(solver.bQ, solver: solver, encoder: encoder)

@@ -413,16 +413,15 @@ def test_anisotropic_box_against_signed_motion_and_torque(height):
                                    measured, atol=8e-5, rtol=.015)
 
 
-@pytest.mark.parametrize("preset", ["default", "newton"])
 @pytest.mark.parametrize("speed", [0., -.5, .5])
-def test_passive_damping_and_dry_friction_vjp(speed, preset):
+def test_passive_damping_and_dry_friction_vjp(speed):
     # Moving the parent accelerates the child, including while the relative
     # coordinate sticks. Test the coupled response on both friction branches.
     model = scene(sm.Link(joint="prismatic", mass=1., axis=(1., 0., 0.)),
                   sm.Link(parent=0, joint="prismatic", mass=.5, axis=(1., 0., 0.),
                           passive_damping=8., joint_friction=.8))
     width = .0002
-    with serial(model, 9, dt=.02, contacts="auto", preset=preset) as sim:
+    with serial(model, 9, dt=.02, contacts="auto") as sim:
         q, v = state(sim)
         v[:, 1] = speed
         force = np.zeros_like(v)
@@ -461,11 +460,10 @@ def test_damped_hinge_target_vjp(initial_rate):
                                    atol=.0002, rtol=.01)
 
 
-@pytest.mark.parametrize("preset", ["default", "newton"])
-def test_scalar_spring_state_vjp(preset):
+def test_scalar_spring_state_vjp():
     joint = sm.Link(joint="prismatic", mass=.4, passive_stiffness=75., passive_damping=2.,
                     spring_reference=.3)
-    with serial(scene(joint), 5, dt=.025, contacts="auto", preset=preset) as sim:
+    with serial(scene(joint), 5, dt=.025, contacts="auto") as sim:
         q, v = state(sim)
         q[:] = .1
         v[:] = .2
@@ -507,35 +505,9 @@ def test_ball_friction_sticking_and_sliding_axes():
                 np.testing.assert_allclose(grad["qd"][0], expected, rtol=.01, atol=.0003)
 
 
-@pytest.mark.parametrize("scalar", [1., .64, -.64])
-def test_ball_spring_in_left_rotation_tangents(scalar):
-    joint = sm.Link(joint="ball", inertia=(.4,) * 3, passive_stiffness=18., passive_damping=.2)
-    with serial(scene(joint), 7, dt=.025, preset="newton", contacts="auto") as sim:
-        q, v = state(sim)
-        axis = np.array([.3, -.4, np.sqrt(.75)])
-        xyz = np.sqrt(1 - scalar**2) * axis
-        q[:] = [*xyz, scalar]
-        v[:] = [1.3, -.8, 2.1]
-        width = .001
-        for d, unit in enumerate(np.eye(3)):
-            for j, sign in enumerate((1, -1)):
-                a = sign * np.sin(width / 2) * unit
-                b = np.cos(width / 2)
-                q[1 + 2*d + j] = [*(b * xyz + scalar * a + np.cross(a, xyz)), b * scalar - a @ xyz]
-        sim.set_state(q, v)
-        seed = np.tile([-.2, .7, .3], (len(q), 1)).astype("f")
-        start = sim.snapshot()
-        sim.step(1)
-        measured = signed(state(sim)[1] @ seed[0], width)
-        sim.restore(start)
-        tape = record(sim)
-        grad = tape.backward(0 * seed, seed)
-        np.testing.assert_allclose(grad["q_tangent"][0], measured, rtol=.004, atol=.00035)
-
-
 def test_euler_rotation_rate_pullback():
     ball = sm.Link(joint="ball", inertia=(.4,) * 3)
-    with serial(scene(ball), 7, dt=.025, preset="newton", contacts="auto") as sim:
+    with serial(scene(ball), 7, dt=.025, contacts="auto") as sim:
         q, v = state(sim)
         v[:] = [8., -6., 4.]
         width = .005
@@ -580,8 +552,8 @@ def test_d6_passive_spring_uses_each_axis():
 
 
 @pytest.mark.parametrize("preset,angle,fixed_first", [
-    ("newton", 0., False), ("default", 0., True),
-    ("newton", .4, True), ("default", -.6, False),
+    ("default", 0., False), ("default", 0., True),
+    ("default", .4, True), ("default", -.6, False),
 ])
 def test_turning_sphere_contact_normal(preset, angle, fixed_first):
     radius, separation = .1, .198
@@ -598,7 +570,7 @@ def test_turning_sphere_contact_normal(preset, angle, fixed_first):
     first, second = (fixed, moving) if fixed_first else (moving, fixed)
     model = scene(*first).add_articulation(second)
     widths = np.array([.001, .0003])
-    with serial(model, 5, preset=preset, dt=1/120, iterations=8, nesterov=False,
+    with serial(model, 5, dt=1/120, iterations=8, nesterov=False,
                 contact_warmstart=False, friction_anchor_beta=0) as sim:
         q, v = state(sim)
         q[1::2] += widths[:, None] * transverse

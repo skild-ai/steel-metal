@@ -43,7 +43,7 @@ func run(_ arguments: ViewerArguments) throws {
     for note in content.notes { print("note: \(note)") }
     let offscreen = arguments.headless != nil
     let stage = try ViewerStage.session(content, backend: backend, playing: !offscreen && !arguments.paused,
-                                        concurrent: !offscreen)
+                                        concurrent: !offscreen, drawsCollision: arguments.drawsCollision)
     try runStage(stage, arguments: arguments, name: content.name,
                  backend: content.mode == .colored ? "colored" : "\(backend)")
 }

@@ -315,7 +315,7 @@ def test_two_rigid_drifts_in_a_held_control_interval():
         np.testing.assert_allclose(mlx_vjp(tape, 0 * v, seed)[4, 0], grad, atol=5e-5, rtol=3e-5)
 
 
-@pytest.mark.parametrize("preset", ["default", "newton"])
+@pytest.mark.parametrize("preset", ["default"])
 @pytest.mark.parametrize("coupled", [False, True])
 def test_bilateral_force_transfer_through_recorded_iterations(preset, coupled):
     model = sm.Model(gravity=(0, 0, 0))
@@ -355,18 +355,11 @@ def test_bilateral_force_transfer_through_recorded_iterations(preset, coupled):
                         assert abs(fd[0]) > .001
 
 
-def test_adaptive_kinetic_forward_rejects_backward_tape():
-    with serial(sm.pendulum_chain(2), 1, dt=.01, preset="default") as sim:
-        sim.step()
-        with pytest.raises(sm.UnsupportedModelError, match="select semi-implicit Euler"):
-            sim.backward_tape()
-
-
 @pytest.mark.parametrize("initial_speed", [0., .4], ids=["sticking", "sliding"])
 def test_euler_passive_joint_with_dry_friction(initial_speed):
     model = scene(sm.Link(joint="revolute", inertia=(.05, .05, .05),
                           passive_damping=.03, joint_friction=.02))
-    with serial(model, 3, dt=.01, iterations=8, preset="newton") as sim:
+    with serial(model, 3, dt=.01, iterations=8) as sim:
         q, v = state(sim)
         v.fill(initial_speed)
         width = .004
@@ -393,7 +386,7 @@ def test_euler_chain_state_and_effort_vjp(dt, rate):
                   sm.Link(parent=0, joint="revolute", parent_anchor=sm.Pose((.5, 0, 0)),
                           axis=(0, 0, 1), com=(.3, 0, 0), inertia=(.05,)*3, mass=.6, armature=.013),
                   gravity=(0, -3., 0))
-    with serial(model, 13, dt=dt, iterations=8, preset="newton") as sim:
+    with serial(model, 13, dt=dt, iterations=8) as sim:
         q, v = state(sim)
         q[:] = [.41, -.67]
         v[:] = rate * np.array([.77, -.53])
@@ -428,7 +421,7 @@ def test_euler_chain_through_four_steps(limits):
                 axis=(0, 0, 1), mass=.6, com=(.3, 0, 0), inertia=(.05,) * 3, armature=.013, limits=limits),
         gravity=(0, -3, 0),
     )
-    with serial(model, 13, dt=.025, iterations=8, preset="newton", contact_response="immediate") as sim:
+    with serial(model, 13, dt=.025, iterations=8, contact_response="immediate") as sim:
         q, v = state(sim)
         q[:] = [.41, -.67]
         v[:] = [2.31, -1.59]
@@ -464,7 +457,7 @@ def test_euler_floating_tree_pullback(speed):
                   gravity=(.3,-2.,-7.))
     n = 7
     direction = np.array([.2,-.3,.1,.4,-.5,.2,.6])
-    with serial(model, 6*n+1, dt=.013, iterations=8, preset="newton") as sim:
+    with serial(model, 6*n+1, dt=.013, iterations=8) as sim:
         q, v = state(sim)
         q[:] = [.1,.12,-.2, .12,-.52,.24,.81, .62]
         q[:, 3:7] /= np.linalg.norm(q[0,3:7])
@@ -546,7 +539,7 @@ def narrow_support(width=1.):
 
 def test_loaded_narrow_support_adjoint_scales_with_loss():
     model = narrow_support()
-    with serial(model, 1, dt=.02, iterations=8, preset="newton", nesterov=True, contact_warmstart=True,
+    with serial(model, 1, dt=.02, iterations=8, nesterov=True, contact_warmstart=True,
                 max_rows_per_world=64, speculative_contact_gap_max=.004) as sim:
         q = np.array([[0, 0, .1002, 0, 0, 0, 1, -.1006]], dtype="f")
         v = np.array([[-.030292306, .013025875, -.04, .127116129,
@@ -647,7 +640,7 @@ def test_stationary_floating_hinge_preserves_roll_rate_gradient(width):
     model = scene(sm.Link(name="base", joint="free", mass=1.3, inertia=(.18, .29, .36)),
                   sm.Link(parent=0, joint="revolute", axis=(0, 1, 0), mass=.8,
                           com=(.17, .02, 0), inertia=(.07, .12, .16)))
-    with serial(model, 3, dt=.02, preset="newton") as sim:
+    with serial(model, 3, dt=.02) as sim:
         q, v = state(sim)
         v[1, 3], v[2, 3] = width, -width
         sim.set_state(q, v)
@@ -669,7 +662,7 @@ def test_independent_euler_articulations_share_a_world():
                 com=(.15, .02, .04), mass=.7, inertia=(.07, .08, .09))]
     model = scene(rotor)
     model.add_articulation(chain)
-    with serial(model, 5, dt=.02, preset="newton") as sim:
+    with serial(model, 5, dt=.02) as sim:
         q, v = state(sim)
         q[:, -2:] = [.32, -.17]
         v[:, 3:] = [3.1, -.9, 2.7, 1.2, -2.3]
@@ -696,7 +689,7 @@ def test_independent_euler_articulations_share_a_world():
         metal = mlx_vjp(tape, pose_seed, speed_seed)
         for isolated, coords, dofs in [(scene(rotor), slice(0, 7), slice(0, 6)),
                                         (scene(*chain), slice(7, 9), slice(6, 8))]:
-            with serial(isolated, 5, dt=.02, preset="newton") as single:
+            with serial(isolated, 5, dt=.02) as single:
                 single.set_state(q[:, coords], v[:, dofs])
                 only = record(single, joint_torque=u[:, dofs])
                 reference = only.backward(pose_seed[:, dofs], speed_seed[:, dofs])
@@ -728,7 +721,7 @@ def test_executed_linked_joint_stop(steps, effort_limit):
                   sm.Link(parent=0, joint="revolute", parent_anchor=sm.Pose((.5, 0, 0)),
                           mass=.6, inertia=(.05,) * 3, com=(.3, 0, 0), armature=.013,
                           limits=(-.6, np.inf)))
-    with serial(model, 21, preset="newton", dt=.01, iterations=8, nesterov=True) as sim:
+    with serial(model, 21, dt=.01, iterations=8, nesterov=True) as sim:
         q, v = state(sim)
         q[:] = [.41, -.67]
         v[:] = [2.31, -1.59]
@@ -766,7 +759,7 @@ def test_linked_constraint_pose_and_rate_against_hard_steps(constraint, warm):
         model.add_constraint(sm.Mimic(1, 0, .05, -.7))
     else:
         model.add_constraint(sm.Closure(constraint, -1, 1, sm.Pose((.36, .03, .08)), sm.Pose((.08, .03, .02))))
-    with serial(model, 9, preset="newton", dt=.005, iterations=8, nesterov=True,
+    with serial(model, 9, dt=.005, iterations=8, nesterov=True,
                 contact_warmstart=warm) as sim:
         q, v = state(sim)
         q[:] = [.04, -.06]
@@ -801,7 +794,7 @@ def test_linked_contact_tape_uses_the_recorded_solver_rows(steps):
                 shape=sm.Sphere(.12), friction=.55),
         ground=sm.Ground(friction=.55),
     )
-    with serial(model, 5, preset="newton", contacts="pipeline", dt=.005, iterations=8,
+    with serial(model, 5, contacts="pipeline", dt=.005, iterations=8,
                 nesterov=True, friction_law="fixed_normal") as sim:
         q, v = state(sim)
         q[:] = [.39, -.08]
@@ -839,7 +832,7 @@ def test_warm_contact_sequence_transfers_load_to_an_articulated_joint(
                 passive_damping=passive_damping, joint_friction=joint_friction),
         gravity=(0, 0, -9.81), ground=sm.Ground(friction=friction),
     )
-    with serial(model, 5, preset="newton", contacts="pipeline", dt=.005, iterations=12,
+    with serial(model, 5, contacts="pipeline", dt=.005, iterations=12,
                 nesterov=True, friction_law="fixed_normal", contact_warmstart=True) as sim:
         q, v = state(sim)
         q[:, 2] = .0495
@@ -942,7 +935,7 @@ def test_translating_an_entire_contact_trajectory_preserves_final_slip(steps):
                 armature=.01),
         ground=sm.Ground(friction=.8), gravity=(0, 0, -9.81),
     )
-    with serial(model, 3, preset="newton", contacts="pipeline", dt=.005, iterations=4, nesterov=True,
+    with serial(model, 3, contacts="pipeline", dt=.005, iterations=4, nesterov=True,
                 friction_anchor_beta=.3, friction_law="fixed_normal", contact_warmstart=True) as sim:
         q, v = state(sim)
         shift = .0002
@@ -974,7 +967,7 @@ def test_opt_in_solver_residuals_match_the_taped_world_and_seed(substeps):
                 inertia=(.003, .006, .007), armature=.008, friction=.35),
         gravity=(0, 0, -9.81), ground=sm.Ground(friction=.35),
     )
-    with serial(model, 2, preset="newton", contacts="pipeline", iterations=2, nesterov=True,
+    with serial(model, 2, contacts="pipeline", iterations=2, nesterov=True,
                 friction_law="fixed_normal") as sim:
         q, v = state(sim)
         q[:, 2] = [.046, 1]
