@@ -17,8 +17,8 @@ constant constexpr float PINCH_TAU = 0.75f;    // diagonal share threshold (mass
 constant constexpr float PINCH_OPPOSE = 0.5f;  // convex hull distance-to-origin threshold (>120 deg)
 constant constexpr int PINCH_FW_STEPS = 8;     // Frank-Wolfe iterations for convex-hull test
 constant constexpr float PINCH_COUPLING = 0.05f;
-constant constexpr int PINCH_INNER_MAX = 128;
-constant constexpr float PINCH_TOL = 1.0e-7f;
+constant constexpr int PINCH_INNER_MAX = 64;
+constant constexpr float PINCH_TOL = 1.0e-5f;
 constant constexpr int PINCH_SHG = 44 * 44;    // blocks up to 14 contacts keep G in threadgroup SRAM
 
 // Octahedral unit-vector decoder (pairs with steel_pinch_encode_normal in Solver.metal).
@@ -473,12 +473,14 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
         const int n = wGs[g + 1] - base;
         device float* Gg = wG + wGoff[g];
 
-        // Assemble exact n x n symmetric Delassus matrix G_ab = J_a * Y_b in parallel across 32 lanes.
+        // Assemble exact n x n symmetric Delassus matrix G_ab = J_a * Y_b (upper triangle + mirror).
         for (int a = 0; a < n; ++a) {
             const uint ga = rowBase + uint(wRowId[base + a]);
-            for (int b = int(lane); b < n; b += 32) {
+            for (int b = a + int(lane); b < n; b += 32) {
                 const uint gb = rowBase + uint(wRowId[base + b]);
-                Gg[a * n + b] = steel_pinch_row_dot(ga, gb, rowBlockMeta, rowJ, rowY);
+                const float val = steel_pinch_row_dot(ga, gb, rowBlockMeta, rowJ, rowY);
+                Gg[a * n + b] = val;
+                if (b != a) Gg[b * n + a] = val;
             }
         }
         simdgroup_barrier(mem_flags::mem_device);
@@ -596,8 +598,16 @@ kernel void steel_pinch_solve(constant Params& P [[buffer(0)]],
         const int base = wGs[g];
         const int n = wGs[g + 1] - base;
         const device float* Gdev = wG + wGoff[g];
+        const bool fast32 = (n <= 32);
         const bool useSramG = (n * n <= PINCH_SHG);
-        if (useSramG) {
+        if (fast32) {
+            // Store transposed with stride 33 so lane `a` reads sMat[b * 33 + a] with zero bank conflicts.
+            for (int e = int(lane); e < n * n; e += 32) {
+                const int r = e / n;
+                const int c = e - r * n;
+                sMat[c * 33 + r] = Gdev[e];
+            }
+        } else if (useSramG) {
             for (int e = int(lane); e < n * n; e += 32) sMat[e] = Gdev[e];
         }
 
@@ -632,75 +642,143 @@ kernel void steel_pinch_solve(constant Params& P [[buffer(0)]],
         const float step = 1.0f / pinchL;
         float theta = 1.0f;
 
-        for (int it = 0; it < PINCH_INNER_MAX; ++it) {
-            // Gradient at y: u0 + G * (y - l0) + creg * y
-            for (int a = int(lane); a < n; a += 32) {
-                float acc = sU[a] + (cregScale * wCreg[base + a]) * sY[a];
-                if (useSramG) {
-                    const int rowOff = a * n;
-                    for (int b = 0; b < n; ++b) acc += sMat[rowOff + b] * (sY[b] - sL0[b]);
+        if (fast32) {
+            // Zero-barrier register-resident fast path: each lane owns row a = lane.
+            const int a = int(lane);
+            const bool active = (a < n);
+            const float u_a = active ? sU[a] : 0.0f;
+            const float l0_a = active ? sL0[a] : 0.0f;
+            const float mu_a = active ? wMu[base + a] : 0.0f;
+            const float creg_a = active ? (cregScale * wCreg[base + a]) : 0.0f;
+            const bool isNormal = active && (mu_a >= 0.0f);
+            const int nSlot = (active && mu_a < 0.0f) ? (int(-mu_a + 0.5f) - 1) : -1;
+            const float parentMu = (nSlot >= 0) ? wMu[base + nSlot] : 0.0f;
+            const bool isT1 = (nSlot >= 0) && (a == nSlot + 1);
+            const bool isT2 = (nSlot >= 0) && (a == nSlot + 2);
+            float x_a = l0_a;
+            float y_a = l0_a;
+
+            for (int it = 0; it < PINCH_INNER_MAX; ++it) {
+                const float dy_a = active ? (y_a - l0_a) : 0.0f;
+                float grad_a = u_a + creg_a * y_a;
+                if (active) {
+                    for (int b = 0; b < n; ++b) {
+                        grad_a += sMat[b * 33 + a] * simd_shuffle(dy_a, ushort(b));
+                    }
                 } else {
-                    const int rowOff = a * n;
-                    for (int b = 0; b < n; ++b) acc += Gdev[rowOff + b] * (sY[b] - sL0[b]);
+                    for (int b = 0; b < n; ++b) {
+                        (void)simd_shuffle(dy_a, ushort(b));
+                    }
                 }
-                sGrad[a] = acc;
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
 
-            float rdot = 0.0f;
-            // Normals first (wMu >= 0), then Coulomb friction disks (wMu < 0, paired at a+1, a+2 after their normal).
-            for (int a = int(lane); a < n; a += 32) {
-                if (wMu[base + a] >= 0.0f) {
-                    const float xn = max(sY[a] - step * sGrad[a], 0.0f);
-                    rdot += sGrad[a] * (xn - sX[a]);
-                    sGrad[a] = xn;
-                }
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-
-            for (int a = int(lane); a < n; a += 32) {
-                const float mu = wMu[base + a];
-                // Primary normal with attached tangent pair at a+1, a+2 (both have wMu == -(a+1) < 0).
-                if (mu >= 0.0f && a + 2 < n && wMu[base + a + 1] < 0.0f) {
-                    float t1 = 0.0f, t2 = 0.0f;
-                    if (friction && mu > 0.0f) {
-                        const float radius = max(mu * sGrad[a], 0.0f);
-                        t1 = sY[a + 1] - step * sGrad[a + 1];
-                        t2 = sY[a + 2] - step * sGrad[a + 2];
+                const float cand_a = y_a - step * grad_a;
+                float xn_a = isNormal ? max(cand_a, 0.0f) : 0.0f;
+                const float parentXn = simd_shuffle(xn_a, ushort(max(nSlot, 0)));
+                const float partnerCand = simd_shuffle(cand_a, ushort(isT1 ? (a + 1) : max(a - 1, 0)));
+                if (isT1 || isT2) {
+                    if (friction && parentMu > 0.0f) {
+                        const float radius = max(parentMu * parentXn, 0.0f);
+                        const float t1 = isT1 ? cand_a : partnerCand;
+                        const float t2 = isT1 ? partnerCand : cand_a;
                         const float mag = sqrt(t1 * t1 + t2 * t2);
                         if (mag > radius) {
                             const float sc = (mag > 0.0f) ? (radius / mag) : 0.0f;
-                            t1 *= sc;
-                            t2 *= sc;
+                            xn_a = cand_a * sc;
+                        } else {
+                            xn_a = cand_a;
                         }
+                    } else {
+                        xn_a = 0.0f;
                     }
-                    rdot += sGrad[a + 1] * (t1 - sX[a + 1]) + sGrad[a + 2] * (t2 - sX[a + 2]);
-                    sGrad[a + 1] = t1;
-                    sGrad[a + 2] = t2;
                 }
-            }
-            rdot = simd_sum(rdot);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
 
-            float thetaNext = 0.5f * (-theta * theta + theta * sqrt(theta * theta + 4.0f));
-            float beta = theta * (1.0f - theta) / (theta * theta + thetaNext);
-            if (rdot > 0.0f) {
-                beta = 0.0f;
-                thetaNext = 1.0f;
+                const float rdot = simd_sum(active ? (grad_a * (xn_a - x_a)) : 0.0f);
+                float thetaNext = 0.5f * (-theta * theta + theta * sqrt(theta * theta + 4.0f));
+                float beta = theta * (1.0f - theta) / (theta * theta + thetaNext);
+                if (rdot > 0.0f) {
+                    beta = 0.0f;
+                    thetaNext = 1.0f;
+                }
+                const float moved = simd_max(active ? fabs(xn_a - x_a) : 0.0f);
+                if (active) {
+                    y_a = xn_a + beta * (xn_a - x_a);
+                    x_a = xn_a;
+                }
+                theta = thetaNext;
+                if (moved * pinchL < PINCH_TOL)
+                    break;
             }
-
-            float moved = 0.0f;
-            for (int a = int(lane); a < n; a += 32) {
-                const float xn = sGrad[a];
-                moved = max(moved, fabs(xn - sX[a]));
-                sY[a] = xn + beta * (xn - sX[a]);
-                sX[a] = xn;
-            }
-            moved = simd_max(moved);
-            theta = thetaNext;
+            if (active) sX[a] = x_a;
             simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (moved * pinchL < PINCH_TOL)
-                break;
+        } else {
+            for (int it = 0; it < PINCH_INNER_MAX; ++it) {
+                // Gradient at y: u0 + G * (y - l0) + creg * y
+                for (int a = int(lane); a < n; a += 32) {
+                    float acc = sU[a] + (cregScale * wCreg[base + a]) * sY[a];
+                    if (useSramG) {
+                        const int rowOff = a * n;
+                        for (int b = 0; b < n; ++b) acc += sMat[rowOff + b] * (sY[b] - sL0[b]);
+                    } else {
+                        const int rowOff = a * n;
+                        for (int b = 0; b < n; ++b) acc += Gdev[rowOff + b] * (sY[b] - sL0[b]);
+                    }
+                    sGrad[a] = acc;
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                float rdot = 0.0f;
+                for (int a = int(lane); a < n; a += 32) {
+                    if (wMu[base + a] >= 0.0f) {
+                        const float xn = max(sY[a] - step * sGrad[a], 0.0f);
+                        rdot += sGrad[a] * (xn - sX[a]);
+                        sGrad[a] = xn;
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (int a = int(lane); a < n; a += 32) {
+                    const float mu = wMu[base + a];
+                    if (mu >= 0.0f && a + 2 < n && wMu[base + a + 1] < 0.0f) {
+                        float t1 = 0.0f, t2 = 0.0f;
+                        if (friction && mu > 0.0f) {
+                            const float radius = max(mu * sGrad[a], 0.0f);
+                            t1 = sY[a + 1] - step * sGrad[a + 1];
+                            t2 = sY[a + 2] - step * sGrad[a + 2];
+                            const float mag = sqrt(t1 * t1 + t2 * t2);
+                            if (mag > radius) {
+                                const float sc = (mag > 0.0f) ? (radius / mag) : 0.0f;
+                                t1 *= sc;
+                                t2 *= sc;
+                            }
+                        }
+                        rdot += sGrad[a + 1] * (t1 - sX[a + 1]) + sGrad[a + 2] * (t2 - sX[a + 2]);
+                        sGrad[a + 1] = t1;
+                        sGrad[a + 2] = t2;
+                    }
+                }
+                rdot = simd_sum(rdot);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                float thetaNext = 0.5f * (-theta * theta + theta * sqrt(theta * theta + 4.0f));
+                float beta = theta * (1.0f - theta) / (theta * theta + thetaNext);
+                if (rdot > 0.0f) {
+                    beta = 0.0f;
+                    thetaNext = 1.0f;
+                }
+
+                float moved = 0.0f;
+                for (int a = int(lane); a < n; a += 32) {
+                    const float xn = sGrad[a];
+                    moved = max(moved, fabs(xn - sX[a]));
+                    sY[a] = xn + beta * (xn - sX[a]);
+                    sX[a] = xn;
+                }
+                moved = simd_max(moved);
+                theta = thetaNext;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                if (moved * pinchL < PINCH_TOL)
+                    break;
+            }
         }
 
         // Non-finite safeguard: restore starting impulses if anything went non-finite.

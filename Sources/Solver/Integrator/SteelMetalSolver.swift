@@ -3300,25 +3300,9 @@ public final class SteelMetalSolver {
                 }
             }
 
-            let totalIters = pp.velocityPass != 0 ? pp.velocityIterations : pp.iterations
-            if let pinch = pinchBlocks, totalIters > 0 {
-                // Interleave exact pinch block solves at mid-sweep and end-of-sweep boundaries
-                // (preserving exact total PGS iterations and single warm-start realization).
-                let firstHalf = max(UInt32(1), totalIters / 2)
-                let secondHalf = totalIters - firstHalf
-                var p1 = pp
-                if pp.velocityPass != 0 { p1.velocityIterations = firstHalf } else { p1.iterations = firstHalf }
-                encodeSingleGS(&p1)
-                pinch.encodeSolve(self, enc, params: &p1, rhs: rhs)
-                if secondHalf > 0 {
-                    var p2 = pp
-                    if pp.velocityPass != 0 { p2.velocityIterations = secondHalf } else { p2.iterations = secondHalf }
-                    if pp.velocityPass == 0 && p2.positionPhase == 0 { p2.positionPhase = 1 }
-                    encodeSingleGS(&p2)
-                    pinch.encodeSolve(self, enc, params: &p2, rhs: rhs)
-                }
-            } else {
-                encodeSingleGS(&pp)
+            encodeSingleGS(&pp)
+            if let pinch = pinchBlocks, pp.velocityPass == 0, pp.positionPhase != 2, pp.iterations > 0 {
+                pinch.encodeSolve(self, enc, params: &pp, rhs: rhs)
             }
         }
         func dispatchSolve(_ gsSolve: MTLComputePipelineState) {
