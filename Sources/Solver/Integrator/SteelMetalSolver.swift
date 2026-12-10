@@ -239,6 +239,7 @@ public final class SteelMetalSolver {
     static let packedRowIndices = [2, 17, 27, 28, 29, 30]
     let copyDofs: MTLComputePipelineState
     var linkedFlow: SteelLinkedFlow?
+    var pinchBlocks: SteelPinchBlocks?
     let integrate: MTLComputePipelineState
     let warmSeed: MTLComputePipelineState
     let warmApplyGeneralized: MTLComputePipelineState
@@ -349,6 +350,7 @@ public final class SteelMetalSolver {
         var usesPassiveMaterial: UInt32 = 0
         var prescalesJointVelocities: UInt32 = 0
         var clampsDrivenVelocities: UInt32 = 0
+        var pinchBlocks: UInt32 = 0
     }
 
     struct XFormGPU {
@@ -1380,6 +1382,26 @@ public final class SteelMetalSolver {
             propagation = try SteelMetalPropagation(
                 library: library, device: dev, model: model, maxRows: maxRows,
                 rowStride: rowStride, blockDofs: rowBlockDofs, factorFloats: factorFloats)
+        } else {
+            // Automatically enable GPU-resident pinch blocks whenever any world holds >= 2 moving articulations
+            // (including free bodies) and world DOFs fit threadgroup SRAM (<= 1024 DOFs/world).
+            var artsPerWorld = [Int](repeating: 0, count: max(model.worldCount, 1))
+            for a in 0..<model.articulationCount {
+                let w = Int(model.articulationWorld[a])
+                if w >= 0 && w < artsPerWorld.count { artsPerWorld[w] += 1 }
+            }
+            let maxArtsInWorld = artsPerWorld.max() ?? 0
+            let worldDofs = model.dofCount / max(model.worldCount, 1)
+            if maxArtsInWorld >= 2 && worldDofs > 0 && worldDofs <= 1024 {
+                // First half stores int2(bodyA, bodyB), second half stores octahedral-encoded normal on normal rows.
+                let bytes = 2 * model.worldCount * capacity.maxRowsPerWorld * 8
+                BufferLedger.record("solver pinch row bodies", bytes: max(bytes, 16))
+                guard let rowBodies = dev.makeBuffer(length: max(bytes, 16), options: .storageModePrivate) else {
+                    throw SteelMetalRunError.scratchAllocationFailed(name: "pinch row bodies", bytes: bytes)
+                }
+                bRowBodies = rowBodies
+                pinchBlocks = try SteelPinchBlocks(device: dev, library: library, worldCount: model.worldCount)
+            }
         }
     }
 
@@ -1612,6 +1634,7 @@ public final class SteelMetalSolver {
         p.groundContactGap = model.groundContactGap ?? -1
         p.groundFriction = model.groundFriction
         p.groundRestitution = model.groundRestitution
+        p.pinchBlocks = pinchBlocks != nil ? 1 : 0
         return p
     }
 
@@ -3222,57 +3245,80 @@ public final class SteelMetalSolver {
                 propagation.encodeSolve(self, enc, params: &pp, rhs: rhs)
                 return
             }
-            enc.setBytes(&pp, length: MemoryLayout<Params>.stride, index: 0)
-            // The pass's units, with the pass's own parameters.
-            enc.setComputePipelineState(solvePlan)
-            for (index, buffer) in [bRowCount, bRowType, bRowParent, bRowDiag, bRowBlockMeta, bTreeRows,
-                                    bSolveUnits, bSolveUnitCount].enumerated() {
-                enc.setBuffer(buffer, offset: 0, index: index + 1)
-            }
-            dispatch(enc, solvePlan, threads: model.worldCount)
-            if let packRows {
-                enc.setComputePipelineState(packRows)
-                for (index, buffer) in ([bRowCount, bRowBlockMeta, bRowY, bRowDiag, rhs, bRowMu, bRowRest, bRowSolveAux,
-                                         bRowType, bRowParent, bRowLambda] + packedRows).enumerated() {
+            func encodeSingleGS(_ subP: inout Params) {
+                enc.setBytes(&subP, length: MemoryLayout<Params>.stride, index: 0)
+                // The pass's units, with the pass's own parameters.
+                enc.setComputePipelineState(solvePlan)
+                for (index, buffer) in [bRowCount, bRowType, bRowParent, bRowDiag, bRowBlockMeta, bTreeRows,
+                                        bSolveUnits, bSolveUnitCount].enumerated() {
                     enc.setBuffer(buffer, offset: 0, index: index + 1)
                 }
-                var regions: UInt32 = 2
-                enc.setBytes(&regions, length: 4, index: 18)
-                dispatch(enc, packRows, threads: model.worldCount * maxRows)
-                for (index, buffer) in packedRows.enumerated() { enc.setBuffer(buffer, offset: 0, index: Self.packedRowIndices[index]) }
+                dispatch(enc, solvePlan, threads: model.worldCount)
+                if let packRows {
+                    enc.setComputePipelineState(packRows)
+                    for (index, buffer) in ([bRowCount, bRowBlockMeta, bRowY, bRowDiag, rhs, bRowMu, bRowRest, bRowSolveAux,
+                                             bRowType, bRowParent, bRowLambda] + packedRows).enumerated() {
+                        enc.setBuffer(buffer, offset: 0, index: index + 1)
+                    }
+                    var regions: UInt32 = 2
+                    enc.setBytes(&regions, length: 4, index: 18)
+                    dispatch(enc, packRows, threads: model.worldCount * maxRows)
+                    for (index, buffer) in packedRows.enumerated() { enc.setBuffer(buffer, offset: 0, index: Self.packedRowIndices[index]) }
+                }
+                enc.setBuffer(bRowBlockMeta, offset: 0, index: 1)
+                enc.setBuffer(bRowCount, offset: 0, index: 3)
+                enc.setBuffer(bRowJ, offset: 0, index: 4)
+                enc.setBuffer(bRowY, offset: 0, index: 5)
+                enc.setBuffer(bRowDiag, offset: 0, index: 6)
+                enc.setBuffer(rhs, offset: 0, index: 7)
+                enc.setBuffer(bRowType, offset: 0, index: 8)
+                enc.setBuffer(bRowParent, offset: 0, index: 9)
+                enc.setBuffer(bRowMu, offset: 0, index: 10)
+                enc.setBuffer(bRowLambda, offset: 0, index: 11)
+                enc.setBuffer(bVOut, offset: 0, index: 12)
+                enc.setBuffer(bPatchSupport, offset: 0, index: 13)
+                enc.setBuffer(bRowSolveAux, offset: 0, index: 14)
+                enc.setBuffer(bRowRest, offset: 0, index: 15)
+                enc.setBuffer(bPatchFrictionAnchor, offset: 0, index: 16)
+                enc.setBuffer(bClosureFactors, offset: 0, index: 18)
+                enc.setBuffer(bTreeRows, offset: 0, index: 19)
+                enc.setBuffer(M("dofArticulation"), offset: 0, index: 20)
+                enc.setBuffer(M("artDofStart"), offset: 0, index: 21)
+                enc.setBuffer(M("artDofCount"), offset: 0, index: 22)
+                enc.setBuffer(M("artLStart"), offset: 0, index: 23)
+                enc.setBuffer(bL, offset: 0, index: 24)
+                enc.setBuffer(bSolveUnits, offset: 0, index: 25)
+                enc.setBuffer(bSolveUnitCount, offset: 0, index: 26)
+                if let bMomentumHistory { enc.setBuffer(bMomentumHistory, offset: 0, index: packRows == nil ? 17 : 4) }
+                dispatchSolve(gsSolve)
+                if let unpackImpulses {
+                    enc.setComputePipelineState(unpackImpulses)
+                    enc.setBuffer(bRowCount, offset: 0, index: 1)
+                    enc.setBuffer(packedRows[5], offset: 0, index: 2)
+                    enc.setBuffer(bRowLambda, offset: 0, index: 3)
+                    dispatch(enc, unpackImpulses, threads: model.worldCount * maxRows)
+                }
             }
-            enc.setBuffer(bRowBlockMeta, offset: 0, index: 1)
-            enc.setBuffer(bRowCount, offset: 0, index: 3)
-            enc.setBuffer(bRowJ, offset: 0, index: 4)
-            enc.setBuffer(bRowY, offset: 0, index: 5)
-            enc.setBuffer(bRowDiag, offset: 0, index: 6)
-            enc.setBuffer(rhs, offset: 0, index: 7)
-            enc.setBuffer(bRowType, offset: 0, index: 8)
-            enc.setBuffer(bRowParent, offset: 0, index: 9)
-            enc.setBuffer(bRowMu, offset: 0, index: 10)
-            enc.setBuffer(bRowLambda, offset: 0, index: 11)
-            enc.setBuffer(bVOut, offset: 0, index: 12)
-            enc.setBuffer(bPatchSupport, offset: 0, index: 13)
-            enc.setBuffer(bRowSolveAux, offset: 0, index: 14)
-            enc.setBuffer(bRowRest, offset: 0, index: 15)
-            enc.setBuffer(bPatchFrictionAnchor, offset: 0, index: 16)
-            enc.setBuffer(bClosureFactors, offset: 0, index: 18)
-            enc.setBuffer(bTreeRows, offset: 0, index: 19)
-            enc.setBuffer(M("dofArticulation"), offset: 0, index: 20)
-            enc.setBuffer(M("artDofStart"), offset: 0, index: 21)
-            enc.setBuffer(M("artDofCount"), offset: 0, index: 22)
-            enc.setBuffer(M("artLStart"), offset: 0, index: 23)
-            enc.setBuffer(bL, offset: 0, index: 24)
-            enc.setBuffer(bSolveUnits, offset: 0, index: 25)
-            enc.setBuffer(bSolveUnitCount, offset: 0, index: 26)
-            if let bMomentumHistory { enc.setBuffer(bMomentumHistory, offset: 0, index: packRows == nil ? 17 : 4) }
-            dispatchSolve(gsSolve)
-            if let unpackImpulses {
-                enc.setComputePipelineState(unpackImpulses)
-                enc.setBuffer(bRowCount, offset: 0, index: 1)
-                enc.setBuffer(packedRows[5], offset: 0, index: 2)
-                enc.setBuffer(bRowLambda, offset: 0, index: 3)
-                dispatch(enc, unpackImpulses, threads: model.worldCount * maxRows)
+
+            let totalIters = pp.velocityPass != 0 ? pp.velocityIterations : pp.iterations
+            if let pinch = pinchBlocks, totalIters > 0 {
+                // Interleave exact pinch block solves at mid-sweep and end-of-sweep boundaries
+                // (preserving exact total PGS iterations and single warm-start realization).
+                let firstHalf = max(UInt32(1), totalIters / 2)
+                let secondHalf = totalIters - firstHalf
+                var p1 = pp
+                if pp.velocityPass != 0 { p1.velocityIterations = firstHalf } else { p1.iterations = firstHalf }
+                encodeSingleGS(&p1)
+                pinch.encodeSolve(self, enc, params: &p1, rhs: rhs)
+                if secondHalf > 0 {
+                    var p2 = pp
+                    if pp.velocityPass != 0 { p2.velocityIterations = secondHalf } else { p2.iterations = secondHalf }
+                    if pp.velocityPass == 0 && p2.positionPhase == 0 { p2.positionPhase = 1 }
+                    encodeSingleGS(&p2)
+                    pinch.encodeSolve(self, enc, params: &p2, rhs: rhs)
+                }
+            } else {
+                encodeSingleGS(&pp)
             }
         }
         func dispatchSolve(_ gsSolve: MTLComputePipelineState) {
@@ -3387,6 +3433,9 @@ public final class SteelMetalSolver {
             && p.iterations > 0
         {
             encodeContactTrees(&p, rhs: bRowRhs)
+        }
+        if let pinchBlocks {
+            pinchBlocks.encodeDetectAndBuild(self, enc, params: &p)
         }
         try splitStage("Steel position solve")
         encodeGS(&p, rhs: bRowRhs)

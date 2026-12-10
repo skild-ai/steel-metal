@@ -1,0 +1,337 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
+import Metal
+import simd
+import XCTest
+import Scene
+@testable import Solver
+
+/// Tests GPU-resident pinch block detection and exact Delassus block solves (newton#58)
+/// on high-mass-ratio grasps of both free rigid bodies and multi-link articulated chains.
+final class SteelPinchBlockTests: XCTestCase {
+
+    /// Builds a heavy 2-jaw parallel gripper articulation:
+    /// - Body 0: vertical lifting carriage (prismatic along +Z, mass 5.0 kg)
+    /// - Body 1: left jaw (prismatic along +X, mass 2.0 kg)
+    /// - Body 2: right jaw (prismatic along -X, mass 2.0 kg)
+    private func heavyGripper(zStart: Float, jawHalf: F3 = F3(0.015, 0.04, 0.035)) -> SteelArticulation {
+        let carriage = SteelBody(
+            mass: 5.0,
+            inertia: F3(0.05, 0.05, 0.05),
+            shape: .none)
+        let jawL = SteelBody(
+            mass: 2.0,
+            inertia: F3(0.01, 0.01, 0.01),
+            shape: .box(jawHalf),
+            friction: 1.0)
+        let jawR = SteelBody(
+            mass: 2.0,
+            inertia: F3(0.01, 0.01, 0.01),
+            shape: .box(jawHalf),
+            friction: 1.0)
+
+        let liftJoint = SteelJoint(
+            type: .prismatic, parent: -1, child: 0,
+            parentAnchor: Transform(position: F3(0, 0, zStart), rotation: Quat(ix: 0, iy: 0, iz: 0, r: 1)),
+            axis: F3(0, 0, 1),
+            targetKe: 12000, targetKd: 350)
+        let leftJoint = SteelJoint(
+            type: .prismatic, parent: 0, child: 1,
+            parentAnchor: Transform(position: F3(0, 0, 0), rotation: Quat(ix: 0, iy: 0, iz: 0, r: 1)),
+            axis: F3(1, 0, 0),
+            targetKe: 4000, targetKd: 120)
+        let rightJoint = SteelJoint(
+            type: .prismatic, parent: 0, child: 2,
+            parentAnchor: Transform(position: F3(0, 0, 0), rotation: Quat(ix: 0, iy: 0, iz: 0, r: 1)),
+            axis: F3(-1, 0, 0),
+            targetKe: 4000, targetKd: 120)
+
+        return SteelArticulation(bodies: [carriage, jawL, jawR], joints: [liftJoint, leftJoint, rightJoint])
+    }
+
+    /// Builds a 5-link light articulated chain along Y (free root on link 0 + 4 revolute X joints),
+    /// centered at (0, 0, zStart) so link 2 (the middle link) sits right at X=0, Y=0 between the jaws.
+    private func lightArticulatedChain(zStart: Float, linkMass: Float = 0.04) -> SteelArticulation {
+        let half = F3(0.02, 0.03, 0.02) // 4 cm wide (X), 6 cm long (Y), 4 cm tall (Z)
+        let pitch: Float = 0.068        // slight gap between adjacent links
+        let inertia = F3(
+            linkMass * (half.y * half.y + half.z * half.z) / 3.0,
+            linkMass * (half.x * half.x + half.z * half.z) / 3.0,
+            linkMass * (half.x * half.x + half.y * half.y) / 3.0)
+
+        var bodies: [SteelBody] = []
+        var joints: [SteelJoint] = []
+        let nLinks = 5
+        for i in 0..<nLinks {
+            bodies.append(SteelBody(mass: linkMass, inertia: inertia, shape: .box(half), friction: 1.0))
+            if i == 0 {
+                joints.append(SteelJoint(
+                    type: .free, parent: -1, child: 0,
+                    parentAnchor: Transform(position: F3(0, -2.0 * pitch, zStart),
+                                            rotation: Quat(ix: 0, iy: 0, iz: 0, r: 1))))
+            } else {
+                joints.append(SteelJoint(
+                    type: .revolute, parent: Int32(i - 1), child: Int32(i),
+                    parentAnchor: Transform(position: F3(0, 0.5 * pitch, 0),
+                                            rotation: Quat(ix: 0, iy: 0, iz: 0, r: 1)),
+                    childAnchor: Transform(position: F3(0, -0.5 * pitch, 0),
+                                           rotation: Quat(ix: 0, iy: 0, iz: 0, r: 1)),
+                    axis: F3(1, 0, 0),
+                    targetKd: 0.002))
+            }
+        }
+        return SteelArticulation(bodies: bodies, joints: joints)
+    }
+
+    func testUnpinchedFreeBodyOnGroundTriggersZeroBlocks() throws {
+        let boxA = SteelSystemTests.freeBox(half: F3(0.03, 0.03, 0.03), mass: 0.1, at: F3(-0.2, 0, 0.032))
+        let boxB = SteelSystemTests.freeBox(half: F3(0.03, 0.03, 0.03), mass: 0.1, at: F3(0.2, 0, 0.032))
+        var model = SteelModel(articulations: [boxA, boxB], worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        var opts = SteelOptions()
+        opts.iterations = 8
+        let solver = try SteelMetalSolver(model: model, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 128))
+        XCTAssertNotNil(solver.pinchBlocks, "Two-articulation world should initialize SteelPinchBlocks automatically")
+        let state = SteelState(model: model)
+        solver.upload(state)
+        try solver.run(steps: 20, dt: 1.0 / 240.0)
+        XCTAssertEqual(solver.pinchBlocks?.detectedBlockCount(world: 0), 0,
+                       "Static-ground-only contacts must not trigger a pinch block")
+    }
+
+    func testHeavyJawsPinchAndLiftLightFreeBody() throws {
+        // 40:1 jaw-to-object mass ratio (2.0 kg jaws vs 0.05 kg free box) at tight 8-iteration budget.
+        let boxHalf = F3(0.02, 0.03, 0.025)
+        let freeObj = SteelSystemTests.freeBox(half: boxHalf, mass: 0.05, at: F3(0, 0, boxHalf.z + 0.001))
+        let gripper = heavyGripper(zStart: boxHalf.z + 0.002)
+        var model = SteelModel(articulations: [gripper, freeObj], worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        model.groundFriction = 0.8
+
+        var opts = SteelOptions()
+        opts.iterations = 8
+        opts.velocityIterations = 2
+        let solver = try SteelMetalSolver(model: model, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 256))
+        XCTAssertNotNil(solver.pinchBlocks)
+
+        var state = SteelState(model: model)
+        // Start jaws open at +/- 0.06 m (gripper joints are DOFs 0=lift, 1=leftX, 2=rightX).
+        state.q[0] = 0.0
+        state.q[1] = -0.06
+        state.q[2] = -0.06
+        state.targetPos[0] = 0.0
+        state.targetPos[1] = -0.06
+        state.targetPos[2] = -0.06
+        solver.upload(state)
+
+        let dt: Float = 1.0 / 240.0
+        var maxDetectedBlocks = 0
+        var maxDetectedContacts = 0
+
+        // Phase 1 (0.25 s): Close jaws onto the 0.04 m wide box (jawHalf.x = 0.015, boxHalf.x = 0.02 -> contact at -0.035).
+        for step in 0..<60 {
+            let s = Float(step + 1) / 60.0
+            let jawTarget: Float = -0.06 + s * (0.06 - 0.033) // squeeze ~2 mm past contact
+            state.targetPos[0] = 0.0
+            state.targetPos[1] = jawTarget
+            state.targetPos[2] = jawTarget
+            solver.uploadControls(state)
+            try solver.run(steps: 1, dt: dt)
+            maxDetectedBlocks = max(maxDetectedBlocks, solver.pinchBlocks?.detectedBlockCount(world: 0) ?? 0)
+            maxDetectedContacts = max(maxDetectedContacts, solver.pinchBlocks?.detectedContactCount(world: 0) ?? 0)
+        }
+
+        // Phase 2 (0.45 s): Lift carriage 0.25 m vertically while holding squeeze.
+        for step in 0..<108 {
+            let s = min(1.0, Float(step + 1) / 80.0)
+            state.targetPos[0] = 0.25 * s
+            state.targetPos[1] = -0.033
+            state.targetPos[2] = -0.033
+            solver.uploadControls(state)
+            try solver.run(steps: 1, dt: dt)
+            maxDetectedBlocks = max(maxDetectedBlocks, solver.pinchBlocks?.detectedBlockCount(world: 0) ?? 0)
+            maxDetectedContacts = max(maxDetectedContacts, solver.pinchBlocks?.detectedContactCount(world: 0) ?? 0)
+        }
+
+        solver.download(into: &state)
+        // Free body root q starts at index 3 (after 3 prismatic gripper DOFs): [px, py, pz, qx, qy, qz, qw].
+        let finalBoxZ = state.q[3 + 2]
+        XCTAssertTrue(state.q.allSatisfy(\.isFinite), "All coordinates must remain finite")
+        XCTAssertGreaterThan(maxDetectedBlocks, 0, "Opposing jaws on light free body must trigger a pinch block")
+        XCTAssertGreaterThanOrEqual(maxDetectedContacts, 2, "Pinch block must contain opposing jaw contacts")
+        XCTAssertGreaterThan(finalBoxZ, 0.20, "Pinched light free body should lift cleanly with the heavy jaws (got z=\(finalBoxZ))")
+    }
+
+    func testHeavyJawsPinchAndLiftArticulatedChain() throws {
+        // 50:1 jaw-to-link mass ratio (2.0 kg jaws vs 5-link articulated chain of 0.04 kg links) at 8 iterations.
+        let chain = lightArticulatedChain(zStart: 0.022, linkMass: 0.04)
+        let gripper = heavyGripper(zStart: 0.024)
+        var model = SteelModel(articulations: [gripper, chain], worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        model.groundFriction = 0.8
+
+        var opts = SteelOptions()
+        opts.iterations = 8
+        opts.velocityIterations = 2
+        let solver = try SteelMetalSolver(model: model, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 384))
+        XCTAssertNotNil(solver.pinchBlocks)
+
+        var state = SteelState(model: model)
+        state.q[0] = 0.0
+        state.q[1] = -0.06
+        state.q[2] = -0.06
+        state.targetPos[0] = 0.0
+        state.targetPos[1] = -0.06
+        state.targetPos[2] = -0.06
+        solver.upload(state)
+
+        let dt: Float = 1.0 / 240.0
+        var maxDetectedBlocks = 0
+        var maxDetectedContacts = 0
+
+        // Phase 1 (0.25 s): Close jaws onto middle link (link 2, width 0.04 m -> contact at -0.035).
+        for step in 0..<60 {
+            let s = Float(step + 1) / 60.0
+            let jawTarget: Float = -0.06 + s * (0.06 - 0.033)
+            state.targetPos[0] = 0.0
+            state.targetPos[1] = jawTarget
+            state.targetPos[2] = jawTarget
+            solver.uploadControls(state)
+            try solver.run(steps: 1, dt: dt)
+            maxDetectedBlocks = max(maxDetectedBlocks, solver.pinchBlocks?.detectedBlockCount(world: 0) ?? 0)
+            maxDetectedContacts = max(maxDetectedContacts, solver.pinchBlocks?.detectedContactCount(world: 0) ?? 0)
+        }
+
+        // Phase 2 (0.45 s): Lift carriage 0.25 m vertically, suspending the 5-link chain from its middle link.
+        for step in 0..<108 {
+            let s = min(1.0, Float(step + 1) / 80.0)
+            state.targetPos[0] = 0.25 * s
+            state.targetPos[1] = -0.033
+            state.targetPos[2] = -0.033
+            solver.uploadControls(state)
+            try solver.run(steps: 1, dt: dt)
+            maxDetectedBlocks = max(maxDetectedBlocks, solver.pinchBlocks?.detectedBlockCount(world: 0) ?? 0)
+            maxDetectedContacts = max(maxDetectedContacts, solver.pinchBlocks?.detectedContactCount(world: 0) ?? 0)
+        }
+
+        solver.download(into: &state)
+        let rootLinkZ = state.q[3 + 2] // link 0 hangs ~2 links (~0.136 m) below link 2 when lifted to z ~ 0.27 m
+        XCTAssertTrue(state.q.allSatisfy(\.isFinite), "All chain coordinates must remain finite")
+        XCTAssertGreaterThan(maxDetectedBlocks, 0, "Opposing jaws on articulated chain link must trigger a pinch block")
+        XCTAssertGreaterThanOrEqual(maxDetectedContacts, 2, "Pinch block must contain opposing jaw contacts")
+        XCTAssertGreaterThan(rootLinkZ, 0.08, "Lifted 5-link articulated chain should be suspended cleanly off the ground (root z=\(rootLinkZ))")
+    }
+
+    func testPinchedFreeBodyOnGroundDoesNotSink() throws {
+        // Heavy jaws pinch a light free box resting on the ground while pressing slightly downward.
+        // Static-contact attachment (newton#58) keeps the ground contact inside the pinch block
+        // so the box does not tunnel through the ground plane.
+        let boxHalf = F3(0.02, 0.03, 0.025)
+        let freeObj = SteelSystemTests.freeBox(half: boxHalf, mass: 0.05, at: F3(0, 0, boxHalf.z + 0.001))
+        let gripper = heavyGripper(zStart: boxHalf.z + 0.015, jawHalf: F3(0.015, 0.04, 0.02))
+        var model = SteelModel(articulations: [gripper, freeObj], worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        model.groundFriction = 0.8
+
+        var opts = SteelOptions()
+        opts.iterations = 8
+        opts.velocityIterations = 2
+        let solver = try SteelMetalSolver(model: model, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 256))
+        XCTAssertNotNil(solver.pinchBlocks)
+
+        var state = SteelState(model: model)
+        state.q[0] = 0.0
+        state.q[1] = -0.06
+        state.q[2] = -0.06
+        state.targetPos[0] = 0.0
+        state.targetPos[1] = -0.06
+        state.targetPos[2] = -0.06
+        solver.upload(state)
+
+        let dt: Float = 1.0 / 240.0
+        var maxDetectedBlocks = 0
+        for step in 0..<80 {
+            let s = min(1.0, Float(step + 1) / 40.0)
+            state.targetPos[0] = -0.002 * s
+            state.targetPos[1] = -0.06 + s * (0.06 - 0.033)
+            state.targetPos[2] = -0.06 + s * (0.06 - 0.033)
+            solver.uploadControls(state)
+            try solver.run(steps: 1, dt: dt)
+            maxDetectedBlocks = max(maxDetectedBlocks, solver.pinchBlocks?.detectedBlockCount(world: 0) ?? 0)
+        }
+
+        solver.download(into: &state)
+        let finalBoxZ = state.q[3 + 2]
+        XCTAssertTrue(state.q.allSatisfy(\.isFinite))
+        XCTAssertGreaterThan(maxDetectedBlocks, 0, "Pinched box on ground must trigger a pinch block")
+        XCTAssertGreaterThan(finalBoxZ, boxHalf.z - 0.004,
+                             "Pinched free body must not sink into the ground plane (z=\(finalBoxZ), expected >= \(boxHalf.z - 0.004))")
+    }
+
+    func testMultiWorldMixedPinchedAndUnpinched() throws {
+        // 4 parallel worlds: worlds 0 and 2 pinch and lift a light box; worlds 1 and 3 keep jaws open.
+        let boxHalf = F3(0.02, 0.03, 0.025)
+        let freeObj = SteelSystemTests.freeBox(half: boxHalf, mass: 0.05, at: F3(0, 0, boxHalf.z + 0.001))
+        let gripper = heavyGripper(zStart: boxHalf.z + 0.002)
+        var model = SteelModel(articulations: [gripper, freeObj], worlds: 4, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        model.groundFriction = 0.8
+
+        var opts = SteelOptions()
+        opts.iterations = 8
+        opts.velocityIterations = 2
+        let solver = try SteelMetalSolver(model: model, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 256))
+        XCTAssertNotNil(solver.pinchBlocks)
+
+        var state = SteelState(model: model)
+        let qPerWorld = model.coordCount / 4
+        let dofPerWorld = model.dofCount / 4
+        for w in 0..<4 {
+            let qb = w * qPerWorld
+            let db = w * dofPerWorld
+            state.q[qb + 0] = 0.0
+            state.q[qb + 1] = -0.06
+            state.q[qb + 2] = -0.06
+            state.targetPos[db + 0] = 0.0
+            state.targetPos[db + 1] = -0.06
+            state.targetPos[db + 2] = -0.06
+        }
+        solver.upload(state)
+
+        let dt: Float = 1.0 / 240.0
+        var maxBlocks = [0, 0, 0, 0]
+        for step in 0..<140 {
+            let sClose = min(1.0, Float(step + 1) / 50.0)
+            let sLift = step >= 50 ? min(1.0, Float(step - 49) / 70.0) : 0.0
+            for w in 0..<4 {
+                let db = w * dofPerWorld
+                if w % 2 == 0 {
+                    state.targetPos[db + 0] = 0.22 * sLift
+                    state.targetPos[db + 1] = -0.06 + sClose * (0.06 - 0.033)
+                    state.targetPos[db + 2] = -0.06 + sClose * (0.06 - 0.033)
+                } else {
+                    state.targetPos[db + 0] = 0.22 * sLift
+                    state.targetPos[db + 1] = -0.06
+                    state.targetPos[db + 2] = -0.06
+                }
+            }
+            solver.uploadControls(state)
+            try solver.run(steps: 1, dt: dt)
+            for w in 0..<4 {
+                maxBlocks[w] = max(maxBlocks[w], solver.pinchBlocks?.detectedBlockCount(world: w) ?? 0)
+            }
+        }
+
+        solver.download(into: &state)
+        XCTAssertTrue(state.q.allSatisfy(\.isFinite))
+        XCTAssertGreaterThan(maxBlocks[0], 0, "World 0 (pinching) must detect a pinch block")
+        XCTAssertEqual(maxBlocks[1], 0, "World 1 (open jaws) must detect zero pinch blocks")
+        XCTAssertGreaterThan(maxBlocks[2], 0, "World 2 (pinching) must detect a pinch block")
+        XCTAssertEqual(maxBlocks[3], 0, "World 3 (open jaws) must detect zero pinch blocks")
+        XCTAssertGreaterThan(state.q[0 * qPerWorld + 3 + 2], 0.17, "World 0 box should lift")
+        XCTAssertLessThan(state.q[1 * qPerWorld + 3 + 2], 0.04, "World 1 box should stay on ground")
+        XCTAssertGreaterThan(state.q[2 * qPerWorld + 3 + 2], 0.17, "World 2 box should lift")
+        XCTAssertLessThan(state.q[3 * qPerWorld + 3 + 2], 0.04, "World 3 box should stay on ground")
+    }
+}
