@@ -334,4 +334,109 @@ final class SteelPinchBlockTests: XCTestCase {
         XCTAssertGreaterThan(state.q[2 * qPerWorld + 3 + 2], 0.17, "World 2 box should lift")
         XCTAssertLessThan(state.q[3 * qPerWorld + 3 + 2], 0.04, "World 3 box should stay on ground")
     }
+
+    func testPropagationPinchAndLiftLightFreeBodyAndChain() throws {
+        // Verify pinch blocks work identically under articulatedContactResponse == .propagation
+        // for both a light free body (40:1) and a 5-link articulated chain (50:1).
+        for isChain in [false, true] {
+            let boxHalf = F3(0.02, 0.03, 0.025)
+            let payload = isChain
+                ? lightArticulatedChain(zStart: 0.022, linkMass: 0.04)
+                : SteelSystemTests.freeBox(half: boxHalf, mass: 0.05, at: F3(0, 0, boxHalf.z + 0.001))
+            let gripper = heavyGripper(zStart: isChain ? 0.024 : boxHalf.z + 0.002, jawHalf: F3(0.015, 0.04, 0.020))
+            var model = SteelModel(articulations: [gripper, payload], worlds: 1, gravity: F3(0, 0, -9.81))
+            model.groundEnabled = true
+            model.groundFriction = 0.8
+
+            var opts = SteelOptions()
+            opts.iterations = 8
+            opts.velocityIterations = 2
+            let solver = try SteelMetalSolver(
+                model: model, options: opts,
+                capacity: SteelCapacity(maxRowsPerWorld: isChain ? 384 : 256),
+                articulatedContactResponse: .propagation)
+            XCTAssertNotNil(solver.pinchBlocks, "Propagation response must also enable pinch blocks automatically")
+
+            var state = SteelState(model: model)
+            state.q[1] = -0.06; state.q[2] = -0.06
+            state.targetPos[1] = -0.06; state.targetPos[2] = -0.06
+            solver.upload(state)
+
+            var maxBlocks = 0
+            for step in 0..<168 {
+                if step < 60 {
+                    let s = Float(step + 1) / 60.0
+                    state.targetPos[0] = 0.0
+                    state.targetPos[1] = -0.06 + s * (0.06 - 0.033)
+                    state.targetPos[2] = state.targetPos[1]
+                } else {
+                    let s = min(1.0, Float(step - 59) / 80.0)
+                    state.targetPos[0] = 0.25 * s
+                    state.targetPos[1] = -0.033
+                    state.targetPos[2] = -0.033
+                }
+                solver.uploadControls(state)
+                try solver.run(steps: 1, dt: 1.0 / 240.0)
+                maxBlocks = max(maxBlocks, solver.pinchBlocks?.detectedBlockCount(world: 0) ?? 0)
+            }
+
+            solver.download(into: &state)
+            let z = state.q[3 + 2]
+            XCTAssertTrue(state.q.allSatisfy(\.isFinite))
+            XCTAssertGreaterThan(maxBlocks, 0, "Propagation pinch must trigger a pinch block (isChain=\(isChain))")
+            XCTAssertGreaterThan(z, isChain ? 0.08 : 0.20, "Propagation pinched payload should lift cleanly (isChain=\(isChain), z=\(z))")
+        }
+    }
+
+    func testColoredSolverPinchAndLiftLightFreeBodyAndChain() throws {
+        // Verify the shared PinchBlockCore works inside ColoredSolver for both a 40:1 light free body
+        // and a 50:1 5-link articulated chain at 8 iterations.
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        for isChain in [false, true] {
+            let boxHalf = F3(0.02, 0.03, 0.025)
+            let payload = isChain
+                ? lightArticulatedChain(zStart: 0.022, linkMass: 0.04)
+                : SteelSystemTests.freeBox(half: boxHalf, mass: 0.05, at: F3(0, 0, boxHalf.z + 0.001))
+            let gripper = heavyGripper(zStart: isChain ? 0.024 : boxHalf.z + 0.002, jawHalf: F3(0.015, 0.04, 0.020))
+            var model = SteelModel(articulations: [gripper, payload], worlds: 1, gravity: F3(0, 0, -9.81))
+            model.groundEnabled = true
+            model.groundFriction = 0.8
+
+            var opts = SteelOptions()
+            opts.iterations = 8
+            opts.velocityIterations = 2
+            var state = SteelState(model: model)
+            state.q[1] = -0.06; state.q[2] = -0.06
+            state.targetPos[1] = -0.06; state.targetPos[2] = -0.06
+
+            let input = try ColoredSceneInput(
+                name: isChain ? "colored_pinch_chain" : "colored_pinch_free",
+                model: model, state: state, options: opts,
+                frameDuration: 1.0 / 240.0, substeps: 1)
+            let packed = try ColoredScenePacker.pack(input)
+            let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+
+            for step in 0..<168 {
+                if step < 60 {
+                    let s = Float(step + 1) / 60.0
+                    state.targetPos[0] = 0.0
+                    state.targetPos[1] = -0.06 + s * (0.06 - 0.033)
+                    state.targetPos[2] = state.targetPos[1]
+                } else {
+                    let s = min(1.0, Float(step - 59) / 80.0)
+                    state.targetPos[0] = 0.25 * s
+                    state.targetPos[1] = -0.033
+                    state.targetPos[2] = -0.033
+                }
+                try solver.uploadControls(state)
+                try solver.advance(frames: 1, substeps: 1, dt: 1.0 / 240.0)
+            }
+
+            solver.download(into: &state)
+            let z = state.q[3 + 2]
+            XCTAssertTrue(state.q.allSatisfy(\.isFinite), "Colored pinch coordinates must remain finite (isChain=\(isChain))")
+            XCTAssertGreaterThan(z, isChain ? 0.08 : 0.20,
+                                 "Colored pinched payload should lift cleanly (isChain=\(isChain), z=\(z))")
+        }
+    }
 }

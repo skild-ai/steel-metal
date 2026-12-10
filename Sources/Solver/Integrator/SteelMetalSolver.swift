@@ -1371,8 +1371,20 @@ public final class SteelMetalSolver {
         externalActiveIdentities.removeAll(keepingCapacity: true)
         externalReservedIdentities = Array(repeating: false, count: externalPairCapacity)
         if linkedEligibility.contains(true) { linkedFlow = try SteelLinkedFlow(self) }
+        // Automatically enable GPU-resident pinch blocks for both articulated contact responses
+        // (immediate and propagation) whenever any world holds >= 2 moving articulations
+        // (including free bodies) and world DOFs fit threadgroup SRAM (<= 1024 DOFs/world).
+        var artsPerWorld = [Int](repeating: 0, count: max(model.worldCount, 1))
+        for a in 0..<model.articulationCount {
+            let w = Int(model.articulationWorld[a])
+            if w >= 0 && w < artsPerWorld.count { artsPerWorld[w] += 1 }
+        }
+        let maxArtsInWorld = artsPerWorld.max() ?? 0
+        let wantsPinchBlocks = maxArtsInWorld >= 2 && worldDofs > 0 && worldDofs <= 1024
+
         if articulatedContactResponse == .propagation {
-            let bytes = model.worldCount * capacity.maxRowsPerWorld * 8
+            // First half stores int2(bodyA, bodyB); when pinch blocks are active, second half stores octahedral normals.
+            let bytes = (wantsPinchBlocks ? 2 : 1) * model.worldCount * capacity.maxRowsPerWorld * 8
             BufferLedger.record("solver contact row bodies", bytes: max(bytes, 16))
             guard let rowBodies = dev.makeBuffer(length: max(bytes, 16), options: .storageModeShared) else {
                 throw SteelMetalRunError.scratchAllocationFailed(name: "contact row bodies", bytes: bytes)
@@ -1382,26 +1394,18 @@ public final class SteelMetalSolver {
             propagation = try SteelMetalPropagation(
                 library: library, device: dev, model: model, maxRows: maxRows,
                 rowStride: rowStride, blockDofs: rowBlockDofs, factorFloats: factorFloats)
-        } else {
-            // Automatically enable GPU-resident pinch blocks whenever any world holds >= 2 moving articulations
-            // (including free bodies) and world DOFs fit threadgroup SRAM (<= 1024 DOFs/world).
-            var artsPerWorld = [Int](repeating: 0, count: max(model.worldCount, 1))
-            for a in 0..<model.articulationCount {
-                let w = Int(model.articulationWorld[a])
-                if w >= 0 && w < artsPerWorld.count { artsPerWorld[w] += 1 }
-            }
-            let maxArtsInWorld = artsPerWorld.max() ?? 0
-            let worldDofs = model.dofCount / max(model.worldCount, 1)
-            if maxArtsInWorld >= 2 && worldDofs > 0 && worldDofs <= 1024 {
-                // First half stores int2(bodyA, bodyB), second half stores octahedral-encoded normal on normal rows.
-                let bytes = 2 * model.worldCount * capacity.maxRowsPerWorld * 8
-                BufferLedger.record("solver pinch row bodies", bytes: max(bytes, 16))
-                guard let rowBodies = dev.makeBuffer(length: max(bytes, 16), options: .storageModePrivate) else {
-                    throw SteelMetalRunError.scratchAllocationFailed(name: "pinch row bodies", bytes: bytes)
-                }
-                bRowBodies = rowBodies
+            if wantsPinchBlocks {
                 pinchBlocks = try SteelPinchBlocks(device: dev, library: library, worldCount: model.worldCount)
             }
+        } else if wantsPinchBlocks {
+            // First half stores int2(bodyA, bodyB), second half stores octahedral-encoded normal on normal rows.
+            let bytes = 2 * model.worldCount * capacity.maxRowsPerWorld * 8
+            BufferLedger.record("solver pinch row bodies", bytes: max(bytes, 16))
+            guard let rowBodies = dev.makeBuffer(length: max(bytes, 16), options: .storageModePrivate) else {
+                throw SteelMetalRunError.scratchAllocationFailed(name: "pinch row bodies", bytes: bytes)
+            }
+            bRowBodies = rowBodies
+            pinchBlocks = try SteelPinchBlocks(device: dev, library: library, worldCount: model.worldCount)
         }
     }
 
@@ -3243,6 +3247,9 @@ public final class SteelMetalSolver {
         func encodeGS(_ pp: inout Params, rhs: MTLBuffer) {
             if let propagation {
                 propagation.encodeSolve(self, enc, params: &pp, rhs: rhs)
+                if let pinch = pinchBlocks, pp.velocityPass == 0, pp.positionPhase != 2, pp.iterations > 0 {
+                    pinch.encodeSolve(self, enc, params: &pp, rhs: rhs)
+                }
                 return
             }
             func encodeSingleGS(_ subP: inout Params) {
