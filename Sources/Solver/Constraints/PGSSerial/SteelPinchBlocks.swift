@@ -13,7 +13,7 @@ import Scene
 /// Worlds without a pinched body early-exit on the GPU with zero CPU/GPU sync.
 final class SteelPinchBlocks {
     static let kMax = 64
-    static let kg = 32
+    static let kg = 16
     static let nb = 3 * kg
     static let gCap = (kMax / kg) * nb * nb
 
@@ -103,6 +103,9 @@ final class SteelPinchBlocks {
         enc.setBuffer(bBlkL, offset: 0, index: 19)
         enc.setBuffer(bBlkG, offset: 0, index: 20)
         enc.setBuffer(bBlkStatus, offset: 0, index: 21)
+        let worldDofs = max(solver.model.dofCount / max(worldCount, 1), 1)
+        let denseBytes = ((worldDofs * 4) + 15) / 16 * 16
+        enc.setThreadgroupMemoryLength(denseBytes, index: 0)
         enc.dispatchThreadgroups(
             MTLSize(width: worldCount, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
