@@ -157,7 +157,7 @@ final class SteelConstraintSolutionTape {
         private(set) var inputs: [MTLBuffer] = []
         private(set) var targetSlopes: MTLBuffer?
         private(set) var incomingSpeed: MTLBuffer?
-        private var forceSpeed: MTLBuffer?
+        private(set) var forceSpeed: MTLBuffer?
         private var solveRHS, endSpeed: MTLBuffer?
         private(set) var rowBound: Int?
 
@@ -319,10 +319,10 @@ final class SteelConstraintSolutionTape {
 
     func encodeActuationPullback(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder,
                                  motion: MotionInputs, seeds: Int = 1) throws -> MTLBuffer {
-        guard let actuation, let first = passes.first, let jacobian = first.physicalJacobian else {
+        guard let actuation, let first = passes.first, let jacobian = first.physicalJacobian, let mass else {
             throw SteelConfigurationError.unsupported("missing constraint actuation recording")
         }
-        return try actuation.pullback(solver, encoder: encoder, first: first, jacobian: jacobian,
+        return try actuation.pullback(solver, encoder: encoder, first: first, jacobian: jacobian, frames: mass.frames,
                                       motion: motion, seeds: seeds)
     }
 

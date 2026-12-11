@@ -8,6 +8,7 @@ import Metal
 final class SteelKickDifferential {
     private let tree, acceleration: MTLBuffer
     private let differential, prepare: MTLComputePipelineState
+    let transposeGyro: MTLComputePipelineState?
     private let width: Int
 
     init(_ solver: SteelMetalSolver) throws {
@@ -21,6 +22,10 @@ final class SteelKickDifferential {
         else {
             throw SteelMetalRunError.scratchAllocationFailed(name: "inverse dynamics tangent", bytes: m.dofCount * 4)
         }
+        let hasFreeBody = (0..<m.articulationCount).contains { art in
+            m.articulationRootIsFree[art] != 0 && m.articulationJointStart[art + 1] - m.articulationJointStart[art] == 1
+        }
+        transposeGyro = hasFreeBody ? try SteelShaderResources.backwardPipeline("steel_gyro_kick_pull", in: library) : nil
         tree = t
         acceleration = a
         let options = MTLCompileOptions()

@@ -340,7 +340,6 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
 #endif
                                       device const float* dofParams [[buffer(17)]],
                                       device const Pose* xp [[buffer(18)]],
-                                      device const int* rootFlags [[buffer(19)]],
                                       uint id [[thread_position_in_grid]]) {
     const uint w = id / (2 * N), col = id % (2 * N);
     if (w >= c.worlds)
@@ -402,27 +401,16 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
         MotionDual rel = slide + mcross(ja, arm);
         MotionDual ac = aP + mcross(alphaP, sep) + mcross(wp, mcross(wp, sep)) + 2 * mcross(wp, rel)
                         + mcross(angularAcc, arm) + mcross(ja, mcross(ja, arm)) + slideAcc;
-        // In the split kinetic integrator, convective acceleration and angular
-        // momentum transport belong to the drift. The kick differentiates M(q)a.
-        const bool linked = (rootFlags[jointArt[first + j]] & 8) != 0;
-        if (linked) {
-            alpha = alphaP + angularAcc;
-            ac = aP + mcross(alphaP, sep) + mcross(angularAcc, arm) + slideAcc;
-        }
         if (t.type == 3)
             ac = aP; // free coordinates use the root COM velocity
-        MotionDual momentum = inertia_dual(rot, principal[body].xyz, theta, wBody);
-        MotionDual moment = inertia_dual(rot, principal[body].xyz, theta, alpha);
-        if ((rootFlags[jointArt[first + j]] & 2) != 0) {
-            // Gyroscopic transport is in the Lie-Poisson drift. Only physical
-            // drag and the drag-augmented inertia enter the preceding kick.
-            float rate = c.hasBodyDamping && com[p.totalBodies + body].x >= 0 ? 0.f : p.rootAngularDamping;
-            float x = c.dt * rate;
-            float h = x < .01f ? c.dt * (.5f + x * (1.f / 12 - x*x / 720))
-                               : (x / (1 - exp(-x)) - 1) / rate;
-            moment = (1 + h * rate) * moment + rate * momentum;
-        } else if (!linked) {
-            moment = moment + mcross(wBody, momentum);
+        // An isolated asymmetric root cancels the explicit gyro torque and
+        // applies a Cayley correction. steel_gyro_kick_pull differentiates its
+        // angular mass and transport together, including the torque kick.
+        bool singleFree = t.type == 3 && (j + 1 == BACKWARD_JOINTS || jointArt[first + j + 1] != jointArt[first + j]);
+        MotionDual moment = zero;
+        if (!singleFree || com[body].w != 0 || all(principal[body].xyz == principal[body].xxx)) {
+            MotionDual momentum = inertia_dual(rot, principal[body].xyz, theta, wBody);
+            moment = inertia_dual(rot, principal[body].xyz, theta, alpha) + mcross(wBody, momentum);
         }
         MotionDual force = mass[body] * ac;
         float3 g = p.gravity.w != 0 ? gravity[jointArt[first + j]].xyz : p.gravity.xyz;

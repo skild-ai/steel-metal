@@ -219,7 +219,6 @@ public final class SteelBackwardTape {
         if let loads { enc.setBuffer(loads, offset: 0, index: 16) }
         enc.setBuffer(m["dofParams"]!, offset: 0, index: 17)
         enc.setBuffer(m["jointXp"]!, offset: 0, index: 18)
-        enc.setBuffer(m["artRootIsFree"]!, offset: 0, index: 19)
         solver.dispatch(enc, pipeline, threads: 2 * solver.model.dofCount, threadgroup: 32)
     }
 

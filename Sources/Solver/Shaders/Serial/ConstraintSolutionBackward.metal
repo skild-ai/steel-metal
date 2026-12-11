@@ -1601,6 +1601,73 @@ kernel void steel_record_drive_slopes(constant Params& P [[buffer(0)]],
     }
 }
 
+// Transpose the single-free-body correction in steel_dynamics. In joint coordinates
+// a Cayley substep satisfies A(y - x) = h (I m) x m, m = (x + y)/2. The step is
+// reversible and preserves y' A y, so we can walk the same substeps backwards
+// from the recorded velocity without storing intermediate rotations.
+kernel void steel_gyro_kick_pull(constant Params& P [[buffer(0)]],
+                                 const device int* topo [[buffer(1)]],
+                                 const device float* factors [[buffer(2)]],
+                                 const device XForm* frames [[buffer(3)]],
+                                 const device XForm* parentAnchor [[buffer(4)]],
+                                 const device float4* inertia [[buffer(5)]],
+                                 const device float4* com [[buffer(6)]],
+                                 const device float* incoming [[buffer(7)]],
+                                 const device float* corrected [[buffer(8)]],
+                                 device float* seed [[buffer(9)]],
+                                 device float* pose [[buffer(10)]],
+                                 uint i [[thread_position_in_grid]]) {
+    uint art = i % P.articulationCount, j = T_AJS(art);
+    if (T_ADC(art) != 6 || T_AJS(art + 1) != j + 1 || !(T_ARF(art) & 1)) return;
+    int body = T_JC(j), d = T_ADS(art) + 3;
+    float3 principal = inertia[body].xyz;
+    if (com[body].w != 0 || all(principal == principal.xxx)) return;
+    uint base = (i / P.articulationCount) * P.dofCount + d;
+    float3 bar(seed[base], seed[base + 1], seed[base + 2]);
+    if (all(bar == 0)) return;
+    float4 q = qmul(qconj(parentAnchor[j].q), frames[body].q);
+    float3x3 R(qrot(q, float3(1,0,0)), qrot(q, float3(0,1,0)), qrot(q, float3(0,0,1)));
+    float3x3 I = float3x3(R[0] * principal.x, R[1] * principal.y, R[2] * principal.z) * transpose(R);
+    float3x3 A = steel_free_angular_mass(factors + T_ALS(art));
+    float3 y(corrected[d], corrected[d + 1], corrected[d + 2]);
+    float3 initial(incoming[d], incoming[d + 1], incoming[d + 2]);
+    // Scale both inertias together as in the forward solve to keep the 3x3
+    // inverse well conditioned in magnitude for small bodies.
+    const float scale = 1.0f / max(A[0][0], max(A[1][1], A[2][2]));
+    A = A * scale;
+    I = I * scale;
+    float3x3 inv = steel_gyro_inverse(A);
+    uint count = steel_gyro_steps(A, inv, y, P.dt);
+    float h = P.dt / float(count);
+    float3 orientation = 0;
+    // The tape supports zero authored body drag. Armature and joint damping
+    // are pose independent. Diagonal loading scales only the diagonal of dI.
+    float3x3 dI[3], dA[3];
+    for (int k = 0; k < 3; ++k) {
+        float3x3 axis = steel_gyro_skew(float3x3(1.0f)[k]);
+        dI[k] = axis * I - I * axis;
+        dA[k] = dI[k];
+        for (int r = 0; r < 3; ++r) dA[k][r][r] *= 1 + P.massLoad;
+    }
+    for (uint step = 0; step < count; ++step) {
+        float3 x = steel_gyro_step(A, I, y, -h);
+        float3 mid = 0.5f * (x + y);
+        float3x3 D = (0.5f * h) * (steel_gyro_skew(I * mid) - steel_gyro_skew(mid) * I);
+        float3 lambda = transpose(steel_gyro_inverse(A - D)) * bar;
+        for (int k = 0; k < 3; ++k)
+            orientation[k] += dot(lambda, h * cross(dI[k] * mid, mid) - dA[k] * (y - x));
+        bar = transpose(A + D) * lambda;
+        y = x;
+    }
+    // y is now the torque kick before gyroscopic transport. The existing
+    // transpose solve applies dt A^-1 to this seed for effort and damping.
+    float3 load = inv * bar;
+    for (int k = 0; k < 3; ++k) {
+        pose[base + k] += orientation[k] - dot(load, dA[k] * (y - initial));
+        seed[base + k] = bar[k];
+    }
+}
+
 // Each articulation owns its subvector. H = L^T L, including all implicit
 // passive and drive terms, so the transpose kick uses the same two solves.
 kernel void steel_kick_force_pull(constant Params& P [[buffer(0)]],
