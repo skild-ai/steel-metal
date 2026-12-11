@@ -482,6 +482,156 @@ inline float steel_adjoint_mobility(thread const SteelConstraintAdjoint& a, int 
     return value + float(velocityRow == impulseRow) * a.regularizer[velocityRow];
 }
 
+// Present per-world scratch to the same point and patch load functions as the solver.
+struct SteelAdjointWorldRows {
+    device float* values;
+    uint base;
+    device float& operator[](uint row) const { return values[row - base]; }
+};
+
+// A sticking projection on a previously loaded patch can continue carrying
+// shear. An interior impulse on first impact alone does not establish sustained
+// support. Check all patches against the same proposed release set.
+inline void steel_keep_sticking_load(thread const SteelConstraintAdjoint& a,
+                                     int parent,
+                                     int key,
+                                     float magnitude,
+                                     float friction,
+                                     float radius,
+                                     const device float* initial,
+                                     device float* loads,
+                                     device float* keep) {
+    const float roundoff = 32.f * FLT_EPSILON * radius;
+    if (magnitude + roundoff >= radius || steel_friction_load(a.p, a.world, parent, key, initial, a.meta) <= 0)
+        return;
+    const float remaining =
+        steel_friction_load(a.p, a.world, parent, key, SteelAdjointWorldRows{loads, uint(a.base)}, a.meta);
+    if (friction * remaining <= magnitude + roundoff)
+        steel_constraint_load_pull(a.p, a.world, parent, key, 1.f, a.meta, a.solution,
+                                   SteelAdjointWorldRows{keep, uint(a.base)});
+}
+
+// Finite PGS can leave a separating contact with a residual positive impulse.
+// Check unilateral feasibility with friction, drives and other non-normal impulses
+// held at their recorded values. A closing or degenerate support keeps its branch.
+// Only the normal impulse derivative uses this check. The recorded step is immutable.
+inline bool steel_classify_normal_bounds(thread const SteelConstraintAdjoint& a,
+                                         const device int* type,
+                                         const device float* diag,
+                                         const device float* bias,
+                                         const device float* flags,
+                                         device float* loads,
+                                         device int* indices,
+                                         device float* mobility,
+                                         device float* speed,
+                                         device float* velocity) {
+    if (a.p.velocityPass)
+        return false;
+
+    int count = 0;
+    if (a.lane == 0) {
+        bool hasSupport = false;
+        for (int row = 0; row < a.rows; ++row) {
+            int g = a.base + row;
+            if (type[g] == ROW_CONTACT) {
+                loads[row] = a.solution[g];
+                if (diag[g] > 4 * a.p.cfm) {
+                    indices[count++] = row;
+                    hasSupport |= loads[row] > -steel_contact_pull(g, a.meta) + 1e-7f;
+                }
+            }
+        }
+        if (!hasSupport)
+            count = 0;
+    }
+    count = simd_broadcast_first(count);
+    steel_adjoint_fence();
+    if (count == 0)
+        return false;
+
+    float scale = 0, residual = 0;
+    for (int k = a.lane; k < count; k += constraintAdjointLanes) {
+        int i = indices[k], g = a.base + i;
+        float reg = (as_type<uint>(flags[g]) & CONTACT_HARD_TARGET)
+                        ? 0
+                        : a.p.contactRegularization * max(0.f, diag[g] - a.p.cfm);
+        a.regularizer[i] = reg;
+        speed[k] = steel_row_dot<1>(g, a.meta, a.J, a.dofBase, 0, a.scratchVelocity) + bias[g] + reg * loads[i];
+        float supported = (loads[i] + steel_contact_pull(g, a.meta)) * (diag[g] + reg);
+        residual = max(residual, abs(min(speed[k], supported)));
+        scale = max(scale, max(abs(speed[k]), abs(supported)));
+    }
+    float tolerance = 32 * FLT_EPSILON * simd_max(scale);
+    residual = simd_max(residual);
+    steel_adjoint_fence();
+    if (residual <= tolerance)
+        return false;
+
+    // Cache J M^-1 J^T for small blocks. Large blocks apply J and Y to a
+    // velocity vector so their workspace and each sweep stay sparse.
+    bool cached = count <= 4 * MAX_ROWS / count;
+    if (cached) {
+        for (int k = a.lane; k < count * count; k += constraintAdjointLanes)
+            mobility[k] = steel_adjoint_mobility<false>(a, indices[k / count], indices[k % count]);
+    } else {
+        for (int d = a.lane; d < a.dofs; d += constraintAdjointLanes)
+            velocity[d] = a.scratchVelocity[d];
+    }
+    steel_adjoint_fence();
+    // The cap bounds backward work. An unresolved block retains every recorded branch.
+    for (int sweep = 0; sweep < 64 && residual > tolerance; ++sweep) {
+        for (int j = 0; j < count; ++j) {
+            int i = indices[j], g = a.base + i;
+            int owner = j % constraintAdjointLanes;
+            float rowSpeed = 0;
+            if (!cached)
+                rowSpeed = steel_row_dot<constraintAdjointLanes>(g, a.meta, a.J, a.dofBase, a.lane, velocity);
+            float change = 0;
+            if (a.lane == owner) {
+                float residualSpeed = cached ? speed[j] : rowSpeed + bias[g] + a.regularizer[i] * loads[i];
+                float next =
+                    max(-steel_contact_pull(g, a.meta), loads[i] - residualSpeed / (diag[g] + a.regularizer[i]));
+                change = next - loads[i];
+                loads[i] = next;
+            }
+            change = simd_shuffle(change, ushort(owner));
+            if (change != 0) {
+                if (cached) {
+                    for (int k = a.lane; k < count; k += constraintAdjointLanes)
+                        speed[k] = fma(mobility[k * count + j], change, speed[k]);
+                } else {
+                    steel_row_add<constraintAdjointLanes>(g, change, a.meta, a.Y, a.dofBase, a.lane, velocity);
+                    steel_adjoint_fence();
+                }
+            }
+        }
+        residual = 0;
+        for (int k = a.lane; k < count; k += constraintAdjointLanes) {
+            int i = indices[k], g = a.base + i;
+            if (!cached)
+                speed[k] =
+                    steel_row_dot<1>(g, a.meta, a.J, a.dofBase, 0, velocity) + bias[g] + a.regularizer[i] * loads[i];
+            float supported = (loads[i] + steel_contact_pull(g, a.meta)) * (diag[g] + a.regularizer[i]);
+            residual = max(residual, abs(min(speed[k], supported)));
+        }
+        residual = simd_max(residual);
+    }
+    if (!cached)
+        for (int d = a.lane; d < a.dofs; d += constraintAdjointLanes)
+            velocity[d] = 0;
+    bool released = false;
+    for (int k = a.lane; k < count; k += constraintAdjointLanes) {
+        int i = indices[k], g = a.base + i;
+        float lower = -steel_contact_pull(g, a.meta);
+        if (residual <= tolerance && loads[i] == lower && speed[k] > tolerance)
+            released |= a.solution[g] > lower + 1e-7f;
+        else
+            loads[i] = a.solution[g];
+    }
+    steel_adjoint_fence();
+    return simd_any(released);
+}
+
 inline float steel_adjoint_load_coefficient(thread const SteelConstraintAdjoint& a, int i, int row) {
     int g = a.base + i, load = a.meta[8 * g + 5];
     bool compressive = a.solution[a.base + row] + steel_contact_pull(a.base + row, a.meta) > 0;
@@ -970,6 +1120,19 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
 #if STEEL_FACTOR_ROWS
             steel_factor_velocity<1>(true, scratchVelocity, dofBase, n, 0, dofArt, dofArt, artWidth, factorOffsets, L);
 #endif
+        }
+        steel_adjoint_fence();
+        // These solve buffers are idle until the projections are complete. The sparse
+        // path restores the zero incoming cotangent before it returns.
+        bool released = steel_classify_normal_bounds(A, type, diag, bias, flags, physical,
+                                                     reinterpret_cast<device int*>(activeSeed), basis, rowBar,
+                                                     incomingBar + seed * p.dofCount + dofBase);
+        if (released) {
+            for (int i = int(lane); i < m; i += constraintAdjointLanes)
+                z[i] = 0;
+            steel_adjoint_fence();
+        }
+        if (lane == 0) {
             float3 peak = 0;
             for (int i = 0; i < m; ++i) {
                 const int g = base + i, t = type[g];
@@ -1060,6 +1223,9 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                                     int component = t == ROW_ROLLING ? 2 : 1;
                                     peak[component] = max(peak[component], length(x - predicted) / h);
                                 }
+                                if (released && sticks && enabled)
+                                    steel_keep_sticking_load(A, parentRow, loadKey, length(x), staticMu,
+                                                             staticMu * load, initial, physical, z);
                                 float fraction;
                                 float2 change = free - start - K * (load * friction * normalize(start));
                                 steel_friction_stop_fraction(float3(start, 0), float3(change, 0), fraction);
@@ -1105,6 +1271,9 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                             projection[i + axis] = {pair, h * pair, float2(0), loadSlope[axis],
                                                    axis == 0 ? 1 : -1, float3(0), !isSliding, false};
                         }
+                        if (released && !isSliding && enabled)
+                            steel_keep_sticking_load(A, parentRow, loadKey, impulseMag, friction, radius, initial,
+                                                     physical, z);
                         if (isSliding) {
                             regularizer[i] = 0;
                             regularizer[i + 1] = 0;
@@ -1122,6 +1291,9 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                     }
                     bool scalarSliding = radius > 1e-7f && abs(solution[g]) >= 0.999f * radius;
                     local.impulse.x = radius > 0 && !scalarSliding;
+                    if (released && enabled && local.impulse.x != 0)
+                        steel_keep_sticking_load(A, parentRow, loadKey, abs(solution[g]), friction, radius, initial,
+                                                 physical, z);
                     local.usesRHS = !scalarSliding;
                     if (scalarSliding) local.load = sign(solution[g]) * friction;
                 }
@@ -1132,6 +1304,16 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                     local.held = true;
                 }
                 projection[i] = local;
+            }
+            // Defer release until every friction patch has marked its required supports in z.
+            if (released) {
+                for (int i = 0; i < m; ++i) {
+                    int g = base + i;
+                    if (type[g] != ROW_CONTACT || z[i] != 0 || physical[i] == solution[g])
+                        continue;
+                    projection[i].impulse.x = 0;
+                    projection[i].speed.x = 0;
+                }
             }
             if (steel_collect_residuals) diagnostics[id].xyz = max(diagnostics[id].xyz, peak);
             A.prepareIncidence(dofArt, artWidth);
