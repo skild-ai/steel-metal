@@ -773,7 +773,6 @@ final class SteelSimulation {
         let gap: Float
         let pipeline: SteelCollisionPipeline
         let publish: (MTLCommandBuffer) throws -> Void
-        let deviceTape: (points: Int, geometry: SteelDeviceContactGeometry)?
     }
 
     private var backwardDetectors: [BackwardContactDetector] = []
@@ -793,14 +792,7 @@ final class SteelSimulation {
         let publish = try resident.makeBackwardMotionPublisher(
             target: pipe.producer.prepareRigidMotionTarget(),
             bodyTargets: pipe.bodyTargets, worldOrigins: pipe.origins)
-        // Bound the allocated tape, including its dense contact-system workspace.
-        // Larger scenes keep the exact-sized host path.
-        let limit = min(64, 4096 / worlds)
-        let deviceTape = try pipe.producer.backwardWitnessCapacity(upTo: limit).map { points in
-            (points, try SteelDeviceContactGeometry(
-                device: device, bodies: pipe.contactBodyOfShape, leaves: pipe.patchLeaves))
-        }
-        let detector = BackwardContactDetector(gap: gap, pipeline: pipe, publish: publish, deviceTape: deviceTape)
+        let detector = BackwardContactDetector(gap: gap, pipeline: pipe, publish: publish)
         if backwardDetectors.count == 2 { backwardDetectors.removeFirst() }
         backwardDetectors.append(detector)
         return detector
@@ -1252,14 +1244,10 @@ final class SteelSimulation {
                         blit.endEncoding()
                     }
                     if recordContacts.indices.contains(index) {
-                        let (detector, tape) = recordContacts[index]
+                        let (detector, _) = recordContacts[index]
                         let producer = detector.pipeline.producer
                         let batch = try producer.encodeBackwardCandidates(into: command, publish: detector.publish)
                         captured[ObjectIdentifier(producer)] = (detector, command, batch)
-                        guard let geometry = detector.deviceTape?.geometry else {
-                            throw SteelCError.invalid("missing device contact geometry")
-                        }
-                        try tape.encodeDeviceContactBlocks(into: command, candidates: batch, geometry: geometry)
                     }
                 },
                 afterStep: { command, _, _ in

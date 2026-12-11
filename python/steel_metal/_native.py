@@ -461,6 +461,7 @@ def _load() -> ctypes.CDLL:
             P(ctypes.c_double), P(ctypes.c_float), ctypes.c_uint64,
         ],
         "steel_backward_has_executed_response": [vp, P(ctypes.c_uint32)],
+        "steel_backward_set_implicit_regularization": [vp, ctypes.c_float],
         "steel_backward_has_constraint_response": [vp, P(ctypes.c_uint32)],
         "steel_backward_rigid_rotation_count": [vp, P(ctypes.c_uint32)],
         "steel_backward_get_contact_row_capacity": [vp, P(ctypes.c_uint32)],

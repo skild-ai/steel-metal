@@ -8,6 +8,7 @@ import Metal
 /// Both share the immutable mass factor used by the recorded forward step.
 final class SteelActuationDifferential {
     private let factors, slopes, biasColumns: MTLBuffer
+    private let transposeGyro: MTLComputePipelineState?
     private let transposeMass, transposeDrive: MTLComputePipelineState
 
     init(
@@ -26,6 +27,7 @@ final class SteelActuationDifferential {
         }
         slopes = storage
         let record = try SteelShaderResources.backwardPipeline("steel_record_drive_slopes", in: library)
+        transposeGyro = kick.transposeGyro
         transposeMass = try SteelShaderResources.backwardPipeline("steel_kick_force_pull", in: library)
         transposeDrive = try SteelShaderResources.backwardPipeline("steel_actuator_pull", in: library)
         var p = params
@@ -42,7 +44,7 @@ final class SteelActuationDifferential {
     /// order: target position, target speed and generalized applied force.
     func pullback(
         _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, first: SteelConstraintSolutionTape.Pass,
-        jacobian: MTLBuffer, motion: SteelConstraintSolutionTape.MotionInputs, seeds: Int
+        jacobian: MTLBuffer, frames: MTLBuffer, motion: SteelConstraintSolutionTape.MotionInputs, seeds: Int
     ) throws -> MTLBuffer {
         let n = solver.model.dofCount
         guard seeds > 0, n <= solver.device.maxBufferLength / 12 / seeds,
@@ -56,6 +58,16 @@ final class SteelActuationDifferential {
             for (i, b) in buffers.enumerated() { encoder.setBuffer(b, offset: 0, index: i + 1) }
         }
         let m = solver.bModel
+        if let transposeGyro {
+            guard let incoming = first.incomingSpeed, let corrected = first.forceSpeed else {
+                throw SteelConfigurationError.unsupported("missing recorded free-body velocities")
+            }
+            bind([
+                m["topo"]!, factors, frames, m["jointXp"]!, m["bodyInertia"]!, m["bodyCom"]!,
+                incoming, corrected, motion.force, motion.directPose,
+            ])
+            solver.dispatch(encoder, transposeGyro, threads: seeds * solver.model.articulationCount)
+        }
         bind([
             m["artDofStart"]!, factors, motion.force, output, m["bodyCom"]!, m["artLStart"]!, m["artRootIsFree"]!,
             m["artJointStart"]!, m["jointChild"]!, m["jointQdStart"]!,

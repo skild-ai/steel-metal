@@ -185,12 +185,21 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         }
     }
 
+    // The endpoint pullback differentiates the physical Jacobian and response
+    // captured before packing. The live forward buffers may hold factor rows.
+    private func readRowSnapshot(_ source: MTLBuffer, solver: SteelMetalSolver) throws -> [Float] {
+        let copy = try XCTUnwrap(solver.device.makeBuffer(length: source.length, options: .storageModeShared))
+        let command = try XCTUnwrap(solver.queue.makeCommandBuffer())
+        let blit = try XCTUnwrap(command.makeBlitCommandEncoder())
+        blit.copy(from: source, sourceOffset: 0, to: copy, destinationOffset: 0, size: source.length)
+        blit.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertEqual(command.status, .completed)
+        return Array(UnsafeBufferPointer(start: copy.contents().assumingMemoryBound(to: Float.self), count: copy.length / 4))
+    }
+
     func testSpatialMassResponseOfAnEccentricFloatingTree() throws {
-        // Known gap since #58 made semi-implicit Euler the only integrator: these
-        // scenes now take the factored-row solve, where the tape's pullback does not
-        // match finite differences (it does with STEEL_ROWS=dense). Strict: remove
-        // this once the tape supports factored rows.
-        XCTExpectFailure("tape pullback is wrong on the factored-row solve for closure and floating-tree scenes")
         let bodies = [
             SteelBody(mass: 1.4, inertia: F3(0.18, 0.25, 0.32), com: F3(0.12, -0.08, 0.03)),
             SteelBody(mass: 0.8, inertia: F3(0.09, 0.11, 0.15), com: F3(0.13, 0.04, -0.07)),
@@ -251,7 +260,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         cb.commit()
         cb.waitUntilCompleted()
         XCTAssertNil(cb.error)
-        let Y = solver.bRowY.contents().assumingMemoryBound(to: Float.self)
+        let Y = try readRowSnapshot(pass.inputs[3], solver: solver)
         let derivative = pose.contents().assumingMemoryBound(to: Float.self)
         for d in 0..<dofs {
             let plus = (1 + 2 * d) * solver.maxRows * stride
@@ -294,11 +303,6 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
     }
 
     func testMobilityThroughFrictionAndRepeatedClosures() throws {
-        // Known gap since #58 made semi-implicit Euler the only integrator: these
-        // scenes now take the factored-row solve, where the tape's pullback does not
-        // match finite differences (it does with STEEL_ROWS=dense). Strict: remove
-        // this once the tape supports factored rows.
-        XCTExpectFailure("tape pullback is wrong on the factored-row solve for closure and floating-tree scenes")
         let sphere = SteelArticulation(
             bodies: [SteelBody(mass: 1, inertia: F3(repeating: 0.002), shape: .sphere(radius: 0.05), friction: 0.6)],
             joints: [SteelJoint(type: .free, parent: -1, child: 0, armature: 0.01)])
@@ -333,7 +337,6 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
             options.closureExtraIterations = weld ? 2 : 0
             options.nesterovMomentum = true
             let solver = try SteelMetalSolver(model: model, options: options)
-            XCTAssertFalse(solver.factorRows)
             var state = SteelState(model: model)
             for w in 0..<3 {
                 if weld {
@@ -347,7 +350,9 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
                 }
             }
             solver.upload(state)
-            let tape = try solver.recordConstraintSolution { try solver.run(steps: 1, dt: dt) }
+            let tape = try solver.recordConstraintSolution(recordingEndpoint: true) {
+                try solver.run(steps: 1, dt: dt)
+            }
             solver.download(into: &state)
             let pass = try XCTUnwrap(tape.passes.first)
             let output = weld ? 2 : 0
@@ -357,7 +362,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
             _ = try velocityPullback(pass, solver: solver, output: output, response: response)
             let fd = (state.q[c + output] - state.q[2 * c + output]) / (2 * h * dt)
             let words = solver.bRowY.length / 4 / 3
-            let Y = solver.bRowY.contents().assumingMemoryBound(to: Float.self)
+            let Y = try readRowSnapshot(pass.inputs[3], solver: solver)
             let bar = response.contents().assumingMemoryBound(to: Float.self)
             var predicted: Float = 0
             for i in 0..<words where bar[i] != 0 {
@@ -369,11 +374,6 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
     }
 
     func testMovingJacobianAcrossFrictionAndClosureRows() throws {
-        // Known gap since #58 made semi-implicit Euler the only integrator: these
-        // scenes now take the factored-row solve, where the tape's pullback does not
-        // match finite differences (it does with STEEL_ROWS=dense). Strict: remove
-        // this once the tape supports factored rows.
-        XCTExpectFailure("tape pullback is wrong on the factored-row solve for closure and floating-tree scenes")
         let axes = [F3(1, 0, 0), F3(0, 1, 0), F3(0, 0, 1)]
         let slider = SteelArticulation(
             bodies: [SteelBody(mass: 0.9, inertia: F3(repeating: 0.1))],
@@ -412,7 +412,6 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
             options.nesterovMomentum = true
             options.closureExtraIterations = weld ? 2 : 0
             let solver = try SteelMetalSolver(model: model, options: options)
-            XCTAssertFalse(solver.factorRows)
             var state = SteelState(model: model)
             for w in 0..<3 {
                 state.qd[w * n] = 0.65
@@ -439,16 +438,18 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
             let jbar = try zero(solver.bRowJ.length), ybar = try zero(solver.bRowY.length)
             let target = try zero(pass.worlds * pass.rows * 4)
             _ = try velocityPullback(pass, solver: solver, output: out, response: ybar, jacobian: jbar, target: target)
-            func contract(_ bar: MTLBuffer, _ primal: MTLBuffer, _ perWorld: Int) -> Float {
+            func contract(_ bar: MTLBuffer, _ v: [Float], _ perWorld: Int) -> Float {
                 let b = bar.contents().assumingMemoryBound(to: Float.self)
-                let v = primal.contents().assumingMemoryBound(to: Float.self)
                 return (0..<perWorld).reduce(Float.zero) { sum, i in
                     b[i] == 0 ? sum : sum + b[i] * (v[perWorld + i] - v[2 * perWorld + i]) / (2 * h)
                 }
             }
             let entries = solver.rowStride * pass.rows
-            let fromJ = contract(jbar, solver.bRowJ, entries)
-            let prediction = fromJ + contract(ybar, solver.bRowY, entries) + contract(target, solver.bRowRhs, pass.rows)
+            let jacobian = try readRowSnapshot(XCTUnwrap(pass.physicalJacobian), solver: solver)
+            let response = try readRowSnapshot(pass.inputs[3], solver: solver)
+            let fromJ = contract(jbar, jacobian, entries)
+            let rhs = try readRowSnapshot(solver.bRowRhs, solver: solver)
+            let prediction = fromJ + contract(ybar, response, entries) + contract(target, rhs, pass.rows)
             let fd = (ordinary.q[n + out] - ordinary.q[2 * n + out]) / (2 * h * dt)
             XCTAssertGreaterThan(
                 abs(prediction - fromJ - fd), 0.0003 + 0.005 * abs(fd), "holding J fixed must fail the same check")

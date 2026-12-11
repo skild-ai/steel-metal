@@ -888,6 +888,7 @@ class Sim:
         friction=0.8,
         contact_barrier_energy=None,
         finite_difference=False,
+        implicit_regularization=0.0,
     ):
         """Record the serial articulated and coupled Coulomb contact pullback.
 
@@ -908,6 +909,7 @@ class Sim:
             friction,
             contact_barrier_energy=contact_barrier_energy,
             finite_difference=finite_difference,
+            implicit_regularization=implicit_regularization,
         )
 
     @property

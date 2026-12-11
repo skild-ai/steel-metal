@@ -125,7 +125,6 @@ public final class SteelMetalSolver {
     var contactDifferentialShapes: MTLBuffer?
     let backwardWorkspace = SteelBackwardWorkspacePool()
     private(set) var constraintSolutionTape: SteelConstraintSolutionTape?
-    var affineScratch: SteelAffineConstraintResponse.Scratch?
 
     private var tapeRowBytes = 0
     var hasObservedRows: Bool { !observables.isEmpty || observationLibrary == nil }
@@ -373,7 +372,6 @@ public final class SteelMetalSolver {
     let contactProbeLibrary: Bool
     var contactProbePipelines: [MTLComputePipelineState] = []
     var contactProbeBatch: SteelContactProbeBatch?
-    var blockKernels: SteelContactBlockKernels?
     weak var recordingTape: SteelBackwardTape?
     var bModel: [String: MTLBuffer] = [:]
     // State + work buffers
@@ -3234,15 +3232,12 @@ public final class SteelMetalSolver {
         enc.setBuffer(M("artRootIsFree"), offset: 0, index: 22)
         if let scratch = bModel["largeResponseScratch"] { enc.setBuffer(scratch, offset: 0, index: 23) }
         let targetSlopes: MTLBuffer?
-        if let constraintSolutionTape {
+        if constraintSolutionTape != nil {
             guard let captureTargetSlopes else { throw SteelMetalRunError.commandBufferUnavailable }
             let count = model.worldCount * maxRows
             let stride = MemoryLayout<SIMD4<Float>>.stride * 2
-            // Affine constraint solutions are consumed on this queue before the next step. A
-            // retained native recording owns its slopes for later pullbacks.
-            let reusable = constraintSolutionTape === recordingTape?.constraintSolution ? affineScratch?.slopes : nil
             guard count <= device.maxBufferLength / stride, count <= Int(UInt32.max) / 2,
-                let slopes = reusable ?? SteelConstraintSolutionTape.privateBuffer(self, bytes: count * stride)
+                let slopes = SteelConstraintSolutionTape.privateBuffer(self, bytes: count * stride)
             else { throw SteelConfigurationError.unsupported("constraint target tape exceeds Metal buffer capacity") }
             targetSlopes = slopes
             enc.setBuffer(slopes, offset: 0, index: 24)
