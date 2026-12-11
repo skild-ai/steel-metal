@@ -1,9 +1,10 @@
-"""Differentiate a closed-loop 16-control rollout on the hard Steel trajectory."""
+"""Differentiate a closed-loop policy rollout on the hard Steel trajectory."""
 
 from contextlib import closing
 
 import mlx.core as mx
-from m1mic import nets
+import numpy as np
+from m1mic import nets, optim
 from m1mic.algorithm import M1mic
 from m1mic.mdp import unflatten_state
 from m1mic.rot import mm3, skew
@@ -22,7 +23,10 @@ from tracking_fk import TrackingKinematics
 
 
 class WalkTrainer(M1mic):
-    def __init__(self, config, *, warm_start, nesterov, solver_iterations=4, physics_substeps=2):
+    def __init__(self, config, *, warm_start, nesterov, solver_iterations=4, physics_substeps=2, mirror_policy=False):
+        self.workers = None
+        self.mirror_policy = mirror_policy
+        self.reflection = None
         self.options = {
             "warm_start": warm_start,
             "nesterov": nesterov,
@@ -44,6 +48,13 @@ class WalkTrainer(M1mic):
     def init(self):
         super().init()
         c = self.cfg
+        if self.mirror_policy:
+            from policy_symmetry import G1Reflection
+
+            self.reflection = G1Reflection(self.meta, self.mirror, self.pi, c.hist, c.goal_frames)
+            self.pi = self.reflection.project(self.pi, initialize=True)
+            self.opt_pi = optim.init(self.pi, self.pi_mask)
+            self.avg = self.pi, self.pi_b
         self.steel = hard_simulator(self.meta, c.pi_batch, **self.options)
         self.to_steel, self.to_tracker = joint_permutations(self.steel, self.meta)
         self.com = root_com(self.meta)
@@ -75,6 +86,27 @@ class WalkTrainer(M1mic):
             )
         )
 
+    def project_policy(self, parameters):
+        return self.reflection.project(parameters) if self.reflection is not None else parameters
+
+    def project_policy_normalizers(self, buffers):
+        return self.reflection.balance_statistics(buffers) if self.reflection is not None else buffers
+
+    def eprobe_tick(self, it):
+        if self.workers is None:
+            return super().eprobe_tick(it)
+        # Reset selection and its random draws still happen on their original update.
+        self.eprobe_control(it)
+        if self.ep["left"]:
+            self.workers.schedule_probes(self.eprobe_steps)
+
+    def policy_update(self, lr, pi_lr):
+        try:
+            return super().policy_update(lr, pi_lr)
+        finally:
+            if self.workers is not None:
+                self.workers.finish_probes()
+
     def _label_fn(self, wm_b, s, s1, f1, a, a_prev, xi, cmd=None):
         state = unflatten_state(s1)
         return (
@@ -95,6 +127,10 @@ class WalkTrainer(M1mic):
         h = self.mdp.obs(mo, unflatten_state(hist["s"]), hist["a_prev"], hist["xi"], hist["f"]) + n_hist
         states, actions, histories = [], [], []
         next_frames = mx.minimum(frames + 1, mo.num_frames - 1)
+        B, D = self.steel.worlds, self.steel.dofs_per_world
+        feedback = None
+        if self.workers is not None:
+            feedback = self.workers.exchange(self.cfg.horizon, (B, D), [self.steel.joint_q.shape, (B, D)])
         for t in range(self.cfg.horizon):
             # Save the exact noisy history that produced this control.
             histories.append(h)
@@ -103,8 +139,12 @@ class WalkTrainer(M1mic):
             target = mx.concatenate([mx.zeros((self.cfg.pi_batch, 6)), target[:, self.to_steel]], axis=-1)
             if states:
                 target = mx.depends(target, states[-1])
-            self.tapes[t].step(self.steel.substeps, target_pos=target)
-            state = self.read_state(self.steel.joint_q.mlx(), self.steel.joint_qd.mlx())
+            if feedback is None:
+                self.tapes[t].step(self.steel.substeps, target_pos=target)
+                q, v = self.steel.joint_q.mlx(), self.steel.joint_qd.mlx()
+            else:
+                q, v = feedback.step(target, t)
+            state = self.read_state(q, v)
             states.append(state)
             actions.append(action)
             h = self.next_history(
@@ -115,7 +155,15 @@ class WalkTrainer(M1mic):
                 next_frames[t],
                 noise[t],
             )
-        mx.eval(states[-1])
+        if feedback is None:
+            mx.eval(states[-1])
+        else:
+
+            def step(i, target):
+                self.tapes[i].step(self.steel.substeps, target_pos=target)
+                return np.asarray(self.steel.joint_q), np.asarray(self.steel.joint_qd)
+
+            self.workers.complete(feedback, len(states), step, states[-1])
         self.steel.check_constraint_capacity()
         with closing(EndpointReverseCursor(self.tapes)) as self.cursor:
             return self.actor_update(
@@ -256,9 +304,15 @@ class WalkTrainer(M1mic):
         future, dh = mx.zeros_like(x[0]), mx.zeros_like(hs[0])
         seeds = []
         count = self.steel.substeps
-        for t in reversed(range(states.shape[0])):
+        H, B = states.shape[:2]
+        D = self.steel.dofs_per_world
+        feedback = self.workers.exchange(H, (2, B, D), [(count, 5, B, D)]) if self.workers else None
+        for t in reversed(range(H)):
             q, v, da = self.seed_in(states[t], actions[t], start["xi"], f1[t], dh, state_bar[t], future)
-            result = self.cursor.apply(t * count, count, q, v)
+            if feedback is None:
+                result = self.cursor.apply(t * count, count, q, v)
+            else:
+                result, = feedback.step(mx.stack([q, v]), H - 1 - t)
             future, dh, seed = self.seed_out(pi, pi_b, hs[t], goals[t], z[t], dh, da, action_bar[t], result)
             seeds.append(seed)
         rec = {
@@ -268,6 +322,12 @@ class WalkTrainer(M1mic):
             "aux": aux,
             "seed": mx.stack(seeds[::-1]),
         }
+        if feedback is not None:
+
+            def pull(i, cotangent):
+                return [self.cursor.apply_host((H - i - 1) * count, count, cotangent)]
+
+            self.workers.complete(feedback, H, pull, rec["seed"])
         return self.finish_actor(pi, opt, pi_b, rec, {}, critic, critic_b, start, hist, n_hist, noise, lr)
 
     def imagine(self, pi, pi_b, record, unused, critic, critic_b, start, h0, noise):

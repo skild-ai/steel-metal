@@ -308,6 +308,36 @@ def test_two_rigid_drifts_in_a_held_control_interval():
         np.testing.assert_allclose(mlx_vjp(tape, 0 * v, seed)[4, 0], grad, atol=5e-5, rtol=3e-5)
 
 
+@pytest.mark.parametrize("fixed_first", [True, False])
+def test_loaded_hinge_angle_derivative_with_fixed_articulation(fixed_first):
+    # The fixed plane and the free root share a DOF start when the plane comes first.
+    plane = [sm.Link(joint="fixed", shape=sm.Plane(), friction=.7)]
+    arm = [
+        sm.Link(joint="free", mass=1.5, inertia=(.16, .13, .2)),
+        sm.Link(parent=0, joint="revolute", axis=(0, 1, 0), mass=1, inertia=(.03, .04, .05),
+                com=(.2, 0, -.08), friction=.7,
+                colliders=[sm.Collider(sm.Sphere(.1), sm.Pose((.4, .06, -.18)))]),
+    ]
+    first, second = (plane, arm) if fixed_first else (arm, plane)
+    model = scene(*first, gravity=(0, 0, -9.81)).add_articulation(second)
+    with serial(model, 5, dt=.01, iterations=128, contacts="pipeline", body_pair_reduction=True) as sim:
+        q, v = state(sim)
+        q[:] = [0, 0, .405, 0, 0, 0, 1, .4]
+        v[:] = [.8, 1.2, -1, .3, -.7, .55, 1.25]
+        widths = np.array([.0005, .002])
+        q[1::2, -1] += widths
+        q[2::2, -1] -= widths
+        sim.set_state(q, v)
+        tape = record(sim)
+        assert tape.method == "implicit_endpoint"
+        contacts = sim.contact_forces
+        np.testing.assert_array_equal(np.sort(contacts["world"]), np.arange(5))
+        assert np.all(np.linalg.norm(contacts["force"], axis=1) > 1)
+        measured = signed(state(sim)[1][:, -1], widths)
+        gradient = tape.backward(0 * v, basis(v, -1))["q_tangent"][0, -1]
+        np.testing.assert_allclose(gradient, measured, rtol=.001, atol=.001)
+
+
 @pytest.mark.parametrize("preset", ["default"])
 @pytest.mark.parametrize("coupled", [False, True])
 def test_bilateral_force_transfer_through_recorded_iterations(preset, coupled):
@@ -899,6 +929,11 @@ def test_warm_contact_sequence_transfers_load_to_an_articulated_joint(
                                      packed_cursor._handle, 0, 2)
         packed_cursor.close()
         np.testing.assert_allclose(packed, terminal, atol=2e-5, rtol=1e-4)
+        host = EndpointReverseCursor([tape])
+        with pytest.raises(ValueError, match="float32"):
+            host.apply_host(0, 2, np.zeros((2, *seed.shape), np.float64))
+        np.testing.assert_array_equal(host.apply_host(0, 2, np.asarray(shifted)), np.asarray(packed))
+        host.close()
         cursor = EndpointReverseCursor([tape])
         with pytest.raises(sm.UnsupportedModelError, match="next unchanged reverse interval"):
             cursor.apply(0, 1, vseed, vseed)
@@ -909,6 +944,13 @@ def test_warm_contact_sequence_transfers_load_to_an_articulated_joint(
         with pytest.raises(sm.UnsupportedModelError, match="next unchanged reverse interval"):
             cursor.apply(0, 1, vseed, vseed)
         cursor.close()
+        host = EndpointReverseCursor([tape])
+        last_host = host.apply_host(1, 1, np.asarray(shifted))
+        first_host = host.apply_host(0, 1, np.stack([last_host[0, 0] + seed, last_host[0, 1]]))
+        np.testing.assert_array_equal(first_host, np.asarray(first))
+        # The returned first interval stays valid after reusing the cursor's scratch.
+        np.testing.assert_array_equal(last_host, np.asarray(last))
+        host.close()
 
         stale = EndpointReverseCursor([tape])
         tape.step(2, joint_torque=torque)

@@ -704,6 +704,9 @@ steel_status steel_backward_apply_endpoint_sequence_metal(steel_backward_tape* c
  * Inputs contain the full incoming state cotangent at the interval end. Same output layout as above. */
 typedef struct steel_backward_cursor steel_backward_cursor;
 steel_status steel_backward_cursor_create(steel_backward_tape* const* tapes, uint32_t count, steel_backward_cursor** cursor);
+/* Synchronous host buffers. Seeds [2,worlds,dofs], output [count,5,worlds,dofs]. */
+steel_status steel_backward_cursor_apply_host(steel_backward_cursor* cursor, uint32_t start, uint32_t count,
+    const float* seeds, uint64_t total_dofs, float* output);
 steel_status steel_backward_cursor_apply_metal(steel_backward_cursor* cursor, uint32_t start, uint32_t count,
     void* seeds, uint64_t byte_offset, uint64_t total_dofs, void** result);
 void steel_backward_cursor_destroy(steel_backward_cursor* cursor);

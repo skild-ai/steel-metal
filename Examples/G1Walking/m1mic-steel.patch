@@ -1,5 +1,5 @@
 diff --git a/m1mic/algorithm.py b/m1mic/algorithm.py
-index 6f9587d..3cb7fd6 100644
+index 6f9587d..916869d 100644
 --- a/m1mic/algorithm.py
 +++ b/m1mic/algorithm.py
 @@ -16,7 +16,6 @@ from . import nets, optim
@@ -35,7 +35,7 @@ index 6f9587d..3cb7fd6 100644
          self.rng = np.random.default_rng(c.seed + 1)
          # compiled functions are pure: their random numbers are drawn outside and passed in
          C = mx.compile if c.compile else (lambda f: f)
-@@ -106,6 +104,14 @@ class M1mic:
+@@ -106,6 +104,20 @@ class M1mic:
          self._probe_term = C(self._probe_term_fn)
          self.times = {k: 0.0 for k in ("collect", "wm", "pi", "critic", "probe")}
 
@@ -47,10 +47,24 @@ index 6f9587d..3cb7fd6 100644
 +    def make_env(self, n, mdp, **options):
 +        return Sim(self.physics, self.meta, n, mdp, **options)
 +
++    def project_policy(self, parameters):
++        return parameters
++
++    def project_policy_normalizers(self, normalizers):
++        return normalizers
++
      def setup_vel(self):
          """Velocity task setup (SuperMimic's slot_mix).
 
-@@ -337,6 +343,9 @@ class M1mic:
+@@ -202,6 +214,7 @@ class M1mic:
+         nm = c.num_envs - self.n_vel(c.num_envs)
+         g = mo.goal(f[:nm] if self.vel else f, c.goal_frames)
+         pi_b = {**pi_b, "obs_norm": nets.rn_update(pi_b["obs_norm"], o), "goal_norm": nets.rn_update(pi_b["goal_norm"], g)}
++        pi_b = self.project_policy_normalizers(pi_b)
+         if not self.vel:
+             a = nets.pi_apply(pi, pi_b, oh, g, self.ref)
+             return mx.clip(a + n_act, -20, 20), oh, pi_b
+@@ -337,6 +350,9 @@ class M1mic:
              start, h = ({k: np.concatenate([p[i][k] for p in parts]) for k in parts[0][i]} for i in range(2))
          return {k: mx.array(v) for k, v in start.items()}, {k: mx.array(v) for k, v in h.items()}
 
@@ -60,7 +74,7 @@ index 6f9587d..3cb7fd6 100644
      def imagine(self, pi, pi_b, wm, wm_b, critic, critic_b, start, o_hist0, noise):
          """Roll the policy through the world model for ``horizon`` steps. Returns (loss, rollout data for the critic).
 
-@@ -380,7 +389,7 @@ class M1mic:
+@@ -380,7 +396,7 @@ class M1mic:
                                      nets.mlp_apply(dec_sg, mx.concatenate([z_v, hn[Bm:]], axis=-1), nets.elu)], axis=0)  # fmt: skip
              else:
                  a = nets.pi_apply(pi, pi_b, oh, G[t], self.ref, z=Z[t])
@@ -69,7 +83,7 @@ index 6f9587d..3cb7fd6 100644
              o1 = mdp.obs(mo, S1, a, xi, F1[t], no_ref=no_ref) + noise[t]
              oh = mx.concatenate([oh[:, 1:], o1[:, None]], axis=1)
              S_list.append(S1), A_list.append(a), Ap_list.append(a_prev)
-@@ -418,7 +427,7 @@ class M1mic:
+@@ -418,7 +434,7 @@ class M1mic:
          disc = mx.power(c.gamma, mx.arange(H).astype(mx.float32))[:, None]
          Jr = (disc * c_t * r).sum(0) + c.gamma**H * alive[-1] * v_boot
          bc = c.vel_latent_bc * bc_sum / B  # latent loss summed over steps, zero on motion rows
@@ -78,6 +92,21 @@ index 6f9587d..3cb7fd6 100644
                 "surv": alive[-1], "bc": bc}  # fmt: skip
          if self.vel:
              aux["CMD_all"] = CMD_all
+@@ -433,12 +449,13 @@ class M1mic:
+         no_ref = None if no_ref is None else mx.array(no_ref)[:, None]  # (B, hist)
+         o_hist0 = mdp.obs(mo, unflatten_state(hist["s"]), hist["a_prev"], hist["xi"], hist["f"], no_ref=no_ref) + n_hist
+         (loss, aux), grads = mx.value_and_grad(self.imagine)(pi, pi_b, wm, wm_b, critic, critic_b, start, o_hist0, noise)
+-        grads, gn = optim.clip_by_global_norm(grads, 1.0)
++        grads, gn = optim.clip_by_global_norm(self.project_policy(grads), 1.0)
+         if c.pi_clip_value > 0:
+             grads = tmap(lambda g: mx.clip(g, -c.pi_clip_value, c.pi_clip_value), grads)
+         finite = mx.isfinite(gn)  # skip non-finite updates (BlinkMimic --no_sync)
+         grads = tmap(lambda g: mx.where(finite, g, 0.0), grads)
+         pi, opt_pi = optim.step(pi, grads, opt_pi, self.pi_mask, pi_lr, betas=(c.pi_beta1, 0.95), ok=finite)
++        pi = self.project_policy(pi)
+         # critic inputs: states, frames and goals of steps 0..H of the imagined rollouts (no gradient)
+         S_c, bp_c = aux["S_c"], aux["bp_c"]
+         f_c = mx.concatenate([aux["F"][:1], aux["F1"]], axis=0)
 diff --git a/m1mic/sim.py b/m1mic/sim.py
 index b08ca5a..9a78570 100644
 --- a/m1mic/sim.py

@@ -1,11 +1,9 @@
 """Train the G1 motion tracker from a fresh actor, critic and replay buffer."""
 
 import argparse
-import ctypes
 import json
 import os
 import time
-from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -15,25 +13,20 @@ import numpy as np
 from m1mic.config import Config
 from m1mic.runtime import RunLog
 from rollout import WalkTrainer
-
-objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
-objc.objc_autoreleasePoolPush.restype = ctypes.c_void_p
-objc.objc_autoreleasePoolPop.argtypes = [ctypes.c_void_p]
-
-
-@contextmanager
-def autorelease_pool():
-    pool = objc.objc_autoreleasePoolPush()
-    try:
-        yield
-    finally:
-        objc.objc_autoreleasePoolPop(pool)
+from walk_workers import WalkWorkers, autorelease_pool
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, help="A new directory for checkpoints and logs")
     parser.add_argument("--updates", type=int, default=5000)
+    parser.add_argument("--actor-worlds", type=int, default=24, help="Independent replay starts per actor update")
+    parser.add_argument("--horizon", type=int, default=16, help="Controls before the terminal critic bootstrap")
+    parser.add_argument(
+        "--replay-steps", type=int, default=512,
+        help="Number of collection controls retained per world for sampling rollout starts",
+    )
+    parser.add_argument("--mirror-policy", action="store_true", help="Share actor weights across left and right G1 motions")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--warm-start", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--nesterov", action=argparse.BooleanOptionalAction, default=True)
@@ -50,6 +43,13 @@ def main():
     if args.solver_iterations < 1:
         parser.error("--solver-iterations must be positive")
 
+    if args.replay_steps < 1:
+        parser.error("--replay-steps must be positive")
+    if args.actor_worlds < 1 or args.horizon < 1:
+        parser.error("--actor-worlds and --horizon must be positive")
+    if args.actor_worlds * args.horizon < Config.critic_minibatches:
+        parser.error("The rollout must have at least one transition per critic minibatch")
+
     out = args.output or (
         Path.home() / "Documents/SteelPolicyData/G1Walking" / datetime.now().strftime("%Y%m%d-%H%M%S")
     )
@@ -57,9 +57,9 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     cfg = Config(
         num_envs=64,
-        pi_batch=24,
-        horizon=16,
-        buffer_steps=512,
+        pi_batch=args.actor_worlds,
+        horizon=args.horizon,
+        buffer_steps=args.replay_steps,
         wm_batch=128,
         wm_hidden="512,512,512",
         enc_hidden="512,256,128",
@@ -78,6 +78,8 @@ def main():
         **asdict(cfg),
         "collection_engine": "steel",
         "world_model": None,
+        "feedback_schedule": "metal_events",
+        "mirror_policy": args.mirror_policy,
         "solver_commit": os.environ.get("STEEL_SOLVER_COMMIT", "unknown"),
         "preset": "default",
         "backward_method": "single_pass_implicit_endpoint",
@@ -103,18 +105,20 @@ def main():
         nesterov=args.nesterov,
         solver_iterations=args.solver_iterations,
         physics_substeps=args.physics_substeps,
+        mirror_policy=args.mirror_policy,
     )
     run.init()
     log = RunLog(run, cfg, time.time(), meta)
     try:
-        log.checkpoint(0, 0.0, 0)
-        run.warmup(cfg.warmup_steps)
-        for step in range(1, cfg.iterations + 1):
-            with autorelease_pool():
-                stats = run.iteration()
-                if run.nonfinite or not np.isfinite([stats["pi"], stats["v"], stats["gn"]]).all():
-                    raise FloatingPointError(f"Nonfinite actor or critic update at step {step}")
-                log.add(step, stats)
+        with WalkWorkers() as run.workers:
+            log.checkpoint(0, 0.0, 0)
+            run.warmup(cfg.warmup_steps)
+            for step in range(1, cfg.iterations + 1):
+                with autorelease_pool():
+                    stats = run.iteration()
+                    if run.nonfinite or not np.isfinite([stats["pi"], stats["v"], stats["gn"]]).all():
+                        raise FloatingPointError(f"Nonfinite actor or critic update at step {step}")
+                    log.add(step, stats)
     finally:
         log.close()
         for tape in run.tapes:

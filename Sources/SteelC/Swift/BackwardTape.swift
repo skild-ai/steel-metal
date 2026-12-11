@@ -227,6 +227,7 @@ private final class EndpointCursorHandle {
     let lock = NSLock()
     let steps: [BackwardTapeHandle]
     let cursor: SteelBackwardTape.ReverseCursor
+    var hostSeeds, hostResults: MTLBuffer?
 
     init(_ steps: [BackwardTapeHandle]) throws {
         self.steps = steps
@@ -249,6 +250,37 @@ public func steelBackwardCursorCreate(
 @_cdecl("steel_backward_cursor_destroy")
 public func steelBackwardCursorDestroy(_ handle: OpaquePointer?) {
     if let handle { Unmanaged<EndpointCursorHandle>.fromOpaque(UnsafeRawPointer(handle)).release() }
+}
+
+@_cdecl("steel_backward_cursor_apply_host")
+public func steelBackwardCursorApplyHost(
+    _ handle: OpaquePointer?, _ start: UInt32, _ count: UInt32, _ input: UnsafePointer<Float>?,
+    _ dofs: UInt64, _ output: UnsafeMutablePointer<Float>?
+) -> steel_status {
+    steelCall {
+        let h = try unbox(handle, EndpointCursorHandle.self)
+        h.lock.lock()
+        defer { h.lock.unlock() }
+        let lo = Int(start), n = Int(count)
+        guard let input, let output, n > 0, lo + n <= h.steps.count else {
+            throw SteelCError.invalid("invalid host endpoint interval or buffers")
+        }
+        let first = h.steps[lo], width = first.tape.dofCount, device = first.sim.device
+        guard width > 0, UInt64(width) == dofs, n <= device.maxBufferLength / (20 * width) else {
+            throw SteelCError.invalid("incorrect host endpoint seed span")
+        }
+        let stride = 20 * width, bytes = n * stride
+        if h.hostSeeds == nil { h.hostSeeds = device.makeBuffer(length: 8 * width, options: .storageModeShared) }
+        if (h.hostResults?.length ?? 0) < bytes {
+            h.hostResults = device.makeBuffer(length: bytes, options: .storageModeShared)
+        }
+        guard let seeds = h.hostSeeds, let result = h.hostResults else {
+            throw SteelMetalRunError.scratchAllocationFailed(name: "host endpoint", bytes: max(bytes, 8 * width))
+        }
+        memcpy(seeds.contents(), input, 8 * width)
+        _ = try h.cursor.pull(start: lo, seeds: seeds, results: Array(repeating: result, count: n), resultStride: stride)
+        memcpy(output, result.contents(), bytes)
+    }
 }
 
 @_cdecl("steel_backward_cursor_apply_metal")

@@ -12,13 +12,14 @@ if [[ ! -x "$cache/venv/bin/python" ]]; then
     uv venv --python 3.12 "$cache/venv"
 fi
 python="$cache/venv/bin/python"
-uv pip install --quiet --python "$python" mlx==0.32.5 numpy==2.5.5
+uv pip install --quiet --python "$python" mlx==0.32.5 numpy==2.5.5 nanobind==3.1.0
 swift build --package-path "$root" -c release --product SteelC >&2
 bin="$(swift build --package-path "$root" -c release --show-bin-path)"
 export STEEL_METAL_LIB="$bin/libSteelC.dylib" STEEL_METAL_RESOURCES="$bin"
 export PYTHONDONTWRITEBYTECODE=1
 source_dir="$("$python" "$here/prepare.py" "$cache")"
-export PYTHONPATH="$root/python:$source_dir"
+feedback="$("$python" "$here/build_feedback.py" "$cache")"
+export PYTHONPATH="$root/python:$source_dir:$feedback"
 export STEEL_WALK_MOTIONS="$source_dir/data/lafan1_g1"
 export STEEL_SOLVER_COMMIT="$(git -C "$root" rev-parse HEAD)"
 exec "$python" -u "$here/train.py" "$@"
