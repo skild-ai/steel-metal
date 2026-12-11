@@ -11,7 +11,7 @@ with sm.Sim(arm, worlds=4) as sim:
 | Input | What the importer reads |
 | --- | --- |
 | URDF (`.urdf`) | Link inertias, joint frames and axes, limits, collision and visual geometry. In Python, `fixed_base=True` welds the root to the world. |
-| MJCF (`.xml`) | Body trees, defaults and includes, primitive or mesh geoms, joint actuators and supported connect, weld and scalar joint equalities. |
+| MJCF (`.xml`) | Body trees, defaults and includes, primitive or mesh geoms, joint actuators and supported connect, weld and scalar joint equalities. Position and velocity targets use joint units. The importer multiplies servo gains by `gear²` and force bounds by the magnitude of `gear`. |
 | USDA (`.usda`) | A subset of UsdPhysics in ASCII layers, including rigid bodies, colliders, mass properties and supported physics joints. |
 | Newton / `steel-webgpu` scene folder | A directory with `scene.json` and `scene.bin` (including all [steel-webgpu example scenes](https://github.com/skild-ai/steel-webgpu/tree/main/assets/scenes)). For a multi-world folder, `sm.load(path, world=i)` selects one local world with its shared scenery. `Sim(..., worlds=n)` replicates that selection. [Scene format](SceneFormat.md) |
 

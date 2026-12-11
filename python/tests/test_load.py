@@ -44,6 +44,30 @@ def test_urdf_scale_and_floating_base():
     assert one.coord_slice("world_to_base") == slice(0, 7)   # a free base: 7 coordinates
 
 
+@pytest.mark.parametrize("mode", ["serial", "colored"])
+@pytest.mark.parametrize("gear", [2, -3, 0])
+@pytest.mark.parametrize("drive,kp", [('position kp="100"', 100), ("velocity", 0)])
+def test_mjcf_geared_joint_drive(tmp_path, mode, gear, drive, kp):
+    path = tmp_path / "geared.xml"
+    path.write_text(f"""<mujoco><option gravity="0 0 0"/><worldbody>
+      <body name="slider" pos="0 0 2">
+        <joint name="j" type="slide" axis="1 0 0"/>
+        <geom type="sphere" size=".1" mass="1"/>
+      </body></worldbody><actuator>
+      <{drive} joint="j" kv="4" gear="{gear}" forcerange="-100 100"/>
+      </actuator></mujoco>""")
+    dt = 0.01
+    with sm.Sim(sm.load(path), worlds=1, solve_mode=mode, dt=dt) as sim:
+        sim.set_state([[0.1]], [[0.2]])
+        sim.step(1)
+        # Implicit Euler for a 1 kg mass. The transmission scales both gain terms twice.
+        k, d = kp * gear**2, 4 * gear**2
+        expected = (0.2 - dt * k * 0.1) / (1 + dt * d + dt**2 * k)
+        assert sim.joint_qd.numpy()[0, 0] == pytest.approx(expected, abs=2e-6)
+        if gear:
+            assert sim.links[0].effort_limit == pytest.approx(100 * abs(gear))
+
+
 def test_mjcf_biped_with_mesh_feet_steps_on_contacts():
     model = sm.load(FIXTURES / "hopper.xml")
     assert "left_knee" in model.joint_names and "torso" in model.link_names

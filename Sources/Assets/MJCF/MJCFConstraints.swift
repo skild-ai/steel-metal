@@ -48,15 +48,20 @@ extension MJCFBuilder {
                 report.convert(
                     path, nil, "joint \(jointName) is also driven by \(previous); this actuator's gains replace those")
             }
+            // Targets are in joint units. Gear scales both the sensed motion and
+            // the returned force, but an actuator force limit passes through it once.
+            let gainScale = gear * gear
+            let jointBound = gear == 0 ? nil : bound.map { abs(gear) * $0 }
             let target = scene.joints[j].position?.first ?? 0
             switch e.name {
             case "position":
                 scene.joints[j].dofs[0].drive = .init(
-                    stiffness: try a.number("kp") ?? 1, damping: try a.number("kv") ?? 0,
-                    targetPosition: target, maxForce: bound)
+                    stiffness: (try a.number("kp") ?? 1) * gainScale, damping: (try a.number("kv") ?? 0) * gainScale,
+                    targetPosition: target, maxForce: jointBound)
                 scene.actuators.append(.init(name: name, joint: j, kind: .position, gear: gear, controlRange: range))
             case "velocity":
-                scene.joints[j].dofs[0].drive = .init(stiffness: 0, damping: try a.number("kv") ?? 1, maxForce: bound)
+                scene.joints[j].dofs[0].drive = .init(
+                    stiffness: 0, damping: (try a.number("kv") ?? 1) * gainScale, maxForce: jointBound)
                 scene.actuators.append(.init(name: name, joint: j, kind: .velocity, gear: gear, controlRange: range))
             default:
                 if bound != nil {
