@@ -328,6 +328,62 @@ final class ColoredSolverTests: XCTestCase {
         XCTAssertGreaterThan(fast.statistics.peakDetectedContacts, 64, "test must exercise n > 64 cooperative patch path")
     }
 
+    func testLargePatchCooperativeMultiStaticShapesMatchesSequenced() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        var input = ColoredSceneInput(name: "large compound patch multi-static")
+        input.gravity = SIMD3(0, 0, -9.81)
+        input.substeps = 4
+        input.iterations = 12
+        input.options.sleeping = true
+        input.options.sleepQuietTime = 0.25
+
+        // Three static shapes (body = -1) at slightly staggered heights and distinct frictions so
+        // shared_static / fast_static_gap computes distinct per-static-shape minimum gaps within one unit.
+        for tile in 0..<3 {
+            let x = Double(tile) * 1.6
+            let z = -0.5 + Double(tile) * 0.001
+            var tileShape = input.box(
+                body: -1,
+                pose: .init(position: SIMD3(x, 0, z)),
+                halfExtents: SIMD3(0.75, 4.0, 0.5),
+                friction: 0.4 + Double(tile) * 0.2
+            )
+            tileShape.group = 1
+            input.shapes.append(tileShape)
+        }
+
+        // One dynamic compound body with 24 flat boxes spanning all three static tiles (> 64 contacts).
+        var body = ColoredSceneInput.Body(
+            mass: 12,
+            inertia: [3, 0, 0, 0, 3, 0, 0, 0, 3],
+            centreOfMass: .zero,
+            pose: .init(position: SIMD3(0, 0, 0.105))
+        )
+        body.twist = (linear: SIMD3(0.25, 0.1, 0), angular: .zero)
+        input.bodies.append(body)
+        for i in 0..<24 {
+            let tile = i / 8
+            let local = i % 8
+            let x = Double(tile) * 1.6 + Double(local % 4 - 1) * 0.28 - 0.14
+            let y = Double(local / 4) * 0.35 - 0.175
+            let boxPose = ColoredSceneInput.Pose(position: SIMD3(x, y, 0))
+            var shape = input.box(body: 0, pose: boxPose, halfExtents: SIMD3(0.08, 0.08, 0.1), friction: 0.6)
+            shape.group = 1
+            input.shapes.append(shape)
+        }
+
+        let fast = try ColoredSolver(
+            scene: ColoredScenePacker.pack(input, capacities: nil, sequenced: false), device: device, keepsGPUWarm: false)
+        let sequenced = try ColoredSolver(
+            scene: ColoredScenePacker.pack(input, capacities: nil, sequenced: true), device: device, keepsGPUWarm: false)
+        for frame in 0..<30 {
+            try step(fast, frames: 1)
+            try step(sequenced, frames: 1)
+            XCTAssertEqual(poses(fast), poses(sequenced), "multi-static large patch frame \(frame)")
+        }
+        XCTAssertGreaterThan(fast.statistics.peakDetectedContacts, 64, "test must exercise n > 64 cooperative patch path")
+    }
+
     func testImplicitPassiveDampingStableForLowInertiaArticulation() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         var input = ColoredSceneInput(name: "low inertia damped pendulum")

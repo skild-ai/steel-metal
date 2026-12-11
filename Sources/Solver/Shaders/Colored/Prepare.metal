@@ -1304,14 +1304,9 @@ struct Prepare {
         }
 
         const bool free_angular = ANG && (a < 0 || table.kind(a) < 2u) && (b < 0 || table.kind(b) < 2u);
-        // Flat and faceted contacts form a handful of coplanar regions; a curved compound
-        // (hundreds of distinct face normals) would otherwise serialize hundreds of cooperative
-        // scans and barriers. After the deepest regions take anchors, remaining contacts keep
-        // their per-contact Coulomb friction (role = 1).
-        constexpr uint max_cooperative_groups = 16u;
         uint groups = 0u;
         uint cursor = first_row;
-        while (groups < max_cooperative_groups) {
+        while (true) {
             if (worker == 0u) {
                 while (cursor < end && as_type<uint>(rows[cursor * ROWS + PO + 3u].x) != MAXC) ++cursor;
                 shared_word = cursor;
@@ -1649,20 +1644,9 @@ struct Prepare {
                 threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
             }
         }
-        if (groups == max_cooperative_groups) {
-            for (uint i = cursor + worker; i < end; i += PWG) {
-                if (as_type<uint>(rows[i * ROWS + PO + 3u].x) == MAXC) {
-                    rows[i * ROWS + PO + 3u].x = as_type<float>(~0u);
-                    rows[i * ROWS + PO].w = 1.0f;
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-        }
         if (groups > 1u) {
             for (uint i = first_row + worker; i < end; i += PWG) {
-                const uint g = as_type<uint>(rows[i * ROWS + PO + 3u].x);
-                if (g == ~0u) continue;
-                rows[i * ROWS + PO + 3u].x = as_type<float>(g | patch_multi);
+                rows[i * ROWS + PO + 3u].x = as_type<float>(as_type<uint>(rows[i * ROWS + PO + 3u].x) | patch_multi);
                 rows[i * ROWS + PO + 1u].w = as_type<float>(as_type<uint>(rows[i * ROWS + PO + 1u].w) | patch_multi);
             }
         }
