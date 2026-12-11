@@ -92,6 +92,8 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
                                          device float* blkL [[buffer(19)]],
                                          device float* blkG [[buffer(20)]],
                                          device int* blkStatus [[buffer(21)]],
+                                         const device uint* rowSolveAux [[buffer(22)]],
+                                         device ulong* blkPatchMask [[buffer(23)]],
                                          threadgroup float* sDense [[threadgroup(0)]],
                                          uint w [[threadgroup_position_in_grid]],
                                          uint lane [[thread_index_in_simdgroup]]) {
@@ -281,6 +283,7 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
     device float* wCreg = blkCreg + w * (3 * PINCH_KMAX);
     device float* wL = blkL + w * PINCH_KMAX;
     device float* wG = blkG + w * PINCH_GCAP;
+    device ulong* wPatchMask = blkPatchMask + w * (3 * PINCH_KMAX);
 
     threadgroup int blkContactRows[PINCH_KMAX];
     threadgroup int tgNg;
@@ -367,22 +370,52 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
                     const int need = (t1 >= 0 && t2 >= 0) ? 3 : 1;
                     if (rowCursor - rowStart + need > PINCH_NB) break;
                     const int nLocal = rowCursor - rowStart;
+                    const uint gr = rowBase + uint(r);
+                    const bool hardTarget = (rowSolveAux[gr] & CONTACT_HARD_TARGET) != 0u;
                     wRowId[rowCursor] = r;
-                    wCreg[rowCursor] = P.contactRegularization;
+                    // Match steel_solve_row & Newton's ImmediateBlock: g * max(diag - cfm, 0), 0 on hard targets.
+                    wCreg[rowCursor] = hardTarget ? 0.0f : (P.contactRegularization * max(rowDiag[gr] - P.cfm, 0.0f));
                     wMu[rowCursor] = (t1 >= 0 && t2 >= 0) ? max(rowMu[rowBase + uint(t1)], 0.0f) : 0.0f;
+                    wPatchMask[rowCursor] = 1ull << uint(nLocal);
                     rowCursor++;
                     if (t1 >= 0 && t2 >= 0) {
                         wRowId[rowCursor] = t1;
                         wCreg[rowCursor] = 0.0f;
                         wMu[rowCursor] = -float(nLocal + 1);
+                        wPatchMask[rowCursor] = 0ull;
                         rowCursor++;
                         wRowId[rowCursor] = t2;
                         wCreg[rowCursor] = 0.0f;
                         wMu[rowCursor] = -float(nLocal + 1);
+                        wPatchMask[rowCursor] = 0ull;
                         rowCursor++;
                     }
                 }
                 const int n = rowCursor - rowStart;
+                // Populate pooled patch-load bitmasks when newtonFriction == 2 (matching steel_friction_load).
+                if (P.newtonFriction == 2) {
+                    for (int a = 0; a < n; ++a) {
+                        if (wMu[rowStart + a] >= 0.0f && a + 2 < n && wMu[rowStart + a + 1] < 0.0f) {
+                            const uint gt1 = rowBase + uint(wRowId[rowStart + a + 1]);
+                            const int packedLoad = rowBlockMeta[gt1 * 8 + 5];
+                            if (packedLoad > 0) {
+                                const int firstR = packedLoad >> FP_LOAD_SHIFT;
+                                const uint maskR = uint(packedLoad) & ((1u << FP_LOAD_SHIFT) - 1u);
+                                ulong pm = 0ull;
+                                for (int b = 0; b < n; ++b) {
+                                    if (wMu[rowStart + b] >= 0.0f) {
+                                        const int rb = wRowId[rowStart + b];
+                                        const int dk = rb - firstR;
+                                        if (dk >= 0 && dk < FP_LOAD_SHIFT && ((maskR & (1u << uint(dk))) != 0u)) {
+                                            pm |= (1ull << uint(b));
+                                        }
+                                    }
+                                }
+                                if (pm != 0ull) wPatchMask[rowStart + a] = pm;
+                            }
+                        }
+                    }
+                }
                 if (n <= 0 || wGoff[g] + n * n > PINCH_GCAP) {
                     flags |= 1;
                     break;
@@ -466,6 +499,7 @@ kernel void steel_pinch_solve(constant Params& P [[buffer(0)]],
                               const device float* blkCreg [[buffer(17)]],
                               const device float* blkL [[buffer(18)]],
                               const device float* blkG [[buffer(19)]],
+                              const device ulong* blkPatchMask [[buffer(20)]],
                               threadgroup float* sV [[threadgroup(0)]],
                               uint w [[threadgroup_position_in_grid]],
                               uint lane [[thread_index_in_simdgroup]]) {
@@ -497,14 +531,15 @@ kernel void steel_pinch_solve(constant Params& P [[buffer(0)]],
     const device float* wCreg = blkCreg + w * (3 * PINCH_KMAX);
     const device float* wL = blkL + w * PINCH_KMAX;
     const device float* wG = blkG + w * PINCH_GCAP;
+    const device ulong* wPatchMask = blkPatchMask + w * (3 * PINCH_KMAX);
 
-    const float cregScale = (P.velocityPass == 0) ? 1.0f : 0.0f;
     const bool friction = (P.frictionEnabled != 0);
 
     threadgroup float sU[PINCH_NB];
     threadgroup float sL0[PINCH_NB];
     threadgroup float sMu[PINCH_NB];
     threadgroup float sCregEff[PINCH_NB];
+    threadgroup ulong sPatchMask[PINCH_NB];
     threadgroup float sX[PINCH_NB];
     threadgroup float sY[PINCH_NB];
     threadgroup float sGrad[PINCH_NB];
@@ -546,11 +581,12 @@ kernel void steel_pinch_solve(constant Params& P [[buffer(0)]],
             sX[a] = l0;
             sY[a] = l0;
             sMu[a] = wMu[base + a];
-            sCregEff[a] = cregScale * wCreg[base + a];
+            sCregEff[a] = wCreg[base + a];
+            sPatchMask[a] = wPatchMask[base + a];
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        steel_pinch_apg_solve(n, wL[g], friction, sMat, sU, sL0, sMu, sCregEff, sX, sY, sGrad, lane);
+        steel_pinch_apg_solve(n, wL[g], friction, sMat, sU, sL0, sMu, sCregEff, sPatchMask, sX, sY, sGrad, lane);
 
         for (int a = int(lane); a < n; a += 32) {
             rowLambda[rowBase + uint(wRowId[base + a])] = sX[a];

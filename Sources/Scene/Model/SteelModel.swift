@@ -648,6 +648,10 @@ public struct SteelOptions: Sendable, Codable {
     /// Accelerate each immediate row sweep with Newton's gradient-restarted Nesterov momentum.
     /// Enable when constructing the solver.
     public var nesterovMomentum = false
+    /// Enable GPU-resident pinch block detection and exact Delassus block solves for opposed
+    /// grasps on light bodies (ported from skild-ai/newton#58). Off by default, matching Newton
+    /// for models without rod joints.
+    public var pinchBlocks = false
     /// Cap on the terminal-velocity sweeps an impact world runs beyond
     /// `velocityIterations`; nil keeps the full position budget. A lower cap
     /// trades completion accuracy for latency and must be qualified per task.

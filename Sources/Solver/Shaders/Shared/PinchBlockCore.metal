@@ -159,6 +159,7 @@ inline void steel_pinch_apg_solve(int n,
                                   const threadgroup float* sL0,
                                   const threadgroup float* sMu,
                                   const threadgroup float* sCregEff,
+                                  const threadgroup ulong* sPatchMask,
                                   threadgroup float* sX,
                                   threadgroup float* sY,
                                   threadgroup float* sGrad,
@@ -177,6 +178,8 @@ inline void steel_pinch_apg_solve(int n,
         const bool isNormal = active && (mu_a >= 0.0f);
         const int nSlot = (active && mu_a < 0.0f) ? (int(-mu_a + 0.5f) - 1) : -1;
         const float parentMu = (nSlot >= 0) ? sMu[nSlot] : 0.0f;
+        const uint parentMask = (nSlot >= 0) ? uint(sPatchMask[nSlot]) : 0u;
+        const bool pooledPatch = simd_any((nSlot >= 0) && parentMask != 0u && parentMask != (1u << uint(nSlot)));
         const bool isT1 = (nSlot >= 0) && (a == nSlot + 1);
         const bool isT2 = (nSlot >= 0) && (a == nSlot + 2);
         float x_a = l0_a;
@@ -197,11 +200,19 @@ inline void steel_pinch_apg_solve(int n,
 
             const float cand_a = y_a - step * grad_a;
             float xn_a = isNormal ? max(cand_a, 0.0f) : 0.0f;
-            const float parentXn = simd_shuffle(xn_a, ushort(max(nSlot, 0)));
+            float parentLoad = simd_shuffle(xn_a, ushort(max(nSlot, 0)));
+            if (pooledPatch) {
+                float sumLoad = 0.0f;
+                for (int b = 0; b < n; ++b) {
+                    const float xb = simd_shuffle(xn_a, ushort(b));
+                    if ((parentMask & (1u << uint(b))) != 0u) sumLoad += xb;
+                }
+                if (parentMask != 0u) parentLoad = sumLoad;
+            }
             const float partnerCand = simd_shuffle(cand_a, ushort(isT1 ? (a + 1) : max(a - 1, 0)));
             if (isT1 || isT2) {
                 if (friction && parentMu > 0.0f) {
-                    const float radius = max(parentMu * parentXn, 0.0f);
+                    const float radius = max(parentMu * parentLoad, 0.0f);
                     const float t1 = isT1 ? cand_a : partnerCand;
                     const float t2 = isT1 ? partnerCand : cand_a;
                     const float mag = sqrt(t1 * t1 + t2 * t2);
@@ -245,33 +256,45 @@ inline void steel_pinch_apg_solve(int n,
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
 
+            // Normals first so pooled patch anchors can sum all normal loads in their region.
             float rdot = 0.0f;
             float moved = 0.0f;
             for (int a = int(lane); a < n; a += 32) {
-                const float mu = sMu[a];
-                if (mu >= 0.0f) {
+                if (sMu[a] >= 0.0f) {
                     const float xn = max(sY[a] - step * sGrad[a], 0.0f);
                     rdot += sGrad[a] * (xn - sX[a]);
                     moved = max(moved, fabs(xn - sX[a]));
                     sGrad[a] = xn;
-                    if (a + 2 < n && sMu[a + 1] < 0.0f) {
-                        float t1 = 0.0f, t2 = 0.0f;
-                        if (friction && mu > 0.0f) {
-                            const float radius = max(mu * xn, 0.0f);
-                            t1 = sY[a + 1] - step * sGrad[a + 1];
-                            t2 = sY[a + 2] - step * sGrad[a + 2];
-                            const float mag = sqrt(t1 * t1 + t2 * t2);
-                            if (mag > radius) {
-                                const float sc = (mag > 0.0f) ? (radius / mag) : 0.0f;
-                                t1 *= sc;
-                                t2 *= sc;
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (int a = int(lane); a < n; a += 32) {
+                const float mu = sMu[a];
+                if (mu >= 0.0f && a + 2 < n && sMu[a + 1] < 0.0f) {
+                    float t1 = 0.0f, t2 = 0.0f;
+                    if (friction && mu > 0.0f) {
+                        ulong pm = sPatchMask[a];
+                        float load = sGrad[a];
+                        if (pm != 0ull && pm != (1ull << uint(a))) {
+                            load = 0.0f;
+                            for (int b = 0; b < n; ++b) {
+                                if ((pm & (1ull << uint(b))) != 0ull) load += sGrad[b];
                             }
                         }
-                        rdot += sGrad[a + 1] * (t1 - sX[a + 1]) + sGrad[a + 2] * (t2 - sX[a + 2]);
-                        moved = max(moved, max(fabs(t1 - sX[a + 1]), fabs(t2 - sX[a + 2])));
-                        sGrad[a + 1] = t1;
-                        sGrad[a + 2] = t2;
+                        const float radius = max(mu * load, 0.0f);
+                        t1 = sY[a + 1] - step * sGrad[a + 1];
+                        t2 = sY[a + 2] - step * sGrad[a + 2];
+                        const float mag = sqrt(t1 * t1 + t2 * t2);
+                        if (mag > radius) {
+                            const float sc = (mag > 0.0f) ? (radius / mag) : 0.0f;
+                            t1 *= sc;
+                            t2 *= sc;
+                        }
                     }
+                    rdot += sGrad[a + 1] * (t1 - sX[a + 1]) + sGrad[a + 2] * (t2 - sX[a + 2]);
+                    moved = max(moved, max(fabs(t1 - sX[a + 1]), fabs(t2 - sX[a + 2])));
+                    sGrad[a + 1] = t1;
+                    sGrad[a + 2] = t2;
                 }
             }
             rdot = simd_sum(rdot);

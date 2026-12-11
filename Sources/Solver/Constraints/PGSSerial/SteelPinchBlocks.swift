@@ -29,6 +29,7 @@ final class SteelPinchBlocks {
     let bBlkL: MTLBuffer
     let bBlkG: MTLBuffer
     let bBlkStatus: MTLBuffer
+    let bBlkPatchMask: MTLBuffer
 
     private let worldCount: Int
 
@@ -61,6 +62,7 @@ final class SteelPinchBlocks {
         bBlkL = makeZeroBuf(count: w * Self.kMax, stride: 4, label: "pinch blkL")
         bBlkG = makeZeroBuf(count: w * Self.gCap, stride: 4, label: "pinch blkG")
         bBlkStatus = makeZeroBuf(count: w, stride: 4, label: "pinch blkStatus", shared: true)
+        bBlkPatchMask = makeZeroBuf(count: w * 3 * Self.kMax, stride: 8, label: "pinch blkPatchMask")
     }
 
     /// Number of active pinch blocks detected on the most recent step for `world`.
@@ -103,6 +105,8 @@ final class SteelPinchBlocks {
         enc.setBuffer(bBlkL, offset: 0, index: 19)
         enc.setBuffer(bBlkG, offset: 0, index: 20)
         enc.setBuffer(bBlkStatus, offset: 0, index: 21)
+        enc.setBuffer(solver.bRowSolveAux, offset: 0, index: 22)
+        enc.setBuffer(bBlkPatchMask, offset: 0, index: 23)
         let worldDofs = max(solver.model.dofCount / max(worldCount, 1), 1)
         let denseBytes = ((worldDofs * 4) + 15) / 16 * 16
         enc.setThreadgroupMemoryLength(denseBytes, index: 0)
@@ -138,6 +142,7 @@ final class SteelPinchBlocks {
         enc.setBuffer(bBlkCreg, offset: 0, index: 17)
         enc.setBuffer(bBlkL, offset: 0, index: 18)
         enc.setBuffer(bBlkG, offset: 0, index: 19)
+        enc.setBuffer(bBlkPatchMask, offset: 0, index: 20)
         let velBytes = ((worldDofs * 4) + 15) / 16 * 16
         enc.setThreadgroupMemoryLength(velBytes, index: 0)
         enc.dispatchThreadgroups(

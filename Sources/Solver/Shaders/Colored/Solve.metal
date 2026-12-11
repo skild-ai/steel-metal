@@ -2797,7 +2797,9 @@ struct Solve {
                 sweep(worker, mode, colors, it, phase_all);
             }
         }
+#if PINCH_BLOCKS
         solve_pinch_blocks(worker, units);
+#endif
         if (VELITERS > 0u) {
             enter_velocity_pass(worker, units);
             velocity_pass = true;
@@ -2810,7 +2812,10 @@ struct Solve {
     }
 
 
-    // Exact shared-body Delassus entry G[(rowP, dirP), (rowQ, dirQ)] for ColoredSolver contact rows.
+#if PINCH_BLOCKS
+    // Shared-body Delassus entry G[(rowP, dirP), (rowQ, dirQ)] for ColoredSolver contact rows.
+    // Exact for shared free bodies and single links; omits cross-link coupling between two
+    // distinct links of the same articulation (e.g., two fingers on one gripper).
     // dir: 0 = normal, 1 = tangent 1, 2 = tangent 2.
     float colored_pinch_dot(uint rowP, uint dirP, int aP, int bP,
                             uint rowQ, uint dirQ, int aQ, int bQ) const {
@@ -2838,8 +2843,9 @@ struct Solve {
         return sum;
     }
 
-    // GPU-resident Pinch Block detection and exact Delassus block solve for ColoredSolver,
+    // GPU-resident Pinch Block detection and block solve for ColoredSolver (gated by PINCH_BLOCKS),
     // using Shared/PinchBlockCore.metal (zero extra buffers, zero extra dispatches).
+    // Components larger than CKG (10 contacts / 30 rows) are truncated to the first CKG contacts.
     void solve_pinch_blocks(uint worker, uint units) {
         if (pinch_sram == nullptr || units == 0u || params.iterations == 0u) {
             return;
@@ -2875,6 +2881,7 @@ struct Solve {
         threadgroup int* tgMeta = reinterpret_cast<threadgroup int*>(pinch_sram + 1696); // [4]: k, anyCore, solved, n
         threadgroup int* blkRowId = tgMeta + 4;        // [32]
         threadgroup int* blkDir = blkRowId + 32;       // [32], ends at 1764
+        threadgroup ulong* sPatchMask = reinterpret_cast<threadgroup ulong*>(pinch_sram + 1764); // [32 * 2 = 64], ends at 1828
 
         if (worker == 0u) {
             tgMeta[0] = 0;
@@ -3041,10 +3048,29 @@ struct Solve {
                                         blkDir[n] = 0;
                                         sMu[n] = hasFric ? mu : 0.0f;
                                         sCreg[n] = (COMPL == 1u) ? rows[o + CO].x : 0.0f;
+                                        sPatchMask[n] = 1ull << uint(nLocal);
                                         n++;
                                         if (hasFric) {
-                                            blkRowId[n] = int(r); blkDir[n] = 1; sMu[n] = -float(nLocal + 1); sCreg[n] = 0.0f; n++;
-                                            blkRowId[n] = int(r); blkDir[n] = 2; sMu[n] = -float(nLocal + 1); sCreg[n] = 0.0f; n++;
+                                            blkRowId[n] = int(r); blkDir[n] = 1; sMu[n] = -float(nLocal + 1); sCreg[n] = 0.0f; sPatchMask[n] = 0ull; n++;
+                                            blkRowId[n] = int(r); blkDir[n] = 2; sMu[n] = -float(nLocal + 1); sCreg[n] = 0.0f; sPatchMask[n] = 0ull; n++;
+                                        }
+                                    }
+                                    // Pool friction load across all block normal rows in the same patch unit (role == 2).
+                                    if (PATCH == 1u && EXTRA == 1u) {
+                                        for (int a = 0; a < n; ++a) {
+                                            if (sMu[a] >= 0.0f && a + 2 < n && sMu[a + 1] < 0.0f) {
+                                                const uint rA = uint(blkRowId[a]);
+                                                if (rows[rA * ROWS + PO].w == 2.0f) {
+                                                    const uint uA = unit_of_row(rA);
+                                                    ulong pm = 0ull;
+                                                    for (int b = 0; b < n; ++b) {
+                                                        if (sMu[b] >= 0.0f && unit_of_row(uint(blkRowId[b])) == uA) {
+                                                            pm |= (1ull << uint(b));
+                                                        }
+                                                    }
+                                                    if (pm != 0ull) sPatchMask[a] = pm;
+                                                }
+                                            }
                                         }
                                     }
                                     tgMeta[3] = n;
@@ -3092,6 +3118,13 @@ struct Solve {
                                 bias = F_ANCHOR_BETA * dot(dir, e) / params.dt;
                             }
                             sU[lane] = dot(dir, point_velocity(ta, ra, tb, rb)) + bias;
+                            if (d == 0u) {
+                                // Match colored sweep's position-pass regularization weight: creg = ((1 - w) / w) * diag + compliance.
+                                const float w = rows[o + 5u].w;
+                                const float gnn = sMat[lane * 33 + lane];
+                                const float regW = (w > 1.0e-6f && w < 1.0f) ? ((1.0f - w) / w) * gnn : 0.0f;
+                                sCreg[lane] = regW + ((COMPL == 1u) ? rows[o + CO].x : 0.0f);
+                            }
                             const float4 lam = rows[o + 6u];
                             const float l0 = (d == 0u) ? lam.x : ((d == 1u) ? lam.y : lam.z);
                             sL0[lane] = l0;
@@ -3101,7 +3134,7 @@ struct Solve {
                         simdgroup_barrier(mem_flags::mem_threadgroup);
 
                         const float pinchL = steel_pinch_lipschitz(n, sMat, 33, sCreg, sG, sY, lane);
-                        steel_pinch_apg_solve(n, pinchL, true, sMat, sU, sL0, sMu, sCreg, sX, sY, sGrad, lane);
+                        steel_pinch_apg_solve(n, pinchL, true, sMat, sU, sL0, sMu, sCreg, sPatchMask, sX, sY, sGrad, lane);
 
                         // Apply updated impulses to rows, body_twist, and link_impulse on lane 0 (race-free).
                         if (lane == 0u) {
@@ -3112,8 +3145,24 @@ struct Solve {
                                 const uint r = uint(blkRowId[a]);
                                 const uint d = uint(blkDir[a]);
                                 const uint o = r * ROWS;
-                                if (d == 0u) rows[o + 6u].x = sX[a];
-                                else if (d == 1u) rows[o + 6u].y = sX[a];
+                                if (d == 0u) {
+                                    rows[o + 6u].x = sX[a];
+                                    if (PATCH == 1u && EXTRA == 1u) {
+                                        const float role = rows[o + PO].w;
+                                        if (role != 1.0f) {
+                                            const uint uPatch = unit_of_row(r);
+                                            const bool multi = (as_type<uint>(rows[o + PO + 1u].w) & patch_multi) != 0u;
+                                            const uint pg = multi ? as_type<uint>(rows[o + PO + 3u].x) : 0u;
+                                            if (!multi || !(pg & patch_multi)) {
+                                                add_unit_load(uPatch, dl);
+                                            } else {
+                                                const uint owner = pg & ~patch_multi;
+                                                if (region_cache_offset) cached_unit_loads[region_cache_offset + owner] += dl;
+                                                else rows[owner * ROWS + PO + 2u].w += dl;
+                                            }
+                                        }
+                                    }
+                                } else if (d == 1u) rows[o + 6u].y = sX[a];
                                 else rows[o + 6u].z = sX[a];
                                 const uint u = unit_of_row(r);
                                 const uint key = atomic_load_explicit(&schedule[S_UKEY + u], memory_order_relaxed);
@@ -3154,6 +3203,7 @@ struct Solve {
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
+#endif
 
     // After the last sweep: the warm-start tables, integration, and what the next substep and
     // the host read.
@@ -3227,9 +3277,11 @@ struct Solve {
             sweep_colors(worker, sweep_mode(step.previous), min(step.dispatched, exact_colors), colors,
                          step.previous >> sweep_iteration_shift, sweep_phase(step.previous));
             finish_sweep(worker, sweep_mode(step.previous), sweep_phase(step.previous));
+#if PINCH_BLOCKS
             if (!was_velocity && (step.next == 0u || velocity)) {
                 solve_pinch_blocks(worker, units);
             }
+#endif
         }
         if (step.next == 0u) {
             return;
@@ -3330,8 +3382,10 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
                 exact_colors,
                 false};
     stage.pins = pin_rows;
-    threadgroup float pinch_sram[1764];
+#if PINCH_BLOCKS
+    threadgroup float pinch_sram[1828];
     stage.pinch_sram = pinch_sram;
+#endif
     stage.run_between(worker, step);
 }
 
@@ -3550,24 +3604,27 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
 #if (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 2048 * 4 + NCOL * 4 + NBP * 48 <= 32768)
     threadgroup atomic_uint shared_acc_cache[NBP * 12u];
     stage.tg_shared_acc = shared_acc_cache;
-#if (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 2048 * 4 + NCOL * 4 + NBP * 48 + 1764 * 4 <= 32768)
-    threadgroup float pinch_sram[1764];
+#if PINCH_BLOCKS && (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 2048 * 4 + NCOL * 4 + NBP * 48 + 1828 * 4 <= 32768)
+    threadgroup float pinch_sram[1828];
     stage.pinch_sram = pinch_sram;
 #endif
-#elif (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 2048 * 4 + NCOL * 4 + 1764 * 4 <= 32768)
-    threadgroup float pinch_sram[1764];
+#elif PINCH_BLOCKS && (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 2048 * 4 + NCOL * 4 + 1828 * 4 <= 32768)
+    threadgroup float pinch_sram[1828];
     stage.pinch_sram = pinch_sram;
 #endif
 #elif WIDE == 0 && BIG == 0 && NEST == 0 && NPIN == 0 \
     && (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + NBP * 48 <= 32768)
     threadgroup atomic_uint shared_acc_cache[NBP * 12u];
     stage.tg_shared_acc = shared_acc_cache;
-#if (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + NBP * 48 + 1764 * 4 <= 32768)
-    threadgroup float pinch_sram[1764];
+#if PINCH_BLOCKS && (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + NBP * 48 + 1828 * 4 <= 32768)
+    threadgroup float pinch_sram[1828];
     stage.pinch_sram = pinch_sram;
 #endif
-#elif (BIG == 1) || (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 1764 * 4 <= 32768)
-    threadgroup float pinch_sram[1764];
+#elif PINCH_BLOCKS && BIG == 1 && (NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 1828 * 4 <= 32768)
+    threadgroup float pinch_sram[1828];
+    stage.pinch_sram = pinch_sram;
+#elif PINCH_BLOCKS && BIG == 0 && (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 1828 * 4 <= 32768)
+    threadgroup float pinch_sram[1828];
     stage.pinch_sram = pinch_sram;
 #endif
     stage.run(worker);

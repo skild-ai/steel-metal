@@ -1346,16 +1346,32 @@ public final class SteelMetalSolver {
             repeating: nil, count: externalPairCapacity)
         externalActiveIdentities.removeAll(keepingCapacity: true)
         externalReservedIdentities = Array(repeating: false, count: externalPairCapacity)
-        // Automatically enable GPU-resident pinch blocks for both articulated contact responses
-        // (immediate and propagation) whenever any world holds >= 2 moving articulations
-        // (including free bodies) and world DOFs fit threadgroup SRAM (<= 1024 DOFs/world).
+        // Enable GPU-resident pinch blocks when opted in (SteelOptions.pinchBlocks) and the world
+        // matches the block's Coulomb-disk contact model: >= 2 articulations with at least one
+        // non-free articulation (Newton's _worlds_can_pinch), <= 1024 DOFs/world, and no compliance,
+        // coupled friction cone, adhesion, or angular/torsion friction.
         var artsPerWorld = [Int](repeating: 0, count: max(model.worldCount, 1))
+        var hasNonFreeArt = false
         for a in 0..<model.articulationCount {
             let w = Int(model.articulationWorld[a])
             if w >= 0 && w < artsPerWorld.count { artsPerWorld[w] += 1 }
+            let jStart = Int(model.articulationJointStart[a])
+            let jCount = Int(model.articulationJointStart[a + 1]) - jStart
+            if jCount > 1 || (jCount == 1 && model.jointType[jStart] != SteelJointType.free.rawValue) {
+                hasNonFreeArt = true
+            }
         }
         let maxArtsInWorld = artsPerWorld.max() ?? 0
-        let wantsPinchBlocks = maxArtsInWorld >= 2 && worldDofs > 0 && worldDofs <= 1024
+        let compatibleContactModel = !options.contactCompliance
+            && options.frictionModel.coupledMode == 0
+            && !adhesive
+            && !torsion
+        let wantsPinchBlocks = options.pinchBlocks
+            && compatibleContactModel
+            && maxArtsInWorld >= 2
+            && hasNonFreeArt
+            && worldDofs > 0
+            && worldDofs <= 1024
 
         if articulatedContactResponse == .propagation {
             // First half stores int2(bodyA, bodyB); when pinch blocks are active, second half stores octahedral normals.
@@ -3209,7 +3225,7 @@ public final class SteelMetalSolver {
         func encodeGS(_ pp: inout Params, rhs: MTLBuffer) {
             if let propagation {
                 propagation.encodeSolve(self, enc, params: &pp, rhs: rhs)
-                if let pinch = pinchBlocks, pp.velocityPass == 0, pp.positionPhase != 2, pp.iterations > 0 {
+                if let pinch = pinchBlocks, pp.velocityPass == 0, pp.iterations > 0 {
                     pinch.encodeSolve(self, enc, params: &pp, rhs: rhs)
                 }
                 return
@@ -3270,7 +3286,7 @@ public final class SteelMetalSolver {
             }
 
             encodeSingleGS(&pp)
-            if let pinch = pinchBlocks, pp.velocityPass == 0, pp.positionPhase != 2, pp.iterations > 0 {
+            if let pinch = pinchBlocks, pp.velocityPass == 0, pp.iterations > 0 {
                 pinch.encodeSolve(self, enc, params: &pp, rhs: rhs)
             }
         }

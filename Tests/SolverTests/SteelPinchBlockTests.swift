@@ -85,15 +85,32 @@ final class SteelPinchBlockTests: XCTestCase {
     }
 
     func testUnpinchedFreeBodyOnGroundTriggersZeroBlocks() throws {
+        // Two free boxes alone (no non-free articulation) do not enable pinch blocks even when opted in.
         let boxA = SteelSystemTests.freeBox(half: F3(0.03, 0.03, 0.03), mass: 0.1, at: F3(-0.2, 0, 0.032))
         let boxB = SteelSystemTests.freeBox(half: F3(0.03, 0.03, 0.03), mass: 0.1, at: F3(0.2, 0, 0.032))
-        var model = SteelModel(articulations: [boxA, boxB], worlds: 1, gravity: F3(0, 0, -9.81))
-        model.groundEnabled = true
+        var freeOnly = SteelModel(articulations: [boxA, boxB], worlds: 1, gravity: F3(0, 0, -9.81))
+        freeOnly.groundEnabled = true
         var opts = SteelOptions()
         opts.iterations = 8
+        opts.pinchBlocks = true
+        let freeSolver = try SteelMetalSolver(model: freeOnly, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 128))
+        XCTAssertNil(freeSolver.pinchBlocks, "Free-body-only worlds without an articulated body should not allocate pinch blocks")
+
+        // Default SteelOptions.pinchBlocks == false leaves pinch blocks disabled.
+        let gripper = heavyGripper(zStart: 0.04, jawHalf: F3(0.015, 0.04, 0.02))
+        var model = SteelModel(articulations: [gripper, boxA], worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        var defaultOpts = SteelOptions()
+        defaultOpts.iterations = 8
+        let defaultSolver = try SteelMetalSolver(model: model, options: defaultOpts, capacity: SteelCapacity(maxRowsPerWorld: 128))
+        XCTAssertNil(defaultSolver.pinchBlocks, "Pinch blocks must be off by default")
+
+        // With pinchBlocks enabled on an articulated world, static-ground-only contacts trigger zero blocks.
         let solver = try SteelMetalSolver(model: model, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 128))
-        XCTAssertNotNil(solver.pinchBlocks, "Two-articulation world should initialize SteelPinchBlocks automatically")
-        let state = SteelState(model: model)
+        XCTAssertNotNil(solver.pinchBlocks)
+        var state = SteelState(model: model)
+        state.q[1] = -0.06; state.q[2] = -0.06
+        state.targetPos[1] = -0.06; state.targetPos[2] = -0.06
         solver.upload(state)
         try solver.run(steps: 20, dt: 1.0 / 240.0)
         XCTAssertEqual(solver.pinchBlocks?.detectedBlockCount(world: 0), 0,
@@ -112,6 +129,7 @@ final class SteelPinchBlockTests: XCTestCase {
         var opts = SteelOptions()
         opts.iterations = 8
         opts.velocityIterations = 2
+        opts.pinchBlocks = true
         let solver = try SteelMetalSolver(model: model, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 256))
         XCTAssertNotNil(solver.pinchBlocks)
 
@@ -174,6 +192,7 @@ final class SteelPinchBlockTests: XCTestCase {
         var opts = SteelOptions()
         opts.iterations = 8
         opts.velocityIterations = 2
+        opts.pinchBlocks = true
         let solver = try SteelMetalSolver(model: model, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 384))
         XCTAssertNotNil(solver.pinchBlocks)
 
@@ -237,6 +256,7 @@ final class SteelPinchBlockTests: XCTestCase {
         var opts = SteelOptions()
         opts.iterations = 8
         opts.velocityIterations = 2
+        opts.pinchBlocks = true
         let solver = try SteelMetalSolver(model: model, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 256))
         XCTAssertNotNil(solver.pinchBlocks)
 
@@ -281,6 +301,7 @@ final class SteelPinchBlockTests: XCTestCase {
         var opts = SteelOptions()
         opts.iterations = 8
         opts.velocityIterations = 2
+        opts.pinchBlocks = true
         let solver = try SteelMetalSolver(model: model, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 256))
         XCTAssertNotNil(solver.pinchBlocks)
 
@@ -351,6 +372,7 @@ final class SteelPinchBlockTests: XCTestCase {
             var opts = SteelOptions()
             opts.iterations = 8
             opts.velocityIterations = 2
+            opts.pinchBlocks = true
             let solver = try SteelMetalSolver(
                 model: model, options: opts,
                 capacity: SteelCapacity(maxRowsPerWorld: isChain ? 384 : 256),
@@ -405,6 +427,7 @@ final class SteelPinchBlockTests: XCTestCase {
             var opts = SteelOptions()
             opts.iterations = 8
             opts.velocityIterations = 2
+            opts.pinchBlocks = true
             var state = SteelState(model: model)
             state.q[1] = -0.06; state.q[2] = -0.06
             state.targetPos[1] = -0.06; state.targetPos[2] = -0.06
@@ -438,5 +461,69 @@ final class SteelPinchBlockTests: XCTestCase {
             XCTAssertGreaterThan(z, isChain ? 0.08 : 0.20,
                                  "Colored pinched payload should lift cleanly (isChain=\(isChain), z=\(z))")
         }
+    }
+
+    func testPinchBlocksReducePenetrationVsPlainPGS() throws {
+        // Direct A/B control comparison: at 4 iterations on a 40:1 heavy-jaws grasp,
+        // enabling pinchBlocks reduces peak contact penetration dramatically vs plain PGS.
+        func runMaxPen(pinch: Bool, regularization: Float = 0.0) throws -> (penMM: Float, finalZ: Float) {
+            let boxHalf = F3(0.02, 0.03, 0.025)
+            let freeObj = SteelSystemTests.freeBox(half: boxHalf, mass: 0.05, at: F3(0, 0, boxHalf.z + 0.001))
+            let gripper = heavyGripper(zStart: boxHalf.z + 0.002, jawHalf: F3(0.015, 0.04, 0.020))
+            var model = SteelModel(articulations: [gripper, freeObj], worlds: 1, gravity: F3(0, 0, -9.81))
+            model.groundEnabled = true
+            model.groundFriction = 0.8
+
+            var opts = SteelOptions()
+            opts.iterations = 4
+            opts.velocityIterations = 2
+            opts.contactRegularization = regularization
+            opts.pinchBlocks = pinch
+            let solver = try SteelMetalSolver(model: model, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 256))
+            if pinch { XCTAssertNotNil(solver.pinchBlocks) } else { XCTAssertNil(solver.pinchBlocks) }
+
+            var state = SteelState(model: model)
+            state.q[1] = -0.06; state.q[2] = -0.06
+            state.targetPos[1] = -0.06; state.targetPos[2] = -0.06
+            solver.upload(state)
+
+            var maxPen: Float = 0
+            for step in 0..<168 {
+                if step < 60 {
+                    let s = Float(step + 1) / 60.0
+                    state.targetPos[0] = 0.0
+                    state.targetPos[1] = -0.06 + s * (0.06 - 0.033)
+                    state.targetPos[2] = state.targetPos[1]
+                } else {
+                    let s = min(1.0, Float(step - 59) / 80.0)
+                    state.targetPos[0] = 0.25 * s
+                    state.targetPos[1] = -0.033
+                    state.targetPos[2] = -0.033
+                }
+                solver.uploadControls(state)
+                try solver.run(steps: 1, dt: 1.0 / 240.0)
+                if step % 6 == 0 {
+                    let snap = solver.debugSnapshot()
+                    let phi = solver.bRowPhi.contents().assumingMemoryBound(to: Float.self)
+                    for r in 0..<snap.rowCount where snap.rowTypes[r] == 0 { maxPen = max(maxPen, -phi[r]) }
+                }
+            }
+            solver.download(into: &state)
+            XCTAssertTrue(state.q.allSatisfy(\.isFinite))
+            return (maxPen * 1000.0, state.q[3 + 2])
+        }
+
+        let off = try runMaxPen(pinch: false)
+        let on = try runMaxPen(pinch: true)
+        XCTAssertGreaterThan(on.finalZ, 0.20)
+        XCTAssertLessThan(on.penMM, off.penMM * 0.25,
+                          "Pinch blocks should cut peak penetration by >4x vs plain PGS (on=\(on.penMM)mm, off=\(off.penMM)mm)")
+
+        // Verify positive contactRegularization (g * diag units) stays stable and still beats plain PGS.
+        let regOff = try runMaxPen(pinch: false, regularization: 0.01)
+        let regOn = try runMaxPen(pinch: true, regularization: 0.01)
+        XCTAssertGreaterThan(regOn.finalZ, 0.20)
+        XCTAssertLessThan(regOn.penMM, regOff.penMM * 0.5,
+                          "Regularized pinch blocks (g=0.01) should beat plain PGS (on=\(regOn.penMM)mm, off=\(regOff.penMM)mm)")
     }
 }
