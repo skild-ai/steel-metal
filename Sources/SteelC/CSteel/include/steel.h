@@ -727,6 +727,7 @@ steel_status steel_backward_copy_impulse_history(steel_backward_tape* tape, uint
 /* Buffer 19 is the executed step response [world, 2, output DOF, 5, input DOF].
  * Export materializes the response once. steel_backward_apply transposes its seed directly. */
 steel_status steel_backward_has_executed_response(steel_backward_tape* tape, uint32_t* present);
+steel_status steel_backward_set_implicit_regularization(steel_backward_tape* tape, float regularization);
 steel_status steel_backward_has_constraint_response(steel_backward_tape* tape, uint32_t* present);
 steel_status steel_backward_rigid_rotation_count(steel_backward_tape* tape, uint32_t* count);
 /* Row capacity per world for the recorded basis and contact-geometry slopes. */

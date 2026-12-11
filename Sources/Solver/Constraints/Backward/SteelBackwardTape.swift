@@ -96,6 +96,9 @@ public final class SteelBackwardTape {
     private var encoded = 0
     public let dofCount: Int
     public let siteCount: Int = 0
+    public var implicitRegularization: Float = 0 {
+        didSet { constraintSolution?.implicitRegularization = implicitRegularization }
+    }
     public var forwardGPUTime: Double { resident.lastGPUTime }
 
     public init(
@@ -465,6 +468,7 @@ public final class SteelBackwardTape {
                 guard let solution = t.constraintSolution,
                     let command = solver.queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder()
                 else { throw SteelMetalRunError.commandEncoderUnavailable }
+                solution.implicitRegularization = t.implicitRegularization
                 do {
                     if let diagnostics { memset(diagnostics.contents(), 0, diagnosticBytes) }
                     let initial = try t.executedResponse.encode(
@@ -512,6 +516,7 @@ public final class SteelBackwardTape {
             throw SteelConfigurationError.unsupported(
                 "tape requires a completed recording and distinct, correctly sized Metal buffers")
         }
+        constraintSolution.implicitRegularization = implicitRegularization
         try executedResponse.encode(
             solver, constraintSolution, encoder: enc, inputs: stateSeeds, output: gradients, command: command)
     }

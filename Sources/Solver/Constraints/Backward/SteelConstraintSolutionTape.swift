@@ -11,6 +11,7 @@ final class SteelConstraintSolutionTape {
     private var actuation: SteelActuationDifferential?
     private(set) var mass: SteelConstraintMassDifferential?
     private(set) var warmTransfer: MTLBuffer?
+    var implicitRegularization: Float = 0
     func recordWarmTransfer(_ solver: SteelMetalSolver) throws -> MTLBuffer {
         let bytes = solver.model.worldCount * solver.maxRows * 96
         guard let buffer = Self.privateBuffer(solver, bytes: bytes)
@@ -228,7 +229,8 @@ final class SteelConstraintSolutionTape {
         func encodePullback(
             solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, velocity: MTLBuffer,
             impulse: MTLBuffer, rhs: MTLBuffer, status: MTLBuffer, incoming: MTLBuffer, seeds: Int = 1,
-            response: MTLBuffer? = nil, jacobian: MTLBuffer? = nil, workspace: MTLBuffer? = nil, diagnostics: MTLBuffer? = nil
+            response: MTLBuffer? = nil, jacobian: MTLBuffer? = nil, workspace: MTLBuffer? = nil,
+            diagnostics: MTLBuffer? = nil, implicitRegularization: Float = 0
         ) throws {
             guard inputs.count == 13, let nativePipeline = solver.constraintPullback,
                 let result, let solveRHS, let endSpeed
@@ -256,7 +258,7 @@ final class SteelConstraintSolutionTape {
             for (i, buffer) in buffers.enumerated() { encoder.setBuffer(buffer, offset: 0, index: i + 1) }
             let geometry: UInt32 = response == nil ? 0 : jacobian == nil ? 1 : 3
             let overflow = Self.overflowCapacity(rows: rows, bound: rowBound)
-            var options = SIMD4(geometry, UInt32(directCapacity), UInt32(overflow), 0)
+            var options = SIMD4(geometry, UInt32(directCapacity), UInt32(overflow), implicitRegularization.bitPattern)
             encoder.setBytes(&options, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 28)
             encoder.setBuffer(incomingSpeed ?? endSpeed, offset: 0, index: 29)
             let localBytes = 4 * directCapacity * (directCapacity + 6)
@@ -487,7 +489,8 @@ extension SteelConstraintSolutionTape {
             try pass.encodePullback(
                 solver: solver, encoder: encoder, velocity: work, impulse: impulse, rhs: rhs,
                 status: status, incoming: slip, seeds: seeds, response: response, jacobian: jacobian,
-                workspace: constraintWorkspace, diagnostics: diagnostics)
+                workspace: constraintWorkspace, diagnostics: diagnostics,
+                implicitRegularization: implicitRegularization)
             if let jacobian {
                 try pass.accumulateTargetJacobian(solver, encoder: encoder, rhs: rhs, jacobian: jacobian, seeds: seeds)
             }

@@ -80,6 +80,7 @@ class BackwardTape:
         *,
         contact_barrier_energy=None,
         finite_difference=False,
+        implicit_regularization=0.0,
     ):
         sim._check_open()
         if sim.solve_mode != "serial" or not hasattr(
@@ -143,6 +144,9 @@ class BackwardTape:
         self._batch = None
         self._constructor = (list(probes), plane_height, box, band, friction)
         self._barrier_energy = contact_barrier_energy
+        self._implicit_regularization = 0.0
+        if implicit_regularization != 0.0:
+            self.implicit_regularization = implicit_regularization
         self.backward_gpu_seconds = 0.0
 
     def close(self):
@@ -155,6 +159,26 @@ class BackwardTape:
 
     def __del__(self):
         self.close()
+
+    @property
+    def implicit_regularization(self):
+        """Backward-only contact/friction Tikhonov regularization (0.0 = exact, e.g. 1e-2 for RL/trajopt)."""
+        return self._implicit_regularization
+
+    @implicit_regularization.setter
+    def implicit_regularization(self, value):
+        val = float(value)
+        if not np.isfinite(val) or val < 0.0:
+            raise InvalidArgumentError("implicit_regularization must be finite and nonnegative")
+        if not self._handle:
+            raise InvalidArgumentError("closed backward tape")
+        setter = getattr(native.lib, "steel_backward_set_implicit_regularization", None)
+        if setter is None:
+            raise UnsupportedModelError("implicit_regularization requires an updated SteelC library")
+        native.check(setter(self._handle, ctypes.c_float(val)))
+        for child in self._subtapes:
+            child.implicit_regularization = val
+        self._implicit_regularization = val
 
     @property
     def method(self):

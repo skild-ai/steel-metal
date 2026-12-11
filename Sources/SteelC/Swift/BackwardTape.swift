@@ -418,6 +418,18 @@ public func steelBackwardHasExecutedResponse(
     }
 }
 
+@_cdecl("steel_backward_set_implicit_regularization")
+public func steelBackwardSetImplicitRegularization(
+    _ handle: OpaquePointer?, _ regularization: Float
+) -> steel_status {
+    steelCall {
+        guard regularization.isFinite, regularization >= 0 else {
+            throw SteelCError.invalid("implicit regularization must be finite and nonnegative")
+        }
+        try unbox(handle, BackwardTapeHandle.self).tape.implicitRegularization = regularization
+    }
+}
+
 @_cdecl("steel_backward_has_constraint_response")
 public func steelBackwardHasConstraintResponse(_ handle: OpaquePointer?, _ out: UnsafeMutablePointer<UInt32>?) -> steel_status {
     steelCall {

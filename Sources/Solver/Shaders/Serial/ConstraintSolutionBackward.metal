@@ -611,10 +611,27 @@ inline bool steel_direct_constraint_adjoint(thread const SteelConstraintAdjoint&
     else
 #endif
         operatorNorm = steel_assemble_constraint_adjoint<Wide, false>(a, qr, rows, count, lane, reductions);
+    // Row equilibration: divide each row i of qr and rhs[i] by ||qr[i, :]||_2.
+    // Preserves the exact unscaled minimum-norm solution while equalizing row
+    // scales across drives, normals, and sliding friction equations.
+    float eqSumSquares = 0;
     for (int i = lane; i < count; i += lanes) {
-        rhs[i] = seed[int(rows[i])];
+        float rowSq = 0;
+        for (int j = 0; j < count; ++j) {
+            float v = qr[i * count + j];
+            rowSq = fma(v, v, rowSq);
+        }
+        float rowNorm = sqrt(rowSq);
+        float invRow = rowNorm > 1e-20f ? (1.f / rowNorm) : 1.f;
+        for (int j = 0; j < count; ++j) {
+            float v = qr[i * count + j] * invRow;
+            qr[i * count + j] = v;
+            eqSumSquares = fma(v, v, eqSumSquares);
+        }
+        rhs[i] = seed[int(rows[i])] * invRow;
         permutation[i] = i;
     }
+    float eqNorm = sqrt(steel_direct_sum<Wide>(eqSumSquares, lane, reductions));
     steel_direct_adjoint_fence<Wide>();
     for (int j = lane; j < count; j += lanes) {
         float square = 0;
@@ -627,7 +644,7 @@ inline bool steel_direct_constraint_adjoint(thread const SteelConstraintAdjoint&
     // Under tight forward iteration budgets (contactRelThreshold > 0), factor
     // non-contact rows (drives, bilaterals, limits) at machine precision first,
     // then apply a per-column relative rank threshold to contact/friction rows.
-    const float rankThreshold = float(count) * FLT_EPSILON * operatorNorm;
+    const float rankThreshold = float(count) * FLT_EPSILON * eqNorm;
     const bool twoPhase = contactRelThreshold > 0.f;
     bool contactPhase = false;
     int rank = 0;
@@ -910,6 +927,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
     // Each seed owns one contiguous, aligned projection table and spare dense storage.
     const int sparseWords = (26 * MAX_ROWS + 3 * n + 4) & ~3;
     const int directCapacity = int(options.y), overflowCapacity = int(options.z);
+    const float contactImplicitReg = as_type<float>(options.w);
     const int denseWords = (overflowCapacity * (overflowCapacity + 6) + 3) & ~3;
     const int wordsPerWorld = sparseWords + denseWords;
     scratch += seed * p.worldCount * wordsPerWorld;
@@ -983,7 +1001,13 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                     }
                 }
 #endif
-                regularizer[i] = reg;
+                // Optional backward-only Tikhonov regularization on contact/friction rows (matching
+                // Newton PR #5's implicit_regularization): smoothly damps redundant/ill-conditioned
+                // multi-contact modes without disturbing drives, bilaterals, or limits.
+                const bool isContactOrFriction = (t == ROW_CONTACT || t == ROW_FRICTION || t == ROW_ROLLING || t == ROW_SPIN);
+                float backwardReg = (enabled && isContactOrFriction && contactImplicitReg > 0.f)
+                    ? contactImplicitReg * max(0.f, diag[g]) : 0.f;
+                regularizer[i] = reg + backwardReg;
                 float h = enabled ? 1.f / max(diag[g] + (t == ROW_CONTACT ? reg : 0.f), FLT_MIN) : 0;
                 if (steel_collect_residuals && enabled && t == ROW_CONTACT) {
                     float speed = steel_row_dot<1>(g, meta, J, dofBase, 0, scratchVelocity) + bias[g] + reg * solution[g];
@@ -1063,7 +1087,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                         if (isSliding) {
                             float2 u = x / impulseMag;
                             float slipSpeed = abs(dot(speed, u));
-                            float effMag = max(radius, radius + h * slipSpeed);
+                            float effMag = max(radius, radius + h * slipSpeed + contactImplicitReg * radius);
                             slope = (radius / effMag) * float2x2(float2(1 - u.x * u.x, -u.x * u.y),
                                                                  float2(-u.x * u.y, 1 - u.y * u.y));
                             loadSlope = friction * u;
@@ -1073,7 +1097,12 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                             projection[i + axis] = {pair, h * pair, float2(0), loadSlope[axis],
                                                    axis == 0 ? 1 : -1, float3(0), !isSliding, false};
                         }
-                        regularizer[i + 1] = 0;
+                        if (isSliding) {
+                            regularizer[i] = 0;
+                            regularizer[i + 1] = 0;
+                        } else {
+                            regularizer[i + 1] = enabled ? contactImplicitReg * max(0.f, diag[g + 1]) : 0.f;
+                        }
                         ++i;
                         continue;
                     }
@@ -1114,13 +1143,14 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     float operatorNorm = 0;
-    const float contactRelThreshold = iterations <= 6 ? 2e-2f : 0.f;
+    const float contactRelThreshold = contactImplicitReg > 0.f ? 0.f : (iterations <= 6 ? 2e-2f : 0.f);
+    const bool skipRefinement = contactRelThreshold > 0.f || contactImplicitReg > 0.f;
     bool factorized = false, converged = false;
     if (activeCount > directCapacity && activeCount <= overflowCapacity) {
         device float* overflow = scratch + p.worldCount * sparseWords + world * denseWords;
         factorized = steel_direct_constraint_adjoint<true>(
             A, activeSeed, z, overflow, overflowCapacity, activeCount, lane, reductions, operatorNorm, contactRelThreshold);
-        if (factorized) converged = contactRelThreshold > 0.f ? true : steel_refine_constraint_adjoint<true>(
+        if (factorized) converged = skipRefinement ? true : steel_refine_constraint_adjoint<true>(
             A, activeSeed, z, basis, physical, overflow, overflowCapacity, activeCount, lane, reductions, operatorNorm);
         threadgroup_barrier(mem_flags::mem_device);
     }
@@ -1136,7 +1166,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
     if (activeCount <= directCapacity) {
         factorized = steel_direct_constraint_adjoint<false>(
             A, activeSeed, z, direct, directCapacity, activeCount, lane, reductions, operatorNorm, contactRelThreshold);
-        if (factorized) converged = contactRelThreshold > 0.f ? true : steel_refine_constraint_adjoint<false>(
+        if (factorized) converged = skipRefinement ? true : steel_refine_constraint_adjoint<false>(
             A, activeSeed, z, basis, physical, direct, directCapacity, activeCount, lane, reductions, operatorNorm);
     }
     converged |= usedWideIteration;
@@ -1161,8 +1191,28 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
         usedRoundoff = converged;
     }
     if (!converged && !steel_solve_constraint_adjoint(A, activeCount, activeSeed, z, basis, physical, usedRoundoff)) {
-        if (lane == 0) status[id] = -2;
-        return;
+        // Automatic damped QR fallback for ill-conditioned multi-contact systems (instead of
+        // aborting the whole batch with status -2).
+        if (activeCount <= directCapacity && contactImplicitReg == 0.f) {
+            const float fallbackReg = 1e-2f;
+            for (int i = int(lane); i < m; i += constraintAdjointLanes) {
+                const int g = base + i, t = type[g];
+                const bool isCF = (t == ROW_CONTACT || t == ROW_FRICTION || t == ROW_ROLLING || t == ROW_SPIN);
+                if (isCF && A.active(i) && projection[i].usesRHS) {
+                    regularizer[i] += fallbackReg * max(0.f, diag[g]);
+                }
+            }
+            steel_adjoint_fence();
+            if (steel_direct_constraint_adjoint<false>(
+                    A, activeSeed, z, direct, directCapacity, activeCount, lane, reductions, operatorNorm, 0.f)) {
+                converged = true;
+                usedRoundoff = true;
+            }
+        }
+        if (!converged) {
+            if (lane == 0) status[id] = -2;
+            return;
+        }
     }
     // Rows with a constant projection contribute one identity row. Recover
     // their adjoints after solving the smaller active system.
@@ -1207,7 +1257,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
         if (!geometry) continue;
         float delta = solution[g] - (appliesInitial ? 0.f : initial[g]);
         float diagonal = 0;
-        if (t == ROW_CONTACT && regularizer[i] > 0)
+        if (t == ROW_CONTACT && !p.velocityPass && !(as_type<uint>(flags[g]) & CONTACT_HARD_TARGET) && p.contactRegularization > 0)
             diagonal = rhs[i] * solution[g] * p.contactRegularization;
         if (t == ROW_BILATERAL) {
             float raw = max(0.f, diag[g] - mu[g] - p.cfm), den = p.closureSingularDiag + raw;
