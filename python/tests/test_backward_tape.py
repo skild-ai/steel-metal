@@ -571,19 +571,56 @@ def foot_with_pads(offsets, copies=1):
     return model
 
 
-@pytest.mark.parametrize("copies", [1, 12])
+def rolling_foot_state(sim, copies=1):
+    q, v = state(sim)
+    coords, speeds = q.reshape(-1, copies, 8), v.reshape(-1, copies, 7)
+    coords[:] = [0, 0, .09611014, 0, -.001221737, 0, .999999225, .04178711]
+    coords[:, :, 0] = np.arange(copies)
+    speeds[:] = [.41368318, -.15155131, -.54979432, .06715582, .12178233, -.10709897, .20856442]
+    return q, v
+
+
+@pytest.mark.parametrize("lateral", [-.6, .6])
+def test_sliding_pad_retains_lateral_response(lateral):
+    # Disable anchors so each pad has its own load. Even when one normal
+    # releases in the adjoint, the recorded step still applied sliding friction.
+    model = foot_with_pads((.09, .105))
+    with serial(model, 5, dt=.01, iterations=4, nesterov=True, contact_warmstart=True,
+                max_rows_per_world=96, max_contact_pairs_per_world=4, friction_anchor_beta=0,
+                speculative_contact_gap_max=.004) as sim:
+        q, v = rolling_foot_state(sim)
+        widths = np.array([.001, .0005])
+        v[:, 1] = lateral
+        v[1::2, 1] += widths
+        v[2::2, 1] -= widths
+        sim.set_state(q, v)
+        tape = record(sim)
+        contacts = sim.contact_forces
+        pads = contacts[contacts["world"] == 0]
+        assert len(pads) == 2
+        pad = pads[np.argmin(np.abs(pads["force"][:, 2]))]
+        force = pad["force"]
+        assert abs(force[2]) > 0
+        np.testing.assert_allclose(np.linalg.norm(force[:2]), .8 * abs(force[2]), rtol=1e-4)
+        _, final_speed = state(sim)
+        # The lighter pad is moving away from the ground at the recorded witness.
+        arm = pad["point"] - q[0, :3]
+        assert final_speed[0, 2] + np.cross(final_speed[0, 3:6], arm)[2] > 0
+        hard = signed(final_speed[:, 1], widths)
+        response = tape.backward(0 * v, basis(v, 1))["qd"][0, 1]
+        np.testing.assert_allclose(hard[0], hard[1], atol=2e-4)
+        np.testing.assert_allclose(response, hard, atol=.005)
+
+
+@pytest.mark.parametrize("copies", [1, 12, 20, 41])
 def test_separating_support_at_four_sweeps(copies):
     # Two nearby contact points carry unequal loads as a sliding foot rolls off.
     model = foot_with_pads((.09, .105), copies)
-    # With 24 normals and 96 row slots, the normal block uses the sparse path.
+    # Exercise a single SIMD group, the larger cached block and the sparse fallback (>80 normals).
     with serial(model, 5, dt=.01, iterations=4, nesterov=True, contact_warmstart=True,
-                max_rows_per_world=96, max_contact_pairs_per_world=4 * copies,
+                max_rows_per_world=max(96, 8 * copies), max_contact_pairs_per_world=4 * copies,
                 speculative_contact_gap_max=.004) as sim:
-        q, v = state(sim)
-        coords, speeds = q.reshape(5, copies, 8), v.reshape(5, copies, 7)
-        coords[:] = [0, 0, .09611014, 0, -.001221737, 0, .999999225, .04178711]
-        coords[:, :, 0] = np.arange(copies)
-        speeds[:] = [.41368318, -.15155131, -.54979432, .06715582, .12178233, -.10709897, .20856442]
+        q, v = rolling_foot_state(sim, copies)
         widths = np.array([.001, .0005])
         v[1::2, 2] += widths
         v[2::2, 2] -= widths
