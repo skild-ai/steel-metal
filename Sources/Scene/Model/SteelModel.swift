@@ -537,16 +537,18 @@ public struct SteelRowCapacityUsage: Sendable, Equatable {
 
     /// One line for a row-capacity failure. Lists the first few overflowed worlds, then counts the
     /// rest, so a large batch gives a short message. The capacity is the construction-time row limit.
+    /// A nonpositive listing limit omits individual worlds.
     public static func overflowSummary(_ usage: [SteelRowCapacityUsage], listed: Int = 4) -> String {
         let overflowed = usage.enumerated().filter { $0.element.overflowed }
         guard let first = overflowed.first else { return "Steel row capacity exceeded" }
+        let listed = max(0, listed)
         var parts = overflowed.prefix(listed).map {
             "world \($0.offset): \($0.element.emitted)/\($0.element.demanded) rows"
         }
-        if overflowed.count > listed { parts.append("and \(overflowed.count - listed) more") }
+        if listed > 0 && overflowed.count > listed { parts.append("and \(overflowed.count - listed) more") }
         let worst = overflowed.map(\.element.demanded).max() ?? first.element.demanded
-        return "Steel row capacity exceeded in \(overflowed.count) of \(usage.count) worlds: "
-            + parts.joined(separator: ", ")
+        return "Steel row capacity exceeded in \(overflowed.count) of \(usage.count) worlds"
+            + (parts.isEmpty ? "" : ": " + parts.joined(separator: ", "))
             + "; the largest demand is \(worst) rows, raise the row capacity to at least that"
     }
 }
