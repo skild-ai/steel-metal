@@ -211,3 +211,25 @@ def test_add_body_helper_composes_prop_with_loaded_asset():
         q = sim.joint_q.numpy()
         assert q.shape == (4, 9)
         assert np.all(np.isfinite(q))
+
+
+@pytest.mark.parametrize("mode", ["serial", "colored"])
+def test_mjcf_reference_preserves_the_authored_pose(tmp_path, mode):
+    # Newton uses displacement from ref. At rest MuJoCo and Newton keep both authored frames.
+    path = tmp_path / "reference.xml"
+    path.write_text("""<mujoco><option gravity="0 0 0"/><worldbody>
+      <body name="slider" pos="1 0 2">
+        <joint name="slide" type="slide" axis="1 0 0" ref=".25" range=".2 .3" stiffness="100" springref=".25"/>
+        <geom type="sphere" size=".1" mass="1"/>
+        <body name="arm" pos="0 0 1">
+          <joint name="hinge" type="hinge" axis="1 0 0" ref="60" range="30 90" stiffness="10" springref="60"/>
+          <geom type="sphere" size=".1" mass="1"/>
+        </body>
+      </body></worldbody></mujoco>""")
+    with sm.Sim(sm.load(path), worlds=1, solve_mode=mode, dt=.01) as sim:
+        sim.step(1)
+        np.testing.assert_allclose(sim.body_position.numpy()[0, :, :3], [[1, 0, 2], [1, 0, 3]], atol=1e-6)
+        np.testing.assert_allclose(sim.body_rotation.numpy()[0], [[0, 0, 0, 1]] * 2, atol=1e-6)
+        np.testing.assert_allclose(sim.joint_q.numpy(), 0, atol=1e-6)
+        np.testing.assert_allclose(sim.links[0].limits, [-.05, .05], atol=1e-6)
+        np.testing.assert_allclose(sim.links[1].limits, [-np.pi/6, np.pi/6], atol=1e-6)

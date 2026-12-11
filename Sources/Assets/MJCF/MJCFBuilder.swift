@@ -298,7 +298,7 @@ struct MJCFBuilder {
             specs.removeAll { $0.kind == .free }
             report.convert(path, "freejoint", "welded to the world (base option fixed)")
         } else if firstTop && options.base == .floating && !hasFree && specs.isEmpty {
-            specs = [JointSpec(name: "\(body.name)_free", kind: .free, position: .zero, dofs: nil, reference: nil)]
+            specs = [JointSpec(name: "\(body.name)_free", kind: .free, position: .zero, dofs: nil)]
             report.convert(path, nil, "free joint added (base option floating)")
         }
         if hasFree && specs.count > 1 {
@@ -336,7 +336,6 @@ struct MJCFBuilder {
                 name: spec.name, kind: spec.kind, parent: parentBody, child: index,
                 parentFrame: parentFrameBase * at, childFrame: at)
             if let dofs = spec.dofs { joint.dofs = dofs }
-            if let ref = spec.reference { joint.position = [ref] }
             jointOfName[spec.name] = scene.joints.count
             scene.joints.append(joint)
             parentBody = index
@@ -355,14 +354,13 @@ struct MJCFBuilder {
         var kind: SceneDescription.Joint.Kind
         var position: SIMD3<Double>
         var dofs: [SceneDescription.Dof]?
-        var reference: Double?
     }
 
     mutating func jointSpec(_ e: XMLElement, childclass: String?, path: String) throws -> JointSpec {
         let a = MJCFAttributes(values: defaults.resolved(e, childclass: childclass), path: path, file: file)
         let name = a.string("name") ?? "joint\(scene.joints.count)"
         if e.name == "freejoint" {
-            return JointSpec(name: name, kind: .free, position: .zero, dofs: nil, reference: nil)
+            return JointSpec(name: name, kind: .free, position: .zero, dofs: nil)
         }
         let type = a.string("type") ?? "hinge"
         let known: Set<String> = [
@@ -381,18 +379,20 @@ struct MJCFBuilder {
             var dof = SceneDescription.Dof(axis: simd_normalize(axis))
             let hinge = type == "hinge"
             func value(_ v: Double) -> Double { hinge ? compiler.angle(v) : v }
+            // The authored body frames already represent qpos = ref. Steel measures joint
+            // displacement from those frames, including limits and the passive spring rest point.
+            let reference = value(try a.number("ref") ?? 0)
             if limited, let r = range {
-                dof.lower = value(r[0])
-                dof.upper = value(r[1])
+                dof.lower = value(r[0]) - reference
+                dof.upper = value(r[1]) - reference
             }
             dof.passiveDamping = try a.number("damping") ?? 0
             dof.armature = try a.number("armature") ?? 0
             dof.friction = frictionLoss
             dof.passiveStiffness = try a.number("stiffness") ?? 0
-            dof.springReference = value(try a.number("springref") ?? 0)
-            let ref = try a.number("ref").map(value)
+            dof.springReference = value(try a.number("springref") ?? 0) - reference
             return JointSpec(
-                name: name, kind: hinge ? .revolute : .prismatic, position: position, dofs: [dof], reference: ref)
+                name: name, kind: hinge ? .revolute : .prismatic, position: position, dofs: [dof])
         case "ball":
             if limited { report.ignore(path, "range", "a ball joint's cone limit is not in the solver") }
             let damping = try a.number("damping") ?? 0, armature = try a.number("armature") ?? 0
@@ -405,9 +405,9 @@ struct MJCFBuilder {
                 d.friction = frictionLoss
                 return d
             }
-            return JointSpec(name: name, kind: .ball, position: position, dofs: dofs, reference: nil)
+            return JointSpec(name: name, kind: .ball, position: position, dofs: dofs)
         case "free":
-            return JointSpec(name: name, kind: .free, position: .zero, dofs: nil, reference: nil)
+            return JointSpec(name: name, kind: .free, position: .zero, dofs: nil)
         default:
             throw AssetImportError.unknownJointType(file: file, element: path, type: type)
         }
