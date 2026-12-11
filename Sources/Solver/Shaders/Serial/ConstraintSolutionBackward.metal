@@ -574,7 +574,7 @@ template <bool Wide, typename Workspace>
 inline bool steel_direct_constraint_adjoint(thread const SteelConstraintAdjoint& a, const device float* seed,
                                             device float* adjoint, Workspace workspace, int cap, int count,
                                             int lane, threadgroup float* reductions, thread float& operatorNorm,
-                                            float contactRelThreshold = 0.f) {
+                                            float contactRelThreshold = 0.f, bool equilibrate = false) {
     constexpr int lanes = Wide ? overflowFactorLanes : constraintAdjointLanes;
     auto qr = workspace;
     auto rhs = qr + cap * cap;
@@ -611,27 +611,35 @@ inline bool steel_direct_constraint_adjoint(thread const SteelConstraintAdjoint&
     else
 #endif
         operatorNorm = steel_assemble_constraint_adjoint<Wide, false>(a, qr, rows, count, lane, reductions);
-    // Row equilibration: divide each row i of qr and rhs[i] by ||qr[i, :]||_2.
-    // Preserves the exact unscaled minimum-norm solution while equalizing row
-    // scales across drives, normals, and sliding friction equations.
-    float eqSumSquares = 0;
-    for (int i = lane; i < count; i += lanes) {
-        float rowSq = 0;
-        for (int j = 0; j < count; ++j) {
-            float v = qr[i * count + j];
-            rowSq = fma(v, v, rowSq);
+    // Scaling the equations changes the least-squares objective for a
+    // rank-deficient system. Refine in the original units used by the
+    // residual check. Only the damped and truncated solves equilibrate.
+    float factorNorm = operatorNorm;
+    if (equilibrate) {
+        float eqSumSquares = 0;
+        for (int i = lane; i < count; i += lanes) {
+            float rowSq = 0;
+            for (int j = 0; j < count; ++j) {
+                float v = qr[i * count + j];
+                rowSq = fma(v, v, rowSq);
+            }
+            float rowNorm = sqrt(rowSq);
+            float invRow = rowNorm > 1e-20f ? (1.f / rowNorm) : 1.f;
+            for (int j = 0; j < count; ++j) {
+                float v = qr[i * count + j] * invRow;
+                qr[i * count + j] = v;
+                eqSumSquares = fma(v, v, eqSumSquares);
+            }
+            rhs[i] = seed[int(rows[i])] * invRow;
+            permutation[i] = i;
         }
-        float rowNorm = sqrt(rowSq);
-        float invRow = rowNorm > 1e-20f ? (1.f / rowNorm) : 1.f;
-        for (int j = 0; j < count; ++j) {
-            float v = qr[i * count + j] * invRow;
-            qr[i * count + j] = v;
-            eqSumSquares = fma(v, v, eqSumSquares);
+        factorNorm = sqrt(steel_direct_sum<Wide>(eqSumSquares, lane, reductions));
+    } else {
+        for (int i = lane; i < count; i += lanes) {
+            rhs[i] = seed[int(rows[i])];
+            permutation[i] = i;
         }
-        rhs[i] = seed[int(rows[i])] * invRow;
-        permutation[i] = i;
     }
-    float eqNorm = sqrt(steel_direct_sum<Wide>(eqSumSquares, lane, reductions));
     steel_direct_adjoint_fence<Wide>();
     for (int j = lane; j < count; j += lanes) {
         float square = 0;
@@ -644,7 +652,7 @@ inline bool steel_direct_constraint_adjoint(thread const SteelConstraintAdjoint&
     // Under tight forward iteration budgets (contactRelThreshold > 0), factor
     // non-contact rows (drives, bilaterals, limits) at machine precision first,
     // then apply a per-column relative rank threshold to contact/friction rows.
-    const float rankThreshold = float(count) * FLT_EPSILON * eqNorm;
+    const float rankThreshold = float(count) * FLT_EPSILON * factorNorm;
     const bool twoPhase = contactRelThreshold > 0.f;
     bool contactPhase = false;
     int rank = 0;
@@ -1149,7 +1157,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
     if (activeCount > directCapacity && activeCount <= overflowCapacity) {
         device float* overflow = scratch + p.worldCount * sparseWords + world * denseWords;
         factorized = steel_direct_constraint_adjoint<true>(
-            A, activeSeed, z, overflow, overflowCapacity, activeCount, lane, reductions, operatorNorm, contactRelThreshold);
+            A, activeSeed, z, overflow, overflowCapacity, activeCount, lane, reductions, operatorNorm, contactRelThreshold, skipRefinement);
         if (factorized) converged = skipRefinement ? true : steel_refine_constraint_adjoint<true>(
             A, activeSeed, z, basis, physical, overflow, overflowCapacity, activeCount, lane, reductions, operatorNorm);
         threadgroup_barrier(mem_flags::mem_device);
@@ -1165,7 +1173,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
     if (!preparesRows) return;
     if (activeCount <= directCapacity) {
         factorized = steel_direct_constraint_adjoint<false>(
-            A, activeSeed, z, direct, directCapacity, activeCount, lane, reductions, operatorNorm, contactRelThreshold);
+            A, activeSeed, z, direct, directCapacity, activeCount, lane, reductions, operatorNorm, contactRelThreshold, skipRefinement);
         if (factorized) converged = skipRefinement ? true : steel_refine_constraint_adjoint<false>(
             A, activeSeed, z, basis, physical, direct, directCapacity, activeCount, lane, reductions, operatorNorm);
     }
@@ -1204,7 +1212,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
             }
             steel_adjoint_fence();
             if (steel_direct_constraint_adjoint<false>(
-                    A, activeSeed, z, direct, directCapacity, activeCount, lane, reductions, operatorNorm, 0.f)) {
+                    A, activeSeed, z, direct, directCapacity, activeCount, lane, reductions, operatorNorm, 0.f, true)) {
                 converged = true;
                 usedRoundoff = true;
             }
