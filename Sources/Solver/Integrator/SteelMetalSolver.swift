@@ -59,12 +59,7 @@ public enum SteelMetalRunError: Error, SteelRowCapacityError, CustomStringConver
         case .torsionCapacityExceeded(let world):
             return "world \(world): incomplete contact or constraint rows with articulated torsion; increase the contact or constraint row capacity"
         case .rowCapacityExceeded(let usage):
-            let worlds = usage.enumerated().compactMap { index, value in
-                value.overflowed
-                    ? "world \(index): \(value.emitted)/\(value.demanded) rows"
-                    : nil
-            }.joined(separator: ", ")
-            return "Steel row capacity exceeded: \(worlds)"
+            return SteelRowCapacityUsage.overflowSummary(usage)
         case .incompatibleContactDevice:
             return "contact buffers and Steel solver use different Metal devices"
         case .invalidContactBuffers(let message):

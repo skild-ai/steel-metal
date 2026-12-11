@@ -80,6 +80,9 @@ _BY_STATUS = {cls.status: cls for cls in (InvalidArgumentError, UnsupportedModel
 
 
 def raise_for_status(status: int, message: str, element: str = "") -> None:
-    error = _BY_STATUS.get(status, SteelError)(message or f"steel status {status}")
+    message = message or f"steel status {status}"
+    if status == CapacityError.status and "row capacity exceeded" in message:
+        message += " (in Python: Sim(..., max_rows_per_world=N))"
+    error = _BY_STATUS.get(status, SteelError)(message)
     error.element = element
     raise error
