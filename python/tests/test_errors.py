@@ -33,11 +33,26 @@ def test_row_capacity_overflow():
                      child_anchor=sm.Pose((-0.25, 0, 0)), axis=(0, 1, 0), inertia=(1e-4, 0.02, 0.02),
                      limits=(-0.01, 0.01)) for i in range(4)]
     with sm.Sim(sm.Model().add_articulation(links), worlds=2, max_rows_per_world=1) as sim:
-        with pytest.raises(sm.CapacityError, match="row capacity exceeded"):
+        with pytest.raises(sm.CapacityError, match="row capacity exceeded in 2 of 2 worlds") as info:
             for _ in range(10):
                 sim.step()
+        assert "largest demand" in str(info.value)
+        assert "max_rows_per_world" in str(info.value)
         with pytest.raises(sm.SimFailedError):
             sim.step()
+
+
+def test_row_capacity_overflow_message_stays_short_for_many_worlds():
+    links = [sm.Link(parent=i - 1, parent_anchor=sm.Pose((0.25, 0, 0)) if i else sm.Pose(),
+                     child_anchor=sm.Pose((-0.25, 0, 0)), axis=(0, 1, 0), inertia=(1e-4, 0.02, 0.02),
+                     limits=(-0.01, 0.01)) for i in range(4)]
+    with sm.Sim(sm.Model().add_articulation(links), worlds=64, max_rows_per_world=1) as sim:
+        with pytest.raises(sm.CapacityError) as info:
+            for _ in range(10):
+                sim.step()
+        message = str(info.value)
+        assert "in 64 of 64 worlds" in message and "and 60 more" in message
+        assert len(message) < 400
 
 
 @pytest.mark.parametrize("links, message", [
