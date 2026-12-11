@@ -398,10 +398,7 @@ struct NewtonSceneConverter {
             fallthrough
         default:
             guard let hull else { throw fail(.malformed, loc, "a non-plane shape without a hull") }
-            return .convexHull(
-                ConvexHull(
-                    vertices: hull.vertices, facePlanes: hull.facePlanes,
-                    faceStart: hull.faceStart, faceVertices: hull.faceVertices))
+            return .convexHull(hull)
         }
     }
 

@@ -9,34 +9,22 @@ import Solver
 /// `steel-viewer scene <folder>`: a Newton scene folder (`scene.json` + `scene.bin`) through the
 /// Newton adapter (`SteelNewtonScene`).
 enum NewtonSceneFolderLoader {
-    /// The folder's description (timing and solver settings are the scene's), replicated into
-    /// `request.worlds`, with the baked targets played back once per substep as in sim.js unless
-    /// `request.runsController` is off.
-    static func load(_ request: ContentLoadRequest) throws -> SimulationContent {
-        let name = request.url.standardizedFileURL.lastPathComponent
+    /// Decode the folder and its geometry before choosing the solver's state and body layout.
+    static func load(_ request: ContentLoadRequest, mode: SteelSolveMode = .serial) throws -> SimulationContent {
+        if mode == .colored && request.worlds != 1 {
+            throw ViewerError.invalidArgument("the colored step runs one world; \(request.worlds) were asked for")
+        }
         do {
             let scene = try SteelScene.load(from: request.url)
             let (description, issues) = try NewtonSceneConversion.description(of: scene, lenient: true)
-            var notes = issues.map(\.description)
-            let cycle = scene.document.control?["type"]?.stringValue == "drive_cycle"
-            if let control = scene.document.control, control != .null, !cycle {
-                notes.append("the scene's demo controller (`control`) is not supported and does not run")
+            let images = try textures(of: scene, folder: scene.folder)
+            var content: SimulationContent
+            switch mode {
+            case .serial:
+                content = try serial(scene, description, request, images, notes: issues.map(\.description))
+            case .colored:
+                content = try colored(scene, description, request, images)
             }
-            let plays = request.runsController && (cycle || !scene.targets.isEmpty)
-            let images = try textures(of: scene, folder: request.url.standardizedFileURL)
-            var content = try SimulationContent.description(
-                description, name: name, worlds: request.worlds, extraNotes: notes,
-                draggable: dragPolicy(scene.rendering.document.mouseDrag), textures: images, controlSubsteps: 1,
-                controller: plays ? { compiled in
-                    if cycle {
-                        return try DriveCycle.load(scene) { dof in
-                            guard compiled.steelDofOfSceneDof.indices.contains(dof),
-                                compiled.worldOfSceneDof[dof] == 0 else { return nil }
-                            return compiled.steelDofOfSceneDof[dof]
-                        }
-                    }
-                    return try BakedTargetPlayback(scene: scene, compiled: compiled)
-                } : nil)
             try requireEvery(images, drawnIn: content.visuals)
             content.visuals.camera = camera(authored: content.visuals.camera)
             content.collisionVisuals?.camera = content.visuals.camera
@@ -48,45 +36,54 @@ enum NewtonSceneFolderLoader {
         }
     }
 
-    /// The folder for the colored step: its input (the folder's own model, so nothing is compiled
-    /// for the serial solvers and their limits do not apply) and what the viewer draws, attached
-    /// to the folder's bodies in their own frames.
-    static func loadColored(_ request: ContentLoadRequest) throws -> SimulationContent {
-        let name = request.url.standardizedFileURL.lastPathComponent
-        guard request.worlds == 1 else {
-            throw ViewerError.invalidArgument("the colored step runs one world; \(request.worlds) were asked for")
+    private static func serial(
+        _ scene: SteelScene, _ description: SceneDescription, _ request: ContentLoadRequest,
+        _ images: [String: VisualTexture], notes: [String]
+    ) throws -> SimulationContent {
+        var notes = notes
+        let cycle = scene.document.control?["type"]?.stringValue == "drive_cycle"
+        if let control = scene.document.control, control != .null, !cycle {
+            notes.append("the scene's demo controller (`control`) is not supported and does not run")
         }
-        do {
-            let scene = try SteelScene.load(from: request.url)
-            let (description, _) = try NewtonSceneConversion.description(of: scene, lenient: true)
-            var notes: [String] = []
-            if let control = scene.document.control, control != .null, !["fader", "drive_cycle"].contains(control["type"]?.stringValue ?? "") {
-                notes.append(
-                    "the scene's demo controller (`control`) is not one the colored step knows and does not run")
-            }
-            let images = try textures(of: scene, folder: request.url.standardizedFileURL)
-            var visuals = VisualScene(description: description, textures: images)
-            try requireEvery(images, drawnIn: visuals)
-            var collisionVisuals = VisualScene(description: description, collisionOnly: true)
-            visuals.camera = camera(authored: visuals.camera)
-            collisionVisuals.camera = visuals.camera
-            var input = try ColoredSceneInput(newtonScene: scene)
-            notes += input.issues.map(\.description)
-            // Without its controller the scene's drives hold the targets it starts with.
-            if !request.runsController { input.bakedTargets = nil }
-            // Rebuild contacts at every substep during playback of exported scenes.
-            var content = SimulationContent(
-                name: name, scene: input, visuals: visuals, collisionVisuals: collisionVisuals, notes: notes,
-                detectsContactsEverySubstep: true)
-            if request.runsController {
-                content.controller = try DriveCycle.load(scene) { $0 }
-            }
-            return content
-        } catch let error as ViewerError {
-            throw error
-        } catch {
-            throw ViewerError.load("\(request.url.path): \(error)")
+        let plays = request.runsController && (cycle || !scene.targets.isEmpty)
+        return try SimulationContent.description(
+            description, name: scene.folder.lastPathComponent, worlds: request.worlds, extraNotes: notes,
+            draggable: dragPolicy(scene.rendering.document.mouseDrag), textures: images, controlSubsteps: 1,
+            controller: plays ? { compiled in
+                if cycle {
+                    return try DriveCycle.load(scene) { dof in
+                        guard compiled.steelDofOfSceneDof.indices.contains(dof),
+                            compiled.worldOfSceneDof[dof] == 0 else { return nil }
+                        return compiled.steelDofOfSceneDof[dof]
+                    }
+                }
+                return try BakedTargetPlayback(scene: scene, compiled: compiled)
+            } : nil)
+    }
+
+    private static func colored(
+        _ scene: SteelScene, _ description: SceneDescription, _ request: ContentLoadRequest,
+        _ images: [String: VisualTexture]
+    ) throws -> SimulationContent {
+        var notes: [String] = []
+        if let control = scene.document.control, control != .null, !["fader", "drive_cycle"].contains(control["type"]?.stringValue ?? "") {
+            notes.append(
+                "the scene's demo controller (`control`) is not one the colored step knows and does not run")
         }
+        let visuals = VisualScene(description: description, textures: images)
+        let collisionVisuals = VisualScene(description: description, collisionOnly: true)
+        var input = try ColoredSceneInput(newtonScene: scene)
+        notes += input.issues.map(\.description)
+        // Without its controller the scene's drives hold the targets it starts with.
+        if !request.runsController { input.bakedTargets = nil }
+        // Rebuild contacts at every substep during playback of exported scenes.
+        var content = SimulationContent(
+            name: scene.folder.lastPathComponent, scene: input, visuals: visuals, collisionVisuals: collisionVisuals, notes: notes,
+            detectsContactsEverySubstep: true)
+        if request.runsController {
+            content.controller = try DriveCycle.load(scene) { $0 }
+        }
+        return content
     }
 
     /// The WebGPU viewer's view of a scene folder: the scene's camera, or else its `DEFAULT_CAMERA`

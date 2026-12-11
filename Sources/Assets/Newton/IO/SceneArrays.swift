@@ -2,24 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+import Scene
 
-/// A convex hull read from a binary file, in its shape's local frame.
-public struct SceneConvexHull: Sendable, Equatable {
-    /// Vertex positions, m.
-    public var vertices: [SIMD3<Float>]
-    /// One plane per face: outward unit normal (xyz) and offset (w), `dot(n, x) == w` on the face.
-    /// Empty for visual hulls, which do not store planes.
-    public var facePlanes: [SIMD4<Float>]
-    /// CSR starts into `faceVertices` (`faceCount + 1` entries).
-    public var faceStart: [UInt32]
-    /// Vertex indices of every face polygon, counter-clockwise seen from outside.
-    public var faceVertices: [UInt32]
+/// Newton collision and visual hulls use the scene's indexed polyhedron in shape-local coordinates.
+public typealias SceneConvexHull = ConvexHull
 
-    public var faceCount: Int { faceStart.count - 1 }
-
-    /// The vertex indices of face `f`.
-    public func face(_ f: Int) -> ArraySlice<UInt32> { faceVertices[Int(faceStart[f])..<Int(faceStart[f + 1])] }
-
+extension ConvexHull {
     /// Reads and checks a hull: element counts agree with `nv`/`nf`, the CSR is monotone and covers
     /// `face_verts`, and every face index names a vertex.
     public init(_ ref: SceneHullRef, in binary: SceneBinary, field: String) throws {
@@ -58,10 +46,9 @@ public struct SceneConvexHull: Sendable, Equatable {
             }
             planes = (0..<nf).map { SIMD4(p[4 * $0], p[4 * $0 + 1], p[4 * $0 + 2], p[4 * $0 + 3]) }
         }
-        vertices = (0..<nv).map { SIMD3(verts[3 * $0], verts[3 * $0 + 1], verts[3 * $0 + 2]) }
-        facePlanes = planes
-        faceStart = start
-        faceVertices = faceVerts
+        self.init(
+            vertices: (0..<nv).map { SIMD3(verts[3 * $0], verts[3 * $0 + 1], verts[3 * $0 + 2]) },
+            facePlanes: planes, faceStart: start, faceVertices: faceVerts)
     }
 }
 

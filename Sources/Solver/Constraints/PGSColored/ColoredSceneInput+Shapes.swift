@@ -58,11 +58,15 @@ extension ColoredSceneInput {
     public mutating func addHull(
         vertices: [SIMD3<Float>], facePlanes: [SIMD4<Float>], faceStart: [UInt32], faceVertices: [UInt32]
     ) -> Int {
-        hulls.append(
-            Hull(
-                vertices: vertices.flatMap { [$0.x, $0.y, $0.z] },
-                facePlanes: facePlanes.flatMap { [$0.x, $0.y, $0.z, $0.w] },
-                faceStart: faceStart, faceVertices: faceVertices))
+        addHull(ConvexHull(vertices: vertices, facePlanes: facePlanes, faceStart: faceStart, faceVertices: faceVertices))
+    }
+
+    @discardableResult
+    package mutating func addHull(_ hull: ConvexHull) -> Int {
+        hulls.append(Hull(
+            vertices: hull.vertices.flatMap { [$0.x, $0.y, $0.z] },
+            facePlanes: hull.facePlanes.flatMap { [$0.x, $0.y, $0.z, $0.w] },
+            faceStart: hull.faceStart, faceVertices: hull.faceVertices))
         return hulls.count - 1
     }
 

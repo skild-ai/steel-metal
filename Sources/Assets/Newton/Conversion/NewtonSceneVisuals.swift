@@ -36,11 +36,7 @@ enum NewtonSceneVisuals {
                         },
                         flatShaded: mesh.crease))
             } else if let hull = try rendering.hull(ofVisual: index) {
-                geometry = .shape(
-                    .convexHull(
-                        ConvexHull(
-                            vertices: hull.vertices, facePlanes: hull.facePlanes,
-                            faceStart: hull.faceStart, faceVertices: hull.faceVertices)))
+                geometry = .shape(.convexHull(hull))
             } else {
                 continue
             }

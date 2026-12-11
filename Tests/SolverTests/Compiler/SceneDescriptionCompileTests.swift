@@ -849,6 +849,49 @@ final class SceneDescriptionCompileTests: XCTestCase {
         }
     }
 
+    func testMetalModesUploadTheAuthoredBoundaryOfAn80VertexHull() throws {
+        let sides = 40
+        let rim = (0..<sides).map { index -> F3 in
+            let angle = 2 * Float.pi * Float(index) / Float(sides)
+            return F3(0.3 + 0.12 * cos(angle), 0.12 * sin(angle), 0)
+        }
+        var hull = try ConvexHull(points: rim.flatMap { [$0 - F3(0, 0, 0.05), $0 + F3(0, 0, 0.05)] })
+        // Rotate the starting corner without changing the winding. Rebuilding faces loses that ordering.
+        for face in 0..<hull.faceCount {
+            let polygon = hull.face(face)
+            hull.faceVertices.replaceSubrange(polygon.indices, with: Array(polygon.dropFirst()) + [polygon.first!])
+        }
+        let source = droppedBox([.init(body: 0, geometry: .convexHull(hull))])
+        let colored = try SceneCompiler.coloredInput(source)
+        let packedHull = colored.hulls[try XCTUnwrap(colored.shapes.last?.hull)]
+        XCTAssertEqual(packedHull.vertexCount, 80)
+        XCTAssertEqual(packedHull.vertices, hull.vertices.flatMap { [$0.x, $0.y, $0.z] })
+        XCTAssertEqual(packedHull.facePlanes, hull.facePlanes.flatMap { [$0.x, $0.y, $0.z, $0.w] })
+        XCTAssertEqual(packedHull.faceStart, hull.faceStart)
+        XCTAssertEqual(packedHull.faceVertices, hull.faceVertices)
+
+        let scene = try XCTUnwrap(SceneCompiler.compile(source).contacts?.scene)
+        var visited = 0
+        _ = try scene.collisionHulls { vertices, planes, starts, indices in
+            visited += 1
+            XCTAssertEqual(starts, packedHull.faceStart)
+            XCTAssertEqual(indices, packedHull.faceVertices)
+            XCTAssertEqual(vertices.count, 80)
+            XCTAssertEqual(planes.count, hull.faceCount)
+            // The serial uploader recentres for support mapping; its planes must move with its vertices.
+            let center = hull.vertices[0] - vertices[0]
+            for (local, authored) in zip(vertices, hull.vertices) {
+                XCTAssertLessThan(simd_distance(local + center, authored), 1e-5)
+            }
+            for (plane, authored) in zip(planes, hull.facePlanes) {
+                let normal = F3(plane.x, plane.y, plane.z)
+                XCTAssertLessThan(simd_distance(normal, F3(authored.x, authored.y, authored.z)), 1e-5)
+                XCTAssertEqual(plane.w + simd_dot(normal, center), authored.w, accuracy: 1e-5)
+            }
+        }
+        XCTAssertEqual(visited, 1)
+    }
+
     /// The raw support map retains the poles and both wide faces of this 278-vertex prism.
     /// The floor contact exercises the scene-specific Metal clipping workspace.
     func testLargeRawHullSupportsTheSameLoadOnCPUAndMetal() throws {
