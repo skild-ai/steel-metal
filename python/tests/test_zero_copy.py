@@ -86,6 +86,26 @@ def test_queued_mlx_input_does_not_keep_a_dropped_sim(held):
     assert owner_ref() is None and _dlpack.live_exports() == exports
 
 
+def test_queued_mlx_inputs_retire_with_their_steps(sim):
+    refs = []
+    try:
+        for i in range(16):
+            tau = mx.full((WORLDS, LINKS), i * 0.01, dtype=mx.float32)
+            refs.append(weakref.ref(tau))
+            sim.step(wait=False, joint_torque=tau)
+            del tau
+        gc.collect()
+        assert all(ref() is None for ref in refs[:-2])
+        assert all(ref() is not None for ref in refs[-2:])
+
+        # Even a step with no new inputs retires the oldest queued step.
+        sim.step(wait=False)
+        assert refs[-2]() is None and refs[-1]() is not None
+    finally:
+        sim.synchronize()
+    assert refs[-1]() is None
+
+
 def test_mlx_import_is_zero_copy(sim):
     q = mx.from_dlpack(sim.joint_q, copy=False)  # raises if a copy were needed
     mtl, offset, shape, _ = _dlpack.metal_span(q)
