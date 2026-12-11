@@ -1061,12 +1061,11 @@ public final class SteelCPUSolver {
         // B = D^-1 A D^-1 (unit diagonal), then store D*chol(B), which is
         // still a factor of A and needs no special solve path.
         for j in 0..<n { scale[j] = max(A[j * n + j], 1e-30).squareRoot() }
-        // Factor B + εI, not B with only a post-hoc pivot clamp. A clamp can
-        // leave the remaining Schur complement indefinite: the next column
-        // then divides by sqrt(ε) and grows without bound on almost-free
-        // twist modes (fine cords are the concrete case). An optional
-        // relative diagonal load (massMatrixRelativeLoad, 0 by default as in
-        // Newton) bounds the normalized mass condition at about 1/load.
+        // Factor B + load·I. With no load (the default, as in Newton) a pivot
+        // clamp alone can leave the Schur complement indefinite in float, so
+        // the updates below accumulate in double. A load
+        // (massMatrixRelativeLoad) bounds the normalized mass condition at
+        // about 1/load.
         let normalizedFloor: Float = 1e-5
         for j in 0..<n {
             let invScaleJ = 1 / scale[j]
