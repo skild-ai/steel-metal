@@ -32,6 +32,8 @@ Use `sim.joint_names` and `sim.joint("elbow")` for named views. `sim.set_targets
 
 The tape records the ordinary serial step. A recorded step runs kernels from a separately compiled library, so its state can differ from an unrecorded step at float32 roundoff; compare the two with a tolerance, not bitwise. For supported immediate constraints it differentiates the final active equations. Pose and velocity seeds use tangent-space DOFs per world, so a quaternion rotation takes three seed entries. For a sequence of actions, use one tape per action and `backward_sequence` to propagate gradients through contact history.
 
+After a finite number of solver sweeps a separating contact can still carry a small positive impulse. The position-pass adjoint checks the coupled normal equations with the other impulses held fixed. It releases a normal only if the check converges and the contact is strictly separating at its lower bound. It retains support if a previously loaded, sticking friction patch would reach or exceed its remaining friction bound. When sliding friction applied an impulse in the recorded step, the tape keeps its tangential response even if the normal releases. The check leaves the recorded forward step unchanged.
+
 ```python
 import numpy as np
 import steel_metal as sm

@@ -560,6 +560,102 @@ def narrow_support(width=1.):
     return scene(sole, hinge, gravity=(0, 0, -9.81), ground=sm.Ground(friction=1))
 
 
+def foot_with_pads(offsets, copies=1):
+    colliders = [sm.Collider(sm.Sphere(.1), sm.Pose((x, 0, 0)), friction=.8) for x in offsets]
+    foot = sm.Link(joint="free", mass=6, inertia=(.08, .12, .09), colliders=colliders)
+    hinge = sm.Link(parent=0, joint="revolute", axis=(0, 1, 0), mass=.5,
+                    inertia=(.011, .01, .03), com=(.1, 0, 0))
+    model = sm.Model(gravity=(0, 0, -9.81), ground=sm.Ground(friction=.8))
+    for _ in range(copies):
+        model.add_articulation([foot, hinge])
+    return model
+
+
+def rolling_foot_state(sim, copies=1):
+    q, v = state(sim)
+    coords, speeds = q.reshape(-1, copies, 8), v.reshape(-1, copies, 7)
+    coords[:] = [0, 0, .09611014, 0, -.001221737, 0, .999999225, .04178711]
+    coords[:, :, 0] = np.arange(copies)
+    speeds[:] = [.41368318, -.15155131, -.54979432, .06715582, .12178233, -.10709897, .20856442]
+    return q, v
+
+
+@pytest.mark.parametrize("lateral", [-.6, .6])
+def test_sliding_pad_retains_lateral_response(lateral):
+    # Disable anchors so each pad has its own load. Even when one normal
+    # releases in the adjoint, the recorded step still applied sliding friction.
+    model = foot_with_pads((.09, .105))
+    with serial(model, 5, dt=.01, iterations=4, nesterov=True, contact_warmstart=True,
+                max_rows_per_world=96, max_contact_pairs_per_world=4, friction_anchor_beta=0,
+                speculative_contact_gap_max=.004) as sim:
+        q, v = rolling_foot_state(sim)
+        widths = np.array([.001, .0005])
+        v[:, 1] = lateral
+        v[1::2, 1] += widths
+        v[2::2, 1] -= widths
+        sim.set_state(q, v)
+        tape = record(sim)
+        contacts = sim.contact_forces
+        pads = contacts[contacts["world"] == 0]
+        assert len(pads) == 2
+        pad = pads[np.argmin(np.abs(pads["force"][:, 2]))]
+        force = pad["force"]
+        assert abs(force[2]) > 0
+        np.testing.assert_allclose(np.linalg.norm(force[:2]), .8 * abs(force[2]), rtol=1e-4)
+        _, final_speed = state(sim)
+        # The lighter pad is moving away from the ground at the recorded witness.
+        arm = pad["point"] - q[0, :3]
+        assert final_speed[0, 2] + np.cross(final_speed[0, 3:6], arm)[2] > 0
+        hard = signed(final_speed[:, 1], widths)
+        response = tape.backward(0 * v, basis(v, 1))["qd"][0, 1]
+        np.testing.assert_allclose(hard[0], hard[1], atol=2e-4)
+        np.testing.assert_allclose(response, hard, atol=.005)
+
+
+@pytest.mark.parametrize("copies", [1, 12, 20, 41])
+def test_separating_support_at_four_sweeps(copies):
+    # Two nearby contact points carry unequal loads as a sliding foot rolls off.
+    model = foot_with_pads((.09, .105), copies)
+    # Exercise a single SIMD group, the larger cached block and the sparse fallback (>80 normals).
+    with serial(model, 5, dt=.01, iterations=4, nesterov=True, contact_warmstart=True,
+                max_rows_per_world=max(96, 8 * copies), max_contact_pairs_per_world=4 * copies,
+                speculative_contact_gap_max=.004) as sim:
+        q, v = rolling_foot_state(sim, copies)
+        widths = np.array([.001, .0005])
+        v[1::2, 2] += widths
+        v[2::2, 2] -= widths
+        sim.set_state(q, v)
+        tape = record(sim)
+        _, final_speed = state(sim)
+        hard = signed(final_speed[:, 4], widths)
+        pitch = tape.backward(0 * v, basis(v, 4))["qd"][0, 2]
+        np.testing.assert_allclose(hard[0], hard[1], atol=.005)
+        np.testing.assert_allclose(pitch, hard, rtol=.04)
+        # The recorded endpoint alone determines release, independently of the loss seed.
+        scaled = tape.backward(0 * v, -2 * basis(v, 4))["qd"][0, 2]
+        np.testing.assert_allclose(scaled, -2 * pitch, rtol=5e-5)
+
+
+def test_sticking_support_at_four_sweeps():
+    # Load a tilted three-pad sole, then perturb the vertical force while it
+    # sticks. Releasing one support incorrectly turns that force into pitch.
+    with serial(foot_with_pads((-.045, 0, .045)), 5, dt=.01, iterations=4, nesterov=True,
+                contact_warmstart=True, max_rows_per_world=64, speculative_contact_gap_max=.004) as sim:
+        q, v = state(sim)
+        q[:, 2], q[:, 4], q[:, 6] = .1001, -.00824, np.sqrt(1 - .00824**2)
+        v[:, 0], v[:, 2], v[:, 4] = -.072, -.103, .568
+        sim.set_state(q, v)
+        sim.step(3)
+        widths = np.array([.4, .2])
+        force = np.zeros_like(v)
+        force[1::2, 2], force[2::2, 2] = widths, -widths
+        tape = record(sim, joint_torque=force)
+        hard = signed(state(sim)[1][:, 4], widths)
+        pitch = tape.backward(0 * v, basis(v, 4))["joint_torque"][0, 2]
+        np.testing.assert_allclose(hard[0], hard[1], atol=1e-5)
+        np.testing.assert_allclose(pitch, hard, atol=2e-5)
+
+
 def test_loaded_narrow_support_adjoint_scales_with_loss():
     model = narrow_support()
     with serial(model, 1, dt=.02, iterations=8, nesterov=True, contact_warmstart=True,
