@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import ctypes
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence, Union
 
@@ -447,7 +448,9 @@ class Sim:
         self._handle = handle
         self._native = _NativeSim(handle)
         self.solve_mode = solve_mode
-        self._pending: list = []  # MLX inputs of queued (wait=False) steps
+        # SteelResidentSolver retires the oldest command before a third one can be queued.
+        # Retain one input group per submission, including steps that bind no MLX arrays.
+        self._pending: deque[list] = deque(maxlen=2)
         self.model = model  # what each world contains (the viewer draws its links)
         self.world_parameters = world_parameters
         self.substeps = int(substeps)
@@ -867,7 +870,7 @@ class Sim:
             self._pending.clear()
         else:
             native.check(native.lib.steel_sim_step_async(self._handle, n))
-            self._pending.extend(keep)
+            self._pending.append(keep)
         del keep
 
     def backward_batch(self):
