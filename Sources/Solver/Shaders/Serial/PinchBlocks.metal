@@ -96,12 +96,14 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
                                          device ulong* blkPatchMask [[buffer(23)]],
                                          threadgroup float* sDense [[threadgroup(0)]],
                                          uint w [[threadgroup_position_in_grid]],
-                                         uint lane [[thread_index_in_simdgroup]]) {
+                                         uint lane [[thread_index_in_simdgroup]],
+                                         uint sg [[simdgroup_index_in_threadgroup]],
+                                         uint nSg [[simdgroups_per_threadgroup]]) {
     if (w >= P.worldCount)
         return;
 
     const int m = min(rowCount[w], int(MAX_ROWS));
-    if (lane == 0) {
+    if (sg == 0 && lane == 0) {
         blkNg[w] = 0;
         blkStatus[w] = 0;
     }
@@ -132,19 +134,23 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
     threadgroup float sY[PINCH_NB];
     threadgroup int tgK;
     threadgroup int tgAnyCore;
+    threadgroup int tgNg;
 
-    if (lane == 0) {
+    if (sg == 0 && lane == 0) {
         tgK = 0;
         tgAnyCore = 0;
+        tgNg = 0;
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    if (sg == 0) {
     // 1. Scan contact rows for candidate moving-moving contacts where either side holds > PINCH_TAU of diagonal.
     for (int tile = 0; tile < m; tile += 32) {
         const int r = tile + int(lane);
         int flag = 0;
         int ba = -1, bb = -1;
         float3 nrm = float3(0.0f);
+#if STEEL_FACTOR_ROWS
         if (r < m) {
             const uint gr = rowBase + uint(r);
             if (rowType[gr] == ROW_CONTACT) {
@@ -155,7 +161,6 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
                 const int w1 = rowBlockMeta[gr * 8 + 3];
                 if (ba >= 0 && bb >= 0 && w0 > 0 && w1 > 0) {
                     float g0 = 0.0f, g1 = 0.0f;
-#if STEEL_FACTOR_ROWS
                     const int a0 = rowBlockMeta[gr * 8 + 0] - dofBase;
                     const int a1 = rowBlockMeta[gr * 8 + 2] - dofBase;
                     const device float2* E = (const device float2*)(rowY + gr * ROW_STRIDE);
@@ -166,12 +171,6 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
                         if (dof >= a0 && dof < a0 + w0) g0 += v2;
                         else if (dof >= a1 && dof < a1 + w1) g1 += v2;
                     }
-#else
-                    const device float* Jr = rowJ + gr * ROW_STRIDE;
-                    const device float* Yr = rowY + gr * ROW_STRIDE;
-                    for (int d = 0; d < w0; ++d) g0 += Jr[d] * Yr[d];
-                    for (int d = 0; d < w1; ++d) g1 += Jr[BLOCK_DOFS + d] * Yr[BLOCK_DOFS + d];
-#endif
                     const float tot = g0 + g1;
                     if (tot > 0.0f && g0 > 0.0f && g1 > 0.0f) {
                         if (g0 > PINCH_TAU * tot) flag |= 1;
@@ -183,6 +182,50 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
                 }
             }
         }
+#else
+        // Coalesced 32-lane dot products per moving-moving contact row (fast for high-DOF deformables).
+        bool eligible = false;
+        if (r < m) {
+            const uint gr = rowBase + uint(r);
+            if (rowType[gr] == ROW_CONTACT) {
+                const int2 bs = rowBodies[gr];
+                const int w0 = rowBlockMeta[gr * 8 + 1];
+                const int w1 = rowBlockMeta[gr * 8 + 3];
+                if (bs.x >= 0 && bs.y >= 0 && w0 > 0 && w1 > 0) {
+                    eligible = true;
+                }
+            }
+        }
+        uint eligMask = simd_or(eligible ? (1u << lane) : 0u);
+        while (eligMask != 0u) {
+            const uint bit = ctz(eligMask);
+            eligMask &= (eligMask - 1u);
+            const int rr = tile + int(bit);
+            const uint gr = rowBase + uint(rr);
+            const int w0 = rowBlockMeta[gr * 8 + 1];
+            const int w1 = rowBlockMeta[gr * 8 + 3];
+            const device float* Jr = rowJ + gr * ROW_STRIDE;
+            const device float* Yr = rowY + gr * ROW_STRIDE;
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int d = int(lane); d < w0; d += 32) s0 += Jr[d] * Yr[d];
+            for (int d = int(lane); d < w1; d += 32) s1 += Jr[BLOCK_DOFS + d] * Yr[BLOCK_DOFS + d];
+            const float g0 = simd_sum(s0);
+            const float g1 = simd_sum(s1);
+            if (lane == bit) {
+                const float tot = g0 + g1;
+                if (tot > 0.0f && g0 > 0.0f && g1 > 0.0f) {
+                    if (g0 > PINCH_TAU * tot) flag |= 1;
+                    if (g1 > PINCH_TAU * tot) flag |= 2;
+                    if (flag != 0) {
+                        const int2 bs = rowBodies[gr];
+                        ba = bs.x;
+                        bb = bs.y;
+                        nrm = steel_pinch_decode_normal(as_type<uint>(rowBodies[normBase + uint(rr)].x));
+                    }
+                }
+            }
+        }
+#endif
         const uint has = (flag != 0) ? 1u : 0u;
         const uint off = simd_prefix_exclusive_sum(has);
         const uint tileTotal = simd_sum(has);
@@ -205,8 +248,7 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
     }
 
     const int k = tgK;
-    if (k < 2)
-        return;
+    if (k >= 2) {
 
     // 2. Shared Frank-Wolfe convex-hull opposition test on each flagged body.
     if (lane == 0) {
@@ -219,8 +261,7 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (tgAnyCore == 0)
-        return;
+    if (tgAnyCore != 0) {
 
     // 3. Build coupling graph (c = |G_pq| / sqrt(G_pp G_qq) >= PINCH_COUPLING) & Union-Find components.
 #if STEEL_FACTOR_ROWS
@@ -236,20 +277,15 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
         const int np = rowBlockMeta[gp * 8 + 7];
         for (int e = int(lane); e < np; e += 32) sDense[as_type<uint>(Ep[e].y)] = Ep[e].x;
         simdgroup_barrier(mem_flags::mem_threadgroup);
-#endif
         for (int qTile = p + 1; qTile < k; qTile += 32) {
             const int q = qTile + int(lane);
             bool coupled = false;
             if (q < k && gnnDiag[q] > 0.0f) {
                 const uint gq = rowBase + uint(candRow[q]);
-#if STEEL_FACTOR_ROWS
                 const device float2* Eq = (const device float2*)(rowY + gq * ROW_STRIDE);
                 const int nq = rowBlockMeta[gq * 8 + 7];
                 float gpq = 0.0f;
                 for (int e = 0; e < nq; ++e) gpq += Eq[e].x * sDense[as_type<uint>(Eq[e].y)];
-#else
-                const float gpq = steel_pinch_row_dot(gp, gq, rowBlockMeta, rowJ, rowY);
-#endif
                 const float denom = sqrt(dp * gnnDiag[q]);
                 if (denom > 1.0e-20f && fabs(gpq) >= PINCH_COUPLING * denom)
                     coupled = true;
@@ -269,9 +305,55 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
-#if STEEL_FACTOR_ROWS
         for (int e = int(lane); e < np; e += 32) sDense[as_type<uint>(Ep[e].y)] = 0.0f;
         simdgroup_barrier(mem_flags::mem_threadgroup);
+#else
+        const int p0 = rowBlockMeta[gp * 8 + 0], pw0 = rowBlockMeta[gp * 8 + 1];
+        const int p1 = rowBlockMeta[gp * 8 + 2], pw1 = rowBlockMeta[gp * 8 + 3];
+        const device float* Jp = rowJ + gp * ROW_STRIDE;
+        for (int d = int(lane); d < pw0; d += 32) sDense[d] = Jp[d];
+        for (int d = int(lane); d < pw1; d += 32) sDense[BLOCK_DOFS + d] = Jp[BLOCK_DOFS + d];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int qTile = p + 1; qTile < k; qTile += 32) {
+            const int q = qTile + int(lane);
+            bool coupled = false;
+            if (q < k && gnnDiag[q] > 0.0f) {
+                const uint gq = rowBase + uint(candRow[q]);
+                const int q0 = rowBlockMeta[gq * 8 + 0], qw0 = rowBlockMeta[gq * 8 + 1];
+                const int q1 = rowBlockMeta[gq * 8 + 2], qw1 = rowBlockMeta[gq * 8 + 3];
+                const device float* Yq = rowY + gq * ROW_STRIDE;
+                float gpq = 0.0f;
+                if (pw0 > 0 && qw0 > 0 && p0 == q0) {
+                    for (int d = 0; d < pw0; ++d) gpq += sDense[d] * Yq[d];
+                }
+                if (pw0 > 0 && qw1 > 0 && p0 == q1) {
+                    for (int d = 0; d < pw0; ++d) gpq += sDense[d] * Yq[BLOCK_DOFS + d];
+                }
+                if (pw1 > 0 && qw0 > 0 && p1 == q0) {
+                    for (int d = 0; d < pw1; ++d) gpq += sDense[BLOCK_DOFS + d] * Yq[d];
+                }
+                if (pw1 > 0 && qw1 > 0 && p1 == q1) {
+                    for (int d = 0; d < pw1; ++d) gpq += sDense[BLOCK_DOFS + d] * Yq[BLOCK_DOFS + d];
+                }
+                const float denom = sqrt(dp * gnnDiag[q]);
+                if (denom > 1.0e-20f && fabs(gpq) >= PINCH_COUPLING * denom)
+                    coupled = true;
+            }
+            uint mask = simd_or(coupled ? (1u << lane) : 0u);
+            if (lane == 0) {
+                while (mask != 0u) {
+                    const uint bit = ctz(mask);
+                    mask &= (mask - 1u);
+                    const int qHit = qTile + int(bit);
+                    const int rp = steel_pinch_uf_find(uf, p);
+                    const int rq = steel_pinch_uf_find(uf, qHit);
+                    if (rp != rq) {
+                        if (rp < rq) uf[rq] = rp; else uf[rp] = rq;
+                    }
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
 #endif
     }
 
@@ -286,7 +368,6 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
     device ulong* wPatchMask = blkPatchMask + w * (3 * PINCH_KMAX);
 
     threadgroup int blkContactRows[PINCH_KMAX];
-    threadgroup int tgNg;
     if (lane == 0) {
         wGs[0] = 0;
         wGoff[0] = 0;
@@ -430,50 +511,93 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
         blkNg[w] = g;
         blkStatus[w] = flags;
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    } // end if (tgAnyCore != 0)
+    } // end if (k >= 2)
+    } // end if (sg == 0)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const int ng = tgNg;
     if (ng == 0)
         return;
 
-    // 5. Assemble exact Delassus matrix G = J Y and compute Lipschitz constant L via shared core.
-    for (int g = 0; g < ng; ++g) {
-        const int base = wGs[g];
-        const int n = wGs[g + 1] - base;
-        device float* Gg = wG + wGoff[g];
+    // 5. Assemble exact Delassus matrix G = J Y in parallel across all simdgroups, then compute Lipschitz L.
+    const int denseStride = max(nD, 2 * int(BLOCK_DOFS));
+    threadgroup float* myDense = sDense + int(sg) * denseStride;
+#if STEEL_FACTOR_ROWS
+    if (sg > 0) {
+        for (int d = int(lane); d < nD; d += 32) myDense[d] = 0.0f;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#endif
+    device int* wGs5 = blkGs + w * (PINCH_KMAX + 1);
+    device int* wGoff5 = blkGoff + w * (PINCH_KMAX + 1);
+    device int* wRowId5 = blkRowId + w * (3 * PINCH_KMAX);
+    device float* wCreg5 = blkCreg + w * (3 * PINCH_KMAX);
+    device float* wL5 = blkL + w * PINCH_KMAX;
+    device float* wG5 = blkG + w * PINCH_GCAP;
 
-        for (int a = 0; a < n; ++a) {
-            const uint ga = rowBase + uint(wRowId[base + a]);
+    for (int g = 0; g < ng; ++g) {
+        const int base = wGs5[g];
+        const int n = wGs5[g + 1] - base;
+        device float* Gg = wG5 + wGoff5[g];
+
+        for (int a = int(sg); a < n; a += int(nSg)) {
+            const uint ga = rowBase + uint(wRowId5[base + a]);
 #if STEEL_FACTOR_ROWS
             const device float2* Ea = (const device float2*)(rowY + ga * ROW_STRIDE);
             const int na = rowBlockMeta[ga * 8 + 7];
-            for (int e = int(lane); e < na; e += 32) sDense[as_type<uint>(Ea[e].y)] = Ea[e].x;
+            for (int e = int(lane); e < na; e += 32) myDense[as_type<uint>(Ea[e].y)] = Ea[e].x;
             simdgroup_barrier(mem_flags::mem_threadgroup);
             for (int b = a + int(lane); b < n; b += 32) {
-                const uint gb = rowBase + uint(wRowId[base + b]);
+                const uint gb = rowBase + uint(wRowId5[base + b]);
                 const device float2* Eb = (const device float2*)(rowY + gb * ROW_STRIDE);
                 const int nb = rowBlockMeta[gb * 8 + 7];
                 float val = 0.0f;
-                for (int e = 0; e < nb; ++e) val += Eb[e].x * sDense[as_type<uint>(Eb[e].y)];
+                for (int e = 0; e < nb; ++e) val += Eb[e].x * myDense[as_type<uint>(Eb[e].y)];
                 Gg[a * n + b] = val;
                 if (b != a) Gg[b * n + a] = val;
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
-            for (int e = int(lane); e < na; e += 32) sDense[as_type<uint>(Ea[e].y)] = 0.0f;
+            for (int e = int(lane); e < na; e += 32) myDense[as_type<uint>(Ea[e].y)] = 0.0f;
             simdgroup_barrier(mem_flags::mem_threadgroup);
 #else
+            const int a0 = rowBlockMeta[ga * 8 + 0], aw0 = rowBlockMeta[ga * 8 + 1];
+            const int a1 = rowBlockMeta[ga * 8 + 2], aw1 = rowBlockMeta[ga * 8 + 3];
+            const device float* Ja = rowJ + ga * ROW_STRIDE;
+            for (int d = int(lane); d < aw0; d += 32) myDense[d] = Ja[d];
+            for (int d = int(lane); d < aw1; d += 32) myDense[BLOCK_DOFS + d] = Ja[BLOCK_DOFS + d];
+            simdgroup_barrier(mem_flags::mem_threadgroup);
             for (int b = a + int(lane); b < n; b += 32) {
-                const uint gb = rowBase + uint(wRowId[base + b]);
-                const float val = steel_pinch_row_dot(ga, gb, rowBlockMeta, rowJ, rowY);
+                const uint gb = rowBase + uint(wRowId5[base + b]);
+                const int b0 = rowBlockMeta[gb * 8 + 0], bw0 = rowBlockMeta[gb * 8 + 1];
+                const int b1 = rowBlockMeta[gb * 8 + 2], bw1 = rowBlockMeta[gb * 8 + 3];
+                const device float* Yb = rowY + gb * ROW_STRIDE;
+                float val = 0.0f;
+                if (aw0 > 0 && bw0 > 0 && a0 == b0) {
+                    for (int d = 0; d < aw0; ++d) val += myDense[d] * Yb[d];
+                }
+                if (aw0 > 0 && bw1 > 0 && a0 == b1) {
+                    for (int d = 0; d < aw0; ++d) val += myDense[d] * Yb[BLOCK_DOFS + d];
+                }
+                if (aw1 > 0 && bw0 > 0 && a1 == b0) {
+                    for (int d = 0; d < aw1; ++d) val += myDense[BLOCK_DOFS + d] * Yb[d];
+                }
+                if (aw1 > 0 && bw1 > 0 && a1 == b1) {
+                    for (int d = 0; d < aw1; ++d) val += myDense[BLOCK_DOFS + d] * Yb[BLOCK_DOFS + d];
+                }
                 Gg[a * n + b] = val;
                 if (b != a) Gg[b * n + a] = val;
             }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
 #endif
         }
-        simdgroup_barrier(mem_flags::mem_device);
+        threadgroup_barrier(mem_flags::mem_device);
 
-        const float L = steel_pinch_lipschitz(n, Gg, n, wCreg + base, sG, sY, lane);
-        if (lane == 0) wL[g] = L;
+        if (sg == 0) {
+            const float L = steel_pinch_lipschitz(n, Gg, n, wCreg5 + base, sG, sY, lane);
+            if (lane == 0) wL5[g] = L;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 

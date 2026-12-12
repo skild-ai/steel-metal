@@ -108,11 +108,13 @@ final class SteelPinchBlocks {
         enc.setBuffer(solver.bRowSolveAux, offset: 0, index: 22)
         enc.setBuffer(bBlkPatchMask, offset: 0, index: 23)
         let worldDofs = max(solver.model.dofCount / max(worldCount, 1), 1)
-        let denseBytes = ((worldDofs * 4) + 15) / 16 * 16
+        let denseFloats = max(worldDofs, 2 * solver.rowBlockDofs)
+        let detectSimdgroups = (4 * denseFloats * 4 <= 8192) ? 4 : 1
+        let denseBytes = ((detectSimdgroups * denseFloats * 4) + 15) / 16 * 16
         enc.setThreadgroupMemoryLength(denseBytes, index: 0)
         enc.dispatchThreadgroups(
             MTLSize(width: worldCount, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            threadsPerThreadgroup: MTLSize(width: detectSimdgroups * 32, height: 1, depth: 1))
     }
 
     func encodeSolve(_ solver: SteelMetalSolver,
