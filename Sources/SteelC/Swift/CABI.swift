@@ -183,6 +183,30 @@ public func steelSimStep(_ sim: OpaquePointer?, _ substeps: UInt32) -> steel_sta
     steelCall { try unbox(sim, SteelSimulation.self).step(Int(substeps)) }
 }
 
+@_cdecl("steel_sim_step_encoded")
+public func steelSimStepEncoded(
+    _ sim: OpaquePointer?, _ substeps: UInt32, _ interval: UInt32, _ before: steel_metal_step_encoder?,
+    _ after: steel_metal_step_encoder?, _ context: UnsafeMutableRawPointer?
+) -> steel_status {
+    steelCall {
+        guard interval > 0, substeps > 0, substeps % interval == 0 else {
+            throw SteelCError.invalid("substeps must be a positive multiple of the observation interval")
+        }
+        func encoder(_ callback: steel_metal_step_encoder?) -> ((MTLCommandBuffer, Int) throws -> Void)? {
+            guard let callback else { return nil }
+            return { command, index in
+                let pointer = Unmanaged.passUnretained(command as AnyObject).toOpaque()
+                guard callback(context, pointer, UInt32(index)) == 0 else {
+                    throw SteelCError.invalid("Metal encoder failed at substep \(index)")
+                }
+            }
+        }
+        try unbox(sim, SteelSimulation.self).step(
+            Int(substeps), observationInterval: Int(interval),
+            encodeControl: encoder(before), encodeObservation: encoder(after))
+    }
+}
+
 @_cdecl("steel_sim_reset")
 public func steelSimReset(_ sim: OpaquePointer?, _ mask: UnsafePointer<UInt8>?, _ count: UInt64) -> steel_status {
     steelCall {

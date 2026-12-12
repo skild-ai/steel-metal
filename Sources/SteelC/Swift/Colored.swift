@@ -321,30 +321,55 @@ final class SteelColoredSimulation {
         publish()
     }
 
-    func step(substeps: Int, dt: Float) throws {
+    func step(
+        substeps: Int, dt: Float,
+        observationInterval: Int? = nil,
+        encodeControl: ((MTLCommandBuffer, Int) throws -> Void)? = nil,
+        encodeObservation: ((MTLCommandBuffer, Int) throws -> Void)? = nil
+    ) throws {
         guard !status.contains(where: { $0 & UInt8(STEEL_WORLD_FAILED) != 0 }) else {
             throw SteelCError(Int32(STEEL_ERROR_SIM_FAILED), "restore the colored state before stepping again")
         }
-        let control = controls.contents().assumingMemoryBound(to: Float.self)
-        let n = state.qd.count
-        var input = state
-        input.targetPos = Array(UnsafeBufferPointer(start: control, count: n))
-        input.targetVel = Array(UnsafeBufferPointer(start: control + n, count: n))
-        input.appliedTau = Array(UnsafeBufferPointer(start: control + 2 * n, count: n))
-        if readsBodyWrenches {
-            input.bodyWrenches = Array(UnsafeBufferPointer(start: control + 3 * n, count: 6 * model.bodyCount * status.count))
-        }
-        try solver.uploadControls(input)
-        do {
-            try solver.advance(frames: 1, substeps: substeps, dt: dt)
-        } catch ColoredSolverError.capacity(let detail) {
-            for world in status.indices where solver.statistics(world: world).peaks(against: solver.scene.capacity)
-                .contains(where: { $0.1 > $0.2 }) {
-                status[world] = UInt8(STEEL_WORLD_FAILED | STEEL_WORLD_LAST_CAPACITY)
+        let encoded = observationInterval != nil || encodeControl != nil || encodeObservation != nil
+        if encoded {
+            let interval = observationInterval ?? substeps
+            do {
+                try solver.advanceEncoded(
+                    substeps: substeps, interval: interval, dt: dt,
+                    controls: controls, readsBodyWrenches: readsBodyWrenches,
+                    coordinates: coordinates, velocities: velocities, poses: poses,
+                    beforeStep: encodeControl, afterStep: encodeObservation)
+            } catch ColoredSolverError.capacity(let detail) {
+                for world in status.indices where solver.statistics(world: world).peaks(against: solver.scene.capacity)
+                    .contains(where: { $0.1 > $0.2 }) {
+                    status[world] = UInt8(STEEL_WORLD_FAILED | STEEL_WORLD_LAST_CAPACITY)
+                }
+                solver.download(into: &state)
+                publish()
+                throw ColoredSolverError.capacity(detail)
             }
-            solver.download(into: &state)
-            publish()
-            throw ColoredSolverError.capacity(detail)
+        } else {
+            let control = controls.contents().assumingMemoryBound(to: Float.self)
+            let n = state.qd.count
+            var input = state
+            input.targetPos = Array(UnsafeBufferPointer(start: control, count: n))
+            input.targetVel = Array(UnsafeBufferPointer(start: control + n, count: n))
+            input.appliedTau = Array(UnsafeBufferPointer(start: control + 2 * n, count: n))
+            if readsBodyWrenches {
+                input.bodyWrenches = Array(UnsafeBufferPointer(start: control + 3 * n, count: 6 * model.bodyCount * status.count))
+            }
+            try solver.uploadControls(input)
+            do {
+                try solver.advance(frames: 1, substeps: substeps, dt: dt)
+            } catch ColoredSolverError.capacity(let detail) {
+                for world in status.indices where solver.statistics(world: world).peaks(against: solver.scene.capacity)
+                    .contains(where: { $0.1 > $0.2 }) {
+                    status[world] = UInt8(STEEL_WORLD_FAILED | STEEL_WORLD_LAST_CAPACITY)
+                }
+                solver.download(into: &state)
+                publish()
+                throw ColoredSolverError.capacity(detail)
+            }
         }
         solver.download(into: &state)
         publish()

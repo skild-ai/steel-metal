@@ -1113,12 +1113,20 @@ final class SteelSimulation {
         bindings[id] = nil
     }
 
-    func step(_ substeps: Int, wait: Bool = true) throws {
+    func step(
+        _ substeps: Int, wait: Bool = true,
+        observationInterval: Int? = nil,
+        encodeControl: ((MTLCommandBuffer, Int) throws -> Void)? = nil,
+        encodeObservation: ((MTLCommandBuffer, Int) throws -> Void)? = nil
+    ) throws {
         if let colored {
             guard wait else { throw Self.unsupportedColored("asynchronous stepping") }
-            guard (1...ColoredScenePacker.Capacity.substeps).contains(substeps) else {
-                throw SteelCError.invalid(
-                    "colored stepping requires 1–\(ColoredScenePacker.Capacity.substeps) substeps")
+            let encoded = observationInterval != nil || encodeControl != nil || encodeObservation != nil
+            if !encoded {
+                guard (1...ColoredScenePacker.Capacity.substeps).contains(substeps) else {
+                    throw SteelCError.invalid(
+                        "colored stepping requires 1–\(ColoredScenePacker.Capacity.substeps) substeps")
+                }
             }
             let before = colored.time
             defer {
@@ -1127,7 +1135,9 @@ final class SteelSimulation {
                     substepCount += UInt64(substeps)
                 }
             }
-            try colored.step(substeps: substeps, dt: dt)
+            try colored.step(
+                substeps: substeps, dt: dt, observationInterval: observationInterval,
+                encodeControl: encodeControl, encodeObservation: encodeObservation)
             return
         }
         let bound = bindings
@@ -1143,7 +1153,7 @@ final class SteelSimulation {
                 substepCount += UInt64(delta)
             }
         }
-        let beforeStep: ((MTLCommandBuffer, SteelResidentState, Int) throws -> Void)? = views.isEmpty ? nil : {
+        let inputCopy: ((MTLCommandBuffer, SteelResidentState, Int) throws -> Void)? = views.isEmpty ? nil : {
             command, _, index in
             if index == 0 {
                 guard let blit = command.makeBlitCommandEncoder() else {
@@ -1159,9 +1169,20 @@ final class SteelSimulation {
                 blit.endEncoding()
             }
         }
-        try resident.runWithIdempotentInputCopy(
-            steps: substeps, dt: dt, afterStepInterval: substeps, waitUntilCompleted: wait,
-            beforeStep: beforeStep)
+        if encodeControl == nil && encodeObservation == nil {
+            try resident.runWithIdempotentInputCopy(
+                steps: substeps, dt: dt, afterStepInterval: observationInterval ?? substeps,
+                waitUntilCompleted: wait, beforeStep: inputCopy)
+        } else {
+            try resident.run(
+                steps: substeps, dt: dt, afterStepInterval: observationInterval ?? substeps,
+                waitUntilCompleted: wait,
+                beforeStep: { command, state, index in
+                    try inputCopy?(command, state, index)
+                    try encodeControl?(command, index)
+                },
+                afterStep: encodeObservation.map { obs in { command, _, index in try obs(command, index) } })
+        }
     }
 
     /// Convert a uint8 mask (worlds or worlds + 1 entries) to a Bool mask.

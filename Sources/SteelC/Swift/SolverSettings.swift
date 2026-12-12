@@ -44,7 +44,8 @@ extension steel_sim_desc {
         default: throw SteelCError.invalid("unknown contact response \(contact_response)")
         }
         if mode == .colored && response != .propagation {
-            throw SteelCError.invalid("colored solve mode requires the propagation contact response")
+            throw SteelCError.invalid(
+                "colored solve mode requires the propagation contact response ('propagation' or 'auto'); 'immediate' is only available with solve_mode='serial'")
         }
         var options: SteelOptions
         switch options_preset {

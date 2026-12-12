@@ -152,7 +152,7 @@ extension SteelModel {
             return "Newton friction scheduling and gap filtering require a Newton friction law"
         }
         if options.nesterovMomentum && response != .immediate {
-            return "nesterov_momentum requires articulated_contact_response='immediate'"
+            return "nesterov_momentum requires articulated_contact_response='immediate' in serial solve mode (use solve_mode='colored' with contact_response='propagation' or 'auto' for colored Nesterov)"
         }
         if options.observables.contains(.bodyParentForce) {
             if !closureBodyA.isEmpty { return "body_parent_f does not account for loop-closure loads" }

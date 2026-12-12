@@ -2,11 +2,11 @@
 
 Both Metal solvers advance joint coordinates and velocities. A substep computes free motion, builds constraint rows for contacts, drives and limits, solves for impulses with projected Gauss–Seidel, and integrates the pose. In Python, `dt` is the duration of **one substep**.
 
-| Solve mode | Articulated contact response | How it runs |
-| --- | --- | --- |
-| Serial | Immediate | Each world sweeps its rows in order. Every impulse updates the articulation’s generalized velocity before the next row. |
-| Serial | Propagation | Contacts update body velocities. Each sweep propagates those impulses through the articulation. Same-articulation contacts use dense rows. Serial propagation rejects loop closures. |
-| Colored | Propagation | Independent contacts run in parallel within a color. Shared responding bodies impose an order between colors. Compatible copies of a scene can be batched. |
+| Solve mode | Articulated contact response | Nesterov momentum | How it runs |
+| --- | --- | --- | --- |
+| Serial | Immediate (`"auto"` default) | Supported | Each world sweeps its rows in order. Every impulse updates the articulation’s generalized velocity before the next row. |
+| Serial | Propagation | Unsupported | Contacts update body velocities. Each sweep propagates those impulses through the articulation. Same-articulation contacts use dense rows. Serial propagation rejects loop closures and `nesterov=True`. |
+| Colored | Propagation (`"auto"` default; `"immediate"` rejected) | Supported | Independent contacts run in parallel within a color. Shared responding bodies impose an order between colors. Compatible copies of a scene can be batched. Supports `steel_sim_step_encoded` device step encoders. |
 
 Choose `solve_mode="serial"` or `"colored"` when constructing a Python `Sim`. The default options (`preset="default"`, Swift’s `SteelOptions()`) are Newton `SolverSteel`’s: semi-implicit Euler, Newton’s contact bias and fixed-normal friction, with impulse warm starts off. [Newton feature parity](NewtonFeatureParity.md) · [Contact materials](Friction.md)
 

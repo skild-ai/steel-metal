@@ -174,7 +174,7 @@ public final class ColoredSolver {
 
     /// Independent buffer planes; topology and clocks are shared, mutable state is not.
     public let batchWorlds: Int
-    private let queue: MTLCommandQueue
+    let queue: MTLCommandQueue
     // Two device history generations, also inspected by the selective invalidation paths.
     var frictionHistory: MTLBuffer { buffers[.warmStart]! }
     var buffers: [ColoredBuffer: MTLBuffer] = [:]
@@ -215,10 +215,11 @@ public final class ColoredSolver {
     private var twistObservation: (pipeline: MTLComputePipelineState, scratch: MTLBuffer, output: MTLBuffer)?
     private let parameters: MTLBuffer
     // Each slot holds the viewer world parameters followed by the common unpicked parameters.
-    private let parameterStride = 2 * MemoryLayout<StepParameters>.stride
+    let parameterStride = 2 * MemoryLayout<StepParameters>.stride
     /// Frames whose parameter blocks may be in use by the GPU at once.
     private static let framesInFlight = 3
-    private let inFlight = DispatchSemaphore(value: ColoredSolver.framesInFlight)
+    let inFlight = DispatchSemaphore(value: ColoredSolver.framesInFlight)
+    var stateBridge: ColoredStateBridge?
     var substepCount = 0
     var hadBodyWrenches = false
     private(set) var initialCoordinates: [Float] = []
@@ -233,7 +234,7 @@ public final class ColoredSolver {
     var uploadedMeshSDF: [ColoredPackedScene.MeshSDFBuffer] = []
     var uploadedModel: (floats: ColoredPackedScene.Contents?, words: ColoredPackedScene.Contents?)?
     let bodyTable: Int
-    private let keepWarm: GPUKeepWarm?
+    let keepWarm: GPUKeepWarm?
 
     /// - Parameter keepsGPUWarm: hold the GPU at its working clock between frames (see
     ///   `GPUKeepWarm`). Without it a frame paced at display rate takes about three times longer.
@@ -895,6 +896,19 @@ public final class ColoredSolver {
     /// `step()` or `checkCapacity()` after that frame has run, not by the step that encoded it.
     /// `advance(frames:substeps:dt:)` waits for each frame and checks it, so it throws on the
     /// frame itself.
+    /// Encodes one substep of the current frame into `encoder`.
+    func encodeSubstep(
+        _ substep: Int, parameterBuffer: MTLBuffer, parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder
+    ) {
+        writeParameters(slot: slot, substep: substep, into: parameterBuffer)
+        substepCount += 1
+        encoder.pushDebugGroup("substep \(substep + 1) of \(substeps)")
+        for dispatch in dispatches where runs(dispatch.stage, inSubstep: substep) {
+            encode(dispatch, substep: substep, parameterBuffer: parameterBuffer, parameterSlot: slot, into: encoder)
+        }
+        encoder.popDebugGroup()
+    }
+
     @discardableResult
     public func step() throws -> MTLCommandBuffer {
         inFlight.wait()
@@ -912,13 +926,7 @@ public final class ColoredSolver {
         let block = frame % (Self.framesInFlight + 1)
         for substep in 0..<substeps {
             let slot = block * ColoredScenePacker.Capacity.substeps + substep
-            writeParameters(slot: slot, substep: substep)
-            substepCount += 1
-            encoder.pushDebugGroup("substep \(substep + 1) of \(substeps)")
-            for dispatch in dispatches where runs(dispatch.stage, inSubstep: substep) {
-                encode(dispatch, substep: substep, parameterSlot: slot, into: encoder)
-            }
-            encoder.popDebugGroup()
+            encodeSubstep(substep, parameterBuffer: parameters, parameterSlot: slot, into: encoder)
         }
         encoder.endEncoding()
         commands.addCompletedHandler { [weak self] finished in
@@ -1002,7 +1010,7 @@ public final class ColoredSolver {
     ///   solves the batches, and any exact color beyond those), each with twice the threadgroups
     ///   that an even share of that substep's contacts would fill, and a thread per contact for
     ///   the unit loads.
-    private func chooseDispatchSizes() {
+    func chooseDispatchSizes() {
         let words = buffers[.statistics]!.contents().bindMemory(to: UInt32.self, capacity: 16)
         let lastPairs = (0..<batchWorlds).map {
             Int(worldContents(buffers[.statistics]!, $0).assumingMemoryBound(to: UInt32.self)[11])
@@ -1057,10 +1065,12 @@ public final class ColoredSolver {
     /// stage's sequence of them. Both pipelines of a sequenced stage read the same buffers, which
     /// are bound once.
     private func encode(
-        _ dispatch: Dispatch, substep: Int, parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder
+        _ dispatch: Dispatch, substep: Int, parameterBuffer: MTLBuffer? = nil, parameterSlot slot: Int,
+        into encoder: MTLComputeCommandEncoder
     ) {
+        let params = parameterBuffer ?? parameters
         for binding in dispatch.bindings { encoder.setBuffer(binding.buffer, offset: 0, index: binding.index) }
-        encoder.setBuffer(parameters, offset: slot * parameterStride, index: 15)
+        encoder.setBuffer(params, offset: slot * parameterStride, index: 15)
         dispatch.strides.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 20) }
         sequencedParameterSlot = slot
         guard let loops = loopDispatches[dispatch.stage] else { return encodeWhole(dispatch, parameterSlot: slot, into: encoder) }
@@ -1276,7 +1286,7 @@ public final class ColoredSolver {
         for _ in 0..<Self.framesInFlight { inFlight.signal() }
     }
 
-    private func writeParameters(slot: Int, substep: Int) {
+    func writeParameters(slot: Int, substep: Int, into buffer: MTLBuffer? = nil) {
         let common = SteelCommonStepParameters(
             dt: Float(frameDuration / Double(substeps)),
             iterations: iterations,
@@ -1298,7 +1308,7 @@ public final class ColoredSolver {
         block.integralCount = scene.settings.integralCount
         block.detectionSlack = (globalContactWorlds > 0 || detectsContactsEverySubstep) ? -1 : max(detectionSlack ?? 0, 0)
         block.narrowGroups = UInt32(narrowGroups)
-        let destination = parameters.contents() + slot * parameterStride
+        let destination = (buffer ?? parameters).contents() + slot * parameterStride
         if batchWorlds > 1 {
             (destination + MemoryLayout<StepParameters>.stride).storeBytes(of: block, as: StepParameters.self)
         }
@@ -1364,7 +1374,7 @@ public enum ColoredSolverError: Error, CustomStringConvertible {
 extension ColoredSolver {
     func observationConstant(_ name: String) -> Int { Int(scene.constants[name] ?? 0) }
 
-    private func recordObservationClock() {
+    func recordObservationClock() {
         guard scene.constants["OBSERVE"] == 1 else { return }
         observationTimeStep = Float(frameDuration / Double(substeps))
         observationWorlds = Set(0..<batchWorlds)

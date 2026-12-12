@@ -401,7 +401,9 @@ typedef struct steel_sim_desc {
     const float* drive_gain_scale; /* [worlds * dofs_per_world], >= 0: scales target_ke and target_kd */
     steel_friction_law friction_law;
     /* Booleans accept -1 to inherit the preset, 0 or 1 to override it.
-       Float overrides use NaN to inherit the preset. */
+       Float overrides use NaN to inherit the preset.
+       Nesterov momentum is supported in serial+immediate and colored+propagation
+       (or colored+auto), and rejected in serial+propagation. */
     int32_t nesterov;
     int32_t sleeping;
     uint32_t sleep_steps; /* 0 inherits the preset. A positive count overrides its quiet time. */
@@ -555,6 +557,17 @@ steel_status steel_sim_bind_device_input(
    failures follow the failure policy; outputs show the state the step
    produced, failed worlds included. */
 steel_status steel_sim_step(steel_sim* sim, uint32_t substeps);
+
+/* Encode device-resident controls and observations on the solver's Metal
+   command buffer (supported for both serial and colored solve modes).
+   before runs at every substep, after each interval and only at that boundary.
+   The zero-based index is relative to this call. End each encoder before
+   returning. Do not commit, retain the command, or reenter the sim. Return 0
+   on success; a nonzero result discards the unsubmitted command. Buffer views
+   and context must remain valid until this synchronous call returns. */
+typedef int32_t (*steel_metal_step_encoder)(void* context, void* command_buffer, uint32_t substep);
+steel_status steel_sim_step_encoded(steel_sim* sim, uint32_t substeps, uint32_t interval,
+                                    steel_metal_step_encoder before, steel_metal_step_encoder after, void* context);
 
 /* steel_sim_step without waiting: the step is committed to the GPU and the
    call returns at once (pipelined submission; at most two steps are queued,
