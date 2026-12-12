@@ -24,13 +24,14 @@ func steelClassify(_ error: Error) -> steel_status {
         return steel_status(STEEL_ERROR_UNSUPPORTED)
     case let error as SteelMetalRunError:
         switch error {
-        case .rowCapacityExceeded, .torsionCapacityExceeded: return steel_status(STEEL_ERROR_CAPACITY)
+        case .rowCapacityExceeded: return steel_status(STEEL_ERROR_ROW_CAPACITY)
+        case .torsionCapacityExceeded: return steel_status(STEEL_ERROR_CAPACITY)
         case .nonFiniteState: return steel_status(STEEL_ERROR_NON_FINITE)
         default: return steel_status(STEEL_ERROR_METAL)
         }
     case let error as SteelStepError:
         switch error {
-        case .rowCapacityExceeded: return steel_status(STEEL_ERROR_CAPACITY)
+        case .rowCapacityExceeded: return steel_status(STEEL_ERROR_ROW_CAPACITY)
         case .nonFiniteState: return steel_status(STEEL_ERROR_NON_FINITE)
         }
     case let error as SteelResidentError:

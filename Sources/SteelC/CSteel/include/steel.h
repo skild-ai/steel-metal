@@ -98,14 +98,15 @@ enum {
     STEEL_OK = 0,
     STEEL_ERROR_INVALID_ARGUMENT = 1, /* bad handle, shape, value, topology or configuration */
     STEEL_ERROR_UNSUPPORTED = 2,      /* valid request beyond what this build supports */
-    STEEL_ERROR_CAPACITY = 3,         /* constraint rows exceeded the per-world capacity */
+    STEEL_ERROR_CAPACITY = 3,         /* a per-world or aggregate capacity (e.g. contact pairs) was exceeded */
     STEEL_ERROR_NON_FINITE = 4,       /* the step produced non-finite state */
     STEEL_ERROR_METAL = 5,            /* device, allocation, shader or command failure */
     STEEL_ERROR_SIM_FAILED = 6,       /* failed worlds must be restored before stepping */
     STEEL_ERROR_INTERNAL = 7,
     STEEL_ERROR_NOT_AVAILABLE = 8, /* a component this build does not include (e.g. an importer for a file type) */
     STEEL_ERROR_ASSET = 9,         /* an asset file is unreadable, malformed or inconsistent */
-    STEEL_ERROR_UNSUPPORTED_FEATURE = 10 /* the model uses a feature the solver cannot represent */
+    STEEL_ERROR_UNSUPPORTED_FEATURE = 10, /* the model uses a feature the solver cannot represent */
+    STEEL_ERROR_ROW_CAPACITY = 11 /* constraint rows exceeded max_rows_per_world */
 };
 
 /* Library version, e.g. "0.2.0". Static storage. */
