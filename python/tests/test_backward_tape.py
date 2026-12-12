@@ -580,6 +580,26 @@ def rolling_foot_state(sim, copies=1):
     return q, v
 
 
+def test_interval_inherits_implicit_regularization_on_allocation_and_growth():
+    with serial(foot_with_pads((.09, .105)), 1, dt=.01, iterations=4, nesterov=True,
+                max_rows_per_world=96, max_contact_pairs_per_world=4) as sim:
+        q, v = rolling_foot_state(sim)
+        tape = sim.backward_tape(implicit_regularization=.01)
+        for count, value in [(2, .01), (3, .03)]:
+            sim.set_state(q, v)
+            tape.step(substeps=count)
+            assert [step.implicit_regularization for step in tape.substeps] == [value] * count
+            # Compare constructing with the setting to updating an existing recording.
+            seed = np.ones_like(v)
+            recorded = tape.backward(0 * v, seed)["qd"]
+            tape.implicit_regularization = 0
+            assert not np.allclose(tape.backward(0 * v, seed)["qd"], recorded)
+            tape.implicit_regularization = value
+            np.testing.assert_array_equal(tape.backward(0 * v, seed)["qd"], recorded)
+            tape.implicit_regularization = .03
+        tape.close()
+
+
 @pytest.mark.parametrize("lateral", [-.6, .6])
 def test_sliding_pad_retains_lateral_response(lateral):
     # Disable anchors so each pad has its own load. Even when one normal
