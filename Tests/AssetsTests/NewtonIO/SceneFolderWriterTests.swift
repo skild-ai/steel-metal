@@ -3,6 +3,7 @@
 
 import Assets
 import Foundation
+import Metal
 import Scene
 import Solver
 import XCTest
@@ -209,5 +210,66 @@ final class SceneFolderWriterTests: XCTestCase {
         XCTAssertThrowsError(try SceneFolderWriter.write(scene, to: destination))
         XCTAssertEqual(try Data(contentsOf: marker), Data("existing".utf8))
         XCTAssertEqual(try fm.contentsOfDirectory(atPath: root.path), ["scene"])
+    }
+
+    func testShapeContactStiffnessAndDampingSurviveSceneFolderRoundTripAndColoredSolve() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        func settleZ(label: String, ke: Double, kd: Double, compliance: Bool) throws -> Float {
+            var scene = SceneDescription(name: label)
+            scene.gravity = SIMD3(0, 0, -9.81)
+            scene.timing = .init(frameDuration: 1.0 / 120.0, substeps: 1)
+            scene.solver.options.iterations = 8
+            scene.solver.options.velocityIterations = 0
+            scene.solver.options.contactWarmStart = false
+            scene.solver.options.frictionAnchorBeta = 0
+            scene.bodies = [.box(name: "cube", mass: 1.0, halfExtents: SIMD3(repeating: 0.1))]
+            scene.joints = [.free("root", child: 0, pose: .init(position: SIMD3(0, 0, 0.1)))]
+            var ground = SceneDescription.Shape.ground(friction: 0.5)
+            ground.material.contactStiffness = ke
+            ground.material.contactDamping = kd
+            var box = SceneDescription.Shape(
+                name: "cube_shape", body: 0, geometry: .box(halfExtents: SIMD3(repeating: 0.1)),
+                material: .init(friction: 0.5, restitution: 0))
+            box.material.contactStiffness = ke
+            box.material.contactDamping = kd
+            scene.shapes = [ground, box]
+
+            let dir = root.appendingPathComponent(label)
+            try SceneFolderWriter.write(scene, to: dir)
+            let loaded = try SteelScene.load(from: dir)
+            var restored = try NewtonSceneConversion.description(of: loaded, acceptsColoredSolveMode: true).description
+            restored.solver.options.contactCompliance = compliance
+            XCTAssertEqual(restored.shapes.count, 2)
+            for s in restored.shapes {
+                XCTAssertEqual(s.material.contactStiffness, ke)
+                XCTAssertEqual(s.material.contactDamping, kd)
+            }
+
+            let coloredInput = try SceneCompiler.coloredInput(restored)
+            XCTAssertEqual(coloredInput.shapes.count, 2)
+            for s in coloredInput.shapes {
+                XCTAssertEqual(s.stiffness, ke)
+                XCTAssertEqual(s.damping, kd)
+            }
+
+            let packed = try ColoredScenePacker.pack(coloredInput)
+            let solver = try ColoredSolver(scene: packed, device: device)
+            for _ in 0..<80 {
+                try solver.step()
+            }
+            solver.waitUntilIdle()
+            return solver.bodyPoses(world: 0)[2]
+        }
+
+        let rigidZ = try settleZ(label: "rigid", ke: 0, kd: 0, compliance: false)
+        let compliantZ = try settleZ(label: "compliant", ke: 1000, kd: 40, compliance: true)
+        XCTAssertTrue(rigidZ.isFinite && compliantZ.isFinite)
+        // Series stiffness 500 N/m under 9.81 N weight (~0.0196 m) must settle noticeably below rigid z = 0.1.
+        XCTAssertLessThan(compliantZ, rigidZ - 0.01, "expected compliant indentation from scene.json ke/kd")
     }
 }
