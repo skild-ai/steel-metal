@@ -2711,8 +2711,11 @@ extension SteelCPUSolver {
                 @inline(__always)
                 func diagOf(_ i: Int) -> Float { usesPrivate(i) ? r.diagSplit[i] : r.diag[i] }
 
+                var sweepMaxDv: Float = 0
+
                 func applyRow(_ i: Int, delta: Float) {
                     guard delta != 0 else { return }
+                    sweepMaxDv = max(sweepMaxDv, abs(delta) * diagOf(i))
                     if usesPrivate(i), let pv {
                         for slot in 0..<2 {
                             let width = Int(r.blockWidth[i][slot])
@@ -3353,7 +3356,9 @@ extension SteelCPUSolver {
                     var previous = accelerate ? (0..<m).map { r.lambda[$0] } : []
                     var extrapolation = [Float](repeating: 0, count: previous.count)
                     var momentumStep = 0
+                    let convergenceEps = max(options.convergenceEpsilon, 0)
                     for iteration in 0..<iterations {
+                        sweepMaxDv = 0
                         frictionActive = iteration >= frictionStart
                         previousPair = peakPair
                         previousDelta = peakDelta
@@ -3398,6 +3403,9 @@ extension SteelCPUSolver {
                         closureBlockSweep()
                         for _ in 0..<closureIterationsPerIteration { closureBlockSweep() }
                         clampDrivenSpeeds()
+                        if convergenceEps > 0 && (unbiased || iteration >= frictionStart) && sweepMaxDv <= convergenceEps {
+                            break
+                        }
                     }
                 }
             }  // vOut.withUnsafeMutableBufferPointer

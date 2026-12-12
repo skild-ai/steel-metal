@@ -389,7 +389,8 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
     const int bodyCount = worldBodyCount[w];
     const device int4* bodies = bodyList + w * 2 * MAX_ROWS;
     for (uint iter = 0; iter < iterations; iter++) {
-        const bool record = iter + 1 == iterations;
+        float sweepMaxDv = 0.0f;
+        const bool record = iter + 1 == iterations || P.convergenceEpsilon > 0.0f;
 #if STEEL_LATE_FRICTION
         const bool delayFriction = !P.velocityPass && iter < P.frictionStart;
 #endif
@@ -409,7 +410,7 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
             const SteelRowMajor solveY = {rowY, P.worldCount};
             i = steel_solve_row<32>(i, m, w, dofBase, lane, P, rowBlockMeta, solveJ, solveY, rowDiag, rowRhs, (const device float*)flagsSplit,
                                     rowType, rowParent, rowMu, rowLambda, patchSupport, rowStaticMu, patchAnchors, v,
-                                    record);
+                                    sweepMaxDv, record);
         }
         threadgroup_barrier(mem_flags::mem_device);
         // Private body copies and the sweep's starting impulses.
@@ -440,7 +441,7 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
                 const SteelRowMajor solveYSplit = {rowYSplit, P.worldCount};
                 i = steel_solve_row<32>(i, end, w, dofBase, lane, P, rowBlockMeta, solveJ, solveYSplit, rowDiagSplit,
                                         rowRhs, (const device float*)flagsSplit, rowType, rowParent, rowMu, rowLambda, patchSupport,
-                                        rowStaticMu, patchAnchors, view, record);
+                                        rowStaticMu, patchAnchors, view, sweepMaxDv, record);
             }
         }
         threadgroup_barrier(mem_flags::mem_device);
@@ -456,11 +457,15 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
             const SteelRowMajor solveY = {rowY, P.worldCount};
             steel_solve_row<32>(i, m, w, dofBase, lane, P, rowBlockMeta, solveJ, solveY, rowDiag, rowRhs, (const device float*)flagsSplit,
                                 rowType, rowParent, rowMu, rowLambda, patchSupport, rowStaticMu, patchAnchors, v,
-                                record);
+                                sweepMaxDv, record);
         }
 #if STEEL_DRIVE_VELOCITY_LIMITS
-        steel_clamp_driven_speeds<32>(m, w, dofBase, lane, P, rowBlockMeta, SteelRowMajor{rowJ, P.worldCount}, SteelRowMajor{rowY, P.worldCount}, rowType, v);
+        steel_clamp_driven_speeds<32>(m, w, dofBase, lane, P, rowBlockMeta, SteelRowMajor{rowJ, P.worldCount}, SteelRowMajor{rowY, P.worldCount}, rowType, v, sweepMaxDv);
 #endif
         threadgroup_barrier(mem_flags::mem_device);
+        if (P.convergenceEpsilon > 0.0f && (P.velocityPass != 0 || iter >= P.frictionStart)) {
+            if (simd_max(sweepMaxDv) <= P.convergenceEpsilon)
+                break;
+        }
     }
 }

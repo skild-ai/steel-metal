@@ -55,6 +55,8 @@ let usage = """
       --capture-step <n> the frame index to capture (default 60: steady state after warm-up)
       --mass-matrix-interval <n>  refresh the serial mass matrix every n physics substeps
       --iterations <n>   override the position iterations of the scene
+      --convergence-epsilon <x>
+                         stop PGS sweeps early once max velocity delta <= x (default 0: off)
       --substeps <n>     override the substeps of a frame (the frame keeps its length)
       --contacts-every-substep   collide before every substep (the historical cadence) instead of
                          once per frame
@@ -83,6 +85,7 @@ var contactSource = SceneContactSource.automatic
 var hullVertexBudget = SceneCompiler.defaultMaxHullVertices
 var massMatrixInterval: Int?
 var capturePath: String?, captureStep = 60, everySubstep = false, iterationOverride: Int?, substepOverride: Int?
+var convergenceEpsilon: Float?
 var perSubstep = false, profile = false, json = false, noSleep = false
 var response = SteelArticulatedContactResponse.immediate
 var runsTask = false
@@ -161,6 +164,11 @@ while !arguments.isEmpty {
         guard interval >= 1 else { fail("--mass-matrix-interval must be positive") }
         massMatrixInterval = interval
     case "--iterations": iterationOverride = max(1, int())
+    case "--convergence-epsilon":
+        guard let eps = Float(value()), eps.isFinite, eps >= 0 else {
+            fail("--convergence-epsilon needs a nonnegative number")
+        }
+        convergenceEpsilon = eps
     case "--substeps": substepOverride = max(1, int())
     case "--contacts-every-substep": everySubstep = true
     case "--idle": idleMilliseconds = int()
@@ -272,6 +280,7 @@ var options = workload.options
 if let massMatrixInterval { options.massMatrixInterval = massMatrixInterval }
 if noSleep { options.sleepEnabled = false }
 if let iterationOverride { options.iterations = iterationOverride }
+if let convergenceEpsilon { options.convergenceEpsilon = convergenceEpsilon }
 if let reduction { options.contactReductionPolicy = reduction }
 if noPatchWrenches { options.patchWrenchContacts = false }
 let reportedIterations = "\(options.iterations)+\(options.velocityIterations)"

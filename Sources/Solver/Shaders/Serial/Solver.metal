@@ -231,6 +231,7 @@ struct Params {
     uint prepOverflowAddrHi;
     uint warmSlotStride;
     uint contactWarmStart;
+    float convergenceEpsilon;
 };
 
 inline bool steel_sparse_aborted(constant Params& P) {
@@ -6819,6 +6820,15 @@ template <int Lanes> inline float steel_lane_sum(float x) {
         x += simd_shuffle_xor(x, offset);
     return x;
 }
+template <int Lanes> inline float steel_lane_max(float x) {
+    if (Lanes == 1)
+        return x;
+    if (Lanes == 32)
+        return simd_max(x);
+    for (ushort offset = Lanes / 2; offset > 0; offset /= 2)
+        x = max(x, simd_shuffle_xor(x, offset));
+    return x;
+}
 template <int Lanes> inline float steel_lane_first(float x, uint lane) {
     if (Lanes == 1)
         return x;
@@ -6950,7 +6960,8 @@ inline void steel_solve_closure_block(int first,
                                       Lambdas rowLambda,
                                       const device float* closureFactors,
                                       Velocity v,
-                                      Scratch scratch) {
+                                      Scratch scratch,
+                                      thread float& sweepMaxDv) {
     const int n = end - first;
     int c = rowBlockMeta[(w * MAX_ROWS + first) * 8 + 5];
     const device float* A = closureFactors + c * 36;
@@ -7000,7 +7011,9 @@ inline void steel_solve_closure_block(int first,
         }
         for (int a = 0; a < n; a++) {
             delta[a] *= P.omega;
-            rowLambda[int(w) * MAX_ROWS + first + a] += delta[a];
+            uint ga = w * MAX_ROWS + first + a;
+            rowLambda[ga] += delta[a];
+            sweepMaxDv = max(sweepMaxDv, abs(delta[a]) * rowDiag[ga]);
         }
     }
     if (Lanes > 1)
@@ -7469,9 +7482,9 @@ inline float2 steel_solve_tangents(int first,
                                  Lambdas rowLambda,
                                  device PatchFrictionAnchor* patchAnchors,
                                  Velocity v,
+                                 thread float& sweepMaxDv,
                                  bool recordPointHistory = true,
-                                 bool relaxSupportFriction = false
-                                 ) {
+                                 bool relaxSupportFriction = false) {
     int g0 = int(w) * MAX_ROWS + first;
     int g1 = g0 + 1;
     float dynamicMu = max(rowMu[g0], 0.0f);
@@ -7585,6 +7598,7 @@ inline float2 steel_solve_tangents(int first,
 
     float d0 = candidate[0] - old[0];
     float d1 = candidate[1] - old[1];
+    sweepMaxDv = max(sweepMaxDv, max(abs(d0) * rowDiag[g0], abs(d1) * rowDiag[g1]));
     // Preserve history above, but avoid response reads and velocity writes
     // when projection produces no impulse change (e.g. unloaded contacts).
     if (d0 != 0 || d1 != 0) {
@@ -7761,7 +7775,8 @@ void steel_solve_normals(int first,
                          RF mu,
                          Lambdas lambda,
                          const device float2* support,
-                         Velocity v) {
+                         Velocity v,
+                         thread float& sweepMaxDv) {
     int normal = int(w) * MAX_ROWS + first, moment = normal + (P.frictionEnabled ? 3 : 1);
     int rows[3] = {normal, moment, moment + 1};
     float3 residual = 0, old = float3(lambda[normal], lambda[moment], lambda[moment + 1]);
@@ -7789,6 +7804,8 @@ void steel_solve_normals(int first,
         next = float3(steel_lane_first<Lanes>(next.x, lane), steel_lane_first<Lanes>(next.y, lane),
                       steel_lane_first<Lanes>(next.z, lane));
     float3 delta = next - old;
+    for (int a = 0; a < 3; ++a)
+        sweepMaxDv = max(sweepMaxDv, abs(delta[a]) * diag[rows[a]]);
 #if STEEL_FACTOR_ROWS
     for (int a = 0; a < 3; ++a) {
         steel_row_add<Lanes>(rows[a], delta[a], meta, Y, dofBase, lane, v);
@@ -7847,7 +7864,8 @@ __attribute__((noinline)) void steel_solve_patch_friction(int first,
                                                           Lambdas lambda,
                                                           device PatchFrictionAnchor* anchors,
                                                           const device float2* support,
-                                                          Velocity v) {
+                                                          Velocity v,
+                                                          thread float& sweepMaxDv) {
     int normal = int(w) * MAX_ROWS + first, moment = normal + 3;
     if (!repairOnly) {
         bool valid = lane == 0 ? steel_patch_support_valid(normal, meta, type, mu, lambda, support) : true;
@@ -7855,7 +7873,7 @@ __attribute__((noinline)) void steel_solve_patch_friction(int first,
             valid = steel_lane_first<Lanes>(uint(valid), lane) != 0;
         if (!valid)
             steel_solve_normals<Lanes>(first, w, dofBase, lane, P, meta, J, Y, diag, rhs, aux, type, mu, lambda,
-                                       support, v);
+                                       support, v, sweepMaxDv);
     }
     int rows[3] = {normal + 1, normal + 2, normal + 5};
     float3 jv = 0, old = float3(lambda[rows[0]], lambda[rows[1]], lambda[rows[2]]);
@@ -7930,6 +7948,8 @@ __attribute__((noinline)) void steel_solve_patch_friction(int first,
     float3 delta = next - old;
     if (all(delta == 0))
         return;
+    for (int a = 0; a < 3; a++)
+        sweepMaxDv = max(sweepMaxDv, abs(delta[a]) * diag[rows[a]]);
 #if STEEL_FACTOR_ROWS
     for (int a = 0; a < 3; a++) {
         steel_row_add<Lanes>(rows[a], delta[a], meta, Y, dofBase, lane, v);
@@ -7978,7 +7998,8 @@ inline void steel_solve_scalar_row(int i,
                                    Lambdas rowLambda,
                                    RF rowStaticMu,
                                    device PatchFrictionAnchor* patchAnchors,
-                                   Velocity v) {
+                                   Velocity v,
+                                   thread float& sweepMaxDv) {
     uint gi = w * MAX_ROWS + i;
     int t = rowType[gi];
 #if STEEL_ARTICULATED_TORSION
@@ -8001,6 +8022,7 @@ inline void steel_solve_scalar_row(int i,
                 for (int k = 1; k <= 2; ++k) {
                     int tangent = base + n + k;
                     float oldTangent = rowLambda[tangent], next = oldTangent * scale;
+                    sweepMaxDv = max(sweepMaxDv, abs(next - oldTangent) * rowDiag[tangent]);
                     if (Lanes > 1) simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
                     steel_row_add<Lanes>(tangent, next - oldTangent, rowBlockMeta, rowY, dofBase, lane, v);
                     if (lane == 0) rowLambda[tangent] = next;
@@ -8116,6 +8138,7 @@ inline void steel_solve_scalar_row(int i,
                 if (lane == 0)
                     rowLambda[gs] = sibNew;
                 float sibDelta = sibNew - sibOld;
+                sweepMaxDv = max(sweepMaxDv, abs(sibDelta) * rowDiag[gs]);
                 steel_row_add<Lanes>(int(gs), sibDelta, rowBlockMeta, rowY, dofBase, lane, v);
 #if STEEL_FACTOR_ROWS
                 // The sibling's entries need not line up with this row's.
@@ -8132,6 +8155,7 @@ inline void steel_solve_scalar_row(int i,
     if (lane == 0)
         rowLambda[gi] = neu;
     if (deltaImpulse != 0) {
+        sweepMaxDv = max(sweepMaxDv, abs(deltaImpulse) * diag);
 #if STEEL_FACTOR_ROWS && !STEEL_ROW_TAIL
         if (Lanes == 1)
             steel_lane_row_add(rowEntries, deltaImpulse, v);
@@ -8153,7 +8177,7 @@ inline bool steel_coupled_point(int i, int end, uint gi, RI rowType, RM rowBlock
 template <int Lanes, typename Velocity, typename Lambdas, typename RM, typename RJ, typename RY, typename RF>
 inline void steel_solve_contact_cone(int i, uint w, int dofBase, uint lane, constant Params& P, RM meta,
                                      RJ rowJ, RY rowY, RF diag, RF rhs, RF flags, RF mu, Lambdas lambda,
-                                     Velocity v) {
+                                     Velocity v, thread float& sweepMaxDv) {
     const uint g = w * MAX_ROWS + i;
     const float3 old = float3(lambda[g], lambda[g + 1], lambda[g + 2]);
     const float3 residuals =
@@ -8175,8 +8199,10 @@ inline void steel_solve_contact_cone(int i, uint w, int dofBase, uint lane, cons
     for (uint r = 0; r < 3; r++) {
         if (lane == 0)
             lambda[g + r] = solved[r];
-        if (delta[r] != 0)
+        if (delta[r] != 0) {
+            sweepMaxDv = max(sweepMaxDv, abs(delta[r]) * diag[g + r]);
             steel_row_add<Lanes>(int(g + r), delta[r], meta, rowY, dofBase, lane, v);
+        }
         if (Lanes > 1)
             simdgroup_barrier(STEEL_SOLVE_FENCE);
     }
@@ -8204,6 +8230,7 @@ inline int steel_solve_row(int i,
                            RF rowStaticMu,
                            device PatchFrictionAnchor* patchAnchors,
                            Velocity v,
+                           thread float& sweepMaxDv,
                            bool recordPointHistory = true) {
     uint gi = w * MAX_ROWS + i;
     int t = rowType[gi];
@@ -8213,7 +8240,7 @@ inline int steel_solve_row(int i,
 #if STEEL_COUPLED_MODE
     if (steel_coupled_point(i, unitEnd, gi, rowType, rowBlockMeta) && rowDiag[gi] > P.cfm * 4) {
         steel_solve_contact_cone<Lanes>(i, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs,
-                                        rowContactFlags, rowMu, rowLambda, v);
+                                        rowContactFlags, rowMu, rowLambda, v, sweepMaxDv);
         return i + 3;
     }
 #endif
@@ -8221,11 +8248,11 @@ inline int steel_solve_row(int i,
         int parent = rowParent[gi], moment = parent + (P.frictionEnabled ? 3 : 1);
         if (i == moment) {
             steel_solve_normals<Lanes>(parent, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs,
-                                       rowContactFlags, rowType, rowMu, rowLambda, patchSupport, v);
+                                       rowContactFlags, rowType, rowMu, rowLambda, patchSupport, v, sweepMaxDv);
             if (P.frictionEnabled) {
                 steel_solve_patch_friction<Lanes>(parent, w, dofBase, lane, true, P, rowBlockMeta, rowJ, rowY, rowDiag,
                                                   rowRhs, rowContactFlags, rowType, rowMu, rowStaticMu, rowLambda,
-                                                  patchAnchors, patchSupport, v);
+                                                  patchAnchors, patchSupport, v, sweepMaxDv);
                 return i + 3;
             }
             return i + 2;
@@ -8243,7 +8270,7 @@ inline int steel_solve_row(int i,
             && (rowType[patchMoment] == ROW_PATCH_MOMENT || rowType[patchMoment] == ROW_PATCH_TIPPING)) {
             steel_solve_patch_friction<Lanes>(parent, w, dofBase, lane, false, P, rowBlockMeta, rowJ, rowY, rowDiag,
                                               rowRhs, rowContactFlags, rowType, rowMu, rowStaticMu, rowLambda,
-                                              patchAnchors, patchSupport, v);
+                                              patchAnchors, patchSupport, v, sweepMaxDv);
             return i + 2;
         }
         if (pairStart && rowType[sibling] == t && rowParent[sibling] == parent && rowDiag[gi] > 0
@@ -8256,7 +8283,7 @@ inline int steel_solve_row(int i,
             if (warmId >= 0) {
                 steel_solve_tangents<Lanes>(i, parent, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs,
                                             rowMu, rowStaticMu, rowContactFlags, rowLambda, patchAnchors, v,
-                                            recordPointHistory);
+                                            sweepMaxDv, recordPointHistory);
                 return i + 2;
             }
         }
@@ -8265,7 +8292,7 @@ inline int steel_solve_row(int i,
     if (rowDiag[gi] > P.cfm * 4)
         steel_solve_scalar_row<Lanes>(i, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs,
                                       rowContactFlags, rowType, rowParent, rowMu, rowLambda, rowStaticMu, patchAnchors,
-                                      v);
+                                      v, sweepMaxDv);
     return i + 1;
 }
 
@@ -8383,8 +8410,8 @@ kernel void steel_solve_plan(constant Params& P [[buffer(0)]],
 // Clamp the driven coordinate through its exact response without changing motor impulse.
 template <int Lanes, typename Velocity, typename RM, typename RJ, typename RY, typename RI>
 inline void steel_clamp_driven_speeds(int m, uint w, int dofBase, uint lane,
-                                      constant Params& P, RM meta, RJ J, RY Y, RI type, Velocity v
-                                      ) {
+                                      constant Params& P, RM meta, RJ J, RY Y, RI type, Velocity v,
+                                      thread float& sweepMaxDv) {
     if (!P.fuseVelocityLimits || !P.clampsDrivenVelocities) return;
     for (int i = 0; i < m; ++i) {
         const uint row = w * MAX_ROWS + i;
@@ -8394,8 +8421,9 @@ inline void steel_clamp_driven_speeds(int m, uint w, int dofBase, uint lane,
         if (!(limit > 0 && isfinite(limit) && diagonal > 0)) continue;
         float speed = steel_row_dot<Lanes>(int(row), meta, J, dofBase, lane, v);
         if (abs(speed) > limit) {
-            float delta = (clamp(speed, -limit, limit) - speed) / diagonal;
-            steel_row_add<Lanes>(int(row), delta, meta, Y, dofBase, lane, v);
+            float dv = clamp(speed, -limit, limit) - speed;
+            sweepMaxDv = max(sweepMaxDv, abs(dv));
+            steel_row_add<Lanes>(int(row), dv / diagonal, meta, Y, dofBase, lane, v);
             if (Lanes > 1) simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         }
     }
@@ -8476,6 +8504,7 @@ inline void steel_gs_iterations(int m,
     float2 previousDelta = 0;
     bool relaxFriction = false;
     for (uint iter = 0; iter < iterations; iter++) {
+        float sweepMaxDv = 0.0f;
 #if STEEL_HAS_NESTEROV
         if (P.nesterovMomentum != 0 && iter > 0) {
             float alignment = 0;
@@ -8493,6 +8522,7 @@ inline void steel_gs_iterations(int m,
                 previous[i * historyStride] = impulse;
                 extrapolation[i * historyStride] = delta;
                 if (delta != 0.0f) {
+                    sweepMaxDv = max(sweepMaxDv, abs(delta) * rowDiag[gi]);
                     rowLambda[gi] = next;
                     // A lane owns its full velocity, so it can realize the
                     // extrapolation immediately in row order.
@@ -8518,7 +8548,7 @@ inline void steel_gs_iterations(int m,
         float2 peakDelta = 0;
         float peakSquared = 0;
         bool reversed = false;
-        bool lastSweep = iter + 1 == iterations;
+        bool lastSweep = iter + 1 == iterations || P.convergenceEpsilon > 0.0f;
         int2 nextUnit = unitCount > 0 ? units[w * MAX_ROWS] : int2(0);
         for (int u = 0; u < unitCount; u++) {
             int2 unit = nextUnit;
@@ -8540,8 +8570,8 @@ inline void steel_gs_iterations(int m,
                 bool point = P.newtonFriction && !P.velocityPass && rowType[w * MAX_ROWS + i] == ROW_FRICTION;
 #endif
                 float2 delta = steel_solve_tangents<Lanes>(i, parent, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY,
-                    rowDiag, rowRhs, rowMu, rowStaticMu, rowContactFlags, rowLambda, patchAnchors, v, lastSweep,
-                    point && relaxFriction);
+                    rowDiag, rowRhs, rowMu, rowStaticMu, rowContactFlags, rowLambda, patchAnchors, v, sweepMaxDv,
+                    lastSweep, point && relaxFriction);
                 if (point && !relaxFriction) {
                     float squared = dot(delta, delta);
                     if (i == previousPair) {
@@ -8557,23 +8587,23 @@ inline void steel_gs_iterations(int m,
             } else if (kind == UNIT_SCALAR) {
                 steel_solve_scalar_row<Lanes>(i, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs,
                                               rowContactFlags, rowType, rowParent, rowMu, rowLambda, rowStaticMu,
-                                              patchAnchors, v);
+                                              patchAnchors, v, sweepMaxDv);
 #if STEEL_COUPLED_MODE
             } else if (kind == UNIT_CONTACT_CONE) {
                 steel_solve_contact_cone<Lanes>(i, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs,
-                                                rowContactFlags, rowMu, rowLambda, v);
+                                                rowContactFlags, rowMu, rowLambda, v, sweepMaxDv);
 #endif
             } else if (kind == UNIT_PATCH_FRICTION) {
                 steel_solve_patch_friction<Lanes>(parent, w, dofBase, lane, false, P, rowBlockMeta, rowJ, rowY,
                                                   rowDiag, rowRhs, rowContactFlags, rowType, rowMu, rowStaticMu,
-                                                  rowLambda, patchAnchors, patchSupport, v);
+                                                  rowLambda, patchAnchors, patchSupport, v, sweepMaxDv);
             } else {
                 steel_solve_normals<Lanes>(parent, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs,
-                                           rowContactFlags, rowType, rowMu, rowLambda, patchSupport, v);
+                                           rowContactFlags, rowType, rowMu, rowLambda, patchSupport, v, sweepMaxDv);
                 if (kind == UNIT_NORMALS_FRICTION)
                     steel_solve_patch_friction<Lanes>(parent, w, dofBase, lane, true, P, rowBlockMeta, rowJ, rowY,
                                                       rowDiag, rowRhs, rowContactFlags, rowType, rowMu, rowStaticMu,
-                                                      rowLambda, patchAnchors, patchSupport, v);
+                                                      rowLambda, patchAnchors, patchSupport, v, sweepMaxDv);
             }
         }
         relaxFriction |= reversed;
@@ -8593,15 +8623,19 @@ inline void steel_gs_iterations(int m,
                     }
                     int end = clamp(rowParent[gi], i + 1, bilEnd);
                     steel_solve_closure_block<Lanes>(i, end, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag,
-                                                     rowRhs, rowMu, rowLambda, closureFactors, v, closureScratch);
+                                                     rowRhs, rowMu, rowLambda, closureFactors, v, closureScratch,
+                                                     sweepMaxDv);
                     i = end;
                 }
             }
         }
 #if STEEL_DRIVE_VELOCITY_LIMITS
-        steel_clamp_driven_speeds<Lanes>(m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowType, v
-                                        );
+        steel_clamp_driven_speeds<Lanes>(m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowType, v, sweepMaxDv);
 #endif
+        if (P.convergenceEpsilon > 0.0f && (P.velocityPass != 0 || iter >= P.frictionStart)) {
+            if (steel_lane_max<Lanes>(sweepMaxDv) <= P.convergenceEpsilon)
+                break;
+        }
     }
 }
 

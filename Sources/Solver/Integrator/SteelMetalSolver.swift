@@ -629,6 +629,7 @@ public final class SteelMetalSolver {
         var prepOverflowAddrHi: UInt32 = 0
         var warmSlotStride: UInt32 = 0
         var contactWarmStart: UInt32 = 1
+        var convergenceEpsilon: Float = 0
     }
 
     struct XFormGPU {
@@ -2045,6 +2046,7 @@ public final class SteelMetalSolver {
             ? 0
             : (options.frictionModel == .newtonFixedNormal && options.frictionAnchorBeta > 0 && options.frictionEnabled ? 2 : 1)
         p.contactFrictionGapMax = common.frictionGap
+        p.convergenceEpsilon = common.convergenceEpsilon
         if options.contactFrictionPositionIterations >= 0 {
             p.frictionStart = UInt32(max(0, budget.positionIterations - options.contactFrictionPositionIterations))
         }
