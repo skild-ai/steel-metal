@@ -475,7 +475,7 @@ public enum ColoredScenePacker {
         }
         let coupled = options.frictionMode != .fixedNormal
         let angularArticulated = options.articulatedAngularFriction, compliance = options.compliance
-        let anchorBeta = coupled || angularArticulated || compliance ? 0 : options.frictionAnchorBeta ?? 0.2
+        let anchorBeta = coupled || angularArticulated ? 0 : options.frictionAnchorBeta ?? 0.2
         let patchRadii = reserve("SF_PATCH_RADIUS", anchorBeta > 0 ? (shapeCount + bodyCount + 3) / 4 : 0, in: &floatOffsets)
         let fields = input.localWorldGravities
         guard fields.isEmpty || fields.count == input.localWorldCount && fields.allSatisfy({
@@ -983,10 +983,10 @@ public enum ColoredScenePacker {
         let angularShape = shapes.contains { $0.contactDimension >= 4 }
         let freeAngular = freeTorsional >= 0 || freeRolling >= 0 || angularShape
         let angular = angularArticulated || freeAngular
-        if compliance && (iterations <= 0 || options.velocityIterations != 0 || options.warmStart
+        if compliance && (iterations <= 0 || options.velocityIterations != 0
             || options.regularization != 0 || options.sharedAnchor || options.sharedFrictionAnchor
             || options.frictionPositionIterations != -1) {
-            throw ColoredSceneError.unsupported("contact_compliance requires positive iterations, zero velocity iterations and regularization, and no warm starting, shared anchors or delayed friction")
+            throw ColoredSceneError.unsupported("contact_compliance requires positive iterations, zero velocity iterations and regularization, and no shared anchors or delayed friction")
         }
         if coupled {
             if compliance || options.regularization != 0 {
@@ -996,9 +996,9 @@ public enum ColoredScenePacker {
                 throw ColoredSceneError.unsupported("torsional and rolling friction require the fixed-normal friction law")
             }
         }
-        if (coupled || angularArticulated || compliance) && (options.frictionAnchorBeta ?? 0) > 0 {
+        if (coupled || angularArticulated) && (options.frictionAnchorBeta ?? 0) > 0 {
             throw ColoredSceneError.unsupported(
-                "persistent friction anchors require fixed-normal, noncompliant contacts without articulated angular friction")
+                "persistent friction anchors require fixed-normal contacts without articulated angular friction")
         }
         let sharedFrictionAnchor = options.sharedFrictionAnchor
         let frictionIterations = options.frictionPositionIterations

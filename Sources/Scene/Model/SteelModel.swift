@@ -837,7 +837,7 @@ public struct SteelOptions: Sendable, Codable {
     /// `frictionAnchorBeta * displacement / dt`); `0` selects point friction.
     /// The default is 0.2 for fixed-normal friction and 0 for a coupled cone.
     public var frictionAnchorBeta: Float {
-        get { authoredFrictionAnchorBeta ?? (frictionModel.coupledMode == 0 && !contactCompliance ? 0.2 : 0) }
+        get { authoredFrictionAnchorBeta ?? (frictionModel.coupledMode == 0 ? 0.2 : 0) }
         set { authoredFrictionAnchorBeta = newValue }
     }
     private var authoredFrictionAnchorBeta: Float?
