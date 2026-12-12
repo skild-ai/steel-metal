@@ -686,6 +686,30 @@ steel_status steel_backward_finish_batch(steel_backward_tape* const* tapes, uint
 /* Drop recordings and deferred contact solves without submitting GPU work. */
 steel_status steel_backward_discard_batch(steel_backward_tape* const* tapes, uint32_t count);
 steel_status steel_backward_step(steel_backward_tape* tape, uint32_t substeps, double* gpu_seconds);
+/* Hard endpoints in chronological order. Output shape [count,5,worlds,dofs].
+ * gpu_seconds, if provided, receives one duration per step. */
+steel_status steel_backward_apply_endpoint_sequence(steel_backward_tape* const* tapes, uint32_t count,
+    const float* seeds, uint64_t total_dofs, float* output, double* gpu_seconds);
+/* As above, also returns max residuals over executed passes, in [count,worlds,4] order:
+ * projected normal and tangential speed (m/s), angular friction speed (rad/s),
+ * and relative L2 residual of the equilibrated active adjoint system for the supplied seed.
+ * A [count,worlds,5] buffer additionally receives 1 if any pass needed the roundoff allowance. */
+steel_status steel_backward_apply_endpoint_sequence_with_residuals(steel_backward_tape* const* tapes,
+    uint32_t count, const float* seeds, uint64_t total_dofs, float* output, double* gpu_seconds,
+    float* residuals, uint64_t residual_float_count);
+/* Same VJP with caller-synchronized Metal seeds; release the result with steel_backward_release_buffer. */
+steel_status steel_backward_apply_endpoint_sequence_metal(steel_backward_tape* const* tapes, uint32_t count,
+    void* seeds, uint64_t byte_offset, uint64_t total_dofs, void** result);
+/* A cursor consumes unchanged intervals in reverse order, retaining contact impulse and anchor history.
+ * Inputs contain the full incoming state cotangent at the interval end. Same output layout as above. */
+typedef struct steel_backward_cursor steel_backward_cursor;
+steel_status steel_backward_cursor_create(steel_backward_tape* const* tapes, uint32_t count, steel_backward_cursor** cursor);
+/* Synchronous host buffers. Seeds [2,worlds,dofs], output [count,5,worlds,dofs]. */
+steel_status steel_backward_cursor_apply_host(steel_backward_cursor* cursor, uint32_t start, uint32_t count,
+    const float* seeds, uint64_t total_dofs, float* output);
+steel_status steel_backward_cursor_apply_metal(steel_backward_cursor* cursor, uint32_t start, uint32_t count,
+    void* seeds, uint64_t byte_offset, uint64_t total_dofs, void** result);
+void steel_backward_cursor_destroy(steel_backward_cursor* cursor);
 /* World-major arrays within each plane. state_seeds: 2*dofs (pose tangent, velocity);
  * normal_seeds: sites or NULL; output: 5*dofs (pose tangent, velocity, pos/vel target, torque). */
 steel_status steel_backward_apply(steel_backward_tape* tape,
@@ -698,6 +722,17 @@ steel_status steel_backward_apply(steel_backward_tape* tape,
 steel_status steel_backward_get_normal_impulses(steel_backward_tape* tape, float* output, uint64_t sites);
 /* Absolute scaled residual for each world with the sign bit set when a damped adjoint was used. */
 steel_status steel_backward_get_contact_residuals(steel_backward_tape* tape, float* output, uint32_t worlds);
+/* Optional finite bilateral response: world x 2 x output DOF x input DOF x float4. */
+/* The serial step can persist position impulses. For H slots, W worlds and N DOFs,
+ * the transport block is [W,2*N+H,H] and the five input gradients are [H,5,W,N]. */
+steel_status steel_backward_impulse_history_slots(steel_backward_tape* tape, uint32_t* count);
+steel_status steel_backward_copy_impulse_history(steel_backward_tape* tape, uint32_t index, float* out, uint64_t count);
+/* Buffer 19 is the executed step response [world, 2, output DOF, 5, input DOF].
+ * Export materializes the response once. steel_backward_apply transposes its seed directly. */
+steel_status steel_backward_has_executed_response(steel_backward_tape* tape, uint32_t* present);
+steel_status steel_backward_set_implicit_regularization(steel_backward_tape* tape, float regularization);
+steel_status steel_backward_has_constraint_response(steel_backward_tape* tape, uint32_t* present);
+steel_status steel_backward_rigid_rotation_count(steel_backward_tape* tape, uint32_t* count);
 /* Row capacity per world for the recorded basis and contact-geometry slopes. */
 steel_status steel_backward_get_contact_row_capacity(steel_backward_tape* tape, uint32_t* capacity);
 /* Retained read-only Metal buffers, valid until tape reuse. Release with steel_backward_release_buffer. */
@@ -705,7 +740,9 @@ enum {
     STEEL_BACKWARD_FACTORS, STEEL_BACKWARD_PROBE_JACOBIAN, STEEL_BACKWARD_PROBE_SAMPLES, STEEL_BACKWARD_DRIVE_GAINS,
     STEEL_BACKWARD_FREE_COLUMNS, STEEL_BACKWARD_EFFECTIVE_MASS, STEEL_BACKWARD_ACTIVE_DRIVES,
     STEEL_BACKWARD_ROOT_QUATERNIONS = 9, STEEL_BACKWARD_SUPPORT_MODES, STEEL_BACKWARD_CONTACT_BASIS,
-    STEEL_BACKWARD_CONTACT_GEOMETRY, STEEL_BACKWARD_ANCHOR_BIRTH, STEEL_BACKWARD_ANCHOR_RESPONSE
+    STEEL_BACKWARD_CONTACT_GEOMETRY, STEEL_BACKWARD_ANCHOR_BIRTH, STEEL_BACKWARD_ANCHOR_RESPONSE, STEEL_BACKWARD_RIGID_DRIFT, STEEL_BACKWARD_CONSTRAINT_RESPONSE,
+    STEEL_BACKWARD_IMPULSE_HISTORY_TRANSPORT, STEEL_BACKWARD_IMPULSE_HISTORY_INPUTS,
+    STEEL_BACKWARD_EXECUTED_RESPONSE
 };
 steel_status steel_backward_recorded_buffer(steel_backward_tape* tape, uint32_t index, void** buffer);
 void steel_backward_release_buffer(void* buffer);

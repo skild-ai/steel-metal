@@ -80,6 +80,7 @@ class BackwardTape:
         *,
         contact_barrier_energy=None,
         finite_difference=False,
+        implicit_regularization=0.0,
     ):
         sim._check_open()
         if sim.solve_mode != "serial" or not hasattr(
@@ -126,9 +127,26 @@ class BackwardTape:
         )
         self.support_modes = finite_difference
         self._subtapes = []
+        self._endpoint = False
+        if not all(hasattr(native.lib, symbol) for symbol in (
+            "steel_backward_apply_endpoint_sequence", "steel_backward_has_executed_response",
+            "steel_backward_has_constraint_response",
+        )):
+            self.close()
+            raise UnsupportedModelError("backward tapes require a matching SteelC library")
+        if not probes:
+            flag = ctypes.c_uint32()
+            native.check(native.lib.steel_backward_has_executed_response(self._handle, ctypes.byref(flag)))
+            self._endpoint = bool(flag.value)
+        affine = ctypes.c_uint32()
+        native.check(native.lib.steel_backward_has_constraint_response(self._handle, ctypes.byref(affine)))
+        self._affine = bool(affine.value)
         self._batch = None
         self._constructor = (list(probes), plane_height, box, band, friction)
         self._barrier_energy = contact_barrier_energy
+        self._implicit_regularization = 0.0
+        if implicit_regularization != 0.0:
+            self.implicit_regularization = implicit_regularization
         self.backward_gpu_seconds = 0.0
 
     def close(self):
@@ -141,6 +159,35 @@ class BackwardTape:
 
     def __del__(self):
         self.close()
+
+    @property
+    def implicit_regularization(self):
+        """Backward-only contact/friction Tikhonov regularization (0.0 = exact, e.g. 1e-2 for RL/trajopt)."""
+        return self._implicit_regularization
+
+    @implicit_regularization.setter
+    def implicit_regularization(self, value):
+        val = float(value)
+        if not np.isfinite(val) or val < 0.0:
+            raise InvalidArgumentError("implicit_regularization must be finite and nonnegative")
+        if not self._handle:
+            raise InvalidArgumentError("closed backward tape")
+        setter = getattr(native.lib, "steel_backward_set_implicit_regularization", None)
+        if setter is None:
+            raise UnsupportedModelError("implicit_regularization requires an updated SteelC library")
+        native.check(setter(self._handle, ctypes.c_float(val)))
+        for child in self._subtapes:
+            child.implicit_regularization = val
+        self._implicit_regularization = val
+
+    @property
+    def method(self):
+        """State pullback selected by the native solver for this tape."""
+        if self._endpoint:
+            return "implicit_endpoint"
+        if self._affine:
+            return "conditional_coulomb_with_affine_constraints"
+        return "conditional_coulomb"
 
     def step(self, substeps=None, **inputs):
         """Advance the normal serial simulation and replace the recorded interval.
@@ -163,6 +210,7 @@ class BackwardTape:
                         *self._constructor,
                         contact_barrier_energy=self._barrier_energy,
                         finite_difference=self.support_modes,
+                        implicit_regularization=self.implicit_regularization,
                     )
                 )
             sequence = self._subtapes[:n]
@@ -270,6 +318,25 @@ class BackwardTape:
             tuple(self._subtapes[: self._interval]) if self._interval > 1 else (self,)
         )
 
+    def _impulse_history_layout(self):
+        count = getattr(native.lib, "steel_backward_impulse_history_slots", None)
+        slots = ctypes.c_uint32()
+        if count is not None:
+            native.check(count(self._handle, ctypes.byref(slots)))
+        if not slots.value:
+            return []
+        h, w, n = slots.value, self._sim.worlds, self._sim.dofs_per_world
+        return [(native.BackwardBuffer.IMPULSE_HISTORY_TRANSPORT, (w, 2*n+h, h)),
+                (native.BackwardBuffer.IMPULSE_HISTORY_INPUTS, (h, 5, w, n))]
+
+    def _impulse_history(self):
+        arrays = []
+        for kind, shape in self._impulse_history_layout():
+            data = np.empty(shape, dtype=np.float32)
+            native.check(native.lib.steel_backward_copy_impulse_history(self._handle, kind, _ptr(data), data.size))
+            arrays.append(data)
+        return arrays
+
     def _anchor_layout(self):
         rows = ctypes.c_uint32()
         native.check(
@@ -292,25 +359,64 @@ class BackwardTape:
         return generation.value, origins, slots
 
     @staticmethod
-    def backward_sequence(tapes, grad_q, grad_qd, *, grad_normal_impulse=None):
+    def backward_sequence(tapes, grad_q, grad_qd, *, grad_normal_impulse=None, return_solver_residuals=False):
         """Differentiate a contiguous rollout, treating anchors predating the rollout as given.
 
         Returns each substep's input cotangents in forward order. The first entry
         contains the initial state gradient. Sum control cotangents across the
         substeps over which a control was held. The same grad_normal_impulse is
         applied at every substep, as for a loss on their summed impulses.
+        On hard endpoint tapes, return_solver_residuals also returns per-world
+        contact and adjoint residuals in the same chronological order.
         """
         steps = [step for tape in tapes for step in tape.substeps]
         if not steps or any(t._sim is not steps[0]._sim for t in steps):
             raise InvalidArgumentError(
                 "expected scene contact recordings from one simulation"
             )
+        shape = (steps[0]._sim.worlds, steps[0]._sim.dofs_per_world)
+        q, v = (np.ascontiguousarray(seed, dtype=np.float32) for seed in (grad_q, grad_qd))
+        if q.shape != shape or v.shape != shape:
+            raise InvalidArgumentError(f"expected a pair of tangent seeds shaped {shape}")
+        if all(s._endpoint for s in steps):
+            if grad_normal_impulse is not None and np.shape(grad_normal_impulse) != (shape[0], 0):
+                raise InvalidArgumentError("expected an empty probe seed")
+            handles = (ctypes.c_void_p * len(steps))(*(s._handle for s in steps))
+            stacked = np.ascontiguousarray(np.stack([q, v]))
+            output = np.empty((len(steps), 5, *shape), dtype=np.float32)
+            elapsed = (ctypes.c_double * len(steps))()
+            args = (handles, len(steps), _ptr(stacked), q.size, _ptr(output), elapsed)
+            if return_solver_residuals:
+                apply = getattr(native.lib, "steel_backward_apply_endpoint_sequence_with_residuals", None)
+                if apply is None:
+                    raise UnsupportedModelError("solver residuals require an updated SteelC library")
+                values = np.empty((len(steps), shape[0], 5), dtype=np.float32)
+                native.check(apply(*args, _ptr(values), values.size))
+            else:
+                native.check(native.lib.steel_backward_apply_endpoint_sequence(*args))
+            for step, seconds in zip(steps, elapsed):
+                step.backward_gpu_seconds = seconds
+            names = ("q_tangent", "qd", "target_pos", "target_vel", "joint_torque")
+            gradients = [dict(zip(names, step)) for step in output]
+            if return_solver_residuals:
+                fields = ("normal_m_s", "tangent_m_s", "angular_rad_s", "adjoint_relative")
+                report = dict(zip(fields, np.moveaxis(values[..., :4], -1, 0)))
+                report["roundoff_accepted"] = values[..., 4].astype(bool)
+                return gradients, report
+            return gradients
+        if return_solver_residuals:
+            raise UnsupportedModelError("solver residuals require a hard endpoint tape")
         layouts = [s._anchor_layout() for s in steps]
         history = _AnchorAdjoint(layouts, np)
-        q, v = grad_q, grad_qd
         gradients = []
+        impulse_seed = None
         for t, layout in reversed(list(zip(steps, layouts))):
             g = t._backward_step(q, v, grad_normal_impulse=grad_normal_impulse)
+            response = t._impulse_history()
+            if response:
+                step, impulse_seed = _pull_impulse_history(np, response, impulse_seed, q, v,
+                                                          np.stack(list(g.values())), t._sim.dt)
+                g = dict(zip(g, step))
             world, points = layout[1].shape
             n = t._sim.dofs_per_world
 
@@ -336,18 +442,25 @@ class BackwardTape:
             gradients.append(g)
         return gradients[::-1]
 
-    def backward(self, grad_q, grad_qd, *, grad_normal_impulse=None):
-        if self._interval > 1:
+    def backward(self, grad_q, grad_qd, *, grad_normal_impulse=None, return_solver_residuals=False):
+        """Optionally return (gradients, residuals) for a hard endpoint tape.
+
+        Residual arrays are shaped (substeps, worlds) and use the supplied loss seed.
+        """
+        if self._interval > 1 or return_solver_residuals:
             gradients = BackwardTape.backward_sequence(
-                [self], grad_q, grad_qd, grad_normal_impulse=grad_normal_impulse
+                [self], grad_q, grad_qd, grad_normal_impulse=grad_normal_impulse,
+                return_solver_residuals=return_solver_residuals,
             )
+            if return_solver_residuals:
+                gradients, residuals = gradients
             self.backward_gpu_seconds = sum(
                 t.backward_gpu_seconds for t in self.substeps
             )
             result = gradients[0].copy()
             for key in ("joint_torque", "target_pos", "target_vel"):
                 result[key] = sum(g[key] for g in gradients)
-            return result
+            return (result, residuals) if return_solver_residuals else result
         return self._backward_step(
             grad_q, grad_qd, grad_normal_impulse=grad_normal_impulse
         )
@@ -390,6 +503,18 @@ class BackwardTape:
         return dict(
             zip(("q_tangent", "qd", "target_pos", "target_vel", "joint_torque"), result)
         )
+
+
+def _pull_impulse_history(xp, buffers, later, pose_seed, speed_seed, result, dt):
+    """Transpose the persistent step state, including closure impulses or adaptive intervals."""
+    transport, inputs = buffers
+    n = speed_seed.shape[-1]
+    visible = xp.concatenate((dt*pose_seed, speed_seed), axis=-1)
+    previous = xp.einsum("wo,woh->wh", visible, transport[:, :2*n])
+    if later is not None:
+        previous = previous + xp.einsum("wi,wih->wh", later, transport[:, 2*n:])
+        result = result + xp.einsum("wh,hfwn->fwn", later, inputs)
+    return result, previous
 
 
 class _AnchorAdjoint:

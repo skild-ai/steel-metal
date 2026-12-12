@@ -31,7 +31,9 @@ Use `sim.joint_names` and `sim.joint("elbow")` for named views. `sim.set_targets
 
 ## Serial backward tape
 
-The tape records the hard forward step and computes an approximate derivative of the supported dynamics and contacts. Pose and velocity seeds use tangent-space DOFs per world, so a quaternion rotation takes three seed entries. For a sequence of actions, use one tape per action and `backward_sequence` to propagate gradients through contact history.
+The tape records the ordinary serial step. A recorded step runs kernels from a separately compiled library, so its state can differ from an unrecorded step at float32 roundoff; compare the two with a tolerance, not bitwise. For supported immediate constraints it differentiates the final active equations. Pose and velocity seeds use tangent-space DOFs per world, so a quaternion rotation takes three seed entries. For a sequence of actions, use one tape per action and `backward_sequence` to propagate gradients through contact history.
+
+After a finite number of solver sweeps a separating contact can still carry a small positive impulse. The position-pass adjoint checks the coupled normal equations with the other impulses held fixed. It releases a normal only if the check converges and the contact is strictly separating at its lower bound. It retains support if a previously loaded, sticking friction patch would reach or exceed its remaining friction bound. When sliding friction applied an impulse in the recorded step, the tape keeps its tangential response even if the normal releases. The check leaves the recorded forward step unchanged.
 
 ```python
 import numpy as np
@@ -45,4 +47,16 @@ with sm.Sim(sm.free_box(), worlds=1, contacts="pipeline") as sim:
     gradients = tape.backward(np.zeros_like(seed), seed)
 ```
 
-Contact feature switches, changing normals, impacts and closure or mimic sensitivities have incomplete derivatives. Inspect `tape.contact_solve_diagnostics` for per-world residuals and damping. [Tape API](../python/steel_metal/backward_tape.py) · [MLX pullback](../python/steel_metal/backward_mlx.py)
+Contact gradients follow the recorded active contact configuration. With MLX endpoint seeds, `MLXRecording(tape).apply(pose_seed, velocity_seed)` runs one GPU adjoint immediately. Endpoint tapes expose the endpoint response and omit buffers used by the probe and regularized-contact tape. [Tape API](../python/steel_metal/backward_tape.py) · [MLX pullback](../python/steel_metal/backward_mlx.py)
+
+For a closed-loop rollout, create one `steel_metal.backward_mlx.EndpointReverseCursor(tapes)` after recording the forward states. Call `cursor.apply(start, count, pose_seed, velocity_seed)` on consecutive intervals from last to first. Add the local loss and policy feedback to the incoming state gradient at each control boundary. The cursor carries warm-impulse and friction-anchor gradients between calls. The result has shape `(count, 5, worlds, dofs)` in chronological order. Close the cursor after the traversal.
+
+For a hard endpoint tape, request residuals with `gradients, residuals = tape.backward(q_seed, qd_seed, return_solver_residuals=True)`. The same keyword works on `BackwardTape.backward_sequence`. Each reported array has shape `(substeps, worlds)` in chronological order. Each entry is the maximum over executed solve passes.
+
+- `normal_m_s`, `tangent_m_s` and `angular_rad_s` measure contact normal, tangential friction and rolling/spin friction equations at the recorded forward solution. They measure the projected impulse correction divided by its row step size, in m/s or rad/s. A channel is zero when the solver executed no rows of that family. Joint, drive and auxiliary patch equations are outside these three channels.
+- `roundoff_accepted` marks worlds where the adjoint solve passed only after accounting for float32 cancellation.
+- `adjoint_relative` measures the relative L2 residual of the equilibrated active linear system for the supplied loss seed. A zero active seed contributes zero. This measures linear solve accuracy. Agreement with the derivative of the finite forward iteration also depends on forward convergence and contact mode stability. For example, one sweep can retain a substantial dependence on the incoming weld impulse that the equilibrium derivative omits.
+
+Requesting the report selects a diagnostic Metal specialization for that backward call. Both forward stepping and ordinary GPU pullbacks omit the residual reductions and report buffer.
+
+The serial tape reports `implicit_endpoint` through `tape.method`. It requires immediate contact response with sleep disabled. Legacy support probes and finite-difference support corrections are unsupported.

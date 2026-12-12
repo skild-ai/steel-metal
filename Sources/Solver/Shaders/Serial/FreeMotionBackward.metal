@@ -9,6 +9,7 @@ struct FreeParameters {
     uint totalBodies, totalDofs, wrenches, iterations;
     float beta, gap, reach, cfm;
     float rootAngularDamping;
+    uint newtonIntegrator;
 };
 struct FreeLink {
     int parent, child, type, dof;
@@ -84,8 +85,8 @@ kernel void free_joint_solve(constant Config& c [[buffer(0)]],
             slopes[i] = float4(0, 0, 1, -1);
         } else if (coord <= -2) {
             // The pose uses the undamped velocity. Newton damps the stored root velocity afterwards.
-            float4 material = bodyCom[settings.totalBodies + w * c.bodies + (-2 - coord) / 6];
-            float angular = material.x >= 0 ? material.x : settings.rootAngularDamping;
+            float4 material = c.hasBodyDamping ? bodyCom[settings.totalBodies + w * c.bodies + (-2 - coord) / 6] : float4(-1, 0, 0, 0);
+            float angular = material.x >= 0 ? material.x : (settings.newtonIntegrator ? settings.rootAngularDamping : 0.f);
             float rate = (-2 - coord) % 6 < 3 ? material.y : angular;
             slopes[i] = float4(0, 0, max(1 - rate * c.dt, 0.0f), -1);
         }
@@ -253,6 +254,9 @@ inline float mdot(MotionDual a, MotionDual b) {
 inline float3 frotate(float4 q, float3 x) {
     return x + 2 * cross(q.xyz, cross(q.xyz, x) + q.w * x);
 }
+inline float4 compose_rotation(float4 a, float4 b) {
+    return float4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
 inline MotionDual moving_vector(float3 x, float3 theta) {
     return {x, cross(theta, x)};
 }
@@ -334,6 +338,8 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
 #if CONTACT_GEOMETRY
                                       device const float4* applied [[buffer(16)]],
 #endif
+                                      device const float* dofParams [[buffer(17)]],
+                                      device const Pose* xp [[buffer(18)]],
                                       uint id [[thread_position_in_grid]]) {
     const uint w = id / (2 * N), col = id % (2 * N);
     if (w >= c.worlds)
@@ -397,8 +403,15 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
                         + mcross(angularAcc, arm) + mcross(ja, mcross(ja, arm)) + slideAcc;
         if (t.type == 3)
             ac = aP; // free coordinates use the root COM velocity
-        MotionDual momentum = inertia_dual(rot, principal[body].xyz, theta, wBody);
-        MotionDual moment = inertia_dual(rot, principal[body].xyz, theta, alpha) + mcross(wBody, momentum);
+        // An isolated asymmetric root cancels the explicit gyro torque and
+        // applies a Cayley correction. steel_gyro_kick_pull differentiates its
+        // angular mass and transport together, including the torque kick.
+        bool singleFree = t.type == 3 && (j + 1 == BACKWARD_JOINTS || jointArt[first + j + 1] != jointArt[first + j]);
+        MotionDual moment = zero;
+        if (!singleFree || com[body].w != 0 || all(principal[body].xyz == principal[body].xxx)) {
+            MotionDual momentum = inertia_dual(rot, principal[body].xyz, theta, wBody);
+            moment = inertia_dual(rot, principal[body].xyz, theta, alpha) + mcross(wBody, momentum);
+        }
         MotionDual force = mass[body] * ac;
         float3 g = p.gravity.w != 0 ? gravity[jointArt[first + j]].xyz : p.gravity.xyz;
         force.x -= mass[body] * principal[body].w * g;
@@ -437,10 +450,47 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
             result[d] = mdot(s.axis, s.moment + mcross(s.arm, s.force));
         } else if (t.type == 0)
             result[d] = mdot(s.axis, s.force);
+        // Scalar spring displacement is q - springReference. Newton's
+        // ball-joint update has no displacement spring.
+        if ((t.type == 0 || t.type == 1) && dq == d)
+            result[d] += dofParams[7 * p.totalDofs + w * N + d];
+        if (t.type >= 128 && dq >= d && dq < d + general_count(t))
+            result[dq] += dofParams[7 * p.totalDofs + w * N + dq];
+        if (t.type == 4 && !p.newtonIntegrator && dq >= d && dq < d + 3) {
+            float stiffness = dofParams[7 * p.totalDofs + w * N + d];
+            if (stiffness > 0) {
+                // Differentiate the principal rotation vector in the joint's left tangent frame.
+                // The FK buffers retain the pre-step frames. The coordinate buffer
+                // already holds the integrated state when contact capture runs.
+                float4 parent = xp[first + j].q;
+                if (t.parent >= 0)
+                    parent = compose_rotation(poses[w * c.bodies + tree[t.parent].child].q, parent);
+                float4 child = compose_rotation(poses[w * c.bodies + t.child].q, xc[first + j].q);
+                float4 r = normalize(compose_rotation(float4(-parent.xyz, parent.w), child));
+                if (r.w < 0) r = -r;
+                float s = length(r.xyz);
+                float halfAngle = atan2(s, r.w);
+                float3 phi = s > 1e-7f ? r.xyz * (2 * halfAngle / s) : 2 * r.xyz;
+                float3 axis = 0;
+                axis[dq - d] = 1;
+                float a = halfAngle < .01f ? 1.f / 12.f + halfAngle * halfAngle / 180.f
+                    : (1 - halfAngle * r.w / s) / (4 * halfAngle * halfAngle);
+                float3 firstCross = cross(phi, axis);
+                float3 column = axis - .5f * firstCross + a * cross(phi, firstCross);
+                for (int k = 0; k < 3; ++k) result[d + k] += stiffness * column[k];
+            }
+        }
         if (t.parent >= 0) {
             b[t.parent].force = b[t.parent].force + s.force;
             b[t.parent].moment = b[t.parent].moment + s.moment + mcross(s.separation, s.force);
         }
+    }
+    // Forward already included the implicit material diagonal in the mass
+    // factor. Differentiate the material force on the right-hand side here.
+    if (dv >= 0) {
+        uint index = w * N + dv;
+        float stiffness = dofParams[7 * p.totalDofs + index];
+        result[dv] += max(dofParams[8 * p.totalDofs + index], 0.f) + (p.newtonIntegrator ? 0.f : c.dt * stiffness);
     }
 }
 
@@ -451,6 +501,7 @@ kernel void free_root_rotation(constant Config& c [[buffer(0)]],
                                device const int* coord [[buffer(1)]],
                                device const float* velocity [[buffer(2)]],
                                device float4* active [[buffer(3)]],
+                               constant uint& newton [[buffer(4)]],
                                uint i [[thread_position_in_grid]]) {
     if (i >= c.worlds * N
         || (coord[i] != INT_MIN && (coord[i] <= INT_MIN + 2 || coord[i] > -2 || (-2 - coord[i]) % 6 != 3)))
@@ -458,7 +509,9 @@ kernel void free_root_rotation(constant Config& c [[buffer(0)]],
     float3 omega = float3(velocity[i], velocity[i + 1], velocity[i + 2]);
     float4 delta = normalize(float4(0.5f * c.dt * omega, 1));
     for (int axis = 0; axis < 3; ++axis) {
-        active[i + axis].xy = float2(delta[axis], delta.w);
-        active[i + axis].w = -2 - axis;
+        active[i + axis].xy = newton ? float2(delta[axis], delta.w) : float2(c.dt * omega[axis], 0);
+        // Preserve a sticking angular coordinate through rotation capture.
+        int tag = (newton ? 2 : 5) + axis;
+        active[i + axis].w = active[i + axis].w > 0 ? tag : -tag;
     }
 }

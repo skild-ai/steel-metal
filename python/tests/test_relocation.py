@@ -54,7 +54,7 @@ def test_staged_library_loads_shaders_from_its_own_folder(tmp_path):
     bundle = (folder / stage_native.BUNDLE).resolve()
     relative = Path(shaders).resolve().relative_to(bundle)
     assert relative in (Path("Shaders"), Path("Contents/Resources/Shaders"))
-    for shader in ["Serial/Solver.metal", "Serial/ContactBlocks.metal"]:
+    for shader in ["Serial/Solver.metal", "Serial/ConstraintSolutionBackward.metal"]:
         assert (bundle / relative / shader).is_file()
     assert 0.0 < float(height) < 0.5  # the box fell toward the ground
     assert (folder / "steel-metal_Collision.bundle").is_dir()
