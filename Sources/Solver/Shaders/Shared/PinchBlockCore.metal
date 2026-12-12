@@ -114,8 +114,8 @@ inline float steel_pinch_lipschitz(int n,
     float lg = 0.0f;
     for (int a = int(lane); a < n; a += 32) {
         float rowSum = creg[a];
-        const int off = a * matStride;
-        for (int b = 0; b < n; ++b) rowSum += fabs(G[off + b]);
+        // G is symmetric: G[b * matStride + a] == G[a * matStride + b] gives coalesced 32-lane reads.
+        for (int b = 0; b < n; ++b) rowSum += fabs(G[b * matStride + a]);
         lg = max(lg, rowSum);
     }
     lg = simd_max(lg);
@@ -125,8 +125,7 @@ inline float steel_pinch_lipschitz(int n,
         float nrm = 0.0f;
         for (int a = int(lane); a < n; a += 32) {
             float acc = creg[a] * sG[a];
-            const int off = a * matStride;
-            for (int b = 0; b < n; ++b) acc += G[off + b] * sG[b];
+            for (int b = 0; b < n; ++b) acc += G[b * matStride + a] * sG[b];
             sY[a] = acc;
             nrm += acc * acc;
         }
@@ -246,14 +245,39 @@ inline void steel_pinch_apg_solve(int n,
         if (active) sX[a] = x_a;
         simdgroup_barrier(mem_flags::mem_threadgroup);
     } else {
-        // n in (33..PINCH_NB]: always fits 100% in SRAM (sMat), merged normal+tangent projection.
+        // n in (33..PINCH_NB]: symmetric G in SRAM (sMat[b * n + a] = G[a, b], 0 bank conflicts)
+        // + register-resident d0/d1 broadcast via simd_shuffle.
+        const bool active1 = (int(lane) + 32 < n);
+        const float u0 = sU[lane];
+        const float l00 = sL0[lane];
+        const float creg0 = sCregEff[lane];
+        float x0 = sX[lane];
+        float y0 = sY[lane];
+        const float u1 = active1 ? sU[lane + 32] : 0.0f;
+        const float l01 = active1 ? sL0[lane + 32] : 0.0f;
+        const float creg1 = active1 ? sCregEff[lane + 32] : 0.0f;
+        float x1 = active1 ? sX[lane + 32] : 0.0f;
+        float y1 = active1 ? sY[lane + 32] : 0.0f;
+
         for (int it = 0; it < PINCH_INNER_MAX; ++it) {
-            for (int a = int(lane); a < n; a += 32) {
-                float acc = sU[a] + sCregEff[a] * sY[a];
-                const int rowOff = a * n;
-                for (int b = 0; b < n; ++b) acc += sMat[rowOff + b] * (sY[b] - sL0[b]);
-                sGrad[a] = acc;
+            const float d0 = y0 - l00;
+            const float d1 = active1 ? (y1 - l01) : 0.0f;
+            float acc0 = u0 + creg0 * y0;
+            float acc1 = active1 ? (u1 + creg1 * y1) : 0.0f;
+            for (int b = 0; b < 32; ++b) {
+                const float dy = simd_shuffle(d0, ushort(b));
+                const int colOff = b * n;
+                acc0 += sMat[colOff + int(lane)] * dy;
+                if (active1) acc1 += sMat[colOff + int(lane) + 32] * dy;
             }
+            for (int b = 32; b < n; ++b) {
+                const float dy = simd_shuffle(d1, ushort(b - 32));
+                const int colOff = b * n;
+                acc0 += sMat[colOff + int(lane)] * dy;
+                if (active1) acc1 += sMat[colOff + int(lane) + 32] * dy;
+            }
+            sGrad[lane] = acc0;
+            if (active1) sGrad[lane + 32] = acc1;
             simdgroup_barrier(mem_flags::mem_threadgroup);
 
             // Normals first so pooled patch anchors can sum all normal loads in their region.
@@ -261,9 +285,12 @@ inline void steel_pinch_apg_solve(int n,
             float moved = 0.0f;
             for (int a = int(lane); a < n; a += 32) {
                 if (sMu[a] >= 0.0f) {
-                    const float xn = max(sY[a] - step * sGrad[a], 0.0f);
-                    rdot += sGrad[a] * (xn - sX[a]);
-                    moved = max(moved, fabs(xn - sX[a]));
+                    const float ya = (a < 32) ? y0 : y1;
+                    const float xa = (a < 32) ? x0 : x1;
+                    const float ga = sGrad[a];
+                    const float xn = max(ya - step * ga, 0.0f);
+                    rdot += ga * (xn - xa);
+                    moved = max(moved, fabs(xn - xa));
                     sGrad[a] = xn;
                 }
             }
@@ -306,10 +333,17 @@ inline void steel_pinch_apg_solve(int n,
                 thetaNext = 1.0f;
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
-            for (int a = int(lane); a < n; a += 32) {
-                const float xn = sGrad[a];
-                sY[a] = xn + beta * (xn - sX[a]);
-                sX[a] = xn;
+            const float xn0 = sGrad[lane];
+            y0 = xn0 + beta * (xn0 - x0);
+            x0 = xn0;
+            sY[lane] = y0;
+            sX[lane] = x0;
+            if (active1) {
+                const float xn1 = sGrad[lane + 32];
+                y1 = xn1 + beta * (xn1 - x1);
+                x1 = xn1;
+                sY[lane + 32] = y1;
+                sX[lane + 32] = x1;
             }
             theta = thetaNext;
             simdgroup_barrier(mem_flags::mem_threadgroup);

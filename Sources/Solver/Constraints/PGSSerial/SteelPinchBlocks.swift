@@ -79,6 +79,19 @@ final class SteelPinchBlocks {
         return Int(gs[world * (Self.kMax + 1) + ng])
     }
 
+    /// Largest single pinch block row count detected on the most recent step for `world`.
+    func maxDetectedBlockRows(world: Int) -> Int {
+        let ng = detectedBlockCount(world: world)
+        guard ng > 0 else { return 0 }
+        let gs = bBlkGs.contents().assumingMemoryBound(to: Int32.self)
+        let base = world * (Self.kMax + 1)
+        var best = 0
+        for g in 0..<ng {
+            best = max(best, Int(gs[base + g + 1] - gs[base + g]))
+        }
+        return best
+    }
+
     func encodeDetectAndBuild(_ solver: SteelMetalSolver,
                               _ enc: MTLComputeCommandEncoder,
                               params: inout SteelMetalSolver.Params) {
@@ -108,11 +121,13 @@ final class SteelPinchBlocks {
         enc.setBuffer(solver.bRowSolveAux, offset: 0, index: 22)
         enc.setBuffer(bBlkPatchMask, offset: 0, index: 23)
         let worldDofs = max(solver.model.dofCount / max(worldCount, 1), 1)
-        let denseBytes = ((worldDofs * 4) + 15) / 16 * 16
+        let denseFloats = max(worldDofs, 2 * solver.rowBlockDofs)
+        let detectSimdgroups = (4 * denseFloats * 4 <= 8192) ? 4 : 1
+        let denseBytes = ((detectSimdgroups * denseFloats * 4) + 15) / 16 * 16
         enc.setThreadgroupMemoryLength(denseBytes, index: 0)
         enc.dispatchThreadgroups(
             MTLSize(width: worldCount, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            threadsPerThreadgroup: MTLSize(width: detectSimdgroups * 32, height: 1, depth: 1))
     }
 
     func encodeSolve(_ solver: SteelMetalSolver,
