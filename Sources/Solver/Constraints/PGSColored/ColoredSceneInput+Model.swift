@@ -250,6 +250,7 @@ extension ColoredSceneInput {
         self.options.jointVelocityLimits = true
         self.options.driveRows = bounded
         self.options.closureCompliance = Double(solver.closureCompliance)
+        self.options.pinchBlocks = solver.pinchBlocks
     }
 
     private static func pose(_ transform: Transform) -> Pose {

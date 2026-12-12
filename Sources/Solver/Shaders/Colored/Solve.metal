@@ -659,6 +659,7 @@ struct Solve {
     threadgroup float* cached_unit_loads = nullptr;
     threadgroup uint* device_colors = nullptr;
     threadgroup atomic_uint* tg_shared_acc = nullptr;
+    threadgroup float* pinch_sram = nullptr;
     bool unit_cache_active = false;
     uint region_cache_offset = 0;
 
@@ -2796,6 +2797,9 @@ struct Solve {
                 sweep(worker, mode, colors, it, phase_all);
             }
         }
+#if PINCH_BLOCKS
+        solve_pinch_blocks(worker, units);
+#endif
         if (VELITERS > 0u) {
             enter_velocity_pass(worker, units);
             velocity_pass = true;
@@ -2807,6 +2811,399 @@ struct Solve {
         finish(worker, units);
     }
 
+
+#if PINCH_BLOCKS
+    // Shared-body Delassus entry G[(rowP, dirP), (rowQ, dirQ)] for ColoredSolver contact rows.
+    // Exact for shared free bodies and single links; omits cross-link coupling between two
+    // distinct links of the same articulation (e.g., two fingers on one gripper).
+    // dir: 0 = normal, 1 = tangent 1, 2 = tangent 2.
+    float colored_pinch_dot(uint rowP, uint dirP, int aP, int bP,
+                            uint rowQ, uint dirQ, int aQ, int bQ) const {
+        if (aP != aQ && aP != bQ && bP != aQ && bP != bQ) {
+            return 0.0f;
+        }
+        const RowFrame fP = frame(rowP);
+        const RowFrame fQ = frame(rowQ);
+        const float3 dP = (dirP == 0u) ? fP.n : ((dirP == 1u) ? fP.t1 : fP.t2);
+        const float3 dQ = (dirQ == 0u) ? fQ.n : ((dirQ == 1u) ? fQ.t1 : fQ.t2);
+        const float3 raP = (dirP == 0u) ? fP.ra : fP.fra;
+        const float3 rbP = (dirP == 0u) ? fP.rb : fP.frb;
+        const float3 raQ = (dirQ == 0u) ? fQ.ra : fQ.fra;
+        const float3 rbQ = (dirQ == 0u) ? fQ.rb : fQ.frb;
+        const uint baseQ = (dirQ == 0u) ? response_normal : ((dirQ == 1u) ? response_tangent1 : response_tangent2);
+        const Side saQ = side(aQ, link_or_none(aQ), not_shared, 1.0f);
+        const Side sbQ = side(bQ, link_or_none(bQ), not_shared, 1.0f);
+        const Twist maQ = answer(saQ, rowQ * RSP + baseQ, -dQ, -cross(raQ, dQ));
+        const Twist mbQ = answer(sbQ, rowQ * RSP + baseQ + 2u, dQ, cross(rbQ, dQ));
+        float sum = 0.0f;
+        if (aP >= 0 && aP == aQ) sum -= dot(dP, maQ.linear + cross(maQ.angular, raP));
+        if (aP >= 0 && aP == bQ) sum -= dot(dP, mbQ.linear + cross(mbQ.angular, raP));
+        if (bP >= 0 && bP == aQ) sum += dot(dP, maQ.linear + cross(maQ.angular, rbP));
+        if (bP >= 0 && bP == bQ) sum += dot(dP, mbQ.linear + cross(mbQ.angular, rbP));
+        return sum;
+    }
+
+    // GPU-resident Pinch Block detection and block solve for ColoredSolver (gated by PINCH_BLOCKS),
+    // using Shared/PinchBlockCore.metal (zero extra buffers, zero extra dispatches).
+    // Components larger than CKG (10 contacts / 30 rows) are truncated to the first CKG contacts.
+    void solve_pinch_blocks(uint worker, uint units) {
+        if (pinch_sram == nullptr || units == 0u || params.iterations == 0u) {
+            return;
+        }
+        const uint contact_rows = atomic_load_explicit(&schedule[S_USTART + units], memory_order_relaxed);
+        if (contact_rows < 2u) {
+            return;
+        }
+        constexpr int CKMAX = 32;
+        constexpr int CKG = 10; // 10 contacts * 3 rows = 30 <= 32 (always uses zero-barrier SIMD fast path)
+        constexpr int CNB = 3 * CKG;
+
+        threadgroup float* sMat = pinch_sram; // [30 * 33 = 990]
+        threadgroup float3* candNorm = reinterpret_cast<threadgroup float3*>(pinch_sram + 992); // [32 * 4 = 128]
+        threadgroup int* candRow = reinterpret_cast<threadgroup int*>(pinch_sram + 1120);
+        threadgroup int* candFlag = candRow + CKMAX;
+        threadgroup int* candBodyA = candFlag + CKMAX;
+        threadgroup int* candBodyB = candBodyA + CKMAX;
+        threadgroup int* candCore = candBodyB + CKMAX;
+        threadgroup int* uf = candCore + CKMAX;
+        threadgroup int* testedBodies = uf + CKMAX;
+        threadgroup int* testedPinched = testedBodies + CKMAX;
+        threadgroup int* blkRows = testedPinched + CKMAX; // ends at 1120 + 288 = 1408
+        threadgroup float* gnnDiag = pinch_sram + 1408;   // [32]
+        threadgroup float* sU = pinch_sram + 1440;
+        threadgroup float* sL0 = sU + 32;
+        threadgroup float* sMu = sL0 + 32;
+        threadgroup float* sCreg = sMu + 32;
+        threadgroup float* sX = sCreg + 32;
+        threadgroup float* sY = sX + 32;
+        threadgroup float* sGrad = sY + 32;
+        threadgroup float* sG = sGrad + 32; // ends at 1440 + 256 = 1696
+        threadgroup int* tgMeta = reinterpret_cast<threadgroup int*>(pinch_sram + 1696); // [4]: k, anyCore, solved, n
+        threadgroup int* blkRowId = tgMeta + 4;        // [32]
+        threadgroup int* blkDir = blkRowId + 32;       // [32], ends at 1764
+        threadgroup ulong* sPatchMask = reinterpret_cast<threadgroup ulong*>(pinch_sram + 1764); // [32 * 2 = 64], ends at 1828
+
+        if (worker == 0u) {
+            tgMeta[0] = 0;
+            tgMeta[1] = 0;
+            tgMeta[2] = 0;
+            tgMeta[3] = 0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (worker < 32u) {
+            const uint lane = worker;
+            const Bodies table = bodies();
+            // 1. Scan active moving-moving contact rows for diagonal share > PINCH_TAU.
+            for (uint tile = 0u; tile < contact_rows; tile += 32u) {
+                const uint r = tile + lane;
+                int flag = 0;
+                int ba = -1, bb = -1;
+                float3 nrm = float3(0.0f);
+                float diag = 0.0f;
+                if (r < contact_rows) {
+                    const uint o = r * ROWS;
+                    if (rows[o + 1u].w != inert_bias) {
+                        const uint unit = unit_of_row(r);
+                        const uint key = atomic_load_explicit(&schedule[S_UKEY + unit], memory_order_relaxed);
+                        ba = int(key & 0xffffu) - 1;
+                        bb = int(key >> 16) - 1;
+                        if (ba >= 0 && bb >= 0
+                            && table.contact_conflict_body(ba) >= 0 && table.contact_conflict_body(bb) >= 0) {
+                            const RowFrame f = frame(r);
+                            const Side sa = side(ba, link_or_none(ba), not_shared, 1.0f);
+                            const Side sb = side(bb, link_or_none(bb), not_shared, 1.0f);
+                            const Twist ma = answer(sa, r * RSP + response_normal, -f.n, -cross(f.ra, f.n));
+                            const Twist mb = answer(sb, r * RSP + response_normal + 2u, f.n, cross(f.rb, f.n));
+                            const float g0 = -dot(f.n, ma.linear + cross(ma.angular, f.ra));
+                            const float g1 = dot(f.n, mb.linear + cross(mb.angular, f.rb));
+                            const float tot = g0 + g1;
+                            if (tot > 0.0f && g0 > 0.0f && g1 > 0.0f) {
+                                if (g0 > PINCH_TAU * tot) flag |= 1;
+                                if (g1 > PINCH_TAU * tot) flag |= 2;
+                                if (flag != 0) {
+                                    nrm = f.n;
+                                    diag = tot;
+                                }
+                            }
+                        }
+                    }
+                }
+                const uint has = (flag != 0) ? 1u : 0u;
+                const uint off = simd_prefix_exclusive_sum(has);
+                const uint tileTotal = simd_sum(has);
+                const int baseK = tgMeta[0];
+                if (has != 0u) {
+                    const int slot = baseK + int(off);
+                    if (slot < CKMAX) {
+                        candRow[slot] = int(r);
+                        candFlag[slot] = flag;
+                        candBodyA[slot] = ba;
+                        candBodyB[slot] = bb;
+                        candNorm[slot] = nrm;
+                        candCore[slot] = 0;
+                        gnnDiag[slot] = diag;
+                    }
+                }
+                if (lane == 0u) tgMeta[0] = min(baseK + int(tileTotal), CKMAX);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            const int k = tgMeta[0];
+            if (k >= 2) {
+                // 2. Shared Frank-Wolfe convex-hull opposition test.
+                if (lane == 0u) {
+                    tgMeta[1] = steel_pinch_fw_mark_core(k, candFlag, candBodyA, candBodyB, candNorm,
+                                                         testedBodies, testedPinched, candCore, CKMAX);
+                    for (int p = 0; p < k; ++p) uf[p] = p;
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (tgMeta[1] != 0) {
+                    // 3. Coupling graph Union-Find.
+                    for (int p = 0; p < k; ++p) {
+                        const uint rp = uint(candRow[p]);
+                        const float dp = gnnDiag[p];
+                        if (dp <= 0.0f) continue;
+                        const int aP = candBodyA[p], bP = candBodyB[p];
+                        const int q = p + 1 + int(lane);
+                        bool coupled = false;
+                        if (q < k && gnnDiag[q] > 0.0f) {
+                            const float gpq = colored_pinch_dot(rp, 0u, aP, bP, uint(candRow[q]), 0u, candBodyA[q], candBodyB[q]);
+                            const float denom = sqrt(dp * gnnDiag[q]);
+                            if (denom > 1.0e-20f && fabs(gpq) >= PINCH_COUPLING * denom) coupled = true;
+                        }
+                        uint mask = simd_or(coupled ? (1u << lane) : 0u);
+                        if (lane == 0u) {
+                            while (mask != 0u) {
+                                const uint bit = ctz(mask);
+                                mask &= (mask - 1u);
+                                const int qHit = p + 1 + int(bit);
+                                const int fp = steel_pinch_uf_find(uf, p);
+                                const int fq = steel_pinch_uf_find(uf, qHit);
+                                if (fp != fq) { if (fp < fq) uf[fq] = fp; else uf[fp] = fq; }
+                            }
+                        }
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+
+                    // 4. Solve each qualifying connected component (with static-contact attachment for free bodies).
+                    for (int root = 0; root < k; ++root) {
+                        if (lane == 0u) {
+                            tgMeta[3] = 0;
+                            if (steel_pinch_uf_find(uf, root) == root) {
+                                int size = 0, hasCore = 0, nOut = 0;
+                                for (int p = 0; p < k; ++p) {
+                                    if (steel_pinch_uf_find(uf, p) == root) {
+                                        size++;
+                                        if (candCore[p] != 0) hasCore = 1;
+                                        if (nOut < CKG) blkRows[nOut++] = candRow[p];
+                                    }
+                                }
+                                if (size >= 2 && hasCore != 0) {
+                                    // Attach static contacts of any pinched free body in this component.
+                                    bool hasFree = false;
+                                    for (int i = 0; i < nOut; ++i) {
+                                        const uint u = unit_of_row(uint(blkRows[i]));
+                                        const uint key = atomic_load_explicit(&schedule[S_UKEY + u], memory_order_relaxed);
+                                        const int ba = int(key & 0xffffu) - 1, bb = int(key >> 16) - 1;
+                                        if ((ba >= 0 && table.kind(ba) == body_free) || (bb >= 0 && table.kind(bb) == body_free))
+                                            hasFree = true;
+                                    }
+                                    if (hasFree) {
+                                        for (uint r = 0u; r < contact_rows && nOut < CKG; ++r) {
+                                            if (rows[r * ROWS + 1u].w == inert_bias) continue;
+                                            const uint u = unit_of_row(r);
+                                            const uint key = atomic_load_explicit(&schedule[S_UKEY + u], memory_order_relaxed);
+                                            const int ba = int(key & 0xffffu) - 1, bb = int(key >> 16) - 1;
+                                            const bool movA = ba >= 0 && table.contact_conflict_body(ba) >= 0;
+                                            const bool movB = bb >= 0 && table.contact_conflict_body(bb) >= 0;
+                                            if (movA == movB) continue;
+                                            const int fb = movA ? ba : bb;
+                                            if (table.kind(fb) != body_free) continue;
+                                            bool inComp = false, already = false;
+                                            for (int i = 0; i < nOut; ++i) {
+                                                if (blkRows[i] == int(r)) { already = true; break; }
+                                                const uint u2 = unit_of_row(uint(blkRows[i]));
+                                                const uint k2 = atomic_load_explicit(&schedule[S_UKEY + u2], memory_order_relaxed);
+                                                if (int(k2 & 0xffffu) - 1 == fb || int(k2 >> 16) - 1 == fb) inComp = true;
+                                            }
+                                            if (inComp && !already) blkRows[nOut++] = int(r);
+                                        }
+                                    }
+                                    int n = 0;
+                                    for (int c = 0; c < nOut && n < CNB; ++c) {
+                                        const uint r = uint(blkRows[c]);
+                                        const uint o = r * ROWS;
+                                        const float mu = rows[o + 2u].w;
+                                        bool hasFric = (mu > 0.0f);
+                                        if (EXTRA == 1u) {
+                                            const float role = rows[o + PO].w;
+                                            if (role == 0.0f) hasFric = false;
+                                        }
+                                        const int need = hasFric ? 3 : 1;
+                                        if (n + need > CNB) break;
+                                        const int nLocal = n;
+                                        blkRowId[n] = int(r);
+                                        blkDir[n] = 0;
+                                        sMu[n] = hasFric ? mu : 0.0f;
+                                        sCreg[n] = (COMPL == 1u) ? rows[o + CO].x : 0.0f;
+                                        sPatchMask[n] = 1ull << uint(nLocal);
+                                        n++;
+                                        if (hasFric) {
+                                            blkRowId[n] = int(r); blkDir[n] = 1; sMu[n] = -float(nLocal + 1); sCreg[n] = 0.0f; sPatchMask[n] = 0ull; n++;
+                                            blkRowId[n] = int(r); blkDir[n] = 2; sMu[n] = -float(nLocal + 1); sCreg[n] = 0.0f; sPatchMask[n] = 0ull; n++;
+                                        }
+                                    }
+                                    // Pool friction load across all block normal rows in the same patch unit (role == 2).
+                                    if (PATCH == 1u && EXTRA == 1u) {
+                                        for (int a = 0; a < n; ++a) {
+                                            if (sMu[a] >= 0.0f && a + 2 < n && sMu[a + 1] < 0.0f) {
+                                                const uint rA = uint(blkRowId[a]);
+                                                if (rows[rA * ROWS + PO].w == 2.0f) {
+                                                    const uint uA = unit_of_row(rA);
+                                                    ulong pm = 0ull;
+                                                    for (int b = 0; b < n; ++b) {
+                                                        if (sMu[b] >= 0.0f && unit_of_row(uint(blkRowId[b])) == uA) {
+                                                            pm |= (1ull << uint(b));
+                                                        }
+                                                    }
+                                                    if (pm != 0ull) sPatchMask[a] = pm;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    tgMeta[3] = n;
+                                }
+                            }
+                        }
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        const int n = tgMeta[3];
+                        if (n <= 0) continue;
+
+                        // Assemble symmetric Delassus matrix transposed stride-33 in sMat.
+                        for (int a = 0; a < n; ++a) {
+                            const uint rA = uint(blkRowId[a]);
+                            const uint dA = uint(blkDir[a]);
+                            const uint uA = unit_of_row(rA);
+                            const uint kA = atomic_load_explicit(&schedule[S_UKEY + uA], memory_order_relaxed);
+                            const int aA = int(kA & 0xffffu) - 1, bA = int(kA >> 16) - 1;
+                            const int b = a + int(lane);
+                            if (b < n) {
+                                const uint rB = uint(blkRowId[b]);
+                                const uint dB = uint(blkDir[b]);
+                                const uint uB = unit_of_row(rB);
+                                const uint kB = atomic_load_explicit(&schedule[S_UKEY + uB], memory_order_relaxed);
+                                const int aB = int(kB & 0xffffu) - 1, bB = int(kB >> 16) - 1;
+                                const float val = colored_pinch_dot(rA, dA, aA, bA, rB, dB, aB, bB);
+                                sMat[b * 33 + a] = val;
+                                if (b != a) sMat[a * 33 + b] = val;
+                            }
+                        }
+                        if (int(lane) < n) {
+                            const uint r = uint(blkRowId[lane]);
+                            const uint d = uint(blkDir[lane]);
+                            const uint o = r * ROWS;
+                            const uint u = unit_of_row(r);
+                            const uint key = atomic_load_explicit(&schedule[S_UKEY + u], memory_order_relaxed);
+                            const int ba = int(key & 0xffffu) - 1, bb = int(key >> 16) - 1;
+                            const RowFrame f = frame(r);
+                            const Twist ta = twist(ba), tb = twist(bb);
+                            const float3 dir = (d == 0u) ? f.n : ((d == 1u) ? f.t1 : f.t2);
+                            const float3 ra = (d == 0u) ? f.ra : f.fra;
+                            const float3 rb = (d == 0u) ? f.rb : f.frb;
+                            float bias = (d == 0u) ? rows[o + 1u].w : 0.0f;
+                            if (EXTRA == 1u && d > 0u && rows[o + PO].w == 2.0f) {
+                                const float3 e = rows[o + PO + 2u].xyz;
+                                bias = F_ANCHOR_BETA * dot(dir, e) / params.dt;
+                            }
+                            sU[lane] = dot(dir, point_velocity(ta, ra, tb, rb)) + bias;
+                            if (d == 0u) {
+                                // Match colored sweep's position-pass regularization weight: creg = ((1 - w) / w) * diag + compliance.
+                                const float w = rows[o + 5u].w;
+                                const float gnn = sMat[lane * 33 + lane];
+                                const float regW = (w > 1.0e-6f && w < 1.0f) ? ((1.0f - w) / w) * gnn : 0.0f;
+                                sCreg[lane] = regW + ((COMPL == 1u) ? rows[o + CO].x : 0.0f);
+                            }
+                            const float4 lam = rows[o + 6u];
+                            const float l0 = (d == 0u) ? lam.x : ((d == 1u) ? lam.y : lam.z);
+                            sL0[lane] = l0;
+                            sX[lane] = l0;
+                            sY[lane] = l0;
+                        }
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                        const float pinchL = steel_pinch_lipschitz(n, sMat, 33, sCreg, sG, sY, lane);
+                        steel_pinch_apg_solve(n, pinchL, true, sMat, sU, sL0, sMu, sCreg, sPatchMask, sX, sY, sGrad, lane);
+
+                        // Apply updated impulses to rows, body_twist, and link_impulse on lane 0 (race-free).
+                        if (lane == 0u) {
+                            tgMeta[2] = 1;
+                            for (int a = 0; a < n; ++a) {
+                                const float dl = sX[a] - sL0[a];
+                                if (dl == 0.0f) continue;
+                                const uint r = uint(blkRowId[a]);
+                                const uint d = uint(blkDir[a]);
+                                const uint o = r * ROWS;
+                                if (d == 0u) {
+                                    rows[o + 6u].x = sX[a];
+                                    if (PATCH == 1u && EXTRA == 1u) {
+                                        const float role = rows[o + PO].w;
+                                        if (role != 1.0f) {
+                                            const uint uPatch = unit_of_row(r);
+                                            const bool multi = (as_type<uint>(rows[o + PO + 1u].w) & patch_multi) != 0u;
+                                            const uint pg = multi ? as_type<uint>(rows[o + PO + 3u].x) : 0u;
+                                            if (!multi || !(pg & patch_multi)) {
+                                                add_unit_load(uPatch, dl);
+                                            } else {
+                                                const uint owner = pg & ~patch_multi;
+                                                if (region_cache_offset) cached_unit_loads[region_cache_offset + owner] += dl;
+                                                else rows[owner * ROWS + PO + 2u].w += dl;
+                                            }
+                                        }
+                                    }
+                                } else if (d == 1u) rows[o + 6u].y = sX[a];
+                                else rows[o + 6u].z = sX[a];
+                                const uint u = unit_of_row(r);
+                                const uint key = atomic_load_explicit(&schedule[S_UKEY + u], memory_order_relaxed);
+                                const int ba = int(key & 0xffffu) - 1, bb = int(key >> 16) - 1;
+                                const int la = link_or_none(ba), lb = link_or_none(bb);
+                                const RowFrame f = frame(r);
+                                const Sides s{side(ba, la, not_shared, 1.0f), side(bb, lb, not_shared, 1.0f)};
+                                const uint base = (d == 0u) ? response_normal : ((d == 1u) ? response_tangent1 : response_tangent2);
+                                Twist ta = twist(ba), tb = twist(bb);
+                                apply(ta, tb, s, f, r, base, dl);
+                                if (ba >= 0 && table.contact_conflict_body(ba) >= 0) {
+                                    body_twist[uint(ba) * 2u] = float4(ta.linear, 0);
+                                    body_twist[uint(ba) * 2u + 1u] = float4(ta.angular, 0);
+                                }
+                                if (bb >= 0 && table.contact_conflict_body(bb) >= 0) {
+                                    body_twist[uint(bb) * 2u] = float4(tb.linear, 0);
+                                    body_twist[uint(bb) * 2u + 1u] = float4(tb.angular, 0);
+                                }
+                                const float3 dir = (d == 0u) ? f.n : ((d == 1u) ? f.t1 : f.t2);
+                                const float3 ra = (d == 0u) ? f.ra : f.fra;
+                                const float3 rb = (d == 0u) ? f.rb : f.frb;
+                                const float3 imp = dir * dl;
+                                add_link_impulse(la, not_shared, -imp, -cross(ra, imp));
+                                add_link_impulse(lb, not_shared, imp, cross(rb, imp));
+                            }
+                        }
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tgMeta[2] != 0 && NA != 0u) {
+            for (uint a = worker; a < NA; a += solve_threads) {
+                propagate_contact_impulses(a);
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+#endif
 
     // After the last sweep: the warm-start tables, integration, and what the next substep and
     // the host read.
@@ -2880,6 +3277,11 @@ struct Solve {
             sweep_colors(worker, sweep_mode(step.previous), min(step.dispatched, exact_colors), colors,
                          step.previous >> sweep_iteration_shift, sweep_phase(step.previous));
             finish_sweep(worker, sweep_mode(step.previous), sweep_phase(step.previous));
+#if PINCH_BLOCKS
+            if (!was_velocity && (step.next == 0u || velocity)) {
+                solve_pinch_blocks(worker, units);
+            }
+#endif
         }
         if (step.next == 0u) {
             return;
@@ -2980,6 +3382,10 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
                 exact_colors,
                 false};
     stage.pins = pin_rows;
+#if PINCH_BLOCKS
+    threadgroup float pinch_sram[1828];
+    stage.pinch_sram = pinch_sram;
+#endif
     stage.run_between(worker, step);
 }
 
@@ -3198,11 +3604,28 @@ kernel void solve(const device float4* scene_f [[buffer(0)]],
 #if (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 2048 * 4 + NCOL * 4 + NBP * 48 <= 32768)
     threadgroup atomic_uint shared_acc_cache[NBP * 12u];
     stage.tg_shared_acc = shared_acc_cache;
+#if PINCH_BLOCKS && (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 2048 * 4 + NCOL * 4 + NBP * 48 + 1828 * 4 <= 32768)
+    threadgroup float pinch_sram[1828];
+    stage.pinch_sram = pinch_sram;
+#endif
+#elif PINCH_BLOCKS && (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 2048 * 4 + NCOL * 4 + 1828 * 4 <= 32768)
+    threadgroup float pinch_sram[1828];
+    stage.pinch_sram = pinch_sram;
 #endif
 #elif WIDE == 0 && BIG == 0 && NEST == 0 && NPIN == 0 \
     && (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + NBP * 48 <= 32768)
     threadgroup atomic_uint shared_acc_cache[NBP * 12u];
     stage.tg_shared_acc = shared_acc_cache;
+#if PINCH_BLOCKS && (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + NBP * 48 + 1828 * 4 <= 32768)
+    threadgroup float pinch_sram[1828];
+    stage.pinch_sram = pinch_sram;
+#endif
+#elif PINCH_BLOCKS && BIG == 1 && (NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 1828 * 4 <= 32768)
+    threadgroup float pinch_sram[1828];
+    stage.pinch_sram = pinch_sram;
+#elif PINCH_BLOCKS && BIG == 0 && (NBP2 * 32 + NDP * 4 + (NCOL + 2) * 4 + solve_threads * 4 + 64 + 1828 * 4 <= 32768)
+    threadgroup float pinch_sram[1828];
+    stage.pinch_sram = pinch_sram;
 #endif
     stage.run(worker);
 }

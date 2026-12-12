@@ -277,6 +277,7 @@ public struct ColoredSceneInput: Sendable {
         public var closureCompliance = 0.02
 
         public var momentum = false
+        public var pinchBlocks = false
         public var contactsThenJoints = false
         public var velocityIterations = 0.0
 
