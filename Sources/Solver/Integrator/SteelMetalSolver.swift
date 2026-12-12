@@ -3283,12 +3283,26 @@ public final class SteelMetalSolver {
             targetSlopes = slopes
             enc.setBuffer(slopes, offset: 0, index: 24)
             // Read the original row metadata before the response packs factor rows.
-            // Recording uses the ordinary response pipeline for the realized constraints.
             dispatch(enc, captureTargetSlopes, threads: model.worldCount * maxRows)
         } else {
             targetSlopes = nil
         }
-        dispatch(enc, response, threads: model.worldCount * maxRows)
+        // The factor-row solver already computes Y = H^-1 J^T for its diagonal.
+        // Keep that value on the endpoint tape before the kernel discards it.
+        let physicalResponse: MTLBuffer?
+        if factorRows && constraintSolutionTape?.recordsEndpoint == true {
+            guard let library = constraintPullbackLibrary else { throw SteelMetalRunError.commandBufferUnavailable }
+            guard let y = SteelConstraintSolutionTape.privateBuffer(self, bytes: bRowY.length) else {
+                throw SteelMetalRunError.scratchAllocationFailed(name: "endpoint response", bytes: bRowY.length)
+            }
+            physicalResponse = y
+            enc.setBuffer(y, offset: 0, index: 24)
+            let capture = try SteelShaderResources.backwardPipeline("steel_response", in: library)
+            dispatch(enc, capture, threads: model.worldCount * maxRows)
+        } else {
+            physicalResponse = nil
+            dispatch(enc, response, threads: model.worldCount * maxRows)
+        }
         if !model.closureBodyA.isEmpty {
             enc.setComputePipelineState(prepareClosures)
             enc.setBuffer(bRowJ, offset: 0, index: 4)
@@ -3352,7 +3366,8 @@ public final class SteelMetalSolver {
                 } else {
                     let motion = constraintSolutionTape?.recordsEndpoint == true
                     system = try SteelConstraintSolutionTape.RowSystem(
-                        self, encoder: enc, targetSlopes: targetSlopes, params: pp, recordingEndpoint: motion)
+                        self, encoder: enc, targetSlopes: targetSlopes, physicalResponse: physicalResponse,
+                        recordingEndpoint: motion)
                     if motion {
                         try constraintSolutionTape?.captureActuation(self, encoder: enc, rows: system, params: pp)
                     }

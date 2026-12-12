@@ -475,6 +475,7 @@ inline float steel_adjoint_mobility(thread const SteelConstraintAdjoint& a, int 
             int s = a.meta[8 * j + u * 2], w = a.meta[8 * y + v * 2];
             if (s != w) continue;
             int n = min(a.meta[8 * j + 2 * u + 1], a.meta[8 * y + 2 * v + 1]);
+#pragma clang loop unroll_count(8)
             for (int d = 0; d < n; ++d)
                 value = fma(a.J[j * ROW_STRIDE + u * BLOCK_DOFS + d], a.Y[y * ROW_STRIDE + v * BLOCK_DOFS + d], value);
         }
@@ -1016,10 +1017,14 @@ inline bool steel_direct_constraint_adjoint(thread const SteelConstraintAdjoint&
             bool isRHS = j == count;
             auto vector = isRHS ? rhs : qr + j;
             int stride = isRHS ? 1 : count;
+            // Unroll short inner loops to expose independent loads while keeping
+            // the FMA order used for pivot selection and rank decisions.
             float dot = vector[k * stride];
+#pragma clang loop unroll_count(8)
             for (int i = k + 1; i < count; ++i) dot = fma(qr[i * count + k], vector[i * stride], dot);
             dot *= tau;
             vector[k * stride] -= dot;
+#pragma clang loop unroll_count(8)
             for (int i = k + 1; i < count; ++i)
                 vector[i * stride] = fma(-dot, qr[i * count + k], vector[i * stride]);
             if (!isRHS) {
@@ -1028,6 +1033,7 @@ inline bool steel_direct_constraint_adjoint(thread const SteelConstraintAdjoint&
                 float square = max(fma(-vector[k * stride], vector[k * stride], norms[j]), 0.f);
                 if (square <= sqrt(FLT_EPSILON) * referenceNorms[j]) {
                     square = 0;
+#pragma clang loop unroll_count(8)
                     for (int i = k + 1; i < count; ++i) square = fma(vector[i * stride], vector[i * stride], square);
                     referenceNorms[j] = square;
                 }
@@ -1074,6 +1080,7 @@ inline bool steel_direct_constraint_adjoint(thread const SteelConstraintAdjoint&
     if (lane == 0) {
         for (int k = rank - 1; k >= 0; --k) {
             float value = rhs[k];
+#pragma clang loop unroll_count(8)
             for (int j = k + 1; j < rank; ++j) value = fma(-qr[k * count + j], rhs[j], value);
             rhs[k] = value / qr[k * count + k];
         }
@@ -1240,6 +1247,21 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                 z[i] = 0;
             steel_adjoint_fence();
         }
+        // Evaluate the endpoint row speeds across lanes. The subsequent patch
+        // decisions share normal loads and stay ordered. The residual buffer is
+        // free until the post-projection fence, even in the overflow path.
+        device float* rowSpeed = residual;
+        for (int i = int(lane); i < m; i += constraintAdjointLanes) {
+            int g = base + i, t = type[g];
+            bool needed =
+                t == ROW_FRICTION || t == ROW_ROLLING || t == ROW_SPIN || (steel_collect_residuals && t == ROW_CONTACT);
+#if STEEL_DRIVE_VELOCITY_LIMITS
+            needed |= t == ROW_DRIVE;
+#endif
+            if (needed)
+                rowSpeed[i] = steel_row_dot<1>(g, meta, J, dofBase, 0, scratchVelocity);
+        }
+        steel_adjoint_fence();
         if (lane == 0) {
             float3 peak = 0;
             for (int i = 0; i < m; ++i) {
@@ -1265,7 +1287,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                     float limit = as_type<float>(meta[g * 8 + 5]);
                     float response = as_type<float>(meta[g * 8 + 6]);
                     if (limit > 0 && isfinite(limit) && response > 0) {
-                        float solved = steel_row_dot<1>(g, meta, J, dofBase, 0, scratchVelocity);
+                        float solved = rowSpeed[i];
                         float demand = solved + bias[g] + reg * solution[g];
                         float tolerance = 32.f * FLT_EPSILON * limit;
                         bool clamped = abs(abs(solved) - limit) <= tolerance && demand * solved < 0;
@@ -1289,7 +1311,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                 regularizer[i] = reg + backwardReg;
                 float h = enabled ? 1.f / max(diag[g] + (t == ROW_CONTACT ? reg : 0.f), FLT_MIN) : 0;
                 if (steel_collect_residuals && enabled && t == ROW_CONTACT) {
-                    float speed = steel_row_dot<1>(g, meta, J, dofBase, 0, scratchVelocity) + bias[g] + reg * solution[g];
+                    float speed = rowSpeed[i] + bias[g] + reg * solution[g];
                     float distance = solution[g] + steel_contact_pull(g, meta);
                     peak.x = max(peak.x, abs(min(speed, distance / h)));
                 }
@@ -1309,8 +1331,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                     if (paired) {
                         h = 2.f / (diag[g] + diag[g + 1]);
                         float2 x(solution[g], solution[g + 1]);
-                        float2 speed(steel_row_dot<1>(g, meta, J, dofBase, 0, scratchVelocity),
-                                     steel_row_dot<1>(g + 1, meta, J, dofBase, 0, scratchVelocity));
+                        float2 speed(rowSpeed[i], rowSpeed[i + 1]);
                         float2 target(bias[g], bias[g + 1]);
                         if (as_type<uint>(flags[g + 1]) & CONTACT_STARTED_SLIDING) {
                             int incident = p.worldCount * MAX_ROWS + base + parentRow;
@@ -1392,7 +1413,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                         continue;
                     }
                     if (steel_collect_residuals && enabled) {
-                        float speed = steel_row_dot<1>(g, meta, J, dofBase, 0, scratchVelocity) + bias[g];
+                        float speed = rowSpeed[i] + bias[g];
                         float projected = clamp(solution[g] - h * speed, -radius, radius);
                         int component = t == ROW_FRICTION ? 1 : 2;
                         peak[component] = max(peak[component], abs(solution[g] - projected) / h);

@@ -915,6 +915,53 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         }
     }
 
+    func testEndpointRetainsBothPhysicalResponseBlocks() throws {
+        // A two-sided row for scalar sliders has Y = J^T / mass on each side.
+        // The packed Z entries used by the solver differ from both J and Y.
+        let masses: [Float] = [2, 5]
+        let sliders = masses.map { mass in
+            let body = SteelBody(mass: mass, inertia: F3(repeating: 0.1), shape: .sphere(radius: 0.1), friction: 0)
+            let joint = SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(0, 0, 1))
+            return SteelArticulation(bodies: [body], joints: [joint])
+        }
+        var model = SteelModel(articulations: sliders, worlds: 2, gravity: .zero)
+        model.groundEnabled = false
+        var options = SteelOptions()
+        options.nesterovMomentum = true
+        let solver = try SteelMetalSolver(model: model, options: options)
+        var initial = SteelState(model: model)
+        initial.q = [0, 0.199, 0.199, 0]
+        solver.upload(initial)
+        try solver.run(steps: 1, dt: 0.005)
+        var expected = initial
+        solver.download(into: &expected)
+        solver.upload(initial, resetSolverHistory: true)
+        let tape = try solver.recordConstraintSolution(recordingEndpoint: true) {
+            try solver.run(steps: 1, dt: 0.005)
+        }
+        var actual = initial
+        solver.download(into: &actual)
+        XCTAssertEqual(actual.q, expected.q)
+        XCTAssertEqual(actual.qd, expected.qd)
+        let pass = try XCTUnwrap(tape.passes.first)
+        let meta = try readRowSnapshot(pass.inputs[0], solver: solver).map { Int(Int32(bitPattern: $0.bitPattern)) }
+        let jacobian = try readRowSnapshot(XCTUnwrap(pass.physicalJacobian), solver: solver)
+        let response = try readRowSnapshot(pass.inputs[3], solver: solver)
+        for world in 0..<2 {
+            let row = world * pass.rows
+            XCTAssertGreaterThan(pass.inputs[1].contents().assumingMemoryBound(to: Int32.self)[world], 0)
+            for side in 0..<2 {
+                let entry = 8 * row + 2 * side
+                XCTAssertEqual(meta[entry + 1], 1)
+                let index = (2 * row + side) * solver.rowBlockDofs
+                let local = meta[entry] - 2 * world
+                guard masses.indices.contains(local) else { return XCTFail("invalid row owner") }
+                XCTAssertEqual(abs(jacobian[index]), 1, accuracy: 1e-6)
+                XCTAssertEqual(response[index], jacobian[index] / masses[local], accuracy: 1e-6)
+            }
+        }
+    }
+
     func testRecordedFinalImpulsesPreserveTheOrdinaryStep() throws {
         let body = SteelBody(mass: 1, inertia: F3(repeating: 0.1), shape: .sphere(radius: 0.1), friction: 0)
         let joint = SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(0, 0, 1))

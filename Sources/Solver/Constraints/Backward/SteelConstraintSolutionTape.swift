@@ -87,7 +87,7 @@ final class SteelConstraintSolutionTape {
 
         init(
             _ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, targetSlopes: MTLBuffer,
-            params: SteelMetalSolver.Params, recordingEndpoint: Bool = false
+            physicalResponse: MTLBuffer?, recordingEndpoint: Bool
         ) throws {
             self.targetSlopes = targetSlopes
             incomingSpeed =
@@ -98,22 +98,10 @@ final class SteelConstraintSolutionTape {
             func snapshot(_ source: MTLBuffer) throws -> MTLBuffer {
                 try SteelConstraintSolutionTape.snapshot(source, solver: solver, encoder: encoder)
             }
-            if solver.factorRows && recordingEndpoint {
+            if let physicalResponse {
                 jacobian = try snapshot(solver.bRowJ)
                 physicalJacobian = jacobian
-                guard let lib = solver.constraintPullbackLibrary,
-                    let y = SteelConstraintSolutionTape.privateBuffer(solver, bytes: solver.bRowY.length)
-                else { throw SteelMetalRunError.commandBufferUnavailable }
-                response = y
-                var p = params, accumulate: UInt32 = 0
-                encoder.setBytes(&p, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
-                for (i, value) in [
-                    solver.bModel["topo"]!, solver.bRowCount, solver.bRowBlockMeta, solver.bModel["dofArticulation"]!,
-                    solver.bL, jacobian, y, y,
-                ].enumerated() { encoder.setBuffer(value, offset: 0, index: i + 1) }
-                encoder.setBytes(&accumulate, length: 4, index: 9)
-                let pipeline = try SteelShaderResources.backwardPipeline("steel_mass_response_solve", in: lib)
-                solver.dispatch(encoder, pipeline, threads: 2 * solver.model.worldCount * solver.maxRows)
+                response = physicalResponse
             } else {
                 response = try snapshot(solver.bRowY)
                 jacobian = solver.factorRows ? response : try snapshot(solver.bRowJ)

@@ -6163,6 +6163,9 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
 #if STEEL_DEVICE_DYNAMICS_SCRATCH
                            device float* responseScratch [[buffer(23)]],
 #endif
+#if STEEL_RECORD_PULLBACK && STEEL_FACTOR_ROWS
+                           device float* physicalResponse [[buffer(24)]],
+#endif
                            uint tid [[thread_position_in_grid]]) {
     uint w = tid / MAX_ROWS;
     uint i = tid % MAX_ROWS;
@@ -6260,6 +6263,9 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
         for (int k = 0; k < n; k++) {
 #if !STEEL_FACTOR_ROWS
             Y[slot * BLOCK_DOFS + k] = y[k];
+#elif STEEL_RECORD_PULLBACK
+            // The solve keeps packed Z, but the endpoint differentiates the physical response.
+            physicalResponse[gi * ROW_STRIDE + slot * BLOCK_DOFS + k] = y[k];
 #endif
             diag += J[slot * BLOCK_DOFS + k] * y[k];
             if (firstTangent)
