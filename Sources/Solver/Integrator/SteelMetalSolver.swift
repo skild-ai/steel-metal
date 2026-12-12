@@ -60,12 +60,7 @@ public enum SteelMetalRunError: Error, SteelRowCapacityError, CustomStringConver
         case .torsionCapacityExceeded(let world):
             return "world \(world): incomplete contact or constraint rows with articulated torsion; increase the contact or constraint row capacity"
         case .rowCapacityExceeded(let usage):
-            let worlds = usage.enumerated().compactMap { index, value in
-                value.overflowed
-                    ? "world \(index): \(value.emitted)/\(value.demanded) rows"
-                    : nil
-            }.joined(separator: ", ")
-            return "Steel row capacity exceeded: \(worlds)"
+            return SteelRowCapacityUsage.overflowSummary(usage)
         case .incompatibleContactDevice:
             return "contact buffers and Steel solver use different Metal devices"
         case .invalidContactBuffers(let message):
@@ -253,6 +248,7 @@ public final class SteelMetalSolver {
     static let packedRowIndices = [2, 17, 27, 28, 29, 30]
     let copyDofs: MTLComputePipelineState
     var kickDifferential: SteelKickDifferential?
+    var pinchBlocks: SteelPinchBlocks?
     let integrate: MTLComputePipelineState
     let warmSeed: MTLComputePipelineState
     let warmClearActiveHistory: MTLComputePipelineState
@@ -361,6 +357,7 @@ public final class SteelMetalSolver {
         var usesPassiveMaterial: UInt32 = 0
         var prescalesJointVelocities: UInt32 = 0
         var clampsDrivenVelocities: UInt32 = 0
+        var pinchBlocks: UInt32 = 0
     }
 
     struct XFormGPU {
@@ -1361,8 +1358,36 @@ public final class SteelMetalSolver {
             repeating: nil, count: externalPairCapacity)
         externalActiveIdentities.removeAll(keepingCapacity: true)
         externalReservedIdentities = Array(repeating: false, count: externalPairCapacity)
+        // Enable GPU-resident pinch blocks when opted in (SteelOptions.pinchBlocks) and the world
+        // matches the block's Coulomb-disk contact model: >= 2 articulations with at least one
+        // non-free articulation (Newton's _worlds_can_pinch), <= 1024 DOFs/world, and no compliance,
+        // coupled friction cone, adhesion, or angular/torsion friction.
+        var artsPerWorld = [Int](repeating: 0, count: max(model.worldCount, 1))
+        var hasNonFreeArt = false
+        for a in 0..<model.articulationCount {
+            let w = Int(model.articulationWorld[a])
+            if w >= 0 && w < artsPerWorld.count { artsPerWorld[w] += 1 }
+            let jStart = Int(model.articulationJointStart[a])
+            let jCount = Int(model.articulationJointStart[a + 1]) - jStart
+            if jCount > 1 || (jCount == 1 && model.jointType[jStart] != SteelJointType.free.rawValue) {
+                hasNonFreeArt = true
+            }
+        }
+        let maxArtsInWorld = artsPerWorld.max() ?? 0
+        let compatibleContactModel = !options.contactCompliance
+            && options.frictionModel.coupledMode == 0
+            && !adhesive
+            && !torsion
+        let wantsPinchBlocks = options.pinchBlocks
+            && compatibleContactModel
+            && maxArtsInWorld >= 2
+            && hasNonFreeArt
+            && worldDofs > 0
+            && worldDofs <= 1024
+
         if articulatedContactResponse == .propagation {
-            let bytes = model.worldCount * capacity.maxRowsPerWorld * 8
+            // First half stores int2(bodyA, bodyB); when pinch blocks are active, second half stores octahedral normals.
+            let bytes = (wantsPinchBlocks ? 2 : 1) * model.worldCount * capacity.maxRowsPerWorld * 8
             BufferLedger.record("solver contact row bodies", bytes: max(bytes, 16))
             guard let rowBodies = dev.makeBuffer(length: max(bytes, 16), options: .storageModeShared) else {
                 throw SteelMetalRunError.scratchAllocationFailed(name: "contact row bodies", bytes: bytes)
@@ -1372,6 +1397,18 @@ public final class SteelMetalSolver {
             propagation = try SteelMetalPropagation(
                 library: library, device: dev, model: model, maxRows: maxRows,
                 rowStride: rowStride, blockDofs: rowBlockDofs, factorFloats: factorFloats)
+            if wantsPinchBlocks {
+                pinchBlocks = try SteelPinchBlocks(device: dev, library: library, worldCount: model.worldCount)
+            }
+        } else if wantsPinchBlocks {
+            // First half stores int2(bodyA, bodyB), second half stores octahedral-encoded normal on normal rows.
+            let bytes = 2 * model.worldCount * capacity.maxRowsPerWorld * 8
+            BufferLedger.record("solver pinch row bodies", bytes: max(bytes, 16))
+            guard let rowBodies = dev.makeBuffer(length: max(bytes, 16), options: .storageModePrivate) else {
+                throw SteelMetalRunError.scratchAllocationFailed(name: "pinch row bodies", bytes: bytes)
+            }
+            bRowBodies = rowBodies
+            pinchBlocks = try SteelPinchBlocks(device: dev, library: library, worldCount: model.worldCount)
         }
     }
 
@@ -1492,6 +1529,9 @@ public final class SteelMetalSolver {
     func recordConstraintSolution(
         recordingEndpoint: Bool = false, _ advance: () throws -> Void
     ) throws -> SteelConstraintSolutionTape {
+        guard !options.pinchBlocks else {
+            throw SteelConfigurationError.unsupported("constraint solution recording does not support pinchBlocks")
+        }
         guard propagation == nil else {
             throw SteelConfigurationError.unsupported("constraint solution recording requires the immediate solver")
         }
@@ -1662,6 +1702,7 @@ public final class SteelMetalSolver {
         p.groundContactGap = model.groundContactGap ?? -1
         p.groundFriction = model.groundFriction
         p.groundRestitution = model.groundRestitution
+        p.pinchBlocks = pinchBlocks != nil ? 1 : 0
         return p
     }
 
@@ -3298,6 +3339,9 @@ public final class SteelMetalSolver {
         func encodeGS(_ pp: inout Params, rhs: MTLBuffer) throws {
             if let propagation {
                 propagation.encodeSolve(self, enc, params: &pp, rhs: rhs)
+                if let pinch = pinchBlocks, pp.velocityPass == 0, pp.iterations > 0 {
+                    pinch.encodeSolve(self, enc, params: &pp, rhs: rhs)
+                }
                 return
             }
             let pass = try constraintSolutionTape?.append(solver: self, params: pp)
@@ -3369,6 +3413,9 @@ public final class SteelMetalSolver {
                 enc.setBuffer(packedRows[5], offset: 0, index: 2)
                 enc.setBuffer(bRowLambda, offset: 0, index: 3)
                 dispatch(enc, unpackImpulses, threads: model.worldCount * maxRows)
+            }
+            if let pinch = pinchBlocks, pp.velocityPass == 0, pp.iterations > 0 {
+                pinch.encodeSolve(self, enc, params: &pp, rhs: rhs)
             }
             try pass?.captureEnd(self, encoder: enc)
         }
@@ -3475,6 +3522,9 @@ public final class SteelMetalSolver {
             && p.iterations > 0
         {
             encodeContactTrees(&p, rhs: bRowRhs)
+        }
+        if let pinchBlocks {
+            pinchBlocks.encodeDetectAndBuild(self, enc, params: &p)
         }
         try splitStage("Steel position solve")
         try encodeGS(&p, rhs: bRowRhs)

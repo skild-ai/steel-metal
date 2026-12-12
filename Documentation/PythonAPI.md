@@ -25,6 +25,7 @@ Use `sim.joint_names` and `sim.joint("elbow")` for named views. `sim.set_targets
 - `reset(mask)` restores selected worlds to their reset states. `reset_history(mask)` clears solver history while retaining published coordinates and velocities. For serial rollout branching, `snapshot` and `restore` capture and reinstate state, and `branch(source, targets)` copies one world into other replicas.
 - `set_gravity`, `set_body_inertia`, `update_joint_dof` and `update_shape_material` change supported parameters between steps. The optional `world` argument selects a replica. [Newton parity and edit limits](NewtonFeatureParity.md)
 - Request `observables="contact_f"` to read contact forces, `"body_awake"` to read sleeping state or `"body_parent_f"` to read joint reaction wrenches. A tuple requests several. `body_parent_f` is the inverse dynamics of the solved motion less gravity, `body_wrench` (except on kinematic links, as in Newton) and the contact forces on the link's subtree, so drives, limits and joint torques act through the motion. It requires the serial solver and a model without loop closures, and adds no work unless requested. [Newton feature parity](NewtonFeatureParity.md)
+- A world needs more constraint rows than `max_rows_per_world` (default 64) when it has many joints, limits, drives and contacts. The `CapacityError` message reports the largest demand; pass that or more as `max_rows_per_world`.
 - The default failure policy raises on a failed step. For serial batches, `on_failure="isolate"` leaves failed worlds flagged in `sim.failed`, and `"reset"` restores them. [Collision](Collision.md)
 - For serial batches using the GPU collision pipeline (`contacts="pipeline"`, or `contacts="auto"` when meshes or convex hulls select it), `collision_pair_budget` caps the aggregate manifold and export buffers across all worlds independently of `max_contact_pairs_per_world`. Exceeding it raises `CapacityError`.
 
@@ -58,4 +59,4 @@ For a hard endpoint tape, request residuals with `gradients, residuals = tape.ba
 
 Requesting the report selects a diagnostic Metal specialization for that backward call. Both forward stepping and ordinary GPU pullbacks omit the residual reductions and report buffer.
 
-Inspect `tape.method` after creation to see whether the scene uses `implicit_endpoint`, `conditional_coulomb`, or `conditional_coulomb_with_affine_constraints`. Explicit support probes and sleeping disable the endpoint method. `tape.support_modes` reports the optional finite-difference support correction.
+The serial tape reports `implicit_endpoint` through `tape.method`. It requires immediate contact response with sleep disabled. Legacy support probes and finite-difference support corrections are unsupported.

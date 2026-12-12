@@ -108,6 +108,9 @@ public final class SteelBackwardTape {
     ) throws {
         let solver = resident.solver, m = solver.model, w = m.worldCount
         func fail(_ reason: String) -> SteelConfigurationError { .unsupported("serial backward tape: " + reason) }
+        guard !solver.options.pinchBlocks else {
+            throw fail("pinchBlocks are not supported")
+        }
         guard probes.isEmpty else {
             throw fail("legacy foot probes are removed; use the implicit endpoint tape")
         }

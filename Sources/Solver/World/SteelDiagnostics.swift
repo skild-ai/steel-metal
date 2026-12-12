@@ -17,7 +17,7 @@ public struct SteelStageTimings: Sendable, Equatable {
             case "Steel position solve": positionPGS += seconds
             case "Steel warm persistence": warmPersistence += seconds
             case "Steel velocity solve": velocityPGS += seconds
-            case "Steel kinetic drift", "Steel integration": integration += seconds
+            case "Steel integration": integration += seconds
             default: break
             }
         }

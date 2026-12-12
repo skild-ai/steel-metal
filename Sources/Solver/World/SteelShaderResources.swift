@@ -97,7 +97,9 @@ public enum SteelShaderResources {
             source("Shared/ContactCone"),
             source("Shared/GyroscopicVelocity"),
             source("Shared/FreeRotation"),
+            source("Shared/PinchBlockCore"),
             kernels,
+            source("Serial/PinchBlocks"),
         ].joined(separator: "\n")
     }
 

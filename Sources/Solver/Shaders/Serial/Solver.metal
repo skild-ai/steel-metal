@@ -205,6 +205,7 @@ struct Params {
     uint posesPublished;
     uint hasPrescribedMotion;
     uint usesBodyCorrectionLimits, usesPassiveMaterial, prescalesJointVelocities, clampsDrivenVelocities;
+    uint pinchBlocks;
 };
 
 struct SteelObservedRow {
@@ -3720,6 +3721,21 @@ inline bool steel_affine_patch_gap(
 // (sign +1) and points[1] on bodies[1] (sign -1) by walking each body's chain,
 // the body ids for the propagation response, and every other row field reset. Shared by steel_pair_fill's point rows and the Newton
 // friction-patch rows.
+// Octahedral unit-vector encoding into 32 bits (16 bits/axis, < 1e-4 angular error) for pinch block normal storage.
+inline uint steel_pinch_encode_normal(float3 n) {
+    float l1 = fabs(n.x) + fabs(n.y) + fabs(n.z);
+    if (l1 <= 1e-20f)
+        return 0u;
+    float2 p = n.xy / l1;
+    if (n.z < 0.0f) {
+        float2 s = float2(p.x >= 0.0f ? 1.0f : -1.0f, p.y >= 0.0f ? 1.0f : -1.0f);
+        p = (1.0f - fabs(p.yx)) * s;
+    }
+    uint qx = uint(clamp(round((p.x * 0.5f + 0.5f) * 65535.0f), 0.0f, 65535.0f));
+    uint qy = uint(clamp(round((p.y * 0.5f + 0.5f) * 65535.0f), 0.0f, 65535.0f));
+    return (qx & 0xFFFFu) | ((qy & 0xFFFFu) << 16u);
+}
+
 template<bool paired = false>
 inline void steel_contact_row(constant Params& P,
                               uint w,
@@ -3774,8 +3790,11 @@ inline void steel_contact_row(constant Params& P,
                 Jr[BLOCK_DOFS + d] = 0;
         }
 #endif
-        if (P.propagation)
+        if (P.propagation || P.pinchBlocks) {
             rowBodies[r] = int2(bodies[0], bodies[1]);
+            if (P.pinchBlocks && k == 0 && !angular)
+                rowBodies[P.worldCount * MAX_ROWS + r] = int2(as_type<int>(steel_pinch_encode_normal(direction)), 0);
+        }
 #if STEEL_OBSERVE
         steel_observe_row(P, rowBlockMeta, r, bodies[0], bodies[1], k == 0 ? direction : secondDirection, points[0], points[1], angular);
 #endif
@@ -5735,8 +5754,11 @@ kernel void steel_pair_fill(constant Params& P [[buffer(0)]],
             device float* Jr = J + count * ROW_STRIDE;
             for (int d0 = 0; d0 < ROW_STRIDE; d0++)
                 Jr[d0] = 0;
-            if (P.propagation)
+            if (P.propagation || P.pinchBlocks) {
                 rowBodies[gi] = int2(bodies[0], bodies[1]);
+                if (P.pinchBlocks && r == 0)
+                    rowBodies[P.worldCount * MAX_ROWS + gi] = int2(as_type<int>(steel_pinch_encode_normal(dirs[0])), 0);
+            }
 #if STEEL_OBSERVE
             steel_observe_row(P, rowBlockMeta, gi, bodies[0], bodies[1], dirs[r], c, c, angular);
 #endif
