@@ -1256,7 +1256,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
             bool needed =
                 t == ROW_FRICTION || t == ROW_ROLLING || t == ROW_SPIN || (steel_collect_residuals && t == ROW_CONTACT);
 #if STEEL_DRIVE_VELOCITY_LIMITS
-            needed |= t == ROW_DRIVE;
+            needed |= t == ROW_DRIVE && p.fuseVelocityLimits && p.clampsDrivenVelocities;
 #endif
             if (needed)
                 rowSpeed[i] = steel_row_dot<1>(g, meta, J, dofBase, 0, scratchVelocity);
