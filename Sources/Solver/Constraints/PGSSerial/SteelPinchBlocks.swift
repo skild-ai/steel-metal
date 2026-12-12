@@ -79,6 +79,19 @@ final class SteelPinchBlocks {
         return Int(gs[world * (Self.kMax + 1) + ng])
     }
 
+    /// Largest single pinch block row count detected on the most recent step for `world`.
+    func maxDetectedBlockRows(world: Int) -> Int {
+        let ng = detectedBlockCount(world: world)
+        guard ng > 0 else { return 0 }
+        let gs = bBlkGs.contents().assumingMemoryBound(to: Int32.self)
+        let base = world * (Self.kMax + 1)
+        var best = 0
+        for g in 0..<ng {
+            best = max(best, Int(gs[base + g + 1] - gs[base + g]))
+        }
+        return best
+    }
+
     func encodeDetectAndBuild(_ solver: SteelMetalSolver,
                               _ enc: MTLComputeCommandEncoder,
                               params: inout SteelMetalSolver.Params) {

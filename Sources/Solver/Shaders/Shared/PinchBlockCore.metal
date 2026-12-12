@@ -245,8 +245,7 @@ inline void steel_pinch_apg_solve(int n,
         if (active) sX[a] = x_a;
         simdgroup_barrier(mem_flags::mem_threadgroup);
     } else {
-        // n in (33..PINCH_NB]: always fits 100% in SRAM (sMat), merged normal+tangent projection.
-        // n in (33..PINCH_NB]: symmetric G in SRAM (sMat[b * n + a] = G[a, b], 0 bank conflicts!)
+        // n in (33..PINCH_NB]: symmetric G in SRAM (sMat[b * n + a] = G[a, b], 0 bank conflicts)
         // + register-resident d0/d1 broadcast via simd_shuffle.
         const bool active1 = (int(lane) + 32 < n);
         const float u0 = sU[lane];

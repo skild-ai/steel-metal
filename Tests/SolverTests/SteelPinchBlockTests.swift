@@ -526,4 +526,83 @@ final class SteelPinchBlockTests: XCTestCase {
         XCTAssertLessThan(regOn.penMM, regOff.penMM * 0.5,
                           "Regularized pinch blocks (g=0.01) should beat plain PGS (on=\(regOn.penMM)mm, off=\(regOff.penMM)mm)")
     }
+
+    func testLargePinchBlockCrosses32RowBoundaryAndLiftsCleanly() throws {
+        // Four opposing heavy prismatic jaws (+-X, +-Y) pinching a light 50 g free box simultaneously
+        // with per-contact Coulomb friction generate 16 face-corner contacts (48 rows > 32) in a single
+        // pinch block, exercising both 4-simdgroup G assembly and the 32 < n <= 48 APG path.
+        let boxHalf = F3(0.025, 0.025, 0.025)
+        let payload = SteelSystemTests.freeBox(half: boxHalf, mass: 0.05, at: F3(0, 0, boxHalf.z + 0.001))
+
+        let carrier = SteelBody(mass: 10.0, inertia: F3(0.05, 0.05, 0.05), shape: .none, friction: 0.8)
+        let jawHalfX = F3(0.015, 0.018, 0.020)
+        let jawHalfY = F3(0.018, 0.015, 0.020)
+        let jawX = SteelBody(mass: 2.0, inertia: F3(0.004, 0.004, 0.004), shape: .box(jawHalfX), friction: 1.0)
+        let jawY = SteelBody(mass: 2.0, inertia: F3(0.004, 0.004, 0.004), shape: .box(jawHalfY), friction: 1.0)
+        let zStart = boxHalf.z + 0.002
+        let qId = Quat(ix: 0, iy: 0, iz: 0, r: 1)
+        let gripper = SteelArticulation(
+            bodies: [carrier, jawX, jawX, jawY, jawY],
+            joints: [
+                SteelJoint(type: .prismatic, parent: -1, child: 0,
+                           parentAnchor: Transform(position: F3(0, 0, zStart), rotation: qId), axis: F3(0, 0, 1),
+                           targetKe: 12000, targetKd: 350),
+                SteelJoint(type: .prismatic, parent: 0, child: 1,
+                           parentAnchor: Transform(position: F3(0, 0, 0), rotation: qId), axis: F3(1, 0, 0),
+                           targetKe: 4000, targetKd: 120),
+                SteelJoint(type: .prismatic, parent: 0, child: 2,
+                           parentAnchor: Transform(position: F3(0, 0, 0), rotation: qId), axis: F3(-1, 0, 0),
+                           targetKe: 4000, targetKd: 120),
+                SteelJoint(type: .prismatic, parent: 0, child: 3,
+                           parentAnchor: Transform(position: F3(0, 0, 0), rotation: qId), axis: F3(0, 1, 0),
+                           targetKe: 4000, targetKd: 120),
+                SteelJoint(type: .prismatic, parent: 0, child: 4,
+                           parentAnchor: Transform(position: F3(0, 0, 0), rotation: qId), axis: F3(0, -1, 0),
+                           targetKe: 4000, targetKd: 120),
+            ])
+
+        var model = SteelModel(articulations: [gripper, payload], worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        model.groundFriction = 0.8
+
+        var opts = SteelOptions()
+        opts.iterations = 8
+        opts.velocityIterations = 2
+        opts.frictionModel = .steelMetal
+        opts.patchWrenchContacts = false
+        opts.pinchBlocks = true
+        let solver = try SteelMetalSolver(model: model, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 384))
+        XCTAssertNotNil(solver.pinchBlocks)
+
+        var state = SteelState(model: model)
+        for j in 1...4 {
+            state.q[j] = -0.07
+            state.targetPos[j] = -0.07
+        }
+        solver.upload(state)
+
+        var maxBlockRows = 0
+        for step in 0..<168 {
+            if step < 60 {
+                let s = Float(step + 1) / 60.0
+                state.targetPos[0] = 0.0
+                let jawTarget: Float = -0.07 + s * (0.07 - 0.038)
+                for j in 1...4 { state.targetPos[j] = jawTarget }
+            } else {
+                let s = min(1.0, Float(step - 59) / 80.0)
+                state.targetPos[0] = 0.25 * s
+                for j in 1...4 { state.targetPos[j] = -0.038 }
+            }
+            solver.uploadControls(state)
+            try solver.run(steps: 1, dt: 1.0 / 240.0)
+            maxBlockRows = max(maxBlockRows, solver.pinchBlocks?.maxDetectedBlockRows(world: 0) ?? 0)
+        }
+
+        solver.download(into: &state)
+        let finalZ = state.q[5 + 2]
+        XCTAssertTrue(state.q.allSatisfy(\.isFinite))
+        XCTAssertGreaterThan(maxBlockRows, 32,
+                             "4-jaw pinch must cross the 32-row APG boundary (observed maxBlockRows=\(maxBlockRows))")
+        XCTAssertGreaterThan(finalZ, 0.20, "4-jaw pinched box should lift cleanly (z=\(finalZ))")
+    }
 }

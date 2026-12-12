@@ -20,56 +20,10 @@ inline float3 steel_pinch_decode_normal(uint bits) {
     return len > 1e-12f ? (n / len) : float3(0.0f, 0.0f, 1.0f);
 }
 
-// Dot product G_ab = J_a * Y_b over overlapping articulation blocks of rows ga, gb (dense J/Y path).
-inline float steel_pinch_row_dot(uint ga,
-                                 uint gb,
-                                 const device int* rowBlockMeta,
-                                 const device float* rowJ,
-                                 const device float* rowY) {
-#if STEEL_FACTOR_ROWS
-    const device float2* Ea = (const device float2*)(rowY + ga * ROW_STRIDE);
-    const device float2* Eb = (const device float2*)(rowY + gb * ROW_STRIDE);
-    const int na = rowBlockMeta[ga * 8 + 7];
-    const int nb = rowBlockMeta[gb * 8 + 7];
-    float sum = 0.0f;
-    for (int ea = 0; ea < na; ++ea) {
-        const uint da = as_type<uint>(Ea[ea].y);
-        const float va = Ea[ea].x;
-        for (int eb = 0; eb < nb; ++eb) {
-            if (as_type<uint>(Eb[eb].y) == da) {
-                sum += va * Eb[eb].x;
-            }
-        }
-    }
-    return sum;
-#else
-    const int a0 = rowBlockMeta[ga * 8 + 0], aw0 = rowBlockMeta[ga * 8 + 1];
-    const int a1 = rowBlockMeta[ga * 8 + 2], aw1 = rowBlockMeta[ga * 8 + 3];
-    const int b0 = rowBlockMeta[gb * 8 + 0], bw0 = rowBlockMeta[gb * 8 + 1];
-    const int b1 = rowBlockMeta[gb * 8 + 2], bw1 = rowBlockMeta[gb * 8 + 3];
-    const device float* Ja = rowJ + ga * ROW_STRIDE;
-    const device float* Yb = rowY + gb * ROW_STRIDE;
-    float sum = 0.0f;
-    if (aw0 > 0 && bw0 > 0 && a0 == b0) {
-        for (int d = 0; d < aw0; ++d) sum += Ja[d] * Yb[d];
-    }
-    if (aw0 > 0 && bw1 > 0 && a0 == b1) {
-        for (int d = 0; d < aw0; ++d) sum += Ja[d] * Yb[BLOCK_DOFS + d];
-    }
-    if (aw1 > 0 && bw0 > 0 && a1 == b0) {
-        for (int d = 0; d < aw1; ++d) sum += Ja[BLOCK_DOFS + d] * Yb[d];
-    }
-    if (aw1 > 0 && bw1 > 0 && a1 == b1) {
-        for (int d = 0; d < aw1; ++d) sum += Ja[BLOCK_DOFS + d] * Yb[BLOCK_DOFS + d];
-    }
-    return sum;
-#endif
-}
-
 // Kernel 1: Per-world pinch candidate detection, Frank-Wolfe opposition test, coupling-graph
 // connected components, static-contact attachment for pinched free bodies, exact Delassus block
 // G = J H^-1 J^T assembly, and 20-step power-iteration Lipschitz constant L.
-// Launch: grid = (worldCount, 1, 1), threadsPerThreadgroup = (32, 1, 1) (1 simdgroup per world).
+// Launch: grid = (worldCount, 1, 1), threadsPerThreadgroup = (32 or 128, 1, 1) (1 or 4 simdgroups per world).
 kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
                                          const device int* rowBlockMeta [[buffer(1)]],
                                          const device int* rowCount [[buffer(2)]],
@@ -514,7 +468,7 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
     } // end if (tgAnyCore != 0)
     } // end if (k >= 2)
     } // end if (sg == 0)
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
     const int ng = tgNg;
     if (ng == 0)
