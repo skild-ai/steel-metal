@@ -210,6 +210,7 @@ class BackwardTape:
                         *self._constructor,
                         contact_barrier_energy=self._barrier_energy,
                         finite_difference=self.support_modes,
+                        implicit_regularization=self.implicit_regularization,
                     )
                 )
             sequence = self._subtapes[:n]
