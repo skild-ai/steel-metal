@@ -33,11 +33,16 @@ def test_row_capacity_overflow():
                      child_anchor=sm.Pose((-0.25, 0, 0)), axis=(0, 1, 0), inertia=(1e-4, 0.02, 0.02),
                      limits=(-0.01, 0.01)) for i in range(4)]
     with sm.Sim(sm.Model().add_articulation(links), worlds=2, max_rows_per_world=1) as sim:
-        with pytest.raises(sm.CapacityError, match="row capacity exceeded in 2 of 2 worlds") as info:
+        with pytest.raises(sm.RowCapacityError, match="row capacity exceeded in 2 of 2 worlds") as info:
             for _ in range(10):
                 sim.step()
-        assert "largest demand" in str(info.value)
-        assert "max_rows_per_world" in str(info.value)
+        err = info.value
+        assert isinstance(err, sm.CapacityError)
+        assert not isinstance(err, sm.NonFiniteStateError)
+        assert err.affected_worlds == 2
+        assert err.total_worlds == 2
+        assert err.largest_demand is not None and err.largest_demand >= 4
+        assert f"max_rows_per_world={err.largest_demand}" in str(err)
         with pytest.raises(sm.SimFailedError):
             sim.step()
 
@@ -47,12 +52,31 @@ def test_row_capacity_overflow_message_stays_short_for_many_worlds():
                      child_anchor=sm.Pose((-0.25, 0, 0)), axis=(0, 1, 0), inertia=(1e-4, 0.02, 0.02),
                      limits=(-0.01, 0.01)) for i in range(4)]
     with sm.Sim(sm.Model().add_articulation(links), worlds=64, max_rows_per_world=1) as sim:
-        with pytest.raises(sm.CapacityError) as info:
+        with pytest.raises(sm.RowCapacityError) as info:
             for _ in range(10):
                 sim.step()
-        message = str(info.value)
+        err = info.value
+        message = str(err)
+        assert isinstance(err, sm.CapacityError)
+        assert err.affected_worlds == 64
+        assert err.total_worlds == 64
+        assert err.largest_demand is not None and err.largest_demand >= 4
         assert "in 64 of 64 worlds" in message and "and 60 more" in message
+        assert f"max_rows_per_world={err.largest_demand}" in message
         assert len(message) < 400
+
+
+def test_contact_pair_capacity_is_capacity_error_not_row_capacity_error():
+    model = sm.Model(ground=sm.Ground())
+    for k in range(2):
+        model.add_articulation([
+            sm.Link(joint="free", shape=sm.Sphere(0.05),
+                    parent_anchor=sm.Pose((k * 0.2, 0.0, 0.049)), name=f"ball{k}")
+        ])
+    with sm.Sim(model, worlds=1, contacts="pipeline", max_contact_pairs_per_world=1) as sim:
+        with pytest.raises(sm.CapacityError) as info:
+            sim.step()
+        assert not isinstance(info.value, sm.RowCapacityError)
 
 
 @pytest.mark.parametrize("links, message", [

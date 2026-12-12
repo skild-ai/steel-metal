@@ -3,6 +3,13 @@
 
 """Exceptions raised by steel_metal. Each maps one C status code."""
 
+import re
+from typing import Optional
+
+
+_ROW_CAPACITY_WORLDS_RE = re.compile(r"row capacity exceeded in (\d+) of (\d+) worlds")
+_ROW_CAPACITY_DEMAND_RE = re.compile(r"largest demand is (\d+) rows")
+
 
 class SteelError(RuntimeError):
     """Base class for every error reported by the simulator. ``element`` names the
@@ -74,15 +81,55 @@ class UnsupportedFeatureError(UnsupportedModelError):
     status = 10
 
 
+class RowCapacityError(CapacityError):
+    """A world exceeded ``max_rows_per_world`` (per-world constraint row budget).
+
+    Subclass of :class:`CapacityError` so callers catching ``CapacityError`` continue
+    to work, while callers distinguishing row-budget configuration errors from
+    contact-pair/collision-budget overflows or numeric ``NonFiniteStateError`` can
+    catch ``RowCapacityError`` directly.
+    """
+
+    status = 11
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        largest_demand: Optional[int] = None,
+        affected_worlds: Optional[int] = None,
+        total_worlds: Optional[int] = None,
+    ) -> None:
+        super().__init__(message)
+        self.largest_demand = largest_demand
+        self.affected_worlds = affected_worlds
+        self.total_worlds = total_worlds
+
+
 _BY_STATUS = {cls.status: cls for cls in (InvalidArgumentError, UnsupportedModelError, CapacityError,
                                           NonFiniteStateError, MetalError, SimFailedError, NotAvailableError,
-                                          AssetError, UnsupportedFeatureError)}
+                                          AssetError, UnsupportedFeatureError, RowCapacityError)}
 
 
 def raise_for_status(status: int, message: str, element: str = "") -> None:
     message = message or f"steel status {status}"
-    if status == CapacityError.status and "row capacity exceeded" in message:
-        message += " (in Python: Sim(..., max_rows_per_world=N))"
+    if status == RowCapacityError.status or (status == CapacityError.status and "row capacity exceeded" in message):
+        worlds_match = _ROW_CAPACITY_WORLDS_RE.search(message)
+        demand_match = _ROW_CAPACITY_DEMAND_RE.search(message)
+        affected_worlds = int(worlds_match.group(1)) if worlds_match else None
+        total_worlds = int(worlds_match.group(2)) if worlds_match else None
+        largest_demand = int(demand_match.group(1)) if demand_match else None
+        hint_n = str(largest_demand) if largest_demand is not None else "N"
+        if "max_rows_per_world=" not in message:
+            message += f" (in Python: Sim(..., max_rows_per_world={hint_n}))"
+        error: SteelError = RowCapacityError(
+            message,
+            largest_demand=largest_demand,
+            affected_worlds=affected_worlds,
+            total_worlds=total_worlds,
+        )
+        error.element = element
+        raise error
     error = _BY_STATUS.get(status, SteelError)(message)
     error.element = element
     raise error
