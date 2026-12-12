@@ -194,6 +194,7 @@ class SimDesc(ctypes.Structure):
         ("observables", ctypes.c_uint32),
         ("collision_pair_budget", ctypes.c_uint32),
         ("mass_matrix_relative_load", ctypes.c_float),
+        ("pinch_blocks", ctypes.c_int32),
     ]
 
 

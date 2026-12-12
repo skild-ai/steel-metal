@@ -52,6 +52,9 @@ let package = Package(
             name: "AssetsTests",
             dependencies: ["Assets", "Scene", "Solver"],
             resources: [.copy("Fixtures")]),
+        .testTarget(
+            name: "SteelCTests",
+            dependencies: ["CSteel", "SteelC", "Scene", "Solver"]),
     ],
     swiftLanguageVersions: [.v5]
 )

@@ -422,6 +422,7 @@ typedef struct steel_sim_desc {
     /* Relative diagonal load of the factored mass matrix, H + load * diag(H). NaN inherits the
        preset's 0, which factors H itself, as Newton does. Finite, >= 0. */
     float mass_matrix_relative_load;
+    int32_t pinch_blocks; /* -1 inherits, 0 disables, 1 enables */
 } steel_sim_desc;
 
 /* Defaults: 1 world, dt 1/240, serial solve mode, auto contact response, default options,

@@ -319,6 +319,7 @@ class Sim:
                  body_pair_reduction: Optional[bool] = None, body_pair_cell_size: Optional[float] = None,
                  update_mass_matrix_interval: Optional[int] = None,
                  mass_matrix_relative_load: Optional[float] = None,
+                 pinch_blocks: Optional[bool] = None,
                  contact_regularization: Optional[float] = None, observables=()):
         if preset == "newton":
             raise InvalidArgumentError('preset="newton" was removed: the default preset is now Newton SolverSteel\'s '
@@ -427,6 +428,7 @@ class Sim:
             "fuse_joint_velocity_limits": fuse_joint_velocity_limits,
             "update_mass_matrix_interval": update_mass_matrix_interval,
             "body_pair_reduction": body_pair_reduction,
+            "pinch_blocks": pinch_blocks,
         }
         for name, value in int_overrides.items():
             if value is not None:
