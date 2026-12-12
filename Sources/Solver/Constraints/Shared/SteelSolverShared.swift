@@ -22,6 +22,7 @@ struct SteelCommonStepParameters {
     var speculativeScale: Float
     var contactGap: Float
     var frictionGap: Float
+    var convergenceEpsilon: Float
 
     init(
         dt: Float,
@@ -43,6 +44,7 @@ struct SteelCommonStepParameters {
         self.speculativeScale = options.contactSpeculativeScale
         self.contactGap = min(options.contactGapGate, .greatestFiniteMagnitude)
         self.frictionGap = min(max(options.contactFrictionGapMax, -.greatestFiniteMagnitude), .greatestFiniteMagnitude)
+        self.convergenceEpsilon = max(options.convergenceEpsilon, 0)
     }
 }
 

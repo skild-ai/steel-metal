@@ -122,6 +122,7 @@ extension ColoredSceneInput.Options {
         warmStartDecay = Double(solver.contactWarmStartDecay)
         frictionPositionIterations = Double(solver.contactFrictionPositionIterations)
         frictionGapMax = Double(solver.contactFrictionGapMax)
+        convergenceEpsilon = Double(solver.convergenceEpsilon)
         baumgarte = Double(solver.beta)
         cfm = Double(solver.cfm)
         relaxation = Double(solver.omega)

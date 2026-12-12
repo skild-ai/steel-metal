@@ -33,6 +33,8 @@ let coloredUsage = """
                               rebuild collision candidates at every substep
       --detection-slack <x>   detect contacts again within a frame when a body strays x bounding
                               radii from its assumed path (default: once per frame only)
+      --convergence-epsilon <x>
+                              stop PGS sweeps early once max velocity delta <= x (default 0: off)
       --profile <n>           then step n more frames one dispatch at a time and print each stage's
                               share
       --poses <file>          write the final body poses (8 floats per body) of the last scene
@@ -49,6 +51,7 @@ func runColoredBench(_ commandLine: [String]) -> Never {
     var pace: Double?, posesPath: String?, keepWarm = true, profiled = 0, profiledParts = 0
     var reduction: SteelContactReductionPolicy?
     var detectionSlack: Float?
+    var convergenceEpsilon: Float?
     var detectsContactsEverySubstep = false
     var worlds = 1, spacing: Double?, runsTask = false, instances = 0
     var tracked: (body: Int, path: String)?
@@ -89,6 +92,9 @@ func runColoredBench(_ commandLine: [String]) -> Never {
         case "--detection-slack":
             guard let slack = Float(value()), slack.isFinite, slack > 0 else { fail("--detection-slack needs a positive number") }
             detectionSlack = slack
+        case "--convergence-epsilon":
+            guard let eps = Float(value()), eps.isFinite, eps >= 0 else { fail("--convergence-epsilon needs a nonnegative number") }
+            convergenceEpsilon = eps
         case "--profile-parts":
             guard let count = Int(value()), count > 0 else { fail("--profile-parts must be positive") }
             profiledParts = count
@@ -122,6 +128,7 @@ func runColoredBench(_ commandLine: [String]) -> Never {
             var input = try ColoredSceneInput(newtonScene: source)
             for issue in input.issues { FileHandle.standardError.write(Data("note: \(issue)\n".utf8)) }
             if let reduction { input.options.contactReductionPolicy = reduction }
+            if let convergenceEpsilon { input.options.convergenceEpsilon = Double(convergenceEpsilon) }
             let (scene, batch) = try ColoredScenePacker.packReplicas(
                 input, worlds: worlds, spacing: spacing,
                 sharedLayout: instances > 0)

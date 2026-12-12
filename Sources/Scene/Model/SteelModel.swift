@@ -778,6 +778,11 @@ public struct SteelOptions: Sendable, Codable {
     /// contact networks; zero recovers hard PGS. The velocity pass stays hard.
     /// Positive values change the converged load distribution.
     public var contactRegularization: Float = 0
+    /// Early-exit threshold on the maximum velocity change (linear m/s or angular rad/s)
+    /// across a full PGS sweep. When positive, a sweep whose maximum velocity update is
+    /// at most `convergenceEpsilon` stops the remaining iterations of that pass. Zero
+    /// disables early exit and runs every configured iteration.
+    public var convergenceEpsilon: Float = 0
     /// Enables per-contact compliance in backends that supply compliant material data.
     public var contactCompliance: Bool = false
     /// Velocity-limit rows activate when the predictor reaches frac·limit.

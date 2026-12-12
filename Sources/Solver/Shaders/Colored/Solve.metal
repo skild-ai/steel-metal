@@ -662,6 +662,37 @@ struct Solve {
     threadgroup float* pinch_sram = nullptr;
     bool unit_cache_active = false;
     uint region_cache_offset = 0;
+    float sweep_max_dv = 0.0f;
+
+    inline void record_dv_scalar(float dv) {
+        sweep_max_dv = max(sweep_max_dv, abs(dv));
+    }
+    inline void record_dv(float3 dv) {
+        const float3 a = abs(dv);
+        sweep_max_dv = max(sweep_max_dv, max(a.x, max(a.y, a.z)));
+    }
+    bool sweep_converged(uint worker) {
+        if (params.convergence_epsilon <= 0.0f) {
+            return false;
+        }
+        const float simd_m = simd_max(sweep_max_dv);
+        if ((worker & 31u) == 0u) {
+            reduction[worker >> 5u] = simd_m;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        constexpr uint simd_groups = (solve_threads + 31u) / 32u;
+        if (worker == 0u) {
+            float m = reduction[0];
+            for (uint g = 1u; g < simd_groups; g++) {
+                m = max(m, reduction[g]);
+            }
+            reduction[0] = m;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const bool done = reduction[0] <= params.convergence_epsilon;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        return done;
+    }
 
     Bodies bodies() const { return Bodies{scene_f}; }
 
@@ -1056,6 +1087,8 @@ struct Solve {
     void finish_row(const thread Slot& slot, Twist ta, Twist tb, Twist start_a, Twist start_b) {
         if (slot.writes_a) {
             if (slot.share_a == not_shared) {
+                record_dv(ta.linear - start_a.linear);
+                record_dv(ta.angular - start_a.angular);
                 body_twist[uint(slot.a) * 2u] = float4(ta.linear, 0);
                 body_twist[uint(slot.a) * 2u + 1u] = float4(ta.angular, 0);
             } else {
@@ -1065,6 +1098,8 @@ struct Solve {
         }
         if (slot.writes_b) {
             if (slot.share_b == not_shared) {
+                record_dv(tb.linear - start_b.linear);
+                record_dv(tb.angular - start_b.angular);
                 body_twist[uint(slot.b) * 2u] = float4(tb.linear, 0);
                 body_twist[uint(slot.b) * 2u + 1u] = float4(tb.angular, 0);
             } else {
@@ -1078,8 +1113,12 @@ struct Solve {
     void fold_shared(uint worker) {
         for (uint i = worker; i < shared_bodies; i += solve_threads) {
             const uint body = atomic_load_explicit(&schedule[S_SHLIST + i], memory_order_relaxed);
-            body_twist[body * 2u] += float4(take(body, 0u, velocity_quantum), 0);
-            body_twist[body * 2u + 1u] += float4(take(body, 3u, velocity_quantum), 0);
+            const float3 dv = take(body, 0u, velocity_quantum);
+            const float3 dw = take(body, 3u, velocity_quantum);
+            record_dv(dv);
+            record_dv(dw);
+            body_twist[body * 2u] += float4(dv, 0);
+            body_twist[body * 2u + 1u] += float4(dw, 0);
             if (bodies().kind(int(body)) == body_link) {
                 const float2 quanta = impulse_quanta(int(body));
                 link_impulse[body * 2u] += float4(take(body, 6u, quanta.x), 0);
@@ -1434,8 +1473,10 @@ struct Solve {
             links.store_spatial(L + link_force_scratch, spatial_zero());
         }
         links.solve_generalized(a, tau, dq);
-        for (uint d = 0; d < info.w; d++)
+        for (uint d = 0; d < info.w; d++) {
             joint_rate[info.z + d] += dq[d];
+            record_dv_scalar(dq[d]);
+        }
         update_link_twists(a);
 #else
         for (uint kk = 0; kk < info.y; kk++) {
@@ -1480,6 +1521,7 @@ struct Solve {
             for (uint r = 0; r < n; r++) {
                 dv = dv + links.motion_column(link, r) * dq[r];
                 joint_rate[links.link_dof(link) + r] += dq[r];
+                record_dv_scalar(dq[r]);
             }
             links.store_spatial(L + link_velocity_change, dv);
             const Spatial v = links.load_spatial(L + link_velocity) + dv;
@@ -1585,7 +1627,9 @@ struct Solve {
             const float dn = normal - lambda.x;
             float p1 = 0, p2 = 0;
             for (uint k = lane; k < info.w; k += 32u) {
-                joint_rate[info.z + k] += art[yo + k] * dn;
+                const float d0 = art[yo + k] * dn;
+                joint_rate[info.z + k] += d0;
+                record_dv_scalar(d0);
                 p1 += art[jo + NDA + k] * joint_rate[info.z + k];
                 p2 += art[jo + 2u * NDA + k] * joint_rate[info.z + k];
             }
@@ -1614,10 +1658,12 @@ struct Solve {
 #endif
             const float d1 = lt.x - lambda.y, d2 = lt.y - lambda.z;
             for (uint k = lane; k < info.w; k += 32u) {
+                float d_extra = art[yo + NDA + k] * d1 + art[yo + 2u * NDA + k] * d2;
 #if DENSE_CONE
-                joint_rate[info.z + k] += art[yo + k] * (solved_normal - normal);
+                d_extra += art[yo + k] * (solved_normal - normal);
 #endif
-                joint_rate[info.z + k] += art[yo + NDA + k] * d1 + art[yo + 2u * NDA + k] * d2;
+                joint_rate[info.z + k] += d_extra;
+                record_dv_scalar(d_extra);
             }
             if (lane == 0u) {
                 art[o + 9u] = solved_normal;
@@ -1673,7 +1719,9 @@ struct Solve {
     void apply_dof_impulse(uint a, uint d, float impulse) {
         const uint4 info = links.articulation(a);
         for (uint k = 0; k < info.w; k++) {
-            joint_rate[info.z + k] += joint_response[d * NDA + k] * impulse;
+            const float delta = joint_response[d * NDA + k] * impulse;
+            joint_rate[info.z + k] += delta;
+            record_dv_scalar(delta);
         }
     }
     void build_joint_response(uint d) {
@@ -2021,9 +2069,13 @@ struct Solve {
             angular_b += row[pin_answer_b + 2u * k + 1u].xyz * amount;
         }
         if (a >= 0) {
+            record_dv(linear_a);
+            record_dv(angular_a);
             body_twist[uint(a) * 2u] += float4(linear_a, 0);
             body_twist[uint(a) * 2u + 1u] += float4(angular_a, 0);
         }
+        record_dv(linear_b);
+        record_dv(angular_b);
         body_twist[uint(b) * 2u] += float4(linear_b, 0);
         body_twist[uint(b) * 2u + 1u] += float4(angular_b, 0);
 #if PIN_HINGES
@@ -2134,7 +2186,8 @@ struct Solve {
             const float4 limit = table.limits(int(b));
             const uint gate = A_VLG + ND + b * 6u;
             if (limit.y > 0) {
-                float3 v = body_twist[b * 2u].xyz;
+                const float3 v0 = body_twist[b * 2u].xyz;
+                float3 v = v0;
                 for (uint k = 0; k < 3u; k++) {
                     if (links.art[gate + k] > 0.5f) {
 #if HAS_FREE_ARMATURE
@@ -2147,10 +2200,12 @@ struct Solve {
 #endif
                     }
                 }
+                record_dv(v - v0);
                 body_twist[b * 2u] = float4(v, 0);
             }
             if (limit.z > 0) {
-                float3 w = body_twist[b * 2u + 1u].xyz;
+                const float3 w0 = body_twist[b * 2u + 1u].xyz;
+                float3 w = w0;
                 for (uint k = 0; k < 3u; k++) {
                     const float over = w[k] - clamp(w[k], -limit.z, limit.z);
                     if (over == 0 || links.art[gate + 3u + k] < 0.5f) {
@@ -2166,6 +2221,7 @@ struct Solve {
 #endif
                     if (response[k] > 0 && response[k] + F_CFM > 0) w -= response * (over / (response[k] + F_CFM));
                 }
+                record_dv(w - w0);
                 body_twist[b * 2u + 1u] = float4(w, 0);
             }
         }
@@ -2779,22 +2835,34 @@ struct Solve {
             sweep(worker, apply_warm_start, colors, 0u, phase_all);
             // Every contact iteration first, then the joint rows.
             for (uint it = 0; it < params.iterations; it++) {
+                sweep_max_dv = 0.0f;
                 if (NEST == 1u) {
                     momentum_step(worker, colors, it);
                 }
                 sweep(worker, solve_rows, colors, it, phase_contacts);
+                if (it >= FSTART && sweep_converged(worker)) {
+                    break;
+                }
             }
             for (uint it = 0; it < params.iterations; it++) {
+                sweep_max_dv = 0.0f;
                 sweep(worker, solve_rows, colors, it, phase_joints);
+                if (sweep_converged(worker)) {
+                    break;
+                }
             }
         } else {
             for (uint step_it = 0; step_it <= params.iterations; step_it++) {
                 const uint mode = step_it == 0u ? uint(apply_warm_start) : uint(solve_rows);
                 const uint it = step_it == 0u ? 0u : step_it - 1u;
+                sweep_max_dv = 0.0f;
                 if (NEST == 1u && step_it > 0u) {
                     momentum_step(worker, colors, it);
                 }
                 sweep(worker, mode, colors, it, phase_all);
+                if (step_it > 0u && it >= FSTART && sweep_converged(worker)) {
+                    break;
+                }
             }
         }
 #if PINCH_BLOCKS
@@ -2804,7 +2872,11 @@ struct Solve {
             enter_velocity_pass(worker, units);
             velocity_pass = true;
             for (uint it = 0; it < VELITERS; it++) {
+                sweep_max_dv = 0.0f;
                 sweep(worker, solve_rows, colors, params.iterations + it, phase_all);
+                if (sweep_converged(worker)) {
+                    break;
+                }
             }
             velocity_pass = false;
         }

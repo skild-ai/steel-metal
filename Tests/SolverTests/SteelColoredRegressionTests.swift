@@ -134,4 +134,30 @@ final class SteelColoredRegressionTests: XCTestCase {
         }
         XCTAssertEqual(traces[0], traces[1])
     }
+
+    func testConvergenceEpsilonEarlyExitMatchesFullSweeps() throws {
+        let model = restingBox(friction: 0.7, ground: 0.7, gravity: F3(1.5, 0, -9.81))
+        var fullOptions = SteelOptions()
+        fullOptions.frictionAnchorBeta = 0.2
+        fullOptions.contactWarmStart = true
+        fullOptions.iterations = 16
+        fullOptions.velocityIterations = 0
+        fullOptions.convergenceEpsilon = 0
+
+        var earlyOptions = fullOptions
+        earlyOptions.convergenceEpsilon = 1e-5
+
+        let fullInput = try ColoredSceneInput(name: "full sweeps", model: model, state: SteelState(model: model),
+                                              options: fullOptions, frameDuration: Double(dt), substeps: 1)
+        let earlyInput = try ColoredSceneInput(name: "early exit", model: model, state: SteelState(model: model),
+                                               options: earlyOptions, frameDuration: Double(dt), substeps: 1)
+        let (fullSolver, _) = try solver(fullInput)
+        let (earlySolver, _) = try solver(earlyInput)
+        fullSolver.detectsContactsEverySubstep = true
+        earlySolver.detectsContactsEverySubstep = true
+        try advance(fullSolver, 120)
+        try advance(earlySolver, 120)
+        XCTAssertLessThan(simd_distance(fullSolver.bodyFrame(0).position, earlySolver.bodyFrame(0).position), 1e-4)
+        XCTAssertTrue(earlySolver.bodyPoses(world: 0).allSatisfy(\.isFinite))
+    }
 }

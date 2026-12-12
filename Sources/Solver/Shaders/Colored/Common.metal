@@ -68,6 +68,7 @@ struct StepParams {
     float relaxation, restitution_speed, speculative_scale, contact_gap, friction_gap;
     uint active_velocity_drives;
     uint free_speed_limits;
+    float convergence_epsilon;
 };
 
 static inline float3 world_gravity(constant StepParams& params, const device float4* poses,

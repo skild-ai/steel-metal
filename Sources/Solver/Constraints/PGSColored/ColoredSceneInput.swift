@@ -253,6 +253,7 @@ public struct ColoredSceneInput: Sendable {
         /// Position iterations with friction, counted from the last; negative: all of them.
         public var frictionPositionIterations = -1.0
         public var frictionGapMax = Double.infinity
+        public var convergenceEpsilon = 0.0
         /// Torsional and rolling friction on articulated contacts, its cone and creep speed.
         public var articulatedAngularFriction = false, pyramidalAngularCone = false
         public var angularFrictionCreepSpeed = 0.0

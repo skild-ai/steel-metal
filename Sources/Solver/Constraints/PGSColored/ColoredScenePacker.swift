@@ -1385,6 +1385,7 @@ public enum ColoredScenePacker {
         packed.runtimeOptions.contactSpeculativeScale = Float(options.speculativeScale)
         packed.runtimeOptions.contactGapGate = Float(options.gapGate)
         packed.runtimeOptions.contactFrictionGapMax = Float(options.frictionGapMax)
+        packed.runtimeOptions.convergenceEpsilon = Float(options.convergenceEpsilon)
         packed.constants["VEL_DRIVE_ACTIVE"] = options.activeVelocityDrives ? 1 : 0
         return packed
     }

@@ -39,6 +39,7 @@ private struct StepParameters {
     var frictionGap: Float = 0
     var activeVelocityDrives: UInt32 = 0
     var freeSpeedLimits: UInt32 = 0
+    var convergenceEpsilon: Float = 0
 
     init() {}
 
@@ -55,6 +56,7 @@ private struct StepParameters {
         speculativeScale = common.speculativeScale
         contactGap = common.contactGap
         frictionGap = common.frictionGap
+        convergenceEpsilon = common.convergenceEpsilon
     }
 }
 
@@ -239,7 +241,7 @@ public final class ColoredSolver {
     /// - Parameter keepsGPUWarm: hold the GPU at its working clock between frames (see
     ///   `GPUKeepWarm`). Without it a frame paced at display rate takes about three times longer.
     public init(scene: ColoredPackedScene, device: MTLDevice, keepsGPUWarm: Bool = true, batchWorlds: Int = 1) throws {
-        precondition(MemoryLayout<StepParameters>.stride == 144, "StepParameters must match StepParams in Common.metal")
+        precondition(MemoryLayout<StepParameters>.stride == 160, "StepParameters must match StepParams in Common.metal")
         var scene = scene
         // A smaller scan covers these articulations while leaving room for other worlds.
         if batchWorlds > 1, scene.constants["WIDE"] == 0,
