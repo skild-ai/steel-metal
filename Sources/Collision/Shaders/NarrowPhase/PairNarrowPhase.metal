@@ -115,6 +115,127 @@ struct SerialPairScene {
     }
 };
 
+inline bool npPairOutsideBounds(thread const NPPair& p, thread const NPPairMargins& margins,
+                                constant CollisionParams& P) {
+    const float pairThreshold =
+        margins.params.collisionMargin + min(length(p.vA - p.vB) * P.dt, npSpeculativeReach(p, margins));
+    if (p.stA != SHAPE_PLANE && p.stB != SHAPE_PLANE) {
+        const float bound = abs(p.shapeA.w) + abs(p.shapeB.w) + pairThreshold;
+        return length_squared(p.centerA - p.centerB) > bound * bound;
+    }
+    if (p.stA == SHAPE_PLANE && p.stB == SHAPE_PLANE) {
+        return true;
+    }
+    const bool planeA = (p.stA == SHAPE_PLANE);
+    const float3 n = q_rotate(planeA ? p.qA : p.qB, float3(0.0f, 0.0f, 1.0f));
+    const float3 diff = planeA ? (p.centerB - p.centerA) : (p.centerA - p.centerB);
+    const float radius = abs(planeA ? p.shapeB.w : p.shapeA.w);
+    return dot(diff, n) > radius + pairThreshold;
+}
+
+inline void npFinalizePairManifold(thread const SerialPairScene& found, thread const NPPair& p,
+                                   thread const NPPairMargins& margins, uint gid, uint portalSlot,
+                                   device const uint* shapeType, device const float4* colliderFriction,
+                                   device const float4* velAng, device atomic_uint* counters,
+                                   device ContactManifold* manifolds, device uint* manifoldOfPair,
+                                   uint manifoldCapacity, constant CollisionParams& P) {
+    bool distinct = false;
+    for (int i = 1; i < found.count; i++) {
+        distinct = distinct || any(found.normals[i] != found.normals[0]);
+    }
+    NPPairContacts primitive;
+    float3 normals[MAX_CONTACTS];
+    primitive.count = found.count;
+    primitive.normalBA = found.count > 0 ? -found.normals[0] : float3(0, 0, 1);
+    for (int i = 0; i < found.count; i++) {
+        primitive.contacts[i] = found.contacts[i];
+        normals[i] = found.normals[i];
+    }
+    // One manifold normal, unless a pair's contacts carry different ones (a capsule line).
+    NPManifoldView view{primitive.contacts, nullptr, primitive.count, primitive.normalBA,
+                        distinct ? normals : nullptr};
+    npKeepWithinGaps(view, p, margins, P, colliderFriction, velAng);
+    // A centred standalone sphere keeps a world-space anchor offset so it can roll.
+    const bool roundA = (shapeType[p.ia] & COLLIDER_WORLD_ROUND_ANCHOR) != 0u;
+    const bool roundB = (shapeType[p.ib] & COLLIDER_WORLD_ROUND_ANCHOR) != 0u;
+    npPublishManifold(view, p, roundA, roundB, gid, false, counters, manifolds, manifoldOfPair, manifoldCapacity,
+                      colliderFriction, P, nullptr, portalSlot);
+}
+
+// One thread per pair (64 threads/threadgroup) for primitive-only pairs (no convex hulls, no mesh SDFs).
+// Avoids wasting 31/32 lanes of a SIMD group on plane/sphere/capsule/box/curved pairs.
+kernel void np_collide_pairs_solo(
+    device const float4* posLin [[buffer(0)]], device const float4* posAng [[buffer(1)]],
+    device const float4* velLin [[buffer(2)]], device const float4* velAng [[buffer(3)]],
+    device const uint2* pairs [[buffer(4)]], device atomic_uint* counters [[buffer(5)]],
+    device ContactManifold* manifolds [[buffer(6)]], constant CollisionParams& P [[buffer(7)]],
+    device const uint* colliderOwner [[buffer(8)]], device const uint* shapeType [[buffer(9)]],
+    device const float4* shape [[buffer(10)]], device const float4* colliderLocalPosition [[buffer(11)]],
+    device const float4* colliderLocalRotation [[buffer(12)]],
+    device const float4* colliderFriction [[buffer(13)]],
+    device const float4* records [[buffer(14)]], device const uint* colliderHulls [[buffer(15)]],
+    device const uint4* hulls [[buffer(16)]], device const float4* hullBounds [[buffer(17)]],
+    device const uint2* hullEdges [[buffer(18)]], device const float4* vertices [[buffer(19)]],
+    device const float4* planes [[buffer(20)]], device const uint2* faces [[buffer(21)]],
+    device uint* manifoldOfPair [[buffer(22)]], constant uint& manifoldCapacity [[buffer(23)]],
+    device const uint* faceVertices [[buffer(24)]], device const uint4* edges [[buffer(25)]],
+    uint gid [[thread_position_in_grid]]) {
+    const uint pairCount = min(atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed), P.maxPairs);
+    if (gid >= pairCount) return;
+    const uint2 pair = pairs[gid];
+    const uint stA = shapeType[pair.x] & SHAPE_KIND_MASK, stB = shapeType[pair.y] & SHAPE_KIND_MASK;
+    if (stA == SHAPE_MESH_SDF || stB == SHAPE_MESH_SDF) {
+        return;
+    }
+    const bool soloPair = (stA != SHAPE_HULL && stB != SHAPE_HULL) || stA == SHAPE_PLANE || stB == SHAPE_PLANE;
+    if (!soloPair) {
+        return;
+    }
+    const NPPair p = npLoadPair(pair, stA, stB, posLin, posAng, velLin, velAng, colliderOwner, shape,
+                                colliderLocalPosition, colliderLocalRotation);
+    const NPPairMargins margins = npPairMargins(p, P, colliderLocalPosition, colliderFriction, velAng);
+    if (npPairOutsideBounds(p, margins, P)) {
+        manifoldOfPair[gid] = MANIFOLD_NONE;
+        return;
+    }
+    PackedNarrowPhase<SerialPairScene, true> narrow{SerialPairScene{records,
+                                                                    colliderHulls,
+                                                                    hulls,
+                                                                    hullBounds,
+                                                                    hullEdges,
+                                                                    vertices,
+                                                                    planes,
+                                                                    faces,
+                                                                    faceVertices,
+                                                                    edges,
+                                                                    colliderLocalPosition,
+                                                                    posLin,
+                                                                    colliderOwner,
+                                                                    P,
+                                                                    pairs,
+                                                                    pair,
+                                                                    {p.centerA, p.centerB},
+                                                                    {p.qA, p.qB},
+                                                                    {p.vA, p.vB},
+                                                                    margins.params.collisionMargin,
+                                                                    npSpeculativeReach(p, margins),
+                                                                    {},
+                                                                    {},
+                                                                    0},
+                                                    false,
+                                                    nullptr,
+                                                    nullptr,
+                                                    nullptr,
+                                                    nullptr,
+                                                    nullptr,
+                                                    nullptr,
+                                                    ManifoldJob{}};
+    narrow.collide(gid, 0u);
+    const uint portalSlot = narrow.job.pending ? narrow.run_manifold() : 0;
+    npFinalizePairManifold(narrow.scene, p, margins, gid, portalSlot, shapeType, colliderFriction, velAng, counters,
+                           manifolds, manifoldOfPair, manifoldCapacity, P);
+}
+
 kernel void np_collide_pairs(
     device const float4* posLin [[buffer(0)]], device const float4* posAng [[buffer(1)]],
     device const float4* velLin [[buffer(2)]], device const float4* velAng [[buffer(3)]],
@@ -143,12 +264,17 @@ kernel void np_collide_pairs(
     for (uint gid = group; gid < pairCount; gid += max(groups, 1u)) {
         const uint2 pair = pairs[gid];
         const uint stA = shapeType[pair.x] & SHAPE_KIND_MASK, stB = shapeType[pair.y] & SHAPE_KIND_MASK;
-        if (stA == SHAPE_MESH_SDF || stB == SHAPE_MESH_SDF) {
+        const bool soloPair = (stA != SHAPE_HULL && stB != SHAPE_HULL) || stA == SHAPE_PLANE || stB == SHAPE_PLANE;
+        if (stA == SHAPE_MESH_SDF || stB == SHAPE_MESH_SDF || soloPair) {
             continue;
         }
         const NPPair p = npLoadPair(pair, stA, stB, posLin, posAng, velLin, velAng, colliderOwner, shape,
                                     colliderLocalPosition, colliderLocalRotation);
         const NPPairMargins margins = npPairMargins(p, P, colliderLocalPosition, colliderFriction, velAng);
+        if (npPairOutsideBounds(p, margins, P)) {
+            if (lane == 0u) manifoldOfPair[gid] = MANIFOLD_NONE;
+            continue;
+        }
         PackedNarrowPhase<SerialPairScene> narrow{SerialPairScene{records,
                                                                   colliderHulls,
                                                                   hulls,
@@ -186,27 +312,7 @@ kernel void np_collide_pairs(
         if (lane != 0u) {
             continue;
         }
-        thread const SerialPairScene& found = narrow.scene;
-        bool distinct = false;
-        for (int i = 1; i < found.count; i++) {
-            distinct = distinct || any(found.normals[i] != found.normals[0]);
-        }
-        NPPairContacts primitive;
-        float3 normals[MAX_CONTACTS];
-        primitive.count = found.count;
-        primitive.normalBA = found.count > 0 ? -found.normals[0] : float3(0, 0, 1);
-        for (int i = 0; i < found.count; i++) {
-            primitive.contacts[i] = found.contacts[i];
-            normals[i] = found.normals[i];
-        }
-        // One manifold normal, unless a pair's contacts carry different ones (a capsule line).
-        NPManifoldView view{primitive.contacts, nullptr, primitive.count, primitive.normalBA,
-                            distinct ? normals : nullptr};
-        npKeepWithinGaps(view, p, margins, P, colliderFriction, velAng);
-        // A centred standalone sphere keeps a world-space anchor offset so it can roll.
-        const bool roundA = (shapeType[p.ia] & COLLIDER_WORLD_ROUND_ANCHOR) != 0u;
-        const bool roundB = (shapeType[p.ib] & COLLIDER_WORLD_ROUND_ANCHOR) != 0u;
-        npPublishManifold(view, p, roundA, roundB, gid, false, counters, manifolds, manifoldOfPair, manifoldCapacity,
-                          colliderFriction, P, nullptr, portalSlot);
+        npFinalizePairManifold(narrow.scene, p, margins, gid, portalSlot, shapeType, colliderFriction, velAng, counters,
+                               manifolds, manifoldOfPair, manifoldCapacity, P);
     }
 }

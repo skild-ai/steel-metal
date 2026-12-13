@@ -626,6 +626,7 @@ public final class SteelMetalSolver {
         var prepOverflowAddrLo: UInt32 = 0
         var prepOverflowAddrHi: UInt32 = 0
         var warmSlotStride: UInt32 = 0
+        var contactWarmStart: UInt32 = 1
     }
 
     struct XFormGPU {
@@ -2092,6 +2093,7 @@ public final class SteelMetalSolver {
         p.prepOverflowAddrLo = UInt32(truncatingIfNeeded: prepErrAddr)
         p.prepOverflowAddrHi = UInt32(truncatingIfNeeded: prepErrAddr >> 32)
         p.warmSlotStride = usesSparseWarmStore ? UInt32(capacity.maxContactPairsPerWorld) : 0
+        p.contactWarmStart = options.contactWarmStart ? 1 : 0
         return p
     }
 
@@ -4002,15 +4004,11 @@ public final class SteelMetalSolver {
                 threadsPerThreadgroup: MTLSize(width: worldLanes * worldsPerTg, height: 1, depth: 1))
         }
         copyDofsInto(bVOut, from: bVHat)
-        if !options.contactWarmStart {
-            enc.setComputePipelineState(fillZero)
-            enc.setBuffer(bWarmStore, offset: 0, index: 0)
-            var warmCount = UInt32(bWarmStore.length / 4)
-            enc.setBytes(&warmCount, length: 4, index: 1)
-            dispatch(enc, fillZero, threads: Int(warmCount))
-        }
         // Warm start: seed row impulses by contact identity and realize
         // them in the velocity state before the first sweep.
+        // When `options.contactWarmStart` is false, `steel_warm_seed` gates
+        // `warmStore` reads on `P.contactWarmStart != 0` instead of zeroing
+        // the entire `bWarmStore` buffer every substep.
         enc.setComputePipelineState(warmSeed)
         bindPositionParameters()
         enc.setBuffer(bRowBlockMeta, offset: 0, index: 1)
@@ -4076,42 +4074,44 @@ public final class SteelMetalSolver {
         // before the relax pass mutates them: relax-final impulses lack
         // the bias share and under-seed the next position solve
         // (matches the CPU solver's store point).
-        if useExternalContacts {
-            enc.setComputePipelineState(warmClearActiveHistory)
-            enc.setBuffer(bExternalPairIdentity, offset: 0, index: 0)
-            enc.setBuffer(bWarmStore, offset: 0, index: 1)
-            var activePairs = UInt32(p.pairCount)
-            if let devicePairCount {
-                enc.setBuffer(devicePairCount.buffer, offset: devicePairCount.offset, index: 2)
+        if options.contactWarmStart || fractureK != nil {
+            if useExternalContacts {
+                enc.setComputePipelineState(warmClearActiveHistory)
+                enc.setBuffer(bExternalPairIdentity, offset: 0, index: 0)
+                enc.setBuffer(bWarmStore, offset: 0, index: 1)
+                var activePairs = UInt32(p.pairCount)
+                if let devicePairCount {
+                    enc.setBuffer(devicePairCount.buffer, offset: devicePairCount.offset, index: 2)
+                } else {
+                    enc.setBytes(&activePairs, length: 4, index: 2)
+                }
+                var closureStart = UInt32(
+                    warmPairCapacity * SteelWarmLayout.rowsPerPair)
+                var closureRows = UInt32(model.closureBodyA.count * 6)
+                enc.setBytes(&closureStart, length: 4, index: 3)
+                enc.setBytes(&closureRows, length: 4, index: 4)
+                enc.setBuffer(bRowCount, offset: model.worldCount * 4 * 4, index: 5)
+                var warmSlotLayout = SIMD2<UInt32>(p.warmSlotStride, UInt32(model.worldCount))
+                enc.setBytes(&warmSlotLayout, length: 8, index: 6)
+                let clearThreads = max(
+                    Int(activePairs) * SteelWarmLayout.rowsPerPair,
+                    Int(closureRows))
+                if let devicePairDispatch {
+                    enc.dispatchThreadgroups(
+                        indirectBuffer: devicePairDispatch, indirectBufferOffset: 12,
+                        threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                } else if clearThreads > 0 {
+                    dispatch(
+                        enc, warmClearActiveHistory,
+                        threads: clearThreads)
+                }
             } else {
-                enc.setBytes(&activePairs, length: 4, index: 2)
+                enc.setComputePipelineState(fillZero)
+                enc.setBuffer(bWarmStore, offset: 0, index: 0)
+                var warmN = UInt32(bWarmStore.length / 4)
+                enc.setBytes(&warmN, length: 4, index: 1)
+                dispatch(enc, fillZero, threads: Int(warmN))
             }
-            var closureStart = UInt32(
-                warmPairCapacity * SteelWarmLayout.rowsPerPair)
-            var closureRows = UInt32(model.closureBodyA.count * 6)
-            enc.setBytes(&closureStart, length: 4, index: 3)
-            enc.setBytes(&closureRows, length: 4, index: 4)
-            enc.setBuffer(bRowCount, offset: model.worldCount * 4 * 4, index: 5)
-            var warmSlotLayout = SIMD2<UInt32>(p.warmSlotStride, UInt32(model.worldCount))
-            enc.setBytes(&warmSlotLayout, length: 8, index: 6)
-            let clearThreads = max(
-                Int(activePairs) * SteelWarmLayout.rowsPerPair,
-                Int(closureRows))
-            if let devicePairDispatch {
-                enc.dispatchThreadgroups(
-                    indirectBuffer: devicePairDispatch, indirectBufferOffset: 12,
-                    threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
-            } else if clearThreads > 0 {
-                dispatch(
-                    enc, warmClearActiveHistory,
-                    threads: clearThreads)
-            }
-        } else {
-            enc.setComputePipelineState(fillZero)
-            enc.setBuffer(bWarmStore, offset: 0, index: 0)
-            var warmN = UInt32(bWarmStore.length / 4)
-            enc.setBytes(&warmN, length: 4, index: 1)
-            dispatch(enc, fillZero, threads: Int(warmN))
         }
         enc.setComputePipelineState(warmStoreK)
         bindPositionParameters()

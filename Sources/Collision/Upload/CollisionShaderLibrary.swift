@@ -46,6 +46,7 @@ final class CollisionShaderLibrary {
         "rigid_contact_flag_extra_rows",
     ]
     static let pairKernel = "np_collide_pairs"
+    static let pairSoloKernel = "np_collide_pairs_solo"
 
     private struct Key: Hashable {
         let device: UInt64
@@ -138,7 +139,8 @@ final class CollisionShaderLibrary {
         }
         pairsLibrary = libraries[1]
         let kernels = (meshSDF ? Self.kernelNames.union(["np_collide_mesh_sdf"]) : Self.kernelNames).sorted()
-        let jobs = kernels.map { (library: libraries[0], name: $0) } + [(library: libraries[1], name: Self.pairKernel)]
+        let jobs = kernels.map { (library: libraries[0], name: $0) }
+            + [(library: libraries[1], name: Self.pairKernel), (library: libraries[1], name: Self.pairSoloKernel)]
         let built = try concurrentMap(jobs.count) { index -> MTLComputePipelineState in
             guard let function = jobs[index].library.makeFunction(name: jobs[index].name) else {
                 throw RigidContactGPUProducer.ProducerError.kernelMissing(jobs[index].name)

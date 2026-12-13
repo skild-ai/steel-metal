@@ -230,6 +230,7 @@ struct Params {
     uint prepOverflowAddrLo;
     uint prepOverflowAddrHi;
     uint warmSlotStride;
+    uint contactWarmStart;
 };
 
 inline bool steel_sparse_aborted(constant Params& P) {
@@ -8831,7 +8832,7 @@ kernel void steel_warm_seed(constant Params& P [[buffer(0)]],
         return;
     uint gi = w * MAX_ROWS + i;
     int id = rowBlockMeta[gi * 8 + 4];
-    float lambda = id >= 0 ? warmStore[id] : 0.0f;
+    float lambda = (P.contactWarmStart != 0 && id >= 0) ? warmStore[id] : 0.0f;
     int type = rowType[gi];
     // Limits and drives have a stable prefix. Both full and per-world resets
     // clear this position-pass snapshot along with contact history.

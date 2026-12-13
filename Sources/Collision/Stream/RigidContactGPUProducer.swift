@@ -113,6 +113,8 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     private let pairRecords, pairColliderHulls, pairHulls, pairHullBounds, pairHullEdges, pairVertices, pairPlanes,
         pairFaces, pairFaceVertices, pairEdges: MTLBuffer
     private let meshSDFBuffers: [MTLBuffer]
+    private let hasConvexHulls: Bool
+    private let hasPrimitiveColliders: Bool
     // Broad phase.
     private var fixedPairHeader: MTLBuffer?
     // bp_plane_schedule compacts 128 candidates per tile in a single threadgroup.
@@ -271,10 +273,17 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         // Colliders.
         let radii = scene.colliders.indices.map { Self.radius(scene.colliders[$0], index: $0, convex: convex) }
         colliderOwner = try array(scene.colliders.map { UInt32($0.body) }, "colliderOwner")
-        shapeType = try array(
-            scene.colliders.indices.map { index -> UInt32 in
-                Self.colliderKind(scene.colliders[index], hull: convex.colliderAssetIDs[index] != UInt32.max)
-            }, "colliderShapeType")
+        let colliderKinds = scene.colliders.indices.map { index -> UInt32 in
+            Self.colliderKind(scene.colliders[index], hull: convex.colliderAssetIDs[index] != UInt32.max)
+        }
+        hasConvexHulls = enabled.contains {
+            (colliderKinds[$0] & ~ColliderKindGPU.worldRoundAnchor) == ColliderKindGPU.hull
+        }
+        hasPrimitiveColliders = enabled.contains {
+            let kind = colliderKinds[$0] & ~ColliderKindGPU.worldRoundAnchor
+            return kind != ColliderKindGPU.hull && kind != ColliderKindGPU.meshSDF
+        }
+        shapeType = try array(colliderKinds, "colliderShapeType")
         shapeBuffer = try array(
             scene.colliders.indices.map { SIMD4(scene.colliders[$0].size, radii[$0]) },
             "colliderShape")
@@ -1389,17 +1398,34 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         }
         // Every pair but mesh SDF pairs: the shared pair narrow phase, one 32-thread threadgroup
         // per pair.
-        encoder.setComputePipelineState(library.pipeline(CollisionShaderLibrary.pairKernel))
-        bindNarrowPhase(encoder)
-        encoder.setBuffers(
-            [
-                pairRecords, pairColliderHulls, pairHulls, pairHullBounds, pairHullEdges, pairVertices, pairPlanes,
-                pairFaces,
-            ], offsets: Array(repeating: 0, count: 8), range: 14..<22)
-        encoder.setBuffers([pairFaceVertices, pairEdges], offsets: [0, 0], range: 24..<26)
-        encoder.dispatchThreadgroups(
-            indirectBuffer: dispatchArgs, indirectBufferOffset: 24,
-            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        // Primitive-only pairs (no convex hulls, no mesh SDFs) run 1 thread per pair (64 pairs/threadgroup).
+        if hasPrimitiveColliders {
+            encoder.setComputePipelineState(library.pipeline(CollisionShaderLibrary.pairSoloKernel))
+            bindNarrowPhase(encoder)
+            encoder.setBuffers(
+                [
+                    pairRecords, pairColliderHulls, pairHulls, pairHullBounds, pairHullEdges, pairVertices, pairPlanes,
+                    pairFaces,
+                ], offsets: Array(repeating: 0, count: 8), range: 14..<22)
+            encoder.setBuffers([pairFaceVertices, pairEdges], offsets: [0, 0], range: 24..<26)
+            encoder.dispatchThreadgroups(
+                indirectBuffer: dispatchArgs, indirectBufferOffset: 0,
+                threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+        }
+        // Pairs involving a convex hull use one 32-thread SIMD group per pair.
+        if hasConvexHulls {
+            encoder.setComputePipelineState(library.pipeline(CollisionShaderLibrary.pairKernel))
+            bindNarrowPhase(encoder)
+            encoder.setBuffers(
+                [
+                    pairRecords, pairColliderHulls, pairHulls, pairHullBounds, pairHullEdges, pairVertices, pairPlanes,
+                    pairFaces,
+                ], offsets: Array(repeating: 0, count: 8), range: 14..<22)
+            encoder.setBuffers([pairFaceVertices, pairEdges], offsets: [0, 0], range: 24..<26)
+            encoder.dispatchThreadgroups(
+                indirectBuffer: dispatchArgs, indirectBufferOffset: 24,
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        }
         if !meshSDFBuffers.isEmpty {
             // One threadgroup per pair (indirect arguments at 24: the pair count), of up to eight SIMD
             // groups that split the pair's candidates.
