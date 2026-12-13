@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ctypes
+from unittest.mock import Mock
+
 import numpy as np
 import pytest
 
@@ -20,9 +22,18 @@ def _two_art_model():
     return model
 
 
+def test_reject_abi_8_before_binding_descriptors(monkeypatch):
+    old = Mock(spec=["steel_abi_version"])
+    old.steel_abi_version.return_value = 8
+    monkeypatch.setattr(ctypes, "CDLL", lambda path: old)
+    with pytest.raises(ImportError, match="C ABI version 8"):
+        native._load()
+
+
 def test_sim_desc_default_pinch_blocks():
     desc = native.SimDesc()
     native.lib.steel_sim_desc_init(ctypes.byref(desc))
+    assert desc.struct_size == ctypes.sizeof(desc)
     assert desc.pinch_blocks == -1
 
 

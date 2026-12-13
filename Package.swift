@@ -54,7 +54,7 @@ let package = Package(
             resources: [.copy("Fixtures")]),
         .testTarget(
             name: "SteelCTests",
-            dependencies: ["CSteel", "SteelC", "Scene", "Solver"]),
+            dependencies: ["CSteel", "SteelC"]),
     ],
     swiftLanguageVersions: [.v5]
 )

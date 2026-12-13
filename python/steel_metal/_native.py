@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .errors import raise_for_status
 
-ABI_VERSION = 8
+ABI_VERSION = 9
 
 
 class BackwardRecordFlag(IntFlag):
@@ -302,12 +302,18 @@ def _load() -> ctypes.CDLL:
             "`swift build -c release --product SteelC`, or set STEEL_METAL_LIB.")
     path = found[0]
     lib = ctypes.CDLL(str(path))
+    # Check the descriptor layout before binding any version-specific entry points.
+    lib.steel_abi_version.argtypes = []
+    lib.steel_abi_version.restype = ctypes.c_uint32
+    abi = lib.steel_abi_version()
+    if abi != ABI_VERSION:
+        raise ImportError(f"{path} has C ABI version {abi}; this package expects {ABI_VERSION}")
+
     P = ctypes.POINTER
     vp = ctypes.c_void_p
     st = ctypes.c_int32
     sigs = {
         "steel_version_string": ([], ctypes.c_char_p),
-        "steel_abi_version": ([], ctypes.c_uint32),
         "steel_last_error_message": ([], ctypes.c_char_p),
         "steel_link_desc_init": ([P(LinkDesc)], None),
         "steel_sim_desc_init": ([P(SimDesc)], None),
@@ -373,9 +379,6 @@ def _load() -> ctypes.CDLL:
         fn = getattr(lib, name)
         fn.argtypes = argtypes
         fn.restype = restype
-    abi = lib.steel_abi_version()
-    if abi != ABI_VERSION:
-        raise ImportError(f"{path} has C ABI version {abi}; this package expects {ABI_VERSION}")
     for fn in (lib.steel_backward_destroy, lib.steel_backward_cursor_destroy, lib.steel_backward_release_buffer):
         fn.argtypes = [vp]
         fn.restype = None

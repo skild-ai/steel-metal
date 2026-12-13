@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import CSteel
-import Scene
-import Solver
 @testable import SteelC
 import XCTest
 

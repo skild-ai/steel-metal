@@ -79,6 +79,11 @@
  * 0, which factors the mass matrix unloaded, as Newton does). The define stayed
  * at 2 through versions 3 to 6, so 7 is the first value a loader can tell
  * apart from version 2.
+ *
+ * Version 8 (from 7): the backward API uses implicit endpoint pullbacks.
+ *
+ * Version 9 (from 8): steel_sim_desc gained pinch_blocks. Recompile C clients
+ * and check steel_abi_version() before initializing any descriptors.
  */
 #ifndef STEEL_H
 #define STEEL_H
@@ -91,7 +96,7 @@ extern "C" {
 #endif
 
 /* See the version history above. */
-#define STEEL_ABI_VERSION 8u
+#define STEEL_ABI_VERSION 9u
 
 typedef int32_t steel_status;
 enum {
