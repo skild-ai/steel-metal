@@ -265,6 +265,19 @@ final class SteelConstraintSolutionTape {
             guard let scratch = workspace ?? solver.device.makeBuffer(length: words * 4, options: .storageModePrivate),
                 scratch.length >= words * 4
             else { throw SteelMetalRunError.scratchAllocationFailed(name: "constraint adjoint", bytes: words * 4) }
+            let groups = pinchCount
+            let blockRHS: MTLBuffer?
+            if pinch != nil, groups > 0 {
+                guard let buffer = solver.device.makeBuffer(length: rhs.length, options: .storageModePrivate)
+                else { throw SteelMetalRunError.scratchAllocationFailed(name: "pinch RHS", bytes: rhs.length) }
+                encoder.setBuffer(buffer, offset: 0, index: 0)
+                var count = UInt32(buffer.length / 4)
+                encoder.setBytes(&count, length: 4, index: 1)
+                solver.dispatch(encoder, solver.fillZero, threads: Int(count))
+                blockRHS = buffer
+            } else {
+                blockRHS = nil
+            }
             var pp = params
             encoder.setBytes(&pp, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
             let model = solver.bModel
@@ -281,19 +294,13 @@ final class SteelConstraintSolutionTape {
             let localBytes = 4 * directCapacity * (directCapacity + 6)
             encoder.setThreadgroupMemoryLength((localBytes + 15) & ~15, index: 0)
             let lanes = options.z == 0 ? 32 : Self.overflowFactorLanes
-            let groups = pinchCount
-            var blockRHS: MTLBuffer?
-            if let pinch, groups > 0 {
-                guard let buffer = solver.device.makeBuffer(length: rhs.length, options: .storageModeShared)
-                else { throw SteelMetalRunError.scratchAllocationFailed(name: "pinch RHS", bytes: rhs.length) }
-                memset(buffer.contents(), 0, buffer.length)
-                blockRHS = buffer
+            if let pinch, let blockRHS, groups > 0 {
                 // Pinch groups contain contact rows only. Binding 11 is otherwise the closure factor table.
                 encoder.setBuffer(pinch.plan, offset: 0, index: 11)
                 encoder.setBuffer(result, offset: 0, index: 13)
                 encoder.setBuffer(pinch.impulses, offset: 0, index: 14)
                 encoder.setBuffer(pinch.speed, offset: 0, index: 16)
-                encoder.setBuffer(buffer, offset: 0, index: 22)
+                encoder.setBuffer(blockRHS, offset: 0, index: 22)
                 // Each group updates velocity and its own impulses. Pass their cotangents
                 // to the preceding group, and finally to the ordinary PGS endpoint.
                 for group in (1...groups).reversed() {

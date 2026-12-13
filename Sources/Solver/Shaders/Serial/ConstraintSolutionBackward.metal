@@ -1648,12 +1648,12 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
     if (!converged && !steel_solve_constraint_adjoint(A, activeCount, activeSeed, z, basis, physical, usedRoundoff)) {
         // Automatic damped QR fallback for ill-conditioned multi-contact systems (instead of
         // aborting the whole batch with status -2).
-        if (!group && activeCount <= directCapacity && contactImplicitReg == 0.f) {
+        if (activeCount <= directCapacity && contactImplicitReg == 0.f) {
             const float fallbackReg = 1e-2f;
             for (int i = int(lane); i < m; i += constraintAdjointLanes) {
                 const int g = base + i, t = type[g];
                 const bool isCF = (t == ROW_CONTACT || t == ROW_FRICTION || t == ROW_ROLLING || t == ROW_SPIN);
-                if (isCF && A.active(i) && projection[i].usesRHS) {
+                if (isCF && A.active(i) && projection[i].usesRHS && (!group || pinchRows[i].x == group)) {
                     regularizer[i] += fallbackReg * max(0.f, diag[g]);
                 }
             }
