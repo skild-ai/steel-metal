@@ -135,6 +135,26 @@ final class SteelColoredRegressionTests: XCTestCase {
         XCTAssertEqual(traces[0], traces[1])
     }
 
+    func testLooseConvergenceThresholdStopsAfterFirstSweep() throws {
+        let model = restingBox(friction: 0.7, ground: 0.7, gravity: F3(1.5, 0, -9.81))
+        func pose(iterations: Int, epsilon: Float) throws -> [Float] {
+            var options = SteelOptions()
+            options.iterations = iterations
+            options.velocityIterations = 0
+            options.convergenceEpsilon = epsilon
+            let input = try ColoredSceneInput(name: "sweep count", model: model, state: SteelState(model: model),
+                                              options: options, frameDuration: Double(dt), substeps: 1)
+            let (simulation, _) = try solver(input)
+            try advance(simulation, 1)
+            return Array(simulation.bodyPoses(world: 0))
+        }
+        let single = try pose(iterations: 1, epsilon: 0)
+        let full = try pose(iterations: 16, epsilon: 0)
+        let early = try pose(iterations: 16, epsilon: 1)
+        XCTAssertNotEqual(single, full)
+        XCTAssertEqual(early, single)
+    }
+
     func testConvergenceEpsilonEarlyExitMatchesFullSweeps() throws {
         let model = restingBox(friction: 0.7, ground: 0.7, gravity: F3(1.5, 0, -9.81))
         var fullOptions = SteelOptions()
@@ -151,8 +171,10 @@ final class SteelColoredRegressionTests: XCTestCase {
                                               options: fullOptions, frameDuration: Double(dt), substeps: 1)
         let earlyInput = try ColoredSceneInput(name: "early exit", model: model, state: SteelState(model: model),
                                                options: earlyOptions, frameDuration: Double(dt), substeps: 1)
-        let (fullSolver, _) = try solver(fullInput)
-        let (earlySolver, _) = try solver(earlyInput)
+        let (fullSolver, fullScene) = try solver(fullInput)
+        let (earlySolver, earlyScene) = try solver(earlyInput)
+        XCTAssertEqual(fullScene.constants["TRACK_CONVERGENCE"], 0)
+        XCTAssertEqual(earlyScene.constants["TRACK_CONVERGENCE"], 1)
         fullSolver.detectsContactsEverySubstep = true
         earlySolver.detectsContactsEverySubstep = true
         try advance(fullSolver, 120)

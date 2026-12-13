@@ -662,6 +662,8 @@ struct Solve {
     threadgroup float* pinch_sram = nullptr;
     bool unit_cache_active = false;
     uint region_cache_offset = 0;
+    // Specialize the disabled path so tracking cannot change fast-math
+    // contraction or introduce a reduction in a fixed-iteration sweep.
     float sweep_max_dv = 0.0f;
 
     inline void record_dv_scalar(float dv) {
@@ -672,7 +674,7 @@ struct Solve {
         sweep_max_dv = max(sweep_max_dv, max(a.x, max(a.y, a.z)));
     }
     bool sweep_converged(uint worker) {
-        if (params.convergence_epsilon <= 0.0f) {
+        if (!TRACK_CONVERGENCE || params.convergence_epsilon <= 0.0f) {
             return false;
         }
         const float simd_m = simd_max(sweep_max_dv);
@@ -1658,12 +1660,14 @@ struct Solve {
 #endif
             const float d1 = lt.x - lambda.y, d2 = lt.y - lambda.z;
             for (uint k = lane; k < info.w; k += 32u) {
-                float d_extra = art[yo + NDA + k] * d1 + art[yo + 2u * NDA + k] * d2;
 #if DENSE_CONE
-                d_extra += art[yo + k] * (solved_normal - normal);
+                const float normalCorrection = art[yo + k] * (solved_normal - normal);
+                joint_rate[info.z + k] += normalCorrection;
+                record_dv_scalar(normalCorrection);
 #endif
-                joint_rate[info.z + k] += d_extra;
-                record_dv_scalar(d_extra);
+                const float tangentCorrection = art[yo + NDA + k] * d1 + art[yo + 2u * NDA + k] * d2;
+                joint_rate[info.z + k] += tangentCorrection;
+                record_dv_scalar(tangentCorrection);
             }
             if (lane == 0u) {
                 art[o + 9u] = solved_normal;

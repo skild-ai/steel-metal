@@ -177,7 +177,7 @@ public enum ColoredScenePacker {
             "F_GRID_Z", "PAIR_CELL_MASKS", "PACK_MANIFOLDS", "REDUCE_RUNS", "ADHESION", "ADHO", "DADH",
             "MASS_INTERVAL", "A_MASS_DT", "A_MASS_AXES", "A_MASS_ARM", "A_MASS_DIAG",
             "REFRESH_SPHERE_PLANE", "HAS_PREDICT_CONTACTS", "F_PREDICT_CAP", "HAS_LOCAL_GRAVITY", "SF_LOCAL_GRAVITY", "HAS_FREE_ARMATURE", "SF_FREE_ARMATURE", "HAS_CURVED", "CURVED_QUERY_STATUS", "GLOBAL_CONTACT_WORLDS", "SU_CONTACT_WORLD", "FAMILY_STATUS", "FAMILY_WORLDS", "FAMILY_FLAGS", "SU_FAMILY_OWNER", "FAMILY_RESPONDS_GLOBAL", "FAMILY_PROP", "FAMILY_A", "FAMILY_F", "FAMILY_P", "OBSERVE", "OBS_CONTACT", "DOBS", 
-            "DENSE_CONE", "DCONE", "CLIP_AUGMENTED_DRIVE", "STABLE_ABA", "PINCH_BLOCKS",
+            "DENSE_CONE", "DCONE", "CLIP_AUGMENTED_DRIVE", "STABLE_ABA", "PINCH_BLOCKS", "TRACK_CONVERGENCE",
             // Closures between bodies; a scene without any adds nothing to the tables.
             "NPIN", "NPINCOL", "PINR", "F_PIN_GAMMA", "SF_PIN", "SU_PINCOL", "PIN_HINGES", "SF_PIN_AXIS",
         ],
@@ -1138,6 +1138,7 @@ public enum ColoredScenePacker {
             "DRIVE_ROWS": options.driveRows ? 1 : 0,
             "FUSE_VLIM": options.fusedVelocityLimits ? 1 : 0,
             "VLIM_ON": velocityLimitsEnabled ? 1 : 0,
+            "TRACK_CONVERGENCE": options.convergenceEpsilon > 0 ? 1 : 0,
             "FSTART": frictionIterations < 0 ? 0 : Double(iterations) - min(frictionIterations, Double(iterations)),
             "VELITERS": options.velocityIterations, "AH": Double(capacity.anchorHash), "AVN": Double(anchorWords), "AVCOUNT": Double(anchorRecords),
             "ANG": angular ? 1 : 0, "ANG_ART": angularArticulated ? 1 : 0, "F_FR_MUT": freeTorsional,
