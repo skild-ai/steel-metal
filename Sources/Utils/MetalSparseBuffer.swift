@@ -436,12 +436,16 @@ public final class MetalSparseBuffer {
 
     private let context: MetalSparseContext
     private var batches: [MetalSparsePageBatch] = []
+    private var tailBatches: [MetalSparsePageBatch] = []
+    private var tailMappedStartPage: Int? = nil
     private var mappedBytesRequested: Int = 0
     private var mappedPages: Int = 0
 
     public var mappedLength: Int { mappedBytesRequested }
-    public var mappedPageCount: Int { mappedPages }
-    public var residentBytes: Int { mappedPages * context.heaps.pageSizeBytes }
+    public var mappedPageCount: Int {
+        mappedPages + tailBatches.reduce(0) { $0 + $1.pageRange.count }
+    }
+    public var residentBytes: Int { mappedPageCount * context.heaps.pageSizeBytes }
 
     fileprivate init(context: MetalSparseContext, capacity: Int, label: String) throws {
         let pageBytes = context.heaps.pageSizeBytes
@@ -475,8 +479,10 @@ public final class MetalSparseBuffer {
         if byteCount <= mappedBytesRequested { return }
 
         let pageBytes = context.heaps.pageSizeBytes
+        let totalPages = virtualLength / pageBytes
         let oldPages = mappedPages
-        let newPages = (byteCount + pageBytes - 1) / pageBytes
+        let requestedPages = (byteCount + pageBytes - 1) / pageBytes
+        let newPages = min(requestedPages, tailMappedStartPage ?? totalPages)
         if newPages > oldPages {
             let newBatches = try context.heaps.allocate(pages: newPages - oldPages)
             var currentPage = oldPages
@@ -500,6 +506,40 @@ public final class MetalSparseBuffer {
             BufferLedger.adjustResident(label, delta: (newPages - oldPages) * pageBytes)
         }
         mappedBytesRequested = byteCount
+    }
+
+    /// Map a fixed tail region `[byteOffset, virtualLength)` independently of the growing prefix.
+    /// Used when a buffer has a sparse inline prefix followed by a fixed-offset overflow arena.
+    public func mapTail(from byteOffset: Int) throws {
+        guard byteOffset >= 0, byteOffset <= virtualLength else {
+            throw MetalSparseError.capacityExceeded(requested: byteOffset, capacity: virtualLength)
+        }
+        let pageBytes = context.heaps.pageSizeBytes
+        let totalPages = virtualLength / pageBytes
+        let startPage = max(mappedPages, byteOffset / pageBytes)
+        let currentEnd = tailMappedStartPage ?? totalPages
+        guard startPage < currentEnd else { return }
+        let count = currentEnd - startPage
+        let newBatches = try context.heaps.allocate(pages: count)
+        var currentPage = startPage
+        for batch in newBatches {
+            let len = batch.pageRange.count
+            let op = MTL4UpdateSparseBufferMappingOperation(
+                mode: .map,
+                bufferRange: NSRange(location: currentPage, length: len),
+                heapOffset: batch.pageRange.lowerBound
+            )
+            context.sparseQueue.updateMappings(
+                buffer: mtlBuffer,
+                heap: batch.heap,
+                operations: [op]
+            )
+            currentPage += len
+        }
+        context.markDidOps()
+        tailBatches.append(contentsOf: newBatches)
+        tailMappedStartPage = startPage
+        BufferLedger.adjustResident(label, delta: count * pageBytes)
     }
 
     /// Unmap tail pages above `byteCount` and return them to the heap pool once the GPU completes
@@ -563,6 +603,12 @@ public final class MetalSparseBuffer {
                 encoder.useHeap(batch.heap)
             }
         }
+        for batch in tailBatches {
+            let id = ObjectIdentifier(batch.heap)
+            if seen.insert(id).inserted {
+                encoder.useHeap(batch.heap)
+            }
+        }
     }
 
     deinit {
@@ -574,6 +620,17 @@ public final class MetalSparseBuffer {
             context.unmapPages(
                 buffer: mtlBuffer,
                 pageRange: pagesToUnmap,
+                keepAlive: DeferredRelease(buffer: mtlBuffer, batches: released)
+            )
+        }
+        if let start = tailMappedStartPage, !tailBatches.isEmpty {
+            let totalPages = virtualLength / context.heaps.pageSizeBytes
+            let released = tailBatches
+            tailBatches = []
+            BufferLedger.adjustResident(label, delta: -(totalPages - start) * context.heaps.pageSizeBytes)
+            context.unmapPages(
+                buffer: mtlBuffer,
+                pageRange: start..<totalPages,
                 keepAlive: DeferredRelease(buffer: mtlBuffer, batches: released)
             )
         }

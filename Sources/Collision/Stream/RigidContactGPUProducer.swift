@@ -80,8 +80,12 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     public let contactPairCapacity: Int
     /// Active mapped contact-pair prefix (`<= contactPairCapacity`) when backed by Metal 4 sparse buffers.
     public private(set) var mappedContactPairCapacity: Int
+    /// Active mapped extra-contact-row prefix (`<= overflowRowCapacity`) when backed by Metal 4 sparse buffers.
+    public private(set) var mappedOverflowRowCapacity: Int
     private var sparseContextStorage: AnyObject?
     private var sparseContactEntries: [(buffer: AnyObject, bytesPerPair: Int)] = []
+    private var sparseOverflowEntry: AnyObject?
+    private var sparseRowStreamEntries: [(buffer: AnyObject, bytesPerRow: Int)] = []
     /// Whether any pair with a cooked hull can collide; otherwise the convex
     /// narrow-phase kernel is never dispatched.
     public private(set) var hasPotentialHullPair: Bool
@@ -342,8 +346,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         // A manifold for each pair with contacts, and each candidate's place among them.
         var localSparseContext: AnyObject? = nil
         var localSparseEntries: [(buffer: AnyObject, bytesPerPair: Int)] = []
+        var localSparseOverflow: AnyObject? = nil
+        var localSparseRowStreamEntries: [(buffer: AnyObject, bytesPerRow: Int)] = []
         if #available(macOS 26.0, iOS 26.0, *),
-           overflowRowCapacity == 0,
            ProcessInfo.processInfo.environment["STEEL_SPARSE_CONTACTS"] != "0",
            MetalSparseContext.isSupported(on: device),
            let ctx = try? MetalSparseContext(device: device, pageSize: .size64, pagesPerHeap: 16)
@@ -352,6 +357,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             localSparseContext = ctx
         }
         let contactCap = contactPairCapacity
+        let overflowCap = overflowRowCapacity
         func sparseOrDenseContactBuffer(bytesPerPair: Int, _ label: String) throws -> MTLBuffer {
             let totalBytes = max(contactCap * bytesPerPair, 16)
             if #available(macOS 26.0, iOS 26.0, *),
@@ -363,10 +369,30 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             }
             return try buffer(totalBytes, label)
         }
+        func sparseOrDenseRowStreamBuffer(bytesPerRow: Int, _ label: String) throws -> MTLBuffer {
+            let totalBytes = max((contactCap * collisionConvexMaxContacts + overflowCap) * bytesPerRow, 16)
+            if #available(macOS 26.0, iOS 26.0, *),
+               let ctx = localSparseContext as? MetalSparseContext
+            {
+                let sparse = try ctx.makeBuffer(capacity: totalBytes, label: "producer \(label)")
+                localSparseRowStreamEntries.append((sparse, bytesPerRow))
+                return sparse.mtlBuffer
+            }
+            return try buffer(totalBytes, label)
+        }
         mappedContactPairCapacity = contactPairCapacity
+        mappedOverflowRowCapacity = overflowRowCapacity
         manifolds = try sparseOrDenseContactBuffer(
             bytesPerPair: collisionManifoldStride(contactSlots: collisionConvexMaxContacts), "manifolds")
-        manifoldOverflow = try buffer(overflowRowCapacity * 32, "extra manifold rows")
+        if overflowRowCapacity > 0, #available(macOS 26.0, iOS 26.0, *),
+           let ctx = localSparseContext as? MetalSparseContext
+        {
+            let sparse = try ctx.makeBuffer(capacity: overflowRowCapacity * 32, label: "producer extra manifold rows")
+            localSparseOverflow = sparse
+            manifoldOverflow = sparse.mtlBuffer
+        } else {
+            manifoldOverflow = try buffer(overflowRowCapacity * 32, "extra manifold rows")
+        }
         pairExtraStarts = try buffer(overflowRowCapacity > 0 ? contactPairCapacity * 4 : 0, "extra contact row starts")
         orderedExtraRows = overflowRowCapacity > 0
             ? (try buffer(pairCapacity * 4, "ordered extra row counts"),
@@ -375,22 +401,15 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             : nil
         manifoldOfPair = try buffer(pairCapacity * 4, "manifoldOfPair")
 
-        if overflowRowCapacity > 0 {
-            let slots = contactPairCapacity * collisionConvexMaxContacts + overflowRowCapacity
-            records = try buffer(slots * MemoryLayout<RigidContactRecord>.stride, "rigidContactRecords")
-            materials = try buffer(slots * MemoryLayout<RigidContactMaterial>.stride, "rigidContactMaterials")
-            pairFeatures = try buffer(slots * 4, "rigidContactPairFeatures")
-        } else {
-            records = try sparseOrDenseContactBuffer(
-                bytesPerPair: collisionConvexMaxContacts * MemoryLayout<RigidContactRecord>.stride,
-                "rigidContactRecords")
-            materials = try sparseOrDenseContactBuffer(
-                bytesPerPair: collisionConvexMaxContacts * MemoryLayout<RigidContactMaterial>.stride,
-                "rigidContactMaterials")
-            pairFeatures = try sparseOrDenseContactBuffer(
-                bytesPerPair: collisionConvexMaxContacts * 4,
-                "rigidContactPairFeatures")
-        }
+        records = try sparseOrDenseRowStreamBuffer(
+            bytesPerRow: MemoryLayout<RigidContactRecord>.stride,
+            "rigidContactRecords")
+        materials = try sparseOrDenseRowStreamBuffer(
+            bytesPerRow: MemoryLayout<RigidContactMaterial>.stride,
+            "rigidContactMaterials")
+        pairFeatures = try sparseOrDenseRowStreamBuffer(
+            bytesPerRow: 4,
+            "rigidContactPairFeatures")
         pairContactCounts = try buffer(contactPairCapacity * 4, "rigidContactPairCounts")
         pairShapes = try buffer(contactPairCapacity * 8, "rigidContactPairShapes")
         pairWorlds = try buffer(contactPairCapacity * 4, "rigidContactPairWorlds")
@@ -416,24 +435,50 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         params.gravityZ = scene.settings.gravity
         sparseContextStorage = localSparseContext
         sparseContactEntries = localSparseEntries
-        if !sparseContactEntries.isEmpty {
+        sparseOverflowEntry = localSparseOverflow
+        sparseRowStreamEntries = localSparseRowStreamEntries
+        if !sparseContactEntries.isEmpty || !sparseRowStreamEntries.isEmpty {
             let initialPairs = min(contactPairCapacity, 1024)
-            try ensureMappedContactPairCapacity(initialPairs)
+            let initialOverflow = overflowRowCapacity > 0 ? min(overflowRowCapacity, 4096) : 0
+            try ensureMappedContactCapacity(pairs: initialPairs, overflowRows: initialOverflow)
         }
         uploadBroadphase()
     }
 
-    private func ensureMappedContactPairCapacity(_ pairs: Int) throws {
-        let clamped = max(1, min(pairs, contactPairCapacity))
-        guard #available(macOS 26.0, iOS 26.0, *), !sparseContactEntries.isEmpty else {
-            mappedContactPairCapacity = clamped
+    private func ensureMappedContactCapacity(pairs: Int, overflowRows: Int) throws {
+        let clampedPairs = max(1, min(pairs, contactPairCapacity))
+        let clampedOverflow = overflowRowCapacity > 0 ? max(8, min(overflowRows, overflowRowCapacity)) : 0
+        guard #available(macOS 26.0, iOS 26.0, *),
+              !sparseContactEntries.isEmpty || !sparseRowStreamEntries.isEmpty
+        else {
+            mappedContactPairCapacity = clampedPairs
+            mappedOverflowRowCapacity = clampedOverflow
             return
         }
         var toZero: [(MTLBuffer, Range<Int>)] = []
         for entry in sparseContactEntries {
             if let sparse = entry.buffer as? MetalSparseBuffer {
                 let oldResident = sparse.residentBytes
-                try sparse.map(until: clamped * entry.bytesPerPair)
+                try sparse.map(until: clampedPairs * entry.bytesPerPair)
+                let newResident = sparse.residentBytes
+                if newResident > oldResident {
+                    toZero.append((sparse.mtlBuffer, oldResident..<newResident))
+                }
+            }
+        }
+        if let sparse = sparseOverflowEntry as? MetalSparseBuffer, clampedOverflow > 0 {
+            let oldResident = sparse.residentBytes
+            try sparse.map(until: clampedOverflow * 32)
+            let newResident = sparse.residentBytes
+            if newResident > oldResident {
+                toZero.append((sparse.mtlBuffer, oldResident..<newResident))
+            }
+        }
+        let mappedRows = clampedPairs * collisionConvexMaxContacts + clampedOverflow
+        for entry in sparseRowStreamEntries {
+            if let sparse = entry.buffer as? MetalSparseBuffer {
+                let oldResident = sparse.residentBytes
+                try sparse.map(until: mappedRows * entry.bytesPerRow)
                 let newResident = sparse.residentBytes
                 if newResident > oldResident {
                     toZero.append((sparse.mtlBuffer, oldResident..<newResident))
@@ -449,7 +494,8 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             cmd.commit()
             cmd.waitUntilCompleted()
         }
-        mappedContactPairCapacity = clamped
+        mappedContactPairCapacity = clampedPairs
+        mappedOverflowRowCapacity = clampedOverflow
     }
 
     public func syncRigidSparseMappings(to command: MTLCommandBuffer) {
@@ -460,8 +506,18 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     }
 
     public func useRigidSparseResources(on encoder: MTLComputeCommandEncoder) {
-        guard #available(macOS 26.0, iOS 26.0, *), !sparseContactEntries.isEmpty else { return }
+        guard #available(macOS 26.0, iOS 26.0, *),
+              !sparseContactEntries.isEmpty || !sparseRowStreamEntries.isEmpty
+        else { return }
         for entry in sparseContactEntries {
+            if let sparse = entry.buffer as? MetalSparseBuffer {
+                sparse.useResources(on: encoder, usage: [.read, .write])
+            }
+        }
+        if let sparse = sparseOverflowEntry as? MetalSparseBuffer {
+            sparse.useResources(on: encoder, usage: [.read, .write])
+        }
+        for entry in sparseRowStreamEntries {
             if let sparse = entry.buffer as? MetalSparseBuffer {
                 sparse.useResources(on: encoder, usage: [.read, .write])
             }
@@ -469,22 +525,41 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     }
 
     public var hasRigidSparseHeadroom: Bool {
-        !sparseContactEntries.isEmpty && mappedContactPairCapacity < contactPairCapacity
+        (!sparseContactEntries.isEmpty && mappedContactPairCapacity < contactPairCapacity)
+            || (sparseOverflowEntry != nil && mappedOverflowRowCapacity < overflowRowCapacity)
     }
 
     public func rigidSparseGrowDemand() -> Int {
-        guard mappedContactPairCapacity < contactPairCapacity else { return 0 }
         let exported = header.contents().assumingMemoryBound(to: UInt32.self)
-        let demanded = Int(exported[1])
-        return demanded > mappedContactPairCapacity ? demanded : 0
+        let pairDemanded = Int(exported[1])
+        let pairGrow = (mappedContactPairCapacity < contactPairCapacity && pairDemanded > mappedContactPairCapacity)
+            ? pairDemanded : 0
+        let overflowDemanded = Int(counters.contents().assumingMemoryBound(to: UInt32.self)[CollisionCounters.overflowRows])
+        let overflowGrow = (mappedOverflowRowCapacity < overflowRowCapacity && overflowDemanded > mappedOverflowRowCapacity)
+            ? overflowDemanded : 0
+        return max(pairGrow, overflowGrow > 0 ? 1 : 0)
     }
 
     public func growRigidSparseCapacity(toAtLeast target: Int) throws {
-        guard target > mappedContactPairCapacity, mappedContactPairCapacity < contactPairCapacity else { return }
-        var next = max(mappedContactPairCapacity, 1024)
-        while next < target && next < contactPairCapacity { next *= 2 }
-        next = min(next, contactPairCapacity)
-        try ensureMappedContactPairCapacity(next)
+        var nextPairs = mappedContactPairCapacity
+        if target > mappedContactPairCapacity && mappedContactPairCapacity < contactPairCapacity {
+            nextPairs = max(mappedContactPairCapacity, 1024)
+            while nextPairs < target && nextPairs < contactPairCapacity { nextPairs *= 2 }
+            nextPairs = min(nextPairs, contactPairCapacity)
+        }
+        var nextOverflow = mappedOverflowRowCapacity
+        if overflowRowCapacity > 0 && mappedOverflowRowCapacity < overflowRowCapacity {
+            let overflowDemanded = target == .max
+                ? overflowRowCapacity
+                : Int(counters.contents().assumingMemoryBound(to: UInt32.self)[CollisionCounters.overflowRows])
+            if overflowDemanded > mappedOverflowRowCapacity {
+                nextOverflow = max(mappedOverflowRowCapacity, 4096)
+                while nextOverflow < overflowDemanded && nextOverflow < overflowRowCapacity { nextOverflow *= 2 }
+                nextOverflow = min(nextOverflow, overflowRowCapacity)
+            }
+        }
+        guard nextPairs != mappedContactPairCapacity || nextOverflow != mappedOverflowRowCapacity else { return }
+        try ensureMappedContactCapacity(pairs: nextPairs, overflowRows: nextOverflow)
     }
 
     private static func potentialHullPair(in scene: PhysicsScene, convex: ConvexGPUUpload, enabled: [Int],
@@ -560,7 +635,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
 
     private var contactOverflow: RigidContactMetalOverflow? {
         guard overflowRowCapacity > 0 else { return nil }
-        return .init(pairOffsets: pairExtraStarts, rowCapacity: overflowRowCapacity,
+        return .init(pairOffsets: pairExtraStarts, rowCapacity: mappedOverflowRowCapacity,
                      maxContactsPerPair: contactSlotsPerPair)
     }
 
@@ -937,20 +1012,32 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         let totalSlots = stream.pairCount * collisionConvexMaxContacts
         let counts = pairContactCounts.contents().assumingMemoryBound(to: UInt32.self)
         let offsets = pairExtraStarts.contents().assumingMemoryBound(to: UInt32.self)
-        let inlineRows = contactPairCapacity * collisionConvexMaxContacts
+        let inlineRows = mappedContactPairCapacity * collisionConvexMaxContacts
         var exported: [(RigidContactRecord, RigidContactMaterial)] = []
         if records.storageMode == .private {
             if totalSlots > 0 {
-                let recBytes = totalSlots * MemoryLayout<RigidContactRecord>.stride
-                let matBytes = totalSlots * MemoryLayout<RigidContactMaterial>.stride
-                guard let recStaging = device.makeBuffer(length: recBytes, options: .storageModeShared),
-                      let matStaging = device.makeBuffer(length: matBytes, options: .storageModeShared),
+                let recStride = MemoryLayout<RigidContactRecord>.stride
+                let matStride = MemoryLayout<RigidContactMaterial>.stride
+                let recInlineBytes = totalSlots * recStride
+                let matInlineBytes = totalSlots * matStride
+                let recTailBytes = mappedOverflowRowCapacity * recStride
+                let matTailBytes = mappedOverflowRowCapacity * matStride
+                guard let recStaging = device.makeBuffer(length: recInlineBytes + recTailBytes, options: .storageModeShared),
+                      let matStaging = device.makeBuffer(length: matInlineBytes + matTailBytes, options: .storageModeShared),
                       let cmd = queue.makeCommandBuffer(),
                       let blit = cmd.makeBlitCommandEncoder()
                 else { throw ProducerError.commandBufferUnavailable }
                 syncRigidSparseMappings(to: cmd)
-                blit.copy(from: records, sourceOffset: 0, to: recStaging, destinationOffset: 0, size: recBytes)
-                blit.copy(from: materials, sourceOffset: 0, to: matStaging, destinationOffset: 0, size: matBytes)
+                blit.copy(from: records, sourceOffset: 0, to: recStaging, destinationOffset: 0, size: recInlineBytes)
+                blit.copy(from: materials, sourceOffset: 0, to: matStaging, destinationOffset: 0, size: matInlineBytes)
+                if overflowRowCapacity > 0 {
+                    blit.copy(
+                        from: records, sourceOffset: inlineRows * recStride,
+                        to: recStaging, destinationOffset: recInlineBytes, size: recTailBytes)
+                    blit.copy(
+                        from: materials, sourceOffset: inlineRows * matStride,
+                        to: matStaging, destinationOffset: matInlineBytes, size: matTailBytes)
+                }
                 blit.endEncoding()
                 cmd.commit()
                 cmd.waitUntilCompleted()
@@ -958,7 +1045,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
                 let materialPointer = matStaging.contents().assumingMemoryBound(to: RigidContactMaterial.self)
                 for pair in 0..<stream.pairCount {
                     for contact in 0..<Int(counts[pair]) {
-                        let slot = pair * collisionConvexMaxContacts + contact
+                        let slot = contact < collisionConvexMaxContacts
+                            ? pair * collisionConvexMaxContacts + contact
+                            : totalSlots + Int(offsets[pair]) + contact - collisionConvexMaxContacts
                         exported.append((recordPointer[slot], materialPointer[slot]))
                     }
                 }
@@ -1137,6 +1226,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         P.numGlobals = UInt32(numGlobals)
         P.worldPairCapacity = UInt32(worldPairCapacity ?? 0)
         P.worldFailureMode = isolatesWorldFailures ? 1 : 0
+        P.contactOverflowRows = UInt32(mappedOverflowRowCapacity)
 
         guard let clear = command.makeBlitCommandEncoder() else { throw ProducerError.commandEncoderUnavailable }
         clear.label = "collision clear"
@@ -1353,7 +1443,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             }
             encodeActivePairScan(encoder, input: ordered.count, output: ordered.start, total: ordered.total)
         }
-        var extraCapacity = UInt32(overflowRowCapacity)
+        var extraCapacity = UInt32(mappedOverflowRowCapacity)
         dispatch(encoder, "rigid_contact_export_header", 1) { e in
             e.setBuffers([self.counters, self.header, self.scanTotal], offsets: [0, 0, 0], range: 0..<3)
             e.setBytes(&contactCapacity, length: 4, index: 3)

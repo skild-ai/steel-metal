@@ -1766,9 +1766,7 @@ public final class SteelMetalSolver {
         usesSparseWarmStore = sparseWarmStore && !localSparsePairSlotEntries.isEmpty
         mappedTotalPairs = pairWorkCapacity
         if !sparseRowEntries.isEmpty {
-            let initialRows = capacity.constraintFamilies != nil
-                ? maxRows
-                : min(maxRows, model.worldCount >= 64 ? 16 : 128)
+            let initialRows = min(maxRows, model.worldCount >= 64 ? 16 : 128)
             try ensureMappedRowCapacity(initialRows)
         }
         if !sparsePairSlotEntries.isEmpty {

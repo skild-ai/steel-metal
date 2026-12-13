@@ -1134,31 +1134,34 @@ final class SteelSimulation {
         bindings = [:]
         guard substeps >= 1 else { throw SteelCError.invalid("substeps must be at least 1") }
         let views = try bound.keys.sorted().map { (try view($0), bound[$0]!) }
-        var submitted = false
+        let resident = try self.resident
+        let beforeSteps = resident.stepCount
         defer {
-            if submitted {
-                time += Double(substeps) * Double(dt)
-                substepCount += UInt64(substeps)
+            let delta = resident.stepCount - beforeSteps
+            if delta > 0 {
+                time += Double(delta) * Double(dt)
+                substepCount += UInt64(delta)
+            }
+        }
+        let beforeStep: ((MTLCommandBuffer, SteelResidentState, Int) throws -> Void)? = views.isEmpty ? nil : {
+            command, _, index in
+            if index == 0 {
+                guard let blit = command.makeBlitCommandEncoder() else {
+                    throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot create a blit encoder")
+                }
+                for (target, source) in views {
+                    let bytes = target.shape.reduce(4, *)
+                    guard bytes > 0 else { continue }
+                    blit.copy(
+                        from: source.buffer, sourceOffset: source.offset, to: target.buffer,
+                        destinationOffset: target.offset, size: bytes)
+                }
+                blit.endEncoding()
             }
         }
         try resident.run(
             steps: substeps, dt: dt, afterStepInterval: substeps, waitUntilCompleted: wait,
-            beforeStep: { command, _, index in
-                if index == 0 && !views.isEmpty {
-                    guard let blit = command.makeBlitCommandEncoder() else {
-                        throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot create a blit encoder")
-                    }
-                    for (target, source) in views {
-                        let bytes = target.shape.reduce(4, *)
-                        guard bytes > 0 else { continue }
-                        blit.copy(
-                            from: source.buffer, sourceOffset: source.offset, to: target.buffer,
-                            destinationOffset: target.offset, size: bytes)
-                    }
-                    blit.endEncoding()
-                }
-            },
-            afterStep: { _, _, _ in submitted = true })
+            beforeStep: beforeStep)
     }
 
     /// Convert a uint8 mask (worlds or worlds + 1 entries) to a Bool mask.
