@@ -602,19 +602,32 @@ struct PackedNarrowPhase {
 
     // The largest, over this lane's faces of A, of the least distance of B's vertices to the face.
     // B is given in A's frame by (rotation, translation).
-    FaceQuery face_query(uint ha, uint hb, float4 rotation, float3 translation, uint lane) const {
+    FaceQuery face_query(uint ha, uint hb, float4 rotation, float3 translation, uint lane,
+                         float cutoff = 1e30f) const {
         FaceQuery best{-1e30f, 0u};
         const uint fo = first_face(ha), nf = face_count(ha), nv = vertex_count(hb);
         for (uint f = lane; f < nf; f += (SOLO ? 1u : lanes)) {
             const float4 plane = face_plane(fo + f);
             const float3 nb = rotate_inverse(rotation, plane.xyz);
+            const float offset = dot(plane.xyz, translation) - plane.w;
+            const float limit = best.separation - offset;
             float m = 1e30f;
             for (uint v = 0; v < nv; v++) {
-                m = min(m, dot(nb, hull_vertex(hb, v)));
+                const float d = dot(nb, hull_vertex(hb, v));
+                if (d <= limit) {
+                    m = d;
+                    break;
+                }
+                if (d < m) {
+                    m = d;
+                }
             }
-            const float s = m + dot(plane.xyz, translation) - plane.w;
+            const float s = m + offset;
             if (s > best.separation) {
                 best = FaceQuery{s, f};
+                if (s > cutoff) {
+                    break;
+                }
             }
         }
         return best;
@@ -1682,11 +1695,45 @@ struct PackedNarrowPhase {
             return;
         }
 
-        const FaceQuery fa = reduce(lane, face_query(ha, hb, rBA, tBA, lane));
+        const bool small_hulls = agree(lane, vertex_count(ha) <= 16u && vertex_count(hb) <= 16u);
+        float4 m_large = float4(0, 0, 1, -1);
+        PointPair material_large;
+        if (!small_hulls) {
+            // Fast O(V_A + V_B) MPR rejection before O(F_A * V_B + F_B * V_A) face queries:
+            // separated broadphase pairs exit in a few support queries instead of scanning all faces.
+            m_large = portal_refinement(ha, hb, rBA, tBA, 0.5f * max(threshold, 0.0f) + 1e-5f, lane, material_large);
+            if (agree(lane, m_large.w < 0.0f)) {
+                return;
+            }
+            // For shallow contacts between non-fixed large hulls, MPR cannot exit the far side of
+            // a thin wall, so skip the O(F_A * V_B + F_B * V_A) face queries completely.
+            const bool has_fixed = agree(lane, scene.fixed(sa) || scene.fixed(sb));
+            if (!has_fixed) {
+                const float3 n = -m_large.xyz;
+                const float3 s_hb = support_lanes(hb, rotate_inverse(rBA, -n), lane);
+                const float3 s_ha = support_lanes(ha, n, lane);
+                const float sep = dot(n, tBA) + dot(n, rotate(rBA, s_hb)) - dot(n, s_ha);
+                if (agree(lane, sep > threshold)) {
+                    return;
+                }
+                const float3 ha_h = hull_half(ha), hb_h = hull_half(hb);
+                const float min_half = min(min(ha_h.x, min(ha_h.y, ha_h.z)), min(hb_h.x, min(hb_h.y, hb_h.z)));
+                if (agree(lane, -sep < 0.5f * min_half)) {
+                    if (lane == 0u) {
+                        queue_manifold(sa, sb, geometry(sa), geometry(sb), pa, qa, rBA, tBA,
+                                       material_large.a, material_large.b, n, threshold);
+                        job.portal = true;
+                    }
+                    return;
+                }
+            }
+        }
+
+        const FaceQuery fa = reduce(lane, face_query(ha, hb, rBA, tBA, lane, threshold));
         if (agree(lane, fa.separation > threshold)) {
             return;
         }
-        const FaceQuery fb = reduce(lane, face_query(hb, ha, rAB, tAB, lane));
+        const FaceQuery fb = reduce(lane, face_query(hb, ha, rAB, tAB, lane, threshold));
         if (agree(lane, fb.separation > threshold)) {
             return;
         }
@@ -1714,21 +1761,18 @@ struct PackedNarrowPhase {
         }
         const EdgeQuery no_edge{-1e30f, float3(0), float3(0), float3(0), float3(0), float3(0), 0u};
         EdgeQuery eq = no_edge;
-        const bool small_hulls = agree(lane, vertex_count(ha) <= 16u && vertex_count(hb) <= 16u);
         if (!small_hulls) {
-            // Face-only separating axes misjudge edge contacts on large hulls; use portal
+            // Face-only separating axes misjudge edge contacts on large hulls; reuse portal
             // refinement's normal instead, unless a face axis separates the hulls better (the
             // portal can take the far side of a thin wall in deep overlap).
-            PointPair material;
-            const float4 m = portal_refinement(ha, hb, rBA, tBA, 0.5f * threshold, lane, material);
-            if (lane == 0u && m.w >= 0) {
-                const float3 n = -m.xyz;
+            if (lane == 0u && m_large.w >= 0) {
+                const float3 n = -m_large.xyz;
                 const float sep = dot(n, tBA) + support_min(hb, rotate_inverse(rBA, n)) - support_max(ha, n);
                 if (max(fa.separation, fb.separation) > sep + 1e-4f) {
                     hull_pair(sa, sb, ha, hb, pa, qa, rBA, tBA, threshold, fa, fb, no_edge);
                 } else {
                     queue_manifold(sa, sb, geometry(sa), geometry(sb), pa, qa, rBA, tBA,
-                                   material.a, material.b, n, threshold);
+                                   material_large.a, material_large.b, n, threshold);
                     job.portal = true;
                 }
             }
