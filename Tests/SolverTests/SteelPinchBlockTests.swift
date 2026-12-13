@@ -693,7 +693,7 @@ final class SteelPinchBlockTests: XCTestCase {
                            targetKe: 4000, targetKd: 120),
             ])
 
-        var model = SteelModel(articulations: [gripper, payload], worlds: 1, gravity: F3(0, 0, -9.81))
+        var model = SteelModel(articulations: [gripper, payload], worlds: 2, gravity: F3(0, 0, -9.81))
         model.groundEnabled = true
         model.groundFriction = 0.8
 
@@ -707,9 +707,14 @@ final class SteelPinchBlockTests: XCTestCase {
         XCTAssertNotNil(solver.pinchBlocks)
 
         var state = SteelState(model: model)
-        for j in 1...4 {
-            state.q[j] = -0.07
-            state.targetPos[j] = -0.07
+        // World 0 lifts with open jaws. Only world 1 grasps the payload.
+        let qStride = model.coordCount / model.worldCount
+        let dStride = model.dofCount / model.worldCount
+        for w in 0..<model.worldCount {
+            for j in 1...4 {
+                state.q[w * qStride + j] = -0.07
+                state.targetPos[w * dStride + j] = -0.07
+            }
         }
         solver.upload(state)
 
@@ -719,19 +724,21 @@ final class SteelPinchBlockTests: XCTestCase {
                 let s = Float(step + 1) / 60.0
                 state.targetPos[0] = 0.0
                 let jawTarget: Float = -0.07 + s * (0.07 - 0.038)
-                for j in 1...4 { state.targetPos[j] = jawTarget }
+                for j in 1...4 { state.targetPos[dStride + j] = jawTarget }
             } else {
                 let s = min(1.0, Float(step - 59) / 80.0)
                 state.targetPos[0] = 0.25 * s
-                for j in 1...4 { state.targetPos[j] = -0.038 }
+                for j in 1...4 { state.targetPos[dStride + j] = -0.038 }
             }
+            state.targetPos[dStride] = state.targetPos[0]
             solver.uploadControls(state)
             try solver.run(steps: 1, dt: 1.0 / 240.0)
-            maxBlockRows = max(maxBlockRows, solver.pinchBlocks?.maxDetectedBlockRows(world: 0) ?? 0)
+            maxBlockRows = max(maxBlockRows, solver.pinchBlocks?.maxDetectedBlockRows(world: 1) ?? 0)
         }
 
         solver.download(into: &state)
-        let finalZ = state.q[5 + 2]
+        let finalZ = state.q[qStride + 5 + 2]
+        XCTAssertLessThan(state.q[5 + 2], 0.04, "Open jaws must leave the payload on the ground")
         XCTAssertTrue(state.q.allSatisfy(\.isFinite))
         XCTAssertGreaterThan(maxBlockRows, 32,
                              "4-jaw pinch must cross the 32-row APG boundary (observed maxBlockRows=\(maxBlockRows))")

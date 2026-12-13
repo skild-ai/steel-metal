@@ -98,13 +98,27 @@ final class SteelConstraintSolutionTape {
             func snapshot(_ source: MTLBuffer) throws -> MTLBuffer {
                 try SteelConstraintSolutionTape.snapshot(source, solver: solver, encoder: encoder)
             }
+            func snapshotRows(_ source: MTLBuffer) throws -> MTLBuffer {
+                guard let library = solver.constraintPullbackLibrary else { throw SteelMetalRunError.commandBufferUnavailable }
+                let count = solver.model.worldCount * solver.maxRows * solver.rowStride
+                guard let out = SteelConstraintSolutionTape.privateBuffer(solver, bytes: count * 4) else {
+                    throw SteelConfigurationError.unsupported("constraint row tape exceeds Metal buffer capacity")
+                }
+                let kernel = try SteelShaderResources.backwardPipeline("steel_capture_tape_rows", in: library)
+                var worlds = UInt32(solver.model.worldCount)
+                encoder.setBuffer(source, offset: 0, index: 0)
+                encoder.setBuffer(out, offset: 0, index: 1)
+                encoder.setBytes(&worlds, length: 4, index: 2)
+                solver.dispatch(encoder, kernel, threads: solver.model.worldCount * solver.mappedRowCapacity * solver.rowStride)
+                return out
+            }
             if let physicalResponse {
-                jacobian = try snapshot(solver.bRowJ)
+                jacobian = try snapshotRows(solver.bRowJ)
                 physicalJacobian = jacobian
                 response = physicalResponse
             } else {
-                response = try snapshot(solver.bRowY)
-                jacobian = solver.factorRows ? response : try snapshot(solver.bRowJ)
+                response = try snapshotRows(solver.bRowY)
+                jacobian = solver.factorRows ? response : try snapshotRows(solver.bRowJ)
                 physicalJacobian = recordingEndpoint ? jacobian : nil
             }
             diagonal = try snapshot(solver.bRowDiag)

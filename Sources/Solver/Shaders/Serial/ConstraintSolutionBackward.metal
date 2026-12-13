@@ -1,6 +1,26 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
 
+// The tape stores logical world-major rows, like the physical response and
+// per-seed cotangents. Transpose the mapped prefix once at capture time.
+kernel void steel_capture_tape_rows(const device uint* live [[buffer(0)]],
+                                    device uint* tape [[buffer(1)]],
+                                    constant uint& worlds [[buffer(2)]],
+                                    uint tid [[thread_position_in_grid]]) {
+    uint slot = tid / ROW_STRIDE;
+    uint gi = (slot % worlds) * MAX_ROWS + slot / worlds;
+    tape[gi * ROW_STRIDE + tid % ROW_STRIDE] = live[tid];
+}
+
+struct SteelTapeRows {
+    const device float* data;
+    const device float* row(uint gi) const { return data + gi * ROW_STRIDE; }
+};
+
+inline float2 steel_entry(SteelTapeRows rows, int gi, int k) {
+    return ((const device float2*)rows.row(uint(gi)))[k];
+}
+
 template <typename Velocity> inline void steel_constraint_factor_covector(bool entering,
                                   int base,
                                   int count,
@@ -242,7 +262,7 @@ struct SteelConstraintAdjoint {
             return J[g * ROW_STRIDE + entry] * scratchVelocity[d];
         }
 #endif
-        return steel_row_dot<1>(base + i, meta, J, dofBase, 0, scratchVelocity);
+        return steel_row_dot<1>(base + i, meta, SteelTapeRows{J}, dofBase, 0, scratchVelocity);
     }
 
     bool active(int i) const {
@@ -337,7 +357,7 @@ struct SteelConstraintAdjoint {
                 if (scaleWeights) weight *= scale[local];
 #if STEEL_FACTOR_ROWS
                 for (int k = 0; k < meta[remote * 8 + 7]; ++k) {
-                    float2 entry = steel_entry(matrix, remote, k);
+                    float2 entry = steel_entry(SteelTapeRows{matrix}, remote, k);
                     if (as_type<int>(entry.y) == d)
                         value = fma(entry.x, weight, value);
                 }
@@ -404,7 +424,7 @@ struct SteelConstraintAdjoint {
         gather<Wide>(J, rowBar, scratchVelocity);
         for (int i = lane; i < rows; i += steel_adjoint_lanes<Wide>())
             result[i] = activeOnly && !active(i) ? 0
-                : scale[i] * (result[i] + steel_row_dot<1>(base + i, meta, Y, dofBase, 0, scratchVelocity));
+                : scale[i] * (result[i] + steel_row_dot<1>(base + i, meta, SteelTapeRows{Y}, dofBase, 0, scratchVelocity));
         steel_adjoint_fence<Wide>();
     }
 };
@@ -507,9 +527,9 @@ inline float steel_adjoint_mobility(thread const SteelConstraintAdjoint& a, int 
     float value = 0;
 #if STEEL_FACTOR_ROWS
     for (int k = 0; k < a.meta[8 * j + 7]; ++k) {
-        float2 left = steel_entry(a.J, j, k);
+        float2 left = steel_entry(SteelTapeRows{a.J}, j, k);
         for (int l = 0; l < a.meta[8 * y + 7]; ++l) {
-            float2 right = steel_entry(a.Y, y, l);
+            float2 right = steel_entry(SteelTapeRows{a.Y}, y, l);
             if (as_type<uint>(left.y) == as_type<uint>(right.y))
                 value = fma(left.x, right.x, value);
         }
@@ -689,7 +709,7 @@ inline bool steel_classify_normal_bounds(thread const SteelConstraintAdjoint& a,
                         ? 0
                         : a.p.contactRegularization * max(0.f, diag[g] - a.p.cfm);
         a.regularizer[i] = reg;
-        speed[k] = steel_row_dot<1>(g, a.meta, a.J, a.dofBase, 0, a.scratchVelocity) + bias[g] + reg * loads[i];
+        speed[k] = steel_row_dot<1>(g, a.meta, SteelTapeRows{a.J}, a.dofBase, 0, a.scratchVelocity) + bias[g] + reg * loads[i];
         float supported = (loads[i] + steel_contact_pull(g, a.meta)) * (diag[g] + reg);
         residual = max(residual, abs(min(speed[k], supported)));
         scale = max(scale, max(abs(speed[k]), abs(supported)));
@@ -748,7 +768,7 @@ inline bool steel_classify_normal_bounds(thread const SteelConstraintAdjoint& a,
             int owner = j % constraintAdjointLanes;
             float rowSpeed = 0;
             if (!cached)
-                rowSpeed = steel_row_dot<constraintAdjointLanes>(g, a.meta, a.J, a.dofBase, a.lane, velocity);
+                rowSpeed = steel_row_dot<constraintAdjointLanes>(g, a.meta, SteelTapeRows{a.J}, a.dofBase, a.lane, velocity);
             float change = 0;
             if (a.lane == owner) {
                 float residualSpeed = cached ? speed[j] : rowSpeed + bias[g] + a.regularizer[i] * loads[i];
@@ -763,7 +783,7 @@ inline bool steel_classify_normal_bounds(thread const SteelConstraintAdjoint& a,
                     for (int k = a.lane; k < count; k += constraintAdjointLanes)
                         speed[k] = fma(mobility[j * count + k], change, speed[k]);
                 } else {
-                    steel_row_add<constraintAdjointLanes>(g, change, a.meta, a.Y, a.dofBase, a.lane, velocity);
+                    steel_row_add<constraintAdjointLanes>(g, change, a.meta, SteelTapeRows{a.Y}, a.dofBase, a.lane, velocity);
                     steel_adjoint_fence();
                 }
             }
@@ -773,7 +793,7 @@ inline bool steel_classify_normal_bounds(thread const SteelConstraintAdjoint& a,
             int i = indices[k], g = a.base + i;
             if (!cached)
                 speed[k] =
-                    steel_row_dot<1>(g, a.meta, a.J, a.dofBase, 0, velocity) + bias[g] + a.regularizer[i] * loads[i];
+                    steel_row_dot<1>(g, a.meta, SteelTapeRows{a.J}, a.dofBase, 0, velocity) + bias[g] + a.regularizer[i] * loads[i];
             float supported = (loads[i] + steel_contact_pull(g, a.meta)) * (diag[g] + a.regularizer[i]);
             residual = max(residual, abs(min(speed[k], supported)));
         }
@@ -1342,7 +1362,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
             needed |= t == ROW_DRIVE && p.fuseVelocityLimits && p.clampsDrivenVelocities;
 #endif
             if (needed)
-                rowSpeed[i] = steel_row_dot<1>(g, meta, J, dofBase, 0, scratchVelocity);
+                rowSpeed[i] = steel_row_dot<1>(g, meta, SteelTapeRows{J}, dofBase, 0, scratchVelocity);
         }
         steel_adjoint_fence();
         if (lane == 0) {
@@ -1586,7 +1606,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
         }
         steel_adjoint_fence();
         for (int i = int(lane); i < m; i += constraintAdjointLanes) {
-            residual[i] = scale[i] * (impulses[i] + steel_row_dot<1>(base + i, meta, Y, dofBase, 0, vbar));
+            residual[i] = scale[i] * (impulses[i] + steel_row_dot<1>(base + i, meta, SteelTapeRows{Y}, dofBase, 0, vbar));
             activeSeed[i] = A.active(i) ? residual[i] : 0;
         }
         float activeSeedSquared = steel_constraint_dot(m, activeSeed, activeSeed, lane);
@@ -1709,7 +1729,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
         if (group && pinchRows[i].x != group) continue;
         impulses[i] = projection[i].held ? z[i] : 0;
         if (!appliesInitial)
-            impulses[i] -= steel_row_dot<1>(g, meta, Y, dofBase, 0, vbar);
+            impulses[i] -= steel_row_dot<1>(g, meta, SteelTapeRows{Y}, dofBase, 0, vbar);
         if (!geometry) continue;
         float delta = solution[g] - (appliesInitial ? 0.f : initial[g]);
         float diagonal = 0;

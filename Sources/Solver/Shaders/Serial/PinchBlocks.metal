@@ -117,7 +117,7 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
                     float g0 = 0.0f, g1 = 0.0f;
                     const int a0 = rowBlockMeta[gr * 8 + 0] - dofBase;
                     const int a1 = rowBlockMeta[gr * 8 + 2] - dofBase;
-                    const device float2* E = (const device float2*)(rowY + gr * ROW_STRIDE);
+                    const device float2* E = (const device float2*)(rowY + steel_row_slot(gr, P.worldCount) * ROW_STRIDE);
                     const int ne = rowBlockMeta[gr * 8 + 7];
                     for (int e = 0; e < ne; ++e) {
                         const int dof = int(as_type<uint>(E[e].y));
@@ -158,8 +158,8 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
             const uint gr = rowBase + uint(rr);
             const int w0 = rowBlockMeta[gr * 8 + 1];
             const int w1 = rowBlockMeta[gr * 8 + 3];
-            const device float* Jr = rowJ + gr * ROW_STRIDE;
-            const device float* Yr = rowY + gr * ROW_STRIDE;
+            const device float* Jr = rowJ + steel_row_slot(gr, P.worldCount) * ROW_STRIDE;
+            const device float* Yr = rowY + steel_row_slot(gr, P.worldCount) * ROW_STRIDE;
             float s0 = 0.0f, s1 = 0.0f;
             for (int d = int(lane); d < w0; d += 32) s0 += Jr[d] * Yr[d];
             for (int d = int(lane); d < w1; d += 32) s1 += Jr[BLOCK_DOFS + d] * Yr[BLOCK_DOFS + d];
@@ -227,7 +227,7 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
         const float dp = gnnDiag[p];
         if (dp <= 0.0f) continue;
 #if STEEL_FACTOR_ROWS
-        const device float2* Ep = (const device float2*)(rowY + gp * ROW_STRIDE);
+        const device float2* Ep = (const device float2*)(rowY + steel_row_slot(gp, P.worldCount) * ROW_STRIDE);
         const int np = rowBlockMeta[gp * 8 + 7];
         for (int e = int(lane); e < np; e += 32) sDense[as_type<uint>(Ep[e].y)] = Ep[e].x;
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -236,7 +236,7 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
             bool coupled = false;
             if (q < k && gnnDiag[q] > 0.0f) {
                 const uint gq = rowBase + uint(candRow[q]);
-                const device float2* Eq = (const device float2*)(rowY + gq * ROW_STRIDE);
+                const device float2* Eq = (const device float2*)(rowY + steel_row_slot(gq, P.worldCount) * ROW_STRIDE);
                 const int nq = rowBlockMeta[gq * 8 + 7];
                 float gpq = 0.0f;
                 for (int e = 0; e < nq; ++e) gpq += Eq[e].x * sDense[as_type<uint>(Eq[e].y)];
@@ -264,7 +264,7 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
 #else
         const int p0 = rowBlockMeta[gp * 8 + 0], pw0 = rowBlockMeta[gp * 8 + 1];
         const int p1 = rowBlockMeta[gp * 8 + 2], pw1 = rowBlockMeta[gp * 8 + 3];
-        const device float* Jp = rowJ + gp * ROW_STRIDE;
+        const device float* Jp = rowJ + steel_row_slot(gp, P.worldCount) * ROW_STRIDE;
         for (int d = int(lane); d < pw0; d += 32) sDense[d] = Jp[d];
         for (int d = int(lane); d < pw1; d += 32) sDense[BLOCK_DOFS + d] = Jp[BLOCK_DOFS + d];
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -275,7 +275,7 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
                 const uint gq = rowBase + uint(candRow[q]);
                 const int q0 = rowBlockMeta[gq * 8 + 0], qw0 = rowBlockMeta[gq * 8 + 1];
                 const int q1 = rowBlockMeta[gq * 8 + 2], qw1 = rowBlockMeta[gq * 8 + 3];
-                const device float* Yq = rowY + gq * ROW_STRIDE;
+                const device float* Yq = rowY + steel_row_slot(gq, P.worldCount) * ROW_STRIDE;
                 float gpq = 0.0f;
                 if (pw0 > 0 && qw0 > 0 && p0 == q0) {
                     for (int d = 0; d < pw0; ++d) gpq += sDense[d] * Yq[d];
@@ -498,13 +498,13 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
         for (int a = int(sg); a < n; a += int(nSg)) {
             const uint ga = rowBase + uint(wRowId5[base + a]);
 #if STEEL_FACTOR_ROWS
-            const device float2* Ea = (const device float2*)(rowY + ga * ROW_STRIDE);
+            const device float2* Ea = (const device float2*)(rowY + steel_row_slot(ga, P.worldCount) * ROW_STRIDE);
             const int na = rowBlockMeta[ga * 8 + 7];
             for (int e = int(lane); e < na; e += 32) myDense[as_type<uint>(Ea[e].y)] = Ea[e].x;
             simdgroup_barrier(mem_flags::mem_threadgroup);
             for (int b = a + int(lane); b < n; b += 32) {
                 const uint gb = rowBase + uint(wRowId5[base + b]);
-                const device float2* Eb = (const device float2*)(rowY + gb * ROW_STRIDE);
+                const device float2* Eb = (const device float2*)(rowY + steel_row_slot(gb, P.worldCount) * ROW_STRIDE);
                 const int nb = rowBlockMeta[gb * 8 + 7];
                 float val = 0.0f;
                 for (int e = 0; e < nb; ++e) val += Eb[e].x * myDense[as_type<uint>(Eb[e].y)];
@@ -517,7 +517,7 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
 #else
             const int a0 = rowBlockMeta[ga * 8 + 0], aw0 = rowBlockMeta[ga * 8 + 1];
             const int a1 = rowBlockMeta[ga * 8 + 2], aw1 = rowBlockMeta[ga * 8 + 3];
-            const device float* Ja = rowJ + ga * ROW_STRIDE;
+            const device float* Ja = rowJ + steel_row_slot(ga, P.worldCount) * ROW_STRIDE;
             for (int d = int(lane); d < aw0; d += 32) myDense[d] = Ja[d];
             for (int d = int(lane); d < aw1; d += 32) myDense[BLOCK_DOFS + d] = Ja[BLOCK_DOFS + d];
             simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -525,7 +525,7 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
                 const uint gb = rowBase + uint(wRowId5[base + b]);
                 const int b0 = rowBlockMeta[gb * 8 + 0], bw0 = rowBlockMeta[gb * 8 + 1];
                 const int b1 = rowBlockMeta[gb * 8 + 2], bw1 = rowBlockMeta[gb * 8 + 3];
-                const device float* Yb = rowY + gb * ROW_STRIDE;
+                const device float* Yb = rowY + steel_row_slot(gb, P.worldCount) * ROW_STRIDE;
                 float val = 0.0f;
                 if (aw0 > 0 && bw0 > 0 && a0 == b0) {
                     for (int d = 0; d < aw0; ++d) val += myDense[d] * Yb[d];
@@ -641,13 +641,13 @@ kernel void steel_pinch_solve(constant Params& P [[buffer(0)]],
             const uint ga = rowBase + uint(wRowId[base + a]);
             float u = rowRhs[ga];
 #if STEEL_FACTOR_ROWS
-            const device float2* E = (const device float2*)(rowY + ga * ROW_STRIDE);
+            const device float2* E = (const device float2*)(rowY + steel_row_slot(ga, P.worldCount) * ROW_STRIDE);
             const int ne = rowBlockMeta[ga * 8 + 7];
             for (int e = 0; e < ne; ++e) u += E[e].x * sV[as_type<uint>(E[e].y)];
 #else
             const int b0 = rowBlockMeta[ga * 8 + 0] - dofBase, w0 = rowBlockMeta[ga * 8 + 1];
             const int b1 = rowBlockMeta[ga * 8 + 2] - dofBase, w1 = rowBlockMeta[ga * 8 + 3];
-            const device float* Ja = rowJ + ga * ROW_STRIDE;
+            const device float* Ja = rowJ + steel_row_slot(ga, P.worldCount) * ROW_STRIDE;
             for (int d = 0; d < w0; ++d) u += Ja[d] * sV[b0 + d];
             if (w1 > 0) {
                 for (int d = 0; d < w1; ++d) u += Ja[BLOCK_DOFS + d] * sV[b1 + d];
@@ -674,7 +674,7 @@ kernel void steel_pinch_solve(constant Params& P [[buffer(0)]],
             if (dl == 0.0f) continue;
             const uint ga = rowBase + uint(wRowId[base + a]);
 #if STEEL_FACTOR_ROWS
-            const device float2* E = (const device float2*)(rowY + ga * ROW_STRIDE);
+            const device float2* E = (const device float2*)(rowY + steel_row_slot(ga, P.worldCount) * ROW_STRIDE);
             const int ne = rowBlockMeta[ga * 8 + 7];
             for (int e = int(lane); e < ne; e += 32) {
                 sV[as_type<uint>(E[e].y)] += E[e].x * dl;
@@ -682,7 +682,7 @@ kernel void steel_pinch_solve(constant Params& P [[buffer(0)]],
 #else
             const int b0 = rowBlockMeta[ga * 8 + 0] - dofBase, w0 = rowBlockMeta[ga * 8 + 1];
             const int b1 = rowBlockMeta[ga * 8 + 2] - dofBase, w1 = rowBlockMeta[ga * 8 + 3];
-            const device float* Ya = rowY + ga * ROW_STRIDE;
+            const device float* Ya = rowY + steel_row_slot(ga, P.worldCount) * ROW_STRIDE;
             for (int d = int(lane); d < w0; d += 32) sV[b0 + d] += Ya[d] * dl;
             if (w1 > 0) {
                 for (int d = int(lane); d < w1; d += 32) sV[b1 + d] += Ya[BLOCK_DOFS + d] * dl;

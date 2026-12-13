@@ -6097,9 +6097,9 @@ inline SteelRowTargets steel_row_targets(constant Params& P, int t, float phi, f
     return {rhs, velocityRhs, contactFlags, arrival};
 }
 
-inline float steel_snapshot_row_velocity(uint gi, const device int* meta,
+inline float steel_snapshot_row_velocity(uint gi, uint worlds, const device int* meta,
                                          const device float* rowJ, const device float* vSnap) {
-    const device float* J = rowJ + gi * ROW_STRIDE;
+    const device float* J = rowJ + steel_row_slot(gi, worlds) * ROW_STRIDE;
     float speed = 0;
     for (int slot = 0; slot < 2; slot++) {
         int start = meta[gi * 8 + slot * 2], width = meta[gi * 8 + slot * 2 + 1];
@@ -6122,15 +6122,16 @@ kernel void steel_capture_target_slopes(constant Params& P [[buffer(0)]],
                                         const device int* rowType [[buffer(14)]],
                                         const device float* vStart [[buffer(19)]],
                                         device float4* targetSlopes [[buffer(24)]],
-                                        uint gi [[thread_position_in_grid]]) {
-    uint world = gi / MAX_ROWS;
-    if (world >= P.worldCount || int(gi % MAX_ROWS) >= rowCount[world])
+                                        uint tid [[thread_position_in_grid]]) {
+    uint world = tid % P.worldCount, row = tid / P.worldCount;
+    if (row >= P.mappedMaxRows || int(row) >= rowCount[world])
         return;
+    uint gi = world * MAX_ROWS + row;
     int type = rowType[gi];
     bool impact = type == ROW_CONTACT || type == ROW_JOINT_LIMIT;
-    float initial = impact ? steel_snapshot_row_velocity(gi, rowBlockMeta, rowJ, vStart) : 0;
+    float initial = impact ? steel_snapshot_row_velocity(gi, P.worldCount, rowBlockMeta, rowJ, vStart) : 0;
     float incident = impact || type == ROW_BILATERAL
-        ? steel_snapshot_row_velocity(gi, rowBlockMeta, rowJ, vHat) : 0;
+        ? steel_snapshot_row_velocity(gi, P.worldCount, rowBlockMeta, rowJ, vHat) : 0;
     float depenetration = P.maxDepenetrationVelocity;
 #if STEEL_HAS_BODY_DEPENETRATION
     if (type == ROW_CONTACT)
@@ -6386,17 +6387,6 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
 
 // Only a speculative unilateral row without a timed event needs its target
 // finalized: the position solve determines whether its end gap has closed.
-inline float steel_snapshot_row_velocity(uint gi, uint worlds, const device int* meta,
-                                         const device float* rowJ, const device float* vSnap) {
-    const device float* J = rowJ + steel_row_slot(gi, worlds) * ROW_STRIDE;
-    float speed = 0;
-    for (int slot = 0; slot < 2; slot++) {
-        int start = meta[gi * 8 + slot * 2], width = meta[gi * 8 + slot * 2 + 1];
-        for (int k = 0; k < width; k++) speed += J[slot * BLOCK_DOFS + k] * vSnap[start + k];
-    }
-    return speed;
-}
-
 kernel void steel_velocity_rhs(constant Params& P [[buffer(0)]],
                                device int* rowBlockMeta [[buffer(1)]],
                                const device float* vSnap [[buffer(4)]],
