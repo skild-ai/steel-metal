@@ -1393,6 +1393,24 @@ final class SteelSimulation {
         }
         return status
     }
+
+    func memoryUsage() -> steel_memory_usage {
+        var usage = steel_memory_usage()
+        switch backend {
+        case .serial(let serial, _):
+            usage.allocated_bytes = UInt64(serial.device.currentAllocatedSize)
+            usage.recommended_max_bytes = UInt64(serial.device.recommendedMaxWorkingSetSize)
+            usage.sparse_resident_bytes = UInt64(serial.sparseRowResidentBytes)
+            usage.sparse_virtual_bytes = UInt64(serial.sparseRowVirtualBytes)
+            usage.mapped_rows_per_world = UInt32(serial.mappedRowCapacity)
+            usage.max_rows_per_world = UInt32(serial.maxRowsPerWorld)
+        case .colored(let colored):
+            let device = colored.solver.device
+            usage.allocated_bytes = UInt64(device.currentAllocatedSize)
+            usage.recommended_max_bytes = UInt64(device.recommendedMaxWorkingSetSize)
+        }
+        return usage
+    }
 }
 
 extension SteelSimulation {

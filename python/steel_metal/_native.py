@@ -231,6 +231,17 @@ class BufferDesc(ctypes.Structure):
     ]
 
 
+class MemoryUsage(ctypes.Structure):
+    _fields_ = [
+        ("allocated_bytes", ctypes.c_uint64),
+        ("recommended_max_bytes", ctypes.c_uint64),
+        ("sparse_resident_bytes", ctypes.c_uint64),
+        ("sparse_virtual_bytes", ctypes.c_uint64),
+        ("mapped_rows_per_world", ctypes.c_uint32),
+        ("max_rows_per_world", ctypes.c_uint32),
+    ]
+
+
 class Source(ctypes.Structure):
     _fields_ = [
         ("host", ctypes.POINTER(ctypes.c_float)),
@@ -327,6 +338,7 @@ def _load() -> ctypes.CDLL:
         "steel_sim_get_contact_forces": ([vp, P(ContactForce), ctypes.c_uint64, P(ctypes.c_uint64)], st),
         "steel_sim_get_body_awake": ([vp, P(ctypes.c_uint8), ctypes.c_uint64], st),
         "steel_sim_get_world_status": ([vp, P(ctypes.c_uint8), ctypes.c_uint64], st),
+        "steel_sim_memory_usage": ([vp, P(MemoryUsage)], st),
         "steel_shape_desc_init": ([P(ShapeDesc)], None),
         "steel_model_add_closure": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, P(Transform), P(Transform), ctypes.c_uint32], st),
         "steel_model_add_mimic": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_float, ctypes.c_uint32], st),

@@ -721,6 +721,17 @@ steel_status steel_sim_get_body_awake(steel_sim* sim, uint8_t* out, uint64_t cou
 
 steel_status steel_sim_get_world_status(const steel_sim* sim, uint8_t* out, uint64_t count);
 
+typedef struct steel_memory_usage {
+    uint64_t allocated_bytes;       /* Live Metal device.currentAllocatedSize */
+    uint64_t recommended_max_bytes; /* Metal device.recommendedMaxWorkingSetSize */
+    uint64_t sparse_resident_bytes; /* Physically mapped bytes across sparse buffers */
+    uint64_t sparse_virtual_bytes;  /* Virtual address space reserved across sparse buffers */
+    uint32_t mapped_rows_per_world; /* Currently mapped row capacity per world */
+    uint32_t max_rows_per_world;    /* Virtual row capacity ceiling per world */
+} steel_memory_usage;
+
+steel_status steel_sim_memory_usage(const steel_sim* sim, steel_memory_usage* out);
+
 #ifdef __cplusplus
 }
 #endif

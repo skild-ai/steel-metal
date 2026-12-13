@@ -130,3 +130,14 @@ def test_model_above_former_256_dof_limit():
         rate = sim.joint_qd.numpy()[0]
         np.testing.assert_allclose(rate[0], 0.02, atol=2e-4)
         np.testing.assert_allclose(rate[1:], 0, atol=2e-4)
+
+
+def test_memory_usage_reports_live_gpu_and_sparse_stats():
+    with sm.Sim(sm.pendulum_chain(2), worlds=64, dt=1 / 240) as sim:
+        sim.step(2)
+        mem = sim.memory_usage()
+        assert mem["allocated_bytes"] > 0
+        assert mem["recommended_max_bytes"] > 0
+        assert mem["max_rows_per_world"] >= 256
+        assert 0 < mem["mapped_rows_per_world"] <= mem["max_rows_per_world"]
+        assert mem["sparse_resident_bytes"] <= mem["sparse_virtual_bytes"]

@@ -346,6 +346,17 @@ public func steelSimGetWorldStatus(
     }
 }
 
+@_cdecl("steel_sim_memory_usage")
+public func steelSimMemoryUsage(
+    _ sim: OpaquePointer?, _ out: UnsafeMutablePointer<steel_memory_usage>?
+) -> steel_status {
+    steelCall {
+        let simulation = try unbox(sim, SteelSimulation.self)
+        guard let out else { throw SteelCError.invalid("out is null") }
+        out.pointee = simulation.memoryUsage()
+    }
+}
+
 @_cdecl("steel_model_set_free_armature")
 public func steelModelSetFreeArmature(_ model: OpaquePointer?, _ link: Int32, _ diagonal: UnsafePointer<Float>?) -> steel_status {
     steelCall {

@@ -346,7 +346,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
            overflowRowCapacity == 0,
            ProcessInfo.processInfo.environment["STEEL_SPARSE_CONTACTS"] != "0",
            MetalSparseContext.isSupported(on: device),
-           let ctx = try? MetalSparseContext(device: device, pageSize: .size64, pagesPerHeap: 64)
+           let ctx = try? MetalSparseContext(device: device, pageSize: .size64, pagesPerHeap: 16)
         {
             ctx.attach(to: queue)
             localSparseContext = ctx
@@ -379,6 +379,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             let slots = contactPairCapacity * collisionConvexMaxContacts + overflowRowCapacity
             records = try buffer(slots * MemoryLayout<RigidContactRecord>.stride, "rigidContactRecords")
             materials = try buffer(slots * MemoryLayout<RigidContactMaterial>.stride, "rigidContactMaterials")
+            pairFeatures = try buffer(slots * 4, "rigidContactPairFeatures")
         } else {
             records = try sparseOrDenseContactBuffer(
                 bytesPerPair: collisionConvexMaxContacts * MemoryLayout<RigidContactRecord>.stride,
@@ -386,10 +387,12 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             materials = try sparseOrDenseContactBuffer(
                 bytesPerPair: collisionConvexMaxContacts * MemoryLayout<RigidContactMaterial>.stride,
                 "rigidContactMaterials")
+            pairFeatures = try sparseOrDenseContactBuffer(
+                bytesPerPair: collisionConvexMaxContacts * 4,
+                "rigidContactPairFeatures")
         }
         pairContactCounts = try buffer(contactPairCapacity * 4, "rigidContactPairCounts")
         pairShapes = try buffer(contactPairCapacity * 8, "rigidContactPairShapes")
-        pairFeatures = try buffer(contactPairCapacity * collisionMaxContacts * 4, "rigidContactPairFeatures")
         pairWorlds = try buffer(contactPairCapacity * 4, "rigidContactPairWorlds")
         header = try buffer(16, "rigidContactBatchHeader")
         shapeIdentities = try array(layout.identities.map { SIMD2($0.shape, $0.world) }, "shapeIdentities")

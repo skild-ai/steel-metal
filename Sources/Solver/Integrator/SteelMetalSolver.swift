@@ -359,6 +359,28 @@ public final class SteelMetalSolver {
         counts[model.worldCount * 4 + 1] = UInt32.max
     }
 
+    /// True if any solver sparse arena has unmapped virtual capacity that could trigger grow-and-replay.
+    var hasSparseHeadroom: Bool {
+        let totalPairCap = max(warmPairCapacity, externalPairCapacity, 1)
+        return (usesSparseRowBuffers && mappedRowCapacity < maxRows)
+            || (usesSparsePairSlots && mappedPairSlots < capacity.maxContactPairsPerWorld)
+            || (usesSparseTotalPairs && mappedTotalPairs < totalPairCap)
+    }
+
+    /// Map all sparse solver arenas to their full virtual capacity so subsequent runs cannot abort for sparse growth.
+    func ensureFullSparseCapacity() throws {
+        if usesSparseRowBuffers && mappedRowCapacity < maxRows {
+            try ensureMappedRowCapacity(maxRows)
+        }
+        if usesSparsePairSlots && mappedPairSlots < capacity.maxContactPairsPerWorld {
+            try ensureMappedPairSlots(capacity.maxContactPairsPerWorld)
+        }
+        let totalPairCap = max(warmPairCapacity, externalPairCapacity, 1)
+        if usesSparseTotalPairs && mappedTotalPairs < totalPairCap {
+            try ensureMappedTotalPairs(totalPairCap)
+        }
+    }
+
     /// Ensure at least `target` rows per world are physically mapped in all sparse row buffers.
     public func growMappedRowCapacity(toAtLeast target: Int) throws {
         guard target > mappedRowCapacity, mappedRowCapacity < maxRows else { return }
@@ -1054,7 +1076,7 @@ public final class SteelMetalSolver {
         if #available(macOS 26.0, iOS 26.0, *),
            ProcessInfo.processInfo.environment["STEEL_SPARSE_ROWS"] != "0",
            MetalSparseContext.isSupported(on: dev),
-           let ctx = try? MetalSparseContext(device: dev, pageSize: .size64, pagesPerHeap: 64)
+           let ctx = try? MetalSparseContext(device: dev, pageSize: .size64, pagesPerHeap: 16)
         {
             ctx.attach(to: queue)
             localSparseContext = ctx
@@ -2642,10 +2664,9 @@ public final class SteelMetalSolver {
         let metadata =
             [
                 stream.pairContactCounts, stream.pairShapes,
-                stream.pairFeatures,
             ] + (stream.pairWorlds.map { [$0] } ?? []) + (stream.overflow.map { [$0.pairOffsets] } ?? [])
         guard
-            ([stream.records, stream.materials] + metadata).allSatisfy({
+            ([stream.records, stream.materials, stream.pairFeatures] + metadata).allSatisfy({
                 $0.device.registryID == device.registryID
             })
         else { throw SteelMetalRunError.incompatibleContactDevice }
@@ -2693,7 +2714,25 @@ public final class SteelMetalSolver {
 
         let countPtr = stream.pairContactCounts.contents().assumingMemoryBound(to: UInt32.self)
         let shapePtr = stream.pairShapes.contents().assumingMemoryBound(to: SIMD2<Int32>.self)
-        let featurePtr = stream.pairFeatures.contents().assumingMemoryBound(to: Int32.self)
+        let featureStaging: MTLBuffer?
+        let featurePtr: UnsafeMutablePointer<Int32>
+        if stream.pairFeatures.storageMode == .private && rowCapacity > 0 {
+            let bytes = rowCapacity * MemoryLayout<Int32>.stride
+            guard let staging = device.makeBuffer(length: bytes, options: .storageModeShared),
+                  let cmd = queue.makeCommandBuffer(),
+                  let blit = cmd.makeBlitCommandEncoder()
+            else { throw SteelMetalRunError.commandBufferUnavailable }
+            blit.copy(from: stream.pairFeatures, sourceOffset: 0, to: staging, destinationOffset: 0, size: bytes)
+            blit.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            featureStaging = staging
+            featurePtr = staging.contents().assumingMemoryBound(to: Int32.self)
+        } else {
+            featureStaging = nil
+            featurePtr = stream.pairFeatures.contents().assumingMemoryBound(to: Int32.self)
+        }
+        _ = featureStaging
         let worldPtr = stream.pairWorlds?.contents().assumingMemoryBound(to: Int32.self)
         let offsets = extra?.pairOffsets.contents().assumingMemoryBound(to: UInt32.self)
         let bodiesPerWorld = model.bodyCount / model.worldCount

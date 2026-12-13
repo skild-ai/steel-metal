@@ -1115,3 +1115,17 @@ class Sim:
         pipeline only). Their pairs were dropped in those substeps."""
         self._check_open()
         return (self._status() & native.WORLD_LAST_CONTACTS) != 0
+
+    def memory_usage(self) -> dict[str, int]:
+        """Live GPU memory and sparse-row occupancy for this simulation."""
+        self._check_open()
+        out = native.MemoryUsage()
+        native.check(native.lib.steel_sim_memory_usage(self._handle, ctypes.byref(out)))
+        return {
+            "allocated_bytes": int(out.allocated_bytes),
+            "recommended_max_bytes": int(out.recommended_max_bytes),
+            "sparse_resident_bytes": int(out.sparse_resident_bytes),
+            "sparse_virtual_bytes": int(out.sparse_virtual_bytes),
+            "mapped_rows_per_world": int(out.mapped_rows_per_world),
+            "max_rows_per_world": int(out.max_rows_per_world),
+        }

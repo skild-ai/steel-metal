@@ -122,9 +122,31 @@ public final class SteelResidentSolver {
     public private(set) var lastRunContactPairDemand: [Int] = []
     /// How the row solve lays worlds out on the GPU.
     public var worldLayout: String { solver.worldLayout }
+    /// Currently mapped row capacity per world in sparse row buffers.
+    public var mappedRowCapacity: Int { solver.mappedRowCapacity }
+    /// Virtual row capacity ceiling per world.
+    public var maxRowsPerWorld: Int { solver.maxRows }
+    /// Physically committed bytes across sparse row buffers.
+    public var sparseRowResidentBytes: Int { solver.sparseRowResidentBytes }
+    /// Virtual address space reserved across sparse row buffers.
+    public var sparseRowVirtualBytes: Int { solver.sparseRowVirtualBytes }
     /// Non-blocking runs (`waitUntilCompleted: false`) submitted and not yet
     /// waited for, oldest first.
     private var inFlight: [MTLCommandBuffer] = []
+    private struct PendingSparseRun {
+        let steps: Int
+        let dt: Float
+        let resetMask: MTLBuffer?
+        let afterStepInterval: Int
+        let oldCounter: Int
+        let oldTime: Double
+        let oldFactorTimeStep: Float?
+        let oldPendingMassWorlds: Set<Int>
+        let oldRecordedIndex: Int
+    }
+    /// Latest non-blocking run that had sparse headroom and must be checked for
+    /// sparse growth (and replayed if aborted) before another run or host read.
+    private var pendingSparseRun: PendingSparseRun?
     /// Non-blocking runs whose diagnostics have not been read: they share one
     /// diagnostics buffer, cleared by the first of them.
     private var unsyncedRuns = false
@@ -402,6 +424,9 @@ public final class SteelResidentSolver {
     /// `failurePolicy` (strict throws here). A no-op without pending runs.
     public func synchronize() throws {
         guard !running else { throw SteelResidentError.reentrant("synchronize inside a run") }
+        if pendingSparseRun != nil {
+            try drainPendingSparseRun()
+        }
         let pending = inFlight
         inFlight = []
         for command in pending { command.waitUntilCompleted() }
@@ -413,6 +438,88 @@ public final class SteelResidentSolver {
         guard unsyncedRuns else { return }
         unsyncedRuns = false
         try completeRuns()
+    }
+
+    private var hasSparseHeadroom: Bool {
+        solver.hasSparseHeadroom || (producer?.hasRigidSparseHeadroom ?? false)
+    }
+
+    private func ensureFullSparseCapacityForRun() throws {
+        try solver.ensureFullSparseCapacity()
+        if producer?.hasRigidSparseHeadroom == true {
+            try producer?.growRigidSparseCapacity(toAtLeast: .max)
+        }
+    }
+
+    private func checkAndGrowSparseCapacity() throws -> Bool {
+        let rowGrowNeeded = solver.sparseGrowDemand()
+        let producerGrowNeeded = producer?.rigidSparseGrowDemand() ?? 0
+        let totalPairsSeen = preparation.map {
+            Int($0.totalPairs.contents().assumingMemoryBound(to: UInt32.self).pointee)
+        } ?? 0
+        let maxPairSlotSeen: Int
+        if let preparation, solver.usesSparsePairSlots {
+            let hist = preparation.historyState.contents().assumingMemoryBound(to: SIMD2<UInt32>.self)
+            var hi = 0
+            for w in 0..<model.worldCount { hi = max(hi, Int(hist[w].y)) }
+            maxPairSlotSeen = hi
+        } else {
+            maxPairSlotSeen = 0
+        }
+        var grew = false
+        if producerGrowNeeded > 0 {
+            try producer?.growRigidSparseCapacity(toAtLeast: producerGrowNeeded)
+            grew = true
+        }
+        if rowGrowNeeded > solver.mappedRowCapacity && solver.mappedRowCapacity < solver.maxRows {
+            try solver.growMappedRowCapacity(toAtLeast: rowGrowNeeded)
+            grew = true
+        }
+        if solver.usesSparseTotalPairs && totalPairsSeen > solver.mappedTotalPairs
+            && solver.mappedTotalPairs < max(solver.warmPairCapacity, solver.externalPairCapacity, 1)
+        {
+            try solver.growMappedTotalPairs(toAtLeast: totalPairsSeen)
+            grew = true
+        }
+        if solver.usesSparsePairSlots && maxPairSlotSeen > solver.mappedPairSlots
+            && solver.mappedPairSlots < solver.capacity.maxContactPairsPerWorld
+        {
+            try solver.growMappedPairSlots(toAtLeast: maxPairSlotSeen)
+            grew = true
+        }
+        return grew
+    }
+
+    private func drainPendingSparseRun() throws {
+        guard let pending = pendingSparseRun else { return }
+        pendingSparseRun = nil
+        let commands = inFlight
+        inFlight = []
+        for command in commands { command.waitUntilCompleted() }
+        if let failure { throw failure }
+        do { for command in commands { try finish(command) } } catch {
+            failure = error
+            throw error
+        }
+        if try checkAndGrowSparseCapacity() {
+            let startStep = solver.sparseGrowFirstStepIndex().map {
+                max(0, min(pending.steps, $0 - pending.oldCounter - 1))
+            } ?? 0
+            solver.stepCounter = pending.oldCounter + startStep
+            solver.simulationTime = pending.oldTime + Double(startStep) * Double(pending.dt)
+            solver.massFactorTimeStep = startStep == 0 ? pending.oldFactorTimeStep : pending.dt
+            solver.pendingMassWorlds = pending.oldPendingMassWorlds
+            recordedInterval?.index = pending.oldRecordedIndex + startStep
+            unsyncedRuns = false
+            let remaining = pending.steps - startStep
+            if remaining > 0 {
+                try run(
+                    steps: remaining, dt: pending.dt, resetMask: pending.resetMask,
+                    afterStepInterval: pending.afterStepInterval, waitUntilCompleted: true)
+            } else {
+                try completeRuns()
+            }
+        }
     }
 
     /// Producer checks and the failure policy for the runs since the
@@ -894,6 +1001,11 @@ public final class SteelResidentSolver {
             }
         }
         if !blocking {
+            // If an earlier non-blocking run had sparse headroom, check and replay it
+            // before encoding another command so its grow flag cannot be cleared.
+            if pendingSparseRun != nil {
+                try drainPendingSparseRun()
+            }
             // Bounded depth; a producer accepts one unfinished command only.
             let depth = producer == nil ? max(maxCommandsInFlight, 1) : 1
             while inFlight.count >= depth {
@@ -905,11 +1017,17 @@ public final class SteelResidentSolver {
                 }
             }
         }
+        // Runs with caller callbacks cannot safely replay after commit because
+        // callback GPU writes would duplicate; map full virtual capacity up front.
+        if beforeStep != nil || afterStep != nil || afterReset != nil {
+            try ensureFullSparseCapacityForRun()
+        }
         running = true
         defer { running = false }
         let oldCounter = solver.stepCounter, oldFactorTimeStep = solver.massFactorTimeStep
         let oldPendingMassWorlds = solver.pendingMassWorlds
         let oldTime = solver.simulationTime
+        let oldRecordedIndex = recordedInterval?.index ?? 0
         let state = self.state
         let canReuse = resetMask == nil && producer != nil && solver.model.kinematicRotations.isEmpty
             && !options.sleepEnabled
@@ -1065,6 +1183,14 @@ public final class SteelResidentSolver {
         if !blocking {
             inFlight.append(command)
             unsyncedRuns = true
+            if hasSparseHeadroom {
+                pendingSparseRun = PendingSparseRun(
+                    steps: steps, dt: dt, resetMask: resetMask,
+                    afterStepInterval: afterStepInterval, oldCounter: oldCounter,
+                    oldTime: oldTime, oldFactorTimeStep: oldFactorTimeStep,
+                    oldPendingMassWorlds: oldPendingMassWorlds,
+                    oldRecordedIndex: oldRecordedIndex)
+            }
             return
         }
         command.waitUntilCompleted()
@@ -1086,47 +1212,12 @@ public final class SteelResidentSolver {
                 failure = error
                 throw error
             }
-            let rowGrowNeeded = solver.sparseGrowDemand()
-            let producerGrowNeeded = producer?.rigidSparseGrowDemand() ?? 0
-            let totalPairsSeen = preparation.map {
-                Int($0.totalPairs.contents().assumingMemoryBound(to: UInt32.self).pointee)
-            } ?? 0
-            let maxPairSlotSeen: Int
-            if let preparation, solver.usesSparsePairSlots {
-                let hist = preparation.historyState.contents().assumingMemoryBound(to: SIMD2<UInt32>.self)
-                var hi = 0
-                for w in 0..<model.worldCount { hi = max(hi, Int(hist[w].y)) }
-                maxPairSlotSeen = hi
-            } else {
-                maxPairSlotSeen = 0
-            }
-            var grew = false
-            if producerGrowNeeded > 0 {
-                try producer?.growRigidSparseCapacity(toAtLeast: producerGrowNeeded)
-                grew = true
-            }
-            if rowGrowNeeded > solver.mappedRowCapacity && solver.mappedRowCapacity < solver.maxRows {
-                try solver.growMappedRowCapacity(toAtLeast: rowGrowNeeded)
-                grew = true
-            }
-            if solver.usesSparseTotalPairs && totalPairsSeen > solver.mappedTotalPairs
-                && solver.mappedTotalPairs < max(solver.warmPairCapacity, solver.externalPairCapacity, 1)
-            {
-                try solver.growMappedTotalPairs(toAtLeast: totalPairsSeen)
-                grew = true
-            }
-            if solver.usesSparsePairSlots && maxPairSlotSeen > solver.mappedPairSlots
-                && solver.mappedPairSlots < solver.capacity.maxContactPairsPerWorld
-            {
-                try solver.growMappedPairSlots(toAtLeast: maxPairSlotSeen)
-                grew = true
-            }
-            if grew {
+            if try checkAndGrowSparseCapacity() {
                 if let firstIdx = solver.sparseGrowFirstStepIndex() {
                     startStep = max(startStep, min(steps, firstIdx - oldCounter - 1))
-                    continue
                 }
-                break
+                recordedInterval?.index = oldRecordedIndex + startStep
+                continue
             }
             break
         }
