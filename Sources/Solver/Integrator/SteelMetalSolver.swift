@@ -3240,10 +3240,18 @@ public final class SteelMetalSolver {
     ) {
         guard threads > 0 else { return }
         enc.setComputePipelineState(pipeline)
-        let tg =
-            threadgroup > 0
-            ? threadgroup
-            : min(pipeline.maxTotalThreadsPerThreadgroup, 256)
+        let tg: Int
+        if threadgroup > 0 {
+            tg = min(threadgroup, pipeline.maxTotalThreadsPerThreadgroup)
+        } else {
+            var width = min(pipeline.maxTotalThreadsPerThreadgroup, 256)
+            // Keep at least 64 threadgroups (down to one 32-lane SIMD group) so
+            // small per-world and per-articulation dispatches saturate multi-core GPUs.
+            while width > 32 && threads < width * 64 {
+                width >>= 1
+            }
+            tg = max(width, 1)
+        }
         enc.dispatchThreads(
             MTLSize(width: threads, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: tg, height: 1, depth: 1))

@@ -1030,6 +1030,10 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
     {
 #if STEEL_DEVICE_DYNAMICS_SCRATCH
         device float (*ft)[6] = subtreeForce;
+#elif !STEEL_HAS_JOINT_FRICTION_LOAD
+        // bodyV is dead after the forward RNEA pass; reuse it for subtree forces
+        // to avoid an extra 64x6 private stack allocation per thread.
+        thread float (*ft)[6] = bodyV;
 #else
         float ft[STEEL_DYNAMICS_JOINTS > 64 ? STEEL_DYNAMICS_JOINTS : 64][6];
 #endif
@@ -3076,12 +3080,7 @@ inline int steel_closure_row_count(int rotationKind, float impedance) {
 }
 
 // Row init helper: zero J row + defaults on append.
-#define BEGIN_ROW()                                                                                                    \
-    {                                                                                                                  \
-        device float* Jr = rowJ + steel_row_slot(w, uint(count), P.worldCount) * ROW_STRIDE;                           \
-        for (int d0 = 0; d0 < ROW_STRIDE; d0++)                                                                        \
-            Jr[d0] = 0;                                                                                                \
-    }                                                                                                                  \
+#define BEGIN_ROW_HEADER()                                                                                             \
     rowBlockMeta[(w * MAX_ROWS + count) * 8 + 0] = -1;                                                                 \
     rowBlockMeta[(w * MAX_ROWS + count) * 8 + 1] = 0;                                                                  \
     rowBlockMeta[(w * MAX_ROWS + count) * 8 + 2] = -1;                                                                 \
@@ -3092,6 +3091,26 @@ inline int steel_closure_row_count(int rotationKind, float impedance) {
     rowRest[w * MAX_ROWS + count] = 0;                                                                                 \
     rowTargetVel[w * MAX_ROWS + count] = 0;                                                                            \
     rowParent[w * MAX_ROWS + count] = -1;
+
+#define BEGIN_ROW()                                                                                                    \
+    {                                                                                                                  \
+        device float* Jr = rowJ + steel_row_slot(w, uint(count), P.worldCount) * ROW_STRIDE;                           \
+        for (int d0 = 0; d0 < ROW_STRIDE; d0++)                                                                        \
+            Jr[d0] = 0;                                                                                                \
+    }                                                                                                                  \
+    BEGIN_ROW_HEADER()
+
+#if STEEL_HAS_CONTACT_TREE
+#define BEGIN_ROW_SLOT0(width) BEGIN_ROW()
+#else
+#define BEGIN_ROW_SLOT0(width)                                                                                         \
+    {                                                                                                                  \
+        device float* Jr = rowJ + steel_row_slot(w, uint(count), P.worldCount) * ROW_STRIDE;                           \
+        for (int d0 = 0; d0 < (width); d0++)                                                                           \
+            Jr[d0] = 0;                                                                                                \
+    }                                                                                                                  \
+    BEGIN_ROW_HEADER()
+#endif
 
 inline void steel_write_closure_rows(int c,
                                      int count,
@@ -3354,7 +3373,7 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
                 demanded++;
                 if (count >= rowLimit)
                     continue;
-                BEGIN_ROW();
+                BEGIN_ROW_SLOT0(artWidth);
                 int gi = w * MAX_ROWS + count;
                 rowBlockMeta[gi * 8 + 0] = artBase;
                 rowBlockMeta[gi * 8 + 1] = artWidth;
@@ -3386,10 +3405,11 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
                 continue;
             float error = controls[d] - q[cs + d - ds];
 
-            BEGIN_ROW();
+            int artWidth = artDofCount[art];
+            BEGIN_ROW_SLOT0(artWidth);
             int gi = w * MAX_ROWS + count;
             rowBlockMeta[gi * 8] = artBase;
-            rowBlockMeta[gi * 8 + 1] = artDofCount[art];
+            rowBlockMeta[gi * 8 + 1] = artWidth;
             (J + uint(count) * rowStep)[d - artBase] = 1.0f;
             rowType[gi] = ROW_DRIVE;
 #if STEEL_DRIVE_VELOCITY_LIMITS
@@ -3424,10 +3444,11 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
             demanded++;
             if (count >= rowLimit)
                 continue;
-            BEGIN_ROW();
+            int artWidth = artDofCount[art];
+            BEGIN_ROW_SLOT0(artWidth);
             int gi = w * MAX_ROWS + count;
             rowBlockMeta[gi * 8] = artBase;
-            rowBlockMeta[gi * 8 + 1] = artDofCount[art];
+            rowBlockMeta[gi * 8 + 1] = artWidth;
             (J + uint(count) * rowStep)[d - artBase] = 1.0f;
             rowType[gi] = ROW_JOINT_FRICTION;
             rowRest[gi] = min(friction * P.dt, FLT_MAX);
