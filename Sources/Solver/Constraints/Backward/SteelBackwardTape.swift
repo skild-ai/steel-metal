@@ -108,9 +108,6 @@ public final class SteelBackwardTape {
     ) throws {
         let solver = resident.solver, m = solver.model, w = m.worldCount
         func fail(_ reason: String) -> SteelConfigurationError { .unsupported("serial backward tape: " + reason) }
-        guard !solver.options.pinchBlocks else {
-            throw fail("pinchBlocks are not supported")
-        }
         guard !solver.options.patchWrenchContacts else {
             throw fail("patchWrenchContacts are not supported")
         }

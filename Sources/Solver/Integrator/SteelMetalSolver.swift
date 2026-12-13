@@ -1529,8 +1529,11 @@ public final class SteelMetalSolver {
     func recordConstraintSolution(
         recordingEndpoint: Bool = false, _ advance: () throws -> Void
     ) throws -> SteelConstraintSolutionTape {
-        guard !options.pinchBlocks else {
-            throw SteelConfigurationError.unsupported("constraint solution recording does not support pinchBlocks")
+        guard pinchBlocks == nil || recordingEndpoint else {
+            throw SteelConfigurationError.unsupported("pinch blocks require physical endpoint rows")
+        }
+        guard !options.patchWrenchContacts, articulatedTorsionK == nil else {
+            throw SteelConfigurationError.unsupported("unsupported patch wrench or articulated torsion rows")
         }
         guard propagation == nil else {
             throw SteelConfigurationError.unsupported("constraint solution recording requires the immediate solver")
@@ -3429,10 +3432,12 @@ public final class SteelMetalSolver {
                 enc.setBuffer(bRowLambda, offset: 0, index: 3)
                 dispatch(enc, unpackImpulses, threads: model.worldCount * maxRows)
             }
+            // The block correction consumes the PGS endpoint. Preserve both sides on tape.
+            try pass?.captureEnd(self, encoder: enc)
             if let pinch = pinchBlocks, pp.velocityPass == 0, pp.iterations > 0 {
                 pinch.encodeSolve(self, enc, params: &pp, rhs: rhs)
+                try pass?.capturePinch(self, encoder: enc, blocks: pinch)
             }
-            try pass?.captureEnd(self, encoder: enc)
         }
         func dispatchSolve(_ gsSolve: MTLComputePipelineState) {
             enc.setComputePipelineState(gsSolve)

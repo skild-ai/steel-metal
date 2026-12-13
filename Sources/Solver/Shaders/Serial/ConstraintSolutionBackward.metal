@@ -144,6 +144,55 @@ template <bool Wide = false> inline void steel_adjoint_fence() {
     else simdgroup_barrier(mem_flags::mem_device);
 }
 
+// One header per world, then one (one-based group, pooled load key) per
+// contact row. Reconstruct the load key from the block-local APG mask:
+// splitting a large component can put part of a friction patch outside it.
+kernel void steel_capture_pinch(constant Params& p [[buffer(0)]],
+                                const device int* meta [[buffer(1)]],
+                                const device int* counts [[buffer(2)]],
+                                const device int* groups [[buffer(3)]],
+                                const device int* starts [[buffer(4)]],
+                                const device int* ids [[buffer(5)]],
+                                const device float* mu [[buffer(6)]],
+                                const device ulong* masks [[buffer(7)]],
+                                device int2* plan [[buffer(8)]],
+                                uint w [[thread_position_in_grid]]) {
+    if (w >= p.worldCount) return;
+    plan[w] = int2(groups[w], 0);
+    if (!groups[w]) return;
+    const int base = w * MAX_ROWS;
+    device int2* rows = plan + p.worldCount + base;
+    for (int i = 0; i < min(counts[w], int(MAX_ROWS)); ++i) rows[i] = 0;
+    starts += w * (PINCH_KMAX + 1);
+    ids += w * 3 * PINCH_KMAX;
+    mu += w * 3 * PINCH_KMAX;
+    masks += w * 3 * PINCH_KMAX;
+    for (int group = 0; group < groups[w]; ++group) {
+        const int first = starts[group], last = starts[group + 1];
+        for (int a = first; a < last; ++a) {
+            const int row = ids[a];
+            int load = 0;
+            if (mu[a] < 0) {
+                int normal = first + int(-mu[a] + 0.5f) - 1;
+                int t1 = ids[normal + 1];
+                if (ids[normal + 2] != t1 + 1) plan[w].y = -1;
+                const int key = meta[(base + t1) * 8 + 5];
+                if (key > 0) {
+                    const int offset = key >> FP_LOAD_SHIFT;
+                    int mask = 0;
+                    for (int b = first; b < last; ++b) {
+                        if (!(masks[normal] & (1ull << (b - first)))) continue;
+                        int bit = ids[b] - offset;
+                        if (bit >= 0 && bit < FP_LOAD_SHIFT) mask |= 1 << bit;
+                    }
+                    if (mask) load = (offset << FP_LOAD_SHIFT) | mask;
+                }
+            }
+            rows[row] = int2(group + 1, load);
+        }
+    }
+}
+
 struct SteelConstraintAdjoint {
     constant Params& p;
     int world, rows, base, dofBase, dofs, lane;
@@ -162,6 +211,11 @@ struct SteelConstraintAdjoint {
     device int* rowStarts;
     device int* rowIncidence;
     const device int* driveEntries;
+    const device int2* pinchRows;
+
+    int loadKey(int i) const {
+        return pinchRows ? pinchRows[i].y : meta[8 * (base + i) + 5];
+    }
 
 #if !STEEL_FACTOR_ROWS
     // The regular Jacobian product handles empty and multi-coordinate drives.
@@ -182,7 +236,7 @@ struct SteelConstraintAdjoint {
 
     float jacobianSpeed(int i) const {
 #if !STEEL_FACTOR_ROWS
-        int g = base + i, entry = driveEntries[i];
+        int g = base + i, entry = pinchRows ? -1 : driveEntries[i];
         if (entry >= 0) {
             int d = meta[8 * g + 2 * (entry / BLOCK_DOFS)] - dofBase + entry % BLOCK_DOFS;
             return J[g * ROW_STRIDE + entry] * scratchVelocity[d];
@@ -207,7 +261,7 @@ struct SteelConstraintAdjoint {
     }
 
     float loadDirection(int i, const device float* source) const {
-        const int g = base + i, load = meta[8 * g + 5];
+        const int g = base + i, load = loadKey(i);
         if (p.newtonFriction != 2 || load == 0) {
             int row = base + parent[g];
             return solution[row] + steel_contact_pull(row, meta) > 0 ? source[row - base] * scale[row - base] : 0;
@@ -345,7 +399,7 @@ struct SteelConstraintAdjoint {
                 const int g = base + i;
                 float load = -projection[i].load * physical[i];
                 if (load != 0)
-                    steel_constraint_load_pull(p, world, parent[g], meta[8 * g + 5], load, meta, solution, result - base);
+                    steel_constraint_load_pull(p, world, parent[g], loadKey(i), load, meta, solution, result - base);
             }
         gather<Wide>(J, rowBar, scratchVelocity);
         for (int i = lane; i < rows; i += steel_adjoint_lanes<Wide>())
@@ -742,7 +796,7 @@ inline bool steel_classify_normal_bounds(thread const SteelConstraintAdjoint& a,
 }
 
 inline float steel_adjoint_load_coefficient(thread const SteelConstraintAdjoint& a, int i, int row) {
-    int g = a.base + i, load = a.meta[8 * g + 5];
+    int g = a.base + i, load = a.loadKey(i);
     bool compressive = a.solution[a.base + row] + steel_contact_pull(a.base + row, a.meta) > 0;
     if (a.p.newtonFriction != 2 || load == 0)
         return float(compressive && a.parent[g] == row);
@@ -854,7 +908,7 @@ inline bool steel_direct_constraint_adjoint(thread const SteelConstraintAdjoint&
             if (!a.active(i)) continue;
             rows[column++] = i;
 #if !STEEL_FACTOR_ROWS
-            hasDrive |= a.driveEntries[i] >= 0;
+            hasDrive |= !a.pinchRows && a.driveEntries[i] >= 0;
 #endif
         }
 #if !STEEL_FACTOR_ROWS
@@ -1186,9 +1240,20 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
     device float* vbar = velocityBar + seed * p.dofCount + dofBase;
     device float* impulses = impulseBar + seedBase;
     device float* rhs = rhsBar + seedBase;
+    // The low two bits select geometry derivatives. The remaining bits
+    // select a single block of the final position correction, or zero for PGS.
+    const int group = int(options.x >> 2);
+    const device int2* plan = reinterpret_cast<const device int2*>(closure);
+    if (group && group > plan[world].x) return;
+    if (group && plan[world].y) {
+        if (lane == 0) status[id] = -3;
+        return;
+    }
+    const device int2* pinchRows = group ? plan + p.worldCount + base : nullptr;
+    device float* blockSpeed = incomingBar + seed * p.dofCount + dofBase;
     if (preparesRows) {
         for (int d = int(lane); d < n; d += constraintAdjointLanes) incomingBar[seed * p.dofCount + dofBase + d] = 0;
-        for (int i = int(lane); i < m; i += constraintAdjointLanes) rhs[i] = 0;
+        if (!group) for (int i = int(lane); i < m; i += constraintAdjointLanes) rhs[i] = 0;
     }
     if (status[id] || m == 0 || (p.velocityPass == 2 && counts[2 * p.worldCount + world] == 0)
         || (p.positionPhase == 2 && counts[3 * p.worldCount + world] == 0))
@@ -1222,15 +1287,33 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
     // row slots for the drive coordinates during assembly and residual checks.
     device int* driveEntries = reinterpret_cast<device int*>(rhs);
     SteelConstraintAdjoint A{p, world, m, base, dofBase, n, int(lane), meta, parent, type, J, Y, solution,
-                             projection, regularizer, scale, scratchVelocity, rowBar, roots, starts, incidence, driveEntries};
+                             projection, regularizer, scale, scratchVelocity, rowBar, roots, starts, incidence, driveEntries, pinchRows};
     if (preparesRows) {
         for (int i = int(lane); i < m; i += constraintAdjointLanes) {
             scale[i] = rsqrt(max(diag[base + i], p.cfm));
 #if !STEEL_FACTOR_ROWS
-            driveEntries[i] = type[base + i] == ROW_DRIVE ? A.singleDriveEntry(i) : -1;
+            if (!group) driveEntries[i] = type[base + i] == ROW_DRIVE ? A.singleDriveEntry(i) : -1;
 #endif
         }
-        if (lane == 0) {
+        if (group) {
+            // Blocks have disjoint impulse rows but can move shared DOFs.
+            // Undo later blocks' deltas to recover this block's endpoint.
+            for (int d = int(lane); d < n; d += constraintAdjointLanes) {
+                float v = endSpeed[dofBase + d];
+                if (group < plan[world].x) {
+                    for (int i = 0; i < m; ++i) {
+                        if (pinchRows[i].x <= group) continue;
+                        int g = base + i;
+                        for (int slot = 0; slot < 2; ++slot) {
+                            int k = 8 * g + 2 * slot, j = dofBase + d - meta[k];
+                            if (j >= 0 && j < meta[k + 1])
+                                v -= Y[g * ROW_STRIDE + slot * BLOCK_DOFS + j] * (solution[g] - initial[g]);
+                        }
+                    }
+                }
+                blockSpeed[d] = scratchVelocity[d] = v;
+            }
+        } else if (lane == 0) {
             for (int d = 0; d < n; ++d) scratchVelocity[d] = endSpeed[dofBase + d];
 #if STEEL_FACTOR_ROWS
             steel_factor_velocity<1>(true, scratchVelocity, dofBase, n, 0, dofArt, dofArt, artWidth, factorOffsets, L);
@@ -1239,7 +1322,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
         steel_adjoint_fence();
         // These solve buffers are idle until the projections are complete. The sparse
         // path restores the zero incoming cotangent before it returns.
-        bool released = steel_classify_normal_bounds(A, type, diag, bias, flags, physical,
+        bool released = !group && steel_classify_normal_bounds(A, type, diag, bias, flags, physical,
                                                      reinterpret_cast<device int*>(activeSeed), direct, directCapacity,
                                                      rowBar, incomingBar + seed * p.dofCount + dofBase);
         if (released) {
@@ -1266,6 +1349,58 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
             float3 peak = 0;
             for (int i = 0; i < m; ++i) {
                 const int g = base + i, t = type[g];
+                if (group) {
+                    // Pinch APG projects positive normal impulses, then joint
+                    // tangent disks. Its RHS includes the tangential targets
+                    // even on a sliding branch. Nonmembers pass through unchanged.
+                    projection[i] = {};
+                    regularizer[i] = 0;
+                    if (pinchRows[i].x != group) continue;
+                    if (t == ROW_CONTACT) {
+                        float reg = (as_type<uint>(flags[g]) & CONTACT_HARD_TARGET)
+                            ? 0.f : p.contactRegularization * max(0.f, diag[g] - p.cfm);
+                        regularizer[i] = reg + contactImplicitReg * diag[g];
+                        float h = 1.f / max(diag[g] + reg, FLT_MIN);
+                        if (solution[g] > 0) {
+                            projection[i].impulse.x = 1;
+                            projection[i].speed.x = h;
+                            projection[i].usesRHS = true;
+                        }
+                        if (steel_collect_residuals) {
+                            float r = rowSpeed[i] + bias[g] + reg * solution[g];
+                            peak.x = max(peak.x, abs(min(r, solution[g] / h)));
+                        }
+                        continue;
+                    }
+                    float load = steel_friction_load(p, world, parent[g], A.loadKey(i), solution, meta);
+                    float friction = p.frictionEnabled ? max(mu[g], 0.f) : 0.f;
+                    float radius = friction * load;
+                    float h = 2.f / max(diag[g] + diag[g + 1], FLT_MIN);
+                    float2 x(solution[g], solution[g + 1]);
+                    float2 speed = float2(rowSpeed[i], rowSpeed[i + 1]) + float2(bias[g], bias[g + 1]);
+                    if (steel_collect_residuals) {
+                        float2 trial = x - h * speed;
+                        float2 projected = trial * min(1.f, radius / max(length(trial), FLT_MIN));
+                        peak.y = max(peak.y, length(x - projected) / h);
+                    }
+                    float2x2 slope = float2x2(radius > 0 ? 1.f : 0.f);
+                    float2 loadSlope = 0;
+                    bool sliding = radius > 0 && length(x) >= .999f * radius && length(x) > 1e-7f;
+                    if (sliding) {
+                        float2 u = normalize(x);
+                        float mag = radius + h * abs(dot(speed, u)) + contactImplicitReg * radius;
+                        slope = (radius / mag) * (float2x2(1.f) - float2x2(u.x * u, u.y * u));
+                        loadSlope = friction * u;
+                    }
+                    for (int axis = 0; axis < 2; ++axis) {
+                        float2 pair = axis == 0 ? slope[0] : slope[1].yx;
+                        projection[i + axis] = {pair, h * pair, float2(0), loadSlope[axis],
+                                                axis == 0 ? 1 : -1, float3(0), true, false};
+                        regularizer[i + axis] = sliding ? 0.f : contactImplicitReg * diag[g + axis];
+                    }
+                    ++i;
+                    continue;
+                }
                 const bool closureRow = steel_closure_row(t);
                 bool independent = diag[g] > p.cfm * 4;
                 if (closureRow) {
@@ -1463,7 +1598,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     float operatorNorm = 0;
-    const float contactRelThreshold = contactImplicitReg > 0.f ? 0.f : (iterations <= 6 ? 2e-2f : 0.f);
+    const float contactRelThreshold = group || contactImplicitReg > 0.f ? 0.f : (iterations <= 6 ? 2e-2f : 0.f);
     const bool skipRefinement = contactRelThreshold > 0.f || contactImplicitReg > 0.f;
     bool factorized = false, converged = false;
     if (activeCount > directCapacity && activeCount <= overflowCapacity) {
@@ -1513,7 +1648,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
     if (!converged && !steel_solve_constraint_adjoint(A, activeCount, activeSeed, z, basis, physical, usedRoundoff)) {
         // Automatic damped QR fallback for ill-conditioned multi-contact systems (instead of
         // aborting the whole batch with status -2).
-        if (activeCount <= directCapacity && contactImplicitReg == 0.f) {
+        if (!group && activeCount <= directCapacity && contactImplicitReg == 0.f) {
             const float fallbackReg = 1e-2f;
             for (int i = int(lane); i < m; i += constraintAdjointLanes) {
                 const int g = base + i, t = type[g];
@@ -1560,17 +1695,18 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
     device float* prior = incomingBar + seed * p.dofCount + dofBase;
     for (int i = int(lane); i < m; i += constraintAdjointLanes) {
         float speedBar = -A.residualBar(i, z);
-        rhs[i] = projection[i].usesRHS ? speedBar : 0;
+        if (!group || pinchRows[i].x == group) rhs[i] = projection[i].usesRHS ? speedBar : 0;
         rowBar[i] = speedBar;
         physical[i] = A.incidentBar(i, z);
     }
     steel_adjoint_fence();
     A.gather(J, rowBar, vbar, true);
-    A.gather(J, physical, prior);
-    const uint geometry = options.x;
-    const bool appliesInitial = !p.velocityPass && !p.positionPhase;
+    if (!group) A.gather(J, physical, prior);
+    const uint geometry = options.x & 3u;
+    const bool appliesInitial = !group && !p.velocityPass && !p.positionPhase;
     for (int i = int(lane); i < m; i += constraintAdjointLanes) {
         const int g = base + i, t = type[g];
+        if (group && pinchRows[i].x != group) continue;
         impulses[i] = projection[i].held ? z[i] : 0;
         if (!appliesInitial)
             impulses[i] -= steel_row_dot<1>(g, meta, Y, dofBase, 0, vbar);
@@ -1601,7 +1737,8 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                 if (sibling > 0)
                     responseBar[entry] += crossMetric * J[(g + 1) * ROW_STRIDE + k];
                 if (geometry == 3) {
-                    jacobianBar[entry] += -A.residualBar(i, z) * endSpeed[dofBase + start + d]
+                    float v = group ? blockSpeed[start + d] : endSpeed[dofBase + start + d];
+                    jacobianBar[entry] += -A.residualBar(i, z) * v
                         + A.incidentBar(i, z) * incidentSpeed[dofBase + start + d] + diagonal * Y[g * ROW_STRIDE + k];
                     if (sibling < 0)
                         jacobianBar[entry] += crossMetric * Y[(g - 1) * ROW_STRIDE + k];

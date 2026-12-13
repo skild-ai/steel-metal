@@ -6,7 +6,7 @@ import Scene
 @testable import Solver
 
 final class SteelBackwardTapeTests: XCTestCase {
-    func testTapeRejectsPinchBlocks() throws {
+    func testTapeAllowsPinchWithoutEligibleContacts() throws {
         let slider = SteelArticulation(
             bodies: [SteelBody(mass: 1, inertia: F3(repeating: 0.1))],
             joints: [SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(1, 0, 0))])
@@ -14,9 +14,10 @@ final class SteelBackwardTapeTests: XCTestCase {
         var options = SteelOptions()
         options.pinchBlocks = true
         let resident = try SteelResidentSolver(model: model, initialState: SteelState(model: model), options: options)
-        XCTAssertThrowsError(try SteelBackwardTape(resident: resident)) { error in
-            XCTAssertEqual(error as? SteelConfigurationError, .unsupported("serial backward tape: pinchBlocks are not supported"))
-        }
+        let tape = try SteelBackwardTape(resident: resident)
+        try tape.record(substeps: 1, dt: 0.01) { try resident.run(steps: 1, dt: 0.01) }
+        XCTAssertEqual(tape.constraintSolution?.passes.first?.pinchCount, 0)
+        XCTAssertNoThrow(try tape.recordedBuffer(.executedResponse))
     }
 
     func testTapeRejectsPatchWrenchContacts() throws {
