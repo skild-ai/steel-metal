@@ -501,12 +501,31 @@ final class MeshSDFTests: XCTestCase {
         let overflow = try XCTUnwrap(stream.overflow)
         XCTAssertEqual(stream.contactStride, 8)
         XCTAssertEqual(overflow.rowCapacity, collisionMaxContacts - 8)
-        XCTAssertEqual(stream.records.length / MemoryLayout<RigidContactRecord>.stride,
+        XCTAssertGreaterThanOrEqual(stream.records.length / MemoryLayout<RigidContactRecord>.stride,
                        stream.pairCapacity * 8 + overflow.rowCapacity)
         XCTAssertEqual(stream.pairCount, 17)
         let shapes = stream.pairShapes.contents().assumingMemoryBound(to: SIMD2<Int32>.self)
         let counts = stream.pairContactCounts.contents().assumingMemoryBound(to: UInt32.self)
-        let rows = stream.records.contents().assumingMemoryBound(to: RigidContactRecord.self)
+        let rowStaging: MTLBuffer?
+        let rows: UnsafeMutablePointer<RigidContactRecord>
+        if stream.records.storageMode == .private {
+            let inlineBytes = stream.pairCount * 8 * MemoryLayout<RigidContactRecord>.stride
+            let staging = try XCTUnwrap(stream.records.device.makeBuffer(length: inlineBytes, options: .storageModeShared))
+            let queue = try XCTUnwrap(stream.records.device.makeCommandQueue())
+            let cmd = try XCTUnwrap(queue.makeCommandBuffer())
+            producer.syncRigidSparseMappings(to: cmd)
+            let blit = try XCTUnwrap(cmd.makeBlitCommandEncoder())
+            blit.copy(from: stream.records, sourceOffset: 0, to: staging, destinationOffset: 0, size: inlineBytes)
+            blit.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            rowStaging = staging
+            rows = staging.contents().assumingMemoryBound(to: RigidContactRecord.self)
+        } else {
+            rowStaging = nil
+            rows = stream.records.contents().assumingMemoryBound(to: RigidContactRecord.self)
+        }
+        _ = rowStaging
         for pair in 0..<stream.pairCount where shapes[pair].x > 1 {
             XCTAssertEqual(counts[pair], 4)
             XCTAssertEqual(rows[pair * 8].shapeA, shapes[pair].x)

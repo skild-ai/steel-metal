@@ -18,6 +18,24 @@ private func meshContactLayoutDefines(capacity: Int) -> String {
 /// support-mapping switches so both solvers compute the same contacts.
 final class CollisionShaderLibrary {
     let pipelines: [String: MTLComputePipelineState]
+    private let pairsLibrary: MTLLibrary
+    private let differentialLock = NSLock()
+    private var portalPipelines: (MTLComputePipelineState, MTLComputePipelineState)?
+
+    func portalDifferentialPipelines() throws -> (MTLComputePipelineState, MTLComputePipelineState) {
+        differentialLock.lock()
+        defer { differentialLock.unlock() }
+        if let portalPipelines { return portalPipelines }
+        func pipeline(_ name: String) throws -> MTLComputePipelineState {
+            guard let function = pairsLibrary.makeFunction(name: name) else {
+                throw RigidContactGPUProducer.ProducerError.kernelMissing(name)
+            }
+            return try pairsLibrary.device.makeLabeledPipeline(function)
+        }
+        let result = try (pipeline("index_portal_manifolds"), pipeline("record_portal_differentials"))
+        portalPipelines = result
+        return result
+    }
 
     static let kernelNames: Set<String> = [
         "scan_blocks", "scan_block_sums", "scan_add_offsets", "scan_prepare_pairs",
@@ -85,7 +103,8 @@ final class CollisionShaderLibrary {
         let base = prefix + (meshSDF ? "#define HAS_CURVED 1u\n" : "") + (try text(urls.filter {
             (meshSDF || !Self.meshSourceFiles.contains($0.lastPathComponent))
                 // The mesh query runs the shared narrow phase on mesh triangles.
-                && (meshSDF ? $0.lastPathComponent != "PairNarrowPhase.metal"
+                        && $0.lastPathComponent != "PortalDifferential.metal"
+                        && (meshSDF ? $0.lastPathComponent != "PairNarrowPhase.metal"
                             : !Self.pairSourceFiles.contains($0.lastPathComponent))
                 // The mesh contacts use the support maps; otherwise they live in the pair library only.
                 && (meshSDF || $0.lastPathComponent != "SupportMapping.metal")
@@ -117,6 +136,7 @@ final class CollisionShaderLibrary {
         } catch {
             throw RigidContactGPUProducer.ProducerError.shaderCompile("\(error)")
         }
+        pairsLibrary = libraries[1]
         let kernels = (meshSDF ? Self.kernelNames.union(["np_collide_mesh_sdf"]) : Self.kernelNames).sorted()
         let jobs = kernels.map { (library: libraries[0], name: $0) } + [(library: libraries[1], name: Self.pairKernel)]
         let built = try concurrentMap(jobs.count) { index -> MTLComputePipelineState in
@@ -133,11 +153,14 @@ final class CollisionShaderLibrary {
     static let bundleName = "steel-metal_Collision.bundle"
     static let meshSourceFiles: Set<String> = ["MeshContacts.metal"]
     /// The pair narrow phase's own sources: its library, and the colored step's packed narrow phase.
-    static let pairSourceFiles: Set<String> = ["PackedNarrowPhaseSupport.metal", "PackedNarrowPhase.metal", "PairNarrowPhase.metal"]
+    static let pairSourceFiles: Set<String> = [
+        "PackedNarrowPhaseSupport.metal", "PortalRefinement.metal", "PackedNarrowPhase.metal", "PairNarrowPhase.metal",
+    ]
     /// The pair library, in order.
     static let pairLibraryFiles = [
         "CollisionTypes.metal", "SupportMapping.metal", "ManifoldWriter.metal", "PackedNarrowPhaseSupport.metal",
-        "PackedNarrowPhase.metal", "PairNarrowPhase.metal",
+        "PortalRefinement.metal", "PackedNarrowPhase.metal", "PairNarrowPhase.metal", "PortalGeometryRecord.metal",
+        "PortalDifferential.metal",
     ]
 
     /// Explicit compilation order of the collision shader sources.
@@ -149,11 +172,14 @@ final class CollisionShaderLibrary {
         "NarrowPhase/SupportMapping.metal",
         "Manifold/ManifoldWriter.metal",
         "NarrowPhase/PackedNarrowPhaseSupport.metal",
+        "NarrowPhase/PortalRefinement.metal",
         "NarrowPhase/PackedNarrowPhase.metal",
         "NarrowPhase/MeshContacts.metal",
         "NarrowPhase/NarrowPhase.metal",
         "Stream/ContactExport.metal",
         "NarrowPhase/PairNarrowPhase.metal",
+        "Stream/PortalGeometryRecord.metal",
+        "NarrowPhase/PortalDifferential.metal",
     ]
 
     /// The collision shader sources. SwiftPM's generated `Bundle.module`
@@ -225,7 +251,18 @@ package func convexQueryMetalSource() throws -> String {
 /// The packed-scene narrow phase: every pair's geometry, for solvers that keep shapes, hulls and
 /// poses in packed scene tables and provide the layout and the pair kernel themselves.
 package func packedNarrowPhaseMetalSource() throws -> String {
-    guard let url = try CollisionShaderLibrary.sourceURLs().first(where: { $0.lastPathComponent == "PackedNarrowPhase.metal" })
+    let urls = try CollisionShaderLibrary.sourceURLs().filter {
+        ["PortalRefinement.metal", "PackedNarrowPhase.metal"].contains($0.lastPathComponent)
+    }
+    return try urls.map { try String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")
+}
+
+/// Shared collision and solver layout for the short-lived convex-witness differential.
+package func portalGeometryRecordMetalSource() throws -> String {
+    guard
+        let url = try CollisionShaderLibrary.sourceURLs().first(where: {
+            $0.lastPathComponent == "PortalGeometryRecord.metal"
+        })
     else { throw CocoaError(.fileNoSuchFile) }
     return try String(contentsOf: url, encoding: .utf8)
 }

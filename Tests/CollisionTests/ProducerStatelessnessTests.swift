@@ -44,9 +44,25 @@ final class ProducerStatelessnessTests: XCTestCase {
     /// contact slots (unused slots of a pair are never read).
     private func raw(_ producer: RigidContactGPUProducer) throws -> [UInt8] {
         let stream = try producer.detectRigidContactsMetal()
+        let device = stream.records.device
+        let queue = device.makeCommandQueue()
         var bytes: [UInt8] = []
         func append(_ buffer: MTLBuffer, _ offset: Int, _ count: Int) {
-            bytes += Array(UnsafeRawBufferPointer(start: buffer.contents() + offset, count: count))
+            guard count > 0 else { return }
+            if buffer.storageMode == .private {
+                guard let staging = device.makeBuffer(length: count, options: .storageModeShared),
+                      let cmd = queue?.makeCommandBuffer(),
+                      let blit = cmd.makeBlitCommandEncoder()
+                else { return }
+                producer.syncRigidSparseMappings(to: cmd)
+                blit.copy(from: buffer, sourceOffset: offset, to: staging, destinationOffset: 0, size: count)
+                blit.endEncoding()
+                cmd.commit()
+                cmd.waitUntilCompleted()
+                bytes += Array(UnsafeRawBufferPointer(start: staging.contents(), count: count))
+            } else {
+                bytes += Array(UnsafeRawBufferPointer(start: buffer.contents() + offset, count: count))
+            }
         }
         let counts = stream.pairContactCounts.contents().assumingMemoryBound(to: UInt32.self)
         for pair in 0..<stream.pairCount {

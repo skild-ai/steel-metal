@@ -131,7 +131,7 @@ kernel void steel_articulated_torsion(constant Params& P [[buffer(0)]],
         if (radius <= 0) continue;
         ++requested;
 #if !STEEL_FAMILY_CAPACITY
-        if (count >= MAX_ROWS) continue;
+        if (count >= int(P.mappedMaxRows)) continue;
 #endif
         const int gi = base + count, index = meta[(base + lead) * 8 + 6], pair = index / SLOTS_PER_PAIR;
         int bodies[2] = {pairA[pair], pairB[pair]};
@@ -170,5 +170,8 @@ kernel void steel_articulated_torsion(constant Params& P [[buffer(0)]],
     rowCount[P.worldCount + w] = count;
 #else
     rowCount[P.worldCount + w] = requested;
+    if (P.mappedMaxRows < MAX_ROWS && requested > int(P.mappedMaxRows)) {
+        atomic_fetch_max_explicit((device atomic_int*)(rowCount + 4 * P.worldCount), requested, memory_order_relaxed);
+    }
 #endif
 }

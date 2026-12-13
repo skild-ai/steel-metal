@@ -16,6 +16,14 @@ using namespace metal;
 // and this file, with the colored step's support-mapping switches.
 // ============================================================================
 
+inline float npSpeculativeReach(thread const NPPair& p, thread const NPPairMargins& margins) {
+#if NPC_PREDICT
+    return 0.0f;
+#else
+    return min(0.25f, max(4.0f * margins.params.collisionMargin, 3.0f * min(abs(p.shapeA.w), abs(p.shapeB.w))));
+#endif
+}
+
 // The producer's buffers as the shared narrow phase reads them (PairGeometryUpload.swift).
 struct SerialPairScene {
     device const float4* records; // per collider: (Newton type, scale), (primitive kind, radius, half height, 0)
@@ -141,25 +149,40 @@ kernel void np_collide_pairs(
         const NPPair p = npLoadPair(pair, stA, stB, posLin, posAng, velLin, velAng, colliderOwner, shape,
                                     colliderLocalPosition, colliderLocalRotation);
         const NPPairMargins margins = npPairMargins(p, P, colliderLocalPosition, colliderFriction, velAng);
-#if NPC_PREDICT
-        // The predictive margin already covers the step's approach.
-        const float speculative = 0.0f;
-#else
-        // The reach the serial producer has always granted an approaching pair.
-        const float speculative =
-            min(0.25f, max(4.0f * margins.params.collisionMargin, 3.0f * min(abs(p.shapeA.w), abs(p.shapeB.w))));
-#endif
-        PackedNarrowPhase<SerialPairScene> narrow{
-            SerialPairScene{records, colliderHulls, hulls, hullBounds, hullEdges, vertices, planes, faces,
-                            faceVertices, edges, colliderLocalPosition, posLin, colliderOwner, P, pairs, pair,
-                            {p.centerA, p.centerB}, {p.qA, p.qB}, {p.vA, p.vB}, margins.params.collisionMargin,
-                            speculative, {}, {}, 0},
-            simd_width == lanes, lane_value, lane_index, &shared_best, &shared_edge, &shared_flag, &shared_segment,
-            ManifoldJob{}};
+        PackedNarrowPhase<SerialPairScene> narrow{SerialPairScene{records,
+                                                                  colliderHulls,
+                                                                  hulls,
+                                                                  hullBounds,
+                                                                  hullEdges,
+                                                                  vertices,
+                                                                  planes,
+                                                                  faces,
+                                                                  faceVertices,
+                                                                  edges,
+                                                                  colliderLocalPosition,
+                                                                  posLin,
+                                                                  colliderOwner,
+                                                                  P,
+                                                                  pairs,
+                                                                  pair,
+                                                                  {p.centerA, p.centerB},
+                                                                  {p.qA, p.qB},
+                                                                  {p.vA, p.vB},
+                                                                  margins.params.collisionMargin,
+                                                                  npSpeculativeReach(p, margins),
+                                                                  {},
+                                                                  {},
+                                                                  0},
+                                                  simd_width == lanes,
+                                                  lane_value,
+                                                  lane_index,
+                                                  &shared_best,
+                                                  &shared_edge,
+                                                  &shared_flag,
+                                                  &shared_segment,
+                                                  ManifoldJob{}};
         narrow.collide(gid, lane);
-        if (narrow.job.pending) {
-            narrow.run_manifold();
-        }
+        const uint portalSlot = narrow.job.pending ? narrow.run_manifold() : 0;
         if (lane != 0u) {
             continue;
         }
@@ -184,6 +207,6 @@ kernel void np_collide_pairs(
         const bool roundA = (shapeType[p.ia] & COLLIDER_WORLD_ROUND_ANCHOR) != 0u;
         const bool roundB = (shapeType[p.ib] & COLLIDER_WORLD_ROUND_ANCHOR) != 0u;
         npPublishManifold(view, p, roundA, roundB, gid, false, counters, manifolds, manifoldOfPair, manifoldCapacity,
-                          colliderFriction, P, nullptr);
+                          colliderFriction, P, nullptr, portalSlot);
     }
 }

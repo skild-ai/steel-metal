@@ -91,7 +91,7 @@ extern "C" {
 #endif
 
 /* See the version history above. */
-#define STEEL_ABI_VERSION 7u
+#define STEEL_ABI_VERSION 8u
 
 typedef int32_t steel_status;
 enum {
@@ -105,7 +105,8 @@ enum {
     STEEL_ERROR_INTERNAL = 7,
     STEEL_ERROR_NOT_AVAILABLE = 8, /* a component this build does not include (e.g. an importer for a file type) */
     STEEL_ERROR_ASSET = 9,         /* an asset file is unreadable, malformed or inconsistent */
-    STEEL_ERROR_UNSUPPORTED_FEATURE = 10 /* the model uses a feature the solver cannot represent */
+    STEEL_ERROR_UNSUPPORTED_FEATURE = 10, /* the model uses a feature the solver cannot represent */
+    STEEL_ERROR_ROW_CAPACITY = 11         /* constraint rows exceeded max_rows_per_world */
 };
 
 /* Library version, e.g. "0.2.0". Static storage. */
@@ -376,8 +377,8 @@ typedef struct steel_sim_desc {
     float dt;            /* seconds per solver substep */
     uint32_t iterations; /* position iterations */
     uint32_t velocity_iterations;
-    uint32_t max_rows_per_world;          /* constraint row capacity */
-    uint32_t max_contact_pairs_per_world; /* collision pipeline only */
+    uint32_t max_rows_per_world;          /* constraint row capacity (0 = auto-size from model) */
+    uint32_t max_contact_pairs_per_world; /* collision pipeline only (0 = auto-size from model) */
     /* Per-world constraint family budgets. All zero disables family caps; when any is nonzero,
        zero articulation/free_body default to 32/512 and zero propagation inherits their sum. */
     uint32_t articulation_constraint_max;
@@ -479,7 +480,7 @@ typedef struct steel_link_info {
 } steel_link_info;
 
 steel_status steel_model_get_link_info(const steel_model* model, uint32_t link, steel_link_info* out);
-/* Maximum substeps between serial collision refreshes. Probe batches always refresh every substep. */
+/* Maximum substeps between serial collision refreshes. */
 steel_status steel_sim_set_contact_refresh_substeps(steel_sim* sim, uint32_t substeps);
 steel_status steel_sim_get_link_info(const steel_sim* sim, uint32_t link, steel_link_info* out);
 
@@ -647,66 +648,41 @@ steel_status steel_sim_restore(steel_sim* sim, const steel_snapshot* snapshot, c
 uint64_t steel_snapshot_world_count(const steel_snapshot* snapshot);
 void steel_snapshot_destroy(steel_snapshot* snapshot);
 
-/* One reusable control-step tape. points_xyzw contains local center xyz and radius per link.
- * Terrain is center xyz followed by half-extents xyz for a box, or center.z for a plane. */
+/* One reusable implicit endpoint tape per physics substep. */
 typedef struct steel_backward_tape steel_backward_tape;
-steel_status steel_backward_create_scene(steel_sim* sim,
-                                const int32_t* links,
-                                const float* points_xyzw,
-                                uint32_t count,
-                                int32_t is_box,
-                                const float* terrain,
-                                float band,
-                                float friction,
-                                int32_t finite_difference, steel_backward_tape** out);
-/* As above, with an explicit positive contact barrier energy in joules per shape pair. */
-steel_status steel_backward_create_scene_with_barrier(steel_sim* sim, const int32_t* links,
-                                const float* points_xyzw, uint32_t count, int32_t is_box,
-                                const float* terrain, float band, float friction,
-                                float contact_barrier_energy, int32_t finite_difference, steel_backward_tape** out);
-steel_status steel_backward_anchor_points(steel_backward_tape* tape, uint32_t* count);
-steel_status steel_backward_anchor_lineage(steel_backward_tape* tape, uint32_t count, uint64_t* generation, uint64_t* origins, int32_t* indices);
-steel_status steel_backward_copy_anchor_derivatives(steel_backward_tape* tape, uint32_t index, float* out, uint64_t count);
-/* Create a serial simulator with the contact probe kernels. The descriptor ABI is shared with steel_sim_create. */
-steel_status steel_fd_sim_create(const steel_model* model, const steel_sim_desc* desc, steel_sim** out);
-/* A scratch serial sim contains base nominal worlds and 8 signed replicas per support.
- * For one support pass -1 for right. All worlds must receive identical replicated controls. */
-steel_status steel_fd_configure(steel_sim* sim, uint32_t base, int32_t left, int32_t right, float gap, float speed);
-/* As above, with one world-space unit gap direction (xyz) per support. NULL uses +z. */
-steel_status steel_fd_configure_directions(steel_sim* sim, uint32_t base, int32_t left, int32_t right,
-                                          float gap, float speed, const float* directions);
-/* Retained pre-integration solver velocity; release with steel_backward_release_buffer. */
-steel_status steel_fd_velocity(steel_sim* sim, void** buffer);
-/* HELD_INTERVAL preserves the hard contact cadence across a held control.
- * DEFER_CONTACT_SOLVE groups independent contact pullbacks for finish_batch. The flags may be combined. */
-enum { STEEL_BACKWARD_HELD_INTERVAL = 1, STEEL_BACKWARD_DEFER_CONTACT_SOLVE = 2 };
+steel_status steel_backward_create(steel_sim* sim, steel_backward_tape** out);
+/* HELD_INTERVAL preserves the hard contact cadence across a held control. */
+enum { STEEL_BACKWARD_HELD_INTERVAL = 1 };
 steel_status steel_backward_record_steps(steel_backward_tape* const* tapes, uint32_t count, int32_t flags, double* gpu_seconds);
-/* Finish deferred contact pullbacks on distinct tapes from the same simulator. */
-steel_status steel_backward_finish_batch(steel_backward_tape* const* tapes, uint32_t count);
-/* Drop recordings and deferred contact solves without submitting GPU work. */
-steel_status steel_backward_discard_batch(steel_backward_tape* const* tapes, uint32_t count);
 steel_status steel_backward_step(steel_backward_tape* tape, uint32_t substeps, double* gpu_seconds);
-/* World-major arrays within each plane. state_seeds: 2*dofs (pose tangent, velocity);
- * normal_seeds: sites or NULL; output: 5*dofs (pose tangent, velocity, pos/vel target, torque). */
-steel_status steel_backward_apply(steel_backward_tape* tape,
-                                  const float* state_seeds,
-                                  uint64_t dofs,
-                                  const float* normal_seeds,
-                                  uint64_t sites,
-                                  float* output,
-                                  double* gpu_seconds);
-steel_status steel_backward_get_normal_impulses(steel_backward_tape* tape, float* output, uint64_t sites);
-/* Absolute scaled residual for each world with the sign bit set when a damped adjoint was used. */
-steel_status steel_backward_get_contact_residuals(steel_backward_tape* tape, float* output, uint32_t worlds);
-/* Row capacity per world for the recorded basis and contact-geometry slopes. */
-steel_status steel_backward_get_contact_row_capacity(steel_backward_tape* tape, uint32_t* capacity);
+/* Hard endpoints in chronological order. Seeds [2,worlds,dofs] hold pose tangent and velocity.
+ * Output [count,5,worlds,dofs] holds pose tangent, velocity, position target, velocity target and joint torque.
+ * gpu_seconds, if provided, receives one duration per step. */
+steel_status steel_backward_apply_endpoint_sequence(steel_backward_tape* const* tapes, uint32_t count,
+    const float* seeds, uint64_t total_dofs, float* output, double* gpu_seconds);
+/* As above, also returns max residuals over executed passes, in [count,worlds,4] order:
+ * projected normal and tangential speed (m/s), angular friction speed (rad/s),
+ * and relative L2 residual of the equilibrated active adjoint system for the supplied seed.
+ * A [count,worlds,5] buffer additionally receives 1 if any pass needed the roundoff allowance. */
+steel_status steel_backward_apply_endpoint_sequence_with_residuals(steel_backward_tape* const* tapes,
+    uint32_t count, const float* seeds, uint64_t total_dofs, float* output, double* gpu_seconds,
+    float* residuals, uint64_t residual_float_count);
+/* Same VJP with caller-synchronized Metal seeds; release the result with steel_backward_release_buffer. */
+steel_status steel_backward_apply_endpoint_sequence_metal(steel_backward_tape* const* tapes, uint32_t count,
+    void* seeds, uint64_t byte_offset, uint64_t total_dofs, void** result);
+/* A cursor consumes unchanged intervals in reverse order, retaining contact impulse and anchor history.
+ * Inputs contain the full incoming state cotangent at the interval end. Same output layout as above. */
+typedef struct steel_backward_cursor steel_backward_cursor;
+steel_status steel_backward_cursor_create(steel_backward_tape* const* tapes, uint32_t count, steel_backward_cursor** cursor);
+/* Synchronous host buffers. Seeds [2,worlds,dofs], output [count,5,worlds,dofs]. */
+steel_status steel_backward_cursor_apply_host(steel_backward_cursor* cursor, uint32_t start, uint32_t count,
+    const float* seeds, uint64_t total_dofs, float* output);
+steel_status steel_backward_cursor_apply_metal(steel_backward_cursor* cursor, uint32_t start, uint32_t count,
+    void* seeds, uint64_t byte_offset, uint64_t total_dofs, void** result);
+void steel_backward_cursor_destroy(steel_backward_cursor* cursor);
+steel_status steel_backward_set_implicit_regularization(steel_backward_tape* tape, float regularization);
 /* Retained read-only Metal buffers, valid until tape reuse. Release with steel_backward_release_buffer. */
-enum {
-    STEEL_BACKWARD_FACTORS, STEEL_BACKWARD_PROBE_JACOBIAN, STEEL_BACKWARD_PROBE_SAMPLES, STEEL_BACKWARD_DRIVE_GAINS,
-    STEEL_BACKWARD_FREE_COLUMNS, STEEL_BACKWARD_EFFECTIVE_MASS, STEEL_BACKWARD_ACTIVE_DRIVES,
-    STEEL_BACKWARD_ROOT_QUATERNIONS = 9, STEEL_BACKWARD_SUPPORT_MODES, STEEL_BACKWARD_CONTACT_BASIS,
-    STEEL_BACKWARD_CONTACT_GEOMETRY, STEEL_BACKWARD_ANCHOR_BIRTH, STEEL_BACKWARD_ANCHOR_RESPONSE
-};
+enum { STEEL_BACKWARD_ROOT_QUATERNIONS, STEEL_BACKWARD_EXECUTED_RESPONSE };
 steel_status steel_backward_recorded_buffer(steel_backward_tape* tape, uint32_t index, void** buffer);
 void steel_backward_release_buffer(void* buffer);
 void steel_backward_destroy(steel_backward_tape* tape);
@@ -744,6 +720,17 @@ steel_status steel_sim_get_contact_forces(steel_sim* sim, steel_contact_force* o
 steel_status steel_sim_get_body_awake(steel_sim* sim, uint8_t* out, uint64_t count);
 
 steel_status steel_sim_get_world_status(const steel_sim* sim, uint8_t* out, uint64_t count);
+
+typedef struct steel_memory_usage {
+    uint64_t allocated_bytes;       /* Live Metal device.currentAllocatedSize */
+    uint64_t recommended_max_bytes; /* Metal device.recommendedMaxWorkingSetSize */
+    uint64_t sparse_resident_bytes; /* Physically mapped bytes across sparse buffers */
+    uint64_t sparse_virtual_bytes;  /* Virtual address space reserved across sparse buffers */
+    uint32_t mapped_rows_per_world; /* Currently mapped row capacity per world */
+    uint32_t max_rows_per_world;    /* Virtual row capacity ceiling per world */
+} steel_memory_usage;
+
+steel_status steel_sim_memory_usage(const steel_sim* sim, steel_memory_usage* out);
 
 #ifdef __cplusplus
 }

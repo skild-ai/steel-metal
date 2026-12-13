@@ -96,26 +96,11 @@ public func steelSimCreate(
     _ model: OpaquePointer?, _ desc: UnsafePointer<steel_sim_desc>?,
     _ out: UnsafeMutablePointer<OpaquePointer?>?
 ) -> steel_status {
-    createSim(model, desc, out, contactProbeKernels: false)
-}
-
-@_cdecl("steel_fd_sim_create")
-public func steelFDCreate(
-    _ model: OpaquePointer?, _ desc: UnsafePointer<steel_sim_desc>?,
-    _ out: UnsafeMutablePointer<OpaquePointer?>?
-) -> steel_status {
-    createSim(model, desc, out, contactProbeKernels: true)
-}
-
-private func createSim(
-    _ model: OpaquePointer?, _ desc: UnsafePointer<steel_sim_desc>?,
-    _ out: UnsafeMutablePointer<OpaquePointer?>?, contactProbeKernels: Bool
-) -> steel_status {
     steelCall {
         let builder = try unbox(model, SteelModelBuilder.self)
         guard let desc, let out else { throw SteelCError.invalid("desc or out is null") }
         out.pointee = nil
-        out.pointee = box(try SteelSimulation(builder: builder, desc: desc.pointee, contactProbeKernels: contactProbeKernels))
+        out.pointee = box(try SteelSimulation(builder: builder, desc: desc.pointee))
     }
 }
 
@@ -279,7 +264,7 @@ public func steelSimRestore(
         let held = try unbox(snapshot, SteelSnapshot.self)
         let selected = worlds == nil ? nil : try simulation.indices(worlds, count)
         try simulation.resident.restore(held.snapshot, worlds: selected)
-        simulation.invalidateAnchors(in: selected ?? Array(0..<simulation.worlds))
+        simulation.invalidateEndpoints(in: selected ?? Array(0..<simulation.worlds))
     }
 }
 
@@ -358,6 +343,17 @@ public func steelSimGetWorldStatus(
             throw SteelCError.invalid("status has \(count) entries, expected \(simulation.worlds)")
         }
         for (index, value) in try simulation.worldStatus().enumerated() { out[index] = value }
+    }
+}
+
+@_cdecl("steel_sim_memory_usage")
+public func steelSimMemoryUsage(
+    _ sim: OpaquePointer?, _ out: UnsafeMutablePointer<steel_memory_usage>?
+) -> steel_status {
+    steelCall {
+        let simulation = try unbox(sim, SteelSimulation.self)
+        guard let out else { throw SteelCError.invalid("out is null") }
+        out.pointee = simulation.memoryUsage()
     }
 }
 

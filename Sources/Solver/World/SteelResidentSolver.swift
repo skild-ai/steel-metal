@@ -5,6 +5,7 @@ import Foundation
 import Metal
 import simd
 import Scene
+import Collision
 
 /// When the resident loop runs collision detection (external producer only).
 public enum SteelContactCadence: Equatable, Sendable {
@@ -121,9 +122,31 @@ public final class SteelResidentSolver {
     public private(set) var lastRunContactPairDemand: [Int] = []
     /// How the row solve lays worlds out on the GPU.
     public var worldLayout: String { solver.worldLayout }
+    /// Currently mapped row capacity per world in sparse row buffers.
+    public var mappedRowCapacity: Int { solver.mappedRowCapacity }
+    /// Virtual row capacity ceiling per world.
+    public var maxRowsPerWorld: Int { solver.maxRows }
+    /// Physically committed bytes across sparse row buffers.
+    public var sparseRowResidentBytes: Int { solver.sparseRowResidentBytes }
+    /// Virtual address space reserved across sparse row buffers.
+    public var sparseRowVirtualBytes: Int { solver.sparseRowVirtualBytes }
     /// Non-blocking runs (`waitUntilCompleted: false`) submitted and not yet
     /// waited for, oldest first.
     private var inFlight: [MTLCommandBuffer] = []
+    private struct PendingSparseRun {
+        let steps: Int
+        let dt: Float
+        let resetMask: MTLBuffer?
+        let afterStepInterval: Int
+        let oldCounter: Int
+        let oldTime: Double
+        let oldFactorTimeStep: Float?
+        let oldPendingMassWorlds: Set<Int>
+        let oldRecordedIndex: Int
+    }
+    /// Latest non-blocking run that had sparse headroom and must be checked for
+    /// sparse growth (and replayed if aborted) before another run or host read.
+    private var pendingSparseRun: PendingSparseRun?
     /// Non-blocking runs whose diagnostics have not been read: they share one
     /// diagnostics buffer, cleared by the first of them.
     private var unsyncedRuns = false
@@ -250,6 +273,7 @@ public final class SteelResidentSolver {
             model: model, options: options, capacity: capacity, device: device,
             contactStorage: producer == nil ? .compatible : .externalOnly,
             articulatedContactResponse: articulatedContactResponse)
+        solver.differentiableCollisionProducer = producer as? RigidContactGPUProducer
         try solver.validateSolveSchedule()
         try solver.uploadChecked(initialState, resetSolverHistory: true)
         func zeros(_ bytes: Int, _ name: String) throws -> MTLBuffer {
@@ -400,6 +424,9 @@ public final class SteelResidentSolver {
     /// `failurePolicy` (strict throws here). A no-op without pending runs.
     public func synchronize() throws {
         guard !running else { throw SteelResidentError.reentrant("synchronize inside a run") }
+        if pendingSparseRun != nil {
+            try drainPendingSparseRun()
+        }
         let pending = inFlight
         inFlight = []
         for command in pending { command.waitUntilCompleted() }
@@ -411,6 +438,88 @@ public final class SteelResidentSolver {
         guard unsyncedRuns else { return }
         unsyncedRuns = false
         try completeRuns()
+    }
+
+    private var hasSparseHeadroom: Bool {
+        solver.hasSparseHeadroom || (producer?.hasRigidSparseHeadroom ?? false)
+    }
+
+    private func ensureFullSparseCapacityForRun() throws {
+        try solver.ensureFullSparseCapacity()
+        if producer?.hasRigidSparseHeadroom == true {
+            try producer?.growRigidSparseCapacity(toAtLeast: .max)
+        }
+    }
+
+    private func checkAndGrowSparseCapacity() throws -> Bool {
+        let rowGrowNeeded = solver.sparseGrowDemand()
+        let producerGrowNeeded = producer?.rigidSparseGrowDemand() ?? 0
+        let totalPairsSeen = preparation.map {
+            Int($0.totalPairs.contents().assumingMemoryBound(to: UInt32.self).pointee)
+        } ?? 0
+        let maxPairSlotSeen: Int
+        if let preparation, solver.usesSparsePairSlots {
+            let hist = preparation.historyState.contents().assumingMemoryBound(to: SIMD2<UInt32>.self)
+            var hi = 0
+            for w in 0..<model.worldCount { hi = max(hi, Int(hist[w].y)) }
+            maxPairSlotSeen = hi
+        } else {
+            maxPairSlotSeen = 0
+        }
+        var grew = false
+        if producerGrowNeeded > 0 {
+            try producer?.growRigidSparseCapacity(toAtLeast: producerGrowNeeded)
+            grew = true
+        }
+        if rowGrowNeeded > solver.mappedRowCapacity && solver.mappedRowCapacity < solver.maxRows {
+            try solver.growMappedRowCapacity(toAtLeast: rowGrowNeeded)
+            grew = true
+        }
+        if solver.usesSparseTotalPairs && totalPairsSeen > solver.mappedTotalPairs
+            && solver.mappedTotalPairs < max(solver.warmPairCapacity, solver.externalPairCapacity, 1)
+        {
+            try solver.growMappedTotalPairs(toAtLeast: totalPairsSeen)
+            grew = true
+        }
+        if solver.usesSparsePairSlots && maxPairSlotSeen > solver.mappedPairSlots
+            && solver.mappedPairSlots < solver.capacity.maxContactPairsPerWorld
+        {
+            try solver.growMappedPairSlots(toAtLeast: maxPairSlotSeen)
+            grew = true
+        }
+        return grew
+    }
+
+    private func drainPendingSparseRun() throws {
+        guard let pending = pendingSparseRun else { return }
+        pendingSparseRun = nil
+        let commands = inFlight
+        inFlight = []
+        for command in commands { command.waitUntilCompleted() }
+        if let failure { throw failure }
+        do { for command in commands { try finish(command) } } catch {
+            failure = error
+            throw error
+        }
+        if try checkAndGrowSparseCapacity() {
+            let startStep = solver.sparseGrowFirstStepIndex().map {
+                max(0, min(pending.steps, $0 - pending.oldCounter - 1))
+            } ?? 0
+            solver.stepCounter = pending.oldCounter + startStep
+            solver.simulationTime = pending.oldTime + Double(startStep) * Double(pending.dt)
+            solver.massFactorTimeStep = startStep == 0 ? pending.oldFactorTimeStep : pending.dt
+            solver.pendingMassWorlds = pending.oldPendingMassWorlds
+            recordedInterval?.index = pending.oldRecordedIndex + startStep
+            unsyncedRuns = false
+            let remaining = pending.steps - startStep
+            if remaining > 0 {
+                try run(
+                    steps: remaining, dt: pending.dt, resetMask: pending.resetMask,
+                    afterStepInterval: pending.afterStepInterval, waitUntilCompleted: true)
+            } else {
+                try completeRuns()
+            }
+        }
     }
 
     /// Producer checks and the failure policy for the runs since the
@@ -445,6 +554,8 @@ public final class SteelResidentSolver {
     /// commit, wait and check completion.
     private func submit(_ encode: (MTLCommandBuffer) throws -> Void) throws {
         guard let command = solver.queue.makeCommandBuffer() else { throw SteelMetalRunError.commandBufferUnavailable }
+        solver.syncSparseMappings(to: command)
+        producer?.syncRigidSparseMappings(to: command)
         try producer?.reserveRigidEncoding(into: command)
         do { try encode(command) } catch {
             try producer?.cancelRigidEncoding(command)
@@ -477,6 +588,7 @@ public final class SteelResidentSolver {
         guard let encoder = command.makeComputeCommandEncoder() else {
             throw SteelMetalRunError.commandEncoderUnavailable
         }
+        producer?.useRigidSparseResources(on: encoder)
         return encoder
     }
 
@@ -704,26 +816,6 @@ public final class SteelResidentSolver {
         ops.state + ops.carried
     }
 
-    /// Configure a scratch batch for signed support translations and incident velocities.
-    public func enableContactProbeBatch(
-        base: Int, feet: [Int], gap: Float, speed: Float, directions: [F3]? = nil
-    ) throws {
-        try checkUsable("contact probes")
-        guard producer != nil, contactCadence.interval(steps: 1) == 1 else {
-            throw SteelConfigurationError.unsupported("contact probes need resident external collision")
-        }
-        solver.contactProbeBatch = try SteelContactProbeBatch(solver: solver, ops: ops,
-            history: carriedSegments("contact probes"), base: base, feet: feet, gap: gap, speed: speed, directions: directions)
-        contactCadence = .everySubstep
-    }
-
-    public func contactProbeVelocityBuffer() throws -> MTLBuffer {
-        guard solver.contactProbeBatch != nil else {
-            throw SteelConfigurationError.unsupported("contact probe batch is disabled")
-        }
-        return solver.bVOut
-    }
-
     /// Copy the complete state of `source` (q, qd and all solver history) to
     /// every world in `targets` on the GPU: under the same controls, each
     /// target then steps bitwise as `source` does. A target equal to `source`
@@ -830,21 +922,6 @@ public final class SteelResidentSolver {
 
     // MARK: - Runs
 
-    package func makeBackwardMotionPublisher(
-        target: RigidBodyMetalMotionTarget, bodyTargets: [Int], worldOrigins: [F3]
-    ) throws -> (MTLCommandBuffer) throws -> Void {
-        let publication = try SteelDeviceMotionPublication(
-            solver: solver, bodyTargets: bodyTargets, worldOrigins: worldOrigins,
-            positions: target.positions, rotations: target.rotations,
-            linear: target.linearVelocities, angular: target.angularVelocities,
-            prescribedMotion: model.kinematicRotations)
-        return { command in
-            let encoder = try self.computeEncoder(command)
-            publication.encode(into: encoder, time: self.solver.simulationTime)
-            encoder.endEncoding()
-        }
-    }
-
     /// Encode a GPU observation of the current state, with fresh body poses and
     /// no physics advance. The callback is read-only and must not retain the
     /// state buffers, submit the command or reenter this owner. Output buffers
@@ -906,6 +983,30 @@ public final class SteelResidentSolver {
         afterStep: ((MTLCommandBuffer, SteelResidentState, Int) throws -> Void)? = nil,
         afterReset: ((MTLCommandBuffer, SteelResidentState, Int) throws -> Void)? = nil
     ) throws {
+        try runInternal(
+            steps: steps, dt: dt, resetMask: resetMask, afterStepInterval: afterStepInterval,
+            waitUntilCompleted: waitUntilCompleted, beforeStep: beforeStep,
+            afterStep: afterStep, afterReset: afterReset, idempotentBeforeStep: false)
+    }
+
+    package func runWithIdempotentInputCopy(
+        steps: Int, dt: Float, afterStepInterval: Int = 1, waitUntilCompleted: Bool = true,
+        beforeStep: ((MTLCommandBuffer, SteelResidentState, Int) throws -> Void)? = nil
+    ) throws {
+        try runInternal(
+            steps: steps, dt: dt, resetMask: nil, afterStepInterval: afterStepInterval,
+            waitUntilCompleted: waitUntilCompleted, beforeStep: beforeStep,
+            afterStep: nil, afterReset: nil, idempotentBeforeStep: true)
+    }
+
+    private func runInternal(
+        steps: Int, dt: Float, resetMask: MTLBuffer?, afterStepInterval: Int,
+        waitUntilCompleted: Bool,
+        beforeStep: ((MTLCommandBuffer, SteelResidentState, Int) throws -> Void)?,
+        afterStep: ((MTLCommandBuffer, SteelResidentState, Int) throws -> Void)?,
+        afterReset: ((MTLCommandBuffer, SteelResidentState, Int) throws -> Void)?,
+        idempotentBeforeStep: Bool
+    ) throws {
         let blocking = waitUntilCompleted || profileNextStep || profileDispatchesNextRun
         try checkUsable("recursive resident run", synchronizing: blocking)
         try steelValidateTimeStep(dt)
@@ -924,6 +1025,11 @@ public final class SteelResidentSolver {
             }
         }
         if !blocking {
+            // If an earlier non-blocking run had sparse headroom, check and replay it
+            // before encoding another command so its grow flag cannot be cleared.
+            if pendingSparseRun != nil {
+                try drainPendingSparseRun()
+            }
             // Bounded depth; a producer accepts one unfinished command only.
             let depth = producer == nil ? max(maxCommandsInFlight, 1) : 1
             while inFlight.count >= depth {
@@ -935,77 +1041,96 @@ public final class SteelResidentSolver {
                 }
             }
         }
+        // Runs with caller callbacks or a completionEvent cannot safely replay after commit
+        // because callback GPU writes would duplicate and another queue waiting on completionEvent
+        // could consume stale poses before replay; map full virtual capacity up front.
+        // Internal idempotent input copies (e.g. SteelC bind_device_input) can safely replay.
+        if (!idempotentBeforeStep && beforeStep != nil)
+            || afterStep != nil || afterReset != nil || completionEvent != nil
+        {
+            try ensureFullSparseCapacityForRun()
+        }
         running = true
         defer { running = false }
-        guard let realCommand = solver.queue.makeCommandBuffer() else {
-            throw SteelMetalRunError.commandBufferUnavailable
-        }
-        let dispatchProfiler = profileDispatchesNextRun ? try SteelDispatchProfiler(device: device) : nil
-        profileDispatchesNextRun = false
-        let command = dispatchProfiler?.wrap(realCommand) ?? realCommand
-        if SteelGPUDebugLabels.enabled { realCommand.label = "steel run: \(steps) substeps" }
-        try producer?.reserveRigidEncoding(into: command)
         let oldCounter = solver.stepCounter, oldFactorTimeStep = solver.massFactorTimeStep
         let oldPendingMassWorlds = solver.pendingMassWorlds
         let oldTime = solver.simulationTime
+        let oldRecordedIndex = recordedInterval?.index ?? 0
         let state = self.state
-        let sampler = profileNextStep ? try SteelStageSampler(device: device) : nil
-        profileNextStep = false
-        var calibration = SteelStageSampler.Calibration()
-        sampler?.begin(&calibration)
-        func stageEncoder(_ label: String, _ step: Int) throws -> MTLComputeCommandEncoder {
-            if let sampler, step == 0 { return try sampler.makeStageEncoder(command, label) }
-            let encoder = try computeEncoder(command)
-            if SteelGPUDebugLabels.enabled { encoder.label = label }
-            return encoder
-        }
-        func encodeMaskReset(_ mask: MTLBuffer, into encoder: MTLComputeCommandEncoder) {
-            ops.encodeClear(
-                ops.templates + ops.history, mask: mask, worlds: model.worldCount,
-                stamp: solver.stepCounter, consumeMask: true, into: encoder)
-        }
-        do {
-            guard let clear = command.makeBlitCommandEncoder() else {
-                throw SteelMetalRunError.commandEncoderUnavailable
+        let canReuse = resetMask == nil && producer != nil && solver.model.kinematicRotations.isEmpty
+            && !options.sleepEnabled
+        let interval =
+            canReuse
+            ? contactCadence.interval(steps: recordedInterval?.length ?? steps) : 1
+        if interval > 1 { try solver.prepareContactReuse() }
+        var startStep = 0
+        var stepContacts = recordedInterval?.contacts ?? SteelStepContacts.primitives
+        while startStep < steps {
+            solver.stepCounter = oldCounter + startStep
+            solver.simulationTime = oldTime + Double(startStep) * Double(dt)
+            solver.massFactorTimeStep = startStep == 0 ? oldFactorTimeStep : dt
+            guard let realCommand = solver.queue.makeCommandBuffer() else {
+                throw SteelMetalRunError.commandBufferUnavailable
             }
-            var diagnostics = [solver.bRunDiagnostics, solver.bInvalidExternalContact]
-            if let preparation { diagnostics.append(preparation.errors) }
-            if let contactGuard {
-                diagnostics.append(contactGuard.diagnostics)
-                contactGuard.encodeClearCounts(into: clear)
+            solver.syncSparseMappings(to: realCommand)
+            producer?.syncRigidSparseMappings(to: realCommand)
+            solver.producerHasSparseHeadroom = producer?.hasRigidSparseHeadroom ?? false
+            let dispatchProfiler = profileDispatchesNextRun ? try SteelDispatchProfiler(device: device) : nil
+            profileDispatchesNextRun = false
+            let command = dispatchProfiler?.wrap(realCommand) ?? realCommand
+            if SteelGPUDebugLabels.enabled { realCommand.label = "steel run: \(steps) substeps" }
+            try producer?.reserveRigidEncoding(into: command)
+            let sampler = profileNextStep ? try SteelStageSampler(device: device) : nil
+            profileNextStep = false
+            var calibration = SteelStageSampler.Calibration()
+            sampler?.begin(&calibration)
+            func stageEncoder(_ label: String, _ step: Int) throws -> MTLComputeCommandEncoder {
+                if let sampler, step == 0 {
+                    let encoder = try sampler.makeStageEncoder(command, label)
+                    producer?.useRigidSparseResources(on: encoder)
+                    return encoder
+                }
+                let encoder = try computeEncoder(command)
+                if SteelGPUDebugLabels.enabled { encoder.label = label }
+                return encoder
             }
-            // Pipelined runs accumulate into the diagnostics the first of them cleared.
-            if !unsyncedRuns {
-                for buffer in diagnostics { clear.fill(buffer: buffer, range: 0..<buffer.length, value: 0) }
+            func encodeMaskReset(_ mask: MTLBuffer, into encoder: MTLComputeCommandEncoder) {
+                ops.encodeClear(
+                    ops.templates + ops.history, mask: mask, worlds: model.worldCount,
+                    stamp: solver.stepCounter, consumeMask: true, into: encoder)
             }
-            clear.endEncoding()
+            do {
+                guard let clear = command.makeBlitCommandEncoder() else {
+                    throw SteelMetalRunError.commandEncoderUnavailable
+                }
+                var diagnostics = [solver.bRunDiagnostics, solver.bInvalidExternalContact]
+                if let preparation { diagnostics.append(preparation.errors) }
+                if let contactGuard {
+                    diagnostics.append(contactGuard.diagnostics)
+                    contactGuard.encodeClearCounts(into: clear)
+                }
+                // Clear the trailing sparse grow-demand word (0) and first-step slot (0xffffffff).
+                let growWordOffset = model.worldCount * 4 * 4
+                clear.fill(buffer: solver.bRowCount, range: growWordOffset..<(growWordOffset + 4), value: 0)
+                clear.fill(buffer: solver.bRowCount, range: (growWordOffset + 4)..<(growWordOffset + 8), value: 0xff)
+                // Pipelined runs accumulate into the diagnostics the first of them cleared.
+                if !unsyncedRuns {
+                    for buffer in diagnostics { clear.fill(buffer: buffer, range: 0..<buffer.length, value: 0) }
+                }
+                clear.endEncoding()
             // Contacts are regenerated every `interval` substeps and must be
             // anticipated over that whole interval. Substeps in between reuse
             // them: the solver re-derives the witnesses from the body-local
             // points at the current poses (the normal keeps its world
             // direction) and keeps the prepared pair identities. A reset mask
             // can move a world inside the run, so it collides every substep.
-            let canReuse = resetMask == nil && producer != nil && solver.model.kinematicRotations.isEmpty
-                && !options.sleepEnabled
-            // A signed gap perturbation can introduce a contact on any substep.
-            let interval =
-                canReuse && solver.contactProbeBatch == nil
-                ? contactCadence.interval(steps: recordedInterval?.length ?? steps) : 1
-            if interval > 1 { try solver.prepareContactReuse() }
             producer?.setRigidContactTimeStep(dt * Float(interval))
             var published = false
-            var stepContacts = recordedInterval?.contacts ?? SteelStepContacts.primitives
-            for step in 0..<steps {
+            for step in startStep..<steps {
                 if let resetMask {
                     let resets = try computeEncoder(command)
                     encodeMaskReset(resetMask, into: resets)
                     resets.endEncoding()
-                }
-                if let probe = solver.contactProbeBatch {
-                    let copy = try computeEncoder(command)
-                    ops.encodeCopy(probe.historyTable, buffers: probe.historyBuffers, rows: model.worldCount - probe.base,
-                        sourceWorlds: probe.sources, targetWorlds: probe.targets, delta: 0, into: copy)
-                    copy.endEncoding()
                 }
                 try beforeStep?(command, state, step)
                 let collides = producer != nil && (step + (recordedInterval?.index ?? 0)) % interval == 0
@@ -1086,6 +1211,14 @@ public final class SteelResidentSolver {
         if !blocking {
             inFlight.append(command)
             unsyncedRuns = true
+            if hasSparseHeadroom {
+                pendingSparseRun = PendingSparseRun(
+                    steps: steps, dt: dt, resetMask: resetMask,
+                    afterStepInterval: afterStepInterval, oldCounter: oldCounter,
+                    oldTime: oldTime, oldFactorTimeStep: oldFactorTimeStep,
+                    oldPendingMassWorlds: oldPendingMassWorlds,
+                    oldRecordedIndex: oldRecordedIndex)
+            }
             return
         }
         command.waitUntilCompleted()
@@ -1103,9 +1236,18 @@ public final class SteelResidentSolver {
                 stages["other"] = max(lastGPUTime - sum, 0) * 1000
                 lastStageTimings = stages
             }
-        } catch {
-            failure = error
-            throw error
+            } catch {
+                failure = error
+                throw error
+            }
+            if try checkAndGrowSparseCapacity() {
+                if let firstIdx = solver.sparseGrowFirstStepIndex() {
+                    startStep = max(startStep, min(steps, firstIdx - oldCounter - 1))
+                }
+                recordedInterval?.index = oldRecordedIndex + startStep
+                continue
+            }
+            break
         }
         running = false  // the autoReset policy issues its own command
         try completeRuns()

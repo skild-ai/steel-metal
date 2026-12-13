@@ -137,9 +137,9 @@ kernel void steel_prop_prepare(constant Params& P [[buffer(0)]],
         float diag = rowDiag[gi];
         for (int slot = 0; slot < 2; slot++) {
             int width = rowBlockMeta[gi * 8 + slot * 2 + 1];
-            const device float* J = rowJ + gi * ROW_STRIDE + slot * BLOCK_DOFS;
-            const device float* Y = rowY + gi * ROW_STRIDE + slot * BLOCK_DOFS;
-            device float* Ys = rowYSplit + gi * ROW_STRIDE + slot * BLOCK_DOFS;
+            const device float* J = rowJ + steel_row_slot(gi, P.worldCount) * ROW_STRIDE + slot * BLOCK_DOFS;
+            const device float* Y = rowY + steel_row_slot(gi, P.worldCount) * ROW_STRIDE + slot * BLOCK_DOFS;
+            device float* Ys = rowYSplit + steel_row_slot(gi, P.worldCount) * ROW_STRIDE + slot * BLOCK_DOFS;
             for (int k = 0; k < width; k++)
                 Ys[k] = Y[k];
             int body = slot == 0 ? s.x : s.y;
@@ -210,8 +210,8 @@ kernel void steel_prop_prepare(constant Params& P [[buffer(0)]],
         for (int slot = 0; slot < 2; slot++) {
             int width = rowBlockMeta[gi * 8 + slot * 2 + 1];
             for (int k = 0; k < width; k++)
-                k01 += rowJ[(gi + 1) * ROW_STRIDE + slot * BLOCK_DOFS + k]
-                       * rowYSplit[gi * ROW_STRIDE + slot * BLOCK_DOFS + k];
+                k01 += rowJ[steel_row_slot(gi + 1, P.worldCount) * ROW_STRIDE + slot * BLOCK_DOFS + k]
+                       * rowYSplit[steel_row_slot(gi, P.worldCount) * ROW_STRIDE + slot * BLOCK_DOFS + k];
         }
         rowK01Split[gi] = k01;
     }
@@ -269,6 +269,7 @@ kernel void steel_prop_prepare(constant Params& P [[buffer(0)]],
 // of free bodies costs O(rows) instead of O(rows x coordinates).
 template <typename Select>
 inline void steel_prop_apply_rows(uint w,
+                                  uint worlds,
                                   int dofBase,
                                   int nD,
                                   int artCount,
@@ -295,7 +296,7 @@ inline void steel_prop_apply_rows(uint w,
             int start = rowBlockMeta[gi * 8 + slot * 2] - dofBase;
             int width = rowBlockMeta[gi * 8 + slot * 2 + 1];
             if (d >= start && d < start + width)
-                value += rowY[gi * ROW_STRIDE + slot * BLOCK_DOFS + d - start] * scale;
+                value += rowY[steel_row_slot(gi, worlds) * ROW_STRIDE + slot * BLOCK_DOFS + d - start] * scale;
         }
         v[d] = value;
     }
@@ -377,7 +378,7 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
     if (P.velocityPass == 0 && P.positionPhase == 0) {
         // Realize seeded impulses with the exact response.
         SteelPropWarm warm{rowLambda, base};
-        steel_prop_apply_rows(w, dofBase, nD, artCount, tid, threads, rowBlockMeta, rowY, v, rowsByArticulation, dofArticulation,
+        steel_prop_apply_rows(w, P.worldCount, dofBase, nD, artCount, tid, threads, rowBlockMeta, rowY, v, rowsByArticulation, dofArticulation,
                               warm);
     }
     threadgroup_barrier(mem_flags::mem_device);
@@ -404,7 +405,9 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
                 i++;
                 continue;
             }
-            i = steel_solve_row<32>(i, m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs, (const device float*)flagsSplit,
+            const SteelRowMajor solveJ = {rowJ, P.worldCount};
+            const SteelRowMajor solveY = {rowY, P.worldCount};
+            i = steel_solve_row<32>(i, m, w, dofBase, lane, P, rowBlockMeta, solveJ, solveY, rowDiag, rowRhs, (const device float*)flagsSplit,
                                     rowType, rowParent, rowMu, rowLambda, patchSupport, rowStaticMu, patchAnchors, v,
                                     record);
         }
@@ -433,7 +436,9 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
                 const int type = rowType[base + i];
                 if (delayFriction && (type == ROW_FRICTION || type == ROW_ROLLING || type == ROW_SPIN)) { i++; continue; }
 #endif
-                i = steel_solve_row<32>(i, end, w, dofBase, lane, P, rowBlockMeta, rowJ, rowYSplit, rowDiagSplit,
+                const SteelRowMajor solveJ = {rowJ, P.worldCount};
+                const SteelRowMajor solveYSplit = {rowYSplit, P.worldCount};
+                i = steel_solve_row<32>(i, end, w, dofBase, lane, P, rowBlockMeta, solveJ, solveYSplit, rowDiagSplit,
                                         rowRhs, (const device float*)flagsSplit, rowType, rowParent, rowMu, rowLambda, patchSupport,
                                         rowStaticMu, patchAnchors, view, record);
             }
@@ -441,18 +446,20 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_device);
         // Tree propagation: the sweep's impulse change with the exact response.
         SteelPropDelta delta{rowLambda, lambdaStart, slotBody, base};
-        steel_prop_apply_rows(w, dofBase, nD, artCount, tid, threads, rowBlockMeta, rowY, v, rowsByArticulation, dofArticulation,
+        steel_prop_apply_rows(w, P.worldCount, dofBase, nD, artCount, tid, threads, rowBlockMeta, rowY, v, rowsByArticulation, dofArticulation,
                               delta);
         threadgroup_barrier(mem_flags::mem_device);
         for (int i = 0; i < m; i++) {
             if (rowType[base + i] != ROW_VELOCITY_LIMIT)
                 continue;
-            steel_solve_row<32>(i, m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs, (const device float*)flagsSplit,
+            const SteelRowMajor solveJ = {rowJ, P.worldCount};
+            const SteelRowMajor solveY = {rowY, P.worldCount};
+            steel_solve_row<32>(i, m, w, dofBase, lane, P, rowBlockMeta, solveJ, solveY, rowDiag, rowRhs, (const device float*)flagsSplit,
                                 rowType, rowParent, rowMu, rowLambda, patchSupport, rowStaticMu, patchAnchors, v,
                                 record);
         }
 #if STEEL_DRIVE_VELOCITY_LIMITS
-        steel_clamp_driven_speeds<32>(m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowType, v);
+        steel_clamp_driven_speeds<32>(m, w, dofBase, lane, P, rowBlockMeta, SteelRowMajor{rowJ, P.worldCount}, SteelRowMajor{rowY, P.worldCount}, rowType, v);
 #endif
         threadgroup_barrier(mem_flags::mem_device);
     }

@@ -39,6 +39,7 @@ struct CompoundWitnesses {
     uint end;
 
     uint pair(uint i) const { return order[i / SLOTS_PER_PAIR]; }
+    uint slot(uint i) const { return pair(i) * SLOTS_PER_PAIR + i % SLOTS_PER_PAIR; }
     device CompoundMember& member(uint i) const { return staged[pair(i)].patch[i % SLOTS_PER_PAIR]; }
     const device StagedContact& contact(uint i) const { return staged[pair(i)].contacts[i % SLOTS_PER_PAIR]; }
     float3 center(uint i) const { return contact_midpoint(contact(i).pointA.xyz, contact(i).pointB.xyz); }
@@ -65,12 +66,18 @@ struct CompoundWitnesses {
 
 struct CompoundAnchorHistory {
     device SavedCompoundPair* saved;
+    uint stride;
     thread CompoundWitnesses* data;
     uint seed;
-    FrictionAnchorRecord at(int i) const { return saved[i / SLOTS_PER_PAIR].history.records[i % SLOTS_PER_PAIR]; }
+#if STEEL_RECORD_PULLBACK
+    uint savedStart;
+    int key(int i) const { return int(savedStart * SLOTS_PER_PAIR + i); }
+#endif
+    FrictionAnchorRecord at(int i) const { return saved[uint(i / SLOTS_PER_PAIR) * stride].history.records[i % SLOTS_PER_PAIR]; }
+    bool wasFlipped(int i) const { return saved[uint(i / SLOTS_PER_PAIR) * stride].history.meta.z != 0; }
     bool valid(int i) const { return at(i).meta.x != 0; }
     bool available(int i) const {
-        const device SavedCompoundPair& prev = saved[i / SLOTS_PER_PAIR];
+        const device SavedCompoundPair& prev = saved[uint(i / SLOTS_PER_PAIR) * stride];
         if (!valid(i) || (prev.state.x & (1u << (i % SLOTS_PER_PAIR))) ||
             any(prev.material.xy != data->mu(seed))) return false;
         const uint2 shapes = as_type<uint2>(prev.key.zw);
@@ -78,7 +85,7 @@ struct CompoundAnchorHistory {
             if (data->adjacent(shapes, data->shapes(c))) return true;
         return false;
     }
-    void consume(int i) const { saved[i / SLOTS_PER_PAIR].state.x |= 1u << (i % SLOTS_PER_PAIR); }
+    void consume(int i) const { saved[uint(i / SLOTS_PER_PAIR) * stride].state.x |= 1u << (i % SLOTS_PER_PAIR); }
 };
 
 // One owner per world makes a stable index of only the active compound manifolds.
@@ -93,6 +100,10 @@ kernel void steel_compound_order(constant Params& p [[buffer(0)]], device Staged
     if (w >= p.worldCount) return;
     const uint cap = p.compoundPatchCapacity;
     device uint* count = work + w * (2 * cap + 1);
+    if (steel_sparse_aborted(p) || (p.mappedTotalPairs > 0 && uint(starts[p.worldCount]) > p.mappedTotalPairs)) {
+        *count = 0;
+        return;
+    }
     device uint *order = count + 1, *temp = order + cap;
     shapes += 2 * w * stride;
     const int bodies = int(p.bodyCount / p.worldCount);
@@ -112,7 +123,7 @@ kernel void steel_compound_order(constant Params& p [[buffer(0)]], device Staged
         if (flip) sides = sides.yx;
         const float4 ma = compound_leaf(shapes, sides.x, 1), mb = compound_leaf(shapes, sides.y, 1);
         if (ma.w == 0 && mb.w == 0) continue;
-        const device FrictionPatchPair& old = history[identity[pair]];
+        const device FrictionPatchPair& old = history[steel_pair_slot(uint(identity[pair]), p.pairSlotStride, p.worldCount)];
         uint mask = as_type<uint>(old.extra.z) == p.stepIndex ? as_type<uint>(old.extra.y) : 0;
         const bool frozen = mask != 0;
         for (uint k = 0; k < SLOTS_PER_PAIR; ++k) if (s.contacts[k].normal.w != 0) mask |= 1u << k;
@@ -146,13 +157,25 @@ kernel void steel_compound_order(constant Params& p [[buffer(0)]], device Staged
     if (input != order) for (uint i = 0; i < n; ++i) order[i] = input[i];
 }
 
-kernel void steel_compound_build(constant Params& p [[buffer(0)]], device StagedPair* staged [[buffer(1)]],
-    const device uint* work [[buffer(2)]], const device int* world [[buffer(3)]], const device int* starts [[buffer(4)]],
-    const device int* bodyA [[buffer(5)]], const device int* bodyB [[buffer(6)]], const device int* identity [[buffer(7)]],
-    const device float4* shapes [[buffer(8)]], constant uint& stride [[buffer(9)]], const device XForm* bodyQ [[buffer(10)]],
-    device FrictionPatchPair* patches [[buffer(11)]], device SavedCompoundPair* saved [[buffer(12)]],
-    uint threadIndex [[thread_position_in_grid]]) {
+kernel void steel_compound_build(constant Params& p [[buffer(0)]],
+                                 device StagedPair* staged [[buffer(1)]],
+                                 const device uint* work [[buffer(2)]],
+                                 const device int* world [[buffer(3)]],
+                                 const device int* starts [[buffer(4)]],
+                                 const device int* bodyA [[buffer(5)]],
+                                 const device int* bodyB [[buffer(6)]],
+                                 const device int* identity [[buffer(7)]],
+                                 const device float4* shapes [[buffer(8)]],
+                                 constant uint& stride [[buffer(9)]],
+                                 const device XForm* bodyQ [[buffer(10)]],
+                                 device FrictionPatchPair* patches [[buffer(11)]],
+                                 device SavedCompoundPair* saved [[buffer(12)]],
+#if STEEL_RECORD_PULLBACK
+                                 device SteelAnchorInput* anchorTape [[buffer(13)]],
+#endif
+                                 uint threadIndex [[thread_position_in_grid]]) {
     if (threadIndex >= p.pairCount) return;
+    if (steel_sparse_aborted(p) || (p.mappedTotalPairs > 0 && uint(starts[p.worldCount]) > p.mappedTotalPairs)) return;
     const uint w = world[threadIndex], cap = p.compoundPatchCapacity;
     const device uint* count = work + w * (2 * cap + 1);
     const uint pos = threadIndex - starts[w], n = *count;
@@ -164,23 +187,24 @@ kernel void steel_compound_build(constant Params& p [[buffer(0)]], device Staged
     uint stop = pos + 1;
     while (stop < n && all(staged[order[stop]].patchKey.xy == key)) ++stop;
     const uint first = pos * SLOTS_PER_PAIR, end = stop * SLOTS_PER_PAIR;
-    saved += w * cap;
+    const uint savedStep = p.pairSlotStride > 0 ? p.worldCount : 1u;
+    saved += p.pairSlotStride > 0 ? w : w * cap;
     const uint oldCount = min(saved[0].state.z, cap);
     uint lo = 0, hi = oldCount;
     while (lo < hi) {
         const uint mid = lo + (hi - lo) / 2;
-        const int2 candidate = saved[mid].key.xy;
+        const int2 candidate = saved[mid * savedStep].key.xy;
         if (candidate.x < key.x || (candidate.x == key.x && candidate.y < key.y)) lo = mid + 1;
         else hi = mid;
     }
     uint oldEnd = lo;
-    while (oldEnd < oldCount && all(saved[oldEnd].key.xy == key)) ++oldEnd;
-    if (lo < oldEnd && saved[lo].history.meta.x + 1u != p.stepIndex) oldEnd = lo;
+    while (oldEnd < oldCount && all(saved[oldEnd * savedStep].key.xy == key)) ++oldEnd;
+    if (lo < oldEnd && saved[lo * savedStep].history.meta.x + 1u != p.stepIndex) oldEnd = lo;
     const bool hasPrevious = oldEnd > lo;
     bool repeats = hasPrevious && oldEnd - lo == stop - pos;
     for (uint j = pos; repeats && j < stop; ++j) {
         const device StagedPair& s = staged[order[j]];
-        const device SavedCompoundPair& prev = saved[lo + j - pos];
+        const device SavedCompoundPair& prev = saved[(lo + j - pos) * savedStep];
         repeats = s.patchFrozen && all(s.patchKey == prev.key) && all(s.patchMaterial == prev.material)
             && popcount(s.patchMask) == popcount(prev.state.y);
     }
@@ -192,21 +216,21 @@ kernel void steel_compound_build(constant Params& p [[buffer(0)]], device Staged
     for (uint j = pos; j < stop; ++j) {
         const uint pair = order[j];
         const device StagedPair& s = staged[pair];
-        device FrictionPatchPair& h = patches[identity[pair]];
+        device FrictionPatchPair& h = patches[steel_pair_slot(uint(identity[pair]), p.pairSlotStride, p.worldCount)];
         h.poseA = qa; h.poseB = qb;
         h.meta = uint4(p.stepIndex, w, s.patchOrientation > 0, popcount(s.patchMask));
-        h.extra = float4(r, 0, 0, hasPrevious ? as_type<float>(saved[lo].state.w) : 0);
-        uint oldMask = repeats ? saved[lo + j - pos].state.y : 0;
+        h.extra = float4(r, 0, 0, hasPrevious ? as_type<float>(saved[lo * savedStep].state.w) : 0);
+        uint oldMask = repeats ? saved[(lo + j - pos) * savedStep].state.y : 0;
         for (uint k = 0; k < SLOTS_PER_PAIR; ++k) {
             h.records[k].meta = int4(0,-1,-1,0);
             if (!repeats || !(s.patchMask & (1u << k))) continue;
             uint hslot = ctz(oldMask); oldMask &= oldMask - 1;
-            h.records[k] = saved[lo + j - pos].history.records[hslot];
+            h.records[k] = saved[(lo + j - pos) * savedStep].history.records[hslot];
             h.records[k].meta.z = -1;
         }
     }
     if (repeats) return;
-    for (uint j = lo; j < oldEnd; ++j) saved[j].state.x = 0;
+    for (uint j = lo; j < oldEnd; ++j) saved[j * savedStep].state.x = 0;
     CompoundWitnesses data = {order, staged, shapes + 2 * w * stride, end};
     float nearest = INFINITY;
     for (uint i = first; i < end; ++i) if (data.available(i)) nearest = min(nearest, data.gap(i));
@@ -217,8 +241,17 @@ kernel void steel_compound_build(constant Params& p [[buffer(0)]], device Staged
     for (uint seed = first; seed < end; ++seed) {
         if (!data.available(seed)) continue;
         const uint members = friction_anchor::flood(data, seed, end, r);
-        const friction_anchor::Footprint footprint = friction_anchor::footprint(data, seed, end, r, members);
-        CompoundAnchorHistory previous = {saved + lo, &data, seed};
+#if STEEL_RECORD_PULLBACK
+        friction_anchor::RecordFootprint<SteelAnchorInput> record{anchorTape, -staged[data.pair(seed)].patchOrientation};
+#else
+        friction_anchor::IgnoreFootprint record;
+#endif
+        const auto footprint = friction_anchor::footprint(data, seed, end, r, members, record);
+        CompoundAnchorHistory previous = {saved + lo * savedStep, savedStep, &data, seed
+#if STEEL_RECORD_PULLBACK
+                                          , lo
+#endif
+        };
         for (uint j = 0; j < footprint.count; ++j) {
             const uint c = j == 0 ? footprint.first : footprint.second;
             const float3 location = j == 0 ? footprint.location0 : footprint.location1;
@@ -230,11 +263,16 @@ kernel void steel_compound_build(constant Params& p [[buffer(0)]], device Staged
             FrictionPairContacts point;
             point.a = a; point.b = b; point.radius = r; point.flipped = staged[pair].patchOrientation > 0;
             point.normal[0] = data.normal(c);
-            device FrictionAnchorRecord& record = patches[identity[pair]].records[slot];
-            steel_friction_anchor(point,0,location,int(seed),data.contact(c),bodyQ,previous,
-                int(oldEnd - lo) * SLOTS_PER_PAIR,hasPrevious,
-                hasPrevious ? saved[lo].history.poseA : unit,hasPrevious ? saved[lo].history.poseB : unit,
-                max(p.contactMargin,0.0f),footprint.carry_only,record);
+            device FrictionAnchorRecord& record = patches[steel_pair_slot(uint(identity[pair]), p.pairSlotStride, p.worldCount)].records[slot];
+            steel_friction_anchor(
+                point, 0, location, int(seed), data.contact(c), bodyQ, previous, int(oldEnd - lo) * SLOTS_PER_PAIR,
+                hasPrevious, hasPrevious ? saved[lo * savedStep].history.poseA : unit, hasPrevious ? saved[lo * savedStep].history.poseB : unit,
+                max(p.contactMargin, 0.0f), footprint.carry_only, record
+#if STEEL_RECORD_PULLBACK
+                ,
+                anchorTape + pair * SLOTS_PER_PAIR + slot, int(c)
+#endif
+            );
             record.normal.w = 1; // filtered compound anchors look up the linked load by their allocated normal row
             if (footprint.carry_only && !record.meta.w) record.meta.x = 0;
         }
@@ -249,6 +287,7 @@ kernel void steel_compound_link(constant Params& p [[buffer(0)]], device StagedP
     device int* meta [[buffer(7)]], const device int* type [[buffer(8)]], const device int* parent [[buffer(9)]],
     device float* mu [[buffer(10)]], device float* rest [[buffer(11)]], uint threadIndex [[thread_position_in_grid]]) {
     if (threadIndex >= p.pairCount) return;
+    if (steel_sparse_aborted(p) || (p.mappedTotalPairs > 0 && uint(starts[p.worldCount]) > p.mappedTotalPairs)) return;
     const uint w = world[threadIndex], pos = threadIndex - starts[w], base = w * MAX_ROWS;
     const device uint* count = work + w * (2 * p.compoundPatchCapacity + 1);
     if (pos >= *count) return;
@@ -270,6 +309,7 @@ kernel void steel_compound_link(constant Params& p [[buffer(0)]], device StagedP
                 tail = member.normalRow;
                 if (member.flags & patchAnchor) ++anchors;
             }
+            if (member.next <= c) break;
             c = member.next;
         }
         if (first < 0) continue;
@@ -280,7 +320,7 @@ kernel void steel_compound_link(constant Params& p [[buffer(0)]], device StagedP
             const int row = member.normalRow;
             if (row >= 0) {
                 meta[(base + row) * 8 + 5] = -1 - first;
-                if (member.flags & patchCarryOnly) patches[identity[pc]].records[slot].meta.z = -2 - row;
+                if (member.flags & patchCarryOnly) patches[steel_pair_slot(uint(identity[pc]), p.pairSlotStride, p.worldCount)].records[slot].meta.z = -2 - row;
                 if (member.flags & patchAnchor) {
                     // Tangent and angular rows are contiguous behind this contact’s normal.
                     const float2 angular = staged[pc].patchMaterial.zw;
@@ -293,6 +333,7 @@ kernel void steel_compound_link(constant Params& p [[buffer(0)]], device StagedP
                     }
                 }
             }
+            if (member.next <= c) break;
             c = member.next;
         }
     }
@@ -303,16 +344,20 @@ kernel void steel_compound_save(constant Params& p [[buffer(0)]], const device S
     const device FrictionPatchPair* patches [[buffer(4)]], device SavedCompoundPair* saved [[buffer(5)]],
     uint w [[thread_position_in_grid]]) {
     if (w >= p.worldCount) return;
+    if (steel_sparse_aborted(p)) return;
     const uint cap = p.compoundPatchCapacity;
     const device uint* count = work + w * (2 * cap + 1);
-    saved += w * cap;
-    for (uint i = 0; i < *count; ++i) {
+    const uint n = *count;
+    if (p.pairSlotStride > 0 && n > p.mappedPairSlots) return;
+    const uint savedStep = p.pairSlotStride > 0 ? p.worldCount : 1u;
+    saved += p.pairSlotStride > 0 ? w : w * cap;
+    for (uint i = 0; i < n; ++i) {
         const uint pair = count[1 + i];
-        saved[i].key = staged[pair].patchKey;
-        saved[i].material = staged[pair].patchMaterial;
-        saved[i].state = uint4(0, staged[pair].patchMask, 0, as_type<uint>(p.dt));
-        saved[i].history = patches[identity[pair]];
+        saved[i * savedStep].key = staged[pair].patchKey;
+        saved[i * savedStep].material = staged[pair].patchMaterial;
+        saved[i * savedStep].state = uint4(0, staged[pair].patchMask, 0, as_type<uint>(p.dt));
+        saved[i * savedStep].history = patches[steel_pair_slot(uint(identity[pair]), p.pairSlotStride, p.worldCount)];
     }
-    saved[0].state.z = *count;
+    saved[0].state.z = n;
 }
 #endif

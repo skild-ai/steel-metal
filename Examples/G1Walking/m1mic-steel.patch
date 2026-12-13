@@ -1,0 +1,252 @@
+diff --git a/m1mic/algorithm.py b/m1mic/algorithm.py
+index 6f9587d..916869d 100644
+--- a/m1mic/algorithm.py
++++ b/m1mic/algorithm.py
+@@ -16,7 +16,6 @@ from . import nets, optim
+ from .config import Config, floats, widths
+ from .kin import Kinematics
+ from .mdp import MDP, flatten_state, inv_dim, obs_dim, state_dim, unflatten_state
+-from .model import load_model
+ from .motion import CONTROL_DT, GOAL_Q_OFFSET, load_motion
+ from .nets import tmap
+ from .sim import Physics, Sim
+@@ -63,13 +62,12 @@ class M1mic:
+         self.cfg = c = cfg
+         if c.cache_gb > 0:  # MLX caches freed Metal buffers, by default up to nearly all memory
+             mx.set_cache_limit(int(c.cache_gb * 2**30))
+-        self.mj_model, self.meta = load_model()
++        self.setup_physics(c)
+         meta = self.meta
+         self.J = J = len(meta["joint_names"])
+         self.kin = Kinematics(meta)
+         feet = [meta["tracked_bodies"].index(b) for b in ("left_ankle_roll_link", "right_ankle_roll_link")]
+-        self.physics = Physics(self.mj_model, meta, c.threads)
+-        self.sim = Sim(self.physics, meta, c.num_envs, None, gamma=c.gamma, fail_reset=c.fail_reset, seed=c.seed)
++        self.sim = self.make_env(c.num_envs, None, gamma=c.gamma, fail_reset=c.fail_reset, seed=c.seed)
+         self.layout = self.sim.layout
+         self.mdp = MDP(self.kin, meta["default_joint_pos"], feet, self.layout.dim, torso=meta["tracked_bodies"].index("torso_link"))
+         self.sim.mdp = self.mdp
+@@ -93,7 +91,7 @@ class M1mic:
+         self.probes = c.eprobe_share > 0 if probes is None else probes
+         self.make_probe_tiles()
+         if self.probes:
+-            self.penv = Sim(self.physics, meta, self.P, self.mdp, eval_mode=True, gamma=c.gamma, seed=c.seed + 2)
++            self.penv = self.make_env(self.P, self.mdp, eval_mode=True, gamma=c.gamma, seed=c.seed + 2)
+         self.rng = np.random.default_rng(c.seed + 1)
+         # compiled functions are pure: their random numbers are drawn outside and passed in
+         C = mx.compile if c.compile else (lambda f: f)
+@@ -106,6 +104,20 @@ class M1mic:
+         self._probe_term = C(self._probe_term_fn)
+         self.times = {k: 0.0 for k in ("collect", "wm", "pi", "critic", "probe")}
+
++    def setup_physics(self, cfg):
++        from .model import load_model
++        self.mj_model, self.meta = load_model()
++        self.physics = Physics(self.mj_model, self.meta, cfg.threads)
++
++    def make_env(self, n, mdp, **options):
++        return Sim(self.physics, self.meta, n, mdp, **options)
++
++    def project_policy(self, parameters):
++        return parameters
++
++    def project_policy_normalizers(self, normalizers):
++        return normalizers
++
+     def setup_vel(self):
+         """Velocity task setup (SuperMimic's slot_mix).
+
+@@ -202,6 +214,7 @@ class M1mic:
+         nm = c.num_envs - self.n_vel(c.num_envs)
+         g = mo.goal(f[:nm] if self.vel else f, c.goal_frames)
+         pi_b = {**pi_b, "obs_norm": nets.rn_update(pi_b["obs_norm"], o), "goal_norm": nets.rn_update(pi_b["goal_norm"], g)}
++        pi_b = self.project_policy_normalizers(pi_b)
+         if not self.vel:
+             a = nets.pi_apply(pi, pi_b, oh, g, self.ref)
+             return mx.clip(a + n_act, -20, 20), oh, pi_b
+@@ -337,6 +350,9 @@ class M1mic:
+             start, h = ({k: np.concatenate([p[i][k] for p in parts]) for k in parts[0][i]} for i in range(2))
+         return {k: mx.array(v) for k, v in start.items()}, {k: mx.array(v) for k, v in h.items()}
+
++    def imagined_step(self, t, wm, wm_b, S, a, xi, xi_n):
++        return nets.wm_step(wm, wm_b, S, a, xi_n, CONTROL_DT)
++
+     def imagine(self, pi, pi_b, wm, wm_b, critic, critic_b, start, o_hist0, noise):
+         """Roll the policy through the world model for ``horizon`` steps. Returns (loss, rollout data for the critic).
+
+@@ -380,7 +396,7 @@ class M1mic:
+                                     nets.mlp_apply(dec_sg, mx.concatenate([z_v, hn[Bm:]], axis=-1), nets.elu)], axis=0)  # fmt: skip
+             else:
+                 a = nets.pi_apply(pi, pi_b, oh, G[t], self.ref, z=Z[t])
+-            S1 = nets.wm_step(wm, wm_b, S, a, xi_n, CONTROL_DT)
++            S1 = self.imagined_step(t, wm, wm_b, S, a, xi, xi_n)
+             o1 = mdp.obs(mo, S1, a, xi, F1[t], no_ref=no_ref) + noise[t]
+             oh = mx.concatenate([oh[:, 1:], o1[:, None]], axis=1)
+             S_list.append(S1), A_list.append(a), Ap_list.append(a_prev)
+@@ -418,7 +434,7 @@ class M1mic:
+         disc = mx.power(c.gamma, mx.arange(H).astype(mx.float32))[:, None]
+         Jr = (disc * c_t * r).sum(0) + c.gamma**H * alive[-1] * v_boot
+         bc = c.vel_latent_bc * bc_sum / B  # latent loss summed over steps, zero on motion rows
+-        aux = {"S_c": S_c, "bp_c": bp_c, "F": F, "F1": F1, "G": G, "g_H": g_H, "xi_n": xi_n, "r": r, "d": d, "c_t": c_t,
++        aux = {"return_by_world": Jr, "S_c": S_c, "bp_c": bp_c, "F": F, "F1": F1, "G": G, "g_H": g_H, "xi_n": xi_n, "r": r, "d": d, "c_t": c_t,
+                "surv": alive[-1], "bc": bc}  # fmt: skip
+         if self.vel:
+             aux["CMD_all"] = CMD_all
+@@ -433,12 +449,13 @@ class M1mic:
+         no_ref = None if no_ref is None else mx.array(no_ref)[:, None]  # (B, hist)
+         o_hist0 = mdp.obs(mo, unflatten_state(hist["s"]), hist["a_prev"], hist["xi"], hist["f"], no_ref=no_ref) + n_hist
+         (loss, aux), grads = mx.value_and_grad(self.imagine)(pi, pi_b, wm, wm_b, critic, critic_b, start, o_hist0, noise)
+-        grads, gn = optim.clip_by_global_norm(grads, 1.0)
++        grads, gn = optim.clip_by_global_norm(self.project_policy(grads), 1.0)
+         if c.pi_clip_value > 0:
+             grads = tmap(lambda g: mx.clip(g, -c.pi_clip_value, c.pi_clip_value), grads)
+         finite = mx.isfinite(gn)  # skip non-finite updates (BlinkMimic --no_sync)
+         grads = tmap(lambda g: mx.where(finite, g, 0.0), grads)
+         pi, opt_pi = optim.step(pi, grads, opt_pi, self.pi_mask, pi_lr, betas=(c.pi_beta1, 0.95), ok=finite)
++        pi = self.project_policy(pi)
+         # critic inputs: states, frames and goals of steps 0..H of the imagined rollouts (no gradient)
+         S_c, bp_c = aux["S_c"], aux["bp_c"]
+         f_c = mx.concatenate([aux["F"][:1], aux["F1"]], axis=0)
+diff --git a/m1mic/sim.py b/m1mic/sim.py
+index b08ca5a..9a78570 100644
+--- a/m1mic/sim.py
++++ b/m1mic/sim.py
+@@ -11,7 +11,6 @@ import os
+ from concurrent.futures import ThreadPoolExecutor
+
+ import mlx.core as mx
+-import mujoco
+ import numpy as np
+
+ from .mdp import MAX_STEP_REWARD, MAX_VEL_STEP_REWARD, unflatten_state
+@@ -19,7 +18,6 @@ from .motion import BIN_FRAMES
+ from .rot import mat_to_quat, mm3, mv3, so3_exp, tr3
+
+ DECIMATION = 4
+-SPEC = mujoco.mjtState.mjSTATE_FULLPHYSICS  # (time, qpos, qvel, act)
+
+
+ class XiLayout:
+@@ -52,9 +50,11 @@ class Physics:
+         self.m = mj_model
+         # one model copy per thread: each thread writes per-world friction and CoM offset into its own model
+         self.models = [copy.copy(mj_model) for _ in range(self.threads)]
++        import mujoco
++        self.spec = mujoco.mjtState.mjSTATE_FULLPHYSICS
+         self.datas = [mujoco.MjData(m) for m in self.models]
+         self.pool = ThreadPoolExecutor(self.threads)
+-        self.nstate = mujoco.mj_stateSize(mj_model, SPEC)
++        self.nstate = mujoco.mj_stateSize(mj_model, self.spec)
+         self.geoms = np.asarray(meta["robot_geom_ids"])
+         g0, g1 = int(self.geoms.min()), int(self.geoms.max()) + 1
+         self.geom_slice = slice(g0, g1) if g1 - g0 == len(self.geoms) else None  # contiguous ids: index with a slice
+@@ -73,6 +73,7 @@ class Physics:
+         target = np.asarray(target, np.float64)
+         parts = np.array_split(np.arange(idx.size), min(self.threads, idx.size))
+         geoms, gs, body, ipos0, act = self.geoms, self.geom_slice, self.body, self.ipos0, self.act
++        import mujoco
+         mj_step, set_state, get_state = mujoco.mj_step, mujoco.mj_setState, mujoco.mj_getState
+
+         def work(k):
+@@ -85,11 +86,11 @@ class Physics:
+                 else:
+                     gf[geoms, 0] = fric[i]
+                 bi[body] = ipos0 + com[i]
+-                set_state(m, d, phys[i], SPEC)
++                set_state(m, d, phys[i], self.spec)
+                 ws[:] = warm[i]  # warm start is not part of SPEC, carry it across steps ourselves
+                 ctrl[act] = target[j]
+                 mj_step(m, d, nstep)
+-                get_state(m, d, phys[i], SPEC)
++                get_state(m, d, phys[i], self.spec)
+                 warm[i] = ws
+
+         list(self.pool.map(work, range(len(parts))))
+@@ -111,8 +112,10 @@ class Sim:
+         self.max_episode_steps = max_episode_steps if not eval_mode else 10**9
+         self.J = len(meta["joint_names"])
+         self.layout = XiLayout(meta)
+-        m = physics.m
+-        self.nq, self.nv = m.nq, m.nv
++        if physics is None:
++            self.nq, self.nv = meta["counts"]["nq"], meta["counts"]["nv"]
++        else:
++            self.nq, self.nv = physics.m.nq, physics.m.nv
+         self.qadr = np.asarray(meta["qpos_adr"])
+         self.dadr = np.asarray(meta["dof_adr"])
+         self.fq, self.fd = meta["free_qpos_adr"], meta["free_dof_adr"]
+@@ -141,11 +144,8 @@ class Sim:
+             com = self.rng.uniform(self.com_range[:, 0], self.com_range[:, 1], (N, 3)).astype(np.float32)
+         xi[:, L.friction], xi[:, L.com] = fric, com
+         nb = motion.num_bins
+-        d = mujoco.MjData(self.physics.m)
+-        phys0 = np.zeros(self.physics.nstate)
+-        mujoco.mj_getState(self.physics.m, d, phys0, SPEC)
+         st = {
+-            "phys": np.tile(phys0, (N, 1)), "warm": np.zeros((N, self.nv)), "xi": xi,
++            **self.physics_storage(), "xi": xi,
+             "f": np.zeros(N, np.int32), "ep_step": np.zeros(N, np.int32), "a_prev": np.zeros((N, self.J), np.float32),
+             "start_bin": np.zeros(N, np.int32), "ep_disc_ret": np.zeros(N, np.float32), "ep_ret": np.zeros(N, np.float32),
+             "bin_G": np.zeros(nb, np.float32), "bin_w_avg": np.full(nb, 1.0 / nb, np.float32), "bin_fail": np.zeros(nb, np.float32),
+@@ -160,6 +160,13 @@ class Sim:
+         return st
+
+     # ------------------------------------------------------------------ state
++    def physics_storage(self):
++        import mujoco
++        d = mujoco.MjData(self.physics.m)
++        phys0 = np.zeros(self.physics.nstate)
++        mujoco.mj_getState(self.physics.m, d, phys0, self.physics.spec)
++        return {"phys": np.tile(phys0, (self.N, 1)), "warm": np.zeros((self.N, self.nv))}
++
+     def flat_state(self, st, idx=None):
+         """World states as float32 rows (n, 13 + 2 J): p, quat (wxyz, w >= 0), v, world-frame w, q, qd."""
+         ph = st["phys"] if idx is None else st["phys"][idx]
+@@ -225,6 +232,16 @@ class Sim:
+             if self.reset_joint_vel > 0:
+                 qd = qd + (2 * mx.random.uniform(shape=(n, self.J)) - 1) * self.reset_joint_vel
+         q = mx.clip(q, self.mdp.kin.q_lo, self.mdp.kin.q_hi)
++        self.write_reset(st, idx, (p, R, v, w, q, qd))
++        if not self.eval_mode:
++            L = self.layout
++            st["xi"][idx, L.joint_offset] = ((2 * self.rng.random((n, self.J)) - 1) * L.offset_half).astype(np.float32)
++        st["f"][idx], st["ep_step"][idx], st["a_prev"][idx], st["start_bin"][idx] = frames, 0, 0.0, bins
++        st["ep_disc_ret"][idx], st["ep_ret"][idx] = 0.0, 0.0
++
++    def write_reset(self, st, idx, state):
++        p, R, v, w, q, qd = state
++        n = len(idx)
+         quat, w_local = mat_to_quat(R), mv3(tr3(R), w)
+         mx.eval(p, quat, v, w_local, q, qd)
+         ph = np.zeros((n, st["phys"].shape[1]))
+@@ -235,11 +252,6 @@ class Sim:
+         qvel[:, self.dadr] = np.asarray(qd)
+         st["phys"][idx] = ph
+         st["warm"][idx] = 0.0
+-        if not self.eval_mode:
+-            L = self.layout
+-            st["xi"][idx, L.joint_offset] = ((2 * self.rng.random((n, self.J)) - 1) * L.offset_half).astype(np.float32)
+-        st["f"][idx], st["ep_step"][idx], st["a_prev"][idx], st["start_bin"][idx] = frames, 0, 0.0, bins
+-        st["ep_disc_ret"][idx], st["ep_ret"][idx] = 0.0, 0.0
+
+     # ------------------------------------------------------------------ step
+     def observe(self, motion, st, noise: bool = False, s=None):
+@@ -269,6 +281,9 @@ class Sim:
+         r = mx.concatenate([self.mdp.reward(motion, Sm, f1[:nm], a[:nm], a_prev[:nm]), self.mdp.vel_reward(Sv, cmd, a[nm:], a_prev[nm:])])
+         return r, mx.concatenate([self.mdp.termination(motion, Sm, f1[:nm]), self.mdp.fall(Sv)]), None
+
++    def advance(self, st, target, xi, idx):
++        self.physics.step(st["phys"], st["warm"], target if idx is None else target[idx], xi[:, 0], xi[:, self.layout.com], idx=idx)
++
+     def step_core(self, motion, st, a, cmd=None, s=None, label=None, idx=None):
+         """Apply the action (numpy (N, J)), run 4 physics substeps and label the transition. Does not reset.
+
+@@ -280,7 +295,7 @@ class Sim:
+         f, xi, a_prev, ep_step = st["f"].copy(), st["xi"].copy(), st["a_prev"].copy(), st["ep_step"].copy()
+         a = np.asarray(a, np.float32)
+         target = self.default_q + xi[:, self.layout.joint_offset] + self.alpha * a
+-        self.physics.step(st["phys"], st["warm"], target if idx is None else target[idx], xi[:, 0], xi[:, self.layout.com], idx=idx)
++        self.advance(st, target, xi, idx)
+         s1 = self.flat_state(st)
+         f1 = f + 1
+         xs = (mx.array(s), mx.array(s1), mx.array(f1), mx.array(a), mx.array(a_prev), mx.array(xi))

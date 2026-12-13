@@ -117,6 +117,138 @@ final class SteelPinchBlockTests: XCTestCase {
                        "Static-ground-only contacts must not trigger a pinch block")
     }
 
+    private func pinchPair(at z: Float) -> [SteelArticulation] {
+        let sphere = SteelArticulation(
+            bodies: [SteelBody(mass: 0.05, inertia: F3(repeating: 0.000008), shape: .sphere(radius: 0.02), friction: 1)],
+            joints: [SteelJoint(type: .free, parent: -1, child: 0,
+                parentAnchor: Transform(position: F3(0, 0, z), rotation: Quat(real: 1, imag: .zero)))])
+        return [heavyGripper(zStart: z), sphere]
+    }
+
+    func testPinchEndpointTransmitsJawAndLiftGradients() throws {
+        var model = SteelModel(articulations: pinchPair(at: 0.3), worlds: 9, gravity: .zero)
+        model.groundEnabled = false
+        let dt: Float = 1 / 240, width: Float = 0.0001
+        var options = SteelOptions()
+        options.pinchBlocks = true
+        // Disable friction in ordinary sweeps. Only the APG block can transmit lift.
+        options.contactFrictionPositionIterations = 0
+        options.iterations = 32
+        options.velocityIterations = 0
+        var state = SteelState(model: model)
+        let n = model.dofCount / model.worldCount
+        for w in 0..<model.worldCount {
+            let d = w * n, q = w * model.coordCount / model.worldCount
+            state.q[q + 1] = w == 5 ? -0.06 : -0.0349
+            state.q[q + 2] = state.q[q + 1]
+            state.targetPos[d + 1] = -0.032
+            state.targetPos[d + 2] = -0.032
+            state.targetPos[d] = 0.0002
+            if w == 1 || w == 2 { state.targetPos[d] += w == 1 ? width : -width }
+            // In the final three worlds the payload slides through the grip.
+            if w >= 6 { state.qd[d + 5] = -4 }
+            if [3, 4, 7, 8].contains(w) { state.targetPos[d + 1] += (w == 3 || w == 7) ? width : -width }
+        }
+        let resident = try SteelResidentSolver(model: model, initialState: state, options: options)
+        let tape = try SteelBackwardTape(resident: resident)
+        try tape.record(substeps: 1, dt: dt) { try resident.run(steps: 1, dt: dt) }
+        let blocks = try XCTUnwrap(resident.solver.pinchBlocks)
+        for w in 0..<model.worldCount where w != 5 { XCTAssertEqual(blocks.detectedBlockCount(world: w), 1) }
+        XCTAssertEqual(blocks.detectedBlockCount(world: 5), 0)
+        XCTAssertEqual(tape.constraintSolution?.passes.first?.pinchCount, 1)
+        var output = state
+        try resident.download(into: &output)
+        // Reuse the solver workspaces before pulling the original recorded step.
+        try resident.upload(state)
+        try resident.run(steps: 1, dt: dt)
+        var reference = state
+        try resident.download(into: &reference)
+        for (x, y) in zip(output.qd, reference.qd) { XCTAssertEqual(x, y, accuracy: 2e-5) }
+
+        var open = state
+        for w in 0..<model.worldCount {
+            let q = w * model.coordCount / model.worldCount
+            open.q[q + 1] = -0.06
+            open.q[q + 2] = -0.06
+        }
+        try resident.upload(open)
+        try resident.run(steps: 1, dt: dt)
+        XCTAssertEqual(blocks.detectedBlockCount(world: 0), 0)
+
+        options.pinchBlocks = false
+        let control = try SteelResidentSolver(model: model, initialState: state, options: options)
+        try control.run(steps: 1, dt: dt)
+        try control.download(into: &reference)
+        XCTAssertEqual(reference.qd[5], 0, accuracy: 1e-7)
+        XCTAssertGreaterThan(output.qd[5], 1e-4)
+
+        // Exercise the single-seed path with solver diagnostics as well as
+        // the batched basis used for exported response columns.
+        let device = resident.solver.device
+        let seed = try XCTUnwrap(device.makeBuffer(length: 8 * model.dofCount, options: .storageModeShared))
+        let gradient = try XCTUnwrap(device.makeBuffer(length: 20 * model.dofCount, options: .storageModeShared))
+        let values = seed.contents().assumingMemoryBound(to: Float.self)
+        values.initialize(repeating: 0, count: 2 * model.dofCount)
+        for w in 0..<model.worldCount { values[model.dofCount + w * n + 5] = 1 }
+        var report = [Float](repeating: 0, count: 5 * model.worldCount)
+        _ = try report.withUnsafeMutableBufferPointer {
+            try SteelBackwardTape.pullEndpoints([tape], seeds: seed, results: [gradient], residuals: $0)
+        }
+        XCTAssertTrue(report.allSatisfy { $0.isFinite })
+        let direct = gradient.contents().assumingMemoryBound(to: Float.self)
+
+        let matrix = try tape.recordedBuffer(.executedResponse)
+        let entries = matrix.contents().assumingMemoryBound(to: Float.self)
+        XCTAssertLessThan(output.qd[6 * n + 5], -0.1)
+        for (world, axis, joint, plus) in [(0, 5, 0, 1), (0, 3, 1, 3), (6, 5, 1, 7)] {
+            let measured = (output.qd[plus * n + axis] - output.qd[(plus + 1) * n + axis]) / (2 * width)
+            let predicted = entries[(((world * 2 + 1) * n + axis) * 5 + 2) * n + joint]
+            if axis == 5 {
+                XCTAssertEqual(direct[2 * model.dofCount + world * n + joint], predicted, accuracy: 1e-4)
+                XCTAssertLessThan(report[world * 5 + 3], 1e-3)
+            }
+            XCTAssertGreaterThan(abs(measured), 0.05)
+            XCTAssertEqual(predicted, measured, accuracy: max(0.01, abs(measured) * 0.04))
+            XCTAssertEqual(entries[(((5 * 2 + 1) * n + axis) * 5 + 2) * n + joint], 0, accuracy: 1e-6)
+        }
+    }
+
+    func testPinchEndpointSeparatesTwoGrasps() throws {
+        var model = SteelModel(articulations: pinchPair(at: 0.3) + pinchPair(at: 0.6), worlds: 3, gravity: .zero)
+        model.groundEnabled = false
+        let dt: Float = 1 / 240, width: Float = 0.0001
+        var options = SteelOptions()
+        options.pinchBlocks = true
+        options.iterations = 32
+        options.velocityIterations = 0
+        var state = SteelState(model: model)
+        let n = model.dofCount / model.worldCount
+        for w in 0..<model.worldCount {
+            for j in 0..<2 {
+                let d = w * n + j * 9, q = w * model.coordCount / model.worldCount + j * 10
+                state.q[q + 1] = -0.0349
+                state.q[q + 2] = -0.0349
+                state.targetPos[d + 1] = -0.032
+                state.targetPos[d + 2] = -0.032
+                state.targetPos[d] = (j == 0 ? 1 : -1) * (0.0002 + [0, width, -width][w])
+            }
+        }
+        let resident = try SteelResidentSolver(model: model, initialState: state, options: options)
+        let tape = try SteelBackwardTape(resident: resident)
+        try tape.record(substeps: 1, dt: dt) { try resident.run(steps: 1, dt: dt) }
+        XCTAssertEqual(tape.constraintSolution?.passes.first?.pinchCount, 2)
+        try resident.download(into: &state)
+        let matrix = try tape.recordedBuffer(.executedResponse)
+        let entries = matrix.contents().assumingMemoryBound(to: Float.self)
+        for j in 0..<2 {
+            let axis = j * 9 + 5, base = ((n + axis) * 5 + 2) * n
+            let measured = (state.qd[n + axis] - state.qd[2 * n + axis]) / (2 * width)
+            XCTAssertGreaterThan(abs(measured), 1)
+            XCTAssertEqual(entries[base + j * 9], (j == 0 ? 1 : -1) * measured, accuracy: 0.02)
+            XCTAssertEqual(entries[base + (1 - j) * 9], 0, accuracy: 1e-6)
+        }
+    }
+
     func testHeavyJawsPinchAndLiftLightFreeBody() throws {
         // 40:1 jaw-to-object mass ratio (2.0 kg jaws vs 0.05 kg free box) at tight 8-iteration budget.
         let boxHalf = F3(0.02, 0.03, 0.025)

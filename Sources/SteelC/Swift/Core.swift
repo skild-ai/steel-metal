@@ -24,13 +24,14 @@ func steelClassify(_ error: Error) -> steel_status {
         return steel_status(STEEL_ERROR_UNSUPPORTED)
     case let error as SteelMetalRunError:
         switch error {
-        case .rowCapacityExceeded, .torsionCapacityExceeded: return steel_status(STEEL_ERROR_CAPACITY)
+        case .rowCapacityExceeded: return steel_status(STEEL_ERROR_ROW_CAPACITY)
+        case .torsionCapacityExceeded: return steel_status(STEEL_ERROR_CAPACITY)
         case .nonFiniteState: return steel_status(STEEL_ERROR_NON_FINITE)
         default: return steel_status(STEEL_ERROR_METAL)
         }
     case let error as SteelStepError:
         switch error {
-        case .rowCapacityExceeded: return steel_status(STEEL_ERROR_CAPACITY)
+        case .rowCapacityExceeded: return steel_status(STEEL_ERROR_ROW_CAPACITY)
         case .nonFiniteState: return steel_status(STEEL_ERROR_NON_FINITE)
         }
     case let error as SteelResidentError:
@@ -755,67 +756,7 @@ final class SteelSimulation {
         case colored(SteelColoredSimulation)
     }
     private let backend: Backend
-    // Construct the backward detector lazily. Tapes on the same simulation
-    // share its scratch storage, and own the resulting witness records.
-    private var makeBackwardDetector: ((Float) throws -> SteelCollisionPipeline)?
-    let backwardAnchors = SteelContactAnchorHistory()
-    private struct MaterialKey: Hashable { let body, slot: Int; let world: Int? }
-    private var backwardFrictions: [MaterialKey: Float] = [:]
-
-    private func applyFriction(_ key: MaterialKey, _ value: Float, to pipe: SteelCollisionPipeline) throws {
-        let collider = try SteelEditedCollider(
-            body: key.body, slot: key.slot, owners: pipe.contactBodyOfShape, sources: pipe.sources)
-        try pipe.producer.setRigidContactMaterial(
-            shapes: Set(collider.leaves), worlds: key.world.map { Set([$0]) },
-            friction: value, restitution: nil)
-    }
-    struct BackwardContactDetector {
-        let gap: Float
-        let pipeline: SteelCollisionPipeline
-        let publish: (MTLCommandBuffer) throws -> Void
-        let deviceTape: (points: Int, geometry: SteelDeviceContactGeometry)?
-    }
-
-    private var backwardDetectors: [BackwardContactDetector] = []
-    private var prefetchedCandidates: (step: UInt64, gap: Float, batch: RigidContactMetalBatch)?
-
-    func backwardContactDetector(gap: Float) throws -> BackwardContactDetector {
-        if let index = backwardDetectors.firstIndex(where: { $0.gap == gap }) {
-            let detector = backwardDetectors.remove(at: index)
-            backwardDetectors.append(detector)
-            return detector
-        }
-        guard let makeBackwardDetector else { throw Self.unsupportedColored("contact candidates") }
-        let pipe = try makeBackwardDetector(gap)
-        // Global material changes precede later per-world overrides.
-        for (key, mu) in backwardFrictions where key.world == nil { try applyFriction(key, mu, to: pipe) }
-        for (key, mu) in backwardFrictions where key.world != nil { try applyFriction(key, mu, to: pipe) }
-        let publish = try resident.makeBackwardMotionPublisher(
-            target: pipe.producer.prepareRigidMotionTarget(),
-            bodyTargets: pipe.bodyTargets, worldOrigins: pipe.origins)
-        // Bound the allocated tape, including its dense contact-system workspace.
-        // Larger scenes keep the exact-sized host path.
-        let limit = min(64, 4096 / worlds)
-        let deviceTape = try pipe.producer.backwardWitnessCapacity(upTo: limit).map { points in
-            (points, try SteelDeviceContactGeometry(
-                device: device, bodies: pipe.contactBodyOfShape, leaves: pipe.patchLeaves))
-        }
-        let detector = BackwardContactDetector(gap: gap, pipeline: pipe, publish: publish, deviceTape: deviceTape)
-        if backwardDetectors.count == 2 { backwardDetectors.removeFirst() }
-        backwardDetectors.append(detector)
-        return detector
-    }
-
-    func contactCandidates(_ detector: BackwardContactDetector) throws -> [RigidContactRecord] {
-        let prefetched = prefetchedCandidates
-        prefetchedCandidates = nil
-        let producer = detector.pipeline.producer
-        if let prefetched, prefetched.step == substepCount, prefetched.gap == detector.gap {
-            return try producer.readBackwardCandidates(prefetched.batch)
-        }
-        try resident.synchronize()
-        return try producer.backwardCandidates(publish: detector.publish)
-    }
+    let endpointHistory = SteelEndpointHistory()
     let articulatedResponse: SteelArticulatedContactResponse
     private let observables: SteelObservables
 
@@ -842,12 +783,6 @@ final class SteelSimulation {
     }
     private var principalRotation: [Quat] = []
 
-    /// Orientation of the principal-inertia frame in the authored link frame.
-    func linkPrincipalRotation(_ link: Int) throws -> Quat {
-        guard (0..<linksPerWorld).contains(link) else { throw SteelCError.invalid("link index out of range") }
-        return principalRotation.isEmpty ? Quat(ix: 0, iy: 0, iz: 0, r: 1) : principalRotation[link]
-    }
-
     private let model: SteelModel
     /// Link records, names and shapes as the model was when the sim was created.
     let links: [SteelLinkRecord]
@@ -857,7 +792,7 @@ final class SteelSimulation {
     private(set) var time: Double = 0
     private(set) var substepCount: UInt64 = 0
 
-    init(builder: SteelModelBuilder, desc: steel_sim_desc, contactProbeKernels: Bool = false) throws {
+    init(builder: SteelModelBuilder, desc: steel_sim_desc) throws {
         guard desc.struct_size == UInt32(MemoryLayout<steel_sim_desc>.size) else {
             throw SteelCError.invalid(
                 "steel_sim_desc.struct_size is \(desc.struct_size), expected \(MemoryLayout<steel_sim_desc>.size)")
@@ -867,9 +802,6 @@ final class SteelSimulation {
             throw SteelCError.invalid("dt must be finite and positive (got \(desc.dt))")
         }
         guard desc.iterations >= 1 else { throw SteelCError.invalid("iterations must be at least 1") }
-        guard desc.max_rows_per_world >= 1, desc.max_contact_pairs_per_world >= 1 else {
-            throw SteelCError.invalid("row and contact pair capacities must be at least 1")
-        }
         let mode = try desc.resolvedSolveMode()
         let useColored = mode == .colored
         let (response, requestedOptions) = try desc.solverSettings(scene: builder.imported?.description.solver, mode: mode)
@@ -879,10 +811,6 @@ final class SteelSimulation {
         }
         articulatedResponse = response
         var options = requestedOptions
-        if contactProbeKernels {
-            guard !useColored else { throw Self.unsupportedColored("contact probe kernels") }
-            options.contactProbeKernels = true
-        }
         options.iterations = Int(desc.iterations)
         options.velocityIterations = Int(desc.velocity_iterations)
         func compileImported(_ imported: SteelImportedModel, worlds: Int, contacts: SceneContactSource) throws -> CompiledScene {
@@ -903,10 +831,15 @@ final class SteelSimulation {
             throw SteelCError(Int32(STEEL_ERROR_METAL), "no Metal device")
         }
         let worlds = Int(desc.worlds)
-        let capacity = SteelCapacity(
-            maxRowsPerWorld: Int(desc.max_rows_per_world),
-            maxContactPairsPerWorld: Int(desc.max_contact_pairs_per_world), constraintFamilies: familyLimits)
         let collisionPairBudget = desc.collision_pair_budget == 0 ? nil : Int(desc.collision_pair_budget)
+        func resolvedCapacity(for model: SteelModel) -> SteelCapacity {
+            let auto = SteelCapacity.recommended(for: model, constraintFamilies: familyLimits)
+            return SteelCapacity(
+                maxRowsPerWorld: desc.max_rows_per_world == 0 ? auto.maxRowsPerWorld : Int(desc.max_rows_per_world),
+                maxContactPairsPerWorld: desc.max_contact_pairs_per_world == 0
+                    ? auto.maxContactPairsPerWorld : Int(desc.max_contact_pairs_per_world),
+                constraintFamilies: familyLimits)
+        }
         if useColored {
             guard collisionPairBudget == nil else { throw Self.unsupportedColored("collision pair budget") }
             guard desc.contacts == STEEL_CONTACTS_AUTO,
@@ -964,22 +897,7 @@ final class SteelSimulation {
             principalRotation = compiled.principalRotation
             let linkFriction = try Self.applyWorldParameters(desc, to: &model)
             options = compiled.options
-            let description = imported.description, lenient = imported.lenient
-            let savedOptions = options
-            makeBackwardDetector = { gap in
-                let candidate =
-                    try compiled.contacts != nil
-                    ? compiled
-                    : SteelImportedModel.compile(
-                        description, worlds: worlds,
-                        contacts: .producer, lenient: lenient, options: savedOptions, response: response, mode: mode)
-                guard let binding = candidate.contacts else {
-                    throw SteelCError.invalid("missing collision geometry for backward recording")
-                }
-                return try SteelCollisionPipeline(
-                    binding: binding, model: candidate.model, linkFriction: linkFriction,
-                    device: device, minimumGap: gap, contactPairBudget: collisionPairBudget)
-            }
+            let capacity = resolvedCapacity(for: model)
             if let binding = compiled.contacts {
                 model.setContactPatchLinkFriction(linkFriction)
                 let pipeline = try SteelCollisionPipeline(
@@ -1034,12 +952,6 @@ final class SteelSimulation {
         var model = try builder.makeModel(worlds: worlds, builtInShapes: !usePipeline)
         let linkFriction = try Self.applyWorldParameters(desc, to: &model)
         let geometry = SteelCollisionGeometry(builder)
-        let candidateDt = desc.dt, candidateMargin = options.contactMargin
-        makeBackwardDetector = { gap in
-            try SteelCollisionPipeline(
-                builder: geometry, worlds: worlds, dt: candidateDt, margin: candidateMargin,
-                linkFriction: linkFriction, device: device, minimumGap: gap, contactPairBudget: collisionPairBudget)
-        }
         if usePipeline {
             let pipeline = try SteelCollisionPipeline(
                 builder: geometry, worlds: worlds, dt: desc.dt, margin: options.contactMargin,
@@ -1078,6 +990,7 @@ final class SteelSimulation {
                 model.contactShapeAdhesion = builder.shapes.map { SIMD2($0.adhesion, $0.contactGap ?? options.contactMargin / 2) }
                 if builder.ground.enabled { model.contactShapeAdhesion.append(SIMD2(builder.groundAdhesion, builder.groundContactGap ?? options.contactMargin / 2)) }
             }
+            let capacity = resolvedCapacity(for: model)
             backend = .serial(
                 try SteelResidentSolver(
                     model: model, initialState: SteelState(model: model),
@@ -1086,6 +999,7 @@ final class SteelSimulation {
                     configuration: configuration, failurePolicy: policy),
                 contacts: steel_contacts(STEEL_CONTACTS_PIPELINE))
         } else {
+            let capacity = resolvedCapacity(for: model)
             backend = .serial(
                 try SteelResidentSolver(
                     model: model, initialState: SteelState(model: model), options: options,
@@ -1199,12 +1113,7 @@ final class SteelSimulation {
         bindings[id] = nil
     }
 
-    func step(
-        _ substeps: Int, wait: Bool = true,
-        recordContacts: [(BackwardContactDetector, SteelBackwardTape)] = [],
-        prefetchBackwardCandidates: BackwardContactDetector? = nil
-    ) throws {
-        prefetchedCandidates = nil
+    func step(_ substeps: Int, wait: Bool = true) throws {
         if let colored {
             guard wait else { throw Self.unsupportedColored("asynchronous stepping") }
             guard (1...ColoredScenePacker.Capacity.substeps).contains(substeps) else {
@@ -1225,69 +1134,34 @@ final class SteelSimulation {
         bindings = [:]
         guard substeps >= 1 else { throw SteelCError.invalid("substeps must be at least 1") }
         let views = try bound.keys.sorted().map { (try view($0), bound[$0]!) }
-        var submitted = false
-        var captured: [ObjectIdentifier: (BackwardContactDetector, MTLCommandBuffer, RigidContactMetalBatch)] = [:]
-        var prefetch: (MTLCommandBuffer, RigidContactMetalBatch)?
+        let resident = try self.resident
+        let beforeSteps = resident.stepCount
         defer {
-            if submitted {
-                time += Double(substeps) * Double(dt)
-                substepCount += UInt64(substeps)
+            let delta = resident.stepCount - beforeSteps
+            if delta > 0 {
+                time += Double(delta) * Double(dt)
+                substepCount += UInt64(delta)
             }
         }
-        do {
-            try resident.run(
-                steps: substeps, dt: dt, afterStepInterval: substeps, waitUntilCompleted: wait,
-                beforeStep: { command, _, index in
-                    if index == 0 && !views.isEmpty {
-                        guard let blit = command.makeBlitCommandEncoder() else {
-                            throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot create a blit encoder")
-                        }
-                        for (target, source) in views {
-                            let bytes = target.shape.reduce(4, *)
-                            guard bytes > 0 else { continue }
-                            blit.copy(
-                                from: source.buffer, sourceOffset: source.offset, to: target.buffer,
-                                destinationOffset: target.offset, size: bytes)
-                        }
-                        blit.endEncoding()
-                    }
-                    if recordContacts.indices.contains(index) {
-                        let (detector, tape) = recordContacts[index]
-                        let producer = detector.pipeline.producer
-                        let batch = try producer.encodeBackwardCandidates(into: command, publish: detector.publish)
-                        captured[ObjectIdentifier(producer)] = (detector, command, batch)
-                        guard let geometry = detector.deviceTape?.geometry else {
-                            throw SteelCError.invalid("missing device contact geometry")
-                        }
-                        try tape.encodeDeviceContactBlocks(into: command, candidates: batch, geometry: geometry)
-                    }
-                },
-                afterStep: { command, _, _ in
-                    if let detector = prefetchBackwardCandidates {
-                        let batch = try detector.pipeline.producer.encodeBackwardCandidates(
-                            into: command, publish: detector.publish)
-                        prefetch = (command, batch)
-                    }
-                    submitted = true
-                })
-            for (detector, _, batch) in captured.values {
-                try detector.pipeline.producer.finishBackwardCandidates(batch)
+        let beforeStep: ((MTLCommandBuffer, SteelResidentState, Int) throws -> Void)? = views.isEmpty ? nil : {
+            command, _, index in
+            if index == 0 {
+                guard let blit = command.makeBlitCommandEncoder() else {
+                    throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot create a blit encoder")
+                }
+                for (target, source) in views {
+                    let bytes = target.shape.reduce(4, *)
+                    guard bytes > 0 else { continue }
+                    blit.copy(
+                        from: source.buffer, sourceOffset: source.offset, to: target.buffer,
+                        destinationOffset: target.offset, size: bytes)
+                }
+                blit.endEncoding()
             }
-            if let (_, batch) = prefetch, let detector = prefetchBackwardCandidates,
-                try resident.lastRunFailures.isEmpty
-            {
-                prefetchedCandidates = (substepCount + UInt64(substeps), detector.gap, batch)
-            }
-        } catch {
-            for (detector, command, _) in captured.values where command.status == .notEnqueued {
-                try? detector.pipeline.producer.cancelRigidEncoding(command)
-            }
-            if let (command, _) = prefetch, command.status == .notEnqueued, let detector = prefetchBackwardCandidates {
-                try? detector.pipeline.producer.cancelRigidEncoding(command)
-            }
-            if !recordContacts.isEmpty { backwardAnchors.invalidate() }
-            throw error
         }
+        try resident.runWithIdempotentInputCopy(
+            steps: substeps, dt: dt, afterStepInterval: substeps, waitUntilCompleted: wait,
+            beforeStep: beforeStep)
     }
 
     /// Convert a uint8 mask (worlds or worlds + 1 entries) to a Bool mask.
@@ -1335,15 +1209,14 @@ final class SteelSimulation {
             try colored.writeState(target, worlds: selected, coordinates: coordinates, velocities: velocities, dt: dt)
         } else {
             try resident.writeState(target, worlds: selected, coordinates: coordinates, velocities: velocities)
-            if slot == STEEL_STATE_CURRENT { invalidateAnchors(in: selected) }
+            if slot == STEEL_STATE_CURRENT { invalidateEndpoints(in: selected) }
         }
     }
 
-    func invalidateAnchors(in selected: [Int]) {
-        prefetchedCandidates = nil
+    func invalidateEndpoints(in selected: [Int]) {
         var mask = Array(repeating: false, count: worlds)
         for i in selected { mask[i] = true }
-        backwardAnchors.invalidate(mask)
+        endpointHistory.invalidate(mask)
     }
 
     func setState(q: [Float], qd: [Float]) throws {
@@ -1378,8 +1251,7 @@ final class SteelSimulation {
             controls.contents().assumingMemoryBound(to: Float.self).update(from: base, count: values.count)
         }
         try result.get()
-        prefetchedCandidates = nil
-        backwardAnchors.invalidate()
+        endpointHistory.invalidate()
         time = 0
         substepCount = 0
     }
@@ -1396,20 +1268,11 @@ final class SteelSimulation {
         guard body >= -1, body < linksPerWorld, slot >= 0, world.map({ (0..<worlds).contains($0) }) ?? true else {
             throw SteelCError.invalid("invalid body, slot or world for contact material")
         }
-        prefetchedCandidates = nil
         if let colored {
             try colored.solver.updateShapeMaterial(body: body, slot: slot, world: world, friction: friction, restitution: restitution)
         } else {
             try resident.updateShapeMaterial(body: body, slot: slot, world: world, friction: friction, restitution: restitution)
-            if let friction {
-                let key = MaterialKey(body: body, slot: slot, world: world)
-                if world == nil {
-                    backwardFrictions = backwardFrictions.filter { $0.key.body != body || $0.key.slot != slot }
-                }
-                backwardFrictions[key] = friction
-                for detector in backwardDetectors { try applyFriction(key, friction, to: detector.pipeline) }
-            }
-            invalidateAnchors(in: world.map { [$0] } ?? Array(0..<worlds))
+            invalidateEndpoints(in: world.map { [$0] } ?? Array(0..<worlds))
         }
     }
 
@@ -1509,7 +1372,6 @@ final class SteelSimulation {
     }
 
     func reset(mask: [Bool], historyOnly: Bool, allWorlds: Bool = false) throws {
-        prefetchedCandidates = nil
         if let colored {
             try colored.reset(mask: mask, dt: dt, historyOnly: historyOnly, allWorlds: allWorlds)
         } else if historyOnly {
@@ -1517,7 +1379,7 @@ final class SteelSimulation {
         } else {
             try resident.reset(worldMask: mask)
         }
-        backwardAnchors.invalidate(mask)
+        endpointHistory.invalidate(mask)
         if let colored, !historyOnly { colored.solver.resetConstraintFlags(mask: mask) }
     }
 
@@ -1533,6 +1395,24 @@ final class SteelSimulation {
             if failure.contactsIncomplete { status[failure.world] |= UInt8(STEEL_WORLD_LAST_CONTACTS) }
         }
         return status
+    }
+
+    func memoryUsage() -> steel_memory_usage {
+        var usage = steel_memory_usage()
+        switch backend {
+        case .serial(let serial, _):
+            usage.allocated_bytes = UInt64(serial.device.currentAllocatedSize)
+            usage.recommended_max_bytes = UInt64(serial.device.recommendedMaxWorkingSetSize)
+            usage.sparse_resident_bytes = UInt64(serial.sparseRowResidentBytes)
+            usage.sparse_virtual_bytes = UInt64(serial.sparseRowVirtualBytes)
+            usage.mapped_rows_per_world = UInt32(serial.mappedRowCapacity)
+            usage.max_rows_per_world = UInt32(serial.maxRowsPerWorld)
+        case .colored(let colored):
+            let device = colored.solver.device
+            usage.allocated_bytes = UInt64(device.currentAllocatedSize)
+            usage.recommended_max_bytes = UInt64(device.recommendedMaxWorkingSetSize)
+        }
+        return usage
     }
 }
 

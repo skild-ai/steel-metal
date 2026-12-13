@@ -299,7 +299,7 @@ class Sim:
     def __init__(self, model: Model, worlds: int, *, dt: float = 1.0 / 240.0, substeps: int = 1,
                  iterations: int = 12, velocity_iterations: int = 0,
                  contact_response: Optional[str] = None, preset: str = "default", on_failure: str = "raise",
-                 max_rows_per_world: int = 64, max_contact_pairs_per_world: int = 16,
+                 max_rows_per_world: Optional[int] = None, max_contact_pairs_per_world: Optional[int] = None,
                  collision_pair_budget: Optional[int] = None,
                  articulation_constraint_max: Optional[int] = None, free_body_constraint_max: Optional[int] = None,
                  propagation_constraint_max: Optional[int] = None,
@@ -319,7 +319,7 @@ class Sim:
                  body_pair_reduction: Optional[bool] = None, body_pair_cell_size: Optional[float] = None,
                  update_mass_matrix_interval: Optional[int] = None,
                  mass_matrix_relative_load: Optional[float] = None,
-                 contact_regularization: Optional[float] = None, observables=(), contact_probe_kernels: bool = False):
+                 contact_regularization: Optional[float] = None, observables=()):
         if preset == "newton":
             raise InvalidArgumentError('preset="newton" was removed: the default preset is now Newton SolverSteel\'s '
                                        'defaults, so drop the argument or pass preset="default"')
@@ -363,8 +363,12 @@ class Sim:
         desc.contacts = native.CONTACTS[contacts]
         desc.iterations = int(iterations)
         desc.velocity_iterations = int(velocity_iterations)
-        desc.max_rows_per_world = int(max_rows_per_world)
-        desc.max_contact_pairs_per_world = int(max_contact_pairs_per_world)
+        if max_rows_per_world is not None and int(max_rows_per_world) < 1:
+            raise InvalidArgumentError("max_rows_per_world must be at least 1")
+        if max_contact_pairs_per_world is not None and int(max_contact_pairs_per_world) < 1:
+            raise InvalidArgumentError("max_contact_pairs_per_world must be at least 1")
+        desc.max_rows_per_world = 0 if max_rows_per_world is None else int(max_rows_per_world)
+        desc.max_contact_pairs_per_world = 0 if max_contact_pairs_per_world is None else int(max_contact_pairs_per_world)
         if collision_pair_budget is not None:
             if (isinstance(collision_pair_budget, bool) or not isinstance(collision_pair_budget, (int, np.integer))
                     or not 1 <= collision_pair_budget <= 0xFFFFFFFF):
@@ -438,10 +442,7 @@ class Sim:
         model_handle = model._build()
         try:
             handle = ctypes.c_void_p()
-            if contact_probe_kernels and not hasattr(native.lib, "steel_fd_sim_create"):
-                raise UnsupportedModelError("contact probes require an updated serial SteelC library")
-            create = native.lib.steel_fd_sim_create if contact_probe_kernels else native.lib.steel_sim_create
-            native.check(create(model_handle, ctypes.byref(desc), ctypes.byref(handle)))
+            native.check(native.lib.steel_sim_create(model_handle, ctypes.byref(desc), ctypes.byref(handle)))
         finally:
             model._release(model_handle)
         self._handle = handle
@@ -870,45 +871,14 @@ class Sim:
             self._pending.extend(keep)
         del keep
 
-    def backward_batch(self):
-        """Group contact solves across controls. Pass this context to each tape's step_sequence."""
-        from .backward_tape import BackwardBatch
-        self._check_open()
-        if not hasattr(native.lib, "steel_backward_finish_batch"):
-            raise UnsupportedModelError("batched backward recording requires an updated SteelC library")
-        return BackwardBatch(self)
+    def backward_tape(self, *, implicit_regularization=0.0):
+        """Create a serial implicit endpoint tape using the simulation's contact geometry.
 
-    def backward_tape(
-        self,
-        probes=(),
-        *,
-        plane_height=0.0,
-        box=None,
-        band=0.04,
-        friction=0.8,
-        contact_barrier_energy=None,
-        finite_difference=False,
-    ):
-        """Record the serial articulated and coupled Coulomb contact pullback.
-
-        Scene geometry supplies the contact witnesses. Optional (link, point,
-        radius) probes expose impulse losses and the two-support finite-difference
-        correction. Witness storage is allocated on demand.
-        contact_barrier_energy is the positive energy in joules per shape pair (default 10 µJ).
-        finite_difference=True prepares the columns used by ContactProbeBatch.
+        Optional nonnegative regularization affects only the backward contact solve.
         """
         from .backward_tape import BackwardTape
 
-        return BackwardTape(
-            self,
-            probes,
-            plane_height,
-            box,
-            band,
-            friction,
-            contact_barrier_energy=contact_barrier_energy,
-            finite_difference=finite_difference,
-        )
+        return BackwardTape(self, implicit_regularization=implicit_regularization)
 
     @property
     def serial_gpu_seconds(self) -> float:
@@ -1145,3 +1115,17 @@ class Sim:
         pipeline only). Their pairs were dropped in those substeps."""
         self._check_open()
         return (self._status() & native.WORLD_LAST_CONTACTS) != 0
+
+    def memory_usage(self) -> dict[str, int]:
+        """Live GPU memory and sparse-row occupancy for this simulation."""
+        self._check_open()
+        out = native.MemoryUsage()
+        native.check(native.lib.steel_sim_memory_usage(self._handle, ctypes.byref(out)))
+        return {
+            "allocated_bytes": int(out.allocated_bytes),
+            "recommended_max_bytes": int(out.recommended_max_bytes),
+            "sparse_resident_bytes": int(out.sparse_resident_bytes),
+            "sparse_virtual_bytes": int(out.sparse_virtual_bytes),
+            "mapped_rows_per_world": int(out.mapped_rows_per_world),
+            "max_rows_per_world": int(out.max_rows_per_world),
+        }

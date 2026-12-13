@@ -124,14 +124,32 @@ kernel void contact_page_metadata(constant uint4& layout [[buffer(0)]],
     }
     if (duplicate) atomic_fetch_or_explicit(errors, 8u, memory_order_relaxed);
 }
-inline void contact_clear_newton_history(uint id, device uint* frictionPatches, device float4* warmNormals) {
+inline uint contact_patch_slot(uint id, constant PrepareParams& p) {
+#if NEWTON_PATCH_SLOT_MAJOR
+    uint w = id / p.capacity;
+    return (id - w * p.capacity) * p.worlds + w;
+#else
+    return id;
+#endif
+}
+inline uint contact_warm_slot(uint id, constant PrepareParams& p) {
+#if WARM_SLOT_MAJOR
+    uint w = id / p.capacity;
+    return (id - w * p.capacity) * p.worlds + w;
+#else
+    return id;
+#endif
+}
+inline void contact_clear_newton_history(uint id, constant PrepareParams& p, device uint* frictionPatches, device float4* warmNormals) {
 #if NEWTON_PATCH_WORDS > 0
+    uint patchSlot = contact_patch_slot(id, p);
     for (uint r = 0; r < NEWTON_PATCH_WORDS; ++r)
-        frictionPatches[id * NEWTON_PATCH_WORDS + r] = 0;
+        frictionPatches[patchSlot * NEWTON_PATCH_WORDS + r] = 0;
 #endif
 #if NEWTON_WARM_NORMALS
+    uint normalSlot = contact_patch_slot(id, p);
     for (uint k = 0; k < 8; ++k)
-        warmNormals[id * 8 + k] = float4(0);
+        warmNormals[normalSlot * 8 + k] = float4(0);
 #endif
 }
 
@@ -256,13 +274,21 @@ inline void contact_sift(device int* values, uint root, uint end) {
     values[root] = value;
 }
 
+inline uint contact_lookup_index(uint world, uint slot, constant PrepareParams& p) {
+#if NEWTON_PATCH_SLOT_MAJOR
+    return slot * p.worlds + world;
+#else
+    return world * p.hashCapacity + slot;
+#endif
+}
+
 // Epoch tags clear the scratch hash logically. Capacity remains a safety
 // bound, not per-substep work. Wraparound performs the rare complete clear.
-inline uint contact_lookup_epoch(device uint2* lookup, device uint2* state, uint world, uint capacity) {
+inline uint contact_lookup_epoch(device uint2* lookup, device uint2* state, uint world, constant PrepareParams& p) {
     uint epoch = state[world].x + 1;
     if (epoch == 0) {
-        for (uint i = 0; i < capacity; i++)
-            lookup[world * capacity + i] = 0;
+        for (uint i = 0; i < p.hashCapacity; i++)
+            lookup[contact_lookup_index(world, i, p)] = 0;
         epoch = 1;
     }
     state[world].x = epoch;
@@ -293,21 +319,29 @@ kernel void contact_world_validate(constant PrepareParams& p [[buffer(0)]],
                                    device uint2* lookup [[buffer(21)]],
                                    device uint2* historyState [[buffer(22)]],
                                    const device int2* keys [[buffer(25)]],
+                                   device atomic_int* sparseGrow [[buffer(26)]],
                                    uint w [[thread_position_in_grid]]) {
     uint base = w * p.capacity, count = min(counts[w], p.capacity);
     worldStart[w] = int(base);
     if (w + 1 == p.worlds)
         worldStart[w + 1] = int(base + p.capacity);
+#if NEWTON_PATCH_SLOT_MAJOR
+    if (count * 2u > p.hashCapacity || historyState[w].y * 2u > p.hashCapacity) {
+        historyState[w].y = max(historyState[w].y, count);
+        atomic_fetch_max_explicit(sparseGrow, 1, memory_order_relaxed);
+        return;
+    }
+#endif
     for (uint i = 0; i < historyState[w].y; ++i)
         reserved[base + i] = 0;
-    uint epoch = contact_lookup_epoch(lookup, historyState, w, p.hashCapacity);
+    uint epoch = contact_lookup_epoch(lookup, historyState, w, p);
     for (uint i = 0; i < count; ++i) {
         bodyA[base + i] = -1;
         bodyB[base + i] = -1;
         pairWorld[base + i] = int(w);
         identity[base + i] = -1;
         for (uint k = 0; k < 8; ++k)
-            slots[(base + i) * 8 + k] = int(k);
+            slots[contact_patch_slot(base + i, p) * 8 + k] = int(k);
     }
     // Restore producer order independent of atomic scatter order. Heapsort
     // bounds large single-world preparation by O(n log n), without a size path.
@@ -339,15 +373,15 @@ kernel void contact_world_validate(constant PrepareParams& p [[buffer(0)]],
         if (a == (-2147483647 - 1) || b == (-2147483647 - 1) || (a < 0 && b < 0))
             valid = false;
         key = keys[src];
-        uint slot = contact_hash(key) & (p.hashCapacity - 1), hashBase = w * p.hashCapacity;
-        while (lookup[hashBase + slot].y == epoch) {
-            if (ContactIdentity::matches_pair(keys[lookup[hashBase + slot].x - 1], key)) {
+        uint slot = contact_hash(key) & (p.hashCapacity - 1);
+        while (lookup[contact_lookup_index(w, slot, p)].y == epoch) {
+            if (ContactIdentity::matches_pair(keys[lookup[contact_lookup_index(w, slot, p)].x - 1], key)) {
                 valid = false;
                 break;
             }
             slot = (slot + 1) & (p.hashCapacity - 1);
         }
-        lookup[hashBase + slot] = uint2(src + 1, epoch);
+        lookup[contact_lookup_index(w, slot, p)] = uint2(src + 1, epoch);
         for (uint k = 0; k < contactCounts[src]; ++k)
             for (uint j = 0; j < k; ++j)
                 if (features[src * 8 + k] == features[src * 8 + j])
@@ -396,14 +430,19 @@ kernel void contact_world_prepare(constant PrepareParams& p [[buffer(0)]],
         return;
     // Hash only immutable prior identities. One owner per world avoids
     // inter-workgroup publication/spin waits and retains deterministic slots.
-    uint hashBase = w * p.hashCapacity;
-    uint epoch = contact_lookup_epoch(lookup, historyState, w, p.hashCapacity);
+#if NEWTON_PATCH_SLOT_MAJOR
+    if (count * 2u > p.hashCapacity || historyState[w].y * 2u > p.hashCapacity) {
+        historyState[w].y = max(historyState[w].y, count);
+        return;
+    }
+#endif
+    uint epoch = contact_lookup_epoch(lookup, historyState, w, p);
     for (uint j = 0; j < historyState[w].y; ++j)
         if (occupied[base + j]) {
             uint slot = contact_hash(oldKeys[base + j]) & (p.hashCapacity - 1);
-            while (lookup[hashBase + slot].y == epoch)
+            while (lookup[contact_lookup_index(w, slot, p)].y == epoch)
                 slot = (slot + 1) & (p.hashCapacity - 1);
-            lookup[hashBase + slot] = uint2(base + j + 1, epoch);
+            lookup[contact_lookup_index(w, slot, p)] = uint2(base + j + 1, epoch);
         }
     // Claim every surviving identity before assigning any new pair.
     for (uint i = 0; i < count; ++i) {
@@ -415,8 +454,8 @@ kernel void contact_world_prepare(constant PrepareParams& p [[buffer(0)]],
         int2 key = shapes[sources[base + i]];
         int found = -1;
         uint slot = contact_hash(key) & (p.hashCapacity - 1);
-        while (lookup[hashBase + slot].y == epoch) {
-            uint candidate = lookup[hashBase + slot].x - 1;
+        while (lookup[contact_lookup_index(w, slot, p)].y == epoch) {
+            uint candidate = lookup[contact_lookup_index(w, slot, p)].x - 1;
             if (ContactIdentity::matches_pair(oldKeys[candidate], key)) {
                 found = int(candidate);
                 break;
@@ -450,16 +489,20 @@ kernel void contact_world_prepare(constant PrepareParams& p [[buffer(0)]],
             reserved[id] = 1;
             occupied[id] = 0;
             oldKeys[id] = shapes[src];
+            uint warmSlot = contact_warm_slot(uint(id), p);
             for (uint r = 0; r < WARM_ROWS; ++r)
-                warm[id * WARM_ROWS + r] = 0;
+                warm[warmSlot * WARM_ROWS + r] = 0;
             for (uint r = 0; r < ANCHOR_WORDS; ++r)
-                anchors[id * ANCHOR_WORDS + r] = 0;
-            contact_clear_newton_history(uint(id), frictionPatches, warmNormals);
+                anchors[warmSlot * ANCHOR_WORDS + r] = 0;
+            contact_clear_newton_history(uint(id), p, frictionPatches, warmNormals);
         }
-        contact_assign_feature_slots(contactCounts[src], features + src * 8, slots + (base + i) * 8,
-                                     occupied[id], oldFeatures + id * 8, warm + id * WARM_ROWS,
-                                     anchors + id * ANCHOR_WORDS,
-                                     frictionPatches + id * NEWTON_PATCH_WORDS, warmNormals + id * 8);
+        uint warmSlot = contact_warm_slot(uint(id), p);
+        uint patchSlot = contact_patch_slot(uint(id), p);
+        uint activeSlot = contact_patch_slot(base + i, p);
+        contact_assign_feature_slots(contactCounts[src], features + src * 8, slots + activeSlot * 8,
+                                     occupied[id], oldFeatures + patchSlot * 8, warm + warmSlot * WARM_ROWS,
+                                     anchors + warmSlot * ANCHOR_WORDS,
+                                     frictionPatches + patchSlot * NEWTON_PATCH_WORDS, warmNormals + patchSlot * 8);
     }
     for (uint j = 0; j < historyState[w].y; ++j)
         if (!reserved[base + j])
@@ -520,8 +563,9 @@ kernel void contact_world_compact(constant PrepareParams& p [[buffer(0)]],
         outB[to] = inB[from];
         outIdentity[to] = inIdentity[from];
         outWorld[to] = int(world);
+        uint fromSlot = contact_patch_slot(from, p);
         for (uint k = 0; k < 8; ++k)
-            outSlots[to * 8 + k] = inSlots[from * 8 + k];
+            outSlots[to * 8 + k] = inSlots[fromSlot * 8 + k];
     }
 }
 
@@ -744,7 +788,7 @@ kernel void contact_pairs_identify(constant PrepareParams& p [[buffer(0)]],
     bodyB[base + i] = b;
     pairWorld[base + i] = int(w);
     for (uint k = 0; k < 8; ++k)
-        slots[(base + i) * 8 + k] = int(k);
+        slots[contact_patch_slot(base + i, p) * 8 + k] = int(k);
     // Producer keys must be unique within a world.
     key = keys[src];
     bool duplicate;
@@ -836,11 +880,12 @@ kernel void contact_pairs_allocate(constant PrepareParams& p [[buffer(0)]],
         reserved[id] = 1;
         occupied[id] = 0;
         oldKeys[id] = shapes[sources[base + i]];
+        uint warmSlot = contact_warm_slot(id, p);
         for (uint r = 0; r < WARM_ROWS; ++r)
-            warm[id * WARM_ROWS + r] = 0;
+            warm[warmSlot * WARM_ROWS + r] = 0;
         for (uint r = 0; r < ANCHOR_WORDS; ++r)
-            anchors[id * ANCHOR_WORDS + r] = 0;
-        contact_clear_newton_history(id, frictionPatches, warmNormals);
+            anchors[warmSlot * ANCHOR_WORDS + r] = 0;
+        contact_clear_newton_history(id, p, frictionPatches, warmNormals);
         atomic_fetch_max_explicit(&highest, id - base + 1, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -872,10 +917,13 @@ kernel void contact_pairs_slots(constant PrepareParams& p [[buffer(0)]],
     int id = identity[base + i];
     if (id < 0)
         return;
-    contact_assign_feature_slots(contactCounts[src], features + src * 8, slots + (base + i) * 8,
-                                 occupied[id], oldFeatures + id * 8, warm + id * WARM_ROWS,
-                                 anchors + id * ANCHOR_WORDS,
-                                 frictionPatches + id * NEWTON_PATCH_WORDS, warmNormals + id * 8);
+    uint warmSlot = contact_warm_slot(uint(id), p);
+    uint patchSlot = contact_patch_slot(uint(id), p);
+    uint activeSlot = contact_patch_slot(base + i, p);
+    contact_assign_feature_slots(contactCounts[src], features + src * 8, slots + activeSlot * 8,
+                                 occupied[id], oldFeatures + patchSlot * 8, warm + warmSlot * WARM_ROWS,
+                                 anchors + warmSlot * ANCHOR_WORDS,
+                                 frictionPatches + patchSlot * NEWTON_PATCH_WORDS, warmNormals + patchSlot * 8);
 }
 
 kernel void contact_pairs_release(constant PrepareParams& p [[buffer(0)]],
@@ -916,6 +964,7 @@ kernel void contact_pairs_compact(constant PrepareParams& p [[buffer(0)]],
     outB[to] = inB[from];
     outIdentity[to] = inIdentity[from];
     outWorld[to] = int(w);
+    uint fromSlot = contact_patch_slot(from, p);
     for (uint k = 0; k < 8; ++k)
-        outSlots[to * 8 + k] = inSlots[from * 8 + k];
+        outSlots[to * 8 + k] = inSlots[fromSlot * 8 + k];
 }

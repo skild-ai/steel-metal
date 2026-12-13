@@ -20,7 +20,8 @@ final class SteelMetalPropagation {
 
     init(
         library: MTLLibrary, device: MTLDevice, model: SteelModel,
-        maxRows: Int, rowStride: Int, blockDofs: Int, factorFloats: Int
+        maxRows: Int, rowStride: Int, blockDofs: Int, factorFloats: Int,
+        makeRowBuffer: ((Int, String) throws -> MTLBuffer)? = nil
     ) throws {
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             guard let function = library.makeFunction(name: name) else {
@@ -55,7 +56,11 @@ final class SteelMetalPropagation {
         dofJoint = try ints("DOF joints", model.dofJoint)
         dofParent = try ints("DOF parents", model.dofParentLocal)
         slotBody = try buffer("slot bodies", bytes: rows * 8)
-        ySplit = try buffer("split responses", bytes: rows * rowStride * 4)
+        if let makeRowBuffer {
+            ySplit = try makeRowBuffer(rowStride * 4, "propagation split responses")
+        } else {
+            ySplit = try buffer("split responses", bytes: rows * rowStride * 4)
+        }
         diagSplit = try buffer("split diagonals", bytes: rows * 4)
         flagsSplit = try buffer("split flags", bytes: 2 * rows * 4)
         k01Split = try buffer("split tangent coupling", bytes: rows * 4)

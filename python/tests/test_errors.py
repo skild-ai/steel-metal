@@ -29,11 +29,13 @@ def test_non_finite_state_then_failed_until_set_state(sim):
 
 def test_row_capacity_overflow():
     # Every joint starts on an active position limit: 4 limit rows per world.
+    assert issubclass(sm.RowCapacityError, sm.CapacityError)
+    assert not issubclass(sm.RowCapacityError, sm.NonFiniteStateError)
     links = [sm.Link(parent=i - 1, parent_anchor=sm.Pose((0.25, 0, 0)) if i else sm.Pose(),
                      child_anchor=sm.Pose((-0.25, 0, 0)), axis=(0, 1, 0), inertia=(1e-4, 0.02, 0.02),
                      limits=(-0.01, 0.01)) for i in range(4)]
     with sm.Sim(sm.Model().add_articulation(links), worlds=2, max_rows_per_world=1) as sim:
-        with pytest.raises(sm.CapacityError, match="row capacity exceeded in 2 of 2 worlds") as info:
+        with pytest.raises(sm.RowCapacityError, match="row capacity exceeded in 2 of 2 worlds") as info:
             for _ in range(10):
                 sim.step()
         assert "largest demand" in str(info.value)
@@ -128,3 +130,14 @@ def test_model_above_former_256_dof_limit():
         rate = sim.joint_qd.numpy()[0]
         np.testing.assert_allclose(rate[0], 0.02, atol=2e-4)
         np.testing.assert_allclose(rate[1:], 0, atol=2e-4)
+
+
+def test_memory_usage_reports_live_gpu_and_sparse_stats():
+    with sm.Sim(sm.pendulum_chain(2), worlds=64, dt=1 / 240) as sim:
+        sim.step(2)
+        mem = sim.memory_usage()
+        assert mem["allocated_bytes"] > 0
+        assert mem["recommended_max_bytes"] > 0
+        assert mem["max_rows_per_world"] >= 256
+        assert 0 < mem["mapped_rows_per_world"] <= mem["max_rows_per_world"]
+        assert mem["sparse_resident_bytes"] <= mem["sparse_virtual_bytes"]

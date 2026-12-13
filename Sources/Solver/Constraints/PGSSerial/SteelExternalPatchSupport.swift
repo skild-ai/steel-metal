@@ -11,10 +11,10 @@ extension SteelContactPatchLeaf {
             self.init(center: .zero, radius: 0, dynamicFriction: 0)
             return
         }
-        var center = c.sourceLocalPose.position
+        var frame = c.sourceLocalPose
         if owner == -1, scene.bodies.indices.contains(c.body) {
             let b = scene.bodies[c.body]
-            center = Transform(position: b.position, rotation: b.rotation).point(center)
+            frame = Transform(position: b.position, rotation: b.rotation) * frame
         }
         let s = c.size, radius: Float
         if c.isInfinitePlane {
@@ -38,8 +38,16 @@ extension SteelContactPatchLeaf {
             case .ellipsoid: radius = max(s.x, s.y, s.z)
             }
         }
-        self.init(center: center, radius: radius, dynamicFriction: c.dynamicFriction)
-        isSphere = !c.isInfinitePlane && c.shape == .sphere && c.convexAssetID == nil && c.convexHullVertices.isEmpty
+        self.init(center: frame.position, radius: radius, dynamicFriction: c.dynamicFriction)
+        isInfinitePlane = c.isInfinitePlane
+        surfaceMargin = c.surfaceMargin
+        if !isInfinitePlane && c.meshSDF == nil && c.convexAssetID == nil && c.convexHullVertices.isEmpty {
+            isSphere = c.shape == .sphere
+            if c.shape == .box {
+                boxHalfExtents = 0.5 * s
+                boxRotation = frame.rotation.vector
+            }
+        }
     }
 }
 
@@ -106,6 +114,7 @@ extension SteelModel {
                     let b = w * perWorld + Int(owner)
                     leaf.radius = bodyShape[b].patchRadius
                     if case .sphere = bodyShape[b] { leaf.isSphere = true }
+                    if case .box(let half) = bodyShape[b] { leaf.boxHalfExtents = half }
                     leaf.dynamicFriction = bodyFriction[b]
                 } else if owner == -1 {
                     leaf.radius = 1e6

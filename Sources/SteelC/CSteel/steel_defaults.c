@@ -47,8 +47,8 @@ void steel_sim_desc_init(steel_sim_desc* desc) {
     desc->dt = 1.0f / 240.0f;
     desc->iterations = 12;
     desc->velocity_iterations = 0;
-    desc->max_rows_per_world = 64;
-    desc->max_contact_pairs_per_world = 16;
+    desc->max_rows_per_world = 0;          /* 0 = auto-size from model */
+    desc->max_contact_pairs_per_world = 0; /* 0 = auto-size from model */
     desc->solve_mode = STEEL_SOLVE_SERIAL;
     desc->contact_response = STEEL_RESPONSE_AUTO;
     desc->options_preset = STEEL_PRESET_DEFAULT;

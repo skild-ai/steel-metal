@@ -47,13 +47,13 @@ def assert_state(sim, expected):
         np.testing.assert_array_equal(actual.view("u4"), reference.view("u4"))
 
 
-def record(sim, steps=1, probes=(), **inputs):
+def record(sim, steps=1, **inputs):
     """Record an interval from the same complete initial state as a hard reference."""
     start = sim.snapshot()
     sim.step(steps, **inputs)
     expected = state(sim)
     sim.restore(start)
-    tape = sim.backward_tape(probes)
+    tape = sim.backward_tape()
     tape.step(steps, **inputs)
     assert_state(sim, expected)
     return tape
@@ -76,12 +76,8 @@ def writable_coordinates(sim):
     ).reshape(sim.worlds, sim.coords_per_world)
 
 
-def mlx_vjp(tape, pose, rate, *, normal=None, vector=None, **options):
+def mlx_vjp(tape, pose, rate):
     mx = pytest.importorskip("mlx.core")
     from steel_metal.backward_mlx import MLXRecording
 
-    shape = (tape._sim.worlds, tape._count)
-    return np.asarray(MLXRecording(tape).backward(
-        mx.array(pose), mx.array(rate), mx.zeros(shape) if normal is None else mx.array(normal),
-        mx.zeros((*shape, 3)) if vector is None else mx.array(vector), **options,
-    ))
+    return np.asarray(MLXRecording(tape).backward(mx.array(pose), mx.array(rate)))

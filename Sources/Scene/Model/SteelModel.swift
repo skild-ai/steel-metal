@@ -518,6 +518,33 @@ public struct SteelCapacity: Sendable, Equatable {
         }
         return nil
     }
+
+    /// Compute generous start-time virtual capacities from a model's per-world topology.
+    /// With Metal 4 placement sparse buffers (macOS 26+), unused virtual capacity costs
+    /// near-zero physical GPU RAM, so models do not need hand-tuned row or pair caps.
+    public static func recommended(
+        for model: SteelModel,
+        constraintFamilies: SteelConstraintFamilyLimits? = nil
+    ) -> SteelCapacity {
+        let worlds = max(model.worldCount, 1)
+        let bodies = max(1, model.bodyCount / worlds)
+        let dofs = max(1, model.dofCount / worlds)
+        let colliders = max(bodies, model.contactBodyOfShape.count / worlds)
+        let rows: Int
+        let pairs: Int
+        if #available(macOS 26.0, iOS 26.0, *) {
+            rows = max(256, min(4096, 24 * bodies + 4 * dofs))
+            pairs = max(128, min(2048, 16 * colliders))
+        } else {
+            rows = max(128, min(1024, 12 * bodies + 2 * dofs))
+            pairs = max(64, min(512, 8 * colliders))
+        }
+        return SteelCapacity(
+            maxRowsPerWorld: rows,
+            maxContactPairsPerWorld: pairs,
+            constraintFamilies: constraintFamilies
+        )
+    }
 }
 
 /// Last-step row occupancy for one world. `demanded > emitted` means whole
@@ -549,7 +576,7 @@ public struct SteelRowCapacityUsage: Sendable, Equatable {
         let worst = overflowed.map(\.element.demanded).max() ?? first.element.demanded
         return "Steel row capacity exceeded in \(overflowed.count) of \(usage.count) worlds"
             + (parts.isEmpty ? "" : ": " + parts.joined(separator: ", "))
-            + "; the largest demand is \(worst) rows, raise the row capacity to at least that"
+            + "; the largest demand is \(worst) rows, raise max_rows_per_world to at least \(worst)"
     }
 }
 
@@ -647,8 +674,6 @@ public enum SteelImpactModel: String, Sendable, Codable, CaseIterable, Hashable 
 /// friction patches (`friction_anchor_beta=0.2`) and `contact_warmstart=False` (see
 /// Documentation/Modes.md and Documentation/Friction.md).
 public struct SteelOptions: Sendable, Codable {
-    /// Compile the support-perturbation kernels for a dedicated serial contact probe batch.
-    public var contactProbeKernels = false
     public var constraintFamilies: SteelConstraintFamilyLimits?
     /// Reuse the response of limited motor rows for the end-of-iteration speed clamp.
     public var fuseJointVelocityLimits = true

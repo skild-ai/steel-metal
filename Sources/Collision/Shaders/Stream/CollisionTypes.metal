@@ -170,7 +170,7 @@ struct CollisionParams {
 // ----------------------------------------------------------------------------
 struct ContactManifold {
     uint4 header;                 // bodyA, bodyB, contact count, anchor flags
-    uint4 colliders;              // colliderA, colliderB, first extra row, reserved
+    uint4 colliders;              // colliderA, colliderB, first extra row, one-based material portal slot
     float4 normalFriction;        // world normal A -> B, dynamic friction
     float4 material;              // static friction, thickness A, thickness B, 0
     float4 anchorA[MAX_CONTACTS]; // xyz anchor, w = feature id bits

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
 
+import Metal
 import simd
 import Scene
 
@@ -144,8 +145,29 @@ extension SteelMetalSolver {
         let count = Int(counts[world])
         let globalBase = world * maxRows
         let metadata = bRowBlockMeta.contents().assumingMemoryBound(to: Int32.self)
-        let rowJ = bRowJ.contents().assumingMemoryBound(to: Float.self)
-        let rowY = bRowY.contents().assumingMemoryBound(to: Float.self)
+        func readRowMajorFloats(_ buffer: MTLBuffer) -> [Float] {
+            let activeRows = max(count, 0) * model.worldCount
+            let floatCount = activeRows * rowStride
+            guard floatCount > 0 else { return [] }
+            let byteCount = floatCount * MemoryLayout<Float>.stride
+            if buffer.storageMode == .private {
+                guard let staging = device.makeBuffer(length: byteCount, options: .storageModeShared),
+                      let cmd = queue.makeCommandBuffer(),
+                      let blit = cmd.makeBlitCommandEncoder()
+                else { return [Float](repeating: 0, count: floatCount) }
+                syncSparseMappings(to: cmd)
+                blit.copy(from: buffer, sourceOffset: 0, to: staging, destinationOffset: 0, size: byteCount)
+                blit.endEncoding()
+                cmd.commit()
+                cmd.waitUntilCompleted()
+                let ptr = staging.contents().assumingMemoryBound(to: Float.self)
+                return Array(UnsafeBufferPointer(start: ptr, count: floatCount))
+            }
+            let ptr = buffer.contents().assumingMemoryBound(to: Float.self)
+            return Array(UnsafeBufferPointer(start: ptr, count: floatCount))
+        }
+        let rowJ = readRowMajorFloats(bRowJ)
+        let rowY = readRowMajorFloats(bRowY)
         let rowType = bRowType.contents().assumingMemoryBound(to: Int32.self)
         let diag = bRowDiag.contents().assumingMemoryBound(to: Float.self)
         let rhs = bRowRhs.contents().assumingMemoryBound(to: Float.self)
@@ -165,6 +187,7 @@ extension SteelMetalSolver {
         widths.reserveCapacity(count)
         for row in 0..<count {
             let global = globalBase + row
+            let slotIndex = row * model.worldCount + world
             let meta = global * 8
             let rowStarts = SIMD2(metadata[meta], metadata[meta + 2])
             let rowWidths = SIMD2(metadata[meta + 1], metadata[meta + 3])
@@ -175,7 +198,7 @@ extension SteelMetalSolver {
                 let width = Int(rowWidths[slot])
                 let start = Int(rowStarts[slot])
                 guard width > 0 else { continue }
-                let sourceBase = global * rowStride + slot * rowBlockDofs
+                let sourceBase = slotIndex * rowStride + slot * rowBlockDofs
                 let targetBase = row * dofs + start - range.lowerBound
                 for k in 0..<width
                 where targetBase + k >= row * dofs
@@ -189,8 +212,8 @@ extension SteelMetalSolver {
                 // (value, world dof) entries of z.
                 let entries = Int(metadata[meta + 7])
                 for e in 0..<entries {
-                    let value = rowY[global * rowStride + 2 * e]
-                    let dof = Int(rowY[global * rowStride + 2 * e + 1].bitPattern)
+                    let value = rowY[slotIndex * rowStride + 2 * e]
+                    let dof = Int(rowY[slotIndex * rowStride + 2 * e + 1].bitPattern)
                     y[row * dofs + dof] = value
                 }
             }

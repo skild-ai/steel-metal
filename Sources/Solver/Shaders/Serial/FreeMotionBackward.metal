@@ -1,236 +1,25 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Compiled after BackwardTape.metal with BACKWARD_JOINTS equal to the moving tree size.
+#include <metal_stdlib>
+using namespace metal;
+constant int N = BACKWARD_DOFS;
+struct Config {
+    uint worlds, bodies;
+};
+struct Pose {
+    float4 p, q;
+};
+
 // Cache the differential of inverse dynamics at the contact-free acceleration.
 // A direction is either a generalized pose tangent or an incoming velocity.
 struct FreeParameters {
     float4 gravity; // w selects per-articulation gravity
-    uint totalBodies, totalDofs, wrenches, iterations;
-    float beta, gap, reach, cfm;
-    float rootAngularDamping;
+    uint totalDofs, wrenches;
 };
 struct FreeLink {
     int parent, child, type, dof;
 };
-
-kernel void free_joint_solve(constant Config& c [[buffer(0)]],
-                             device const float* Lall [[buffer(1)]],
-                             device const float* params [[buffer(2)]],
-                             device const float* targets [[buffer(3)]],
-                             device const float* q [[buffer(4)]],
-                             device const float* v [[buffer(5)]],
-                             device const float* vhat [[buffer(6)]],
-                             device const int* coords [[buffer(7)]],
-                             device float* response [[buffer(8)]],
-                             device float4* slopes [[buffer(9)]],
-                             device float* acceleration [[buffer(10)]],
-                             constant FreeParameters& settings [[buffer(11)]],
-                             device const float4* bodyCom [[buffer(12)]],
-                             uint w [[thread_position_in_grid]]) {
-    if (w >= c.worlds)
-        return;
-    uint base = w * N, size = c.worlds * N;
-    device const float* L = Lall + w * N * N;
-    device float* mobility = response + w * N * N;
-    float predicted[N], impulse[N], invGain[N], desired[N], cap[N];
-    float lower[N], upper[N], stopImpulse[N], lowerSlope[N], upperSlope[N];
-    bool hasRows = false;
-    for (int d = 0; d < N; ++d) {
-        uint i = base + d;
-        int coord = coords[i];
-        float2 k = coord < 0 ? float2(0) : float2(params[size + i], params[2 * size + i]);
-        float gain = k.y + c.dt * k.x, bound = params[3 * size + i];
-        predicted[d] = vhat[i];
-        impulse[d] = 0;
-        invGain[d] = 0;
-        cap[d] = 0;
-        desired[d] = 0;
-        lower[d] = -FLT_MAX;
-        upper[d] = FLT_MAX;
-        stopImpulse[d] = 0;
-        lowerSlope[d] = upperSlope[d] = 0;
-        if (gain > 0 && isfinite(bound) && bound > 0) {
-            invGain[d] = 1 / (c.dt * gain);
-            desired[d] = (k.x * (targets[i] - q[coord]) + k.y * targets[size + i]) / gain;
-            cap[d] = c.dt * bound;
-        } else if (coord >= 0 && isfinite(bound)) {
-            float effort = k.x * (targets[i] - q[coord] - c.dt * v[i]) + k.y * (targets[size + i] - v[i]);
-            if (abs(effort) >= abs(bound))
-                k = 0;
-        }
-        if (coord >= 0) {
-            float reach = settings.gap + settings.reach * c.dt * abs(vhat[i]);
-            float l = q[coord] - params[5 * size + i], u = params[6 * size + i] - q[coord];
-            if (l <= reach) {
-                lowerSlope[d] = -(l < 0 ? settings.beta : 1) / c.dt;
-                lower[d] = l * lowerSlope[d];
-            }
-            if (u <= reach) {
-                upperSlope[d] = -(u < 0 ? settings.beta : 1) / c.dt;
-                upper[d] = -u * upperSlope[d];
-            }
-        }
-        if (invGain[d] > 0 || lower[d] > -FLT_MAX || upper[d] < FLT_MAX) {
-            hasRows = true;
-            float col[N] = {};
-            col[d] = 1;
-            inverse_mass(L, col);
-            for (int j = 0; j < N; ++j)
-                mobility[d * N + j] = col[j];
-        }
-        slopes[i] = float4(k, 0, 0);
-        if (coord <= INT_MIN + 2) {
-            slopes[i] = float4(0, 0, 1, -1);
-        } else if (coord <= -2) {
-            // The pose uses the undamped velocity. Newton damps the stored root velocity afterwards.
-            float4 material = bodyCom[settings.totalBodies + w * c.bodies + (-2 - coord) / 6];
-            float angular = material.x >= 0 ? material.x : settings.rootAngularDamping;
-            float rate = (-2 - coord) % 6 < 3 ? material.y : angular;
-            slopes[i] = float4(0, 0, max(1 - rate * c.dt, 0.0f), -1);
-        }
-    }
-    if (hasRows)
-        for (uint pass = 0; pass < settings.iterations; ++pass) {
-            // Native scalar stop rows precede the bounded implicit drives.
-            for (int d = 0; d < N; ++d)
-                if (lower[d] > -FLT_MAX || upper[d] < FLT_MAX) {
-                    float diag = mobility[d * N + d] + settings.cfm;
-                    float freeRate = predicted[d] - stopImpulse[d] * diag;
-                    float next = (clamp(freeRate, lower[d], upper[d]) - freeRate) / diag;
-                    float delta = next - stopImpulse[d];
-                    stopImpulse[d] = next;
-                    for (int j = 0; j < N; ++j)
-                        predicted[j] += mobility[d * N + j] * delta;
-                }
-            for (int d = 0; d < N; ++d)
-                if (invGain[d] > 0) {
-                    float step =
-                        (desired[d] - predicted[d] - invGain[d] * impulse[d]) / (mobility[d * N + d] + invGain[d]);
-                    float next = clamp(impulse[d] + step, -cap[d], cap[d]);
-                    float delta = next - impulse[d];
-                    impulse[d] = next;
-                    for (int j = 0; j < N; ++j)
-                        predicted[j] += mobility[d * N + j] * delta;
-                }
-        }
-    for (int d = 0; d < N; ++d) {
-        acceleration[base + d] = (predicted[d] - v[base + d]) / c.dt;
-        float4 k = slopes[base + d];
-        if (invGain[d] > 0 && abs(impulse[d]) >= cap[d])
-            k.xy = 0;
-        if (stopImpulse[d] != 0) {
-            k.z = stopImpulse[d] > 0 ? lowerSlope[d] : upperSlope[d];
-            k.w = 1;
-        }
-        slopes[base + d] = k;
-    }
-}
-
-// Active-set implicit derivative. The lower triangle factors H restricted to
-// free coordinates. The upper triangle keeps each original coupling for the
-// adjoint of a prescribed stop velocity.
-kernel void free_effective_factor(constant Config& c [[buffer(0)]],
-                                  device const float* Lall [[buffer(1)]],
-                                  device const float* params [[buffer(2)]],
-                                  device const float4* slopes [[buffer(3)]],
-                                  device float* effective [[buffer(4)]],
-                                  uint w [[thread_position_in_grid]]) {
-    if (w >= c.worlds)
-        return;
-    uint base = w * N, size = c.worlds * N;
-    device const float* L = Lall + w * N * N;
-    device float* H = effective + w * N * N;
-    for (int i = 0; i < N; ++i)
-        for (int j = 0; j <= i; ++j) {
-            float h = 0;
-            for (int k = i; k < N; ++k)
-                h += L[k * N + i] * L[k * N + j];
-            if (i != j)
-                H[j * N + i] = h;
-            if (slopes[base + i].w > 0 || slopes[base + j].w > 0)
-                h = float(i == j);
-            else if (i == j && isfinite(params[3 * size + base + i]) && params[3 * size + base + i] > 0) {
-                float2 gain = slopes[base + i].xy;
-                h += c.dt * (gain.y + c.dt * gain.x);
-            }
-            H[i * N + j] = h;
-        }
-    for (int i = N - 1; i >= 0; --i) {
-        H[i * N + i] = sqrt(max(H[i * N + i], 1e-12f));
-        for (int j = 0; j < i; ++j)
-            H[i * N + j] /= H[i * N + i];
-        for (int j = 0; j < i; ++j)
-            for (int k = 0; k <= j; ++k)
-                H[j * N + k] -= H[i * N + j] * H[i * N + k];
-    }
-}
-
-// A SIMD group owns one matrix. Each dot product and each pivot update
-// retains the scalar order; only independent matrix entries run in parallel.
-#if BACKWARD_DOFS >= 8 && BACKWARD_DOFS <= 64
-// One 32-lane threadgroup builds and factors one world's effective mass.
-// Each matrix element follows the scalar kernel's accumulation order.
-inline void factor_group(thread const Config& c,
-                         device const float* Lall,
-                         device const float* params,
-                         device const float4* active,
-                         device float* effective,
-                         threadgroup float* H,
-                         uint world,
-                         uint lane) {
-    uint base = world * N, size = c.worlds * N;
-    device const float* L = Lall + world * N * N;
-    device float* result = effective + world * N * N;
-    for (int index = int(lane); index < N * N; index += 32) {
-        int i = index / N, j = index % N;
-        if (j > i)
-            continue;
-        float h = 0;
-        for (int k = i; k < N; ++k)
-            h += L[k * N + i] * L[k * N + j];
-        if (i != j)
-            result[j * N + i] = h;
-        if (active[base + i].w > 0 || active[base + j].w > 0)
-            h = float(i == j);
-        else if (i == j && isfinite(params[3 * size + base + i]) && params[3 * size + base + i] > 0) {
-            float2 gain = active[base + i].xy;
-            h += c.dt * (gain.y + c.dt * gain.x);
-        }
-        H[index] = h;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int i = N - 1; i >= 0; --i) {
-        float diagonal = simd_broadcast(lane == 0 ? sqrt(max(H[i * N + i], 1e-12f)) : 0.0f, 0);
-        if (lane == 0)
-            result[i * N + i] = diagonal;
-        for (int j = int(lane); j < i; j += 32) {
-            float x = H[i * N + j] / diagonal;
-            H[i * N + j] = x;
-            result[i * N + j] = x;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int q = int(lane); q < i * i; q += 32) {
-            int j = q / i, k = q % i;
-            if (k <= j)
-                H[j * N + k] -= H[i * N + j] * H[i * N + k];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-}
-
-kernel void free_effective_factor_group(constant Config& c [[buffer(0)]],
-                                        device const float* L [[buffer(1)]],
-                                        device const float* params [[buffer(2)]],
-                                        device const float4* active [[buffer(3)]],
-                                        device float* effective [[buffer(4)]],
-                                        uint world [[threadgroup_position_in_grid]],
-                                        uint lane [[thread_index_in_threadgroup]]) {
-    threadgroup float H[N * N];
-    Config local = c;
-    factor_group(local, L, params, active, effective, H, world, lane);
-}
-#endif
 
 struct MotionDual {
     float3 x, d;
@@ -331,9 +120,7 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
                                       device const float4* gravity [[buffer(13)]],
                                       device const int* jointArt [[buffer(14)]],
                                       device float* columns [[buffer(15)]],
-#if CONTACT_GEOMETRY
-                                      device const float4* applied [[buffer(16)]],
-#endif
+                                      device const float* dofParams [[buffer(16)]],
                                       uint id [[thread_position_in_grid]]) {
     const uint w = id / (2 * N), col = id % (2 * N);
     if (w >= c.worlds)
@@ -397,17 +184,18 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
                         + mcross(angularAcc, arm) + mcross(ja, mcross(ja, arm)) + slideAcc;
         if (t.type == 3)
             ac = aP; // free coordinates use the root COM velocity
-        MotionDual momentum = inertia_dual(rot, principal[body].xyz, theta, wBody);
-        MotionDual moment = inertia_dual(rot, principal[body].xyz, theta, alpha) + mcross(wBody, momentum);
+        // An isolated asymmetric root cancels the explicit gyro torque and
+        // applies a Cayley correction. steel_gyro_kick_pull differentiates its
+        // angular mass and transport together, including the torque kick.
+        bool singleFree = t.type == 3 && (j + 1 == BACKWARD_JOINTS || jointArt[first + j + 1] != jointArt[first + j]);
+        MotionDual moment = zero;
+        if (!singleFree || com[body].w != 0 || all(principal[body].xyz == principal[body].xxx)) {
+            MotionDual momentum = inertia_dual(rot, principal[body].xyz, theta, wBody);
+            moment = inertia_dual(rot, principal[body].xyz, theta, alpha) + mcross(wBody, momentum);
+        }
         MotionDual force = mass[body] * ac;
         float3 g = p.gravity.w != 0 ? gravity[jointArt[first + j]].xyz : p.gravity.xyz;
         force.x -= mass[body] * principal[body].w * g;
-#if CONTACT_GEOMETRY
-        device const float4* load = applied + 5 * body;
-        force.x -= load[0].xyz;
-        moment.x -= load[1].xyz;
-        moment.d -= load[2].xyz * theta.x + load[3].xyz * theta.y + load[4].xyz * theta.z;
-#endif
         if (p.wrenches) {
             device const packed_float3* wrench = (device const packed_float3*)(controls + 3 * p.totalDofs);
             force.x -= float3(wrench[2 * body]);
@@ -437,28 +225,21 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
             result[d] = mdot(s.axis, s.moment + mcross(s.arm, s.force));
         } else if (t.type == 0)
             result[d] = mdot(s.axis, s.force);
+        // Scalar spring displacement is q - springReference. Newton's
+        // ball-joint update has no displacement spring.
+        if ((t.type == 0 || t.type == 1) && dq == d)
+            result[d] += dofParams[7 * p.totalDofs + w * N + d];
+        if (t.type >= 128 && dq >= d && dq < d + general_count(t))
+            result[dq] += dofParams[7 * p.totalDofs + w * N + dq];
         if (t.parent >= 0) {
             b[t.parent].force = b[t.parent].force + s.force;
             b[t.parent].moment = b[t.parent].moment + s.moment + mcross(s.separation, s.force);
         }
     }
-}
-
-// Negative coordinates encode a free root's body and axis. Its angular
-// coordinates have no drive gains, so their two unused tape lanes hold the
-// increment's vector and scalar. The z lane retains the velocity damping.
-kernel void free_root_rotation(constant Config& c [[buffer(0)]],
-                               device const int* coord [[buffer(1)]],
-                               device const float* velocity [[buffer(2)]],
-                               device float4* active [[buffer(3)]],
-                               uint i [[thread_position_in_grid]]) {
-    if (i >= c.worlds * N
-        || (coord[i] != INT_MIN && (coord[i] <= INT_MIN + 2 || coord[i] > -2 || (-2 - coord[i]) % 6 != 3)))
-        return;
-    float3 omega = float3(velocity[i], velocity[i + 1], velocity[i + 2]);
-    float4 delta = normalize(float4(0.5f * c.dt * omega, 1));
-    for (int axis = 0; axis < 3; ++axis) {
-        active[i + axis].xy = float2(delta[axis], delta.w);
-        active[i + axis].w = -2 - axis;
+    // Forward already included the implicit material diagonal in the mass
+    // factor. Differentiate the material force on the right-hand side here.
+    if (dv >= 0) {
+        uint index = w * N + dv;
+        result[dv] += max(dofParams[8 * p.totalDofs + index], 0.f);
     }
 }

@@ -58,11 +58,27 @@ public protocol RigidContactMetalProducer: AnyObject {
     /// Why the last completed query's batch header carries a failure, as the producer's own
     /// error (which names the colliders or the capacity); nil when it carries none.
     func rigidContactFailure() -> Error?
+    /// Synchronize any pending Metal 4 sparse buffer page mappings onto `command` before encoding.
+    func syncRigidSparseMappings(to command: MTLCommandBuffer)
+    /// Explicitly register producer sparse buffers/heaps on `encoder` (for external queues).
+    func useRigidSparseResources(on encoder: MTLComputeCommandEncoder)
+    /// If the last completed query overflowed a sparse contact prefix below virtual capacity,
+    /// returns the demanded pair count; otherwise returns 0.
+    func rigidSparseGrowDemand() -> Int
+    /// Grow mapped sparse contact pair capacity to at least `target`.
+    func growRigidSparseCapacity(toAtLeast target: Int) throws
+    /// True when the producer has unmapped sparse contact-pair capacity that can still grow.
+    var hasRigidSparseHeadroom: Bool { get }
 }
 
 extension RigidContactMetalProducer {
     public func setRigidContactTimeStep(_ dt: Float) {}
     public func rigidContactFailure() -> Error? { nil }
     public func rigidContactWorldFailures(worlds: Int) throws -> MTLBuffer? { nil }
+    public func syncRigidSparseMappings(to command: MTLCommandBuffer) {}
+    public func useRigidSparseResources(on encoder: MTLComputeCommandEncoder) {}
+    public func rigidSparseGrowDemand() -> Int { 0 }
+    public func growRigidSparseCapacity(toAtLeast target: Int) throws {}
+    public var hasRigidSparseHeadroom: Bool { false }
 }
 #endif

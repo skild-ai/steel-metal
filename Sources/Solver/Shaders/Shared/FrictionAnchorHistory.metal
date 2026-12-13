@@ -120,7 +120,7 @@ struct Footprint {
 };
 
 template<typename Data>
-inline float3 projected_square_axis(thread Data& data, thread const uint* corners, float3 normal, float3 axis) {
+inline float3 projected_square_axis(thread Data& data, thread const uint* corners, float3 normal, float3 axis, thread int4& square) {
     int base = corners[0];
     for (int side = 0; side < 2; ++side) {
         float3 edges[3];
@@ -137,8 +137,10 @@ inline float3 projected_square_axis(thread Data& data, thread const uint* corner
         if (!(size > 0) || length_squared(u + v - edges[diagonal]) > tol * tol * size
             || fabs(dot(u, v)) > tol * size || fabs(length_squared(u) - length_squared(v)) > tol * size) continue;
         float3 direction = cross(cross(u, v), normal);
-        if (length_squared(direction) > FLT_EPSILON * size * size)
+        if (length_squared(direction) > FLT_EPSILON * size * size) {
+            square = int4(base, corners[1 + (diagonal + 1) % 3], corners[1 + (diagonal + 2) % 3], side);
             return normalize(direction) * (dot(direction, axis) < 0 ? -1.0f : 1.0f);
+        }
     }
     return axis;
 }
@@ -150,8 +152,15 @@ inline uint next_member(thread Data& data, uint c, uint first, uint end, thread 
     return bits ? first + ctz(bits) : end;
 }
 
-template<typename Data>
-inline Footprint footprint(thread Data& data, uint seed, uint end, float radius, uint members = 0u) {
+// The optional recorder observes the same support edges and axis branch as the primal.
+struct IgnoreFootprint {
+    template<typename Data>
+    void projection(thread Data&, uint, uint, uint, uint2, float3, float3, float3, float, float2, float,
+                    float3, float3, int2, int4) const {}
+};
+
+template<typename Data, typename Recorder>
+inline Footprint footprint(thread Data& data, uint seed, uint end, float radius, uint members, thread Recorder& record) {
     uint first = end;
     for (uint bits = members, c = seed; c < end; c = next_member(data, c, seed, end, bits)) {
         if (!data.eligible(c)) continue;
@@ -207,12 +216,13 @@ inline Footprint footprint(thread Data& data, uint seed, uint end, float radius,
         float largest = 0.5f * (xx + yy + spread);
         float2 axis2 = normalize(xx >= yy ? float2(largest - yy, xy) : float2(xy, largest - xx));
         float3 axis = axis2.x * t0 + axis2.y * t1;
+        int4 square(-1);
         if (n == 4 && spread < sqrt(FLT_EPSILON) * (xx + yy)) {
             uint corners[4], count = 0;
             for (uint bits = members, c = seed; c < end; c = next_member(data, c, seed, end, bits)) {
                 if (data.eligible(c)) corners[count++] = c;
             }
-            axis = projected_square_axis(data, corners, normal, axis);
+            axis = projected_square_axis(data, corners, normal, axis, square);
         }
         float low = 1.0e30f, high = -1.0e30f;
         for (uint bits = members, c = seed; c < end; c = next_member(data, c, seed, end, bits)) {
@@ -252,39 +262,55 @@ inline Footprint footprint(thread Data& data, uint seed, uint end, float radius,
         location1 += dot(end1 - centroid, across) * across;
         location0 += dot(end0 - centroid, normal) * normal;
         location1 += dot(end1 - centroid, normal) * normal;
+        if (count0 > 1 || count1 > 1)
+            record.projection(data, seed, end, members, uint2(first, second), axis, centroid, origin, spread,
+                              float2(low, high), tolerance, end0, end1, int2(count0, count1), square);
     }
     return {first,second,2u,false,location0,location1};
 }
 
-inline float3 motion(float3 old_position, float4 old_q, float3 position, float4 q, float3 point) {
-    if (all(old_position == position) && all(old_q == q)) return 0;
-    float3 v = old_q.w * q.xyz - q.w * old_q.xyz - cross(q.xyz, old_q.xyz);
-    float w = dot(q, old_q);
+template<typename Data>
+inline Footprint footprint(thread Data& data, uint seed, uint end, float radius, uint members = 0u) {
+    IgnoreFootprint ignore;
+    return footprint(data, seed, end, radius, members, ignore);
+}
+
+template <typename V, typename Q> inline V pose_increment(V old_position, Q old_q, V position, Q q, V point) {
+    V v = old_q.w * q.xyz - q.w * old_q.xyz - cross(q.xyz, old_q.xyz);
+    auto w = dot(q, old_q);
     if (w < 0) { v = -v; w = -w; }
-    const float sine = length(v);
-    float3 angular = 2.0f * v;
-    const float3 translation = position - old_position;
-    float3 linear = translation;
+    const auto sine = length(v);
+    V angular = 2.0f * v;
+    const V translation = position - old_position;
+    V linear = translation;
     if (sine > 1.0e-6f) {
-        const float half_angle = atan2(sine, w);
-        const float3 axis = v / sine;
+        const auto half_angle = atan2(sine, w);
+        const V axis = v / sine;
         angular = (2.0f * half_angle) * axis;
-        const float scale = half_angle * w / sine;
+        const auto scale = half_angle * w / sine;
         linear = scale * translation + (1.0f - scale) * dot(axis, translation) * axis;
     }
     return linear + cross(angular, point - 0.5f * (old_position + position));
 }
 
-inline float3 transport(float3 error, float3 old_normal, float3 normal) {
-    const float cosine = dot(old_normal, normal);
+inline float3 motion(float3 old_position, float4 old_q, float3 position, float4 q, float3 point) {
+    if (all(old_position == position) && all(old_q == q))
+        return 0;
+    return pose_increment(old_position, old_q, position, q, point);
+}
+
+template <typename V> inline V transport(V error, V old_normal, V normal) {
+    const auto cosine = dot(old_normal, normal);
     if (cosine > 0) {
-        const float3 axis = cross(old_normal, normal), turn = cross(axis, error);
+        const V axis = cross(old_normal, normal), turn = cross(axis, error);
         error += turn + cross(axis, turn) / (1.0f + cosine);
     }
     return error;
 }
 
-inline float3 tangent(float3 v, float3 n) { return v - n * dot(n, v); }
+template <typename V> inline V tangent(V v, V n) {
+    return v - n * dot(n, v);
+}
 
 inline bool within_support(float gap, float current_gap, float support_limit, float r, bool carry_only) {
     const float slack = support_gap_slack * r;
@@ -303,12 +329,12 @@ inline bool carries(float3 error, float3 motion, float3 n, float r) {
 
 // Two samples define the translation and twist of a planar rigid spring field.
 // Evaluate it at the new contact location when the footprint changes.
-inline float3 resample(float3 error, float3 other_error, float3 center, float3 other_center,
-                       float3 location, float3 normal, float r) {
-    const float3 span = tangent(other_center - center, normal);
-    const float span_sq = length_squared(span);
+template <typename V>
+inline V resample(V error, V other_error, V center, V other_center, V location, V normal, float r) {
+    const V span = tangent(other_center - center, normal);
+    const auto span_sq = dot(span, span);
     if (span_sq <= two_anchor_span_squared * r * r) return error;
-    const float spin = dot(other_error - error, cross(normal, span)) / span_sq;
+    const auto spin = dot(other_error - error, cross(normal, span)) / span_sq;
     return 0.5f * (error + other_error) + spin * cross(normal, location - 0.5f * (center + other_center));
 }
 

@@ -173,6 +173,47 @@ final class SteelFrictionLawTests: XCTestCase {
         }
     }
 
+    func testEccentricSlidingContactConvergesAtOddAndEvenSweepCounts() throws {
+        let body = SteelBody(mass: 1, inertia: F3(repeating: 0.02))
+        let joint = SteelJoint(type: .free, parent: -1, child: 0, armature: 0)
+        var model = SteelModel(articulations: [.init(bodies: [body], joints: [joint])], worlds: 1, gravity: .zero)
+        model.groundEnabled = false
+        model.contactBodyOfShape = [0, -1]
+        var initial = SteelState(model: model)
+        initial.q[2] = 0.4
+        initial.qd[0] = 12
+        initial.qd[2] = -1
+
+        var contacts = RigidContactStream(capacity: 1)
+        contacts.append(
+            .init(shapeA: 0, shapeB: 1, worldIndex: 0, pointA: F3(-0.1, 0, -0.4), thicknessA: 0,
+                  pointB: F3(-0.1, 0, 0), thicknessB: 0, normal: F3(0, 0, -1), friction: 1),
+            material: .init(restitution: 0, staticFriction: 1))
+
+        // For a normal impulse N the sliding impulse is -N in x. Both
+        // contribute to the normal speed through the off-center contact.
+        let normal: Float = 1 / (1 + 0.1 * 0.1 / 0.02 + 0.1 * 0.4 / 0.02)
+        for sweeps in [32, 33] {
+            var options = SteelOptions()
+            options.iterations = sweeps
+            options.velocityIterations = 0
+            options.frictionAnchorBeta = 0
+            options.angularDamping = 0
+            var cpuState = initial
+            let cpu = SteelCPUSolver(model: model, options: options)
+            try cpu.step(&cpuState, contacts: contacts, dt: 0.01)
+            let gpu = try SteelMetalSolver(model: model, options: options)
+            gpu.upload(initial)
+            try gpu.run(steps: 1, dt: 0.01, contacts: contacts)
+            for snapshot in [cpu.debugSnapshot(state: cpuState), gpu.debugSnapshot()] {
+                XCTAssertEqual(snapshot.rowCount, 3)
+                XCTAssertEqual(snapshot.positionImpulses[0], normal, accuracy: 2e-4)
+                XCTAssertEqual(length(SIMD2(snapshot.positionImpulses[1], snapshot.positionImpulses[2])),
+                               normal, accuracy: 2e-4)
+            }
+        }
+    }
+
     func testStoppingWithOneBlockedTangent() throws {
         // An X slide on a Z slide has a rank-one tangent response. The
         // supporting contact carries both 1 kg bodies, while X moves only one.

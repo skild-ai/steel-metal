@@ -435,8 +435,23 @@ final class SteelResidentProducerTests: XCTestCase {
             }
             XCTAssertGreaterThanOrEqual(wide, 8, "every world needs several wide pairs")
             let rows = stream.pairCapacity * 8 + Int(next)
-            let records = stream.records.contents().assumingMemoryBound(to: UInt32.self)
-            layout += Array(UnsafeBufferPointer(start: records, count: rows * MemoryLayout<RigidContactRecord>.stride / 4))
+            let recordBytes = rows * MemoryLayout<RigidContactRecord>.stride
+            if stream.records.storageMode == .private {
+                let staging = try XCTUnwrap(stream.records.device.makeBuffer(length: recordBytes, options: .storageModeShared))
+                let queue = try XCTUnwrap(stream.records.device.makeCommandQueue())
+                let cmd = try XCTUnwrap(queue.makeCommandBuffer())
+                producer.syncRigidSparseMappings(to: cmd)
+                let blit = try XCTUnwrap(cmd.makeBlitCommandEncoder())
+                blit.copy(from: stream.records, sourceOffset: 0, to: staging, destinationOffset: 0, size: recordBytes)
+                blit.endEncoding()
+                cmd.commit()
+                cmd.waitUntilCompleted()
+                let records = staging.contents().assumingMemoryBound(to: UInt32.self)
+                layout += Array(UnsafeBufferPointer(start: records, count: recordBytes / 4))
+            } else {
+                let records = stream.records.contents().assumingMemoryBound(to: UInt32.self)
+                layout += Array(UnsafeBufferPointer(start: records, count: recordBytes / 4))
+            }
             if let reference { XCTAssertEqual(layout, reference) } else { reference = layout }
         }
     }

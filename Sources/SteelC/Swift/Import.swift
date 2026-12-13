@@ -191,10 +191,9 @@ extension SteelCollisionPipeline {
     /// frictions (domain randomization) written into the colliders of the dynamic bodies.
     init(
         binding: RigidContactBinding, model: SteelModel, linkFriction: [Float]?, device: MTLDevice,
-        minimumGap: Float = 0, contactPairBudget: Int? = nil
+        contactPairBudget: Int? = nil
     ) throws {
         var scene = binding.scene
-        if minimumGap > 0 { scene.expandContactQuery(to: minimumGap) }
         if let linkFriction {
             var steelOfSceneBody: [Int: Int] = [:]
             for (steel, body) in binding.bodyTargets.enumerated() { steelOfSceneBody[body] = steel }

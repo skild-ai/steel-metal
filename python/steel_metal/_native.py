@@ -12,28 +12,17 @@ from pathlib import Path
 
 from .errors import raise_for_status
 
-ABI_VERSION = 7
+ABI_VERSION = 8
 
 
 class BackwardRecordFlag(IntFlag):
     HELD_INTERVAL = 1
-    DEFER_CONTACT_SOLVE = 2
 
 
 class BackwardBuffer(IntEnum):
-    FACTORS = 0
-    PROBE_JACOBIAN = 1
-    PROBE_SAMPLES = 2
-    DRIVE_GAINS = 3
-    FREE_COLUMNS = 4
-    EFFECTIVE_MASS = 5
-    ACTIVE_DRIVES = 6
-    ROOT_QUATERNIONS = 9
-    SUPPORT_MODES = 10
-    CONTACT_BASIS = 11
-    CONTACT_GEOMETRY = 12
-    ANCHOR_BIRTH = 13
-    ANCHOR_RESPONSE = 14
+    ROOT_QUATERNIONS = 0
+    EXECUTED_RESPONSE = 1
+
 
 FRICTION_LAW = {"preset": 0, "material": 1, "fixed_normal": 2, "bisection": 3,
                 "bisection_desaxce": 4, "bisection_de_saxce": 4, "coulomb_newton": 5}
@@ -242,6 +231,17 @@ class BufferDesc(ctypes.Structure):
     ]
 
 
+class MemoryUsage(ctypes.Structure):
+    _fields_ = [
+        ("allocated_bytes", ctypes.c_uint64),
+        ("recommended_max_bytes", ctypes.c_uint64),
+        ("sparse_resident_bytes", ctypes.c_uint64),
+        ("sparse_virtual_bytes", ctypes.c_uint64),
+        ("mapped_rows_per_world", ctypes.c_uint32),
+        ("max_rows_per_world", ctypes.c_uint32),
+    ]
+
+
 class Source(ctypes.Structure):
     _fields_ = [
         ("host", ctypes.POINTER(ctypes.c_float)),
@@ -338,6 +338,7 @@ def _load() -> ctypes.CDLL:
         "steel_sim_get_contact_forces": ([vp, P(ContactForce), ctypes.c_uint64, P(ctypes.c_uint64)], st),
         "steel_sim_get_body_awake": ([vp, P(ctypes.c_uint8), ctypes.c_uint64], st),
         "steel_sim_get_world_status": ([vp, P(ctypes.c_uint8), ctypes.c_uint64], st),
+        "steel_sim_memory_usage": ([vp, P(MemoryUsage)], st),
         "steel_shape_desc_init": ([P(ShapeDesc)], None),
         "steel_model_add_closure": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, P(Transform), P(Transform), ctypes.c_uint32], st),
         "steel_model_add_mimic": ([vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_float, ctypes.c_uint32], st),
@@ -371,99 +372,39 @@ def _load() -> ctypes.CDLL:
         fn = getattr(lib, name)
         fn.argtypes = argtypes
         fn.restype = restype
-    if hasattr(lib, "steel_backward_release_buffer"):
-        lib.steel_backward_release_buffer.argtypes = [vp]
-        lib.steel_backward_release_buffer.restype = None
-    if hasattr(lib, "steel_backward_destroy"):
-        lib.steel_backward_destroy.argtypes = [vp]
-        lib.steel_backward_destroy.restype = None
-    optional = {
-        "steel_backward_create_scene": [
-            vp,
-            P(ctypes.c_int32),
-            P(ctypes.c_float),
-            ctypes.c_uint32,
-            ctypes.c_int32,
-            P(ctypes.c_float),
-            ctypes.c_float,
-            ctypes.c_float,
-            ctypes.c_int32,
-            P(vp),
-        ],
-        "steel_backward_create_scene_with_barrier": [
-            vp,
-            P(ctypes.c_int32),
-            P(ctypes.c_float),
-            ctypes.c_uint32,
-            ctypes.c_int32,
-            P(ctypes.c_float),
-            ctypes.c_float,
-            ctypes.c_float,
-            ctypes.c_float,
-            ctypes.c_int32,
-            P(vp),
-        ],
-        "steel_backward_anchor_points": [vp, ctypes.POINTER(ctypes.c_uint32)],
-        "steel_backward_anchor_lineage": [
-            vp,
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint64),
-            vp,
-            vp,
-        ],
-        "steel_backward_copy_anchor_derivatives": [
-            vp,
-            ctypes.c_uint32,
-            vp,
-            ctypes.c_uint64,
-        ],
-        "steel_fd_sim_create": [vp, P(SimDesc), P(vp)],
-        "steel_fd_configure": [
-            vp,
-            ctypes.c_uint32,
-            ctypes.c_int32,
-            ctypes.c_int32,
-            ctypes.c_float,
-            ctypes.c_float,
-        ],
-        "steel_fd_configure_directions": [
-            vp, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32,
-            ctypes.c_float, ctypes.c_float, P(ctypes.c_float),
-        ],
-        "steel_sim_set_contact_refresh_substeps": [vp, ctypes.c_uint32],
-        "steel_fd_velocity": [vp, P(vp)],
-        "steel_backward_finish_batch": [P(vp), ctypes.c_uint32],
-        "steel_backward_discard_batch": [P(vp), ctypes.c_uint32],
+    abi = lib.steel_abi_version()
+    if abi != ABI_VERSION:
+        raise ImportError(f"{path} has C ABI version {abi}; this package expects {ABI_VERSION}")
+    for fn in (lib.steel_backward_destroy, lib.steel_backward_cursor_destroy, lib.steel_backward_release_buffer):
+        fn.argtypes = [vp]
+        fn.restype = None
+    backward = {
+        "steel_backward_create": [vp, P(vp)],
         "steel_backward_record_steps": [
             P(vp),
             ctypes.c_uint32,
             ctypes.c_int32,
             P(ctypes.c_double),
         ],
-        "steel_backward_get_contact_row_capacity": [vp, P(ctypes.c_uint32)],
-        "steel_backward_recorded_buffer": [vp, ctypes.c_uint32, P(vp)],
-        "steel_backward_get_contact_residuals": [vp, P(ctypes.c_float), ctypes.c_uint32],
-        "steel_backward_get_normal_impulses": [vp, P(ctypes.c_float), ctypes.c_uint64],
-        "steel_backward_step": [vp, ctypes.c_uint32, P(ctypes.c_double)],
-        "steel_backward_apply": [
-            vp,
-            P(ctypes.c_float),
-            ctypes.c_uint64,
-            P(ctypes.c_float),
-            ctypes.c_uint64,
-            P(ctypes.c_float),
-            P(ctypes.c_double),
+        "steel_backward_cursor_create": [P(vp), ctypes.c_uint32, P(vp)],
+        "steel_backward_cursor_apply_host": [vp, ctypes.c_uint32, ctypes.c_uint32, vp, ctypes.c_uint64, vp],
+        "steel_backward_cursor_apply_metal": [vp, ctypes.c_uint32, ctypes.c_uint32, vp, ctypes.c_uint64, ctypes.c_uint64, P(vp)],
+        "steel_backward_apply_endpoint_sequence_metal": [P(vp), ctypes.c_uint32, vp, ctypes.c_uint64, ctypes.c_uint64, P(vp)],
+        "steel_backward_apply_endpoint_sequence": [P(vp), ctypes.c_uint32, P(ctypes.c_float), ctypes.c_uint64,
+                                                   P(ctypes.c_float), P(ctypes.c_double)],
+        "steel_backward_apply_endpoint_sequence_with_residuals": [
+            P(vp), ctypes.c_uint32, P(ctypes.c_float), ctypes.c_uint64, P(ctypes.c_float),
+            P(ctypes.c_double), P(ctypes.c_float), ctypes.c_uint64,
         ],
+        "steel_backward_set_implicit_regularization": [vp, ctypes.c_float],
+        "steel_backward_recorded_buffer": [vp, ctypes.c_uint32, P(vp)],
+        "steel_backward_step": [vp, ctypes.c_uint32, P(ctypes.c_double)],
         "steel_sim_serial_gpu_time": [vp, P(ctypes.c_double)],
     }
-    for name, argtypes in optional.items():
-        fn = getattr(lib, name, None)
-        if fn is not None:
-            fn.argtypes = argtypes
-            fn.restype = st
-    abi = lib.steel_abi_version()
-    if abi != ABI_VERSION:
-        raise ImportError(f"{path} has C ABI version {abi}; this package expects {ABI_VERSION}")
+    for name, argtypes in backward.items():
+        fn = getattr(lib, name)
+        fn.argtypes = argtypes
+        fn.restype = st
     return lib
 
 

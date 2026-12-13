@@ -325,6 +325,49 @@ final class CapturedNarrowPhaseTests: XCTestCase {
         XCTAssertEqual(stream.pairCount, 0, "a candidate without contacts takes no place in the stream")
     }
 
+    func testCrossingPrismEdgesReportTheirIntersectionInBothOrders() throws {
+        try CollisionTestSupport.requireMetal()
+        // Two polygonal cylinders with perpendicular axes. The highest edge of
+        // the first crosses the lowest edge of the second at (offset.x, 0).
+        func prism(alongX: Bool, sides: Int) -> [F3] {
+            [Float(-1), 1].flatMap { end in
+                (0..<sides).map { i in
+                    let a = 2 * Float.pi * Float(i) / Float(sides)
+                    return alongX
+                        ? F3(end * 0.012, 0.007 * sin(a), 0.004 * cos(a))
+                        : F3(0.005 * sin(a), end * 0.01, 0.006 * cos(a))
+                }
+            }
+        }
+        let vertices = [prism(alongX: true, sides: 24), prism(alongX: false, sides: 32)]
+        for offset in [F3(0.0008, -0.0003, 0.0099), F3(0.0041, 0.0023, 0.0099)] {
+            for order in [[0, 1], [1, 0]] {
+                for tilt: Float in [-1e-6, 1e-6] {
+                    var scene = PhysicsScene(name: "crossing prism edges")
+                    scene.settings.collisionMargin = 0.0001
+                    for index in order {
+                        let body = scene.addBody(
+                            size: F3(repeating: 0.03), density: 20, friction: 0.5,
+                            position: index == 0 ? .zero : offset,
+                            rotation: Quat(angle: index == 0 ? tilt : 0, axis: F3(0, 1, 0)),
+                            collisionEnabled: false)
+                        scene.addConvexCollider(body: body, vertices: vertices[index])
+                    }
+                    let stream = try CollisionTestSupport.gpuContacts(scene)
+                    let contacts = CollisionTestSupport.world(stream, scene: scene)
+                    XCTAssertEqual(contacts.count, 1)
+                    guard let contact = contacts.first else { continue }
+                    let lowerFirst = order[Int(contact.shapeA)] == 0
+                    let lower = lowerFirst ? contact.pointA : contact.pointB
+                    let upper = lowerFirst ? contact.pointB : contact.pointA
+                    XCTAssertLessThan(simd_distance(lower, F3(offset.x, 0, 0.004)), 5e-6)
+                    XCTAssertLessThan(simd_distance(upper, F3(offset.x, 0, offset.z - 0.006)), 5e-6)
+                    XCTAssertEqual(contact.depth, 0.0001, accuracy: 2e-6)
+                }
+            }
+        }
+    }
+
     // MARK: - Hull upload (convex-seed-order-cells.json)
 
     private struct Cell: Decodable {

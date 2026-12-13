@@ -5,6 +5,7 @@ import Foundation
 import Metal
 import simd
 import Scene
+import Collision
 
 /// A valid Steel model that exceeds a fixed Metal kernel resource limit.
 /// Such a model may require `SteelCPUSolver`; runtime/compilation
@@ -107,6 +108,19 @@ public final class SteelMetalSolver {
     var bBodyParentForce, bParentWrenchBodies: MTLBuffer?
     let parentWrenches: MTLComputePipelineState?
     private var observationLibrary: (() throws -> MTLLibrary)?
+    private var makeConstraintPullbackLibrary: ((Bool) throws -> MTLLibrary)?
+    private var physicalReverse: MTLComputePipelineState?
+    private var physicalReverseLibrary: MTLLibrary?
+    private var residualPullback: MTLComputePipelineState?
+    private var captureTargetSlopes, linearizedVelocityRhs: MTLComputePipelineState?
+    weak var differentiableCollisionProducer: RigidContactGPUProducer?
+    private(set) var constraintPullbackLibrary: MTLLibrary?
+    private(set) var constraintTargetPullback: MTLComputePipelineState?
+    private(set) var constraintPullback: MTLComputePipelineState?
+    var contactDifferentialShapes: MTLBuffer?
+    let backwardWorkspace = SteelBackwardWorkspacePool()
+    private(set) var constraintSolutionTape: SteelConstraintSolutionTape?
+
     private var tapeRowBytes = 0
     var hasObservedRows: Bool { !observables.isEmpty || observationLibrary == nil }
     public var options: SteelOptions {
@@ -177,7 +191,6 @@ public final class SteelMetalSolver {
     }
     static let denseMassBatchLimit = 128
     let groupedMassFactor: MassFactorDispatch?
-    let probeDenseChainFactor: MTLComputePipelineState?
     var groupedMassFactorCount: Int { groupedMassFactor?.count ?? 0 }
     let assemblesMassInThreadgroup: Bool
     let dynamicsSingleThreadgroup: Bool
@@ -233,6 +246,7 @@ public final class SteelMetalSolver {
     /// steel_gs_solve's indices of the packed rows (meta, entries, floats, flags, ints, impulses).
     static let packedRowIndices = [2, 17, 27, 28, 29, 30]
     let copyDofs: MTLComputePipelineState
+    var kickDifferential: SteelKickDifferential?
     var pinchBlocks: SteelPinchBlocks?
     let integrate: MTLComputePipelineState
     let warmSeed: MTLComputePipelineState
@@ -257,6 +271,266 @@ public final class SteelMetalSolver {
     static let patchFrictionAnchorStride = 80
     /// Two transforms, two header vectors and eight 112-byte anchor records.
     static let frictionPatchPairStride = 32 + 32 + 16 + 16 + 8 * 112
+    /// Optional Metal 4 placement sparse context and buffers (macOS 26+).
+    /// Stored as `AnyObject` to keep the class compatible with the `.macOS(.v14)` deployment target.
+    private var sparseContextStorage: AnyObject?
+    private var sparseRowEntries: [(buffer: AnyObject, bytesPerRow: Int)] = []
+    private var sparsePairSlotEntries: [(buffer: AnyObject, bytesPerSlot: Int)] = []
+    private var sparseTotalPairEntries: [(buffer: AnyObject, bytesPerPair: Int)] = []
+
+    /// Active mapped row capacity per world (`<= maxRows`). With sparse buffers on macOS 26+,
+    /// starts below `maxRows` for large virtual caps and grows on demand without reallocating.
+    public private(set) var mappedRowCapacity: Int
+    /// Active mapped per-world pair slots (`<= capacity.maxContactPairsPerWorld`) for slot-major
+    /// sparse contact-history buffers (`bFrictionPatches`, `compoundPatches.history`).
+    public private(set) var mappedPairSlots: Int
+    /// Active mapped compacted total pairs (`<= warmPairCapacity`) for flat sparse pair buffers
+    /// (`bStaged`, `bStagedLocal`).
+    public private(set) var mappedTotalPairs: Int
+
+    /// Total physical resident bytes currently mapped across sparse row buffers (0 when dense).
+    public var sparseRowResidentBytes: Int {
+        guard #available(macOS 26.0, iOS 26.0, *) else { return 0 }
+        return sparseRowEntries.reduce(0) { sum, entry in
+            sum + ((entry.buffer as? MetalSparseBuffer)?.residentBytes ?? 0)
+        }
+    }
+
+    /// Total virtual bytes reserved across sparse row buffers (0 when dense).
+    public var sparseRowVirtualBytes: Int {
+        guard #available(macOS 26.0, iOS 26.0, *) else { return 0 }
+        return sparseRowEntries.reduce(0) { sum, entry in
+            sum + ((entry.buffer as? MetalSparseBuffer)?.virtualLength ?? 0)
+        }
+    }
+
+    /// Whether this solver uses Metal 4 placement sparse row buffers.
+    public var usesSparseRowBuffers: Bool { !sparseRowEntries.isEmpty }
+    /// Whether `bFrictionPatches` / `compoundPatches.history` / `bNewtonWarmNormals` use slot-major sparse buffers.
+    public var usesSparsePairSlots: Bool { !sparsePairSlotEntries.isEmpty }
+    /// Whether `bWarmStore` (and `bPatchFrictionAnchor` when `.steelMetal`) use slot-major sparse buffers.
+    public private(set) var usesSparseWarmStore: Bool = false
+    /// Whether `bStaged` / `bStagedLocal` / `bExternalContactSlot` use flat prefix sparse buffers.
+    public var usesSparseTotalPairs: Bool { !sparseTotalPairEntries.isEmpty }
+
+    /// Synchronize any pending Metal 4 sparse page mapping updates onto `commandBuffer`
+    /// before encoding compute passes. Safe no-op when dense or no mappings changed.
+    public func syncSparseMappings(to commandBuffer: MTLCommandBuffer) {
+        guard #available(macOS 26.0, iOS 26.0, *),
+              let ctx = sparseContextStorage as? MetalSparseContext
+        else { return }
+        ctx.syncBeforeSubmit(to: commandBuffer)
+    }
+
+    /// Explicitly register all solver sparse buffers and backing heaps on `encoder`.
+    /// Intended for external command queues (e.g. MLX `step_encoded`) without an attached residency set.
+    public func useSparseResources(on encoder: MTLComputeCommandEncoder) {
+        guard #available(macOS 26.0, iOS 26.0, *) else { return }
+        for entry in sparseRowEntries {
+            (entry.buffer as? MetalSparseBuffer)?.useResources(on: encoder, usage: [.read, .write])
+        }
+        for entry in sparsePairSlotEntries {
+            (entry.buffer as? MetalSparseBuffer)?.useResources(on: encoder, usage: [.read, .write])
+        }
+        for entry in sparseTotalPairEntries {
+            (entry.buffer as? MetalSparseBuffer)?.useResources(on: encoder, usage: [.read, .write])
+        }
+    }
+
+    /// Set by `SteelResidentSolver` when the external contact producer has unmapped sparse headroom.
+    var producerHasSparseHeadroom = false
+    /// Row demand recorded by the GPU when a substep exceeded `mappedRowCapacity` below `maxRows`.
+    func sparseGrowDemand() -> Int {
+        let counts = bRowCount.contents().assumingMemoryBound(to: Int32.self)
+        return Int(counts[model.worldCount * 4])
+    }
+
+    /// First stepIndex (1-based `stepCounter + 1`) that triggered a sparse grow abort, or nil.
+    func sparseGrowFirstStepIndex() -> Int? {
+        let counts = bRowCount.contents().assumingMemoryBound(to: UInt32.self)
+        let idx = counts[model.worldCount * 4 + 1]
+        return idx == UInt32.max ? nil : Int(idx)
+    }
+
+    /// Clear the GPU sparse-grow demand and step-index slots before encoding a run.
+    func clearSparseGrowDemand() {
+        let counts = bRowCount.contents().assumingMemoryBound(to: UInt32.self)
+        counts[model.worldCount * 4] = 0
+        counts[model.worldCount * 4 + 1] = UInt32.max
+    }
+
+    /// True if any solver sparse arena has unmapped virtual capacity that could trigger grow-and-replay.
+    var hasSparseHeadroom: Bool {
+        let totalPairCap = max(warmPairCapacity, externalPairCapacity, 1)
+        return (usesSparseRowBuffers && mappedRowCapacity < maxRows)
+            || (usesSparsePairSlots && mappedPairSlots < capacity.maxContactPairsPerWorld)
+            || (usesSparseTotalPairs && mappedTotalPairs < totalPairCap)
+    }
+
+    /// Map all sparse solver arenas to their full virtual capacity so subsequent runs cannot abort for sparse growth.
+    func ensureFullSparseCapacity() throws {
+        if usesSparseRowBuffers && mappedRowCapacity < maxRows {
+            try ensureMappedRowCapacity(maxRows)
+        }
+        if usesSparsePairSlots && mappedPairSlots < capacity.maxContactPairsPerWorld {
+            try ensureMappedPairSlots(capacity.maxContactPairsPerWorld)
+        }
+        let totalPairCap = max(warmPairCapacity, externalPairCapacity, 1)
+        if usesSparseTotalPairs && mappedTotalPairs < totalPairCap {
+            try ensureMappedTotalPairs(totalPairCap)
+        }
+    }
+
+    /// Ensure at least `target` rows per world are physically mapped in all sparse row buffers.
+    public func growMappedRowCapacity(toAtLeast target: Int) throws {
+        guard target > mappedRowCapacity, mappedRowCapacity < maxRows else { return }
+        var next = max(mappedRowCapacity, 8)
+        while next < target && next < maxRows { next *= 2 }
+        next = min(next, maxRows)
+        try ensureMappedRowCapacity(next)
+    }
+
+    private func ensureMappedRowCapacity(_ rowsPerWorld: Int) throws {
+        let clamped = max(1, min(rowsPerWorld, maxRows))
+        guard #available(macOS 26.0, iOS 26.0, *), !sparseRowEntries.isEmpty else {
+            mappedRowCapacity = clamped
+            return
+        }
+        let totalRows = model.worldCount * clamped
+        for entry in sparseRowEntries {
+            if let sparse = entry.buffer as? MetalSparseBuffer {
+                try sparse.map(until: totalRows * entry.bytesPerRow)
+            }
+        }
+        mappedRowCapacity = clamped
+    }
+
+    /// Allocate a slot-major sparse buffer owned by the solver's sparse context (e.g. for `SteelDeviceContactPreparation`),
+    /// or fall back to a shared dense buffer when sparse pair slots are disabled.
+    func makeAuxiliaryPairSlotBuffer(count: Int, bytesPerSlot: Int, label: String) throws -> MTLBuffer {
+        let totalBytes = max(count * bytesPerSlot, 16)
+        if usesSparsePairSlots,
+           #available(macOS 26.0, iOS 26.0, *),
+           let ctx = sparseContextStorage as? MetalSparseContext
+        {
+            let sparse = try ctx.makeBuffer(capacity: totalBytes, label: label)
+            try sparse.map(until: model.worldCount * mappedPairSlots * bytesPerSlot)
+            if sparse.residentBytes > 0, let cmd = queue.makeCommandBuffer() {
+                syncSparseMappings(to: cmd)
+                if let blit = cmd.makeBlitCommandEncoder() {
+                    blit.fill(buffer: sparse.mtlBuffer, range: 0..<sparse.residentBytes, value: 0)
+                    blit.endEncoding()
+                }
+                cmd.commit()
+                cmd.waitUntilCompleted()
+            }
+            sparsePairSlotEntries.append((sparse, bytesPerSlot))
+            return sparse.mtlBuffer
+        }
+        BufferLedger.record(label, bytes: totalBytes)
+        guard let buffer = device.makeBuffer(length: totalBytes, options: .storageModeShared) else {
+            throw SteelMetalRunError.scratchAllocationFailed(name: label, bytes: totalBytes)
+        }
+        memset(buffer.contents(), 0, buffer.length)
+        return buffer
+    }
+
+    /// Ensure at least `target` per-world pair slots are physically mapped in slot-major sparse buffers.
+    public func growMappedPairSlots(toAtLeast target: Int) throws {
+        let cap = capacity.maxContactPairsPerWorld
+        guard target > mappedPairSlots, mappedPairSlots < cap else { return }
+        var next = max(mappedPairSlots, 1)
+        while next < target && next < cap { next *= 2 }
+        next = min(next, cap)
+        try ensureMappedPairSlots(next)
+    }
+
+    private func ensureMappedPairSlots(_ slotsPerWorld: Int) throws {
+        let cap = max(capacity.maxContactPairsPerWorld, 1)
+        let clamped = max(1, min(slotsPerWorld, cap))
+        guard #available(macOS 26.0, iOS 26.0, *), !sparsePairSlotEntries.isEmpty else {
+            mappedPairSlots = clamped
+            return
+        }
+        let totalSlots = model.worldCount * clamped
+        var toZero: [(MTLBuffer, Range<Int>)] = []
+        for entry in sparsePairSlotEntries {
+            if let sparse = entry.buffer as? MetalSparseBuffer {
+                let oldResident = sparse.residentBytes
+                try sparse.map(until: totalSlots * entry.bytesPerSlot)
+                let newResident = sparse.residentBytes
+                if newResident > oldResident {
+                    toZero.append((sparse.mtlBuffer, oldResident..<newResident))
+                }
+            }
+        }
+        if !toZero.isEmpty, let cmd = queue.makeCommandBuffer() {
+            syncSparseMappings(to: cmd)
+            if let blit = cmd.makeBlitCommandEncoder() {
+                for (buf, range) in toZero { blit.fill(buffer: buf, range: range, value: 0) }
+                blit.endEncoding()
+            }
+            cmd.commit()
+            cmd.waitUntilCompleted()
+        }
+        mappedPairSlots = clamped
+    }
+
+    /// Ensure at least `target` compacted total pairs are physically mapped in flat sparse pair buffers.
+    public func growMappedTotalPairs(toAtLeast target: Int) throws {
+        let cap = max(warmPairCapacity, externalPairCapacity, 1)
+        guard target > mappedTotalPairs, mappedTotalPairs < cap else { return }
+        var next = max(mappedTotalPairs, 1024)
+        while next < target && next < cap { next *= 2 }
+        next = min(next, cap)
+        try ensureMappedTotalPairs(next)
+    }
+
+    private func ensureMappedTotalPairs(_ pairs: Int) throws {
+        let cap = max(warmPairCapacity, externalPairCapacity, 1)
+        let clamped = max(1, min(pairs, cap))
+        guard #available(macOS 26.0, iOS 26.0, *), !sparseTotalPairEntries.isEmpty else {
+            mappedTotalPairs = clamped
+            return
+        }
+        var toZero: [(MTLBuffer, Range<Int>)] = []
+        for entry in sparseTotalPairEntries {
+            if let sparse = entry.buffer as? MetalSparseBuffer {
+                let oldResident = sparse.residentBytes
+                try sparse.map(until: clamped * entry.bytesPerPair)
+                let newResident = sparse.residentBytes
+                if newResident > oldResident {
+                    toZero.append((sparse.mtlBuffer, oldResident..<newResident))
+                }
+            }
+        }
+        if !toZero.isEmpty, let cmd = queue.makeCommandBuffer() {
+            syncSparseMappings(to: cmd)
+            if let blit = cmd.makeBlitCommandEncoder() {
+                for (buf, range) in toZero { blit.fill(buffer: buf, range: range, value: 0) }
+                blit.endEncoding()
+            }
+            cmd.commit()
+            cmd.waitUntilCompleted()
+        }
+        mappedTotalPairs = clamped
+    }
+
+    private func zeroBuffer(_ buffer: MTLBuffer, mappedByteLimit: Int? = nil) {
+        if buffer.storageMode != .private {
+            memset(buffer.contents(), 0, buffer.length)
+            return
+        }
+        let bytes = min(mappedByteLimit ?? buffer.length, buffer.length)
+        guard bytes > 0, let cmd = queue.makeCommandBuffer() else { return }
+        syncSparseMappings(to: cmd)
+        guard let blit = cmd.makeBlitCommandEncoder() else { return }
+        blit.fill(buffer: buffer, range: 0..<bytes, value: 0)
+        blit.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+    }
+
     let maxRows: Int
     /// Where each articulation's factor starts in `bL`.
     var artLStartHost: [Int] = []
@@ -343,6 +617,15 @@ public final class SteelMetalSolver {
         var prescalesJointVelocities: UInt32 = 0
         var clampsDrivenVelocities: UInt32 = 0
         var pinchBlocks: UInt32 = 0
+        var mappedMaxRows: UInt32 = 0
+        var pairSlotStride: UInt32 = 0
+        var mappedPairSlots: UInt32 = 0
+        var mappedTotalPairs: UInt32 = 0
+        var sparseGrowFlagAddrLo: UInt32 = 0
+        var sparseGrowFlagAddrHi: UInt32 = 0
+        var prepOverflowAddrLo: UInt32 = 0
+        var prepOverflowAddrHi: UInt32 = 0
+        var warmSlotStride: UInt32 = 0
     }
 
     struct XFormGPU {
@@ -351,10 +634,6 @@ public final class SteelMetalSolver {
     }
 
     // Model buffers (immutable after init)
-    let contactProbeLibrary: Bool
-    var contactProbePipelines: [MTLComputePipelineState] = []
-    var contactProbeBatch: SteelContactProbeBatch?
-    var blockKernels: SteelContactBlockKernels?
     weak var recordingTape: SteelBackwardTape?
     var bModel: [String: MTLBuffer] = [:]
     // State + work buffers
@@ -472,7 +751,6 @@ public final class SteelMetalSolver {
         contactStorage: SteelContactStorage = .compatible,
         articulatedContactResponse: SteelArticulatedContactResponse = .immediate
     ) throws {
-        contactProbeLibrary = options.contactProbeKernels
         let capacity = capacity.constraintFamilies == nil && options.constraintFamilies != nil
             ? SteelCapacity(maxRowsPerWorld: capacity.maxRowsPerWorld, maxContactPairsPerWorld: capacity.maxContactPairsPerWorld,
                             constraintFamilies: options.constraintFamilies) : capacity
@@ -547,6 +825,9 @@ public final class SteelMetalSolver {
         var dynamicsJoints = 32
         while dynamicsJoints < widestJointCount { dynamicsJoints *= 2 }
         maxRows = capacity.maxRowsPerWorld
+        mappedRowCapacity = capacity.maxRowsPerWorld
+        mappedPairSlots = capacity.maxContactPairsPerWorld
+        mappedTotalPairs = max(capacity.maxContactPairsPerWorld * model.worldCount, 1)
         let packedDofs = model.dofCount / max(model.worldCount, 1)
         let widest = Int(model.articulationDofCount.max() ?? 0)
         // Newton point friction cannot use the direct wrench-tree accelerator.
@@ -718,9 +999,6 @@ public final class SteelMetalSolver {
                 if (depth.max() ?? 0) > 64 { groupedArticulations.append(UInt32(a)) }
             }
         }
-        // A large FD scratch batch can represent a small nominal batch of chains.
-        // In that case the nominal worlds use the same dense factor as the ordinary step.
-        let needsProbeDenseFactor = contactProbeLibrary && denseMatrixFits && sparseMassPlan?.isDenseChain == true
         assemblesMassInThreadgroup = (sparseMassPlan != nil || smallTrees) && !groupedArticulations.isEmpty
         dynamicsSingleThreadgroup = assemblesMassInThreadgroup && model.articulationCount <= Self.denseMassBatchLimit
         let hasGeneralJoints = model.jointType.contains(SteelJointType.d6.rawValue)
@@ -739,11 +1017,12 @@ public final class SteelMetalSolver {
         let compounds = hasExternalCompoundShapes && options.frictionModel == .newtonFixedNormal
             && options.frictionEnabled && options.frictionAnchorBeta > 0
         var compileObservations: (() throws -> MTLLibrary)?
+        var compileConstraintPullback: ((Bool) throws -> MTLLibrary)?
         let library = try Self.makeLibrary(
             device: dev, maxRows: capacity.maxRowsPerWorld,
             blockDofs: dynamicsBlockDofs, serialWorldDofs: dynamicsWorldDofs,
             dynamicsDofs: dynamicsDofs, dynamicsJoints: dynamicsJoints,
-            smallGroupMass: (assemblesMassInThreadgroup && sparseMassPlan == nil) || needsProbeDenseFactor,
+            smallGroupMass: assemblesMassInThreadgroup && sparseMassPlan == nil,
             sparseGroupMass: sparseMassPlan,
             hasGeneralJoints: hasGeneralJoints, hasJointFrictionLoad: hasJointFrictionLoad,
             hasKinematicBodies: supportsPrescription, constraintFamilies: capacity.constraintFamilies,
@@ -751,7 +1030,7 @@ public final class SteelMetalSolver {
             hasScaledGravity: model.bodyGravityScale.contains { $0 != 1 },
             hasClosureRotors: hasClosureRotors, hasMimics: !model.mimicConstraints.isEmpty,
             hasNesterov: options.nesterovMomentum, lateFriction: options.contactFrictionPositionIterations >= 0,
-            hasKinematicRotation: !model.kinematicRotations.isEmpty || contactProbeLibrary, contactProbeLibrary: contactProbeLibrary,
+            hasKinematicRotation: !model.kinematicRotations.isEmpty,
             hasContactTree: useContactTrees,
             hasPassiveMaterial: hasCompiledPassiveMaterial,
             hasPropagation: articulatedContactResponse == .propagation, hasAdhesion: adhesive, hasArticulatedTorsion: torsion,
@@ -759,13 +1038,11 @@ public final class SteelMetalSolver {
             hasVelocityLimits: hasVelocityLimits, hasLimitedDrive: hasCompiledLimitedDrive, observables: observables,
             coupledFrictionMode: options.frictionModel.coupledMode, factorRows: factorRows,
             worldLanes: worldLanes, deviceSolveLambdas: serialWorldDofs == 0 && cooperativeLambdaBytes == 0,
-            longestFactorRow: longestFactorRow, capture: { compileObservations = $0 })
+            longestFactorRow: longestFactorRow, capture: { compileObservations = $0 }, captureConstraintPullback: { compileConstraintPullback = $0 })
+        self.makeConstraintPullbackLibrary = compileConstraintPullback
         observationLibrary = observables.isEmpty ? compileObservations : nil
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try dev.makeLabeledPipeline(library.makeFunction(name: name)!)
-        }
-        if contactProbeLibrary {
-            contactProbePipelines = try ["steel_fd_broadcast", "steel_fd_publish"].map(pipeline)
         }
         contactTrees = useContactTrees ? try pipeline("steel_contact_trees") : nil
         deviceContactParams = try pipeline("steel_device_contact_params")
@@ -777,7 +1054,6 @@ public final class SteelMetalSolver {
         groupedMassFactor = groupedArticulations.isEmpty ? nil : try MassFactorDispatch(
             pipeline: pipeline(sparseMassPlan == nil ? "steel_group_mass_factor" : "steel_sparse_mass_factor"),
             count: groupedArticulations.count, sparseWarps: sparseMassPlan?.warpsPerGroup ?? 0)
-        probeDenseChainFactor = needsProbeDenseFactor ? try pipeline("steel_group_mass_factor") : nil
         contacts = try pipeline("steel_contacts")
         contactsCaptureLocal = try pipeline("steel_contacts_capture_local")
         contactsRefresh = try pipeline("steel_contacts_refresh")
@@ -793,6 +1069,57 @@ public final class SteelMetalSolver {
         pairScanK = try pipeline("steel_pair_scan")
         articulatedTorsionK = torsion ? try pipeline("steel_articulated_torsion") : nil
         pairFillK = try pipeline("steel_pair_fill")
+        var localSparseContext: AnyObject? = nil
+        var localSparseEntries: [(buffer: AnyObject, bytesPerRow: Int)] = []
+        var localSparsePairSlotEntries: [(buffer: AnyObject, bytesPerSlot: Int)] = []
+        var localSparseTotalPairEntries: [(buffer: AnyObject, bytesPerPair: Int)] = []
+        if #available(macOS 26.0, iOS 26.0, *),
+           ProcessInfo.processInfo.environment["STEEL_SPARSE_ROWS"] != "0",
+           MetalSparseContext.isSupported(on: dev),
+           let ctx = try? MetalSparseContext(device: dev, pageSize: .size64, pagesPerHeap: 16)
+        {
+            ctx.attach(to: queue)
+            localSparseContext = ctx
+        }
+        let enableSparsePairs =
+            ProcessInfo.processInfo.environment["STEEL_SPARSE_CONTACTS"] != "0"
+            && externalPairCapacity > 0 && contactStorage != .compatible
+        func makeSparseOrDensePairSlotBuffer(count: Int, bytesPerSlot: Int, label: String) throws -> MTLBuffer {
+            let totalBytes = max(count * bytesPerSlot, 16)
+            if enableSparsePairs,
+               #available(macOS 26.0, iOS 26.0, *),
+               let ctx = localSparseContext as? MetalSparseContext
+            {
+                let sparse = try ctx.makeBuffer(capacity: totalBytes, label: label)
+                localSparsePairSlotEntries.append((sparse, bytesPerSlot))
+                return sparse.mtlBuffer
+            }
+            guard count <= dev.maxBufferLength / max(bytesPerSlot, 1),
+                  let b = dev.makeBuffer(length: totalBytes, options: .storageModeShared) else {
+                throw SteelMetalRunError.scratchAllocationFailed(name: label, bytes: totalBytes)
+            }
+            memset(b.contents(), 0, b.length)
+            BufferLedger.record(label, bytes: b.length)
+            return b
+        }
+        func makeSparseOrDenseTotalPairBuffer(count: Int, bytesPerPair: Int, label: String) throws -> MTLBuffer {
+            let totalBytes = max(count * bytesPerPair, 16)
+            if enableSparsePairs,
+               #available(macOS 26.0, iOS 26.0, *),
+               let ctx = localSparseContext as? MetalSparseContext
+            {
+                let sparse = try ctx.makeBuffer(capacity: totalBytes, label: label)
+                localSparseTotalPairEntries.append((sparse, bytesPerPair))
+                return sparse.mtlBuffer
+            }
+            guard count <= dev.maxBufferLength / max(bytesPerPair, 1),
+                  let b = dev.makeBuffer(length: totalBytes, options: .storageModeShared) else {
+                throw SteelMetalRunError.scratchAllocationFailed(name: label, bytes: totalBytes)
+            }
+            memset(b.contents(), 0, b.length)
+            BufferLedger.record(label, bytes: b.length)
+            return b
+        }
         if compounds {
             func allocate(_ count: Int, stride: Int, name: String) throws -> MTLBuffer {
                 guard count <= dev.maxBufferLength / stride,
@@ -806,7 +1133,8 @@ public final class SteelMetalSolver {
             compoundPatches = try CompoundPatches(order: pipeline("steel_compound_order"), build: pipeline("steel_compound_build"),
                 link: pipeline("steel_compound_link"), save: pipeline("steel_compound_save"),
                 indices: allocate(2 * externalPairCapacity + model.worldCount, stride: 4, name: "compound contact order"),
-                history: allocate(externalPairCapacity, stride: CompoundPatches.savedStride, name: "compound anchor history"))
+                history: makeSparseOrDensePairSlotBuffer(
+                    count: externalPairCapacity, bytesPerSlot: CompoundPatches.savedStride, label: "compound anchor history"))
         } else {
             compoundPatches = nil
         }
@@ -1198,20 +1526,45 @@ public final class SteelMetalSolver {
         bPairRowCount = makeZeros(count: pairRowEntries, stride: 4)
         bPairRowOffset = makeZeros(count: pairRowEntries, stride: 4)
         bPairWrench = makeZeros(count: pairWorkCapacity, stride: 1)
-        bPatchSupport = makeZeros(
-            count: pairWorkCapacity * Self.slotsPerPair, stride: 8)
-        bPatchFrictionAnchor = makeZeros(
-            count: pairWorkCapacity, stride: Self.patchFrictionAnchorStride)
+        let sparseWarmStore = enableSparsePairs && model.closureBodyA.isEmpty
+        bPatchSupport = options.frictionModel == .steelMetal
+            ? try makeSparseOrDenseTotalPairBuffer(
+                count: pairWorkCapacity, bytesPerPair: Self.slotsPerPair * 8, label: "solver patch support")
+            : makeZeros(count: 1, stride: Self.slotsPerPair * 8)
+        bPatchFrictionAnchor = options.frictionModel == .steelMetal
+            ? (sparseWarmStore
+                ? try makeSparseOrDensePairSlotBuffer(
+                    count: pairWorkCapacity, bytesPerSlot: Self.patchFrictionAnchorStride, label: "solver patch friction anchors")
+                : makeZeros(count: pairWorkCapacity, stride: Self.patchFrictionAnchorStride))
+            : makeZeros(count: 1, stride: Self.patchFrictionAnchorStride)
         if newtonWarmSeed != nil {
-            bNewtonWarmNormals = makeZeros(count: pairWorkCapacity * Self.slotsPerPair, stride: 16)
+            bNewtonWarmNormals = try makeSparseOrDensePairSlotBuffer(
+                count: pairWorkCapacity, bytesPerSlot: Self.slotsPerPair * 16, label: "solver Newton warm normals")
         }
-        bFrictionPatches = makeZeros(
-            count: options.frictionModel != .steelMetal ? pairWorkCapacity : 1,
-            stride: Self.frictionPatchPairStride)
+        bFrictionPatches = options.frictionModel != .steelMetal
+            ? try makeSparseOrDensePairSlotBuffer(
+                count: pairWorkCapacity, bytesPerSlot: Self.frictionPatchPairStride, label: "solver friction patches")
+            : makeZeros(count: 1, stride: Self.frictionPatchPairStride)
         bQdWork = makeZeros(count: model.dofCount, stride: 4)
         bVHat = makeZeros(count: model.dofCount * (hasJointFrictionLoad ? 2 : 1), stride: 4)
         bVOut = makeZeros(count: model.dofCount, stride: 4)
         bVSnap = makeZeros(count: model.dofCount, stride: 4)
+        func makeSparseOrDenseRowBuffer(bytesPerRow: Int, label: String, line: Int = #line) throws -> MTLBuffer {
+            let totalBytes = max(model.worldCount * capacity.maxRowsPerWorld * bytesPerRow, 16)
+            if #available(macOS 26.0, iOS 26.0, *),
+               let ctx = localSparseContext as? MetalSparseContext
+            {
+                let sparse = try ctx.makeBuffer(capacity: totalBytes, label: label)
+                localSparseEntries.append((sparse, bytesPerRow))
+                return sparse.mtlBuffer
+            }
+            BufferLedger.record(label, bytes: totalBytes)
+            guard let buffer = dev.makeBuffer(length: totalBytes, options: .storageModeShared) else {
+                throw SteelMetalRunError.scratchAllocationFailed(name: label, bytes: totalBytes)
+            }
+            memset(buffer.contents(), 0, buffer.length)
+            return buffer
+        }
         if largeDynamics {
             func deviceFloats(_ count: Int, name: String) throws -> MTLBuffer {
                 let bytes = max(count * MemoryLayout<Float>.stride, 16)
@@ -1225,8 +1578,9 @@ public final class SteelMetalSolver {
             bL = try deviceFloats(factorFloats, name: "Steel large articulation factors")
             // Four spatial vectors per joint. Tau and the triangular RHS share a
             // DOF plane; diagonal augmentation and equilibration share another.
-            bModel["largeResponseScratch"] = try deviceFloats(rowCount * rowBlockDofs,
-                name: "Steel large constraint response scratch")
+            bModel["largeResponseScratch"] = try makeSparseOrDenseRowBuffer(
+                bytesPerRow: rowBlockDofs * MemoryLayout<Float>.stride,
+                label: "Steel large constraint response scratch")
             bModel["largeDynamicsScratch"] = try deviceFloats(24 * model.jointCount + 2 * model.dofCount,
                 name: "Steel large articulation scratch")
         } else {
@@ -1251,8 +1605,8 @@ public final class SteelMetalSolver {
         bSolveUnits = makeZeros(count: rowsTotal, stride: 8)
         // Two more words: the resident-SIMD-group counter of STEEL_COUNT_RESIDENT builds.
         bSolveUnitCount = makeZeros(count: max(model.worldCount, 1) + 2, stride: 4)
-        bRowJ = makeZeros(count: rowsTotal * rowStride, stride: 4)
-        bRowY = makeZeros(count: rowsTotal * rowStride, stride: 4)
+        bRowJ = try makeSparseOrDenseRowBuffer(bytesPerRow: rowStride * 4, label: "solver rowJ")
+        bRowY = try makeSparseOrDenseRowBuffer(bytesPerRow: rowStride * 4, label: "solver rowY")
         tapeRowBytes = (rowsTotal * 16 + pairWorkCapacity * Self.slotsPerPair * 4) * 4
         let observationWords = observables.isEmpty ? 0 : tapeRowBytes / 4
         let linkWords = compounds ? Self.compoundLinkWords(rows: rowsTotal) : 0
@@ -1264,11 +1618,16 @@ public final class SteelMetalSolver {
         }
         // Allocated below for the propagation response only.
         bRowBodies = makeZeros(count: 1, stride: 8)
-        bWarmStore = makeZeros(
-            count: pairWorkCapacity
-                * SteelWarmLayout.rowsPerPair
-                + model.closureBodyA.count * 6,
-            stride: 4)
+        if sparseWarmStore {
+            bWarmStore = try makeSparseOrDensePairSlotBuffer(
+                count: pairWorkCapacity, bytesPerSlot: SteelWarmLayout.rowsPerPair * 4, label: "solver warm store")
+        } else {
+            bWarmStore = makeZeros(
+                count: pairWorkCapacity
+                    * SteelWarmLayout.rowsPerPair
+                    + model.closureBodyA.count * 6,
+                stride: 4)
+        }
         var dofArt = [Int32](repeating: 0, count: max(model.dofCount, 1))
         for a in 0..<model.articulationCount {
             let s0 = Int(model.articulationDofStart[a])
@@ -1295,20 +1654,24 @@ public final class SteelMetalSolver {
         bRowLambda = makeZeros(count: rowsTotal, stride: 4)
         if packRows != nil {
             packedRows = [
-                makeZeros(count: rowsTotal * 8, stride: 4), makeZeros(count: rowsTotal * rowBlockDofs, stride: 8),
-                makeZeros(count: rowsTotal * 4, stride: 4), makeZeros(count: rowsTotal * 2, stride: 4),
-                makeZeros(count: rowsTotal * 2, stride: 4), makeZeros(count: rowsTotal, stride: 4),
+                try makeSparseOrDenseRowBuffer(bytesPerRow: 8 * 4, label: "solver packed meta"),
+                try makeSparseOrDenseRowBuffer(bytesPerRow: rowBlockDofs * 8, label: "solver packed entries"),
+                try makeSparseOrDenseRowBuffer(bytesPerRow: 4 * 4, label: "solver packed floats"),
+                try makeSparseOrDenseRowBuffer(bytesPerRow: 2 * 4, label: "solver packed flags"),
+                try makeSparseOrDenseRowBuffer(bytesPerRow: 2 * 4, label: "solver packed ints"),
+                try makeSparseOrDenseRowBuffer(bytesPerRow: 4, label: "solver packed lambdas"),
             ]
         }
         bRowType = makeZeros(count: rowsTotal, stride: 4)
         bRowParent = makeZeros(count: rowsTotal, stride: 4)
-        // Per-world slices: emitted rows, demanded rows, impacts, contact correction.
-        bRowCount = makeZeros(count: model.worldCount * 4, stride: 4)
-        bStaged = makeZeros(
-            count: pairWorkCapacity,
-            stride: 64 * Self.slotsPerPair + (model.kinematicRotations.isEmpty && !contactProbeLibrary ? 0 : 64)
-                + (shapeAngular ? 16 : 0) + (compounds ? 304 : 0))
-        if !model.kinematicRotations.isEmpty || contactProbeLibrary {
+        // Per-world slices: emitted rows, demanded rows, impacts, contact correction,
+        // plus two trailing atomic words: sparse grow demand and first overflowing stepIndex.
+        bRowCount = makeZeros(count: model.worldCount * 4 + 2, stride: 4)
+        let stagedStride = 64 * Self.slotsPerPair + (model.kinematicRotations.isEmpty ? 0 : 64)
+            + (shapeAngular ? 16 : 0) + (compounds ? 304 : 0)
+        bStaged = try makeSparseOrDenseTotalPairBuffer(
+            count: pairWorkCapacity, bytesPerPair: stagedStride, label: "solver staged contacts")
+        if !model.kinematicRotations.isEmpty {
             let motion = model.contactBodyOfShape.indices.map { model.surfaceRotation(shape: $0) }
             bKinematicShapeMotion = makeBuf(motion)
         }
@@ -1328,9 +1691,9 @@ public final class SteelMetalSolver {
             count: max(externalPairCapacity, 1), stride: 4)
         bExternalSourcePair = makeZeros(
             count: max(externalPairCapacity, 1), stride: 4)
-        bExternalContactSlot = makeZeros(
-            count: max(externalPairCapacity, 1) * Self.slotsPerPair,
-            stride: 4)
+        bExternalContactSlot = try makeSparseOrDenseTotalPairBuffer(
+            count: max(externalPairCapacity, 1), bytesPerPair: Self.slotsPerPair * 4,
+            label: "solver external contact slots")
         bInvalidExternalContact = makeZeros(count: 1, stride: 4)
         bExternalWorldPairStart = makeZeros(
             count: model.worldCount + 1, stride: 4)
@@ -1379,7 +1742,10 @@ public final class SteelMetalSolver {
             bRowBodies = rowBodies
             propagation = try SteelMetalPropagation(
                 library: library, device: dev, model: model, maxRows: maxRows,
-                rowStride: rowStride, blockDofs: rowBlockDofs, factorFloats: factorFloats)
+                rowStride: rowStride, blockDofs: rowBlockDofs, factorFloats: factorFloats,
+                makeRowBuffer: { bytesPerRow, label in
+                    try makeSparseOrDenseRowBuffer(bytesPerRow: bytesPerRow, label: label)
+                })
             if wantsPinchBlocks {
                 pinchBlocks = try SteelPinchBlocks(device: dev, library: library, worldCount: model.worldCount)
             }
@@ -1392,6 +1758,26 @@ public final class SteelMetalSolver {
             }
             bRowBodies = rowBodies
             pinchBlocks = try SteelPinchBlocks(device: dev, library: library, worldCount: model.worldCount)
+        }
+        sparseContextStorage = localSparseContext
+        sparseRowEntries = localSparseEntries
+        sparsePairSlotEntries = localSparsePairSlotEntries
+        sparseTotalPairEntries = localSparseTotalPairEntries
+        usesSparseWarmStore = sparseWarmStore && !localSparsePairSlotEntries.isEmpty
+        mappedTotalPairs = pairWorkCapacity
+        if !sparseRowEntries.isEmpty {
+            let initialRows = min(maxRows, model.worldCount >= 64 ? 16 : 128)
+            try ensureMappedRowCapacity(initialRows)
+        }
+        if !sparsePairSlotEntries.isEmpty {
+            let initialSlots = min(
+                capacity.maxContactPairsPerWorld,
+                model.worldCount >= 256 ? 1 : (model.worldCount >= 64 ? 2 : 16))
+            try ensureMappedPairSlots(initialSlots)
+        }
+        if !sparseTotalPairEntries.isEmpty {
+            let initialPairs = min(pairWorkCapacity, 1024)
+            try ensureMappedTotalPairs(initialPairs)
         }
     }
 
@@ -1412,7 +1798,7 @@ public final class SteelMetalSolver {
         hasClosureRotors: Bool = false,
         hasMimics: Bool = false,
         hasNesterov: Bool = false, lateFriction: Bool = false,
-        hasKinematicRotation: Bool = false, contactProbeLibrary: Bool = false,
+        hasKinematicRotation: Bool = false,
         hasContactTree: Bool = false,
         hasPassiveMaterial: Bool = false,
         hasPropagation: Bool = false,
@@ -1421,7 +1807,8 @@ public final class SteelMetalSolver {
         coupledFrictionMode: UInt32 = 0,
         factorRows: Bool = false,
         worldLanes: Int = 32, deviceSolveLambdas: Bool = false,
-        longestFactorRow: Int = Int.max, capture: ((@escaping () throws -> MTLLibrary) -> Void)? = nil
+        longestFactorRow: Int = Int.max, capture: ((@escaping () throws -> MTLLibrary) -> Void)? = nil,
+        captureConstraintPullback: ((@escaping (Bool) throws -> MTLLibrary) -> Void)? = nil
     ) throws -> MTLLibrary {
         // Compile the production entry point explicitly. Standalone research
         // kernels in the resource bundle have their own function constants
@@ -1462,7 +1849,6 @@ public final class SteelMetalSolver {
             + (hasBreakableClosures ? "1\n" : "0\n")
             + "#define STEEL_HAS_SCALED_GRAVITY "
             + (hasScaledGravity ? "1\n" : "0\n")
-            + "#define STEEL_CONTACT_FD " + (contactProbeLibrary ? "1\n" : "0\n")
             + "#define STEEL_HAS_KINEMATIC_ROTATION "
             + (hasKinematicRotation ? "1\n" : "0\n")
             + "#define STEEL_HAS_CLOSURE_ROTORS "
@@ -1471,7 +1857,6 @@ public final class SteelMetalSolver {
             + "#define STEEL_LATE_FRICTION \(lateFriction ? 1 : 0)\n"
             + "#define STEEL_HAS_NESTEROV " + (hasNesterov ? "1\n" : "0\n")
             + "#define STEEL_HAS_CONTACT_TREE " + (hasContactTree ? "1\n" : "0\n")
-            + "#define STEEL_FACTOR_ROWS " + (factorRows ? "1\n" : "0\n")
             + "#define STEEL_WORLD_LANES \(worldLanes)\n"
             // Rows longer than the solve's straight-line batch need a tail (steel_row_dot).
             + "#define STEEL_ROW_TAIL " + (longestFactorRow > min(blockDofs, 16) ? "1\n" : "0\n")
@@ -1487,12 +1872,87 @@ public final class SteelMetalSolver {
         } else {
             options.fastMathEnabled = true
         }
-        func compile(_ observed: Bool) throws -> MTLLibrary {
-            try SteelShaderResources.library(
-                device: device, source: "#define STEEL_OBSERVE \(observed ? 1 : 0)\n" + source, options: options)
+        func compile(_ observed: Bool, withPullback: Bool = false, physicalRows: Bool = false) throws -> MTLLibrary {
+            let adjoint = withPullback
+                ? (try SteelShaderResources.source("Serial/ConstraintSolutionBackward")) + "\n"
+                    + (try SteelShaderResources.source("Serial/ConstraintMassBackward")) + "\n"
+                    + (try portalGeometryRecordMetalSource()) + "\n"
+                    + (try SteelShaderResources.source("Shared/KineticDifferential")) + "\n"
+                    + (try SteelShaderResources.source("Serial/FrictionAnchorBackward")) + "\n"
+                    + (try SteelShaderResources.source("Serial/ConstraintGeometryBackward"))
+                : ""
+            return try SteelShaderResources.library(
+                device: device,
+                source:
+                    "#define STEEL_FACTOR_ROWS \(factorRows && !physicalRows ? 1 : 0)\n#define STEEL_OBSERVE \(observed ? 1 : 0)\n#define STEEL_RECORD_PULLBACK \(withPullback ? 1 : 0)\n"
+                    + source + "\n" + adjoint, options: options)
         }
+        captureConstraintPullback?({ physical in try compile(true, withPullback: true, physicalRows: physical) })
         if observables.isEmpty { capture?({ try compile(true) }) }
         return try compile(!observables.isEmpty)
+    }
+
+    /// Record the final constraint solution of each pass during a synchronous step.
+    /// Recording the same solver recursively would overwrite its live row workspaces.
+    func recordConstraintSolution(
+        recordingEndpoint: Bool = false, _ advance: () throws -> Void
+    ) throws -> SteelConstraintSolutionTape {
+        guard pinchBlocks == nil || recordingEndpoint else {
+            throw SteelConfigurationError.unsupported("pinch blocks require physical endpoint rows")
+        }
+        guard !options.patchWrenchContacts, articulatedTorsionK == nil else {
+            throw SteelConfigurationError.unsupported("unsupported patch wrench or articulated torsion rows")
+        }
+        guard propagation == nil else {
+            throw SteelConfigurationError.unsupported("constraint solution recording requires the immediate solver")
+        }
+        guard constraintSolutionTape == nil else {
+            throw SteelConfigurationError.unsupported("nested constraint solution recording")
+        }
+        try enableConstraintPullback()
+        if recordingEndpoint { try enableTapeObservations() }
+        let tape = SteelConstraintSolutionTape(recordingEndpoint: recordingEndpoint)
+        constraintSolutionTape = tape
+        defer { constraintSolutionTape = nil }
+        try advance()
+        return tape
+    }
+
+    /// The forward solver may use L v coordinates. The constraint pullback
+    /// uses the equivalent physical J and inverse-mass response when geometry moves.
+    func physicalConstraintPullback() throws -> MTLComputePipelineState {
+        if let physicalReverse { return physicalReverse }
+        guard let compile = makeConstraintPullbackLibrary else { throw SteelMetalRunError.commandBufferUnavailable }
+        let library = try compile(true)
+        let pipeline = try SteelShaderResources.backwardPipeline("steel_pull_constraint_solution", in: library)
+        physicalReverseLibrary = library
+        physicalReverse = pipeline
+        makeConstraintPullbackLibrary = nil
+        return pipeline
+    }
+
+    /// Endpoint tapes store physical row Jacobians. Specialize the report only on first request.
+    func constraintResidualPullback() throws -> MTLComputePipelineState {
+        if let residualPullback { return residualPullback }
+        guard let library = factorRows ? physicalReverseLibrary : constraintPullbackLibrary else {
+            throw SteelMetalRunError.commandBufferUnavailable
+        }
+        let pipeline = try SteelShaderResources.backwardPipeline(
+            "steel_pull_constraint_solution", in: library, reportingSolverResiduals: true)
+        residualPullback = pipeline
+        return pipeline
+    }
+
+    func enableConstraintPullback() throws {
+        if constraintPullbackLibrary == nil, let compile = makeConstraintPullbackLibrary {
+            let library = try compile(false)
+            constraintPullback = try SteelShaderResources.backwardPipeline("steel_pull_constraint_solution", in: library)
+            captureTargetSlopes = try SteelShaderResources.backwardPipeline("steel_capture_target_slopes", in: library)
+            linearizedVelocityRhs = try SteelShaderResources.backwardPipeline("steel_velocity_rhs", in: library)
+            constraintTargetPullback = try SteelShaderResources.backwardPipeline("steel_reverse_row_targets", in: library)
+            constraintPullbackLibrary = library
+            if !factorRows { makeConstraintPullbackLibrary = nil }
+        }
     }
 
     // Add witness storage only when a caller first requests a tape. Preserve
@@ -1614,6 +2074,24 @@ public final class SteelMetalSolver {
         p.groundFriction = model.groundFriction
         p.groundRestitution = model.groundRestitution
         p.pinchBlocks = pinchBlocks != nil ? 1 : 0
+        p.mappedMaxRows = UInt32(mappedRowCapacity)
+        p.pairSlotStride = usesSparsePairSlots ? UInt32(capacity.maxContactPairsPerWorld) : 0
+        p.mappedPairSlots = UInt32(mappedPairSlots)
+        let totalPairCap = max(warmPairCapacity, externalPairCapacity, 1)
+        p.mappedTotalPairs = (usesSparseTotalPairs && mappedTotalPairs < totalPairCap) ? UInt32(mappedTotalPairs) : 0
+        let prepErrAddr: UInt64 =
+            (producerHasSparseHeadroom ? residentContactPreparation?.errors.gpuAddress : nil) ?? 0
+        let needsSparseGuard =
+            mappedRowCapacity < maxRows
+            || (usesSparsePairSlots && mappedPairSlots < capacity.maxContactPairsPerWorld)
+            || p.mappedTotalPairs > 0
+            || prepErrAddr != 0
+        let flagAddr: UInt64 = needsSparseGuard ? (bRowCount.gpuAddress + UInt64(model.worldCount * 4 * 4)) : 0
+        p.sparseGrowFlagAddrLo = UInt32(truncatingIfNeeded: flagAddr)
+        p.sparseGrowFlagAddrHi = UInt32(truncatingIfNeeded: flagAddr >> 32)
+        p.prepOverflowAddrLo = UInt32(truncatingIfNeeded: prepErrAddr)
+        p.prepOverflowAddrHi = UInt32(truncatingIfNeeded: prepErrAddr >> 32)
+        p.warmSlotStride = usesSparseWarmStore ? UInt32(capacity.maxContactPairsPerWorld) : 0
         return p
     }
 
@@ -1668,15 +2146,22 @@ public final class SteelMetalSolver {
         clearBodyParentForces(worlds: 0..<model.worldCount)
         invalidateMassMatrix()
         for buffer in [
-            bWarmStore, bPositionLambda, bRowLambda,
-            bPatchFrictionAnchor, bFrictionPatches, bSleepState, bArtAsleep,
+            bPositionLambda, bRowLambda,
+            bSleepState, bArtAsleep,
         ] {
             memset(buffer.contents(), 0, buffer.length)
         }
-        if let saved = compoundPatches?.history { memset(saved.contents(), 0, saved.length) }
-        if let normals = bNewtonWarmNormals { memset(normals.contents(), 0, normals.length) }
+        zeroBuffer(bWarmStore, mappedByteLimit: usesSparseWarmStore ? model.worldCount * mappedPairSlots * SteelWarmLayout.rowsPerPair * 4 : nil)
+        zeroBuffer(bPatchFrictionAnchor, mappedByteLimit: (usesSparseWarmStore && options.frictionModel == .steelMetal) ? model.worldCount * mappedPairSlots * Self.patchFrictionAnchorStride : nil)
+        zeroBuffer(bFrictionPatches, mappedByteLimit: model.worldCount * mappedPairSlots * Self.frictionPatchPairStride)
+        if let saved = compoundPatches?.history {
+            zeroBuffer(saved, mappedByteLimit: model.worldCount * mappedPairSlots * CompoundPatches.savedStride)
+        }
+        if let normals = bNewtonWarmNormals {
+            zeroBuffer(normals, mappedByteLimit: usesSparsePairSlots ? model.worldCount * mappedPairSlots * Self.slotsPerPair * 16 : nil)
+        }
         if contactStorage == .compatible {
-            memset(bStaged.contents(), 0, bStaged.length)
+            zeroBuffer(bStaged)
         }
         let closureData = bModel["closures"]!.contents()
             .assumingMemoryBound(to: SIMD4<Float>.self)
@@ -1755,19 +2240,67 @@ public final class SteelMetalSolver {
     /// Discard one pair's Newton friction anchors.
     func clearFrictionPatches(pair: Int) {
         let stride = Self.frictionPatchPairStride
-        guard (pair + 1) * stride <= bFrictionPatches.length else { return }
-        memset(bFrictionPatches.contents().advanced(by: pair * stride), 0, stride)
+        let slotIndex: Int
+        if usesSparsePairSlots {
+            let cap = max(capacity.maxContactPairsPerWorld, 1)
+            let w = pair / cap
+            let slot = pair - w * cap
+            guard slot < mappedPairSlots else { return }
+            slotIndex = slot * model.worldCount + w
+        } else {
+            slotIndex = pair
+        }
+        guard (slotIndex + 1) * stride <= bFrictionPatches.length else { return }
+        if bFrictionPatches.storageMode == .private {
+            guard let cmd = queue.makeCommandBuffer() else { return }
+            syncSparseMappings(to: cmd)
+            guard let blit = cmd.makeBlitCommandEncoder() else { return }
+            blit.fill(buffer: bFrictionPatches, range: (slotIndex * stride)..<((slotIndex + 1) * stride), value: 0)
+            blit.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            return
+        }
+        memset(bFrictionPatches.contents().advanced(by: slotIndex * stride), 0, stride)
+    }
+
+    private func warmSlotIndex(for pair: Int) -> Int? {
+        if usesSparseWarmStore {
+            let cap = max(capacity.maxContactPairsPerWorld, 1)
+            let w = pair / cap
+            let slot = pair - w * cap
+            guard slot < mappedPairSlots else { return nil }
+            return slot * model.worldCount + w
+        }
+        return pair
+    }
+
+    private func zeroBufferRange(_ buffer: MTLBuffer, range: Range<Int>) {
+        guard range.lowerBound < range.upperBound, range.upperBound <= buffer.length else { return }
+        if buffer.storageMode == .private {
+            guard let cmd = queue.makeCommandBuffer() else { return }
+            syncSparseMappings(to: cmd)
+            if let blit = cmd.makeBlitCommandEncoder() {
+                blit.fill(buffer: buffer, range: range, value: 0)
+                blit.endEncoding()
+            }
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            return
+        }
+        memset(buffer.contents().advanced(by: range.lowerBound), 0, range.count)
     }
 
     func clearPatchHistory(pair: Int) {
-        let warm = bWarmStore.contents().assumingMemoryBound(to: Float.self)
-        for row in SteelWarmLayout.pointRowsPerPair..<SteelWarmLayout.rowsPerPair {
-            warm[pair * SteelWarmLayout.rowsPerPair + row] = 0
+        if let warmSlot = warmSlotIndex(for: pair) {
+            let start = (warmSlot * SteelWarmLayout.rowsPerPair + SteelWarmLayout.pointRowsPerPair) * 4
+            let end = (warmSlot + 1) * SteelWarmLayout.rowsPerPair * 4
+            zeroBufferRange(bWarmStore, range: start..<end)
+            if options.frictionModel == .steelMetal {
+                let stride = Self.patchFrictionAnchorStride
+                zeroBufferRange(bPatchFrictionAnchor, range: (warmSlot * stride)..<((warmSlot + 1) * stride))
+            }
         }
-        let stride = Self.patchFrictionAnchorStride
-        memset(
-            bPatchFrictionAnchor.contents().advanced(by: pair * stride),
-            0, stride)
         clearFrictionPatches(pair: pair)
     }
 
@@ -1782,14 +2315,19 @@ public final class SteelMetalSolver {
             features,
             count: count)
         if assignment.reset != 0 {
-            let warm = bWarmStore.contents().assumingMemoryBound(to: Float.self)
-            for slot in 0..<Self.slotsPerPair
-            where assignment.reset & UInt8(1 << slot) != 0 {
-                for row in 0..<SteelWarmLayout.rowsPerContact {
-                    warm[
-                        SteelWarmLayout.point(
-                            pair: pair, slot: slot,
-                            row: row)] = 0
+            if let warmSlot = warmSlotIndex(for: pair) {
+                if bWarmStore.storageMode == .private {
+                    for slot in 0..<Self.slotsPerPair where assignment.reset & UInt8(1 << slot) != 0 {
+                        let base = SteelWarmLayout.point(pair: warmSlot, slot: slot, row: 0) * 4
+                        zeroBufferRange(bWarmStore, range: base..<(base + SteelWarmLayout.rowsPerContact * 4))
+                    }
+                } else {
+                    let warm = bWarmStore.contents().assumingMemoryBound(to: Float.self)
+                    for slot in 0..<Self.slotsPerPair where assignment.reset & UInt8(1 << slot) != 0 {
+                        for row in 0..<SteelWarmLayout.rowsPerContact {
+                            warm[SteelWarmLayout.point(pair: warmSlot, slot: slot, row: row)] = 0
+                        }
+                    }
                 }
             }
             clearPatchHistory(pair: pair)
@@ -1835,9 +2373,10 @@ public final class SteelMetalSolver {
         externalPairIdentities[key] = identity
         externalPairKeyByIdentity[reusable] = key
         externalFeatureSlots[reusable] = SteelContactFeatureSlots()
-        let warm = bWarmStore.contents().assumingMemoryBound(to: Float.self)
-        let base = reusable * SteelWarmLayout.rowsPerPair
-        for row in 0..<SteelWarmLayout.rowsPerPair { warm[base + row] = 0 }
+        if let warmSlot = warmSlotIndex(for: reusable) {
+            let stride = SteelWarmLayout.rowsPerPair * 4
+            zeroBufferRange(bWarmStore, range: (warmSlot * stride)..<((warmSlot + 1) * stride))
+        }
         clearPatchHistory(pair: reusable)
         return identity
     }
@@ -1867,13 +2406,13 @@ public final class SteelMetalSolver {
             warmPairCapacity * SteelWarmLayout.rowsPerPair
             * MemoryLayout<Float>.stride
         if contactBytes > 0 {
-            memset(bWarmStore.contents(), 0, contactBytes)
+            zeroBuffer(bWarmStore, mappedByteLimit: usesSparseWarmStore ? model.worldCount * mappedPairSlots * SteelWarmLayout.rowsPerPair * 4 : contactBytes)
         }
-        memset(
-            bPatchFrictionAnchor.contents(), 0,
-            bPatchFrictionAnchor.length)
-        memset(bFrictionPatches.contents(), 0, bFrictionPatches.length)
-        if let saved = compoundPatches?.history { memset(saved.contents(), 0, saved.length) }
+        zeroBuffer(bPatchFrictionAnchor, mappedByteLimit: (usesSparseWarmStore && options.frictionModel == .steelMetal) ? model.worldCount * mappedPairSlots * Self.patchFrictionAnchorStride : nil)
+        zeroBuffer(bFrictionPatches, mappedByteLimit: model.worldCount * mappedPairSlots * Self.frictionPatchPairStride)
+        if let saved = compoundPatches?.history {
+            zeroBuffer(saved, mappedByteLimit: model.worldCount * mappedPairSlots * CompoundPatches.savedStride)
+        }
         externalPairIdentities.removeAll(keepingCapacity: true)
         externalPairKeyByIdentity = Array(
             repeating: nil, count: externalPairCapacity)
@@ -2072,11 +2611,22 @@ public final class SteelMetalSolver {
         }
         func upload<T>(_ values: [T], to buffer: MTLBuffer) {
             guard !values.isEmpty else { return }
-            values.withUnsafeBytes {
-                precondition($0.count <= buffer.length)
-                buffer.contents().copyMemory(
-                    from: $0.baseAddress!,
-                    byteCount: $0.count)
+            values.withUnsafeBytes { raw in
+                precondition(raw.count <= buffer.length)
+                if buffer.storageMode == .private {
+                    guard let staging = device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared),
+                          let cmd = queue.makeCommandBuffer()
+                    else { return }
+                    syncSparseMappings(to: cmd)
+                    if let blit = cmd.makeBlitCommandEncoder() {
+                        blit.copy(from: staging, sourceOffset: 0, to: buffer, destinationOffset: 0, size: raw.count)
+                        blit.endEncoding()
+                    }
+                    cmd.commit()
+                    cmd.waitUntilCompleted()
+                } else {
+                    buffer.contents().copyMemory(from: raw.baseAddress!, byteCount: raw.count)
+                }
             }
         }
         try allocateHostContactBuffers()
@@ -2114,10 +2664,9 @@ public final class SteelMetalSolver {
         let metadata =
             [
                 stream.pairContactCounts, stream.pairShapes,
-                stream.pairFeatures,
             ] + (stream.pairWorlds.map { [$0] } ?? []) + (stream.overflow.map { [$0.pairOffsets] } ?? [])
         guard
-            ([stream.records, stream.materials] + metadata).allSatisfy({
+            ([stream.records, stream.materials, stream.pairFeatures] + metadata).allSatisfy({
                 $0.device.registryID == device.registryID
             })
         else { throw SteelMetalRunError.incompatibleContactDevice }
@@ -2165,7 +2714,25 @@ public final class SteelMetalSolver {
 
         let countPtr = stream.pairContactCounts.contents().assumingMemoryBound(to: UInt32.self)
         let shapePtr = stream.pairShapes.contents().assumingMemoryBound(to: SIMD2<Int32>.self)
-        let featurePtr = stream.pairFeatures.contents().assumingMemoryBound(to: Int32.self)
+        let featureStaging: MTLBuffer?
+        let featurePtr: UnsafeMutablePointer<Int32>
+        if stream.pairFeatures.storageMode == .private && rowCapacity > 0 {
+            let bytes = rowCapacity * MemoryLayout<Int32>.stride
+            guard let staging = device.makeBuffer(length: bytes, options: .storageModeShared),
+                  let cmd = queue.makeCommandBuffer(),
+                  let blit = cmd.makeBlitCommandEncoder()
+            else { throw SteelMetalRunError.commandBufferUnavailable }
+            blit.copy(from: stream.pairFeatures, sourceOffset: 0, to: staging, destinationOffset: 0, size: bytes)
+            blit.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            featureStaging = staging
+            featurePtr = staging.contents().assumingMemoryBound(to: Int32.self)
+        } else {
+            featureStaging = nil
+            featurePtr = stream.pairFeatures.contents().assumingMemoryBound(to: Int32.self)
+        }
+        _ = featureStaging
         let worldPtr = stream.pairWorlds?.contents().assumingMemoryBound(to: Int32.self)
         let offsets = extra?.pairOffsets.contents().assumingMemoryBound(to: UInt32.self)
         let bodiesPerWorld = model.bodyCount / model.worldCount
@@ -2321,11 +2888,22 @@ public final class SteelMetalSolver {
 
         func upload<T>(_ values: [T], to buffer: MTLBuffer) {
             guard !values.isEmpty else { return }
-            values.withUnsafeBytes {
-                precondition($0.count <= buffer.length)
-                buffer.contents().copyMemory(
-                    from: $0.baseAddress!,
-                    byteCount: $0.count)
+            values.withUnsafeBytes { raw in
+                precondition(raw.count <= buffer.length)
+                if buffer.storageMode == .private {
+                    guard let staging = device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared),
+                          let cmd = queue.makeCommandBuffer()
+                    else { return }
+                    syncSparseMappings(to: cmd)
+                    if let blit = cmd.makeBlitCommandEncoder() {
+                        blit.copy(from: staging, sourceOffset: 0, to: buffer, destinationOffset: 0, size: raw.count)
+                        blit.endEncoding()
+                    }
+                    cmd.commit()
+                    cmd.waitUntilCompleted()
+                } else {
+                    buffer.contents().copyMemory(from: raw.baseAddress!, byteCount: raw.count)
+                }
             }
         }
         upload(pairA, to: bExternalPairBodyA)
@@ -2449,67 +3027,87 @@ public final class SteelMetalSolver {
         }
         let timing = collectContactPreparationTimings
         let encodeStarted = timing ? Date.timeIntervalSinceReferenceDate : 0
-        memset(bRunDiagnostics.contents(), 0, bRunDiagnostics.length)
-        memset(bInvalidExternalContact.contents(), 0, bInvalidExternalContact.length)
         if steps > 0 {
             prepareContactSourceTransition(
                 usingExternal: contacts.stream != nil)
         }
-        guard let realCommand = queue.makeCommandBuffer() else {
-            throw SteelMetalRunError.commandBufferUnavailable
-        }
-        let dispatchProfiler = profileDispatchesNextRun ? try SteelDispatchProfiler(device: device) : nil
-        profileDispatchesNextRun = false
-        let cmd = dispatchProfiler?.wrap(realCommand) ?? realCommand
-        if SteelGPUDebugLabels.enabled { realCommand.label = "steel run: \(steps) substeps" }
-        guard var enc = cmd.makeComputeCommandEncoder() else {
-            throw SteelMetalRunError.commandEncoderUnavailable
-        }
-        // Built-in contacts are detected every `interval` substeps and reused in between.
-        let interval = contacts.stream == nil && !options.sleepEnabled ? contactCadence.interval(steps: steps) : 1
-        if interval > 1 { try prepareContactReuse() }
-        for step in 0..<steps {
-            if SteelGPUDebugLabels.enabled {
-                enc.pushDebugGroup(
-                    "substep \(step + 1)/\(steps)"
-                        + (interval == 1 ? "" : step % interval == 0 ? " · collision" : " · reused contacts"))
+        let savedStepCounter = stepCounter
+        let savedMassFactorTimeStep = massFactorTimeStep
+        let savedSimulationTime = simulationTime
+        var startStep = 0
+        while startStep < steps || (steps == 0 && startStep == 0) {
+            memset(bRunDiagnostics.contents(), 0, bRunDiagnostics.length)
+            memset(bInvalidExternalContact.contents(), 0, bInvalidExternalContact.length)
+            clearSparseGrowDemand()
+            stepCounter = savedStepCounter + startStep
+            massFactorTimeStep = startStep == 0 ? savedMassFactorTimeStep : dt
+            simulationTime = savedSimulationTime + Double(startStep) * Double(dt)
+            guard let realCommand = queue.makeCommandBuffer() else {
+                throw SteelMetalRunError.commandBufferUnavailable
             }
-            enc = try encodeStep(
-                enc, dt: dt,
-                refreshMass: needsMassRefresh(dt: dt),
-                contactInterval: interval, reusesContacts: step % interval != 0,
-                publishesParentWrenches: step == steps - 1, contacts: contacts)
-            if SteelGPUDebugLabels.enabled { enc.popDebugGroup() }
-            massFactorTimeStep = dt
-            stepCounter += 1
-            simulationTime += Double(dt)
+            // Built-in contacts are detected every `interval` substeps and reused in between.
+            let interval = contacts.stream == nil && !options.sleepEnabled ? contactCadence.interval(steps: steps) : 1
+            if interval > 1 { try prepareContactReuse() }
+            syncSparseMappings(to: realCommand)
+            let dispatchProfiler = profileDispatchesNextRun ? try SteelDispatchProfiler(device: device) : nil
+            profileDispatchesNextRun = false
+            let cmd = dispatchProfiler?.wrap(realCommand) ?? realCommand
+            if SteelGPUDebugLabels.enabled { realCommand.label = "steel run: \(steps) substeps" }
+            guard var enc = cmd.makeComputeCommandEncoder() else {
+                throw SteelMetalRunError.commandEncoderUnavailable
+            }
+            for step in startStep..<steps {
+                if SteelGPUDebugLabels.enabled {
+                    enc.pushDebugGroup(
+                        "substep \(step + 1)/\(steps)"
+                            + (interval == 1 ? "" : step % interval == 0 ? " · collision" : " · reused contacts"))
+                }
+                enc = try encodeStep(
+                    enc, dt: dt,
+                    refreshMass: needsMassRefresh(dt: dt),
+                    contactInterval: interval, reusesContacts: step % interval != 0,
+                    publishesParentWrenches: step == steps - 1, contacts: contacts)
+                if SteelGPUDebugLabels.enabled { enc.popDebugGroup() }
+                massFactorTimeStep = dt
+                stepCounter += 1
+                simulationTime += Double(dt)
+            }
+            enc.endEncoding()
+            cmd.commit()
+            let waitStarted = timing ? Date.timeIntervalSinceReferenceDate : 0
+            cmd.waitUntilCompleted()
+            if timing {
+                lastEncodeSeconds = waitStarted - encodeStarted
+                lastWaitSeconds = Date.timeIntervalSinceReferenceDate - waitStarted
+            }
+            guard cmd.status == .completed else {
+                throw SteelMetalRunError.executionFailed(
+                    status: Int(cmd.status.rawValue),
+                    message: cmd.error?.localizedDescription ?? "unknown Metal error")
+            }
+            let growNeeded = sparseGrowDemand()
+            if growNeeded > mappedRowCapacity && mappedRowCapacity < maxRows {
+                if let firstIdx = sparseGrowFirstStepIndex() {
+                    startStep = max(startStep, min(steps, firstIdx - savedStepCounter - 1))
+                }
+                try growMappedRowCapacity(toAtLeast: growNeeded)
+                continue
+            }
+            if steps > 0 {
+                lastRunUsedExternalContacts = contacts.stream != nil
+            }
+            lastGPUTime = max(cmd.gpuEndTime - cmd.gpuStartTime, 0)
+            if let dispatchProfiler { lastDispatchProfile = try dispatchProfiler.resolve() }
+            if contacts.stream != nil {
+                let invalid = bInvalidExternalContact.contents()
+                    .assumingMemoryBound(to: UInt32.self).pointee
+                lastInvalidDeviceContactCount = Int(invalid)
+            } else {
+                lastInvalidDeviceContactCount = 0
+            }
+            try validateCompletedRun()
+            return
         }
-        enc.endEncoding()
-        cmd.commit()
-        let waitStarted = timing ? Date.timeIntervalSinceReferenceDate : 0
-        cmd.waitUntilCompleted()
-        if timing {
-            lastEncodeSeconds = waitStarted - encodeStarted
-            lastWaitSeconds = Date.timeIntervalSinceReferenceDate - waitStarted
-        }
-        guard cmd.status == .completed else {
-            throw SteelMetalRunError.executionFailed(
-                status: Int(cmd.status.rawValue),
-                message: cmd.error?.localizedDescription ?? "unknown Metal error")
-        }
-        if steps > 0 {
-            lastRunUsedExternalContacts = contacts.stream != nil
-        }
-        lastGPUTime = max(cmd.gpuEndTime - cmd.gpuStartTime, 0)
-        if let dispatchProfiler { lastDispatchProfile = try dispatchProfiler.resolve() }
-        if contacts.stream != nil {
-            let invalid = bInvalidExternalContact.contents()
-                .assumingMemoryBound(to: UInt32.self).pointee
-            lastInvalidDeviceContactCount = Int(invalid)
-        } else {
-            lastInvalidDeviceContactCount = 0
-        }
-        try validateCompletedRun()
     }
 
     func finishResidentCommand(_ command: MTLCommandBuffer) throws {
@@ -2688,7 +3286,18 @@ public final class SteelMetalSolver {
     func prepareContactReuse() throws {
         guard bStagedLocal == nil else { return }
         let pairs = max(warmPairCapacity, externalPairCapacity, 1)
-        let bytes = pairs * Self.slotsPerPair * Self.stagedLocalStride
+        let bytesPerPair = Self.slotsPerPair * Self.stagedLocalStride
+        let bytes = pairs * bytesPerPair
+        if usesSparseTotalPairs,
+           #available(macOS 26.0, iOS 26.0, *),
+           let ctx = sparseContextStorage as? MetalSparseContext
+        {
+            let sparse = try ctx.makeBuffer(capacity: bytes, label: "solver staged contact anchors")
+            try sparse.map(until: mappedTotalPairs * bytesPerPair)
+            sparseTotalPairEntries.append((sparse, bytesPerPair))
+            bStagedLocal = sparse.mtlBuffer
+            return
+        }
         BufferLedger.record("solver staged contact anchors", bytes: bytes)
         guard let buffer = device.makeBuffer(length: bytes, options: .storageModePrivate) else {
             throw SteelMetalRunError.scratchAllocationFailed(name: "staged contact anchors", bytes: bytes)
@@ -2735,6 +3344,8 @@ public final class SteelMetalSolver {
         -> MTLComputeCommandEncoder
     {
         var enc = initialEncoder
+        enc.useResource(bRowCount, usage: [.read, .write])
+        if let prepErrors = residentContactPreparation?.errors { enc.useResource(prepErrors, usage: .read) }
         // Debug groups name the stages in a GPU capture (SteelGPUDebugLabels).
         let debugGroups = SteelGPUDebugLabels.enabled
         if debugGroups { enc.pushDebugGroup("Steel dynamics") }
@@ -2747,6 +3358,8 @@ public final class SteelMetalSolver {
                 throw SteelMetalRunError.commandEncoderUnavailable
             }
             enc = next
+            enc.useResource(bRowCount, usage: [.read, .write])
+            if let prepErrors = residentContactPreparation?.errors { enc.useResource(prepErrors, usage: .read) }
         }
         let contactStream = contactSource.stream
         if contactStream != nil {
@@ -2778,12 +3391,16 @@ public final class SteelMetalSolver {
         var pVel = params(
             dt: dt, velocityPass: true,
             pairCount: activePairCount)
-        let massFactor = contactProbeBatch?.nominalMassFactor ?? groupedMassFactor
+        let massFactor = groupedMassFactor
         let partialRefresh = !refreshMass && !pendingMassWorlds.isEmpty
         let runGroupFactor = (refreshMass || partialRefresh) && (massFactor?.count ?? 0) > 0
         p.refreshMass = runGroupFactor ? 2 : (refreshMass || partialRefresh ? 1 : 0)
         pVel.refreshMass = p.refreshMass
         let compound = useExternalContacts && p.newtonFriction == 2 ? compoundPatches : nil
+        let constraintSolutionTape = self.constraintSolutionTape ?? recordingTape?.constraintSolution
+        let anchorInputs =
+            p.newtonFriction == 2 && constraintSolutionTape?.recordsEndpoint == true
+            ? try constraintSolutionTape?.recordAnchors(self, encoder: enc, pairs: activePairCount) : nil
         if compound != nil {
             p.compoundPatchCapacity = UInt32(capacity.maxContactPairsPerWorld)
             pVel.compoundPatchCapacity = p.compoundPatchCapacity
@@ -2882,7 +3499,7 @@ public final class SteelMetalSolver {
         enc.setBuffer(M("bodyRadius"), offset: 0, index: 21)
         enc.setBuffer(bBodySpeed, offset: 0, index: 22)
         enc.setBuffer(bClosureMotion, offset: 0, index: 20)
-        var order = contactProbeBatch?.articulationOrder ?? M("articulationOrder")
+        var order = M("articulationOrder")
         if let bObservationTime {
             enc.setBuffer(bObservationTime, offset: 0, index: 25)
         }
@@ -2890,7 +3507,7 @@ public final class SteelMetalSolver {
         enc.setBuffer(M("worldGravity"), offset: 0, index: 27)
         if let scratch = bModel["largeDynamicsScratch"] { enc.setBuffer(scratch, offset: 0, index: 28) }
         if let bParentWrenchBodies { enc.setBuffer(bParentWrenchBodies, offset: 0, index: 29) }
-        let dynamicsCount = contactProbeBatch?.nominalArticulations ?? model.articulationCount
+        let dynamicsCount = model.articulationCount
         var reused = 0
         var groupedOrder = runGroupFactor ? bModel["groupedMassFactorArticulations"] : nil
         var groupedCount = massFactor?.count ?? 0
@@ -2933,8 +3550,7 @@ public final class SteelMetalSolver {
                     threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
             }
         }
-        contactProbeBatch?.shareDynamics(self, enc)
-        try recordingTape?.capture(enc, dt: dt)
+        try recordingTape?.capture(dt: dt)
         try splitStage("Steel contacts")
 
         bindPositionParameters()
@@ -2975,7 +3591,12 @@ public final class SteelMetalSolver {
                            pairIdentity, leaves].enumerated() { enc.setBuffer(b, offset: 0, index: i + 1) }
             enc.setBytes(&stride, length: 4, index: 9)
             for (i, b) in [bBodyQ, bFrictionPatches, compound.history].enumerated() { enc.setBuffer(b, offset: 0, index: i + 10) }
-            dispatchPairs(compound.build)
+            if let anchorInputs, let constraintPullbackLibrary {
+                enc.setBuffer(anchorInputs, offset: 0, index: 13)
+                dispatchPairs(try SteelShaderResources.backwardPipeline("steel_compound_build", in: constraintPullbackLibrary))
+            } else {
+                dispatchPairs(compound.build)
+            }
         }
         try splitStage("Steel row assembly")
 
@@ -3067,6 +3688,7 @@ public final class SteelMetalSolver {
                                     M("jointChild"), bStaged, constraintAccounting]
             for (i, buffer) in accountingInputs.enumerated() { enc.setBuffer(buffer, offset: 0, index: 22 + i) }
         }
+        enc.setBuffer(pairIdentity, offset: 0, index: 29)
         dispatch(enc, pairScanK, threads: model.worldCount)
 
         if options.frictionModel != .steelMetal {
@@ -3075,7 +3697,7 @@ public final class SteelMetalSolver {
             for (index, buffer) in [
                 bStaged, pairBodyA, pairBodyB, bPairRowOffset, M("bodyJoint"),
                 M("jointArticulation"), M("jointQdStart"), M("jointAncestor"),
-                M("artDofStart"), M("artDofCount"), bArtOrigin, bJointS,
+                M("topo"), anchorInputs ?? M("topo"), bArtOrigin, bJointS,
                 bRowBlockMeta, bRowJ, bRowPhi, bRowMu, bRowRest,
                 bRowTargetVel, bRowType, bRowParent, pairWorld, pairIdentity,
                 pairContactSlot, bBodyQ, bRowBodies, frictionBodyRadius,
@@ -3085,7 +3707,11 @@ public final class SteelMetalSolver {
                 enc.setBuffer(buffer, offset: 0, index: index + 1)
             }
             enc.setBuffer(bModel["bodyMotionParams"], offset: 0, index: 30)
-            dispatchPairs(frictionPatchFillK)
+            if anchorInputs != nil, let constraintPullbackLibrary {
+                dispatchPairs(try SteelShaderResources.backwardPipeline("steel_friction_patch_fill", in: constraintPullbackLibrary))
+            } else {
+                dispatchPairs(frictionPatchFillK)
+            }
             if let compound {
                 for (i, b) in [bStaged, compound.indices, pairWorld, worldPairStart, pairIdentity, bFrictionPatches,
                                bRowBlockMeta, bRowType, bRowParent, bRowMu, bRowRest].enumerated() {
@@ -3170,7 +3796,37 @@ public final class SteelMetalSolver {
         enc.setBuffer(bRowRhsU, offset: 0, index: 20)
         enc.setBuffer(M("artRootIsFree"), offset: 0, index: 22)
         if let scratch = bModel["largeResponseScratch"] { enc.setBuffer(scratch, offset: 0, index: 23) }
-        dispatch(enc, response, threads: model.worldCount * maxRows)
+        let targetSlopes: MTLBuffer?
+        if constraintSolutionTape != nil {
+            guard let captureTargetSlopes else { throw SteelMetalRunError.commandBufferUnavailable }
+            let count = model.worldCount * maxRows
+            let stride = MemoryLayout<SIMD4<Float>>.stride * 2
+            guard count <= device.maxBufferLength / stride, count <= Int(UInt32.max) / 2,
+                let slopes = SteelConstraintSolutionTape.privateBuffer(self, bytes: count * stride)
+            else { throw SteelConfigurationError.unsupported("constraint target tape exceeds Metal buffer capacity") }
+            targetSlopes = slopes
+            enc.setBuffer(slopes, offset: 0, index: 24)
+            // Read the original row metadata before the response packs factor rows.
+            dispatch(enc, captureTargetSlopes, threads: model.worldCount * mappedRowCapacity)
+        } else {
+            targetSlopes = nil
+        }
+        // The factor-row solver already computes Y = H^-1 J^T for its diagonal.
+        // Keep that value on the endpoint tape before the kernel discards it.
+        let physicalResponse: MTLBuffer?
+        if factorRows && constraintSolutionTape?.recordsEndpoint == true {
+            guard let library = constraintPullbackLibrary else { throw SteelMetalRunError.commandBufferUnavailable }
+            guard let y = SteelConstraintSolutionTape.privateBuffer(self, bytes: bRowY.length) else {
+                throw SteelMetalRunError.scratchAllocationFailed(name: "endpoint response", bytes: bRowY.length)
+            }
+            physicalResponse = y
+            enc.setBuffer(y, offset: 0, index: 24)
+            let capture = try SteelShaderResources.backwardPipeline("steel_response", in: library)
+            dispatch(enc, capture, threads: model.worldCount * mappedRowCapacity)
+        } else {
+            physicalResponse = nil
+            dispatch(enc, response, threads: model.worldCount * mappedRowCapacity)
+        }
         if !model.closureBodyA.isEmpty {
             enc.setComputePipelineState(prepareClosures)
             enc.setBuffer(bRowJ, offset: 0, index: 4)
@@ -3217,7 +3873,8 @@ public final class SteelMetalSolver {
                 MTLSize(width: model.worldCount, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
         }
-        func encodeGS(_ pp: inout Params, rhs: MTLBuffer) {
+        var recordedRows: SteelConstraintSolutionTape.RowSystem?
+        func encodeGS(_ pp: inout Params, rhs: MTLBuffer) throws {
             if let propagation {
                 propagation.encodeSolve(self, enc, params: &pp, rhs: rhs)
                 if let pinch = pinchBlocks, pp.velocityPass == 0, pp.iterations > 0 {
@@ -3225,64 +3882,82 @@ public final class SteelMetalSolver {
                 }
                 return
             }
-            func encodeSingleGS(_ subP: inout Params) {
-                enc.setBytes(&subP, length: MemoryLayout<Params>.stride, index: 0)
-                // The pass's units, with the pass's own parameters.
-                enc.setComputePipelineState(solvePlan)
-                for (index, buffer) in [bRowCount, bRowType, bRowParent, bRowDiag, bRowBlockMeta, bTreeRows,
-                                        bSolveUnits, bSolveUnitCount].enumerated() {
+            let pass = try constraintSolutionTape?.append(solver: self, params: pp)
+            if let pass, let targetSlopes {
+                let system: SteelConstraintSolutionTape.RowSystem
+                if let recordedRows {
+                    system = recordedRows
+                } else {
+                    let motion = constraintSolutionTape?.recordsEndpoint == true
+                    system = try SteelConstraintSolutionTape.RowSystem(
+                        self, encoder: enc, targetSlopes: targetSlopes, physicalResponse: physicalResponse,
+                        recordingEndpoint: motion)
+                    if motion {
+                        try constraintSolutionTape?.captureActuation(self, encoder: enc, rows: system, params: pp)
+                    }
+                    recordedRows = system
+                }
+                try pass.captureInputs(solver: self, system: system, encoder: enc)
+            }
+            enc.setBytes(&pp, length: MemoryLayout<Params>.stride, index: 0)
+            // The pass's units, with the pass's own parameters.
+            enc.setComputePipelineState(solvePlan)
+            for (index, buffer) in [bRowCount, bRowType, bRowParent, bRowDiag, bRowBlockMeta, bTreeRows,
+                                    bSolveUnits, bSolveUnitCount].enumerated() {
+                enc.setBuffer(buffer, offset: 0, index: index + 1)
+            }
+            dispatch(enc, solvePlan, threads: model.worldCount)
+            try pass?.captureRHS(rhs, solver: self, encoder: enc)
+            enc.setBytes(&pp, length: MemoryLayout<Params>.stride, index: 0)
+            if let packRows {
+                enc.setComputePipelineState(packRows)
+                for (index, buffer) in ([bRowCount, bRowBlockMeta, bRowY, bRowDiag, rhs, bRowMu, bRowRest, bRowSolveAux,
+                                         bRowType, bRowParent, bRowLambda] + packedRows).enumerated() {
                     enc.setBuffer(buffer, offset: 0, index: index + 1)
                 }
-                dispatch(enc, solvePlan, threads: model.worldCount)
-                if let packRows {
-                    enc.setComputePipelineState(packRows)
-                    for (index, buffer) in ([bRowCount, bRowBlockMeta, bRowY, bRowDiag, rhs, bRowMu, bRowRest, bRowSolveAux,
-                                             bRowType, bRowParent, bRowLambda] + packedRows).enumerated() {
-                        enc.setBuffer(buffer, offset: 0, index: index + 1)
-                    }
-                    var regions: UInt32 = 2
-                    enc.setBytes(&regions, length: 4, index: 18)
-                    dispatch(enc, packRows, threads: model.worldCount * maxRows)
-                    for (index, buffer) in packedRows.enumerated() { enc.setBuffer(buffer, offset: 0, index: Self.packedRowIndices[index]) }
-                }
-                enc.setBuffer(bRowBlockMeta, offset: 0, index: 1)
-                enc.setBuffer(bRowCount, offset: 0, index: 3)
-                enc.setBuffer(bRowJ, offset: 0, index: 4)
-                enc.setBuffer(bRowY, offset: 0, index: 5)
-                enc.setBuffer(bRowDiag, offset: 0, index: 6)
-                enc.setBuffer(rhs, offset: 0, index: 7)
-                enc.setBuffer(bRowType, offset: 0, index: 8)
-                enc.setBuffer(bRowParent, offset: 0, index: 9)
-                enc.setBuffer(bRowMu, offset: 0, index: 10)
-                enc.setBuffer(bRowLambda, offset: 0, index: 11)
-                enc.setBuffer(bVOut, offset: 0, index: 12)
-                enc.setBuffer(bPatchSupport, offset: 0, index: 13)
-                enc.setBuffer(bRowSolveAux, offset: 0, index: 14)
-                enc.setBuffer(bRowRest, offset: 0, index: 15)
-                enc.setBuffer(bPatchFrictionAnchor, offset: 0, index: 16)
-                enc.setBuffer(bClosureFactors, offset: 0, index: 18)
-                enc.setBuffer(bTreeRows, offset: 0, index: 19)
-                enc.setBuffer(M("dofArticulation"), offset: 0, index: 20)
-                enc.setBuffer(M("artDofStart"), offset: 0, index: 21)
-                enc.setBuffer(M("artDofCount"), offset: 0, index: 22)
-                enc.setBuffer(M("artLStart"), offset: 0, index: 23)
-                enc.setBuffer(bL, offset: 0, index: 24)
-                enc.setBuffer(bSolveUnits, offset: 0, index: 25)
-                enc.setBuffer(bSolveUnitCount, offset: 0, index: 26)
-                if let bMomentumHistory { enc.setBuffer(bMomentumHistory, offset: 0, index: packRows == nil ? 17 : 4) }
-                dispatchSolve(gsSolve)
-                if let unpackImpulses {
-                    enc.setComputePipelineState(unpackImpulses)
-                    enc.setBuffer(bRowCount, offset: 0, index: 1)
-                    enc.setBuffer(packedRows[5], offset: 0, index: 2)
-                    enc.setBuffer(bRowLambda, offset: 0, index: 3)
-                    dispatch(enc, unpackImpulses, threads: model.worldCount * maxRows)
-                }
+                var regions: UInt32 = 2
+                enc.setBytes(&regions, length: 4, index: 18)
+                dispatch(enc, packRows, threads: model.worldCount * mappedRowCapacity)
+                for (index, buffer) in packedRows.enumerated() { enc.setBuffer(buffer, offset: 0, index: Self.packedRowIndices[index]) }
             }
-
-            encodeSingleGS(&pp)
+            enc.setBuffer(bRowBlockMeta, offset: 0, index: 1)
+            enc.setBuffer(bRowCount, offset: 0, index: 3)
+            enc.setBuffer(bRowJ, offset: 0, index: 4)
+            enc.setBuffer(bRowY, offset: 0, index: 5)
+            enc.setBuffer(bRowDiag, offset: 0, index: 6)
+            enc.setBuffer(rhs, offset: 0, index: 7)
+            enc.setBuffer(bRowType, offset: 0, index: 8)
+            enc.setBuffer(bRowParent, offset: 0, index: 9)
+            enc.setBuffer(bRowMu, offset: 0, index: 10)
+            enc.setBuffer(bRowLambda, offset: 0, index: 11)
+            enc.setBuffer(bVOut, offset: 0, index: 12)
+            enc.setBuffer(bPatchSupport, offset: 0, index: 13)
+            enc.setBuffer(bRowSolveAux, offset: 0, index: 14)
+            enc.setBuffer(bRowRest, offset: 0, index: 15)
+            enc.setBuffer(bPatchFrictionAnchor, offset: 0, index: 16)
+            enc.setBuffer(bClosureFactors, offset: 0, index: 18)
+            enc.setBuffer(bTreeRows, offset: 0, index: 19)
+            enc.setBuffer(M("dofArticulation"), offset: 0, index: 20)
+            enc.setBuffer(M("artDofStart"), offset: 0, index: 21)
+            enc.setBuffer(M("artDofCount"), offset: 0, index: 22)
+            enc.setBuffer(M("artLStart"), offset: 0, index: 23)
+            enc.setBuffer(bL, offset: 0, index: 24)
+            enc.setBuffer(bSolveUnits, offset: 0, index: 25)
+            enc.setBuffer(bSolveUnitCount, offset: 0, index: 26)
+            if let bMomentumHistory { enc.setBuffer(bMomentumHistory, offset: 0, index: packRows == nil ? 17 : 4) }
+            dispatchSolve(gsSolve)
+            if let unpackImpulses {
+                enc.setComputePipelineState(unpackImpulses)
+                enc.setBuffer(bRowCount, offset: 0, index: 1)
+                enc.setBuffer(packedRows[5], offset: 0, index: 2)
+                enc.setBuffer(bRowLambda, offset: 0, index: 3)
+                dispatch(enc, unpackImpulses, threads: model.worldCount * mappedRowCapacity)
+            }
+            // The block correction consumes the PGS endpoint. Preserve both sides on tape.
+            try pass?.captureEnd(self, encoder: enc)
             if let pinch = pinchBlocks, pp.velocityPass == 0, pp.iterations > 0 {
                 pinch.encodeSolve(self, enc, params: &pp, rhs: rhs)
+                try pass?.capturePinch(self, encoder: enc, blocks: pinch)
             }
         }
         func dispatchSolve(_ gsSolve: MTLComputePipelineState) {
@@ -3348,20 +4023,40 @@ public final class SteelMetalSolver {
         enc.setBuffer(bPatchFrictionAnchor, offset: 0, index: 8)
         enc.setBuffer(bRowSolveAux, offset: 0, index: 9)
         enc.setBuffer(bRowRest, offset: 0, index: 10)
-        dispatch(enc, warmSeed, threads: model.worldCount * maxRows)
+        let warmTransfer =
+            constraintSolutionTape?.recordsEndpoint == true
+            ? try constraintSolutionTape?.recordWarmTransfer(self) : nil
+        if let warmTransfer, let constraintPullbackLibrary {
+            var enabled = UInt32(options.contactWarmStart ? 1 : 0)
+            enc.setBuffer(warmTransfer, offset: 0, index: 14)
+            enc.setBytes(&enabled, length: 4, index: 15)
+            dispatch(
+                enc, try SteelShaderResources.backwardPipeline("steel_warm_seed", in: constraintPullbackLibrary),
+                threads: model.worldCount * mappedRowCapacity)
+        } else {
+            dispatch(enc, warmSeed, threads: model.worldCount * mappedRowCapacity)
+        }
         if options.contactWarmStart, options.frictionModel != .steelMetal, let newtonWarmSeed, let bNewtonWarmNormals {
             bindPositionParameters()
             let buffers = [bStaged, pairWorld, pairIdentity, pairContactSlot, bPairRowOffset, bPairRowCount,
                            bRowBlockMeta, bRowType, bRowMu, bRowLambda, bFrictionPatches, bNewtonWarmNormals]
             for (i, b) in buffers.enumerated() { enc.setBuffer(b, offset: 0, index: i + 1) }
+            let seedPipeline: MTLComputePipelineState
+            if let warmTransfer, let constraintPullbackLibrary {
+                enc.setBuffer(warmTransfer, offset: 0, index: 14)
+                enc.setBuffer(anchorInputs ?? warmTransfer, offset: 0, index: 15)
+                seedPipeline = try SteelShaderResources.backwardPipeline("steel_newton_warm_seed", in: constraintPullbackLibrary)
+            } else {
+                seedPipeline = newtonWarmSeed
+            }
             var stage: UInt32 = compound == nil ? 0 : 1
             enc.setBytes(&stage, length: 4, index: 13)
-            dispatchPairs(newtonWarmSeed)
+            dispatchPairs(seedPipeline)
             if compound != nil {
                 // Every leaf normal must be seeded before another leaf can sum the region load.
                 stage = 2
                 enc.setBytes(&stage, length: 4, index: 13)
-                dispatchPairs(newtonWarmSeed)
+                dispatchPairs(seedPipeline)
             }
         }
         if contactTrees != nil && p.contactRegularization == 0 && p.frictionEnabled != 0 && p.patchWrench != 0
@@ -3373,7 +4068,7 @@ public final class SteelMetalSolver {
             pinchBlocks.encodeDetectAndBuild(self, enc, params: &p)
         }
         try splitStage("Steel position solve")
-        encodeGS(&p, rhs: bRowRhs)
+        try encodeGS(&p, rhs: bRowRhs)
 
         try splitStage("Steel warm persistence")
 
@@ -3396,6 +4091,9 @@ public final class SteelMetalSolver {
             var closureRows = UInt32(model.closureBodyA.count * 6)
             enc.setBytes(&closureStart, length: 4, index: 3)
             enc.setBytes(&closureRows, length: 4, index: 4)
+            enc.setBuffer(bRowCount, offset: model.worldCount * 4 * 4, index: 5)
+            var warmSlotLayout = SIMD2<UInt32>(p.warmSlotStride, UInt32(model.worldCount))
+            enc.setBytes(&warmSlotLayout, length: 8, index: 6)
             let clearThreads = max(
                 Int(activePairs) * SteelWarmLayout.rowsPerPair,
                 Int(closureRows))
@@ -3422,7 +4120,7 @@ public final class SteelMetalSolver {
         enc.setBuffer(bRowLambda, offset: 0, index: 3)
         enc.setBuffer(bWarmStore, offset: 0, index: 4)
         enc.setBuffer(bPositionLambda, offset: 0, index: 5)
-        dispatch(enc, warmStoreK, threads: model.worldCount * maxRows)
+        dispatch(enc, warmStoreK, threads: model.worldCount * mappedRowCapacity)
         if let fractureK {
             enc.setComputePipelineState(fractureK)
             bindPositionParameters()
@@ -3500,16 +4198,20 @@ public final class SteelMetalSolver {
             enc.setBuffer(bRowType, offset: 0, index: 10)
             enc.setBuffer(bRowRhsU, offset: 0, index: 11)
             enc.setBuffer(bRowSolveAux, offset: 0, index: 12)
-            dispatch(enc, velocityRhs, threads: model.worldCount * maxRows)
+            if let targetSlopes { enc.setBuffer(targetSlopes, offset: 0, index: 24) }
+            dispatch(enc, targetSlopes == nil ? velocityRhs : linearizedVelocityRhs!, threads: model.worldCount * mappedRowCapacity)
 
             encodeContactTrees(&pVel, rhs: bRowRhsU)
             // GS velocity pass continues on the position lambdas + vOut.
-            encodeGS(&pVel, rhs: bRowRhsU)
+            try encodeGS(&pVel, rhs: bRowRhsU)
             if options.contactWarmStart, options.frictionModel != .steelMetal, let newtonWarmStore {
                 bindPositionParameters()
                 let buffers = [bRowBlockMeta, bRowCount, bRowType, bRowLambda, bWarmStore]
                 for (i, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: i + 1) }
-                dispatch(enc, newtonWarmStore, threads: model.worldCount * maxRows)
+                dispatch(enc, newtonWarmStore, threads: model.worldCount * mappedRowCapacity)
+            }
+            if let constraintSolutionTape, constraintSolutionTape.recordsEndpoint {
+                try constraintSolutionTape.captureIntegration(self, encoder: enc, velocity: bVSnap)
             }
             try splitStage("Steel integration")
             encodeFrictionPatchFinish()
@@ -3519,6 +4221,9 @@ public final class SteelMetalSolver {
                 positionVelocity: bVSnap,
                 finalVelocity: bVOut)
         } else {
+            if let constraintSolutionTape, constraintSolutionTape.recordsEndpoint {
+                try constraintSolutionTape.captureIntegration(self, encoder: enc, velocity: bVOut)
+            }
             try splitStage("Steel integration")
             encodeFrictionPatchFinish()
             encodeIntegrate(
@@ -3541,7 +4246,7 @@ public final class SteelMetalSolver {
             for (index, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 1) }
             dispatch(enc, parentWrenches, threads: model.articulationCount)
         }
-        recordingTape?.collectLoad(enc, positionVelocity: needsVelocitySolve ? bVSnap : bVOut)
+        recordingTape?.finishStep(enc)
         if debugGroups { enc.popDebugGroup() }
         return enc
     }

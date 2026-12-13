@@ -64,8 +64,10 @@ inline void npWriteManifold(device ContactManifold& m,
                             bool roundB,
                             device const float4* colliderFriction, // static, dynamic
                             constant CollisionParams& P,
-                            device ManifoldOverflowRow* overflow, uint firstExtra) {
-    m.colliders = uint4(p.ia, p.ib, firstExtra, 0u);
+                            device ManifoldOverflowRow* overflow,
+                            uint firstExtra,
+                            uint portalSlot) {
+    m.colliders = uint4(p.ia, p.ib, firstExtra, portalSlot);
     if (found.count == 0) {
         m.header = uint4(p.ba, p.bb, 0u, 0u);
         return;
@@ -98,7 +100,6 @@ inline void npWriteManifold(device ContactManifold& m,
         }
     }
 }
-
 
 // The pair's colliders, owners, poses and velocities.
 inline NPPair npLoadPair(uint2 pair, uint stA, uint stB, device const float4* posLin, device const float4* posAng,
@@ -196,11 +197,20 @@ inline void npKeepWithinGaps(thread NPManifoldView& found, thread const NPPair& 
 
 // Only a pair with contacts takes a manifold from the pool. The pool's order is whichever thread
 // came first; the export walks the candidates in their own order.
-inline void npPublishManifold(thread const NPManifoldView& found, thread const NPPair& p, bool roundA, bool roundB,
-                              uint gid, bool overflowRows, device atomic_uint* counters,
-                              device ContactManifold* manifolds, device uint* manifoldOfPair, uint manifoldCapacity,
-                              device const float4* colliderFriction, constant CollisionParams& P,
-                              device ManifoldOverflowRow* overflow) {
+inline void npPublishManifold(thread const NPManifoldView& found,
+                              thread const NPPair& p,
+                              bool roundA,
+                              bool roundB,
+                              uint gid,
+                              bool overflowRows,
+                              device atomic_uint* counters,
+                              device ContactManifold* manifolds,
+                              device uint* manifoldOfPair,
+                              uint manifoldCapacity,
+                              device const float4* colliderFriction,
+                              constant CollisionParams& P,
+                              device ManifoldOverflowRow* overflow,
+                              uint portalSlot = 0) {
     if (found.count == 0) {
         manifoldOfPair[gid] = MANIFOLD_NONE;
         return;
@@ -220,5 +230,5 @@ inline void npPublishManifold(thread const NPManifoldView& found, thread const N
         }
     }
     manifoldOfPair[gid] = place;
-    npWriteManifold(manifolds[place], p, found, roundA, roundB, colliderFriction, P, overflow, firstExtra);
+    npWriteManifold(manifolds[place], p, found, roundA, roundB, colliderFriction, P, overflow, firstExtra, portalSlot);
 }
