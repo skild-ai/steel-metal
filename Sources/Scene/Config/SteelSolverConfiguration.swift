@@ -156,7 +156,6 @@ extension SteelModel {
         }
         if options.observables.contains(.bodyParentForce) {
             if !closureBodyA.isEmpty { return "body_parent_f does not account for loop-closure loads" }
-            if options.contactProbeKernels { return "body_parent_f is unavailable with contact probe kernels" }
         }
         return nil
     }

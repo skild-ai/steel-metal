@@ -647,8 +647,6 @@ public enum SteelImpactModel: String, Sendable, Codable, CaseIterable, Hashable 
 /// friction patches (`friction_anchor_beta=0.2`) and `contact_warmstart=False` (see
 /// Documentation/Modes.md and Documentation/Friction.md).
 public struct SteelOptions: Sendable, Codable {
-    /// Compile the support-perturbation kernels for a dedicated serial contact probe batch.
-    public var contactProbeKernels = false
     public var constraintFamilies: SteelConstraintFamilyLimits?
     /// Reuse the response of limited motor rows for the end-of-iteration speed clamp.
     public var fuseJointVelocityLimits = true

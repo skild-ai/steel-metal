@@ -319,7 +319,7 @@ class Sim:
                  body_pair_reduction: Optional[bool] = None, body_pair_cell_size: Optional[float] = None,
                  update_mass_matrix_interval: Optional[int] = None,
                  mass_matrix_relative_load: Optional[float] = None,
-                 contact_regularization: Optional[float] = None, observables=(), contact_probe_kernels: bool = False):
+                 contact_regularization: Optional[float] = None, observables=()):
         if preset == "newton":
             raise InvalidArgumentError('preset="newton" was removed: the default preset is now Newton SolverSteel\'s '
                                        'defaults, so drop the argument or pass preset="default"')
@@ -438,10 +438,7 @@ class Sim:
         model_handle = model._build()
         try:
             handle = ctypes.c_void_p()
-            if contact_probe_kernels and not hasattr(native.lib, "steel_fd_sim_create"):
-                raise UnsupportedModelError("contact probes require an updated serial SteelC library")
-            create = native.lib.steel_fd_sim_create if contact_probe_kernels else native.lib.steel_sim_create
-            native.check(create(model_handle, ctypes.byref(desc), ctypes.byref(handle)))
+            native.check(native.lib.steel_sim_create(model_handle, ctypes.byref(desc), ctypes.byref(handle)))
         finally:
             model._release(model_handle)
         self._handle = handle
@@ -870,47 +867,14 @@ class Sim:
             self._pending.extend(keep)
         del keep
 
-    def backward_batch(self):
-        """Group contact solves across controls. Pass this context to each tape's step_sequence."""
-        from .backward_tape import BackwardBatch
-        self._check_open()
-        if not hasattr(native.lib, "steel_backward_finish_batch"):
-            raise UnsupportedModelError("batched backward recording requires an updated SteelC library")
-        return BackwardBatch(self)
+    def backward_tape(self, *, implicit_regularization=0.0):
+        """Create a serial implicit endpoint tape using the simulation's contact geometry.
 
-    def backward_tape(
-        self,
-        probes=(),
-        *,
-        plane_height=0.0,
-        box=None,
-        band=0.04,
-        friction=0.8,
-        contact_barrier_energy=None,
-        finite_difference=False,
-        implicit_regularization=0.0,
-    ):
-        """Record the serial articulated and coupled Coulomb contact pullback.
-
-        Scene geometry supplies the contact witnesses. Optional (link, point,
-        radius) probes expose impulse losses and the two-support finite-difference
-        correction. Witness storage is allocated on demand.
-        contact_barrier_energy is the positive energy in joules per shape pair (default 10 µJ).
-        finite_difference=True prepares the columns used by ContactProbeBatch.
+        Optional nonnegative regularization affects only the backward contact solve.
         """
         from .backward_tape import BackwardTape
 
-        return BackwardTape(
-            self,
-            probes,
-            plane_height,
-            box,
-            band,
-            friction,
-            contact_barrier_energy=contact_barrier_energy,
-            finite_difference=finite_difference,
-            implicit_regularization=implicit_regularization,
-        )
+        return BackwardTape(self, implicit_regularization=implicit_regularization)
 
     @property
     def serial_gpu_seconds(self) -> float:

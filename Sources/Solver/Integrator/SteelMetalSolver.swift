@@ -93,7 +93,7 @@ public final class SteelMetalSolver {
     public let contactStorage: SteelContactStorage
     var hasJointPositionLimits: Bool
     let hasCompiledVelocityPrescale: Bool
-    let hasBodyDamping, hasCompiledPassiveMaterial, hasCompiledLimitedDrive: Bool
+    let hasCompiledPassiveMaterial, hasCompiledLimitedDrive: Bool
     var usesBodyCorrectionLimits: Bool
     var usesPassiveMaterial: Bool
     var prescalesJointVelocities: Bool
@@ -191,7 +191,6 @@ public final class SteelMetalSolver {
     }
     static let denseMassBatchLimit = 128
     let groupedMassFactor: MassFactorDispatch?
-    let probeDenseChainFactor: MTLComputePipelineState?
     var groupedMassFactorCount: Int { groupedMassFactor?.count ?? 0 }
     let assemblesMassInThreadgroup: Bool
     let dynamicsSingleThreadgroup: Bool
@@ -366,9 +365,6 @@ public final class SteelMetalSolver {
     }
 
     // Model buffers (immutable after init)
-    let contactProbeLibrary: Bool
-    var contactProbePipelines: [MTLComputePipelineState] = []
-    var contactProbeBatch: SteelContactProbeBatch?
     weak var recordingTape: SteelBackwardTape?
     var bModel: [String: MTLBuffer] = [:]
     // State + work buffers
@@ -486,7 +482,6 @@ public final class SteelMetalSolver {
         contactStorage: SteelContactStorage = .compatible,
         articulatedContactResponse: SteelArticulatedContactResponse = .immediate
     ) throws {
-        contactProbeLibrary = options.contactProbeKernels
         let capacity = capacity.constraintFamilies == nil && options.constraintFamilies != nil
             ? SteelCapacity(maxRowsPerWorld: capacity.maxRowsPerWorld, maxContactPairsPerWorld: capacity.maxContactPairsPerWorld,
                             constraintFamilies: options.constraintFamilies) : capacity
@@ -692,7 +687,6 @@ public final class SteelMetalSolver {
         let hasClosureRotors = model.closureArmature.contains { $0 > 0 } || model.closureDamping.contains { $0 > 0 }
         let dynamicsBlockDofs = rowBlockDofs
         let dynamicsWorldDofs = serialWorldDofs
-        hasBodyDamping = true  // Newton integration always applies body damping.
         usesBodyCorrectionLimits = model.bodyMotionParameters.contains { $0.z > 0 }
         let hasJointFrictionLoad = model.jointFrictionLoadCoefficient.contains { $0 > 0 }
         // Eligible 24-64 DOF articulations with a homogeneous tree topology use a
@@ -733,9 +727,6 @@ public final class SteelMetalSolver {
                 if (depth.max() ?? 0) > 64 { groupedArticulations.append(UInt32(a)) }
             }
         }
-        // A large FD scratch batch can represent a small nominal batch of chains.
-        // In that case the nominal worlds use the same dense factor as the ordinary step.
-        let needsProbeDenseFactor = contactProbeLibrary && denseMatrixFits && sparseMassPlan?.isDenseChain == true
         assemblesMassInThreadgroup = (sparseMassPlan != nil || smallTrees) && !groupedArticulations.isEmpty
         dynamicsSingleThreadgroup = assemblesMassInThreadgroup && model.articulationCount <= Self.denseMassBatchLimit
         let hasGeneralJoints = model.jointType.contains(SteelJointType.d6.rawValue)
@@ -759,7 +750,7 @@ public final class SteelMetalSolver {
             device: dev, maxRows: capacity.maxRowsPerWorld,
             blockDofs: dynamicsBlockDofs, serialWorldDofs: dynamicsWorldDofs,
             dynamicsDofs: dynamicsDofs, dynamicsJoints: dynamicsJoints,
-            smallGroupMass: (assemblesMassInThreadgroup && sparseMassPlan == nil) || needsProbeDenseFactor,
+            smallGroupMass: assemblesMassInThreadgroup && sparseMassPlan == nil,
             sparseGroupMass: sparseMassPlan,
             hasGeneralJoints: hasGeneralJoints, hasJointFrictionLoad: hasJointFrictionLoad,
             hasKinematicBodies: supportsPrescription, constraintFamilies: capacity.constraintFamilies,
@@ -767,7 +758,7 @@ public final class SteelMetalSolver {
             hasScaledGravity: model.bodyGravityScale.contains { $0 != 1 },
             hasClosureRotors: hasClosureRotors, hasMimics: !model.mimicConstraints.isEmpty,
             hasNesterov: options.nesterovMomentum, lateFriction: options.contactFrictionPositionIterations >= 0,
-            hasKinematicRotation: !model.kinematicRotations.isEmpty || contactProbeLibrary, contactProbeLibrary: contactProbeLibrary,
+            hasKinematicRotation: !model.kinematicRotations.isEmpty,
             hasContactTree: useContactTrees,
             hasPassiveMaterial: hasCompiledPassiveMaterial,
             hasPropagation: articulatedContactResponse == .propagation, hasAdhesion: adhesive, hasArticulatedTorsion: torsion,
@@ -781,9 +772,6 @@ public final class SteelMetalSolver {
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try dev.makeLabeledPipeline(library.makeFunction(name: name)!)
         }
-        if contactProbeLibrary {
-            contactProbePipelines = try ["steel_fd_broadcast", "steel_fd_publish"].map(pipeline)
-        }
         contactTrees = useContactTrees ? try pipeline("steel_contact_trees") : nil
         deviceContactParams = try pipeline("steel_device_contact_params")
         publishMotion = try pipeline("steel_publish_motion")
@@ -794,7 +782,6 @@ public final class SteelMetalSolver {
         groupedMassFactor = groupedArticulations.isEmpty ? nil : try MassFactorDispatch(
             pipeline: pipeline(sparseMassPlan == nil ? "steel_group_mass_factor" : "steel_sparse_mass_factor"),
             count: groupedArticulations.count, sparseWarps: sparseMassPlan?.warpsPerGroup ?? 0)
-        probeDenseChainFactor = needsProbeDenseFactor ? try pipeline("steel_group_mass_factor") : nil
         contacts = try pipeline("steel_contacts")
         contactsCaptureLocal = try pipeline("steel_contacts_capture_local")
         contactsRefresh = try pipeline("steel_contacts_refresh")
@@ -1323,9 +1310,9 @@ public final class SteelMetalSolver {
         bRowCount = makeZeros(count: model.worldCount * 4, stride: 4)
         bStaged = makeZeros(
             count: pairWorkCapacity,
-            stride: 64 * Self.slotsPerPair + (model.kinematicRotations.isEmpty && !contactProbeLibrary ? 0 : 64)
+            stride: 64 * Self.slotsPerPair + (model.kinematicRotations.isEmpty ? 0 : 64)
                 + (shapeAngular ? 16 : 0) + (compounds ? 304 : 0))
-        if !model.kinematicRotations.isEmpty || contactProbeLibrary {
+        if !model.kinematicRotations.isEmpty {
             let motion = model.contactBodyOfShape.indices.map { model.surfaceRotation(shape: $0) }
             bKinematicShapeMotion = makeBuf(motion)
         }
@@ -1429,7 +1416,7 @@ public final class SteelMetalSolver {
         hasClosureRotors: Bool = false,
         hasMimics: Bool = false,
         hasNesterov: Bool = false, lateFriction: Bool = false,
-        hasKinematicRotation: Bool = false, contactProbeLibrary: Bool = false,
+        hasKinematicRotation: Bool = false,
         hasContactTree: Bool = false,
         hasPassiveMaterial: Bool = false,
         hasPropagation: Bool = false,
@@ -1480,7 +1467,6 @@ public final class SteelMetalSolver {
             + (hasBreakableClosures ? "1\n" : "0\n")
             + "#define STEEL_HAS_SCALED_GRAVITY "
             + (hasScaledGravity ? "1\n" : "0\n")
-            + "#define STEEL_CONTACT_FD " + (contactProbeLibrary ? "1\n" : "0\n")
             + "#define STEEL_HAS_KINEMATIC_ROTATION "
             + (hasKinematicRotation ? "1\n" : "0\n")
             + "#define STEEL_HAS_CLOSURE_ROTORS "
@@ -2867,7 +2853,7 @@ public final class SteelMetalSolver {
         var pVel = params(
             dt: dt, velocityPass: true,
             pairCount: activePairCount)
-        let massFactor = contactProbeBatch?.nominalMassFactor ?? groupedMassFactor
+        let massFactor = groupedMassFactor
         let partialRefresh = !refreshMass && !pendingMassWorlds.isEmpty
         let runGroupFactor = (refreshMass || partialRefresh) && (massFactor?.count ?? 0) > 0
         p.refreshMass = runGroupFactor ? 2 : (refreshMass || partialRefresh ? 1 : 0)
@@ -2975,7 +2961,7 @@ public final class SteelMetalSolver {
         enc.setBuffer(M("bodyRadius"), offset: 0, index: 21)
         enc.setBuffer(bBodySpeed, offset: 0, index: 22)
         enc.setBuffer(bClosureMotion, offset: 0, index: 20)
-        var order = contactProbeBatch?.articulationOrder ?? M("articulationOrder")
+        var order = M("articulationOrder")
         if let bObservationTime {
             enc.setBuffer(bObservationTime, offset: 0, index: 25)
         }
@@ -2983,7 +2969,7 @@ public final class SteelMetalSolver {
         enc.setBuffer(M("worldGravity"), offset: 0, index: 27)
         if let scratch = bModel["largeDynamicsScratch"] { enc.setBuffer(scratch, offset: 0, index: 28) }
         if let bParentWrenchBodies { enc.setBuffer(bParentWrenchBodies, offset: 0, index: 29) }
-        let dynamicsCount = contactProbeBatch?.nominalArticulations ?? model.articulationCount
+        let dynamicsCount = model.articulationCount
         var reused = 0
         var groupedOrder = runGroupFactor ? bModel["groupedMassFactorArticulations"] : nil
         var groupedCount = massFactor?.count ?? 0
@@ -3026,8 +3012,7 @@ public final class SteelMetalSolver {
                     threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
             }
         }
-        contactProbeBatch?.shareDynamics(self, enc)
-        try recordingTape?.capture(enc, dt: dt)
+        try recordingTape?.capture(dt: dt)
         try splitStage("Steel contacts")
 
         bindPositionParameters()
@@ -3684,7 +3669,6 @@ public final class SteelMetalSolver {
             if let constraintSolutionTape, constraintSolutionTape.recordsEndpoint {
                 try constraintSolutionTape.captureIntegration(self, encoder: enc, velocity: bVSnap)
             }
-            try recordingTape?.finishConstraintCapture(enc)
             try splitStage("Steel integration")
             encodeFrictionPatchFinish()
 
@@ -3696,7 +3680,6 @@ public final class SteelMetalSolver {
             if let constraintSolutionTape, constraintSolutionTape.recordsEndpoint {
                 try constraintSolutionTape.captureIntegration(self, encoder: enc, velocity: bVOut)
             }
-            try recordingTape?.finishConstraintCapture(enc)
             try splitStage("Steel integration")
             encodeFrictionPatchFinish()
             encodeIntegrate(
@@ -3719,7 +3702,7 @@ public final class SteelMetalSolver {
             for (index, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 1) }
             dispatch(enc, parentWrenches, threads: model.articulationCount)
         }
-        recordingTape?.collectLoad(enc, positionVelocity: needsVelocitySolve ? bVSnap : bVOut)
+        recordingTape?.finishStep(enc)
         if debugGroups { enc.popDebugGroup() }
         return enc
     }

@@ -10,75 +10,32 @@ import Solver
 private final class BackwardTapeHandle {
     let sim: SteelSimulation
     let tape: SteelBackwardTape
-    let band: Float
     func prepare(step: UInt64) {
-        tape.prepareEndpoint(history: sim.backwardAnchors, step: step)
+        tape.prepareEndpoint(history: sim.endpointHistory, step: step)
     }
-    let queue: MTLCommandQueue
-    let seeds, impulseSeeds, result: MTLBuffer
+    let seeds, result: MTLBuffer
 
-    init(
-        sim: SteelSimulation, probes: [SteelFootProbe], terrain: SteelProbeTerrain,
-        band: Float, friction: Float, barrierEnergy: Float, finiteDifference: Bool
-    ) throws {
+    init(sim: SteelSimulation) throws {
         self.sim = sim
-        self.band = band
-        tape = try SteelBackwardTape(
-            resident: sim.resident, probes: probes, terrain: terrain, band: band, friction: friction,
-            barrierEnergy: barrierEnergy, finiteDifference: finiteDifference)
-        guard let q = sim.device.makeCommandQueue(),
-            let s = sim.device.makeBuffer(length: tape.dofCount * 8, options: .storageModeShared),
-            let p = sim.device.makeBuffer(length: max(4, tape.siteCount * 4), options: .storageModeShared),
+        tape = try SteelBackwardTape(resident: sim.resident)
+        guard let s = sim.device.makeBuffer(length: tape.dofCount * 8, options: .storageModeShared),
             let r = sim.device.makeBuffer(length: tape.dofCount * 20, options: .storageModeShared)
         else {
             throw SteelMetalRunError.commandBufferUnavailable
         }
-        queue = q
         seeds = s
-        impulseSeeds = p
         result = r
     }
 }
 
-@_cdecl("steel_backward_create_scene")
+@_cdecl("steel_backward_create")
 public func steelBackwardCreate(
-    _ sim: OpaquePointer?, _ links: UnsafePointer<Int32>?, _ points: UnsafePointer<Float>?,
-    _ count: UInt32, _ box: Int32, _ terrain: UnsafePointer<Float>?, _ band: Float, _ friction: Float,
-    _ finiteDifference: Int32, _ out: UnsafeMutablePointer<OpaquePointer?>?
-) -> steel_status {
-    steelBackwardCreateWithBarrier(sim, links, points, count, box, terrain, band, friction, 0.00001, finiteDifference, out)
-}
-
-@_cdecl("steel_backward_create_scene_with_barrier")
-public func steelBackwardCreateWithBarrier(
-    _ sim: OpaquePointer?, _ links: UnsafePointer<Int32>?, _ points: UnsafePointer<Float>?,
-    _ count: UInt32, _ box: Int32, _ terrain: UnsafePointer<Float>?, _ band: Float, _ friction: Float,
-    _ barrierEnergy: Float, _ finiteDifference: Int32, _ out: UnsafeMutablePointer<OpaquePointer?>?
+    _ sim: OpaquePointer?, _ out: UnsafeMutablePointer<OpaquePointer?>?
 ) -> steel_status {
     steelCall {
-        guard let out, let terrain, box == 0 || box == 1 else { throw SteelCError.invalid("invalid tape descriptor") }
+        guard let out else { throw SteelCError.invalid("missing tape output") }
         out.pointee = nil
-        let simulation = try unbox(sim, SteelSimulation.self)
-        var sites: [SteelFootProbe] = []
-        if count > 0 {
-            guard let links, let points else { throw SteelCError.invalid("missing probe data") }
-            for i in 0..<Int(count) {
-                let p = points + 4 * i
-                let link = Int(links[i])
-                let principal = try simulation.linkPrincipalRotation(link)
-                sites.append(
-                    SteelFootProbe(link: link, point: principal.inverse.act(SIMD3(p[0], p[1], p[2])), radius: p[3]))
-            }
-        }
-        let geometry: SteelProbeTerrain =
-            box == 0
-            ? .plane(height: terrain[2])
-            : .box(
-                center: SIMD3(terrain[0], terrain[1], terrain[2]),
-                halfExtents: SIMD3(terrain[3], terrain[4], terrain[5]))
-        let tape = try BackwardTapeHandle(
-            sim: simulation, probes: sites, terrain: geometry, band: band, friction: friction,
-            barrierEnergy: barrierEnergy, finiteDifference: finiteDifference != 0)
+        let tape = try BackwardTapeHandle(sim: unbox(sim, SteelSimulation.self))
         out.pointee = OpaquePointer(Unmanaged.passRetained(tape).toOpaque())
     }
 }
@@ -107,8 +64,7 @@ public func steelBackwardStepSequence(
 ) -> steel_status {
     steelCall {
         let heldInterval = Int32(STEEL_BACKWARD_HELD_INTERVAL)
-        let deferContactSolve = Int32(STEEL_BACKWARD_DEFER_CONTACT_SOLVE)
-        guard count > 0, let handles, flags & ~(heldInterval | deferContactSolve) == 0 else {
+        guard count > 0, let handles, flags & ~heldInterval == 0 else {
             throw SteelCError.invalid("invalid tape sequence")
         }
         let sequence = try (0..<Int(count)).map { try unbox(handles[$0], BackwardTapeHandle.self) }
@@ -134,7 +90,7 @@ public func steelBackwardStepSequence(
                 }
                 elapsed = first.tape.forwardGPUTime
             } catch {
-                if !tapes.isEmpty { first.sim.backwardAnchors.invalidate() }
+                if !tapes.isEmpty { first.sim.endpointHistory.invalidate() }
                 for tape in tapes { tape.discardRecording() }
                 throw error
             }
@@ -145,23 +101,6 @@ public func steelBackwardStepSequence(
             try record()
         }
         gpuSeconds?.pointee = elapsed
-    }
-}
-
-@_cdecl("steel_backward_finish_batch")
-public func steelBackwardFinishBatch(_ handles: UnsafePointer<OpaquePointer?>?, _ count: UInt32) -> steel_status {
-    steelCall {
-        guard let handles, count > 0 else { throw SteelCError.invalid("empty backward batch") }
-        _ = try (0..<Int(count)).map { try unbox(handles[$0], BackwardTapeHandle.self) }
-    }
-}
-
-@_cdecl("steel_backward_discard_batch")
-public func steelBackwardDiscardBatch(_ handles: UnsafePointer<OpaquePointer?>?, _ count: UInt32) -> steel_status {
-    steelCall {
-        guard let handles, count > 0 else { throw SteelCError.invalid("empty backward batch") }
-        let tapes = try (0..<Int(count)).map { try unbox(handles[$0], BackwardTapeHandle.self).tape }
-        for tape in tapes { tape.discardRecording() }
     }
 }
 
@@ -323,46 +262,6 @@ private func applyEndpointChunk(
     out.pointee = Unmanaged.passRetained(result as AnyObject).toOpaque()
 }
 
-@_cdecl("steel_backward_apply")
-public func steelBackwardApply(
-    _ handle: OpaquePointer?, _ seeds: UnsafePointer<Float>?, _ dofs: UInt64,
-    _ normal: UnsafePointer<Float>?, _ sites: UInt64, _ output: UnsafeMutablePointer<Float>?,
-    _ seconds: UnsafeMutablePointer<Double>?
-) -> steel_status {
-    steelCall {
-        let p = try unbox(handle, BackwardTapeHandle.self)
-        guard dofs == p.tape.dofCount, sites == p.tape.siteCount, let seeds, let output else {
-            throw SteelCError.invalid("incorrect tape seed or output shape")
-        }
-        memcpy(p.seeds.contents(), seeds, Int(dofs) * 8)
-        if let normal {
-            memcpy(p.impulseSeeds.contents(), normal, Int(sites) * 4)
-        } else {
-            memset(p.impulseSeeds.contents(), 0, p.impulseSeeds.length)
-        }
-        guard let cb = p.queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else {
-            throw SteelMetalRunError.commandEncoderUnavailable
-        }
-        do {
-            try p.tape.encodeBackward(
-                into: enc, stateSeeds: p.seeds, normalImpulseSeeds: p.impulseSeeds, gradients: p.result, command: cb)
-        } catch {
-            enc.endEncoding()
-            throw error
-        }
-        enc.endEncoding()
-        cb.commit()
-        cb.waitUntilCompleted()
-        guard cb.status == .completed else {
-            throw SteelMetalRunError.executionFailed(
-                status: Int(cb.status.rawValue), message: cb.error?.localizedDescription ?? "tape backward failed")
-        }
-        try p.tape.validateExecutedPullback()
-        memcpy(output, p.result.contents(), Int(dofs) * 20)
-        seconds?.pointee = cb.gpuEndTime - cb.gpuStartTime
-    }
-}
-
 @_cdecl("steel_backward_destroy")
 public func steelBackwardDestroy(_ handle: OpaquePointer?) {
     guard let handle else { return }
@@ -379,77 +278,6 @@ public func steelSimSerialGPUTime(_ sim: OpaquePointer?, _ seconds: UnsafeMutabl
     }
 }
 
-@_cdecl("steel_backward_get_normal_impulses")
-public func steelBackwardGetNormalImpulses(
-    _ handle: OpaquePointer?, _ output: UnsafeMutablePointer<Float>?, _ sites: UInt64
-) -> steel_status {
-    steelCall {
-        let p = try unbox(handle, BackwardTapeHandle.self)
-        guard sites == p.tape.siteCount, sites == 0 || output != nil else {
-            throw SteelCError.invalid("expected one impulse per world and probe")
-        }
-        try p.tape.copyNormalImpulses(to: UnsafeMutableBufferPointer(start: output, count: Int(sites)))
-    }
-}
-
-@_cdecl("steel_backward_get_contact_residuals")
-public func steelBackwardGetContactResiduals(
-    _ handle: OpaquePointer?, _ output: UnsafeMutablePointer<Float>?, _ worlds: UInt32
-) -> steel_status {
-    steelCall {
-        guard let output else { throw SteelCError.invalid("missing contact residual output") }
-        try unbox(handle, BackwardTapeHandle.self).tape.copyContactResiduals(
-            to: UnsafeMutableBufferPointer(start: output, count: Int(worlds)))
-    }
-}
-
-@_cdecl("steel_backward_get_contact_row_capacity")
-public func steelBackwardGetContactRowCapacity(_ handle: OpaquePointer?, _ out: UnsafeMutablePointer<UInt32>?) -> steel_status {
-    steelCall {
-        guard let out else { throw SteelCError.invalid("missing row capacity") }
-        out.pointee = try unbox(handle, BackwardTapeHandle.self).tape.contactRowCapacity
-    }
-}
-
-@_cdecl("steel_backward_impulse_history_slots")
-public func steelBackwardImpulseHistorySlots(
-    _ handle: OpaquePointer?, _ out: UnsafeMutablePointer<UInt32>?
-) -> steel_status {
-    steelCall {
-        guard let out else { throw SteelCError.invalid("missing persisted impulse slot count") }
-        out.pointee = try UInt32(unbox(handle, BackwardTapeHandle.self).tape.impulseHistorySlots)
-    }
-}
-
-@_cdecl("steel_backward_copy_impulse_history")
-public func steelBackwardCopyImpulseHistory(
-    _ handle: OpaquePointer?, _ index: UInt32, _ out: UnsafeMutablePointer<Float>?,
-    _ count: UInt64
-) -> steel_status {
-    steelCall {
-        guard let out, let kind = SteelBackwardBuffer(rawValue: index),
-            kind == .impulseHistoryTransport || kind == .impulseHistoryInputs
-        else {
-            throw SteelCError.invalid("invalid persisted impulse buffer")
-        }
-        let b = try unbox(handle, BackwardTapeHandle.self).tape.recordedBuffer(kind)
-        guard count == UInt64(b.length / 4) else {
-            throw SteelCError.invalid("incorrect persisted impulse buffer shape")
-        }
-        memcpy(out, b.contents(), b.length)
-    }
-}
-
-@_cdecl("steel_backward_has_executed_response")
-public func steelBackwardHasExecutedResponse(
-    _ handle: OpaquePointer?, _ out: UnsafeMutablePointer<UInt32>?
-) -> steel_status {
-    steelCall {
-        guard let out else { throw SteelCError.invalid("missing executed response flag") }
-        out.pointee = try unbox(handle, BackwardTapeHandle.self).tape.hasExecutedResponse ? 1 : 0
-    }
-}
-
 @_cdecl("steel_backward_set_implicit_regularization")
 public func steelBackwardSetImplicitRegularization(
     _ handle: OpaquePointer?, _ regularization: Float
@@ -459,22 +287,6 @@ public func steelBackwardSetImplicitRegularization(
             throw SteelCError.invalid("implicit regularization must be finite and nonnegative")
         }
         try unbox(handle, BackwardTapeHandle.self).tape.implicitRegularization = regularization
-    }
-}
-
-@_cdecl("steel_backward_has_constraint_response")
-public func steelBackwardHasConstraintResponse(_ handle: OpaquePointer?, _ out: UnsafeMutablePointer<UInt32>?) -> steel_status {
-    steelCall {
-        guard let out else { throw SteelCError.invalid("missing constraint response flag") }
-        out.pointee = try unbox(handle, BackwardTapeHandle.self).tape.hasConstraintResponse ? 1 : 0
-    }
-}
-
-@_cdecl("steel_backward_rigid_rotation_count")
-public func steelBackwardRigidRotationCount(_ handle: OpaquePointer?, _ out: UnsafeMutablePointer<UInt32>?) -> steel_status {
-    steelCall {
-        guard let out else { throw SteelCError.invalid("missing rotation count") }
-        out.pointee = try unbox(handle, BackwardTapeHandle.self).tape.rigidRotationCount
     }
 }
 
@@ -495,72 +307,4 @@ public func steelBackwardRecordedBuffer(
 public func steelBackwardReleaseBuffer(_ buffer: UnsafeMutableRawPointer?) {
     guard let buffer else { return }
     autoreleasepool { Unmanaged<AnyObject>.fromOpaque(buffer).release() }
-}
-
-@_cdecl("steel_fd_configure")
-public func steelFDConfigure(_ sim: OpaquePointer?, _ base: UInt32, _ left: Int32, _ right: Int32,
-                             _ gap: Float, _ speed: Float) -> steel_status {
-    steelFDConfigureDirections(sim, base, left, right, gap, speed, nil)
-}
-
-@_cdecl("steel_fd_configure_directions")
-public func steelFDConfigureDirections(
-    _ sim: OpaquePointer?, _ base: UInt32, _ left: Int32, _ right: Int32,
-    _ gap: Float, _ speed: Float, _ directions: UnsafePointer<Float>?
-) -> steel_status {
-    steelCall {
-        let machine = try unbox(sim, SteelSimulation.self)
-        guard left >= 0, right >= -1 else { throw SteelCError.invalid("invalid support link") }
-        let feet = right == -1 ? [Int(left)] : [Int(left), Int(right)]
-        let axes = directions.map { values in
-            feet.indices.map { i in SIMD3(values[3 * i], values[3 * i + 1], values[3 * i + 2]) }
-        }
-        try machine.resident.enableContactProbeBatch(
-            base: Int(base), feet: feet, gap: gap, speed: speed, directions: axes)
-    }
-}
-
-@_cdecl("steel_fd_velocity")
-public func steelFDVelocity(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<UnsafeMutableRawPointer?>?) -> steel_status {
-    steelCall {
-        guard let out else { throw SteelCError.invalid("missing contact probe buffer output") }
-        let machine = try unbox(sim, SteelSimulation.self)
-        out.pointee = Unmanaged.passRetained(try machine.resident.contactProbeVelocityBuffer() as AnyObject).toOpaque()
-    }
-}
-
-@_cdecl("steel_backward_anchor_lineage")
-public func steelBackwardAnchorLineage(
-    _ handle: OpaquePointer?, _ count: UInt32, _ generation: UnsafeMutablePointer<UInt64>?,
-    _ origins: UnsafeMutablePointer<UInt64>?, _ indices: UnsafeMutablePointer<Int32>?
-) -> steel_status {
-    steelCall {
-        guard let generation, let origins, let indices else { throw SteelCError.invalid("missing anchor outputs") }
-        try unbox(handle, BackwardTapeHandle.self).tape.copyAnchorLineage(
-            generation: &generation.pointee,
-            origins: UnsafeMutableBufferPointer(start: origins, count: Int(count)),
-            indices: UnsafeMutableBufferPointer(start: indices, count: Int(count)))
-    }
-}
-
-@_cdecl("steel_backward_copy_anchor_derivatives")
-public func steelBackwardCopyAnchorDerivatives(
-    _ handle: OpaquePointer?, _ index: UInt32, _ out: UnsafeMutablePointer<Float>?, _ count: UInt64
-) -> steel_status {
-    steelCall {
-        guard let out, let kind = SteelBackwardBuffer(rawValue: index), kind == .anchorBirth || kind == .anchorResponse else {
-            throw SteelCError.invalid("invalid anchor buffer")
-        }
-        let b = try unbox(handle, BackwardTapeHandle.self).tape.recordedBuffer(kind)
-        guard count == b.length / 4 else { throw SteelCError.invalid("invalid anchor derivative shape") }
-        memcpy(out, b.contents(), b.length)
-    }
-}
-
-@_cdecl("steel_backward_anchor_points")
-public func steelBackwardAnchorPoints(_ handle: OpaquePointer?, _ out: UnsafeMutablePointer<UInt32>?) -> steel_status {
-    steelCall {
-        guard let out else { throw SteelCError.invalid("missing point count") }
-        out.pointee = try unbox(handle, BackwardTapeHandle.self).tape.anchorPointCount
-    }
 }

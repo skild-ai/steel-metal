@@ -47,7 +47,7 @@ with sm.Sim(sm.free_box(), worlds=1, contacts="pipeline") as sim:
     gradients = tape.backward(np.zeros_like(seed), seed)
 ```
 
-Contact gradients follow the recorded active contact configuration. With MLX endpoint seeds, `MLXRecording(tape).apply(pose_seed, velocity_seed)` runs one GPU adjoint immediately. Endpoint tapes expose the endpoint response and omit buffers used by the probe and regularized-contact tape. [Tape API](../python/steel_metal/backward_tape.py) · [MLX pullback](../python/steel_metal/backward_mlx.py)
+Contact gradients follow the recorded active contact configuration. With MLX endpoint seeds, `MLXRecording(tape).apply(pose_seed, velocity_seed)` runs one GPU adjoint immediately. Use `MLXRecording(tape).backward(pose_seed, velocity_seed)` for a differentiable MLX graph. This materializes the response columns. Changing `tape.implicit_regularization` invalidates those columns for subsequent calls. Rebuild compiled MLX graphs after changing the tape or regularization. [Tape API](../python/steel_metal/backward_tape.py) · [MLX pullback](../python/steel_metal/backward_mlx.py)
 
 For a closed-loop rollout, create one `steel_metal.backward_mlx.EndpointReverseCursor(tapes)` after recording the forward states. Call `cursor.apply(start, count, pose_seed, velocity_seed)` on consecutive intervals from last to first. Add the local loss and policy feedback to the incoming state gradient at each control boundary. The cursor carries warm-impulse and friction-anchor gradients between calls. The result has shape `(count, 5, worlds, dofs)` in chronological order. Close the cursor after the traversal.
 
@@ -59,4 +59,4 @@ For a hard endpoint tape, request residuals with `gradients, residuals = tape.ba
 
 Requesting the report selects a diagnostic Metal specialization for that backward call. Both forward stepping and ordinary GPU pullbacks omit the residual reductions and report buffer.
 
-The serial tape reports `implicit_endpoint` through `tape.method`. It requires immediate contact response with sleep disabled. Legacy support probes and finite-difference support corrections are unsupported.
+The serial tape reports `implicit_endpoint` through `tape.method`. It requires immediate contact response with sleep disabled. The Python package and native library must both use C ABI 8. Rebuild the library when upgrading. Create the tape with `sim.backward_tape()` or set `implicit_regularization` by keyword. The two inputs to the pullback are the pose tangent and velocity seeds. The C entry point is `steel_backward_create` and a single step uses the same endpoint sequence pullback with count 1.

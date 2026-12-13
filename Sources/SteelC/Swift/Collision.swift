@@ -51,7 +51,7 @@ struct SteelCollisionPipeline {
     /// colliding with its parent; the ground is shared by all worlds.
     init(
         builder: SteelCollisionGeometry, worlds: Int, dt: Float, margin: Float, linkFriction: [Float]?,
-        device: MTLDevice, minimumGap: Float = 0, contactPairBudget: Int? = nil
+        device: MTLDevice, contactPairBudget: Int? = nil
     ) throws {
         origins = Array(repeating: .zero, count: worlds); sources = []
         let links = builder.links, shapes = builder.shapes
@@ -130,7 +130,6 @@ struct SteelCollisionPipeline {
                 excludedShapePairs.append(SIMD2(Int32(base + pair.0), Int32(base + pair.1)))
             }
         }
-        if minimumGap > 0 { scene.expandContactQuery(to: minimumGap) }
         let filter = RigidCollisionFilter(excludedShapePairs: excludedShapePairs)
         do {
             producer = try RigidContactGPUProducer(scene: scene, device: device, maxPairsPerBody: 32, contactPairBudget: contactPairBudget, filter: filter)
@@ -148,17 +147,5 @@ struct SteelCollisionPipeline {
             guard identity.world <= 0 else { return nil }
             return SteelContactPatchLeaf(scene.colliders[i], in: scene, owner: contactBodies[Int(identity.shape)])
         }
-    }
-}
-
-extension PhysicsScene {
-    /// Enlarge only candidate generation. Thickness and physical witness surfaces
-    /// stay identical to those in the hard solver.
-    mutating func expandContactQuery(to distance: Float) {
-        for i in colliders.indices {
-            let authored = colliders[i].contactGap ?? settings.collisionMargin / 2
-            colliders[i].contactGap = max(authored, distance / 2)
-        }
-        settings.collisionMargin = max(settings.collisionMargin, distance)
     }
 }

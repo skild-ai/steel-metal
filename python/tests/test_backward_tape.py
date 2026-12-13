@@ -10,6 +10,35 @@ import steel_metal as sm
 from backward_fixtures import DT, assert_state, basis, mlx_vjp, record, scene, serial, signed, state
 
 
+def test_only_endpoint_api_is_exposed():
+    from steel_metal import _native
+
+    assert {kind.name for kind in _native.BackwardBuffer} == {"ROOT_QUATERNIONS", "EXECUTED_RESPONSE"}
+    for name in ("steel_backward_create_scene", "steel_fd_sim_create", "steel_backward_get_normal_impulses",
+                 "steel_backward_get_contact_residuals", "steel_backward_apply", "steel_backward_finish_batch"):
+        assert not hasattr(_native.lib, name)
+    with serial(sm.pendulum_chain(2), 1, dt=.002) as sim:
+        assert not hasattr(sim, "backward_batch")
+        for keyword in ("probes", "band", "friction", "plane_height", "box", "contact_barrier_energy", "finite_difference"):
+            with pytest.raises(TypeError, match=keyword):
+                sim.backward_tape(**{keyword: None})
+        tape = sim.backward_tape()
+        assert not hasattr(tape, "contact_solve_diagnostics")
+        assert not hasattr(tape, "normal_impulses")
+        seed = np.ones((1, 2), dtype="f")
+        with pytest.raises(TypeError, match="grad_normal_impulse"):
+            tape.backward(seed, seed, grad_normal_impulse=None)
+        with pytest.raises(sm.InvalidArgumentError, match="completed"):
+            tape.backward(seed, seed)
+        tape.step(1)
+        gradients, residuals = tape.backward(seed, seed, return_solver_residuals=True)
+        assert gradients["joint_torque"].shape == (1, 2)
+        assert residuals["adjoint_relative"].shape == (1, 1)
+        tape.close()
+        with pytest.raises(sm.InvalidArgumentError, match="completed"):
+            tape.backward(seed, seed)
+
+
 @pytest.mark.parametrize("links", [9, 35])
 def test_grouped_effective_mass_pullback(links):
     # Both sides of a 32-lane group, with off-diagonal articulated coupling.
@@ -180,7 +209,7 @@ def test_grouped_two_root_snapshots_and_damped_integration():
             sim.step(1)
             hard.append(state(sim))
         sim.restore(start)
-        tapes = [sim.backward_tape(band=band) for band in (.015, .025)]
+        tapes = [sim.backward_tape() for _ in range(2)]
         tapes[0].step_sequence(tapes)
         assert_state(sim, hard[-1])
         for tape, (pose, _) in zip(tapes, hard, strict=True):
@@ -579,6 +608,30 @@ def rolling_foot_state(sim, copies=1):
     coords[:, :, 0] = np.arange(copies)
     speeds[:] = [.41368318, -.15155131, -.54979432, .06715582, .12178233, -.10709897, .20856442]
     return q, v
+
+
+@pytest.mark.parametrize("steps", [1, 2])
+def test_cached_mlx_columns_follow_regularization(steps):
+    mx = pytest.importorskip("mlx.core")
+    from steel_metal.backward_mlx import MLXRecording
+
+    with serial(foot_with_pads((.09, .105)), 1, dt=.01, iterations=4, nesterov=True,
+                max_rows_per_world=96, max_contact_pairs_per_world=4) as sim:
+        q, v = rolling_foot_state(sim)
+        sim.set_state(q, v)
+        tape = sim.backward_tape()
+        tape.step(steps)
+        recording = MLXRecording(tape)
+        seed = np.ones_like(v)
+        previous = None
+        for value in (0, .03, 0):
+            tape.implicit_regularization = value
+            reference = tape.backward(0 * v, seed)["qd"]
+            actual = np.asarray(recording.backward(mx.array(0 * v), mx.array(seed)))[1]
+            np.testing.assert_allclose(actual, reference, atol=3e-5, rtol=2e-4)
+            if previous is not None:
+                assert not np.allclose(reference, previous)
+            previous = reference
 
 
 def test_interval_inherits_implicit_regularization_on_allocation_and_growth():
@@ -998,18 +1051,11 @@ def test_warm_contact_sequence_transfers_load_to_an_articulated_joint(
         np.testing.assert_allclose(mlx_vjp(tape, 0*seed, seed), expected,
                                    atol=2e-5, rtol=1e-4)
 
-        import ctypes
         import mlx.core as mx
         from steel_metal import _native
         from steel_metal.backward_mlx import EndpointReverseCursor, MLXRecording
 
-        buffer = ctypes.c_void_p()
-        with pytest.raises(sm.UnsupportedModelError, match="freeColumns"):
-            _native.check(_native.lib.steel_backward_recorded_buffer(
-                tape._handle, _native.BackwardBuffer.FREE_COLUMNS, ctypes.byref(buffer)))
         recording = MLXRecording(tape)
-        assert recording.buffers == []
-        assert [x.shape for x in recording.contact] == [(5, 0), (5, 0, 3), (5, 0)]
         vseed = mx.array(seed)
         with monkeypatch.context() as patch:
             def dense_columns(_):
@@ -1020,7 +1066,7 @@ def test_warm_contact_sequence_transfers_load_to_an_articulated_joint(
                                        atol=2e-5, rtol=1e-4)
 
         def pull(vseed):
-            return recording.backward(mx.zeros_like(vseed), vseed, mx.zeros((5, 0)), mx.zeros((5, 0, 3)))
+            return recording.backward(mx.zeros_like(vseed), vseed)
         np.testing.assert_allclose(mx.compile(pull)(mx.array(seed)), expected, atol=2e-5, rtol=1e-4)
         # The recorded map is linear in its seed, also inside an MLX gradient graph.
         gradient = mx.grad(lambda v: mx.sum(pull(v)[4]))(mx.array(seed))

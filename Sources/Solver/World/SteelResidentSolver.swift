@@ -706,26 +706,6 @@ public final class SteelResidentSolver {
         ops.state + ops.carried
     }
 
-    /// Configure a scratch batch for signed support translations and incident velocities.
-    public func enableContactProbeBatch(
-        base: Int, feet: [Int], gap: Float, speed: Float, directions: [F3]? = nil
-    ) throws {
-        try checkUsable("contact probes")
-        guard producer != nil, contactCadence.interval(steps: 1) == 1 else {
-            throw SteelConfigurationError.unsupported("contact probes need resident external collision")
-        }
-        solver.contactProbeBatch = try SteelContactProbeBatch(solver: solver, ops: ops,
-            history: carriedSegments("contact probes"), base: base, feet: feet, gap: gap, speed: speed, directions: directions)
-        contactCadence = .everySubstep
-    }
-
-    public func contactProbeVelocityBuffer() throws -> MTLBuffer {
-        guard solver.contactProbeBatch != nil else {
-            throw SteelConfigurationError.unsupported("contact probe batch is disabled")
-        }
-        return solver.bVOut
-    }
-
     /// Copy the complete state of `source` (q, qd and all solver history) to
     /// every world in `targets` on the GPU: under the same controls, each
     /// target then steps bitwise as `source` does. A target equal to `source`
@@ -831,21 +811,6 @@ public final class SteelResidentSolver {
     }
 
     // MARK: - Runs
-
-    package func makeBackwardMotionPublisher(
-        target: RigidBodyMetalMotionTarget, bodyTargets: [Int], worldOrigins: [F3]
-    ) throws -> (MTLCommandBuffer) throws -> Void {
-        let publication = try SteelDeviceMotionPublication(
-            solver: solver, bodyTargets: bodyTargets, worldOrigins: worldOrigins,
-            positions: target.positions, rotations: target.rotations,
-            linear: target.linearVelocities, angular: target.angularVelocities,
-            prescribedMotion: model.kinematicRotations)
-        return { command in
-            let encoder = try self.computeEncoder(command)
-            publication.encode(into: encoder, time: self.solver.simulationTime)
-            encoder.endEncoding()
-        }
-    }
 
     /// Encode a GPU observation of the current state, with fresh body poses and
     /// no physics advance. The callback is read-only and must not retain the
@@ -989,9 +954,8 @@ public final class SteelResidentSolver {
             // can move a world inside the run, so it collides every substep.
             let canReuse = resetMask == nil && producer != nil && solver.model.kinematicRotations.isEmpty
                 && !options.sleepEnabled
-            // A signed gap perturbation can introduce a contact on any substep.
             let interval =
-                canReuse && solver.contactProbeBatch == nil
+                canReuse
                 ? contactCadence.interval(steps: recordedInterval?.length ?? steps) : 1
             if interval > 1 { try solver.prepareContactReuse() }
             producer?.setRigidContactTimeStep(dt * Float(interval))
@@ -1002,12 +966,6 @@ public final class SteelResidentSolver {
                     let resets = try computeEncoder(command)
                     encodeMaskReset(resetMask, into: resets)
                     resets.endEncoding()
-                }
-                if let probe = solver.contactProbeBatch {
-                    let copy = try computeEncoder(command)
-                    ops.encodeCopy(probe.historyTable, buffers: probe.historyBuffers, rows: model.worldCount - probe.base,
-                        sourceWorlds: probe.sources, targetWorlds: probe.targets, delta: 0, into: copy)
-                    copy.endEncoding()
                 }
                 try beforeStep?(command, state, step)
                 let collides = producer != nil && (step + (recordedInterval?.index ?? 0)) % interval == 0

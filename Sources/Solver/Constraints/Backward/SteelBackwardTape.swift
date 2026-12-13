@@ -5,107 +5,66 @@ import Metal
 import simd
 import Scene
 
-/// Legacy probe descriptor retained for ABI compatibility; the unified implicit endpoint tape does not use probes.
-public struct SteelFootProbe {
-    public let link: Int
-    public let point: SIMD3<Float>
-    public let radius: Float
-
-    public init(link: Int, point: SIMD3<Float>, radius: Float = 0) {
-        self.link = link
-        self.point = point
-        self.radius = radius
-    }
-}
-
-public enum SteelProbeTerrain {
-    case plane(height: Float)
-    case box(center: SIMD3<Float>, halfExtents: SIMD3<Float>)
-}
-
 /// Tracks contiguous recording generations across steps for reverse endpoint cursors.
-public final class SteelContactAnchorHistory {
-    public var generation: UInt64 = 0
-    var expectedStep: UInt64 = 0
+package final class SteelEndpointHistory {
+    private var generation: UInt64 = 0
+    private var expectedStep: UInt64 = 0
 
-    public init() {}
+    package init() {}
 
-    public func invalidate(_ mask: [Bool]? = nil) {
+    package func invalidate(_ mask: [Bool]? = nil) {
         if let mask, mask.allSatisfy({ !$0 }) { return }
         generation &+= 1
         expectedStep = UInt64.max
     }
 
-    func expectNext(_ step: UInt64) {
-        expectedStep = step
+    func record(step: UInt64) -> UInt64 {
+        // A skipped step must break contiguity for reverse cursors.
+        generation &+= expectedStep == step ? 1 : 2
+        expectedStep = step + 1
+        return generation
     }
 }
 
 package enum SteelBackwardBuffer: UInt32 {
-    case factors, probeJacobian, probeSamples, driveGains, freeColumns, effectiveMass, activeDrives
-    case rootQuaternions = 9
-    case supportModes, contactBasis, contactGeometry, anchorBirth, anchorResponse, rigidDrift, constraintResponse,
-        impulseHistoryTransport, impulseHistoryInputs, executedResponse
+    case rootQuaternions, executedResponse
 }
 
 /// Reusable tape for a single synchronous serial control interval using the
 /// unified implicit endpoint adjoint. Ordinary steps never write this tape.
 public final class SteelBackwardTape {
-    struct Config {
-        var worlds, bodies, probes, maxRows: UInt32
-        var duration, dt, band, friction: Float
-        var center, halfSize: SIMD4<Float>
-        var rigidRotations: UInt32 = 0
-        var hasBodyDamping: UInt32 = 0
-        var hasConstraintResponse: UInt32 = 0
-    }
-
     struct FreeParameters {
         var gravity: SIMD4<Float>
-        var counts: SIMD4<UInt32>
-        var stops: SIMD4<Float>
-        var rootAngularDamping: Float
-        var newtonIntegrator: UInt32
+        var totalDofs, wrenches: UInt32
         init(_ p: SteelMetalSolver.Params) {
             gravity = SIMD4(p.gravityX, p.gravityY, p.gravityZ, Float(p.hasWorldGravity))
-            counts = SIMD4(p.bodyCount, p.dofCount, p.hasBodyWrenches, p.iterations)
-            stops = SIMD4(p.beta, p.limitGap, p.limitSpeedScale, p.cfm)
-            rootAngularDamping = p.angularDamping
-            newtonIntegrator = 1
+            totalDofs = p.dofCount
+            wrenches = p.hasBodyWrenches
         }
     }
 
     private let resident: SteelResidentSolver
     private let solver: SteelMetalSolver
     private let executedResponse: SteelExecutedStepResponse
-    package var hasExecutedResponse: Bool { true }
-    package var requiresContactBlocks: Bool { false }
     private var endpointGeneration: UInt64 = 0
     private(set) var constraintSolution: SteelConstraintSolutionTape?
-    package var impulseHistorySlots: Int { 0 }
-    package var hasConstraintResponse: Bool { false }
-    package var rigidRotationCount: UInt32 { 0 }
-    package var anchorPointCount: UInt32 { 0 }
-    public var contactRowCapacity: UInt32 { 0 }
     private weak var following: SteelBackwardTape?
     private var groupedRoot: (
         pipeline: MTLComputePipelineState, pose: MTLBuffer, offsets: MTLBuffer, layout: SIMD2<UInt32>
     )?
-    private var config: Config
+    private var recordedDT: Float = 0
     private var recorded = false
     private var encoded = 0
     public let dofCount: Int
-    public let siteCount: Int = 0
     public var implicitRegularization: Float = 0 {
-        didSet { constraintSolution?.implicitRegularization = implicitRegularization }
+        didSet {
+            if oldValue != implicitRegularization { executedResponse.invalidateColumns() }
+            constraintSolution?.implicitRegularization = implicitRegularization
+        }
     }
     public var forwardGPUTime: Double { resident.lastGPUTime }
 
-    public init(
-        resident: SteelResidentSolver, probes: [SteelFootProbe] = [], terrain: SteelProbeTerrain = .plane(height: 0),
-        band: Float = 0.04, friction: Float = 0.8, barrierEnergy: Float = 0.00001,
-        finiteDifference: Bool = false
-    ) throws {
+    public init(resident: SteelResidentSolver) throws {
         let solver = resident.solver, m = solver.model, w = m.worldCount
         func fail(_ reason: String) -> SteelConfigurationError { .unsupported("serial backward tape: " + reason) }
         guard !solver.options.pinchBlocks else {
@@ -117,23 +76,14 @@ public final class SteelBackwardTape {
         guard solver.articulatedTorsionK == nil else {
             throw fail("articulated contact torsion is not supported")
         }
-        guard probes.isEmpty else {
-            throw fail("legacy foot probes are removed; use the implicit endpoint tape")
-        }
-        guard !finiteDifference else {
-            throw fail("legacy support-mode finite-difference probes are removed; use the implicit endpoint tape")
-        }
         guard solver.articulatedContactResponse == .immediate, !solver.options.sleepEnabled else {
             throw fail("implicit endpoint tape requires immediate articulated contact response and sleep disabled")
         }
         guard w > 0, Self.hasReplicatedTopology(m) else {
             throw fail("batch worlds must have matching body, joint, and DOF topology")
         }
-        let n = m.dofCount / w, b = m.bodyCount / w
-        guard n > 0, band.isFinite, band > 0, friction.isFinite, friction >= 0 else {
-            throw fail("positive DOF count and band and nonnegative friction required")
-        }
-        guard barrierEnergy.isFinite, barrierEnergy > 0 else { throw fail("positive contact barrier energy required") }
+        let n = m.dofCount / w
+        guard n > 0 else { throw fail("positive DOF count required") }
         let maxIndex = Int(UInt32.max)
         guard w <= maxIndex / n / n else {
             throw fail("tape exceeds the device indexing range")
@@ -154,10 +104,6 @@ public final class SteelBackwardTape {
         self.solver = solver
         self.resident = resident
         self.dofCount = m.dofCount
-        self.config = Config(
-            worlds: UInt32(w), bodies: UInt32(b), probes: 0, maxRows: UInt32(solver.maxRows),
-            duration: 0, dt: 0, band: band, friction: friction, center: .zero, halfSize: .zero,
-            hasBodyDamping: solver.hasBodyDamping ? 1 : 0)
         self.executedResponse = try SteelExecutedStepResponse(solver)
     }
 
@@ -210,12 +156,12 @@ public final class SteelBackwardTape {
 
     static func encodeInverseDynamics(
         _ solver: SteelMetalSolver, encoder enc: MTLComputeCommandEncoder,
-        config: inout Config, properties: inout FreeParameters, tree: MTLBuffer,
-        acceleration: MTLBuffer, columns: MTLBuffer, loads: MTLBuffer?,
+        config: inout SIMD2<UInt32>, properties: inout FreeParameters, tree: MTLBuffer,
+        acceleration: MTLBuffer, columns: MTLBuffer,
         pipeline: MTLComputePipelineState
     ) {
         let m = solver.bModel
-        enc.setBytes(&config, length: MemoryLayout<Config>.stride, index: 0)
+        enc.setBytes(&config, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 0)
         let inputs = [
             tree, solver.bBodyQ, solver.bBodyComWorld, m["jointXc"]!, m["bodyCom"]!,
             m["bodyMass"]!, m["bodyInertia"]!, solver.bJointS, solver.bQdWork, acceleration, solver.bControls,
@@ -225,9 +171,7 @@ public final class SteelBackwardTape {
         for (i, b) in [m["worldGravity"]!, m["jointArticulation"]!, columns].enumerated() {
             enc.setBuffer(b, offset: 0, index: 13 + i)
         }
-        if let loads { enc.setBuffer(loads, offset: 0, index: 16) }
-        enc.setBuffer(m["dofParams"]!, offset: 0, index: 17)
-        enc.setBuffer(m["jointXp"]!, offset: 0, index: 18)
+        enc.setBuffer(m["dofParams"]!, offset: 0, index: 16)
         solver.dispatch(enc, pipeline, threads: 2 * solver.model.dofCount, threadgroup: 32)
     }
 
@@ -239,13 +183,8 @@ public final class SteelBackwardTape {
         constraintSolution = next
     }
 
-    package func validateExecutedPullback() throws { try executedResponse.validate() }
-
-    package func prepareEndpoint(history: SteelContactAnchorHistory, step: UInt64) {
-        if history.expectedStep != step { history.invalidate() }
-        history.invalidate()
-        history.expectNext(step + 1)
-        endpointGeneration = history.generation
+    package func prepareEndpoint(history: SteelEndpointHistory, step: UInt64) {
+        endpointGeneration = history.record(step: step)
     }
 
     package func discardRecording() {
@@ -266,8 +205,7 @@ public final class SteelBackwardTape {
         }
         encoded = 0
         startConstraintRecording()
-        config.duration = dt
-        config.dt = dt
+        recordedDT = dt
         solver.recordingTape = self
         defer { solver.recordingTape = nil }
         try advance()
@@ -314,8 +252,7 @@ public final class SteelBackwardTape {
         for (i, tape) in tapes.enumerated() {
             tape.encoded = 0
             tape.startConstraintRecording()
-            tape.config.dt = dt
-            tape.config.duration = dt
+            tape.recordedDT = dt
             tape.following = i + 1 < tapes.count ? tapes[i + 1] : nil
         }
         let previousCadence = first.resident.contactCadence
@@ -337,47 +274,23 @@ public final class SteelBackwardTape {
         }
     }
 
-    func capture(_ enc: MTLComputeCommandEncoder, dt: Float) throws {
-        guard dt == config.dt else { throw SteelConfigurationError.unsupported("tape timestep mismatch") }
+    func capture(dt: Float) throws {
+        guard dt == recordedDT else { throw SteelConfigurationError.unsupported("tape timestep mismatch") }
         encoded += 1
     }
 
-    func finishConstraintCapture(_ enc: MTLComputeCommandEncoder) throws {}
-
-    func collectLoad(_ enc: MTLComputeCommandEncoder, positionVelocity: MTLBuffer) {
+    func finishStep(_ enc: MTLComputeCommandEncoder) {
         if let root = groupedRoot {
             var layout = root.layout
             enc.setBuffer(solver.bQ, offset: 0, index: 0)
             enc.setBuffer(root.pose, offset: 0, index: 1)
             enc.setBytes(&layout, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 2)
-            var worlds = config.worlds
+            var worlds = UInt32(solver.model.worldCount)
             enc.setBytes(&worlds, length: 4, index: 3)
             enc.setBuffer(root.offsets, offset: 0, index: 4)
             solver.dispatch(enc, root.pipeline, threads: Int(worlds) * Int(layout.y))
         }
         if let following { solver.recordingTape = following }
-    }
-
-    package func copyAnchorLineage(
-        generation: inout UInt64, origins: UnsafeMutableBufferPointer<UInt64>, indices: UnsafeMutableBufferPointer<Int32>
-    ) throws {
-        guard recorded, origins.isEmpty, indices.isEmpty else {
-            throw SteelConfigurationError.unsupported("incorrect anchor lineage shape or missing recording")
-        }
-        generation = endpointGeneration
-    }
-
-    public func copyNormalImpulses(to output: UnsafeMutableBufferPointer<Float>) throws {
-        guard recorded, output.isEmpty else {
-            throw SteelConfigurationError.unsupported("expected empty probe impulse readout for implicit endpoint tape")
-        }
-    }
-
-    package func copyContactResiduals(to output: UnsafeMutableBufferPointer<Float>) throws {
-        guard recorded, output.count == Int(config.worlds) else {
-            throw SteelConfigurationError.unsupported("expected one residual per world on a completed tape")
-        }
-        output.initialize(repeating: 0)
     }
 
     package func recordedBuffer(_ kind: SteelBackwardBuffer) throws -> MTLBuffer {
@@ -389,7 +302,6 @@ public final class SteelBackwardTape {
             } else {
                 nil
             }
-        default: nil
         }
         guard recorded, let buffer else {
             throw SteelConfigurationError.unsupported("expected a recorded tape buffer: \(kind)")
@@ -506,21 +418,11 @@ public final class SteelBackwardTape {
     }
 
     public func encodeBackward(
-        into enc: MTLComputeCommandEncoder, stateSeeds: MTLBuffer,
-        normalImpulseSeeds: MTLBuffer, gradients: MTLBuffer
-    ) throws {
-        try encodeBackward(
-            into: enc, stateSeeds: stateSeeds, normalImpulseSeeds: normalImpulseSeeds,
-            gradients: gradients, command: nil)
-    }
-
-    package func encodeBackward(
-        into enc: MTLComputeCommandEncoder, stateSeeds: MTLBuffer, normalImpulseSeeds: MTLBuffer,
-        gradients: MTLBuffer, command: MTLCommandBuffer?
+        into enc: MTLComputeCommandEncoder, stateSeeds: MTLBuffer, gradients: MTLBuffer
     ) throws {
         guard recorded, stateSeeds.length >= 8 * dofCount, gradients.length >= 20 * dofCount,
-            [stateSeeds, normalImpulseSeeds, gradients].allSatisfy({ $0.device.registryID == solver.device.registryID }),
-            stateSeeds !== gradients, normalImpulseSeeds !== gradients,
+            [stateSeeds, gradients].allSatisfy({ $0.device.registryID == solver.device.registryID }),
+            stateSeeds !== gradients,
             let constraintSolution
         else {
             throw SteelConfigurationError.unsupported(
@@ -528,6 +430,6 @@ public final class SteelBackwardTape {
         }
         constraintSolution.implicitRegularization = implicitRegularization
         try executedResponse.encode(
-            solver, constraintSolution, encoder: enc, inputs: stateSeeds, output: gradients, command: command)
+            solver, constraintSolution, encoder: enc, inputs: stateSeeds, output: gradients)
     }
 }

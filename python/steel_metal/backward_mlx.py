@@ -11,7 +11,6 @@ import numpy as np
 
 from . import _dlpack, _native
 from ._native import BackwardBuffer
-from .errors import UnsupportedModelError
 
 
 class _RecordedBuffer:
@@ -54,6 +53,7 @@ def _endpoint_seeds(worlds, dofs, pose_seed, velocity_seed):
         raise ValueError("expected float32 tangent seeds shaped (worlds, DOFs)")
     return seeds
 
+
 def _metal_endpoint_vjp(seeds, count, apply, *interval):
     _, worlds, dofs = seeds.shape
     seeds = mx.contiguous(seeds, stream=mx.gpu)
@@ -79,10 +79,6 @@ class EndpointReverseCursor:
         steps = [step for tape in tapes for step in tape.substeps]
         if not steps or any(t._sim is not steps[0]._sim or not t._interval or not t._handle for t in steps):
             raise ValueError("expected completed tapes from one simulator")
-        if not all(t._endpoint for t in steps):
-            raise UnsupportedModelError("expected serial endpoint recordings without probes")
-        if not hasattr(_native.lib, "steel_backward_cursor_create"):
-            raise UnsupportedModelError("endpoint cursors require an updated SteelC library")
         self._worlds, self._dofs = steps[0]._sim.worlds, steps[0]._sim.dofs_per_world
         self._count = len(steps)
         handles = (ctypes.c_void_p * len(steps))(*(t._handle for t in steps))
@@ -109,8 +105,6 @@ class EndpointReverseCursor:
         with self._lock:
             if not self._handle or start < 0 or count <= 0 or start + count > self._count:
                 raise ValueError("expected an open cursor and a nonempty interval within the recording")
-            if not hasattr(_native.lib, "steel_backward_cursor_apply_host"):
-                raise UnsupportedModelError("host endpoint cursors require an updated SteelC library")
             seeds = np.ascontiguousarray(seeds)
             out = np.empty((count, 5, self._worlds, self._dofs), dtype=np.float32)
             _native.check(_native.lib.steel_backward_cursor_apply_host(
@@ -131,100 +125,34 @@ class MLXRecording:
     """Views of one completed interval. Evaluate all dependent MLX work before recording over the tape."""
 
     def __init__(self, tape, *, _single=False):
-        if not hasattr(_native.lib, "steel_backward_recorded_buffer"):
-            raise UnsupportedModelError(
-                "MLX recordings require an updated serial SteelC library"
-            )
         if tape._interval <= 0:
             raise ValueError("expected a recorded interval")
         steps = tape.substeps
         tape = steps[0]
-        self.w, self.n, self.p = tape._sim.worlds, tape._sim.dofs_per_world, tape._count
-        w, n, p = self.w, self.n, self.p
-        executed = ctypes.c_uint32()
-        _native.check(_native.lib.steel_backward_has_executed_response(tape._handle, ctypes.byref(executed)))
-        if tape._endpoint:
-            self.buffers = []
-            by_kind = {}
-        else:
-            by_kind = self._contact_buffers(tape, bool(executed.value))
-            self.buffers = list(by_kind.values())
-        self.rigid_rotations = by_kind.get(BackwardBuffer.RIGID_DRIFT)
-        self.constraint_response = by_kind.get(BackwardBuffer.CONSTRAINT_RESPONSE)
-        self._executed = bool(executed.value)
-        self._executed_response = None
+        self.w, self.n = tape._sim.worlds, tape._sim.dofs_per_world
+        self._executed_response = self._executed_version = None
         self._sequence_key = self._sequence_response = None
-        self.impulse_history = [
-            mx.from_dlpack(_RecordedBuffer(tape, kind, shape), copy=False)
-            for kind, shape in tape._impulse_history_layout()
-        ]
-        self.anchor_layout = tape._anchor_layout()
-        p_anchor = self.anchor_layout[1].shape[1]
-        self.anchor_buffers = [
-            mx.from_dlpack(_RecordedBuffer(tape, i, shape), copy=False) if p_anchor else mx.zeros(shape)
-            for i, shape in [
-                (BackwardBuffer.ANCHOR_BIRTH, (w, p_anchor, 6, n)),
-                (BackwardBuffer.ANCHOR_RESPONSE, (w, p_anchor, 6, 2, n)),
-            ]
-        ]
-        self._has_support_modes = tape.support_modes
         self._following = (
             [] if _single else [MLXRecording(t, _single=True) for t in steps[1:]]
         )
         self._sim = tape._sim
         self._tape = tape
-        dt = tape._sim.dt
-        self.params = mx.array([dt, dt, tape._band, tape._friction, w, p])
-
-    def _contact_buffers(self, tape, executed):
-        w, n, p = self.w, self.n, self.p
-        shapes = [(w, n, n), (w, p, n, 4), (w, p, 16), (w, n, 2)]
-        shapes.extend([(w, 2 * n, n), (w, n, n), (w, n, 4)])
-        indices = [
-            BackwardBuffer.FACTORS, BackwardBuffer.PROBE_JACOBIAN, BackwardBuffer.PROBE_SAMPLES,
-            BackwardBuffer.DRIVE_GAINS, BackwardBuffer.FREE_COLUMNS, BackwardBuffer.EFFECTIVE_MASS,
-            BackwardBuffer.ACTIVE_DRIVES,
-        ]
-        capacity = ctypes.c_uint32()
-        _native.check(
-            _native.lib.steel_backward_get_contact_row_capacity(
-                tape._handle, ctypes.byref(capacity)
-            )
-        )
-        if not executed or p:
-            indices.extend([BackwardBuffer.CONTACT_BASIS, BackwardBuffer.CONTACT_GEOMETRY])
-            shapes.extend([(w, capacity.value * (n + 1) + 1, 2), (w, capacity.value, n)])
-        count_rotations = getattr(_native.lib, "steel_backward_rigid_rotation_count", None)
-        if count_rotations is not None:
-            count = ctypes.c_uint32()
-            _native.check(count_rotations(tape._handle, ctypes.byref(count)))
-            if count.value:
-                indices.append(BackwardBuffer.RIGID_DRIFT)
-                shapes.append((w, count.value, 16, 4))
-        if tape._affine:
-            indices.append(BackwardBuffer.CONSTRAINT_RESPONSE)
-            shapes.append((w, 2, n, n, 4))
-        return {
-            kind: (
-                mx.zeros(shape) if 0 in shape
-                else mx.from_dlpack(_RecordedBuffer(tape, kind, shape), copy=False)
-            )
-            for kind, shape in zip(indices, shapes, strict=True)
-        }
 
     @property
     def executed_response(self):
         """Materialize full endpoint columns only if an MLX graph requests them."""
-        if self._executed and self._executed_response is None:
+        version = self._tape._response_version
+        if version != self._executed_version:
             shape = (self.w, 2, self.n, 5, self.n)
             self._executed_response = mx.from_dlpack(
                 _RecordedBuffer(self._tape, BackwardBuffer.EXECUTED_RESPONSE, shape), copy=False)
+            self._executed_version = version
         return self._executed_response
 
     @staticmethod
     def _physics_records(recordings):
         records = [step for r in recordings for step in (r, *r._following)]
-        if not records or any(r._sim is not records[0]._sim for r in records):
+        if not records or any(r._sim is not records[0]._sim or not r._tape._interval for r in records):
             raise ValueError("expected scene contact recordings from one simulation")
         return records
 
@@ -246,10 +174,6 @@ class MLXRecording:
     def apply_sequence(recordings, pose_seed, velocity_seed):
         """Apply one GPU adjoint to a contiguous endpoint recording. Return gradients per substep."""
         records = MLXRecording._physics_records(recordings)
-        if not all(r._tape._endpoint for r in records) or not hasattr(
-            _native.lib, "steel_backward_apply_endpoint_sequence_metal"
-        ):
-            raise UnsupportedModelError("direct MLX adjoints require serial endpoint recordings without probes")
         seeds = _endpoint_seeds(records[0].w, records[0].n, pose_seed, velocity_seed)
         return MLXRecording._apply_endpoint_seeds(records, seeds)
 
@@ -258,7 +182,7 @@ class MLXRecording:
         # Worlds are independent, so one basis direction serves every world.
         # The resulting constant operator also works under grad, compile and vmap.
         first = records[0]
-        key = tuple(r._tape for r in records)
+        key = tuple((r._tape, r._tape._response_version) for r in records)
         if first._sequence_key != key:
             basis = mx.eye(2 * first.n).reshape(2 * first.n, 2, 1, first.n)
             columns = [MLXRecording._apply_endpoint_seeds(
@@ -268,80 +192,17 @@ class MLXRecording:
         return first._sequence_response
 
     @staticmethod
-    def backward_sequence(
-        recordings,
-        pose_seed,
-        velocity_seed,
-        *,
-        support_differences=None,
-        normal_seed=None,
-        impulse_seed=None,
-    ):
-        """Per-physics-step MLX VJPs, including cotangents through anchor creation.
-
-        A shared normal_seed and impulse_seed are applied at each substep, as
-        for a loss on impulses summed over the sequence.
-        """
-        from .backward_tape import _AnchorAdjoint, _pull_impulse_history
-
+    def backward_sequence(recordings, pose_seed, velocity_seed):
+        """Materialize a linear MLX graph and return gradients per physics step."""
         records = MLXRecording._physics_records(recordings)
-        differences = (
-            [None] * len(records)
-            if support_differences is None
-            else list(support_differences)
-        )
-        pairs = list(zip(records, differences, strict=True))
-        if all(r._tape._endpoint for r in records) and hasattr(_native.lib, "steel_backward_apply_endpoint_sequence_metal"):
-            first = records[0]
-            if any(d is not None for _, d in pairs):
-                raise ValueError("an endpoint recording has no finite-difference probe correction")
-            if normal_seed is not None and normal_seed.shape != (first.w, 0):
-                raise ValueError("expected an empty normal probe seed")
-            if impulse_seed is not None and impulse_seed.shape != (first.w, 0, 3):
-                raise ValueError("expected an empty impulse probe seed")
-            seeds = _endpoint_seeds(first.w, first.n, pose_seed, velocity_seed)
-            columns = MLXRecording._sequence_columns(records)
-            by_world = seeds.transpose(1, 0, 2).reshape(first.w, 2 * first.n)
-            gradients = mx.einsum("wi,itcwj->tcwj", by_world, columns)
-            return [gradients[i] for i in range(len(records))]
-        history = _AnchorAdjoint([r.anchor_layout for r in records], mx)
-        result = []
-        stored_seed = None
-        for r, diff in reversed(pairs):
-            g = r._step_vjp(
-                pose_seed,
-                velocity_seed,
-                mx.zeros((r.w, r.p)) if normal_seed is None else normal_seed,
-                mx.zeros((r.w, r.p, 3)) if impulse_seed is None else impulse_seed,
-                support_difference=diff,
-            )
-            if r.impulse_history:
-                g, stored_seed = _pull_impulse_history(mx, r.impulse_history, stored_seed, pose_seed,
-                                                      velocity_seed, g, r._sim.dt)
-            q = history.apply(
-                r.anchor_layout,
-                pose_seed,
-                velocity_seed,
-                g[0],
-                lambda: r.anchor_buffers[0],
-                lambda: r.anchor_buffers[1],
-            )
-            result.append(mx.concatenate([q[None], g[1:]], axis=0))
-            pose_seed, velocity_seed = q, g[1]
-        return result[::-1]
-
-    @property
-    def contact(self):
-        """Per-probe normal impulse, total world impulse xyz, and final substep impulse magnitude."""
-        if self.p == 0:
-            empty = mx.zeros((self.w, 0))
-            return empty, mx.zeros((self.w, 0, 3)), empty
-        sample = self.buffers[2]
-        normal, impulse, last = sample[..., 8], sample[..., 12:15], sample[..., 15]
-        for r in self._following:
-            dn, di, last = r.contact
-            normal, impulse = normal + dn, impulse + di
-        return normal, impulse, last
+        first = records[0]
+        seeds = _endpoint_seeds(first.w, first.n, pose_seed, velocity_seed)
+        if len(records) == 1:
+            return [mx.einsum("swi,wsicj->cwj", seeds, first.executed_response)]
+        columns = MLXRecording._sequence_columns(records)
+        by_world = seeds.transpose(1, 0, 2).reshape(first.w, 2 * first.n)
+        gradients = mx.einsum("wi,itcwj->tcwj", by_world, columns)
+        return [gradients[i] for i in range(len(records))]
 
     @staticmethod
     def grouped_root(tape):
@@ -352,80 +213,14 @@ class MLXRecording:
         roots = sum(link.joint == "free" and link.parent < 0 for link in tape._sim.links)
         if not roots:
             raise ValueError("the simulation has no free roots")
-        if roots > 1 and not hasattr(_native.lib, "steel_backward_create_scene_with_barrier"):
-            raise UnsupportedModelError("multi-root snapshots require an updated SteelC library")
         shape = (tape._sim.worlds, 4) if roots == 1 else (tape._sim.worlds, roots, 4)
         return mx.from_dlpack(
             _RecordedBuffer(tape, BackwardBuffer.ROOT_QUATERNIONS, shape), copy=False
         )
 
-    @staticmethod
-    def support_modes(tape, gap_directions=None):
-        """Return analytic velocity columns in per-support gap, vx, vy, vz order."""
-        w, n = tape._sim.worlds, tape._sim.dofs_per_world
-        has_xyz = hasattr(_native.lib, "steel_fd_configure_directions")
-        columns = mx.from_dlpack(
-            _RecordedBuffer(tape, BackwardBuffer.SUPPORT_MODES, (w, 12 if has_xyz else 8, n)),
-            copy=False,
-        )
-        if not has_xyz:
-            if gap_directions is not None:
-                raise UnsupportedModelError("directional support modes require an updated SteelC library")
-            return columns
-        modes = columns.reshape(w, 2, 6, n)
-        gap = modes[:, :, 2:3] if gap_directions is None else mx.sum(
-            modes[:, :, :3] * gap_directions[None, :, :, None], axis=2, keepdims=True
-        )
-        return mx.concatenate((gap, modes[:, :, 3:]), axis=2).reshape(w, 8, n)
-
-    def backward(
-        self,
-        pose_seed,
-        velocity_seed,
-        normal_seed,
-        impulse_seed,
-        *,
-        support_difference=None,
-    ):
-        if self._following:
-            if support_difference is not None:
-                raise ValueError(
-                    "use one FD correction per physics substep with backward_sequence"
-                )
-            grads = self.backward_sequence(
-                [self],
-                pose_seed,
-                velocity_seed,
-                normal_seed=normal_seed,
-                impulse_seed=impulse_seed,
-            )
-            return mx.concatenate([grads[0][:2], sum(g[2:] for g in grads)])
-        return self._step_vjp(
-            pose_seed,
-            velocity_seed,
-            normal_seed,
-            impulse_seed,
-            support_difference=support_difference,
-        )
-
-    def _step_vjp(
-        self,
-        pose_seed,
-        velocity_seed,
-        normal_seed,
-        impulse_seed,
-        *,
-        support_difference=None,
-    ):
-        if support_difference is not None and not self._has_support_modes:
-            raise ValueError(
-                "support_difference requires a recording with finite_difference=True"
-            )
-        if self.executed_response is None:
-            raise UnsupportedModelError("recording requires the implicit endpoint response")
-        seeds = mx.stack([pose_seed, velocity_seed])
-        if seeds.shape != (2, self.w, self.n) or seeds.dtype != mx.float32:
-            raise ValueError("expected float32 tangent seeds shaped (worlds, DOFs)")
-        if normal_seed.shape != (self.w, 0) or impulse_seed.shape != (self.w, 0, 3):
-            raise ValueError("invalid probe seed shape")
-        return mx.einsum("swi,wsicj->cwj", seeds, self.executed_response)
+    def backward(self, pose_seed, velocity_seed):
+        """Return the MLX pullback with control gradients summed over the interval."""
+        grads = self.backward_sequence([self], pose_seed, velocity_seed)
+        if len(grads) == 1:
+            return grads[0]
+        return mx.concatenate([grads[0][:2], sum(g[2:] for g in grads)])

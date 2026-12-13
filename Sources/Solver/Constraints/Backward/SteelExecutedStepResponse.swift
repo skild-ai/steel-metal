@@ -17,8 +17,12 @@ final class SteelExecutedStepResponse {
         gather = try SteelShaderResources.backwardPipeline("steel_endpoint_gather", in: lib)
     }
 
-    func reset() {
+    func invalidateColumns() {
         exported = nil
+    }
+
+    func reset() {
+        invalidateColumns()
         lastStatus = nil
     }
 
