@@ -1041,10 +1041,13 @@ public final class SteelResidentSolver {
                 }
             }
         }
-        // Runs with caller callbacks cannot safely replay after commit because
-        // callback GPU writes would duplicate; map full virtual capacity up front.
+        // Runs with caller callbacks or a completionEvent cannot safely replay after commit
+        // because callback GPU writes would duplicate and another queue waiting on completionEvent
+        // could consume stale poses before replay; map full virtual capacity up front.
         // Internal idempotent input copies (e.g. SteelC bind_device_input) can safely replay.
-        if (!idempotentBeforeStep && beforeStep != nil) || afterStep != nil || afterReset != nil {
+        if (!idempotentBeforeStep && beforeStep != nil)
+            || afterStep != nil || afterReset != nil || completionEvent != nil
+        {
             try ensureFullSparseCapacityForRun()
         }
         running = true

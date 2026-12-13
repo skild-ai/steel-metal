@@ -251,4 +251,60 @@ final class SteelSparseRowsTests: XCTestCase {
         XCTAssertEqual(cbState.q, refState.q)
         XCTAssertEqual(cbState.qd, refState.qd)
     }
+
+    func testResidentCompletionEventSignalsOnlyAfterAllStepsComplete() throws {
+        guard #available(macOS 26.0, iOS 26.0, *) else {
+            throw XCTSkip("Metal 4 placement sparse buffers require macOS 26+")
+        }
+        guard let device = MTLCreateSystemDefaultDevice(), MetalSparseContext.isSupported(on: device) else {
+            throw XCTSkip("Metal device does not support placement sparse buffers")
+        }
+
+        let (model, options, capacity) = makeSparseGrowModelAndOptions()
+        let initState = SteelState(model: model)
+        let resident = try SteelResidentSolver(
+            model: model, initialState: initState, options: options, capacity: capacity)
+
+        guard let event = resident.device.makeSharedEvent(),
+              let secondQueue = resident.device.makeCommandQueue()
+        else {
+            XCTFail("Failed to allocate shared event or second Metal queue")
+            return
+        }
+        resident.completionEvent = event
+
+        let poseBytes = resident.state.bodyPositions.length
+        guard let eventCopy = resident.device.makeBuffer(length: poseBytes, options: .storageModeShared),
+              let syncedCopy = resident.device.makeBuffer(length: poseBytes, options: .storageModeShared)
+        else {
+            XCTFail("Failed to allocate pose snapshot buffers")
+            return
+        }
+
+        try resident.run(steps: 5, dt: 0.01, waitUntilCompleted: false)
+
+        // Second queue waits only on completionEvent (no CPU synchronize first).
+        let cmd1 = try XCTUnwrap(secondQueue.makeCommandBuffer())
+        cmd1.encodeWaitForEvent(event, value: 5)
+        let blit1 = try XCTUnwrap(cmd1.makeBlitCommandEncoder())
+        blit1.copy(from: resident.state.bodyPositions, sourceOffset: 0, to: eventCopy, destinationOffset: 0, size: poseBytes)
+        blit1.endEncoding()
+        cmd1.commit()
+        cmd1.waitUntilCompleted()
+
+        // Now synchronize and read poses again.
+        try resident.synchronize()
+        let cmd2 = try XCTUnwrap(secondQueue.makeCommandBuffer())
+        let blit2 = try XCTUnwrap(cmd2.makeBlitCommandEncoder())
+        blit2.copy(from: resident.state.bodyPositions, sourceOffset: 0, to: syncedCopy, destinationOffset: 0, size: poseBytes)
+        blit2.endEncoding()
+        cmd2.commit()
+        cmd2.waitUntilCompleted()
+
+        let count = poseBytes / MemoryLayout<Float>.stride
+        let p1 = Array(UnsafeBufferPointer(start: eventCopy.contents().assumingMemoryBound(to: Float.self), count: count))
+        let p2 = Array(UnsafeBufferPointer(start: syncedCopy.contents().assumingMemoryBound(to: Float.self), count: count))
+        XCTAssertEqual(resident.stepCount, 5)
+        XCTAssertEqual(p1, p2)
+    }
 }
