@@ -160,6 +160,7 @@ def test_multiaxis_pendulum_signed_pose_rate_and_torque(joint):
 
 
 def test_grouped_two_root_snapshots_and_damped_integration():
+    pytest.importorskip("mlx.core")
     from steel_metal.backward_mlx import MLXRecording
 
     dt = .02

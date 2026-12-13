@@ -111,6 +111,12 @@ public final class SteelBackwardTape {
         guard !solver.options.pinchBlocks else {
             throw fail("pinchBlocks are not supported")
         }
+        guard !solver.options.patchWrenchContacts else {
+            throw fail("patchWrenchContacts are not supported")
+        }
+        guard solver.articulatedTorsionK == nil else {
+            throw fail("articulated contact torsion is not supported")
+        }
         guard probes.isEmpty else {
             throw fail("legacy foot probes are removed; use the implicit endpoint tape")
         }
@@ -227,8 +233,10 @@ public final class SteelBackwardTape {
 
     private func startConstraintRecording() {
         executedResponse.reset()
-        constraintSolution =
+        let next =
             constraintSolution?.nextRecording(on: solver.device) ?? SteelConstraintSolutionTape(recordingEndpoint: true)
+        next.implicitRegularization = implicitRegularization
+        constraintSolution = next
     }
 
     package func validateExecutedPullback() throws { try executedResponse.validate() }
