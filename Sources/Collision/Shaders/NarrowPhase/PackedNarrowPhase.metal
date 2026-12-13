@@ -606,12 +606,42 @@ struct PackedNarrowPhase {
                          float cutoff = 1e30f) const {
         FaceQuery best{-1e30f, 0u};
         const uint fo = first_face(ha), nf = face_count(ha), nv = vertex_count(hb);
+#if HAS_VERT_ADJ
+        uint curr = 0u;
+#endif
         for (uint f = lane; f < nf; f += (SOLO ? 1u : lanes)) {
             const float4 plane = face_plane(fo + f);
             const float3 nb = rotate_inverse(rotation, plane.xyz);
             const float offset = dot(plane.xyz, translation) - plane.w;
             const float limit = best.separation - offset;
             float m = 1e30f;
+#if HAS_VERT_ADJ
+            if (nv > 32u) {
+                m = dot(nb, hull_vertex(hb, curr));
+                if (m > limit) {
+                    for (uint step = 0u; step < nv; step++) {
+                        const uint2 range = scene.vert_adj_range(hb, curr);
+                        uint next = curr;
+                        for (uint k = 0u; k < range.y; k++) {
+                            const uint nb_v = scene.vert_adj_neighbor(range.x + k);
+                            const float d = dot(nb, hull_vertex(hb, nb_v));
+                            if (d < m) {
+                                m = d;
+                                next = nb_v;
+                                if (d <= limit) {
+                                    next = curr;
+                                    break;
+                                }
+                            }
+                        }
+                        if (next == curr) {
+                            break;
+                        }
+                        curr = next;
+                    }
+                }
+            } else
+#endif
             for (uint v = 0; v < nv; v++) {
                 const float d = dot(nb, hull_vertex(hb, v));
                 if (d <= limit) {
@@ -632,7 +662,58 @@ struct PackedNarrowPhase {
         }
         return best;
     }
+#if HAS_VERT_ADJ
+    // Single-lane vertex-graph hill-climbing support point along d (hull frame).
+    float3 support_hull_hillclimb(uint hull, float3 d, thread uint& seed) const {
+        const uint nv = vertex_count(hull);
+        if (nv <= 32u) {
+            float best = -1e30f;
+            float3 point = float3(0);
+            for (uint v = 0; v < nv; v++) {
+                const float3 x = hull_vertex(hull, v);
+                const float s = dot(x, d);
+                if (s > best) {
+                    best = s;
+                    point = x;
+                }
+            }
+            return point;
+        }
+        uint curr = seed < nv ? seed : 0u;
+        float3 point = hull_vertex(hull, curr);
+        float best = dot(point, d);
+        for (uint step = 0u; step < nv; step++) {
+            const uint2 range = scene.vert_adj_range(hull, curr);
+            uint next = curr;
+            for (uint k = 0u; k < range.y; k++) {
+                const uint nb = scene.vert_adj_neighbor(range.x + k);
+                const float3 x = hull_vertex(hull, nb);
+                const float s = dot(x, d);
+                if (s > best) {
+                    best = s;
+                    next = nb;
+                    point = x;
+                }
+            }
+            if (next == curr) {
+                break;
+            }
+            curr = next;
+        }
+        seed = curr;
+        return point;
+    }
+    float3 support_hull_hillclimb(uint hull, float3 d) const {
+        uint seed = 0u;
+        return support_hull_hillclimb(hull, d, seed);
+    }
+#endif
     float support_min(uint hull, float3 n) const {
+#if HAS_VERT_ADJ
+        if (vertex_count(hull) > 32u) {
+            return dot(n, support_hull_hillclimb(hull, -n));
+        }
+#endif
         float m = 1e30f;
         for (uint v = 0; v < vertex_count(hull); v++) {
             m = min(m, dot(n, hull_vertex(hull, v)));
@@ -640,6 +721,11 @@ struct PackedNarrowPhase {
         return m;
     }
     float support_max(uint hull, float3 n) const {
+#if HAS_VERT_ADJ
+        if (vertex_count(hull) > 32u) {
+            return dot(n, support_hull_hillclimb(hull, n));
+        }
+#endif
         float m = -1e30f;
         for (uint v = 0; v < vertex_count(hull); v++) {
             m = max(m, dot(n, hull_vertex(hull, v)));
@@ -1082,6 +1168,11 @@ struct PackedNarrowPhase {
             }
             return p;
         }
+#if HAS_VERT_ADJ
+        if (vertex_count(g.hull) > 32u) {
+            return support_hull_hillclimb(g.hull, d);
+        }
+#endif
         float best = -1e10f;
         float3 point = float3(0);
         for (uint v = 0; v < vertex_count(g.hull); v++) {
@@ -1146,16 +1237,34 @@ struct PackedNarrowPhase {
         Tracker tbk = ta;
         const float3 lnb = rotate_inverse(rq, -n), lfb = rotate_inverse(rq, -feature_normal);
         const float3 lta = rotate_inverse(rq, -tb.u), ltb = rotate_inverse(rq, -tb.v);
+#if HAS_VERT_ADJ
+        uint seed_a = 0u, seed_b = 0u;
+#endif
         for (uint e = 0; e < 5u; e++) {
             const float2 cs = pentagon[e] * sin_tilt;
-            const float3 x = feature_support(ga, n * cos_tilt + cs.x * tb.u + cs.y * tb.v, feature_normal);
+            const float3 dir_a = n * cos_tilt + cs.x * tb.u + cs.y * tb.v;
+#if HAS_VERT_ADJ
+            const float3 x = ga.type == geometry_convex
+                ? support_hull_hillclimb(ga.hull, dir_a, seed_a)
+                : feature_support(ga, dir_a, feature_normal);
+#else
+            const float3 x = feature_support(ga, dir_a, feature_normal);
+#endif
             const float3 xa = x - centre;
             if (add_distinct(A, ac, float2(dot(tb.u, xa), dot(tb.v, xa)))) {
                 points_a[ac] = x;
                 ac++;
                 ta = track(ta, x, uint(ac - 1), planar_a);
             }
-            const float3 y = rotate(rq, feature_support(gb, lnb * cos_tilt + cs.x * lta + cs.y * ltb, lfb)) + rt;
+            const float3 dir_b = lnb * cos_tilt + cs.x * lta + cs.y * ltb;
+#if HAS_VERT_ADJ
+            const float3 lb_s = gb.type == geometry_convex
+                ? support_hull_hillclimb(gb.hull, dir_b, seed_b)
+                : feature_support(gb, dir_b, lfb);
+#else
+            const float3 lb_s = feature_support(gb, dir_b, lfb);
+#endif
+            const float3 y = rotate(rq, lb_s) + rt;
             const float3 yb = y - centre;
             if (add_distinct(B, bc, float2(dot(tb.u, yb), dot(tb.v, yb)))) {
                 points_b[bc] = y;
@@ -1699,6 +1808,25 @@ struct PackedNarrowPhase {
         float4 m_large = float4(0, 0, 1, -1);
         PointPair material_large;
         if (!small_hulls) {
+            // Fast bounding-sphere + 6-axis OBB pre-reject before MPR / vertex buffer reads.
+            const float3 ha_c = hull_centre(ha), ha_h = hull_half(ha);
+            const float3 hb_c = hull_centre(hb), hb_h = hull_half(hb);
+            const float3x3 rot = rotation_matrix(rBA);
+            const float3 d = rot * hb_c + tBA - ha_c;
+            const float ra = length(ha_h), rb = length(hb_h);
+            const float pad = max(threshold, 0.0f) + 1e-5f * (1.0f + ra + rb);
+            const float r_sum = ra + rb + pad;
+            bool obb_separated = dot(d, d) > r_sum * r_sum;
+            if (!obb_separated) {
+                const float3 abs_r0 = abs(rot[0]), abs_r1 = abs(rot[1]), abs_r2 = abs(rot[2]);
+                const float3 b_in_a = abs_r0 * hb_h.x + abs_r1 * hb_h.y + abs_r2 * hb_h.z;
+                const float3 d_in_b = float3(dot(rot[0], d), dot(rot[1], d), dot(rot[2], d));
+                const float3 a_in_b = float3(dot(abs_r0, ha_h), dot(abs_r1, ha_h), dot(abs_r2, ha_h));
+                obb_separated = any(abs(d) > ha_h + b_in_a + pad) || any(abs(d_in_b) > hb_h + a_in_b + pad);
+            }
+            if (agree(lane, obb_separated)) {
+                return;
+            }
             // Fast O(V_A + V_B) MPR rejection before O(F_A * V_B + F_B * V_A) face queries:
             // separated broadphase pairs exit in a few support queries instead of scanning all faces.
             m_large = portal_refinement(ha, hb, rBA, tBA, 0.5f * max(threshold, 0.0f) + 1e-5f, lane, material_large);
@@ -1710,13 +1838,12 @@ struct PackedNarrowPhase {
             const bool has_fixed = agree(lane, scene.fixed(sa) || scene.fixed(sb));
             if (!has_fixed) {
                 const float3 n = -m_large.xyz;
-                const float3 s_hb = support_lanes(hb, rotate_inverse(rBA, -n), lane);
-                const float3 s_ha = support_lanes(ha, n, lane);
+                const float3 s_hb = steel_portal::support_vertex<SOLO>(scene, hb, rotate_inverse(rBA, -n), lane);
+                const float3 s_ha = steel_portal::support_vertex<SOLO>(scene, ha, n, lane);
                 const float sep = dot(n, tBA) + dot(n, rotate(rBA, s_hb)) - dot(n, s_ha);
                 if (agree(lane, sep > threshold)) {
                     return;
                 }
-                const float3 ha_h = hull_half(ha), hb_h = hull_half(hb);
                 const float min_half = min(min(ha_h.x, min(ha_h.y, ha_h.z)), min(hb_h.x, min(hb_h.y, hb_h.z)));
                 if (agree(lane, -sep < 0.5f * min_half)) {
                     if (lane == 0u) {
