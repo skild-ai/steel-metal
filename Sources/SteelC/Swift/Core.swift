@@ -1159,7 +1159,7 @@ final class SteelSimulation {
                 blit.endEncoding()
             }
         }
-        try resident.run(
+        try resident.runWithIdempotentInputCopy(
             steps: substeps, dt: dt, afterStepInterval: substeps, waitUntilCompleted: wait,
             beforeStep: beforeStep)
     }

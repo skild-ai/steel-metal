@@ -983,6 +983,30 @@ public final class SteelResidentSolver {
         afterStep: ((MTLCommandBuffer, SteelResidentState, Int) throws -> Void)? = nil,
         afterReset: ((MTLCommandBuffer, SteelResidentState, Int) throws -> Void)? = nil
     ) throws {
+        try runInternal(
+            steps: steps, dt: dt, resetMask: resetMask, afterStepInterval: afterStepInterval,
+            waitUntilCompleted: waitUntilCompleted, beforeStep: beforeStep,
+            afterStep: afterStep, afterReset: afterReset, idempotentBeforeStep: false)
+    }
+
+    package func runWithIdempotentInputCopy(
+        steps: Int, dt: Float, afterStepInterval: Int = 1, waitUntilCompleted: Bool = true,
+        beforeStep: ((MTLCommandBuffer, SteelResidentState, Int) throws -> Void)? = nil
+    ) throws {
+        try runInternal(
+            steps: steps, dt: dt, resetMask: nil, afterStepInterval: afterStepInterval,
+            waitUntilCompleted: waitUntilCompleted, beforeStep: beforeStep,
+            afterStep: nil, afterReset: nil, idempotentBeforeStep: true)
+    }
+
+    private func runInternal(
+        steps: Int, dt: Float, resetMask: MTLBuffer?, afterStepInterval: Int,
+        waitUntilCompleted: Bool,
+        beforeStep: ((MTLCommandBuffer, SteelResidentState, Int) throws -> Void)?,
+        afterStep: ((MTLCommandBuffer, SteelResidentState, Int) throws -> Void)?,
+        afterReset: ((MTLCommandBuffer, SteelResidentState, Int) throws -> Void)?,
+        idempotentBeforeStep: Bool
+    ) throws {
         let blocking = waitUntilCompleted || profileNextStep || profileDispatchesNextRun
         try checkUsable("recursive resident run", synchronizing: blocking)
         try steelValidateTimeStep(dt)
@@ -1019,7 +1043,8 @@ public final class SteelResidentSolver {
         }
         // Runs with caller callbacks cannot safely replay after commit because
         // callback GPU writes would duplicate; map full virtual capacity up front.
-        if beforeStep != nil || afterStep != nil || afterReset != nil {
+        // Internal idempotent input copies (e.g. SteelC bind_device_input) can safely replay.
+        if (!idempotentBeforeStep && beforeStep != nil) || afterStep != nil || afterReset != nil {
             try ensureFullSparseCapacityForRun()
         }
         running = true
