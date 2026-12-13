@@ -182,12 +182,31 @@ final class SteelPinchBlockTests: XCTestCase {
         XCTAssertEqual(reference.qd[5], 0, accuracy: 1e-7)
         XCTAssertGreaterThan(output.qd[5], 1e-4)
 
+        // Exercise the single-seed path with solver diagnostics as well as
+        // the batched basis used for exported response columns.
+        let device = resident.solver.device
+        let seed = try XCTUnwrap(device.makeBuffer(length: 8 * model.dofCount, options: .storageModeShared))
+        let gradient = try XCTUnwrap(device.makeBuffer(length: 20 * model.dofCount, options: .storageModeShared))
+        let values = seed.contents().assumingMemoryBound(to: Float.self)
+        values.initialize(repeating: 0, count: 2 * model.dofCount)
+        for w in 0..<model.worldCount { values[model.dofCount + w * n + 5] = 1 }
+        var report = [Float](repeating: 0, count: 5 * model.worldCount)
+        _ = try report.withUnsafeMutableBufferPointer {
+            try SteelBackwardTape.pullEndpoints([tape], seeds: seed, results: [gradient], residuals: $0)
+        }
+        XCTAssertTrue(report.allSatisfy { $0.isFinite })
+        let direct = gradient.contents().assumingMemoryBound(to: Float.self)
+
         let matrix = try tape.recordedBuffer(.executedResponse)
         let entries = matrix.contents().assumingMemoryBound(to: Float.self)
         XCTAssertLessThan(output.qd[6 * n + 5], -0.1)
         for (world, axis, joint, plus) in [(0, 5, 0, 1), (0, 3, 1, 3), (6, 5, 1, 7)] {
             let measured = (output.qd[plus * n + axis] - output.qd[(plus + 1) * n + axis]) / (2 * width)
             let predicted = entries[(((world * 2 + 1) * n + axis) * 5 + 2) * n + joint]
+            if axis == 5 {
+                XCTAssertEqual(direct[2 * model.dofCount + world * n + joint], predicted, accuracy: 1e-4)
+                XCTAssertLessThan(report[world * 5 + 3], 1e-3)
+            }
             XCTAssertGreaterThan(abs(measured), 0.05)
             XCTAssertEqual(predicted, measured, accuracy: max(0.01, abs(measured) * 0.04))
             XCTAssertEqual(entries[(((5 * 2 + 1) * n + axis) * 5 + 2) * n + joint], 0, accuracy: 1e-6)
