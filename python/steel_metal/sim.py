@@ -299,7 +299,7 @@ class Sim:
     def __init__(self, model: Model, worlds: int, *, dt: float = 1.0 / 240.0, substeps: int = 1,
                  iterations: int = 12, velocity_iterations: int = 0,
                  contact_response: Optional[str] = None, preset: str = "default", on_failure: str = "raise",
-                 max_rows_per_world: int = 64, max_contact_pairs_per_world: int = 16,
+                 max_rows_per_world: Optional[int] = None, max_contact_pairs_per_world: Optional[int] = None,
                  collision_pair_budget: Optional[int] = None,
                  articulation_constraint_max: Optional[int] = None, free_body_constraint_max: Optional[int] = None,
                  propagation_constraint_max: Optional[int] = None,
@@ -363,8 +363,12 @@ class Sim:
         desc.contacts = native.CONTACTS[contacts]
         desc.iterations = int(iterations)
         desc.velocity_iterations = int(velocity_iterations)
-        desc.max_rows_per_world = int(max_rows_per_world)
-        desc.max_contact_pairs_per_world = int(max_contact_pairs_per_world)
+        if max_rows_per_world is not None and int(max_rows_per_world) < 1:
+            raise InvalidArgumentError("max_rows_per_world must be at least 1")
+        if max_contact_pairs_per_world is not None and int(max_contact_pairs_per_world) < 1:
+            raise InvalidArgumentError("max_contact_pairs_per_world must be at least 1")
+        desc.max_rows_per_world = 0 if max_rows_per_world is None else int(max_rows_per_world)
+        desc.max_contact_pairs_per_world = 0 if max_contact_pairs_per_world is None else int(max_contact_pairs_per_world)
         if collision_pair_budget is not None:
             if (isinstance(collision_pair_budget, bool) or not isinstance(collision_pair_budget, (int, np.integer))
                     or not 1 <= collision_pair_budget <= 0xFFFFFFFF):

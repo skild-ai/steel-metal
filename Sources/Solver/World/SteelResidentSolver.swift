@@ -447,6 +447,8 @@ public final class SteelResidentSolver {
     /// commit, wait and check completion.
     private func submit(_ encode: (MTLCommandBuffer) throws -> Void) throws {
         guard let command = solver.queue.makeCommandBuffer() else { throw SteelMetalRunError.commandBufferUnavailable }
+        solver.syncSparseMappings(to: command)
+        producer?.syncRigidSparseMappings(to: command)
         try producer?.reserveRigidEncoding(into: command)
         do { try encode(command) } catch {
             try producer?.cancelRigidEncoding(command)
@@ -479,6 +481,7 @@ public final class SteelResidentSolver {
         guard let encoder = command.makeComputeCommandEncoder() else {
             throw SteelMetalRunError.commandEncoderUnavailable
         }
+        producer?.useRigidSparseResources(on: encoder)
         return encoder
     }
 
@@ -904,64 +907,80 @@ public final class SteelResidentSolver {
         }
         running = true
         defer { running = false }
-        guard let realCommand = solver.queue.makeCommandBuffer() else {
-            throw SteelMetalRunError.commandBufferUnavailable
-        }
-        let dispatchProfiler = profileDispatchesNextRun ? try SteelDispatchProfiler(device: device) : nil
-        profileDispatchesNextRun = false
-        let command = dispatchProfiler?.wrap(realCommand) ?? realCommand
-        if SteelGPUDebugLabels.enabled { realCommand.label = "steel run: \(steps) substeps" }
-        try producer?.reserveRigidEncoding(into: command)
         let oldCounter = solver.stepCounter, oldFactorTimeStep = solver.massFactorTimeStep
         let oldPendingMassWorlds = solver.pendingMassWorlds
         let oldTime = solver.simulationTime
         let state = self.state
-        let sampler = profileNextStep ? try SteelStageSampler(device: device) : nil
-        profileNextStep = false
-        var calibration = SteelStageSampler.Calibration()
-        sampler?.begin(&calibration)
-        func stageEncoder(_ label: String, _ step: Int) throws -> MTLComputeCommandEncoder {
-            if let sampler, step == 0 { return try sampler.makeStageEncoder(command, label) }
-            let encoder = try computeEncoder(command)
-            if SteelGPUDebugLabels.enabled { encoder.label = label }
-            return encoder
-        }
-        func encodeMaskReset(_ mask: MTLBuffer, into encoder: MTLComputeCommandEncoder) {
-            ops.encodeClear(
-                ops.templates + ops.history, mask: mask, worlds: model.worldCount,
-                stamp: solver.stepCounter, consumeMask: true, into: encoder)
-        }
-        do {
-            guard let clear = command.makeBlitCommandEncoder() else {
-                throw SteelMetalRunError.commandEncoderUnavailable
+        let canReuse = resetMask == nil && producer != nil && solver.model.kinematicRotations.isEmpty
+            && !options.sleepEnabled
+        let interval =
+            canReuse
+            ? contactCadence.interval(steps: recordedInterval?.length ?? steps) : 1
+        if interval > 1 { try solver.prepareContactReuse() }
+        var startStep = 0
+        var stepContacts = recordedInterval?.contacts ?? SteelStepContacts.primitives
+        while startStep < steps {
+            solver.stepCounter = oldCounter + startStep
+            solver.simulationTime = oldTime + Double(startStep) * Double(dt)
+            solver.massFactorTimeStep = startStep == 0 ? oldFactorTimeStep : dt
+            guard let realCommand = solver.queue.makeCommandBuffer() else {
+                throw SteelMetalRunError.commandBufferUnavailable
             }
-            var diagnostics = [solver.bRunDiagnostics, solver.bInvalidExternalContact]
-            if let preparation { diagnostics.append(preparation.errors) }
-            if let contactGuard {
-                diagnostics.append(contactGuard.diagnostics)
-                contactGuard.encodeClearCounts(into: clear)
+            solver.syncSparseMappings(to: realCommand)
+            producer?.syncRigidSparseMappings(to: realCommand)
+            solver.producerHasSparseHeadroom = producer?.hasRigidSparseHeadroom ?? false
+            let dispatchProfiler = profileDispatchesNextRun ? try SteelDispatchProfiler(device: device) : nil
+            profileDispatchesNextRun = false
+            let command = dispatchProfiler?.wrap(realCommand) ?? realCommand
+            if SteelGPUDebugLabels.enabled { realCommand.label = "steel run: \(steps) substeps" }
+            try producer?.reserveRigidEncoding(into: command)
+            let sampler = profileNextStep ? try SteelStageSampler(device: device) : nil
+            profileNextStep = false
+            var calibration = SteelStageSampler.Calibration()
+            sampler?.begin(&calibration)
+            func stageEncoder(_ label: String, _ step: Int) throws -> MTLComputeCommandEncoder {
+                if let sampler, step == 0 {
+                    let encoder = try sampler.makeStageEncoder(command, label)
+                    producer?.useRigidSparseResources(on: encoder)
+                    return encoder
+                }
+                let encoder = try computeEncoder(command)
+                if SteelGPUDebugLabels.enabled { encoder.label = label }
+                return encoder
             }
-            // Pipelined runs accumulate into the diagnostics the first of them cleared.
-            if !unsyncedRuns {
-                for buffer in diagnostics { clear.fill(buffer: buffer, range: 0..<buffer.length, value: 0) }
+            func encodeMaskReset(_ mask: MTLBuffer, into encoder: MTLComputeCommandEncoder) {
+                ops.encodeClear(
+                    ops.templates + ops.history, mask: mask, worlds: model.worldCount,
+                    stamp: solver.stepCounter, consumeMask: true, into: encoder)
             }
-            clear.endEncoding()
+            do {
+                guard let clear = command.makeBlitCommandEncoder() else {
+                    throw SteelMetalRunError.commandEncoderUnavailable
+                }
+                var diagnostics = [solver.bRunDiagnostics, solver.bInvalidExternalContact]
+                if let preparation { diagnostics.append(preparation.errors) }
+                if let contactGuard {
+                    diagnostics.append(contactGuard.diagnostics)
+                    contactGuard.encodeClearCounts(into: clear)
+                }
+                // Clear the trailing sparse grow-demand word (0) and first-step slot (0xffffffff).
+                let growWordOffset = model.worldCount * 4 * 4
+                clear.fill(buffer: solver.bRowCount, range: growWordOffset..<(growWordOffset + 4), value: 0)
+                clear.fill(buffer: solver.bRowCount, range: (growWordOffset + 4)..<(growWordOffset + 8), value: 0xff)
+                // Pipelined runs accumulate into the diagnostics the first of them cleared.
+                if !unsyncedRuns {
+                    for buffer in diagnostics { clear.fill(buffer: buffer, range: 0..<buffer.length, value: 0) }
+                }
+                clear.endEncoding()
             // Contacts are regenerated every `interval` substeps and must be
             // anticipated over that whole interval. Substeps in between reuse
             // them: the solver re-derives the witnesses from the body-local
             // points at the current poses (the normal keeps its world
             // direction) and keeps the prepared pair identities. A reset mask
             // can move a world inside the run, so it collides every substep.
-            let canReuse = resetMask == nil && producer != nil && solver.model.kinematicRotations.isEmpty
-                && !options.sleepEnabled
-            let interval =
-                canReuse
-                ? contactCadence.interval(steps: recordedInterval?.length ?? steps) : 1
-            if interval > 1 { try solver.prepareContactReuse() }
             producer?.setRigidContactTimeStep(dt * Float(interval))
             var published = false
-            var stepContacts = recordedInterval?.contacts ?? SteelStepContacts.primitives
-            for step in 0..<steps {
+            for step in startStep..<steps {
                 if let resetMask {
                     let resets = try computeEncoder(command)
                     encodeMaskReset(resetMask, into: resets)
@@ -1063,9 +1082,53 @@ public final class SteelResidentSolver {
                 stages["other"] = max(lastGPUTime - sum, 0) * 1000
                 lastStageTimings = stages
             }
-        } catch {
-            failure = error
-            throw error
+            } catch {
+                failure = error
+                throw error
+            }
+            let rowGrowNeeded = solver.sparseGrowDemand()
+            let producerGrowNeeded = producer?.rigidSparseGrowDemand() ?? 0
+            let totalPairsSeen = preparation.map {
+                Int($0.totalPairs.contents().assumingMemoryBound(to: UInt32.self).pointee)
+            } ?? 0
+            let maxPairSlotSeen: Int
+            if let preparation, solver.usesSparsePairSlots {
+                let hist = preparation.historyState.contents().assumingMemoryBound(to: SIMD2<UInt32>.self)
+                var hi = 0
+                for w in 0..<model.worldCount { hi = max(hi, Int(hist[w].y)) }
+                maxPairSlotSeen = hi
+            } else {
+                maxPairSlotSeen = 0
+            }
+            var grew = false
+            if producerGrowNeeded > 0 {
+                try producer?.growRigidSparseCapacity(toAtLeast: producerGrowNeeded)
+                grew = true
+            }
+            if rowGrowNeeded > solver.mappedRowCapacity && solver.mappedRowCapacity < solver.maxRows {
+                try solver.growMappedRowCapacity(toAtLeast: rowGrowNeeded)
+                grew = true
+            }
+            if solver.usesSparseTotalPairs && totalPairsSeen > solver.mappedTotalPairs
+                && solver.mappedTotalPairs < max(solver.warmPairCapacity, solver.externalPairCapacity, 1)
+            {
+                try solver.growMappedTotalPairs(toAtLeast: totalPairsSeen)
+                grew = true
+            }
+            if solver.usesSparsePairSlots && maxPairSlotSeen > solver.mappedPairSlots
+                && solver.mappedPairSlots < solver.capacity.maxContactPairsPerWorld
+            {
+                try solver.growMappedPairSlots(toAtLeast: maxPairSlotSeen)
+                grew = true
+            }
+            if grew {
+                if let firstIdx = solver.sparseGrowFirstStepIndex() {
+                    startStep = max(startStep, min(steps, firstIdx - oldCounter - 1))
+                    continue
+                }
+                break
+            }
+            break
         }
         running = false  // the autoReset policy issues its own command
         try completeRuns()

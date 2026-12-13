@@ -48,18 +48,53 @@ final class SteelSerialCompoundFrictionTests: XCTestCase {
         return stream
     }
 
-    private func anchors(_ solver: SteelMetalSolver) throws -> [(leaf: Int, row: Int, matched: Bool)] {
-        let saved = try XCTUnwrap(solver.compoundPatches?.history).contents().assumingMemoryBound(to: Int32.self)
-        XCTAssertEqual(saved[10], 5)
-        var result: [(Int, Int, Bool)] = []
-        for i in 0..<min(5, max(0, Int(saved[10]))) {
-            let pair = saved + i * SteelMetalSolver.CompoundPatches.savedStride / 4
-            for slot in 0..<8 {
-                let record = pair + 12 + 24 + 28 * slot
-                if record[24] != 0 { result.append((Int(pair[2]), Int(record[26]), record[27] != 0)) }
-            }
+    private func readSavedHistoryWords(_ solver: SteelMetalSolver, world: Int) throws -> [UInt32] {
+        let saved = try XCTUnwrap(solver.compoundPatches?.history)
+        let stride = SteelMetalSolver.CompoundPatches.savedStride
+        let words = stride / 4
+        let slots = solver.usesSparsePairSlots ? solver.mappedPairSlots : solver.capacity.maxContactPairsPerWorld
+        let worlds = solver.model.worldCount
+        let totalBytes = worlds * slots * stride
+        let allWords: [UInt32]
+        if saved.storageMode == .private {
+            guard let staging = solver.device.makeBuffer(length: totalBytes, options: .storageModeShared),
+                  let cmd = solver.queue.makeCommandBuffer()
+            else { return [] }
+            solver.syncSparseMappings(to: cmd)
+            guard let blit = cmd.makeBlitCommandEncoder() else { return [] }
+            blit.copy(from: saved, sourceOffset: 0, to: staging, destinationOffset: 0, size: totalBytes)
+            blit.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            let ptr = staging.contents().assumingMemoryBound(to: UInt32.self)
+            allWords = Array(UnsafeBufferPointer(start: ptr, count: totalBytes / 4))
+        } else {
+            let ptr = saved.contents().assumingMemoryBound(to: UInt32.self)
+            allWords = Array(UnsafeBufferPointer(start: ptr, count: totalBytes / 4))
         }
-        return result
+        var out = [UInt32](repeating: 0, count: slots * words)
+        for i in 0..<slots {
+            let srcBase = solver.usesSparsePairSlots ? (i * worlds + world) * words : (world * slots + i) * words
+            out.replaceSubrange((i * words)..<((i + 1) * words), with: allWords[srcBase..<(srcBase + words)])
+        }
+        return out
+    }
+
+    private func anchors(_ solver: SteelMetalSolver) throws -> [(leaf: Int, row: Int, matched: Bool)] {
+        let savedWords = try readSavedHistoryWords(solver, world: 0)
+        return savedWords.withUnsafeBufferPointer { buf in
+            let saved = UnsafeRawPointer(buf.baseAddress!).assumingMemoryBound(to: Int32.self)
+            XCTAssertEqual(saved[10], 5)
+            var result: [(Int, Int, Bool)] = []
+            for i in 0..<min(5, max(0, Int(saved[10]))) {
+                let pair = saved + i * SteelMetalSolver.CompoundPatches.savedStride / 4
+                for slot in 0..<8 {
+                    let record = pair + 12 + 24 + 28 * slot
+                    if record[24] != 0 { result.append((Int(pair[2]), Int(record[26]), record[27] != 0)) }
+                }
+            }
+            return result
+        }
     }
 
     func testCompoundFeetPoolLoadsAcrossManifoldsAndRetainAnchorsOnReorder() throws {
@@ -180,14 +215,14 @@ final class SteelSerialCompoundFrictionTests: XCTestCase {
             capacity: .init(maxRowsPerWorld: 128, maxContactPairsPerWorld: 16))
         let dt: Float = 1 / 240
         try engine.run(steps: 3, dt: dt)
-        let saved = try XCTUnwrap(engine.solver.compoundPatches?.history)
         let words = SteelMetalSolver.CompoundPatches.savedStride / 4
         func histories(_ w: Int) -> [Int: [UInt32]] {
-            let p = saved.contents().assumingMemoryBound(to: UInt32.self) + w * 16 * words
+            let worldWords = (try? readSavedHistoryWords(engine.solver, world: w)) ?? []
+            guard worldWords.count >= words else { return [:] }
             var result: [Int: [UInt32]] = [:]
-            for i in 0..<Int(p[10]) {
-                let row = p + i * words
-                result[Int(row[2])] = Array(UnsafeBufferPointer(start: row, count: words))
+            for i in 0..<Int(worldWords[10]) {
+                let start = i * words
+                result[Int(Int32(bitPattern: worldWords[start + 2]))] = Array(worldWords[start..<(start + words)])
             }
             return result
         }

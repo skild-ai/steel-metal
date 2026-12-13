@@ -105,7 +105,8 @@ enum {
     STEEL_ERROR_INTERNAL = 7,
     STEEL_ERROR_NOT_AVAILABLE = 8, /* a component this build does not include (e.g. an importer for a file type) */
     STEEL_ERROR_ASSET = 9,         /* an asset file is unreadable, malformed or inconsistent */
-    STEEL_ERROR_UNSUPPORTED_FEATURE = 10 /* the model uses a feature the solver cannot represent */
+    STEEL_ERROR_UNSUPPORTED_FEATURE = 10, /* the model uses a feature the solver cannot represent */
+    STEEL_ERROR_ROW_CAPACITY = 11         /* constraint rows exceeded max_rows_per_world */
 };
 
 /* Library version, e.g. "0.2.0". Static storage. */
@@ -376,8 +377,8 @@ typedef struct steel_sim_desc {
     float dt;            /* seconds per solver substep */
     uint32_t iterations; /* position iterations */
     uint32_t velocity_iterations;
-    uint32_t max_rows_per_world;          /* constraint row capacity */
-    uint32_t max_contact_pairs_per_world; /* collision pipeline only */
+    uint32_t max_rows_per_world;          /* constraint row capacity (0 = auto-size from model) */
+    uint32_t max_contact_pairs_per_world; /* collision pipeline only (0 = auto-size from model) */
     /* Per-world constraint family budgets. All zero disables family caps; when any is nonzero,
        zero articulation/free_body default to 32/512 and zero propagation inherits their sum. */
     uint32_t articulation_constraint_max;

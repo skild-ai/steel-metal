@@ -49,25 +49,27 @@ kernel void resident_clear_worlds(constant ClearHeader& h [[buffer(0)]],
     ResidentSegment g = segments[s];
     device uint* target = g.target + g.targetBase + world * g.targetStride;
     const device uint* source = g.source + g.sourceBase + world * g.sourceStride;
+    uint targetStep = (g.pad & 0x80000000u) != 0u ? (g.pad & 0x3fffffffu) : 0u;
     for (uint i = 0; i < g.width; ++i) {
         uint word = g.record > 0 ? i % g.record : i;
+        uint idx = targetStep > 0 ? (i / g.record) * targetStep + word : i;
         switch (g.kind) {
         case SEGMENT_ANCHOR:
-            target[i] = word == g.field ? h.stamp : 0u;
+            target[idx] = word == g.field ? h.stamp : 0u;
             break;
         case SEGMENT_FIELD:
             if (word == g.field)
-                target[i] = 0u;
+                target[idx] = 0u;
             break;
         case SEGMENT_REARM:
             if (word == g.field)
-                target[i] = target[i - g.field + g.aux];
+                target[idx] = target[idx - g.field + g.aux];
             break;
         case SEGMENT_TEMPLATE:
-            target[i] = source[i];
+            target[idx] = source[idx];
             break;
         default:
-            target[i] = 0u;
+            target[idx] = 0u;
             break;
         }
     }
@@ -104,19 +106,23 @@ kernel void resident_copy_worlds(constant CopyHeader& h [[buffer(0)]],
     ResidentSegment g = segments[s];
     device uint* target = g.target + g.targetBase + targetWorld[row] * g.targetStride;
     const device uint* source = g.source + g.sourceBase + sourceWorld[row] * g.sourceStride;
+    uint targetStep = (g.pad & 0x80000000u) != 0u ? (g.pad & 0x3fffffffu) : 0u;
+    uint sourceStep = (g.pad & 0x40000000u) != 0u ? (g.pad & 0x3fffffffu) : 0u;
     for (uint i = 0; i < g.width; ++i) {
         uint word = g.record > 0 ? i % g.record : i;
-        uint value = source[i];
+        uint tIdx = targetStep > 0 ? (i / g.record) * targetStep + word : i;
+        uint sIdx = sourceStep > 0 ? (i / g.record) * sourceStep + word : i;
+        uint value = source[sIdx];
         switch (g.kind) {
         case SEGMENT_ANCHOR:
-            target[i] = word == g.field ? value + uint(h.delta) : value;
+            target[tIdx] = word == g.field ? value + uint(h.delta) : value;
             break;
         case SEGMENT_FIELD:
             if (word == g.field)
-                target[i] = value;
+                target[tIdx] = value;
             break;
         default:
-            target[i] = value;
+            target[tIdx] = value;
             break;
         }
     }

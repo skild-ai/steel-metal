@@ -32,6 +32,13 @@ class CapacityError(SteelError):
     status = 3
 
 
+class RowCapacityError(CapacityError):
+    """A world exceeded max_rows_per_world (constraint rows). Raise
+    ``max_rows_per_world`` to at least the demanded row count named in the message."""
+
+    status = 11
+
+
 class NonFiniteStateError(SteelError, FloatingPointError):
     """A step produced NaN or infinite state. The sim is failed until set_state."""
 
@@ -75,8 +82,8 @@ class UnsupportedFeatureError(UnsupportedModelError):
 
 
 _BY_STATUS = {cls.status: cls for cls in (InvalidArgumentError, UnsupportedModelError, CapacityError,
-                                          NonFiniteStateError, MetalError, SimFailedError, NotAvailableError,
-                                          AssetError, UnsupportedFeatureError)}
+                                          RowCapacityError, NonFiniteStateError, MetalError, SimFailedError,
+                                          NotAvailableError, AssetError, UnsupportedFeatureError)}
 
 
 def raise_for_status(status: int, message: str, element: str = "") -> None:

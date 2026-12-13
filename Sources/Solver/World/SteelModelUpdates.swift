@@ -430,15 +430,107 @@ extension SteelMetalSolver {
 
     func invalidateContactHistory(pair id: Int) {
         let rows = SteelWarmLayout.rowsPerPair
-        memset(bWarmStore.contents() + id * rows * 4, 0, rows * 4)
+        let warmBytes = rows * 4
+        if bWarmStore.storageMode == .private {
+            let warmSlot: Int
+            if usesSparseWarmStore {
+                let cap = max(capacity.maxContactPairsPerWorld, 1)
+                let w = id / cap
+                let slot = id - w * cap
+                if slot < mappedPairSlots {
+                    warmSlot = slot * model.worldCount + w
+                } else {
+                    warmSlot = -1
+                }
+            } else {
+                warmSlot = id
+            }
+            if warmSlot >= 0, let cmd = queue.makeCommandBuffer() {
+                syncSparseMappings(to: cmd)
+                if let blit = cmd.makeBlitCommandEncoder() {
+                    blit.fill(buffer: bWarmStore, range: (warmSlot * warmBytes)..<((warmSlot + 1) * warmBytes), value: 0)
+                    blit.endEncoding()
+                }
+                cmd.commit()
+                cmd.waitUntilCompleted()
+            }
+        } else {
+            memset(bWarmStore.contents() + id * warmBytes, 0, warmBytes)
+        }
         if options.frictionModel != .steelMetal {
-            invalidateNewtonAnchors(bFrictionPatches.contents() + id * Self.frictionPatchPairStride)
+            let stride = Self.frictionPatchPairStride
+            let slotIndex: Int
+            if usesSparsePairSlots {
+                let cap = max(capacity.maxContactPairsPerWorld, 1)
+                let w = id / cap
+                let slot = id - w * cap
+                guard slot < mappedPairSlots else { return }
+                slotIndex = slot * model.worldCount + w
+            } else {
+                slotIndex = id
+            }
+            if bFrictionPatches.storageMode == .private {
+                guard let staging = device.makeBuffer(length: stride, options: .storageModeShared),
+                      let cmd1 = queue.makeCommandBuffer()
+                else { return }
+                syncSparseMappings(to: cmd1)
+                if let blit = cmd1.makeBlitCommandEncoder() {
+                    blit.copy(from: bFrictionPatches, sourceOffset: slotIndex * stride, to: staging, destinationOffset: 0, size: stride)
+                    blit.endEncoding()
+                }
+                cmd1.commit()
+                cmd1.waitUntilCompleted()
+                invalidateNewtonAnchors(staging.contents())
+                if let cmd2 = queue.makeCommandBuffer(), let blit = cmd2.makeBlitCommandEncoder() {
+                    blit.copy(from: staging, sourceOffset: 0, to: bFrictionPatches, destinationOffset: slotIndex * stride, size: stride)
+                    blit.endEncoding()
+                    cmd2.commit()
+                    cmd2.waitUntilCompleted()
+                }
+            } else {
+                invalidateNewtonAnchors(bFrictionPatches.contents() + slotIndex * stride)
+            }
         }
     }
 
     private func invalidateCompoundPatchHistory(_ edit: SteelEditedContactHistory, worlds: Set<Int>) {
         guard let saved = compoundPatches?.history else { return }
         let stride = CompoundPatches.savedStride, count = capacity.maxContactPairsPerWorld
+        if saved.storageMode == .private {
+            let activeSlots = mappedPairSlots
+            let totalBytes = model.worldCount * activeSlots * stride
+            guard totalBytes > 0,
+                  let staging = device.makeBuffer(length: totalBytes, options: .storageModeShared),
+                  let cmd1 = queue.makeCommandBuffer()
+            else { return }
+            syncSparseMappings(to: cmd1)
+            if let blit = cmd1.makeBlitCommandEncoder() {
+                blit.copy(from: saved, sourceOffset: 0, to: staging, destinationOffset: 0, size: totalBytes)
+                blit.endEncoding()
+            }
+            cmd1.commit()
+            cmd1.waitUntilCompleted()
+            let step = usesSparsePairSlots ? model.worldCount * stride : stride
+            var modified = false
+            for w in worlds {
+                let base = staging.contents() + (usesSparsePairSlots ? w * stride : w * activeSlots * stride)
+                let header = base.assumingMemoryBound(to: SIMD4<UInt32>.self)
+                for i in 0..<min(Int(header[2].z), activeSlots) {
+                    let pair = base + i * step
+                    let record = pair.assumingMemoryBound(to: SIMD4<Int32>.self)
+                    guard edit.affects(Int(record[0].z), Int(record[0].w), sources: model.contactShapeSources) else { continue }
+                    invalidateNewtonAnchors(pair + 48)
+                    modified = true
+                }
+            }
+            if modified, let cmd2 = queue.makeCommandBuffer(), let blit = cmd2.makeBlitCommandEncoder() {
+                blit.copy(from: staging, sourceOffset: 0, to: saved, destinationOffset: 0, size: totalBytes)
+                blit.endEncoding()
+                cmd2.commit()
+                cmd2.waitUntilCompleted()
+            }
+            return
+        }
         for w in worlds {
             let base = saved.contents() + w * count * stride
             // SavedCompoundPair starts with the key, material, and state. Only entry zero holds the count.

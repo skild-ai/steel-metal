@@ -24,13 +24,14 @@ func steelClassify(_ error: Error) -> steel_status {
         return steel_status(STEEL_ERROR_UNSUPPORTED)
     case let error as SteelMetalRunError:
         switch error {
-        case .rowCapacityExceeded, .torsionCapacityExceeded: return steel_status(STEEL_ERROR_CAPACITY)
+        case .rowCapacityExceeded: return steel_status(STEEL_ERROR_ROW_CAPACITY)
+        case .torsionCapacityExceeded: return steel_status(STEEL_ERROR_CAPACITY)
         case .nonFiniteState: return steel_status(STEEL_ERROR_NON_FINITE)
         default: return steel_status(STEEL_ERROR_METAL)
         }
     case let error as SteelStepError:
         switch error {
-        case .rowCapacityExceeded: return steel_status(STEEL_ERROR_CAPACITY)
+        case .rowCapacityExceeded: return steel_status(STEEL_ERROR_ROW_CAPACITY)
         case .nonFiniteState: return steel_status(STEEL_ERROR_NON_FINITE)
         }
     case let error as SteelResidentError:
@@ -801,9 +802,6 @@ final class SteelSimulation {
             throw SteelCError.invalid("dt must be finite and positive (got \(desc.dt))")
         }
         guard desc.iterations >= 1 else { throw SteelCError.invalid("iterations must be at least 1") }
-        guard desc.max_rows_per_world >= 1, desc.max_contact_pairs_per_world >= 1 else {
-            throw SteelCError.invalid("row and contact pair capacities must be at least 1")
-        }
         let mode = try desc.resolvedSolveMode()
         let useColored = mode == .colored
         let (response, requestedOptions) = try desc.solverSettings(scene: builder.imported?.description.solver, mode: mode)
@@ -833,10 +831,15 @@ final class SteelSimulation {
             throw SteelCError(Int32(STEEL_ERROR_METAL), "no Metal device")
         }
         let worlds = Int(desc.worlds)
-        let capacity = SteelCapacity(
-            maxRowsPerWorld: Int(desc.max_rows_per_world),
-            maxContactPairsPerWorld: Int(desc.max_contact_pairs_per_world), constraintFamilies: familyLimits)
         let collisionPairBudget = desc.collision_pair_budget == 0 ? nil : Int(desc.collision_pair_budget)
+        func resolvedCapacity(for model: SteelModel) -> SteelCapacity {
+            let auto = SteelCapacity.recommended(for: model, constraintFamilies: familyLimits)
+            return SteelCapacity(
+                maxRowsPerWorld: desc.max_rows_per_world == 0 ? auto.maxRowsPerWorld : Int(desc.max_rows_per_world),
+                maxContactPairsPerWorld: desc.max_contact_pairs_per_world == 0
+                    ? auto.maxContactPairsPerWorld : Int(desc.max_contact_pairs_per_world),
+                constraintFamilies: familyLimits)
+        }
         if useColored {
             guard collisionPairBudget == nil else { throw Self.unsupportedColored("collision pair budget") }
             guard desc.contacts == STEEL_CONTACTS_AUTO,
@@ -894,6 +897,7 @@ final class SteelSimulation {
             principalRotation = compiled.principalRotation
             let linkFriction = try Self.applyWorldParameters(desc, to: &model)
             options = compiled.options
+            let capacity = resolvedCapacity(for: model)
             if let binding = compiled.contacts {
                 model.setContactPatchLinkFriction(linkFriction)
                 let pipeline = try SteelCollisionPipeline(
@@ -986,6 +990,7 @@ final class SteelSimulation {
                 model.contactShapeAdhesion = builder.shapes.map { SIMD2($0.adhesion, $0.contactGap ?? options.contactMargin / 2) }
                 if builder.ground.enabled { model.contactShapeAdhesion.append(SIMD2(builder.groundAdhesion, builder.groundContactGap ?? options.contactMargin / 2)) }
             }
+            let capacity = resolvedCapacity(for: model)
             backend = .serial(
                 try SteelResidentSolver(
                     model: model, initialState: SteelState(model: model),
@@ -994,6 +999,7 @@ final class SteelSimulation {
                     configuration: configuration, failurePolicy: policy),
                 contacts: steel_contacts(STEEL_CONTACTS_PIPELINE))
         } else {
+            let capacity = resolvedCapacity(for: model)
             backend = .serial(
                 try SteelResidentSolver(
                     model: model, initialState: SteelState(model: model), options: options,

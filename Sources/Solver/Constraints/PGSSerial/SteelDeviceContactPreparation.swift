@@ -97,8 +97,10 @@ final class SteelDeviceContactPreparation {
             + "#define WARM_ROWS \(SteelWarmLayout.rowsPerPair)\n"
             + "#define POINT_ROWS \(SteelWarmLayout.pointRowsPerPair)\n"
             + "#define CONTACT_ROWS \(SteelWarmLayout.rowsPerContact)\n"
-            + "#define ANCHOR_WORDS \(SteelMetalSolver.patchFrictionAnchorStride / 4)\n"
+            + "#define ANCHOR_WORDS \(solver.options.frictionModel == .steelMetal ? SteelMetalSolver.patchFrictionAnchorStride / 4 : 0)\n"
             + "#define NEWTON_PATCH_WORDS \(newtonPatchWords)\n"
+            + "#define NEWTON_PATCH_SLOT_MAJOR \(solver.usesSparsePairSlots ? 1 : 0)\n"
+            + "#define WARM_SLOT_MAJOR \(solver.usesSparseWarmStore ? 1 : 0)\n"
             + "#define NEWTON_WARM_NORMALS \(solver.bNewtonWarmNormals != nil ? 1 : 0)\n"
         let source = try [constants, SteelShaderResources.source("Shared/ContactHistory"),
                           SteelShaderResources.source("Serial/ContactPrepare")].joined(separator: "\n")
@@ -143,7 +145,7 @@ final class SteelDeviceContactPreparation {
         counts = try zeros(model.worldCount * 4)
         keys = try zeros(capacity * 8)
         occupied = try zeros(capacity * 4)
-        features = try zeros(capacity * 32)
+        features = try solver.makeAuxiliaryPairSlotBuffer(count: capacity, bytesPerSlot: 32, label: "contact preparation features")
         reserved = try zeros(capacity * 4)
         totalPairs = try zeros(4)
         solveDispatch = try zeros(24)
@@ -151,7 +153,7 @@ final class SteelDeviceContactPreparation {
         bodyA = try zeros(capacity * 4)
         bodyB = try zeros(capacity * 4)
         identities = try zeros(capacity * 4)
-        slots = try zeros(capacity * 32)
+        slots = try solver.makeAuxiliaryPairSlotBuffer(count: capacity, bytesPerSlot: 32, label: "contact preparation slots")
         worlds = try zeros(capacity * 4)
         errors = try zeros(4)
         dispatchArgs = try zeros(12)

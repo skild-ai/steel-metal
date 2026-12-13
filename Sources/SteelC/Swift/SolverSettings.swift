@@ -102,7 +102,14 @@ extension steel_sim_desc {
         options.nesterovMomentum = try flag(nesterov, preset: options.nesterovMomentum, name: "nesterov")
 
         if let v = try nonNegativeFinite(speculative_contact_gap_max, name: "speculative_contact_gap_max") {
-            options.speculativeContactGapMax = v
+            options.speculativeContactGapMax = v > 0 ? v : nil
+        } else if options.speculativeContactGapMax == nil && mode == .serial {
+            // Default normal-range velocity-gated speculative gap (1.5 cm) with normal-only
+            // gating beyond 2 mm under Newton friction so non-touching speculative pairs do not spam friction rows.
+            options.speculativeContactGapMax = 0.015
+            if options.frictionModel != .steelMetal && contact_friction_gap_max.isNaN && options.contactFrictionGapMax == .infinity {
+                options.contactFrictionGapMax = 0.002
+            }
         }
         if let v = try nonNegativeFinite(mass_matrix_relative_load, name: "mass_matrix_relative_load") {
             options.massMatrixRelativeLoad = v

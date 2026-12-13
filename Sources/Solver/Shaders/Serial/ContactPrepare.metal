@@ -124,14 +124,32 @@ kernel void contact_page_metadata(constant uint4& layout [[buffer(0)]],
     }
     if (duplicate) atomic_fetch_or_explicit(errors, 8u, memory_order_relaxed);
 }
-inline void contact_clear_newton_history(uint id, device uint* frictionPatches, device float4* warmNormals) {
+inline uint contact_patch_slot(uint id, constant PrepareParams& p) {
+#if NEWTON_PATCH_SLOT_MAJOR
+    uint w = id / p.capacity;
+    return (id - w * p.capacity) * p.worlds + w;
+#else
+    return id;
+#endif
+}
+inline uint contact_warm_slot(uint id, constant PrepareParams& p) {
+#if WARM_SLOT_MAJOR
+    uint w = id / p.capacity;
+    return (id - w * p.capacity) * p.worlds + w;
+#else
+    return id;
+#endif
+}
+inline void contact_clear_newton_history(uint id, constant PrepareParams& p, device uint* frictionPatches, device float4* warmNormals) {
 #if NEWTON_PATCH_WORDS > 0
+    uint patchSlot = contact_patch_slot(id, p);
     for (uint r = 0; r < NEWTON_PATCH_WORDS; ++r)
-        frictionPatches[id * NEWTON_PATCH_WORDS + r] = 0;
+        frictionPatches[patchSlot * NEWTON_PATCH_WORDS + r] = 0;
 #endif
 #if NEWTON_WARM_NORMALS
+    uint normalSlot = contact_patch_slot(id, p);
     for (uint k = 0; k < 8; ++k)
-        warmNormals[id * 8 + k] = float4(0);
+        warmNormals[normalSlot * 8 + k] = float4(0);
 #endif
 }
 
@@ -307,7 +325,7 @@ kernel void contact_world_validate(constant PrepareParams& p [[buffer(0)]],
         pairWorld[base + i] = int(w);
         identity[base + i] = -1;
         for (uint k = 0; k < 8; ++k)
-            slots[(base + i) * 8 + k] = int(k);
+            slots[contact_patch_slot(base + i, p) * 8 + k] = int(k);
     }
     // Restore producer order independent of atomic scatter order. Heapsort
     // bounds large single-world preparation by O(n log n), without a size path.
@@ -450,16 +468,20 @@ kernel void contact_world_prepare(constant PrepareParams& p [[buffer(0)]],
             reserved[id] = 1;
             occupied[id] = 0;
             oldKeys[id] = shapes[src];
+            uint warmSlot = contact_warm_slot(uint(id), p);
             for (uint r = 0; r < WARM_ROWS; ++r)
-                warm[id * WARM_ROWS + r] = 0;
+                warm[warmSlot * WARM_ROWS + r] = 0;
             for (uint r = 0; r < ANCHOR_WORDS; ++r)
-                anchors[id * ANCHOR_WORDS + r] = 0;
-            contact_clear_newton_history(uint(id), frictionPatches, warmNormals);
+                anchors[warmSlot * ANCHOR_WORDS + r] = 0;
+            contact_clear_newton_history(uint(id), p, frictionPatches, warmNormals);
         }
-        contact_assign_feature_slots(contactCounts[src], features + src * 8, slots + (base + i) * 8,
-                                     occupied[id], oldFeatures + id * 8, warm + id * WARM_ROWS,
-                                     anchors + id * ANCHOR_WORDS,
-                                     frictionPatches + id * NEWTON_PATCH_WORDS, warmNormals + id * 8);
+        uint warmSlot = contact_warm_slot(uint(id), p);
+        uint patchSlot = contact_patch_slot(uint(id), p);
+        uint activeSlot = contact_patch_slot(base + i, p);
+        contact_assign_feature_slots(contactCounts[src], features + src * 8, slots + activeSlot * 8,
+                                     occupied[id], oldFeatures + patchSlot * 8, warm + warmSlot * WARM_ROWS,
+                                     anchors + warmSlot * ANCHOR_WORDS,
+                                     frictionPatches + patchSlot * NEWTON_PATCH_WORDS, warmNormals + patchSlot * 8);
     }
     for (uint j = 0; j < historyState[w].y; ++j)
         if (!reserved[base + j])
@@ -520,8 +542,9 @@ kernel void contact_world_compact(constant PrepareParams& p [[buffer(0)]],
         outB[to] = inB[from];
         outIdentity[to] = inIdentity[from];
         outWorld[to] = int(world);
+        uint fromSlot = contact_patch_slot(from, p);
         for (uint k = 0; k < 8; ++k)
-            outSlots[to * 8 + k] = inSlots[from * 8 + k];
+            outSlots[to * 8 + k] = inSlots[fromSlot * 8 + k];
     }
 }
 
@@ -744,7 +767,7 @@ kernel void contact_pairs_identify(constant PrepareParams& p [[buffer(0)]],
     bodyB[base + i] = b;
     pairWorld[base + i] = int(w);
     for (uint k = 0; k < 8; ++k)
-        slots[(base + i) * 8 + k] = int(k);
+        slots[contact_patch_slot(base + i, p) * 8 + k] = int(k);
     // Producer keys must be unique within a world.
     key = keys[src];
     bool duplicate;
@@ -836,11 +859,12 @@ kernel void contact_pairs_allocate(constant PrepareParams& p [[buffer(0)]],
         reserved[id] = 1;
         occupied[id] = 0;
         oldKeys[id] = shapes[sources[base + i]];
+        uint warmSlot = contact_warm_slot(id, p);
         for (uint r = 0; r < WARM_ROWS; ++r)
-            warm[id * WARM_ROWS + r] = 0;
+            warm[warmSlot * WARM_ROWS + r] = 0;
         for (uint r = 0; r < ANCHOR_WORDS; ++r)
-            anchors[id * ANCHOR_WORDS + r] = 0;
-        contact_clear_newton_history(id, frictionPatches, warmNormals);
+            anchors[warmSlot * ANCHOR_WORDS + r] = 0;
+        contact_clear_newton_history(id, p, frictionPatches, warmNormals);
         atomic_fetch_max_explicit(&highest, id - base + 1, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -872,10 +896,13 @@ kernel void contact_pairs_slots(constant PrepareParams& p [[buffer(0)]],
     int id = identity[base + i];
     if (id < 0)
         return;
-    contact_assign_feature_slots(contactCounts[src], features + src * 8, slots + (base + i) * 8,
-                                 occupied[id], oldFeatures + id * 8, warm + id * WARM_ROWS,
-                                 anchors + id * ANCHOR_WORDS,
-                                 frictionPatches + id * NEWTON_PATCH_WORDS, warmNormals + id * 8);
+    uint warmSlot = contact_warm_slot(uint(id), p);
+    uint patchSlot = contact_patch_slot(uint(id), p);
+    uint activeSlot = contact_patch_slot(base + i, p);
+    contact_assign_feature_slots(contactCounts[src], features + src * 8, slots + activeSlot * 8,
+                                 occupied[id], oldFeatures + patchSlot * 8, warm + warmSlot * WARM_ROWS,
+                                 anchors + warmSlot * ANCHOR_WORDS,
+                                 frictionPatches + patchSlot * NEWTON_PATCH_WORDS, warmNormals + patchSlot * 8);
 }
 
 kernel void contact_pairs_release(constant PrepareParams& p [[buffer(0)]],
@@ -916,6 +943,7 @@ kernel void contact_pairs_compact(constant PrepareParams& p [[buffer(0)]],
     outB[to] = inB[from];
     outIdentity[to] = inIdentity[from];
     outWorld[to] = int(w);
+    uint fromSlot = contact_patch_slot(from, p);
     for (uint k = 0; k < 8; ++k)
-        outSlots[to * 8 + k] = inSlots[from * 8 + k];
+        outSlots[to * 8 + k] = inSlots[fromSlot * 8 + k];
 }

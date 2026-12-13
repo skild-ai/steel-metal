@@ -294,23 +294,65 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
         let shape = Int32(try compiled.model.editedCollider(body: 0, slot: 0).source)
         let edited = try XCTUnwrap(slots.first { keys[$0].x == shape || keys[$0].y == shape })
         let other = try XCTUnwrap(slots.first { $0 != edited })
-        let impulses = resident.solver.bWarmStore.contents().assumingMemoryBound(to: Float.self)
-        func anchor(_ slot: Int) -> UnsafeMutablePointer<SIMD4<Float>> {
-            let pair = resident.solver.bFrictionPatches.contents() + slot * SteelMetalSolver.frictionPatchPairStride
-            return (pair + 96).assumingMemoryBound(to: SIMD4<Float>.self)
+        func readBuffer(_ buf: MTLBuffer, offset: Int, count: Int) throws -> Data {
+            if buf.storageMode != .private {
+                return Data(bytes: buf.contents() + offset, count: count)
+            }
+            let staging = try XCTUnwrap(resident.device.makeBuffer(length: count, options: .storageModeShared))
+            let cmd = try XCTUnwrap(resident.commandQueue.makeCommandBuffer())
+            resident.solver.syncSparseMappings(to: cmd)
+            let blit = try XCTUnwrap(cmd.makeBlitCommandEncoder())
+            blit.copy(from: buf, sourceOffset: offset, to: staging, destinationOffset: 0, size: count)
+            blit.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            return Data(bytes: staging.contents(), count: count)
+        }
+        func writeBuffer(_ buf: MTLBuffer, offset: Int, data: Data) throws {
+            if buf.storageMode != .private {
+                data.withUnsafeBytes { buf.contents().advanced(by: offset).copyMemory(from: $0.baseAddress!, byteCount: data.count) }
+                return
+            }
+            let staging = try XCTUnwrap(data.withUnsafeBytes {
+                resident.device.makeBuffer(bytes: $0.baseAddress!, length: data.count, options: .storageModeShared)
+            })
+            let cmd = try XCTUnwrap(resident.commandQueue.makeCommandBuffer())
+            resident.solver.syncSparseMappings(to: cmd)
+            let blit = try XCTUnwrap(cmd.makeBlitCommandEncoder())
+            blit.copy(from: staging, sourceOffset: 0, to: buf, destinationOffset: offset, size: data.count)
+            blit.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
         }
         // Seed every component so this detects a stale tangent even when the bodies are at rest.
         for slot in slots {
-            impulses[slot * SteelWarmLayout.rowsPerPair] = 9
-            for i in 1...3 { anchor(slot)[i] = SIMD4(1, 2, 3, 4) }
+            var impulse: Float = 9
+            try writeBuffer(resident.solver.bWarmStore, offset: slot * SteelWarmLayout.rowsPerPair * 4,
+                            data: Data(bytes: &impulse, count: 4))
+            var v = SIMD4<Float>(1, 2, 3, 4)
+            let base = slot * SteelMetalSolver.frictionPatchPairStride + 96
+            for i in 1...3 {
+                try writeBuffer(resident.solver.bFrictionPatches, offset: base + i * 16,
+                                data: Data(bytes: &v, count: 16))
+            }
         }
         try resident.updateShapeMaterial(body: 0, friction: 0.2)
         XCTAssertNotEqual(live[edited], 0)
-        XCTAssertEqual(impulses[edited * SteelWarmLayout.rowsPerPair], 0)
-        XCTAssertEqual(impulses[other * SteelWarmLayout.rowsPerPair], 9)
+        let editedImpulse = try readBuffer(resident.solver.bWarmStore, offset: edited * SteelWarmLayout.rowsPerPair * 4, count: 4)
+            .withUnsafeBytes { $0.load(as: Float.self) }
+        let otherImpulse = try readBuffer(resident.solver.bWarmStore, offset: other * SteelWarmLayout.rowsPerPair * 4, count: 4)
+            .withUnsafeBytes { $0.load(as: Float.self) }
+        XCTAssertEqual(editedImpulse, 0)
+        XCTAssertEqual(otherImpulse, 9)
         for i in 1...3 {
-            XCTAssertEqual(anchor(edited)[i], SIMD4(1, 2, 3, 0))
-            XCTAssertEqual(anchor(other)[i], SIMD4(1, 2, 3, 4))
+            let ea = try readBuffer(resident.solver.bFrictionPatches,
+                                    offset: edited * SteelMetalSolver.frictionPatchPairStride + 96 + i * 16, count: 16)
+                .withUnsafeBytes { $0.load(as: SIMD4<Float>.self) }
+            let oa = try readBuffer(resident.solver.bFrictionPatches,
+                                    offset: other * SteelMetalSolver.frictionPatchPairStride + 96 + i * 16, count: 16)
+                .withUnsafeBytes { $0.load(as: SIMD4<Float>.self) }
+            XCTAssertEqual(ea, SIMD4(1, 2, 3, 0))
+            XCTAssertEqual(oa, SIMD4(1, 2, 3, 4))
         }
     }
 
@@ -323,11 +365,41 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
             capacity: SteelCapacity(maxRowsPerWorld: 32, maxContactPairsPerWorld: 1), contactStorage: .externalOnly)
         let queue = try XCTUnwrap(gpu.device.makeCommandQueue())
         let device = gpu.device
+        let warmBytes = gpu.usesSparseWarmStore
+            ? compiled.model.worldCount * gpu.mappedPairSlots * SteelWarmLayout.rowsPerPair * 4
+            : gpu.bWarmStore.length
+        func readWarm() throws -> Data {
+            if gpu.bWarmStore.storageMode != .private {
+                return Data(bytes: gpu.bWarmStore.contents(), count: warmBytes)
+            }
+            let staging = try XCTUnwrap(device.makeBuffer(length: warmBytes, options: .storageModeShared))
+            let cmd = try XCTUnwrap(gpu.queue.makeCommandBuffer())
+            gpu.syncSparseMappings(to: cmd)
+            let blit = try XCTUnwrap(cmd.makeBlitCommandEncoder())
+            blit.copy(from: gpu.bWarmStore, sourceOffset: 0, to: staging, destinationOffset: 0, size: warmBytes)
+            blit.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            return Data(bytes: staging.contents(), count: warmBytes)
+        }
         for kind in 0..<7 {
             let preparation = try SteelDeviceContactPreparation(solver: gpu)
-            let warm = gpu.bWarmStore.contents().assumingMemoryBound(to: Float.self)
-            for i in 0..<gpu.bWarmStore.length / 4 { warm[i] = Float(i + 1) }
-            let saved = Data(bytes: gpu.bWarmStore.contents(), count: gpu.bWarmStore.length)
+            let seed = (0..<(warmBytes / 4)).map { Float($0 + 1) }
+            let saved = seed.withUnsafeBytes { Data($0) }
+            if gpu.bWarmStore.storageMode != .private {
+                saved.withUnsafeBytes { gpu.bWarmStore.contents().copyMemory(from: $0.baseAddress!, byteCount: warmBytes) }
+            } else {
+                let staging = try XCTUnwrap(saved.withUnsafeBytes {
+                    device.makeBuffer(bytes: $0.baseAddress!, length: warmBytes, options: .storageModeShared)
+                })
+                let cmd = try XCTUnwrap(gpu.queue.makeCommandBuffer())
+                gpu.syncSparseMappings(to: cmd)
+                let blit = try XCTUnwrap(cmd.makeBlitCommandEncoder())
+                blit.copy(from: staging, sourceOffset: 0, to: gpu.bWarmStore, destinationOffset: 0, size: warmBytes)
+                blit.endEncoding()
+                cmd.commit()
+                cmd.waitUntilCompleted()
+            }
             func batch(invalid: Bool) -> RigidContactMetalBatch {
                 let world: Int32 = invalid && kind == 0 ? 2 : 0
                 let count: UInt32 = invalid && kind == 1 ? 9 : (invalid && kind == 2 ? 2 : 1)
@@ -346,7 +418,9 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
                 return RigidContactMetalBatch(storage: storage, header: buffer(header, device: device))
             }
             let command = try XCTUnwrap(queue.makeCommandBuffer())
+            gpu.syncSparseMappings(to: command)
             let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
+            gpu.useSparseResources(on: encoder)
             try preparation.encode(batch(invalid: true), into: encoder)
             try preparation.encode(batch(invalid: false), into: encoder)
             encoder.endEncoding()
@@ -354,7 +428,7 @@ final class SteelDeviceContactPreparationTests: XCTestCase {
             command.waitUntilCompleted()
             XCTAssertEqual(command.status, .completed)
             XCTAssertNotEqual(preparation.errors.contents().assumingMemoryBound(to: UInt32.self)[0], 0, "case \(kind)")
-            XCTAssertEqual(Data(bytes: gpu.bWarmStore.contents(), count: gpu.bWarmStore.length), saved, "case \(kind)")
+            XCTAssertEqual(try readWarm(), saved, "case \(kind)")
         }
     }
 
