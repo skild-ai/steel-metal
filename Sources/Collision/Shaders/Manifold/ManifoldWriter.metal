@@ -35,12 +35,12 @@ inline float contact_core_radius(uint type, float4 size) {
 // the SIMD group that produced it. Both pass through the same admission and
 // body-local anchor conversion below.
 struct NPManifoldView {
-    thread NPContact* primitive;
+    threadgroup NPContact* primitive;
     threadgroup MeshContactRow* mesh;
     int count;
     float3 normalBA;
     // A primitive patch whose contacts carry their own normals (A to B), or null.
-    thread float3* pointNormals = nullptr;
+    threadgroup float3* pointNormals = nullptr;
 
     NPContact contact(int i) const {
         if (!mesh) return primitive[i];
