@@ -35,6 +35,7 @@ final class SteelDeviceContactPreparation {
     private var pages: ContactPages?
     private var physicalPairCapacity = 0
     private let lookup, lookupNew, freeList: MTLBuffer
+    private let maxHashCapacity: Int
     /// Few worlds with many pairs prepare pair-parallel; many small worlds
     /// keep one serial owner per world, which is cheaper at that scale.
     let pairParallel: Bool
@@ -138,9 +139,15 @@ final class SteelDeviceContactPreparation {
         let model = solver.model, capacity = solver.externalPairCapacity
         var hashCapacity = 1
         while hashCapacity < solver.capacity.maxContactPairsPerWorld * 2 { hashCapacity *= 2 }
-        lookup = try zeros(model.worldCount * hashCapacity * 8)
-        lookupNew = try zeros(model.worldCount * hashCapacity * 8)
-        freeList = try zeros(capacity * 4)
+        maxHashCapacity = hashCapacity
+        if !pairParallel && solver.usesSparsePairSlots {
+            lookup = try solver.makeAuxiliaryPairSlotBuffer(
+                count: capacity, bytesPerSlot: 32, label: "contact preparation lookup")
+        } else {
+            lookup = try zeros(model.worldCount * hashCapacity * 8)
+        }
+        lookupNew = pairParallel ? try zeros(model.worldCount * hashCapacity * 8) : try zeros(8)
+        freeList = pairParallel ? try zeros(capacity * 4) : try zeros(4)
         historyState = try zeros(model.worldCount * 8)
         counts = try zeros(model.worldCount * 4)
         keys = try zeros(capacity * 8)
@@ -291,6 +298,13 @@ final class SteelDeviceContactPreparation {
             bind([historyState, reserved, occupied, errors])
             dispatch(pairsRelease, worldCount * capacity)
         } else {
+            if solver.usesSparsePairSlots {
+                var activeHash = 2
+                while activeHash < solver.mappedPairSlots * 2 { activeHash *= 2 }
+                parameters.hashCapacity = UInt32(min(maxHashCapacity, activeHash))
+            } else {
+                parameters.hashCapacity = UInt32(maxHashCapacity)
+            }
             encoder.setBuffer(counts, offset: 0, index: 0)
             encoder.setBuffer(header, offset: 0, index: 1)
             encoder.setBuffer(dispatchArgs, offset: 0, index: 2)
@@ -322,6 +336,7 @@ final class SteelDeviceContactPreparation {
             encoder.setBuffer(solver.bFrictionPatches, offset: 0, index: 23)
             encoder.setBuffer(solver.bNewtonWarmNormals ?? solver.bWarmStore, offset: 0, index: 24)
             encoder.setBuffer(historyKeys, offset: 0, index: 25)
+            encoder.setBuffer(solver.bRowCount, offset: solver.model.worldCount * 4 * 4, index: 26)
             dispatch(validate, solver.model.worldCount)
             encoder.setBuffer(historyKeys, offset: 0, index: 3)
             dispatch(prepare, solver.model.worldCount)

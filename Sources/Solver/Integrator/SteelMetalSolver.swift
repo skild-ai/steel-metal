@@ -1772,7 +1772,9 @@ public final class SteelMetalSolver {
             try ensureMappedRowCapacity(initialRows)
         }
         if !sparsePairSlotEntries.isEmpty {
-            let initialSlots = min(capacity.maxContactPairsPerWorld, model.worldCount >= 64 ? 2 : 16)
+            let initialSlots = min(
+                capacity.maxContactPairsPerWorld,
+                model.worldCount >= 256 ? 1 : (model.worldCount >= 64 ? 2 : 16))
             try ensureMappedPairSlots(initialSlots)
         }
         if !sparseTotalPairEntries.isEmpty {
