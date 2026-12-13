@@ -16,7 +16,9 @@ enum MeshSDFGPUCook {
     private struct Pipeline: @unchecked Sendable {
         let device: MTLDevice
         let queue: MTLCommandQueue
-        let state: MTLComputePipelineState
+        let denseState: MTLComputePipelineState
+        let selectBricksState: MTLComputePipelineState
+        let bricksState: MTLComputePipelineState
     }
 
     private static let pipeline: Pipeline? = {
@@ -29,18 +31,41 @@ enum MeshSDFGPUCook {
             options.fastMathEnabled = false
         }
         guard let library = try? device.makeLibrary(source: source, options: options),
-              let function = library.makeFunction(name: "mesh_sdf_cook"),
-              let state = try? device.makeComputePipelineState(function: function) else { return nil }
-        return Pipeline(device: device, queue: queue, state: state)
+              let denseFn = library.makeFunction(name: "mesh_sdf_cook"),
+              let selectFn = library.makeFunction(name: "mesh_sdf_select_bricks"),
+              let bricksFn = library.makeFunction(name: "mesh_sdf_cook_bricks"),
+              let denseState = try? device.makeComputePipelineState(function: denseFn),
+              let selectBricksState = try? device.makeComputePipelineState(function: selectFn),
+              let bricksState = try? device.makeComputePipelineState(function: bricksFn) else { return nil }
+        return Pipeline(
+            device: device, queue: queue, denseState: denseState,
+            selectBricksState: selectBricksState, bricksState: bricksState)
     }()
 
-    /// The grid `origin + voxel * (x, y, z)`, x fastest, or nil without a usable GPU.
-    static func distances(field: TriangleMeshDistanceField, queries: TriangleMeshCookingQueries,
-                          origin: F3, cell: F3, dims: SIMD3<Int>) -> [Float]? {
-        guard let pipeline, !field.triangles.isEmpty else { return nil }
-        let device = pipeline.device
+    private struct UploadedHierarchy {
+        let buffers: [MTLBuffer]  // [nodeA, nodeB, nodeC, nodeD, leaves, v, t, fn, vn, en]
+        let root: UInt32
+        let nodeCount: UInt32
+        let triangleCount: UInt32
+        let signMethod: UInt32
+    }
+
+    private struct Params {
+        var originVoxel: SIMD4<Float>
+        var cell: SIMD4<Float>     // per-axis cell size
+        var dims: SIMD4<UInt32>    // x, y, z (or brickCount for bricks), sign method (0 pseudonormal, 1 winding)
+        var counts: SIMD4<UInt32>  // root, nodes, triangles, first voxel
+    }
+
+    private static func uploadHierarchy(
+        device: MTLDevice,
+        field: TriangleMeshDistanceField,
+        queries: TriangleMeshCookingQueries
+    ) -> UploadedHierarchy? {
+        guard !field.triangles.isEmpty else { return nil }
         let flat = queries.flatNodes
         let nodeCount = flat.lower.count
+        guard flat.leafTriangles.count < 1 << 28, flat.leafCount.allSatisfy({ $0 < 16 }) else { return nil }
         func pack(_ v: F3, _ w: Float) -> SIMD4<Float> { SIMD4(v, w) }
         var nodeA = [SIMD4<Float>](), nodeB = [SIMD4<Float>](), nodeC = [SIMD4<Float>](), nodeD = [SIMD4<Float>]()
         nodeA.reserveCapacity(nodeCount); nodeB.reserveCapacity(nodeCount)
@@ -51,7 +76,6 @@ enum MeshSDFGPUCook {
             nodeC.append(pack(flat.centroid[i], flat.radius[i]))
             nodeD.append(pack(flat.areaVector[i], Float(bitPattern: flat.leafStart[i] | (flat.leafCount[i] << 28))))
         }
-        guard flat.leafTriangles.count < 1 << 28, flat.leafCount.allSatisfy({ $0 < 16 }) else { return nil }
         let vertices = field.vertices.map { SIMD4<Float>($0, 0) }
         let triangles = field.triangles.map { SIMD4<UInt32>(UInt32($0.x), UInt32($0.y), UInt32($0.z), 0) }
         let faceNormals = field.faceNormals.map { SIMD4<Float>($0, 0) }
@@ -64,40 +88,50 @@ enum MeshSDFGPUCook {
                 edgeNormals.append(SIMD4(field.edgeNormals[key] ?? field.faceNormals[t], 0))
             }
         }
-        // At least 16 bytes for every binding, filled with only the array's own bytes.
-        func buffer<T>(_ array: [T]) -> MTLBuffer? {
+        func makeBuffer<T>(_ array: [T]) -> MTLBuffer? {
             array.withUnsafeBytes { bytes in
                 guard let buffer = device.makeBuffer(length: max(bytes.count, 16), options: .storageModeShared) else { return nil }
                 if let base = bytes.baseAddress, bytes.count > 0 { buffer.contents().copyMemory(from: base, byteCount: bytes.count) }
                 return buffer
             }
         }
-        let count = dims.x * dims.y * dims.z
-        guard let a = buffer(nodeA), let b = buffer(nodeB), let c = buffer(nodeC), let d = buffer(nodeD),
-              let leaves = buffer(flat.leafTriangles.isEmpty ? [UInt32(0)] : flat.leafTriangles),
-              let v = buffer(vertices), let t = buffer(triangles), let fn = buffer(faceNormals),
-              let vn = buffer(vertexNormals), let en = buffer(edgeNormals),
-              let out = device.makeBuffer(length: count * MemoryLayout<Float>.stride, options: .storageModeShared)
+        guard let a = makeBuffer(nodeA), let b = makeBuffer(nodeB), let c = makeBuffer(nodeC), let d = makeBuffer(nodeD),
+              let leaves = makeBuffer(flat.leafTriangles.isEmpty ? [UInt32(0)] : flat.leafTriangles),
+              let v = makeBuffer(vertices), let t = makeBuffer(triangles), let fn = makeBuffer(faceNormals),
+              let vn = makeBuffer(vertexNormals), let en = makeBuffer(edgeNormals)
         else { return nil }
-        struct Params {
-            var originVoxel: SIMD4<Float>
-            var cell: SIMD4<Float>  // per-axis cell size
-            var dims: SIMD4<UInt32>  // x, y, z, sign method (0 pseudonormal, 1 winding)
-            var counts: SIMD4<UInt32>  // root, nodes, triangles, first voxel
-        }
+        return UploadedHierarchy(
+            buffers: [a, b, c, d, leaves, v, t, fn, vn, en],
+            root: UInt32(flat.root),
+            nodeCount: UInt32(nodeCount),
+            triangleCount: UInt32(field.triangles.count),
+            signMethod: field.signMethod == .windingNumber ? 1 : 0)
+    }
+
+    private static func cookDense(
+        pipeline: Pipeline,
+        hierarchy: UploadedHierarchy,
+        origin: F3,
+        cell: F3,
+        dims: SIMD3<Int>
+    ) -> [Float]? {
+        let count = dims.x * dims.y * dims.z
+        guard let out = pipeline.device.makeBuffer(length: max(count * MemoryLayout<Float>.stride, 16),
+                                                   options: .storageModeShared) else { return nil }
         let chunk = 1 << 20
-        let width = pipeline.state.threadExecutionWidth
+        let width = pipeline.denseState.threadExecutionWidth
         var first = 0
         while first < count {
             let n = min(chunk, count - first)
             var params = Params(
                 originVoxel: SIMD4(origin, cell.max()), cell: SIMD4(cell, 0),
-                dims: SIMD4(UInt32(dims.x), UInt32(dims.y), UInt32(dims.z), field.signMethod == .windingNumber ? 1 : 0),
-                counts: SIMD4(UInt32(flat.root), UInt32(nodeCount), UInt32(field.triangles.count), UInt32(first)))
+                dims: SIMD4(UInt32(dims.x), UInt32(dims.y), UInt32(dims.z), hierarchy.signMethod),
+                counts: SIMD4(hierarchy.root, hierarchy.nodeCount, hierarchy.triangleCount, UInt32(first)))
             guard let commands = pipeline.queue.makeCommandBuffer(),
                   let encoder = commands.makeComputeCommandEncoder() else { return nil }
-            encoder.setComputePipelineState(pipeline.state)
-            for (i, buffer) in [a, b, c, d, leaves, v, t, fn, vn, en, out].enumerated() { encoder.setBuffer(buffer, offset: 0, index: i) }
+            encoder.setComputePipelineState(pipeline.denseState)
+            for (i, buffer) in hierarchy.buffers.enumerated() { encoder.setBuffer(buffer, offset: 0, index: i) }
+            encoder.setBuffer(out, offset: 0, index: 10)
             encoder.setBytes(&params, length: MemoryLayout<Params>.stride, index: 11)
             encoder.dispatchThreads(MTLSize(width: n, height: 1, depth: 1),
                                     threadsPerThreadgroup: MTLSize(width: min(4 * width, 256), height: 1, depth: 1))
@@ -109,6 +143,132 @@ enum MeshSDFGPUCook {
         }
         let pointer = out.contents().bindMemory(to: Float.self, capacity: count)
         return Array(UnsafeBufferPointer(start: pointer, count: count))
+    }
+
+    /// The grid `origin + voxel * (x, y, z)`, x fastest, or nil without a usable GPU.
+    static func distances(field: TriangleMeshDistanceField, queries: TriangleMeshCookingQueries,
+                          origin: F3, cell: F3, dims: SIMD3<Int>) -> [Float]? {
+        guard let pipeline,
+              let hierarchy = uploadHierarchy(device: pipeline.device, field: field, queries: queries) else { return nil }
+        return cookDense(pipeline: pipeline, hierarchy: hierarchy, origin: origin, cell: cell, dims: dims)
+    }
+
+    /// Three-stage sparse GPU cook sharing one BVH upload:
+    /// 1) cooks the 8× coarse grid (`mesh_sdf_cook`),
+    /// 2) selects active narrow-band bricks on GPU using coarse corners + BVH AABB culling (`mesh_sdf_select_bricks`),
+    /// 3) cooks only active `9×9×9` bricks (`mesh_sdf_cook_bricks`) and quantizes each brick to UInt16 (`mesh_sdf_quantize_bricks`).
+    static func sparseGrid(
+        field: TriangleMeshDistanceField,
+        queries: TriangleMeshCookingQueries,
+        origin: F3,
+        cell: F3,
+        dims: SIMD3<Int>,
+        band: Float,
+        interiorBand: Float? = nil
+    ) -> MeshSDF.SparseGrid? {
+        guard let pipeline,
+              let hierarchy = uploadHierarchy(device: pipeline.device, field: field, queries: queries) else { return nil }
+        let brickDims = MeshSDF.SparseGrid.brickDimensions(for: dims)
+        let coarseDims = MeshSDF.SparseGrid.coarseDimensions(for: brickDims)
+        let coarseCell = cell * Float(MeshSDF.SparseGrid.coarseStride)
+        guard let coarseDistances = cookDense(
+            pipeline: pipeline, hierarchy: hierarchy, origin: origin, cell: coarseCell, dims: coarseDims) else { return nil }
+
+        // Stage 2: GPU brick selection using coarse corners + BVH AABB distance.
+        let brickCount = brickDims.x * brickDims.y * brickDims.z
+        let innerBand = interiorBand ?? band
+        guard let coarseBuf = coarseDistances.withUnsafeBytes({ bytes -> MTLBuffer? in
+                  guard let buf = pipeline.device.makeBuffer(length: max(bytes.count, 16), options: .storageModeShared) else { return nil }
+                  if let base = bytes.baseAddress, bytes.count > 0 { buf.contents().copyMemory(from: base, byteCount: bytes.count) }
+                  return buf
+              }),
+              let flagsBuf = pipeline.device.makeBuffer(length: max(brickCount * MemoryLayout<UInt32>.stride, 16),
+                                                        options: .storageModeShared) else { return nil }
+        struct SelectParams {
+            var originBand: SIMD4<Float>      // xyz = origin, w = band
+            var cellInterior: SIMD4<Float>    // xyz = fine cell, w = interiorBand
+            var brickDims: SIMD4<UInt32>      // xyz = brickDims, w = root
+            var counts: SIMD4<UInt32>         // x = nodes, y = coarseDims.x, z = coarseDims.y, w = brickCount
+        }
+        var selectParams = SelectParams(
+            originBand: SIMD4(origin, band),
+            cellInterior: SIMD4(cell, innerBand),
+            brickDims: SIMD4(UInt32(brickDims.x), UInt32(brickDims.y), UInt32(brickDims.z), hierarchy.root),
+            counts: SIMD4(hierarchy.nodeCount, UInt32(coarseDims.x), UInt32(coarseDims.y), UInt32(brickCount)))
+        guard let selectCmd = pipeline.queue.makeCommandBuffer(),
+              let selectEnc = selectCmd.makeComputeCommandEncoder() else { return nil }
+        selectEnc.setComputePipelineState(pipeline.selectBricksState)
+        for (i, buffer) in hierarchy.buffers.enumerated() { selectEnc.setBuffer(buffer, offset: 0, index: i) }
+        selectEnc.setBuffer(coarseBuf, offset: 0, index: 10)
+        selectEnc.setBuffer(flagsBuf, offset: 0, index: 11)
+        selectEnc.setBytes(&selectParams, length: MemoryLayout<SelectParams>.stride, index: 12)
+        let selectWidth = pipeline.selectBricksState.threadExecutionWidth
+        selectEnc.dispatchThreads(MTLSize(width: brickCount, height: 1, depth: 1),
+                                  threadsPerThreadgroup: MTLSize(width: min(4 * selectWidth, 256), height: 1, depth: 1))
+        selectEnc.endEncoding()
+        selectCmd.commit()
+        selectCmd.waitUntilCompleted()
+        if selectCmd.error != nil { return nil }
+
+        let flagsPtr = flagsBuf.contents().bindMemory(to: UInt32.self, capacity: brickCount)
+        var table = [UInt32](repeating: MeshSDF.SparseGrid.emptyBrick, count: brickCount)
+        var activeBricks: [SIMD4<UInt32>] = []
+        for bz in 0..<brickDims.z {
+            for by in 0..<brickDims.y {
+                for bx in 0..<brickDims.x {
+                    let flat = bx + brickDims.x * (by + brickDims.y * bz)
+                    if flagsPtr[flat] != 0 {
+                        table[flat] = UInt32(activeBricks.count)
+                        activeBricks.append(SIMD4<UInt32>(UInt32(bx), UInt32(by), UInt32(bz), 0))
+                    }
+                }
+            }
+        }
+        let totalSamples = activeBricks.count * MeshSDF.SparseGrid.brickSampleCount
+        guard totalSamples > 0 else {
+            return MeshSDF.SparseGrid(
+                brickDimensions: brickDims, coarseDimensions: coarseDims,
+                coarseDistances: coarseDistances, brickTable: table, brickDistances: [])
+        }
+        guard let coordsBuffer = activeBricks.withUnsafeBytes({ bytes -> MTLBuffer? in
+                  guard let buf = pipeline.device.makeBuffer(length: max(bytes.count, 16), options: .storageModeShared) else { return nil }
+                  if let base = bytes.baseAddress, bytes.count > 0 { buf.contents().copyMemory(from: base, byteCount: bytes.count) }
+                  return buf
+              }),
+              let out = pipeline.device.makeBuffer(length: totalSamples * MemoryLayout<Float>.stride,
+                                                   options: .storageModeShared) else { return nil }
+        let chunk = 1 << 20
+        let width = pipeline.bricksState.threadExecutionWidth
+        var first = 0
+        while first < totalSamples {
+            let n = min(chunk, totalSamples - first)
+            var params = Params(
+                originVoxel: SIMD4(origin, cell.max()), cell: SIMD4(cell, 0),
+                dims: SIMD4(UInt32(activeBricks.count), 0, 0, hierarchy.signMethod),
+                counts: SIMD4(hierarchy.root, hierarchy.nodeCount, hierarchy.triangleCount, UInt32(first)))
+            guard let commands = pipeline.queue.makeCommandBuffer(),
+                  let encoder = commands.makeComputeCommandEncoder() else { return nil }
+            encoder.setComputePipelineState(pipeline.bricksState)
+            for (i, buffer) in hierarchy.buffers.enumerated() { encoder.setBuffer(buffer, offset: 0, index: i) }
+            encoder.setBuffer(out, offset: 0, index: 10)
+            encoder.setBytes(&params, length: MemoryLayout<Params>.stride, index: 11)
+            encoder.setBuffer(coordsBuffer, offset: 0, index: 12)
+            encoder.dispatchThreads(MTLSize(width: n, height: 1, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: min(4 * width, 256), height: 1, depth: 1))
+            encoder.endEncoding()
+            commands.commit()
+            commands.waitUntilCompleted()
+            if commands.error != nil { return nil }
+            first += n
+        }
+        let pointer = out.contents().bindMemory(to: Float.self, capacity: totalSamples)
+        let brickDistances = Array(UnsafeBufferPointer(start: pointer, count: totalSamples))
+        return MeshSDF.SparseGrid(
+            brickDimensions: brickDims,
+            coarseDimensions: coarseDims,
+            coarseDistances: coarseDistances,
+            brickTable: table,
+            brickDistances: brickDistances)
     }
 
     private static let source = """
@@ -149,24 +309,18 @@ enum MeshSDFGPUCook {
         return atan2(dot(a, cross(b, c)), la * lb * lc + dot(a, b) * lc + dot(b, c) * la + dot(c, a) * lb);
     }
 
-    kernel void mesh_sdf_cook(device const float4* nodeA [[buffer(0)]],    // lower, left
-                              device const float4* nodeB [[buffer(1)]],    // upper, right
-                              device const float4* nodeC [[buffer(2)]],    // centroid, radius
-                              device const float4* nodeD [[buffer(3)]],    // area vector, leaf start | count << 28
-                              device const uint* leafTriangles [[buffer(4)]],
-                              device const float4* vertices [[buffer(5)]],
-                              device const uint4* triangles [[buffer(6)]],
-                              device const float4* faceNormals [[buffer(7)]],
-                              device const float4* vertexNormals [[buffer(8)]],
-                              device const float4* edgeNormals [[buffer(9)]],
-                              device float* out [[buffer(10)]],
-                              constant Params& params [[buffer(11)]],
-                              uint tid [[thread_position_in_grid]]) {
-        const uint index = params.counts.w + tid;
-        const uint3 dims = params.dims.xyz;
-        if (index >= dims.x * dims.y * dims.z) return;
-        const uint x = index % dims.x, y = (index / dims.x) % dims.y, z = index / (dims.x * dims.y);
-        const float3 p = params.originVoxel.xyz + params.cell.xyz * float3(float(x), float(y), float(z));
+    inline float evaluate_sdf(float3 p,
+                              device const float4* nodeA,
+                              device const float4* nodeB,
+                              device const float4* nodeC,
+                              device const float4* nodeD,
+                              device const uint* leafTriangles,
+                              device const float4* vertices,
+                              device const uint4* triangles,
+                              device const float4* faceNormals,
+                              device const float4* vertexNormals,
+                              device const float4* edgeNormals,
+                              constant Params& params) {
         const uint root = params.counts.x, nodes = params.counts.y, triangleCount = params.counts.z;
 
         // Nearest triangle: the minimum of (squared distance, triangle index).
@@ -204,7 +358,7 @@ enum MeshSDFGPUCook {
             if (a <= b) { stack[top++] = uint(right); stack[top++] = uint(left); }
             else { stack[top++] = uint(left); stack[top++] = uint(right); }
         }
-        if (bestTriangle == UINT_MAX) { out[index] = INFINITY; return; }
+        if (bestTriangle == UINT_MAX) return INFINITY;
         const float distance = sqrt(best);
         bool inside;
         if (params.dims.w == 0u) {
@@ -259,7 +413,124 @@ enum MeshSDFGPUCook {
             }
             inside = w > 0.5f;
         }
-        out[index] = inside ? -distance : distance;
+        return inside ? -distance : distance;
+    }
+
+    kernel void mesh_sdf_cook(device const float4* nodeA [[buffer(0)]],    // lower, left
+                              device const float4* nodeB [[buffer(1)]],    // upper, right
+                              device const float4* nodeC [[buffer(2)]],    // centroid, radius
+                              device const float4* nodeD [[buffer(3)]],    // area vector, leaf start | count << 28
+                              device const uint* leafTriangles [[buffer(4)]],
+                              device const float4* vertices [[buffer(5)]],
+                              device const uint4* triangles [[buffer(6)]],
+                              device const float4* faceNormals [[buffer(7)]],
+                              device const float4* vertexNormals [[buffer(8)]],
+                              device const float4* edgeNormals [[buffer(9)]],
+                              device float* out [[buffer(10)]],
+                              constant Params& params [[buffer(11)]],
+                              uint tid [[thread_position_in_grid]]) {
+        const uint index = params.counts.w + tid;
+        const uint3 dims = params.dims.xyz;
+        if (index >= dims.x * dims.y * dims.z) return;
+        const uint x = index % dims.x, y = (index / dims.x) % dims.y, z = index / (dims.x * dims.y);
+        const float3 p = params.originVoxel.xyz + params.cell.xyz * float3(float(x), float(y), float(z));
+        out[index] = evaluate_sdf(p, nodeA, nodeB, nodeC, nodeD, leafTriangles, vertices, triangles,
+                                  faceNormals, vertexNormals, edgeNormals, params);
+    }
+
+    kernel void mesh_sdf_cook_bricks(device const float4* nodeA [[buffer(0)]],
+                                     device const float4* nodeB [[buffer(1)]],
+                                     device const float4* nodeC [[buffer(2)]],
+                                     device const float4* nodeD [[buffer(3)]],
+                                     device const uint* leafTriangles [[buffer(4)]],
+                                     device const float4* vertices [[buffer(5)]],
+                                     device const uint4* triangles [[buffer(6)]],
+                                     device const float4* faceNormals [[buffer(7)]],
+                                     device const float4* vertexNormals [[buffer(8)]],
+                                     device const float4* edgeNormals [[buffer(9)]],
+                                     device float* out [[buffer(10)]],
+                                     constant Params& params [[buffer(11)]],
+                                     device const uint4* activeBricks [[buffer(12)]],
+                                     uint tid [[thread_position_in_grid]]) {
+        const uint index = params.counts.w + tid;
+        const uint total = params.dims.x * 512u;
+        if (index >= total) return;
+        const uint brickIdx = index >> 9u;
+        const uint local = index & 511u;
+        const uint lx = local & 7u, ly = (local >> 3u) & 7u, lz = local >> 6u;
+        const uint3 bi = activeBricks[brickIdx].xyz;
+        const float3 gridCoord = float3(float(bi.x * 8u + lx), float(bi.y * 8u + ly), float(bi.z * 8u + lz));
+        const float3 p = params.originVoxel.xyz + params.cell.xyz * gridCoord;
+        out[index] = evaluate_sdf(p, nodeA, nodeB, nodeC, nodeD, leafTriangles, vertices, triangles,
+                                  faceNormals, vertexNormals, edgeNormals, params);
+    }
+
+    struct SelectParams { float4 originBand; float4 cellInterior; uint4 brickDims; uint4 counts; };
+
+    inline float box_distance_squared(float3 aLo, float3 aHi, float3 bLo, float3 bHi) {
+        const float3 gap = max(float3(0), max(aLo - bHi, bLo - aHi));
+        return length_squared(gap);
+    }
+
+    kernel void mesh_sdf_select_bricks(device const float4* nodeA [[buffer(0)]],
+                                       device const float4* nodeB [[buffer(1)]],
+                                       device const float4* nodeC [[buffer(2)]],
+                                       device const float4* nodeD [[buffer(3)]],
+                                       device const uint* leafTriangles [[buffer(4)]],
+                                       device const float4* vertices [[buffer(5)]],
+                                       device const uint4* triangles [[buffer(6)]],
+                                       device const float4* faceNormals [[buffer(7)]],
+                                       device const float4* vertexNormals [[buffer(8)]],
+                                       device const float4* edgeNormals [[buffer(9)]],
+                                       device const float* coarseDistances [[buffer(10)]],
+                                       device uint* flags [[buffer(11)]],
+                                       constant SelectParams& sp [[buffer(12)]],
+                                       uint tid [[thread_position_in_grid]]) {
+        if (tid >= sp.counts.w) return;
+        const uint3 bd = sp.brickDims.xyz;
+        const uint bx = tid % bd.x, by = (tid / bd.x) % bd.y, bz = tid / (bd.x * bd.y);
+        const uint cy = sp.counts.y, cz = cy * sp.counts.z;
+        const float dCenter = coarseDistances[(4u * bx + 2u) + cy * (4u * by + 2u) + cz * (4u * bz + 2u)];
+        const float3 brickExtent = sp.cellInterior.xyz * 8.0f;
+        const float cellDiag = length(sp.cellInterior.xyz);
+        const float halfDiag = 0.5f * length(brickExtent);
+        const float band = sp.originBand.w + cellDiag;
+        const float interiorBand = sp.cellInterior.w + cellDiag;
+        if (dCenter > band + halfDiag || dCenter < -(interiorBand + halfDiag)) {
+            flags[tid] = 0u;
+            return;
+        }
+        const float3 brickLo = sp.originBand.xyz + brickExtent * float3(float(bx), float(by), float(bz));
+        const float3 brickHi = brickLo + brickExtent;
+        const float band2 = band * band;
+        uint stack[64];
+        uint top = 0;
+        stack[top++] = sp.brickDims.w;
+        const uint nodes = sp.counts.x;
+        for (uint guard = 0; top > 0 && guard < 4u * nodes + 4u; ++guard) {
+            const uint n = stack[--top];
+            const float4 lo = nodeA[n], hi = nodeB[n];
+            if (box_distance_squared(lo.xyz, hi.xyz, brickLo, brickHi) > band2) continue;
+            const int left = as_type<int>(lo.w), right = as_type<int>(hi.w);
+            if (left < 0) {
+                const uint packed = as_type<uint>(nodeD[n].w), start = packed & 0x0fffffffu, count = packed >> 28;
+                for (uint k = 0; k < count; ++k) {
+                    const uint4 tri = triangles[leafTriangles[start + k]];
+                    const float3 a = vertices[tri.x].xyz, b = vertices[tri.y].xyz, c = vertices[tri.z].xyz;
+                    const float3 tLo = min(a, min(b, c)), tHi = max(a, max(b, c));
+                    if (box_distance_squared(tLo, tHi, brickLo, brickHi) <= band2) {
+                        flags[tid] = 1u;
+                        return;
+                    }
+                }
+                continue;
+            }
+            if (top + 2u <= 64u) {
+                stack[top++] = uint(right);
+                stack[top++] = uint(left);
+            }
+        }
+        flags[tid] = 0u;
     }
     """
 }

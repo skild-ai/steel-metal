@@ -43,7 +43,7 @@ final class MeshSDFTests: XCTestCase {
         XCTAssertEqual(padded.center, clean.center)
         XCTAssertEqual(padded.voxelSize, clean.voxelSize)
         XCTAssertEqual(padded.vertices, clean.vertices)
-        XCTAssertEqual(padded.distances, clean.distances)
+        XCTAssertEqual(padded.sparseGrid, clean.sparseGrid)
         XCTAssertEqual(padded.topology.degenerateTriangles, 1)
 
         try CollisionTestSupport.requireMetal()
@@ -209,10 +209,19 @@ final class MeshSDFTests: XCTestCase {
         for field in [sleeve, pin, sleeve] {
             try upload.append(field: field)
         }
-        XCTAssertEqual(upload.colliders.map { $0.dimensionsOffset.w }, [0, UInt32(sleeve.distances.count), 0])
-        var copied = [Float](repeating: .nan, count: upload.distances.count)
+        XCTAssertEqual(
+            upload.colliders.map { $0.dimensionsOffset.w },
+            [0, UInt32(sleeve.sparseGrid.packedWordCount), 0])
+        var copied = [UInt32](repeating: 0, count: upload.distances.count)
         copied.withUnsafeMutableBytes { upload.distances.copy(to: $0) }
-        XCTAssertEqual(copied, sleeve.distances + pin.distances)
+        var expected = [UInt32](repeating: 0, count: sleeve.sparseGrid.packedWordCount + pin.sparseGrid.packedWordCount)
+        expected.withUnsafeMutableBytes { dst in
+            let sleeveBytes = sleeve.sparseGrid.packedWordCount * MemoryLayout<UInt32>.stride
+            sleeve.sparseGrid.copyPacked(to: .init(start: dst.baseAddress!, count: sleeveBytes))
+            pin.sparseGrid.copyPacked(to: .init(start: dst.baseAddress!.advanced(by: sleeveBytes),
+                                                count: dst.count - sleeveBytes))
+        }
+        XCTAssertEqual(copied, expected)
     }
 
     func testTriangleHierarchyCoversEveryFaceAndSharesRepeatedFields() throws {

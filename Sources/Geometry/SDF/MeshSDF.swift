@@ -14,6 +14,140 @@ public final class MeshSDF: Sendable, Equatable {
         case invalidDistance
     }
 
+    /// Brick-sparse narrow-band distance grid with a dense 8× coarse fallback.
+    ///
+    /// Fine samples are partitioned into `8×8×8` (`512` float32) bricks with zero
+    /// corner duplication and full float32 precision. Cells strictly inside an active
+    /// brick (`(b & 7) < 7`) read all 8 corners from a single contiguous 2 KB brick;
+    /// cells on a brick's upper face fetch neighbor corners from adjacent active bricks
+    /// (falling back to the 8× coarse grid only at the outer rim of the narrow band).
+    /// Empty bricks (`emptyBrick`) fall back to trilinear interpolation on the dense
+    /// coarse grid (`brickDimensions + 1` samples at `8 * cellSize`), keeping signed
+    /// distance and gradient valid everywhere inside the AABB.
+    public struct SparseGrid: Sendable, Equatable {
+        public static let brickSize = 8
+        public static let coarseStride = 2
+        public static let brickSampleCount = 512
+        public static let emptyBrick: UInt32 = .max
+
+        public let brickDimensions: SIMD3<Int>
+        public let coarseDimensions: SIMD3<Int>
+        /// Dense X-major coarse grid at `2 * cellSize`, same origin as the fine grid.
+        public let coarseDistances: [Float]
+        /// Flat X-major indirection table (`brickDimensions.x * brickDimensions.y * brickDimensions.z`).
+        /// Either `emptyBrick` or an index `0..<activeBrickCount` into `brickDistances`.
+        public let brickTable: [UInt32]
+        /// Packed `8×8×8` X-major fine bricks (`activeBrickCount * 512` floats).
+        public let brickDistances: [Float]
+
+        public var activeBrickCount: Int { brickDistances.count / Self.brickSampleCount }
+        public var totalBrickCount: Int { brickDimensions.x * brickDimensions.y * brickDimensions.z }
+        /// Number of 32-bit words in the packed GPU layout: `[coarse | brickTable | bricks]`.
+        public var packedWordCount: Int { coarseDistances.count + brickTable.count + brickDistances.count }
+
+        public static func brickDimensions(for fineDimensions: SIMD3<Int>) -> SIMD3<Int> {
+            SIMD3<Int>(
+                (fineDimensions.x + brickSize - 1) / brickSize,
+                (fineDimensions.y + brickSize - 1) / brickSize,
+                (fineDimensions.z + brickSize - 1) / brickSize)
+        }
+
+        public static func coarseDimensions(for brickDimensions: SIMD3<Int>) -> SIMD3<Int> {
+            brickDimensions &* (brickSize / coarseStride) &+ 1
+        }
+
+        public var isAllFinite: Bool {
+            coarseDistances.allSatisfy(\.isFinite) && brickDistances.allSatisfy(\.isFinite)
+        }
+
+        public func scaled(by factor: Float) -> SparseGrid {
+            SparseGrid(
+                brickDimensions: brickDimensions,
+                coarseDimensions: coarseDimensions,
+                coarseDistances: coarseDistances.map { $0 * factor },
+                brickTable: brickTable,
+                brickDistances: brickDistances.map { $0 * factor })
+        }
+
+        /// Copies `[coarseDistances | brickTable (as UInt32 bit patterns) | brickDistances]`
+        /// into `destination` (which must hold at least `packedWordCount * 4` bytes).
+        public func copyPacked(to destination: UnsafeMutableRawBufferPointer) {
+            let coarseBytes = coarseDistances.count * MemoryLayout<Float>.stride
+            let tableBytes = brickTable.count * MemoryLayout<UInt32>.stride
+            let brickBytes = brickDistances.count * MemoryLayout<Float>.stride
+            precondition(destination.count >= coarseBytes + tableBytes + brickBytes)
+            var offset = 0
+            coarseDistances.withUnsafeBytes { src in
+                if let base = src.baseAddress, !src.isEmpty {
+                    destination.baseAddress!.advanced(by: offset).copyMemory(from: base, byteCount: src.count)
+                }
+                offset += src.count
+            }
+            brickTable.withUnsafeBytes { src in
+                if let base = src.baseAddress, !src.isEmpty {
+                    destination.baseAddress!.advanced(by: offset).copyMemory(from: base, byteCount: src.count)
+                }
+                offset += src.count
+            }
+            brickDistances.withUnsafeBytes { src in
+                if let base = src.baseAddress, !src.isEmpty {
+                    destination.baseAddress!.advanced(by: offset).copyMemory(from: base, byteCount: src.count)
+                }
+            }
+        }
+
+        /// Conservatively selects every `8×8×8` brick within `band` of the surface (and skips
+        /// bricks strictly deeper than `interiorBand` inside solid interiors).
+        /// Uses the 8 coarse corners for O(1) rejection of far-exterior and deep-interior bricks,
+        /// then queries the triangle BVH (`hasTriangleWithin`) for tight AABB-to-mesh culling.
+        static func selectActiveBricks(
+            queries: TriangleMeshCookingQueries,
+            origin: F3,
+            coarseDistances: [Float],
+            coarseDims: SIMD3<Int>,
+            brickDims: SIMD3<Int>,
+            cell: F3,
+            band: Float,
+            interiorBand: Float
+        ) -> (table: [UInt32], activeBricks: [SIMD3<UInt32>]) {
+            let brickCount = brickDims.x * brickDims.y * brickDims.z
+            var table = [UInt32](repeating: emptyBrick, count: brickCount)
+            var active: [SIMD3<UInt32>] = []
+            let brickExtent = cell * Float(brickSize)
+            let brickHalfDiag = 0.5 * simd_length(brickExtent)
+            let paddedBand = band + simd_length(cell)
+            let exteriorThreshold = paddedBand + brickHalfDiag
+            let interiorReject = -(interiorBand + simd_length(cell) + brickHalfDiag)
+            let cy = coarseDims.x
+            let cz = coarseDims.x * coarseDims.y
+            let coarsePerBrick = brickSize / coarseStride
+            let halfCoarsePerBrick = coarsePerBrick / 2
+            for bz in 0..<brickDims.z {
+                for by in 0..<brickDims.y {
+                    for bx in 0..<brickDims.x {
+                        // Coarse grid has `coarsePerBrick` cells per 8-cell brick, so
+                        // `(coarsePerBrick * b + halfCoarsePerBrick)` is the exact centre of brick `b`.
+                        let cx = coarsePerBrick * bx + halfCoarsePerBrick
+                        let cyIdx = coarsePerBrick * by + halfCoarsePerBrick
+                        let czIdx = coarsePerBrick * bz + halfCoarsePerBrick
+                        let dCenter = coarseDistances[cx + cy * cyIdx + cz * czIdx]
+                        if dCenter > exteriorThreshold || dCenter < interiorReject {
+                            continue
+                        }
+                        let brickLo = origin + brickExtent * F3(Float(bx), Float(by), Float(bz))
+                        let brickHi = brickLo + brickExtent
+                        if queries.hasTriangleWithin(paddedBand, of: brickLo, brickHi) {
+                            let flat = bx + brickDims.x * (by + brickDims.y * bz)
+                            table[flat] = UInt32(active.count)
+                            active.append(SIMD3<UInt32>(UInt32(bx), UInt32(by), UInt32(bz)))
+                        }
+                    }
+                }
+            }
+            return (table, active)
+        }
+    }
+
     public let center: F3
     public let size: F3
     public let origin: F3
@@ -21,8 +155,8 @@ public final class MeshSDF: Sendable, Equatable {
     public let voxelSize: Float
     public let cellSize: F3
     public let dimensions: SIMD3<Int>
-    /// Dense, X-major grid. Distances are negative inside the mesh.
-    public let distances: [Float]
+    /// Brick-sparse narrow-band grid with dense 8× coarse fallback. Distances are negative inside the mesh.
+    public let sparseGrid: SparseGrid
     /// Indices of vertices referenced by non-degenerate triangles, in source order.
     public let supportVertexIndices: [Int]
     public let vertices: [F3]
@@ -155,10 +289,17 @@ public final class MeshSDF: Sendable, Equatable {
 
         let queries = TriangleMeshCookingQueries(field)
 
-        // The GPU cooks the grid (MeshSDFGPUCook); the CPU cook is the fallback without one.
-        let distances = MeshSDFGPUCook.distances(field: field, queries: queries, origin: origin, cell: cell, dims: dims)
-            ?? Self.cpuDistances(queries: queries, origin: origin, cell: cell, dims: dims)
-        guard distances.allSatisfy(\.isFinite) else { throw CookingError.invalidDistance }
+        // The GPU cooks the sparse grid (MeshSDFGPUCook); the CPU cook is the fallback without one.
+        // Keep the fine narrow band tight (2 voxels) so large speculative padding stays on the
+        // 4× coarse grid without inflating brick occupancy.
+        let narrowBand = 2 * voxel
+        let sparseGrid = MeshSDFGPUCook.sparseGrid(
+            field: field, queries: queries, origin: origin, cell: cell, dims: dims,
+            band: narrowBand, interiorBand: narrowBand)
+            ?? Self.cpuSparseGrid(
+                queries: queries, origin: origin, cell: cell, dims: dims,
+                band: narrowBand, interiorBand: narrowBand)
+        guard sparseGrid.isAllFinite else { throw CookingError.invalidDistance }
 
         var used: Set<Int32> = []
         for tri in field.triangles {
@@ -170,7 +311,7 @@ public final class MeshSDF: Sendable, Equatable {
         self.cellSize = cell
         self.dimensions = dims
         self.origin = origin
-        self.distances = distances
+        self.sparseGrid = sparseGrid
         self.supportVertexIndices = used.map(Int.init).sorted()
         self.vertices = field.vertices
         self.triangles = field.triangles.map { SIMD3<UInt32>(truncatingIfNeeded: $0) }
@@ -207,7 +348,7 @@ public final class MeshSDF: Sendable, Equatable {
         voxelSize = source.voxelSize * scale
         cellSize = source.cellSize * scale
         dimensions = source.dimensions
-        distances = source.distances.map { $0 * scale }
+        sparseGrid = source.sparseGrid.scaled(by: scale)
         supportVertexIndices = source.supportVertexIndices
         vertices = source.vertices.map { $0 * scale }
         triangles = source.triangles
@@ -217,6 +358,7 @@ public final class MeshSDF: Sendable, Equatable {
     }
 
     /// Trilinear distance and its analytic gradient in the centred mesh frame.
+    /// Uses the fine `9×9×9` brick when allocated, falling back to the 8× coarse grid otherwise.
     /// A query outside the cooked grid has no distance sample.
     public func sample(_ point: F3) -> (distance: Float, gradient: F3)? {
         let p = (point - origin) / cellSize
@@ -224,20 +366,82 @@ public final class MeshSDF: Sendable, Equatable {
         guard p.x >= 0, p.x <= maximum.x, p.y >= 0, p.y <= maximum.y, p.z >= 0, p.z <= maximum.z else {
             return nil
         }
-        let b = SIMD3(min(Int(p.x), dimensions.x - 2), min(Int(p.y), dimensions.y - 2), min(Int(p.z), dimensions.z - 2))
-        let f = p - F3(Float(b.x), Float(b.y), Float(b.z))
-        let stride = dimensions.x, plane = stride * dimensions.y
-        let i = b.x + stride * (b.y + dimensions.y * b.z)
-        let d000 = distances[i], d100 = distances[i + 1], d010 = distances[i + stride], d110 = distances[i + stride + 1]
-        let d001 = distances[i + plane], d101 = distances[i + plane + 1]
-        let d011 = distances[i + plane + stride], d111 = distances[i + plane + stride + 1]
         func mix(_ a: Float, _ b: Float, _ t: Float) -> Float { a + t * (b - a) }
-        let z0y0 = mix(d000, d100, f.x), z0y1 = mix(d010, d110, f.x)
-        let z1y0 = mix(d001, d101, f.x), z1y1 = mix(d011, d111, f.x)
-        let z0 = mix(z0y0, z0y1, f.y), z1 = mix(z1y0, z1y1, f.y)
-        let dx = mix(mix(d100 - d000, d110 - d010, f.y), mix(d101 - d001, d111 - d011, f.y), f.z)
-        let dy = mix(z0y1 - z0y0, z1y1 - z1y0, f.z)
-        return (mix(z0, z1, f.z), F3(dx, dy, z1 - z0) / cellSize)
+        func trilinear(
+            _ d000: Float, _ d100: Float, _ d010: Float, _ d110: Float,
+            _ d001: Float, _ d101: Float, _ d011: Float, _ d111: Float,
+            _ f: F3, _ invCell: F3
+        ) -> (distance: Float, gradient: F3) {
+            let z0y0 = mix(d000, d100, f.x), z0y1 = mix(d010, d110, f.x)
+            let z1y0 = mix(d001, d101, f.x), z1y1 = mix(d011, d111, f.x)
+            let z0 = mix(z0y0, z0y1, f.y), z1 = mix(z1y0, z1y1, f.y)
+            let dx = mix(mix(d100 - d000, d110 - d010, f.y), mix(d101 - d001, d111 - d011, f.y), f.z)
+            let dy = mix(z0y1 - z0y0, z1y1 - z1y0, f.z)
+            return (mix(z0, z1, f.z), F3(dx, dy, z1 - z0) * invCell)
+        }
+
+        let b = SIMD3(min(Int(p.x), dimensions.x - 2), min(Int(p.y), dimensions.y - 2), min(Int(p.z), dimensions.z - 2))
+        let bi = SIMD3(b.x >> 3, b.y >> 3, b.z >> 3)
+        let brickDims = sparseGrid.brickDimensions
+        let coarseDims = sparseGrid.coarseDimensions
+        let cy = coarseDims.x, cz = cy * coarseDims.y
+        let coarse = sparseGrid.coarseDistances
+
+        func sampleCoarseValue(_ cp: F3) -> Float {
+            let cb = SIMD3(
+                min(Int(cp.x), coarseDims.x - 2),
+                min(Int(cp.y), coarseDims.y - 2),
+                min(Int(cp.z), coarseDims.z - 2))
+            let cf = cp - F3(Float(cb.x), Float(cb.y), Float(cb.z))
+            let ci = cb.x + cy * cb.y + cz * cb.z
+            let z0y0 = mix(coarse[ci], coarse[ci + 1], cf.x)
+            let z0y1 = mix(coarse[ci + cy], coarse[ci + cy + 1], cf.x)
+            let z1y0 = mix(coarse[ci + cz], coarse[ci + cz + 1], cf.x)
+            let z1y1 = mix(coarse[ci + cz + cy], coarse[ci + cz + cy + 1], cf.x)
+            return mix(mix(z0y0, z0y1, cf.y), mix(z1y0, z1y1, cf.y), cf.z)
+        }
+
+        let brickFlat = bi.x + brickDims.x * (bi.y + brickDims.y * bi.z)
+        let brickId = sparseGrid.brickTable[brickFlat]
+        if brickId != SparseGrid.emptyBrick {
+            let f = p - F3(Float(b.x), Float(b.y), Float(b.z))
+            let l = SIMD3(b.x & 7, b.y & 7, b.z & 7)
+            let bricks = sparseGrid.brickDistances
+            if l.x < 7 && l.y < 7 && l.z < 7 {
+                let i = Int(brickId) * SparseGrid.brickSampleCount + l.x + 8 * (l.y + 8 * l.z)
+                return trilinear(
+                    bricks[i], bricks[i + 1], bricks[i + 8], bricks[i + 9],
+                    bricks[i + 64], bricks[i + 65], bricks[i + 72], bricks[i + 73],
+                    f, 1 / cellSize)
+            }
+            func fineCorner(_ gx: Int, _ gy: Int, _ gz: Int) -> Float {
+                let cbi = SIMD3(gx >> 3, gy >> 3, gz >> 3)
+                let cid = sparseGrid.brickTable[cbi.x + brickDims.x * (cbi.y + brickDims.y * cbi.z)]
+                if cid != SparseGrid.emptyBrick {
+                    let idx = Int(cid) * SparseGrid.brickSampleCount + (gx & 7) + 8 * ((gy & 7) + 8 * (gz & 7))
+                    return bricks[idx]
+                }
+                return sampleCoarseValue(F3(Float(gx), Float(gy), Float(gz)) * (1 / Float(SparseGrid.coarseStride)))
+            }
+            return trilinear(
+                fineCorner(b.x, b.y, b.z), fineCorner(b.x + 1, b.y, b.z),
+                fineCorner(b.x, b.y + 1, b.z), fineCorner(b.x + 1, b.y + 1, b.z),
+                fineCorner(b.x, b.y, b.z + 1), fineCorner(b.x + 1, b.y, b.z + 1),
+                fineCorner(b.x, b.y + 1, b.z + 1), fineCorner(b.x + 1, b.y + 1, b.z + 1),
+                f, 1 / cellSize)
+        }
+
+        let cp = p * (1 / Float(SparseGrid.coarseStride))
+        let cb = SIMD3(
+            min(Int(cp.x), coarseDims.x - 2),
+            min(Int(cp.y), coarseDims.y - 2),
+            min(Int(cp.z), coarseDims.z - 2))
+        let cf = cp - F3(Float(cb.x), Float(cb.y), Float(cb.z))
+        let ci = cb.x + cy * cb.y + cz * cb.z
+        return trilinear(
+            coarse[ci], coarse[ci + 1], coarse[ci + cy], coarse[ci + cy + 1],
+            coarse[ci + cz], coarse[ci + cz + 1], coarse[ci + cz + cy], coarse[ci + cz + cy + 1],
+            cf, 1 / (cellSize * Float(SparseGrid.coarseStride)))
     }
 
     private struct GridStorage: @unchecked Sendable {
@@ -264,5 +468,53 @@ extension MeshSDF {
             }
             initialized = count
         }
+    }
+
+    /// Two-stage CPU cook of a brick-sparse grid: coarse 8× grid first, then only active `9×9×9` bricks.
+    static func cpuSparseGrid(
+        queries: TriangleMeshCookingQueries,
+        origin: F3,
+        cell: F3,
+        dims: SIMD3<Int>,
+        band: Float,
+        interiorBand: Float? = nil
+    ) -> SparseGrid {
+        let brickDims = SparseGrid.brickDimensions(for: dims)
+        let coarseDims = SparseGrid.coarseDimensions(for: brickDims)
+        let coarseCell = cell * Float(SparseGrid.coarseStride)
+        let coarseDistances = cpuDistances(queries: queries, origin: origin, cell: coarseCell, dims: coarseDims)
+        let (table, activeBricks) = SparseGrid.selectActiveBricks(
+            queries: queries, origin: origin, coarseDistances: coarseDistances,
+            coarseDims: coarseDims, brickDims: brickDims, cell: cell,
+            band: band, interiorBand: interiorBand ?? band)
+        let totalSamples = activeBricks.count * SparseGrid.brickSampleCount
+        let brickDistances = Array<Float>(unsafeUninitializedCapacity: totalSamples) { buffer, initialized in
+            if totalSamples > 0 {
+                let storage = GridStorage(base: buffer.baseAddress!)
+                DispatchQueue.concurrentPerform(iterations: activeBricks.count) { brickIndex in
+                    let bi = activeBricks[brickIndex]
+                    let baseX = Int(bi.x) * SparseGrid.brickSize
+                    let baseY = Int(bi.y) * SparseGrid.brickSize
+                    let baseZ = Int(bi.z) * SparseGrid.brickSize
+                    let outBase = brickIndex * SparseGrid.brickSampleCount
+                    for lz in 0..<SparseGrid.brickSize {
+                        for ly in 0..<SparseGrid.brickSize {
+                            for lx in 0..<SparseGrid.brickSize {
+                                let p = origin + cell * F3(Float(baseX + lx), Float(baseY + ly), Float(baseZ + lz))
+                                let local = lx + SparseGrid.brickSize * (ly + SparseGrid.brickSize * lz)
+                                storage.base.advanced(by: outBase + local).initialize(to: queries.distance(p))
+                            }
+                        }
+                    }
+                }
+            }
+            initialized = totalSamples
+        }
+        return SparseGrid(
+            brickDimensions: brickDims,
+            coarseDimensions: coarseDims,
+            coarseDistances: coarseDistances,
+            brickTable: table,
+            brickDistances: brickDistances)
     }
 }

@@ -64,12 +64,43 @@ final class MeshSDFGPUCookTests: XCTestCase {
         try compare(torus(open: true), resolution: 32, expect: .windingNumber)
     }
 
+    func testSparseCookMatchesCPUAndSavesMemory() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "needs Metal")
+        let mesh = torus(segments: 48, rings: 24)
+        let field = try TriangleMeshDistanceField(mesh: mesh, buildsSurfaceGrid: false)
+        let queries = TriangleMeshCookingQueries(field)
+        let (lower, upper) = mesh.bounds()
+        let voxel = (upper - lower).max() / 64
+        let dims = SIMD3<Int>(((upper - lower) / voxel).rounded(.up)) &+ 5
+        let origin = lower - 2 * voxel
+        let cell = F3(repeating: voxel)
+        let band = 2 * voxel
+        let gpu = try XCTUnwrap(MeshSDFGPUCook.sparseGrid(
+            field: field, queries: queries, origin: origin, cell: cell, dims: dims, band: band))
+        let cpu = MeshSDF.cpuSparseGrid(queries: queries, origin: origin, cell: cell, dims: dims, band: band)
+        XCTAssertEqual(gpu.brickDimensions, cpu.brickDimensions)
+        XCTAssertEqual(gpu.coarseDimensions, cpu.coarseDimensions)
+        XCTAssertEqual(gpu.brickTable, cpu.brickTable)
+        XCTAssertEqual(gpu.coarseDistances.count, cpu.coarseDistances.count)
+        XCTAssertEqual(gpu.brickDistances.count, cpu.brickDistances.count)
+        var worst: Float = 0
+        for (g, c) in zip(gpu.coarseDistances, cpu.coarseDistances) { worst = max(worst, abs(g - c)) }
+        for (g, c) in zip(gpu.brickDistances, cpu.brickDistances) { worst = max(worst, abs(g - c)) }
+        XCTAssertLessThan(worst, 1e-6, "largest sparse GPU-CPU distance difference [m]")
+        XCTAssertLessThan(gpu.activeBrickCount, gpu.totalBrickCount, "sparse grid should omit empty bricks")
+    }
+
     func testCooksAFineGridQuickly() throws {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "needs Metal")
         let started = Date()
         let field = try MeshSDF(mesh: torus(segments: 192, rings: 96), resolution: 256, padding: 0)
         let seconds = Date().timeIntervalSince(started)
-        print("MeshSDF 256 cook: \(field.dimensions) voxels in \(String(format: "%.2f", seconds)) s")
-        XCTAssertTrue(field.distances.allSatisfy(\.isFinite))
+        let denseWords = field.dimensions.x * field.dimensions.y * field.dimensions.z
+        let ratio = Double(field.sparseGrid.packedWordCount) / Double(denseWords)
+        print("MeshSDF 256 sparse cook: \(field.dimensions) dims, \(field.sparseGrid.activeBrickCount)/\(field.sparseGrid.totalBrickCount) bricks (\(String(format: "%.1f%%", ratio * 100)) of dense) in \(String(format: "%.2f", seconds)) s")
+        XCTAssertTrue(field.sparseGrid.isAllFinite)
+        XCTAssertLessThan(field.sparseGrid.activeBrickCount, field.sparseGrid.totalBrickCount / 2,
+                          "256^3 torus should allocate fewer than half of its 8x8x8 bricks")
+        XCTAssertLessThan(ratio, 0.65, "256^3 torus sparse SDF (2x coarse + active 8x8x8 bricks) should stay well below dense size")
     }
 }

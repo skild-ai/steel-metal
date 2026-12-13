@@ -48,25 +48,89 @@ struct MeshQueryData {
     device const float4* hullVertices;
 };
 
+inline void trilinearMeshSDF(float d000, float d100, float d010, float d110,
+                             float d001, float d101, float d011, float d111,
+                             float3 f, float3 cell,
+                             thread float& distance, thread float3& gradient) {
+    float z0y0 = mix(d000, d100, f.x), z0y1 = mix(d010, d110, f.x);
+    float z1y0 = mix(d001, d101, f.x), z1y1 = mix(d011, d111, f.x);
+    float z0 = mix(z0y0, z0y1, f.y), z1 = mix(z1y0, z1y1, f.y);
+    distance = mix(z0, z1, f.z);
+    gradient = float3(mix(mix(d100 - d000, d110 - d010, f.y), mix(d101 - d001, d111 - d011, f.y), f.z),
+                      mix(z0y1 - z0y0, z1y1 - z1y0, f.z), z1 - z0) / cell;
+}
+
+inline float sampleCoarseMeshSDFValue(float3 cp, uint3 coarseDims,
+                                      uint coarseOffset, device const float* distances) {
+    uint3 cb = min(uint3(cp), coarseDims - 2u);
+    float3 cf = cp - float3(cb);
+    uint cy = coarseDims.x, cz = cy * coarseDims.y;
+    uint ci = coarseOffset + cb.x + cy * cb.y + cz * cb.z;
+    float z0y0 = mix(distances[ci], distances[ci + 1u], cf.x);
+    float z0y1 = mix(distances[ci + cy], distances[ci + cy + 1u], cf.x);
+    float z1y0 = mix(distances[ci + cz], distances[ci + cz + 1u], cf.x);
+    float z1y1 = mix(distances[ci + cz + cy], distances[ci + cz + cy + 1u], cf.x);
+    return mix(mix(z0y0, z0y1, cf.y), mix(z1y0, z1y1, cf.y), cf.z);
+}
+
+inline float sampleFineMeshSDFCorner(uint3 g, uint3 brickDims, uint3 coarseDims,
+                                     uint coarseOffset, uint tableOffset, uint bricksOffset,
+                                     device const float* distances) {
+    uint3 cbi = g >> 3u;
+    uint cid = as_type<uint>(distances[tableOffset + cbi.x + brickDims.x * (cbi.y + brickDims.y * cbi.z)]);
+    if (cid != UINT_MAX) {
+        uint3 l = g & 7u;
+        return distances[bricksOffset + (cid << 9u) + l.x + (l.y << 3u) + (l.z << 6u)];
+    }
+    return sampleCoarseMeshSDFValue(float3(g) * 0.5f, coarseDims, coarseOffset, distances);
+}
+
+// Packed sparse SDF layout at `field.dimensionsOffset.w`:
+//   [coarseDistances (coarseDims, 2x cell)] [brickTable (brickDims, uint32 bits)] [active 8x8x8 float32 bricks]
+// Empty bricks (UINT_MAX) fall back to trilinear interpolation on the 2x coarse grid.
 inline bool sampleMeshSDF(float3 point, MeshSDFCollider field, device const float* distances,
                           thread float& distance, thread float3& gradient) {
     const float3 cell = field.cell.xyz;
     float3 p = (point - field.originVoxel.xyz) / cell;
     uint3 dims = field.dimensionsOffset.xyz;
     if (any(p < 0.0f) || any(p > float3(dims - 1u))) return false;
+    uint3 brickDims = (dims + 7u) >> 3u;
+    uint3 coarseDims = (brickDims << 2u) + 1u;
+    uint coarseOffset = field.dimensionsOffset.w;
+    uint tableOffset = coarseOffset + coarseDims.x * coarseDims.y * coarseDims.z;
+
     uint3 b = min(uint3(p), dims - 2u);
-    float3 f = p - float3(b);
-    uint y = dims.x, z = dims.x * dims.y;
-    uint i = field.dimensionsOffset.w + b.x + y * b.y + z * b.z;
-    float d000 = distances[i], d100 = distances[i + 1], d010 = distances[i + y], d110 = distances[i + y + 1];
-    float d001 = distances[i + z], d101 = distances[i + z + 1];
-    float d011 = distances[i + z + y], d111 = distances[i + z + y + 1];
-    float z0y0 = mix(d000, d100, f.x), z0y1 = mix(d010, d110, f.x);
-    float z1y0 = mix(d001, d101, f.x), z1y1 = mix(d011, d111, f.x);
-    float z0 = mix(z0y0, z0y1, f.y), z1 = mix(z1y0, z1y1, f.y);
-    distance = mix(z0, z1, f.z);
-    gradient = float3(mix(mix(d100-d000, d110-d010, f.y), mix(d101-d001, d111-d011, f.y), f.z),
-                      mix(z0y1-z0y0, z1y1-z1y0, f.z), z1-z0) / cell;
+    uint3 bi = b >> 3u;
+    uint brickFlat = bi.x + brickDims.x * (bi.y + brickDims.y * bi.z);
+    uint brickId = as_type<uint>(distances[tableOffset + brickFlat]);
+    if (brickId != UINT_MAX) {
+        uint bricksOffset = tableOffset + brickDims.x * brickDims.y * brickDims.z;
+        float3 f = p - float3(b);
+        uint3 l = b & 7u;
+        if (l.x < 7u && l.y < 7u && l.z < 7u) {
+            uint i = bricksOffset + (brickId << 9u) + l.x + (l.y << 3u) + (l.z << 6u);
+            trilinearMeshSDF(distances[i], distances[i + 1u], distances[i + 8u], distances[i + 9u],
+                             distances[i + 64u], distances[i + 65u], distances[i + 72u], distances[i + 73u],
+                             f, cell, distance, gradient);
+            return true;
+        }
+        float d[8];
+        for (uint k = 0u; k < 8u; ++k) {
+            uint3 g = b + uint3(k & 1u, (k >> 1u) & 1u, k >> 2u);
+            d[k] = sampleFineMeshSDFCorner(g, brickDims, coarseDims, coarseOffset, tableOffset, bricksOffset, distances);
+        }
+        trilinearMeshSDF(d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], f, cell, distance, gradient);
+        return true;
+    }
+
+    float3 cp = p * 0.5f;
+    uint3 cb = min(uint3(cp), coarseDims - 2u);
+    float3 cf = cp - float3(cb);
+    uint cy = coarseDims.x, cz = cy * coarseDims.y;
+    uint ci = coarseOffset + cb.x + cy * cb.y + cz * cb.z;
+    trilinearMeshSDF(distances[ci], distances[ci + 1u], distances[ci + cy], distances[ci + cy + 1u],
+                     distances[ci + cz], distances[ci + cz + 1u], distances[ci + cz + cy], distances[ci + cz + cy + 1u],
+                     cf, cell * 2.0f, distance, gradient);
     return true;
 }
 

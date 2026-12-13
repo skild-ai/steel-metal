@@ -506,4 +506,33 @@ struct TriangleMeshCookingQueries: Sendable {
         return field.signedDistance(p, feature: (sqrt(closest.squaredDistance),
             closest.triangle, closest.point, closest.feature), winding: approximateWinding)
     }
+
+    /// True if any triangle's AABB lies within Euclidean distance `band` of `[boxLower, boxUpper]`.
+    /// Conservative (never misses a triangle within `band` of the box) and early-exits on the first hit.
+    func hasTriangleWithin(_ band: Float, of boxLower: F3, _ boxUpper: F3) -> Bool {
+        let bandSquared = band * band
+        func boxDistanceSquared(_ aLo: F3, _ aHi: F3, _ bLo: F3, _ bHi: F3) -> Float {
+            let gap = simd_max(.zero, simd_max(aLo - bHi, bLo - aHi))
+            return simd_length_squared(gap)
+        }
+        func visit(_ i: Int) -> Bool {
+            let node = nodes[i]
+            if boxDistanceSquared(node.lower, node.upper, boxLower, boxUpper) > bandSquared {
+                return false
+            }
+            if node.left < 0 {
+                for index in node.triangles {
+                    let t = field.triangles[index]
+                    let a = field.vertices[Int(t.x)], b = field.vertices[Int(t.y)], c = field.vertices[Int(t.z)]
+                    let tLo = simd_min(a, simd_min(b, c)), tHi = simd_max(a, simd_max(b, c))
+                    if boxDistanceSquared(tLo, tHi, boxLower, boxUpper) <= bandSquared {
+                        return true
+                    }
+                }
+                return false
+            }
+            return visit(node.left) || visit(node.right)
+        }
+        return visit(root)
+    }
 }

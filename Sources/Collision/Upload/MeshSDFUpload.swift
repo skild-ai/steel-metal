@@ -23,27 +23,26 @@ package struct MeshFeatureEdge: Equatable, Sendable {
     package var owned: UInt32
 }
 
-/// Consecutive GPU address ranges backed by the original immutable cooked grids.
+/// Consecutive GPU address ranges backed by the original immutable cooked sparse grids.
+/// Each grid is packed as `[coarseDistances | brickTable (UInt32 bits) | brickDistances]`.
 package struct MeshSDFDistanceGrids: Equatable, Sendable {
-    private var grids: [[Float]] = []
+    private var grids: [MeshSDF.SparseGrid] = []
     package private(set) var count = 0
     package var byteCount: Int { count * MemoryLayout<Float>.stride }
 
-    fileprivate mutating func append(_ grid: [Float]) {
+    fileprivate mutating func append(_ grid: MeshSDF.SparseGrid) {
         grids.append(grid)
-        count += grid.count
+        count += grid.packedWordCount
     }
 
     package func copy(to destination: UnsafeMutableRawBufferPointer) {
         precondition(destination.count >= byteCount)
         var offset = 0
         for grid in grids {
-            grid.withUnsafeBytes { source in
-                if let base = source.baseAddress, !source.isEmpty {
-                    destination.baseAddress!.advanced(by: offset).copyMemory(from: base, byteCount: source.count)
-                }
-                offset += source.count
-            }
+            let bytes = grid.packedWordCount * MemoryLayout<Float>.stride
+            let slice = UnsafeMutableRawBufferPointer(start: destination.baseAddress!.advanced(by: offset), count: bytes)
+            grid.copyPacked(to: slice)
+            offset += bytes
         }
     }
 }
@@ -71,7 +70,7 @@ package struct MeshSDFUpload: Sendable {
             if let existing = fields[key] {
                 header = existing
             } else {
-                guard distances.count + field.distances.count <= Int(UInt32.max),
+                guard distances.count + field.sparseGrid.packedWordCount <= Int(UInt32.max),
                       samples.count + field.supportVertexIndices.count < 1 << 31 else {
                     throw RigidContactGPUProducer.ProducerError.allocationFailed("SDF grid or vertex index range")
                 }
@@ -80,7 +79,7 @@ package struct MeshSDFUpload: Sendable {
                 header.dimensionsOffset = SIMD4(
                     UInt32(field.dimensions.x), UInt32(field.dimensions.y), UInt32(field.dimensions.z),
                     UInt32(distances.count))
-                distances.append(field.distances)
+                distances.append(field.sparseGrid)
                 header.vertexRange = SIMD2(UInt32(samples.count), UInt32(field.supportVertexIndices.count))
                 samples.append(contentsOf: field.supportVertexIndices.map { SIMD4(field.vertices[$0], 0) })
                 let edges = Self.featureEdges(of: field)
