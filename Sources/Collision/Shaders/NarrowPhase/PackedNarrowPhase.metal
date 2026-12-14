@@ -600,6 +600,10 @@ struct PackedNarrowPhase {
     }
     void emit(uint sa, uint sb, float3 p, float3 n, float phi, uint key) { scene.emit(sa, sb, p, n, phi, key); }
 
+#if HAS_VERT_ADJ
+    uint hull_edge_seed(uint hull) const { return edge_count(hull) > 0u ? edge(hull, 0u).x : 0u; }
+#endif
+
     // The largest, over this lane's faces of A, of the least distance of B's vertices to the face.
     // B is given in A's frame by (rotation, translation).
     FaceQuery face_query(uint ha, uint hb, float4 rotation, float3 translation, uint lane,
@@ -607,7 +611,7 @@ struct PackedNarrowPhase {
         FaceQuery best{-1e30f, 0u};
         const uint fo = first_face(ha), nf = face_count(ha), nv = vertex_count(hb);
 #if HAS_VERT_ADJ
-        uint curr = 0u;
+        uint curr = hull_edge_seed(hb);
 #endif
         for (uint f = lane; f < nf; f += (SOLO ? 1u : lanes)) {
             const float4 plane = face_plane(fo + f);
@@ -679,7 +683,8 @@ struct PackedNarrowPhase {
             }
             return point;
         }
-        uint curr = seed < nv ? seed : 0u;
+        const uint fallback = hull_edge_seed(hull);
+        uint curr = (seed < nv && scene.vert_adj_range(hull, seed).y > 0u) ? seed : fallback;
         float3 point = hull_vertex(hull, curr);
         float best = dot(point, d);
         for (uint step = 0u; step < nv; step++) {
@@ -704,7 +709,7 @@ struct PackedNarrowPhase {
         return point;
     }
     float3 support_hull_hillclimb(uint hull, float3 d) const {
-        uint seed = 0u;
+        uint seed = hull_edge_seed(hull);
         return support_hull_hillclimb(hull, d, seed);
     }
 #endif
@@ -1238,7 +1243,8 @@ struct PackedNarrowPhase {
         const float3 lnb = rotate_inverse(rq, -n), lfb = rotate_inverse(rq, -feature_normal);
         const float3 lta = rotate_inverse(rq, -tb.u), ltb = rotate_inverse(rq, -tb.v);
 #if HAS_VERT_ADJ
-        uint seed_a = 0u, seed_b = 0u;
+        uint seed_a = ga.type == geometry_convex ? hull_edge_seed(ga.hull) : 0u;
+        uint seed_b = gb.type == geometry_convex ? hull_edge_seed(gb.hull) : 0u;
 #endif
         for (uint e = 0; e < 5u; e++) {
             const float2 cs = pentagon[e] * sin_tilt;
@@ -1829,7 +1835,7 @@ struct PackedNarrowPhase {
             }
             // Fast O(V_A + V_B) MPR rejection before O(F_A * V_B + F_B * V_A) face queries:
             // separated broadphase pairs exit in a few support queries instead of scanning all faces.
-            m_large = portal_refinement(ha, hb, rBA, tBA, 0.5f * max(threshold, 0.0f) + 1e-5f, lane, material_large);
+            m_large = portal_refinement(ha, hb, rBA, tBA, 0.5f * max(threshold, 0.0f), lane, material_large);
             if (agree(lane, m_large.w < 0.0f)) {
                 return;
             }

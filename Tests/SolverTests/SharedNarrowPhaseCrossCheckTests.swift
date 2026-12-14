@@ -230,11 +230,28 @@ final class SharedNarrowPhaseCrossCheckTests: XCTestCase {
                   Placed(kind: .hull(small), position: F3(0.02, 0.01, 0.179), rotation: tilt), expect: 1...5)
         try check("large hull on hull", Placed(kind: .hull(small), position: .zero),
                   Placed(kind: .hull(large), position: F3(0.03, -0.01, 0.139), rotation: tilt), expect: 1...5)
+        let largeWithInteriorV0 = [F3.zero] + large
+        try check("large hull with interior vertex 0 on hull", Placed(kind: .hull(small), position: .zero),
+                  Placed(kind: .hull(largeWithInteriorV0), position: F3(0.03, -0.01, 0.139), rotation: tilt), expect: 1...5)
         try check("sphere on hull", Placed(kind: .hull(small), position: .zero),
                   Placed(kind: .sphere(0.04), position: F3(0.02, 0.01, 0.119)), expect: 1...1)
         try check("capsule on hull", Placed(kind: .hull(large), position: .zero),
                   Placed(kind: .capsule(radius: 0.02, halfHeight: 0.05), position: F3(0.01, 0, 0.079),
                          rotation: Self.rotation(.pi / 2, F3(1, 0.2, 0))), expect: 1...2)
+
+        // Dynamic-dynamic large-hull pair exercises the shallow non-fixed MPR fast path.
+        var dynScene = PhysicsScene(name: "dynamic large hull pair")
+        dynScene.settings.collisionMargin = 0.004
+        dynScene.settings.speculativeContactGapMax = nil
+        let bodyA = dynScene.addBody(size: F3(repeating: 0.24), density: 100, friction: 0.5, position: .zero)
+        dynScene.colliders[0].collisionEnabled = false
+        dynScene.addConvexCollider(body: bodyA, vertices: large, friction: 0.5)
+        let bodyB = dynScene.addBody(size: F3(repeating: 0.24), density: 100, friction: 0.5,
+                                     position: F3(0.02, -0.01, 0.119), rotation: tilt)
+        dynScene.colliders[dynScene.colliders.count - 1].collisionEnabled = false
+        dynScene.addConvexCollider(body: bodyB, vertices: largeWithInteriorV0, friction: 0.5)
+        let dynSerial = try serialContacts(dynScene)
+        XCTAssertTrue((1...5).contains(dynSerial.count), "dynamic large hull pair: \(dynSerial.count) serial contacts")
     }
 
     /// A mesh plate (two triangles a face) under every convex kind: each triangle runs the shared
