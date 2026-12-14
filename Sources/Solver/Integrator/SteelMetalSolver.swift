@@ -1748,6 +1748,10 @@ public final class SteelMetalSolver {
             if adhesive {
                 throw SteelConfigurationError.unsupported("pinchBlocks is incompatible with contact adhesion")
             }
+            if torsion {
+                throw SteelConfigurationError.unsupported(
+                    "pinchBlocks is incompatible with articulated contact torsion (shared Coulomb budget)")
+            }
             if worldDofs > 1024 {
                 throw SteelConfigurationError.unsupported(
                     "pinchBlocks supports at most 1024 DOFs per world (got \(worldDofs))")

@@ -43,58 +43,87 @@ final class SteelSolverActiveFeaturesTests: XCTestCase {
         return SteelArticulation(bodies: [carriage, jawL, jawR], joints: [liftJoint, leftJoint, rightJoint])
     }
 
-    func testPinchBlocksActiveWithTorsionalFriction() throws {
-        // Scenes with torsional friction (e.g. SPIDER / MuJoCo hand-object scenes with mu_torsional = 0.005)
-        // must keep pinchBlocks active rather than silently disabling it.
+    func testPinchBlocksRejectsArticulatedTorsionAndGraspRespectsCoulombBudget() throws {
+        // Articulated torsion shares the contact's Coulomb budget with the two linear tangents.
+        // Pinch blocks solve only the 3-DOF normal+tangent disk, so opting into pinchBlocks with
+        // articulated torsion throws loudly (matching Newton's gate) instead of exceeding the cone.
         let boxHalf = F3(0.02, 0.03, 0.025)
         let freeObj = SteelSystemTests.freeBox(half: boxHalf, mass: 0.05, at: F3(0, 0, boxHalf.z + 0.001))
         let gripper = heavyGripper(zStart: boxHalf.z + 0.002)
         var model = SteelModel(articulations: [gripper, freeObj], worlds: 1, gravity: F3(0, 0, -9.81))
         model.groundEnabled = true
         model.groundFriction = 0.8
-        model.bodyTorsionRadius = [Float](repeating: 0.005, count: model.bodyCount)
+        let torsionRadius: Float = 0.005
+        model.bodyTorsionRadius = [Float](repeating: torsionRadius, count: model.bodyCount)
 
         var opts = SteelOptions()
         opts.frictionModel = .newtonFixedNormal
         opts.iterations = 8
-        opts.velocityIterations = 2
+        opts.velocityIterations = 0
         opts.pinchBlocks = true
-        let solver = try SteelMetalSolver(model: model, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 256))
-        XCTAssertNotNil(solver.pinchBlocks, "pinchBlocks must remain active when torsional friction is enabled")
-        XCTAssertTrue(solver.activeFeatures.pinchBlocks.active)
-        XCTAssertNil(solver.activeFeatures.pinchBlocks.disabledReason)
-        XCTAssertTrue(solver.activeFeatures.downgrades.isEmpty,
-                      "Expected no downgrades, got \(solver.activeFeatures.downgrades)")
+        XCTAssertThrowsError(
+            try SteelMetalSolver(model: model, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 256))
+        ) { error in
+            XCTAssertTrue(error is SteelConfigurationError, "Expected SteelConfigurationError, got \(error)")
+        }
 
+        // Colored solver also rejects articulated angular friction + pinchBlocks.
+        var coloredInput = try ColoredSceneInput(
+            name: "colored_pinch_art_angular",
+            model: model, state: SteelState(model: model), options: opts,
+            frameDuration: 1.0 / 240.0, substeps: 1)
+        coloredInput.options.articulatedAngularFriction = true
+        XCTAssertThrowsError(try ColoredScenePacker.pack(coloredInput))
+
+        // With pinchBlocks disabled, stepping the pinched grasp with articulated torsion keeps
+        // tangent + spin impulses within the shared Coulomb budget.
+        opts.pinchBlocks = false
+        let solver = try SteelMetalSolver(model: model, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 256))
         var state = SteelState(model: model)
         state.q[1] = -0.06
         state.q[2] = -0.06
         state.targetPos[1] = -0.06
         state.targetPos[2] = -0.06
         solver.upload(state)
-
-        var maxDetectedBlocks = 0
-        for step in 0..<140 {
-            if step < 60 {
-                let s = Float(step + 1) / 60.0
-                state.targetPos[0] = 0.0
-                state.targetPos[1] = -0.06 + s * (0.06 - 0.033)
-                state.targetPos[2] = state.targetPos[1]
-            } else {
-                let s = min(1.0, Float(step - 59) / 80.0)
-                state.targetPos[0] = 0.25 * s
-                state.targetPos[1] = -0.033
-                state.targetPos[2] = -0.033
-            }
+        for step in 0..<80 {
+            let s = min(1.0, Float(step + 1) / 60.0)
+            state.targetPos[0] = step >= 60 ? 0.05 : 0.0
+            state.targetPos[1] = -0.06 + s * (0.06 - 0.033)
+            state.targetPos[2] = state.targetPos[1]
             solver.uploadControls(state)
             try solver.run(steps: 1, dt: 1.0 / 240.0)
-            maxDetectedBlocks = max(maxDetectedBlocks, solver.pinchBlocks?.detectedBlockCount(world: 0) ?? 0)
         }
-
         solver.download(into: &state)
-        XCTAssertTrue(state.q.allSatisfy(\.isFinite), "Coordinates must remain finite with torsion + pinchBlocks")
-        XCTAssertGreaterThan(maxDetectedBlocks, 0, "Opposing jaws with torsion must still trigger a pinch block")
-        XCTAssertGreaterThan(state.q[3 + 2], 0.15, "Pinched box with torsion should lift cleanly")
+        XCTAssertTrue(state.q.allSatisfy(\.isFinite))
+        // Verify active rows stay within the shared Coulomb budget: |t| + |spin|/r <= mu * N.
+        let rowCount = Int(solver.bRowCount.contents().assumingMemoryBound(to: Int32.self)[0])
+        let rowType = solver.bRowType.contents().assumingMemoryBound(to: Int32.self)
+        let rowParent = solver.bRowParent.contents().assumingMemoryBound(to: Int32.self)
+        let rowMu = solver.bRowMu.contents().assumingMemoryBound(to: Float.self)
+        let rowLambda = solver.bRowLambda.contents().assumingMemoryBound(to: Float.self)
+        var checkedContacts = 0
+        for r in 0..<rowCount where rowType[r] == 0 { // ROW_CONTACT
+            let normal = max(rowLambda[r], 0)
+            let mu = rowMu[r]
+            var tx: Float = 0, ty: Float = 0, spin: Float = 0
+            var tIdx = 0
+            for c in (r + 1)..<rowCount where rowParent[c] == r {
+                if rowType[c] == 2 { // ROW_FRICTION
+                    if tIdx == 0 { tx = rowLambda[c] } else { ty = rowLambda[c] }
+                    tIdx += 1
+                } else if rowType[c] == 14 { // ROW_TORSION
+                    spin = abs(rowLambda[c])
+                }
+            }
+            if normal > 1e-6 && tIdx == 2 {
+                let tangentMag = hypot(tx, ty)
+                XCTAssertLessThanOrEqual(
+                    tangentMag + spin / torsionRadius, mu * normal + 1e-3,
+                    "tangent + spin must stay within shared Coulomb cone")
+                checkedContacts += 1
+            }
+        }
+        XCTAssertGreaterThan(checkedContacts, 0, "expected active pinched contacts to check")
     }
 
     func testColoredPinchBlocksActiveWithAngularFriction() throws {

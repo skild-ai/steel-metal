@@ -1102,11 +1102,13 @@ public enum ColoredScenePacker {
             if frictionMode != 0 {
                 throw ColoredSceneError.unsupported("pinchBlocks requires a decoupled friction model")
             }
+            if angularArticulated {
+                throw ColoredSceneError.unsupported(
+                    "pinchBlocks is incompatible with articulated angular friction (shared Coulomb budget)")
+            }
         }
         var constants: [String: Double] = [
             "TGT_HELD": input.bakedTargets?.held == true ? 1 : 0, "NEST": momentum ? 1 : 0,
-            // solve_pinch_blocks operates on linear normal+tangent slots (rows[o+6].xyz) using r*RSP,
-            // leaving torsional/rolling rows to the colored sweeps, so angular friction is supported.
             "PINCH_BLOCKS": (options.pinchBlocks && articulationCount > 0) ? 1 : 0,
             "MO": Double(momentumOffset),
             "NB": Double(bodyCount), "NBP": Double(max(bodyCount, 1)), "NBP2": Double(max(bodyCount, 1) * 2),

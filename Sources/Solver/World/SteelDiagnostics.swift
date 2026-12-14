@@ -299,6 +299,7 @@ public struct SteelSolverActiveFeatures: Equatable, Sendable {
 
 private func steelEvaluateSerialActiveFeatures(
     options: SteelOptions,
+    usesImmediateResponse: Bool,
     hasContactTreeSupport: Bool,
     hasPrescribedMotion: Bool,
     pinchBlocksActive: Bool,
@@ -315,10 +316,12 @@ private func steelEvaluateSerialActiveFeatures(
         downgrades.append("pinchBlocks: \(reason)")
     }
 
-    let patchWrenchActive = options.patchWrenchContacts && options.frictionModel == .steelMetal
+    let patchWrenchActive = usesImmediateResponse && options.patchWrenchContacts && options.frictionModel == .steelMetal
     let patchWrenchReason: String?
     if patchWrenchActive {
         patchWrenchReason = nil
+    } else if !usesImmediateResponse {
+        patchWrenchReason = "requires immediate articulated contact response (propagation uses point contacts)"
     } else if !options.patchWrenchContacts {
         patchWrenchReason = "disabled by SteelOptions.patchWrenchContacts = false"
     } else {
@@ -388,6 +391,7 @@ extension SteelMetalSolver {
     public var activeFeatures: SteelSolverActiveFeatures {
         steelEvaluateSerialActiveFeatures(
             options: options,
+            usesImmediateResponse: articulatedContactResponse == .immediate,
             hasContactTreeSupport: contactTrees != nil,
             hasPrescribedMotion: hasPrescribedMotion,
             pinchBlocksActive: pinchBlocks != nil,
@@ -401,6 +405,7 @@ extension SteelCPUSolver {
     public var activeFeatures: SteelSolverActiveFeatures {
         steelEvaluateSerialActiveFeatures(
             options: options,
+            usesImmediateResponse: articulatedContactResponse == .immediate,
             hasContactTreeSupport: steelSupportsContactTreeLayout(model),
             hasPrescribedMotion: model.bodyMotionParameters.contains { $0.w != 0 },
             pinchBlocksActive: false,
