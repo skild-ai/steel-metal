@@ -228,6 +228,8 @@ public final class SteelMetalSolver {
     let newtonWarmStore: MTLComputePipelineState?
     let frictionPatchFinishK: MTLComputePipelineState
     let response: MTLComputePipelineState
+    let rowDispatchArgs: MTLComputePipelineState
+    let bRowDispatchArgs: MTLBuffer
     let prepareClosures: MTLComputePipelineState
     let velocityRhs: MTLComputePipelineState
     let contactTrees: MTLComputePipelineState?
@@ -1144,6 +1146,7 @@ public final class SteelMetalSolver {
         newtonWarmSeed = options.contactWarmStart && options.frictionModel != .steelMetal ? try pipeline("steel_newton_warm_seed") : nil
         frictionPatchFinishK = try pipeline("steel_friction_patch_finish")
         response = try pipeline("steel_response")
+        rowDispatchArgs = try pipeline("steel_row_dispatch_args")
         prepareClosures = try pipeline("steel_prepare_closures")
         velocityRhs = try pipeline("steel_velocity_rhs")
         gsSolve = try pipeline("steel_gs_solve")
@@ -1606,6 +1609,7 @@ public final class SteelMetalSolver {
         bSolveUnits = makeZeros(count: rowsTotal, stride: 8)
         // Two more words: the resident-SIMD-group counter of STEEL_COUNT_RESIDENT builds.
         bSolveUnitCount = makeZeros(count: max(model.worldCount, 1) + 2, stride: 4)
+        bRowDispatchArgs = makeZeros(count: 16, stride: 4)
         bRowJ = try makeSparseOrDenseRowBuffer(bytesPerRow: rowStride * 4, label: "solver rowJ")
         bRowY = try makeSparseOrDenseRowBuffer(bytesPerRow: rowStride * 4, label: "solver rowY")
         tapeRowBytes = (rowsTotal * 16 + pairWorkCapacity * Self.slotsPerPair * 4) * 4
@@ -3771,7 +3775,24 @@ public final class SteelMetalSolver {
             enc.setBuffer(bModel["bodyMotionParams"], offset: 0, index: 13)
             dispatchPairs(pairFillK)
         }
+        func dispatchActiveRows(_ pipeline: MTLComputePipelineState) {
+            enc.setComputePipelineState(pipeline)
+            let maxTg = pipeline.maxTotalThreadsPerThreadgroup
+            let (width, offset): (Int, Int) =
+                maxTg >= 256 ? (256, 0) : (maxTg >= 128 ? (128, 12) : (64, 24))
+            enc.dispatchThreadgroups(
+                indirectBuffer: bRowDispatchArgs, indirectBufferOffset: offset,
+                threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
+        }
         try splitStage("Steel response")
+        // Compute active-row indirect dispatch arguments from rowCount[0..<worldCount].
+        enc.setComputePipelineState(rowDispatchArgs)
+        bindPositionParameters()
+        enc.setBuffer(bRowCount, offset: 0, index: 1)
+        enc.setBuffer(bRowDispatchArgs, offset: 0, index: 2)
+        enc.dispatchThreadgroups(
+            MTLSize(width: 1, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
 
         // K4 response + rhs.
@@ -3824,10 +3845,10 @@ public final class SteelMetalSolver {
             physicalResponse = y
             enc.setBuffer(y, offset: 0, index: 24)
             let capture = try SteelShaderResources.backwardPipeline("steel_response", in: library)
-            dispatch(enc, capture, threads: model.worldCount * mappedRowCapacity)
+            dispatchActiveRows(capture)
         } else {
             physicalResponse = nil
-            dispatch(enc, response, threads: model.worldCount * mappedRowCapacity)
+            dispatchActiveRows(response)
         }
         if !model.closureBodyA.isEmpty {
             enc.setComputePipelineState(prepareClosures)
@@ -3919,7 +3940,7 @@ public final class SteelMetalSolver {
                 }
                 var regions: UInt32 = 2
                 enc.setBytes(&regions, length: 4, index: 18)
-                dispatch(enc, packRows, threads: model.worldCount * mappedRowCapacity)
+                dispatchActiveRows(packRows)
                 for (index, buffer) in packedRows.enumerated() { enc.setBuffer(buffer, offset: 0, index: Self.packedRowIndices[index]) }
             }
             enc.setBuffer(bRowBlockMeta, offset: 0, index: 1)
@@ -3953,7 +3974,7 @@ public final class SteelMetalSolver {
                 enc.setBuffer(bRowCount, offset: 0, index: 1)
                 enc.setBuffer(packedRows[5], offset: 0, index: 2)
                 enc.setBuffer(bRowLambda, offset: 0, index: 3)
-                dispatch(enc, unpackImpulses, threads: model.worldCount * mappedRowCapacity)
+                dispatchActiveRows(unpackImpulses)
             }
             // The block correction consumes the PGS endpoint. Preserve both sides on tape.
             try pass?.captureEnd(self, encoder: enc)
@@ -4028,11 +4049,10 @@ public final class SteelMetalSolver {
             var enabled = UInt32(options.contactWarmStart ? 1 : 0)
             enc.setBuffer(warmTransfer, offset: 0, index: 14)
             enc.setBytes(&enabled, length: 4, index: 15)
-            dispatch(
-                enc, try SteelShaderResources.backwardPipeline("steel_warm_seed", in: constraintPullbackLibrary),
-                threads: model.worldCount * mappedRowCapacity)
+            dispatchActiveRows(
+                try SteelShaderResources.backwardPipeline("steel_warm_seed", in: constraintPullbackLibrary))
         } else {
-            dispatch(enc, warmSeed, threads: model.worldCount * mappedRowCapacity)
+            dispatchActiveRows(warmSeed)
         }
         if options.contactWarmStart, options.frictionModel != .steelMetal, let newtonWarmSeed, let bNewtonWarmNormals {
             bindPositionParameters()
@@ -4120,7 +4140,7 @@ public final class SteelMetalSolver {
         enc.setBuffer(bRowLambda, offset: 0, index: 3)
         enc.setBuffer(bWarmStore, offset: 0, index: 4)
         enc.setBuffer(bPositionLambda, offset: 0, index: 5)
-        dispatch(enc, warmStoreK, threads: model.worldCount * mappedRowCapacity)
+        dispatchActiveRows(warmStoreK)
         if let fractureK {
             enc.setComputePipelineState(fractureK)
             bindPositionParameters()
@@ -4199,7 +4219,7 @@ public final class SteelMetalSolver {
             enc.setBuffer(bRowRhsU, offset: 0, index: 11)
             enc.setBuffer(bRowSolveAux, offset: 0, index: 12)
             if let targetSlopes { enc.setBuffer(targetSlopes, offset: 0, index: 24) }
-            dispatch(enc, targetSlopes == nil ? velocityRhs : linearizedVelocityRhs!, threads: model.worldCount * mappedRowCapacity)
+            dispatchActiveRows(targetSlopes == nil ? velocityRhs : linearizedVelocityRhs!)
 
             encodeContactTrees(&pVel, rhs: bRowRhsU)
             // GS velocity pass continues on the position lambdas + vOut.
@@ -4208,7 +4228,7 @@ public final class SteelMetalSolver {
                 bindPositionParameters()
                 let buffers = [bRowBlockMeta, bRowCount, bRowType, bRowLambda, bWarmStore]
                 for (i, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: i + 1) }
-                dispatch(enc, newtonWarmStore, threads: model.worldCount * mappedRowCapacity)
+                dispatchActiveRows(newtonWarmStore)
             }
             if let constraintSolutionTape, constraintSolutionTape.recordsEndpoint {
                 try constraintSolutionTape.captureIntegration(self, encoder: enc, velocity: bVSnap)

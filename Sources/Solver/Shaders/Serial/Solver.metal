@@ -6185,6 +6185,43 @@ kernel void steel_capture_target_slopes(constant Params& P [[buffer(0)]],
 }
 #endif
 
+// Compute indirect threadgroup counts for world-minor row kernels over only
+// [0, min(max_w rowCount[w], P.mappedMaxRows) * P.worldCount) instead of full
+// row capacity. Writes three MTLDispatchThreadgroupsIndirectArguments entries:
+// offset 0 (tgWidth=256), offset 12 (tgWidth=128), offset 24 (tgWidth=64).
+kernel void steel_row_dispatch_args(constant Params& P [[buffer(0)]],
+                                    const device int* rowCount [[buffer(1)]],
+                                    device uint* args [[buffer(2)]],
+                                    uint tid [[thread_index_in_threadgroup]]) {
+    uint localMax = 0u;
+    for (uint w = tid; w < P.worldCount; w += 256u) {
+        int c = rowCount[w];
+        if (c > 0)
+            localMax = max(localMax, uint(c));
+    }
+    threadgroup uint shared[8];
+    uint s = simd_max(localMax);
+    if ((tid & 31u) == 0u)
+        shared[tid >> 5] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint maxRows = 0u;
+        for (uint k = 0u; k < 8u; ++k)
+            maxRows = max(maxRows, shared[k]);
+        maxRows = min(maxRows, P.mappedMaxRows);
+        uint active = maxRows * P.worldCount;
+        args[0] = (active + 255u) / 256u;
+        args[1] = 1u;
+        args[2] = 1u;
+        args[3] = (active + 127u) / 128u;
+        args[4] = 1u;
+        args[5] = 1u;
+        args[6] = (active + 63u) / 64u;
+        args[7] = 1u;
+        args[8] = 1u;
+    }
+}
+
 kernel void steel_response(constant Params& P [[buffer(0)]],
                            device int* rowBlockMeta [[buffer(1)]],
                            const device int* dofArticulation [[buffer(2)]],

@@ -54,11 +54,12 @@ bpBVHPairRadius(float radiusA, float radiusB, uint flagsA, uint flagsB, float sp
     return result;
 }
 
-// Returns the number of accepted leaf pairs (written in traversal order as
-// one byte each), or a value above HIERARCHY_MAX_LEAF_PAIRS on stack
-// overflow, which finalize reports as pair overflow. The count and the
-// emission each walk the pair: the walk is short, and keeping its bytes
-// between the two took 256 bytes of every proxy pair.
+// Expands a proxy pair by walking its two body-local sphere BVHs.
+// When `emit` is true, writes accepted leaf pairs directly into `pairs[base..]`
+// in deterministic traversal order (no per-thread 256-byte stack buffer).
+// Returns the number of accepted leaf pairs, or > HIERARCHY_MAX_LEAF_PAIRS on
+// stack overflow (which finalize reports as pair overflow).
+template <bool Emit>
 inline uint bpExpandHierarchyPair(uint2 proxyPair,
                                   device const BroadphaseItem* proxies,
                                   device const ColliderBVHNodeGPU* nodes,
@@ -68,63 +69,98 @@ inline uint bpExpandHierarchyPair(uint2 proxyPair,
                                   device const float4* velAng,
                                   device const uint2* shapeExclusions,
                                   constant CollisionParams& P,
-                                  thread uchar* leafPairs) {
-    uint bodyA = proxies[proxyPair.x].owner;
-    uint bodyB = proxies[proxyPair.y].owner;
+                                  device uint2* pairs,
+                                  uint base,
+                                  uint emitLimit) {
+    const BroadphaseItem itemA = proxies[proxyPair.x];
+    const BroadphaseItem itemB = proxies[proxyPair.y];
+    const uint bodyA = itemA.owner;
+    const uint bodyB = itemB.owner;
+    const bool planePair = ((itemA.flags | itemB.flags) & ITEM_PLANE) != 0;
+
+    // Hoist body poses, velocities, angular speeds, and rotation matrices once per proxy pair.
+    const float3 pA = posLin[bodyA].xyz;
+    const float3 pB = posLin[bodyB].xyz;
+    const float4 qA = posAng[bodyA];
+    const float4 qB = posAng[bodyB];
+    const float3 rA0 = q_rotate(qA, float3(1, 0, 0));
+    const float3 rA1 = q_rotate(qA, float3(0, 1, 0));
+    const float3 rA2 = q_rotate(qA, float3(0, 0, 1));
+    const float3 rB0 = q_rotate(qB, float3(1, 0, 0));
+    const float3 rB1 = q_rotate(qB, float3(0, 1, 0));
+    const float3 rB2 = q_rotate(qB, float3(0, 0, 1));
+    const float3 absRA0 = abs(rA0), absRA1 = abs(rA1), absRA2 = abs(rA2);
+    const float3 absRB0 = abs(rB0), absRB1 = abs(rB1), absRB2 = abs(rB2);
+    const float3 vLinA = velLin[bodyA].xyz;
+    const float3 vLinB = velLin[bodyB].xyz;
+    const float3 wa = velAng[bodyA].xyz;
+    const float3 wb = velAng[bodyB].xyz;
+    const float wLenA = length(wa);
+    const float wLenB = length(wb);
+
     uint2 stack[BP_BVH_STACK_CAPACITY];
     uint stackCount = 1u;
-    stack[0] = uint2(proxies[proxyPair.x].node, proxies[proxyPair.y].node);
-    const bool planePair = ((proxies[proxyPair.x].flags | proxies[proxyPair.y].flags) & ITEM_PLANE) != 0;
+    stack[0] = uint2(itemA.node, itemB.node);
     uint count = 0u;
     while (stackCount > 0u) {
         uint2 nodePair = stack[--stackCount];
         ColliderBVHNodeGPU nodeA = nodes[nodePair.x];
         ColliderBVHNodeGPU nodeB = nodes[nodePair.y];
-        float3 centerA = bpBVHWorldCenter(nodeA, bodyA, posLin, posAng);
-        float3 centerB = bpBVHWorldCenter(nodeB, bodyB, posLin, posAng);
-        // Bound relative velocity at every descendant collider centre.
-        // Angular inflation covers the subtree radius; the same velocities
-        // feed the narrow phase's directional speculative contact gate.
-        float3 wa = velAng[bodyA].xyz, wb = velAng[bodyB].xyz;
-        float3 va = velLin[bodyA].xyz + cross(wa, centerA - posLin[bodyA].xyz);
-        float3 vb = velLin[bodyB].xyz + cross(wb, centerB - posLin[bodyB].xyz);
-        float speedBound = length(vb - va) + length(wa) * nodeA.centerRadius.w + length(wb) * nodeB.centerRadius.w;
-        float radius =
-            bpBVHPairRadius(nodeA.centerRadius.w, nodeB.centerRadius.w, nodeA.links.w, nodeB.links.w, speedBound, P);
-        // The sphere envelope ignores velocity; velocity refines the box
-        // bound below.
-        float sphereRadius =
-            bpBVHPairRadius(nodeA.centerRadius.w, nodeB.centerRadius.w, nodeA.links.w, nodeB.links.w, FLT_MAX, P);
-        if (!planePair && distance_squared(centerA, centerB) > sphereRadius * sphereRadius)
-            continue;
-        // Tight compound bounds reject distant shelves/walls that overlap a
-        // large enclosing sphere. Every pair keeps the narrow phase's
-        // speculative reach along the box axes, so a fast face-on primitive
-        // is not culled until it already overlaps.
-        float3 ha = nodeA.halfExtent.xyz, hb = nodeB.halfExtent.xyz;
-        float3 ea = abs(q_rotate(posAng[bodyA], float3(ha.x, 0, 0))) + abs(q_rotate(posAng[bodyA], float3(0, ha.y, 0)))
-                    + abs(q_rotate(posAng[bodyA], float3(0, 0, ha.z)));
-        float3 eb = abs(q_rotate(posAng[bodyB], float3(hb.x, 0, 0))) + abs(q_rotate(posAng[bodyB], float3(0, hb.y, 0)))
-                    + abs(q_rotate(posAng[bodyB], float3(0, 0, hb.z)));
-        float speculative = min(speedBound * P.dt, bpSpeculativeCap(nodeA.centerRadius.w, nodeB.centerRadius.w, P));
-        float padding = max(radius - nodeA.centerRadius.w - nodeB.centerRadius.w, speculative);
-        if (!planePair && any(abs(centerA - centerB) > ea + eb + padding))
-            continue;
+        const float3 locA = nodeA.centerRadius.xyz;
+        const float3 locB = nodeB.centerRadius.xyz;
+        const float3 offA = rA0 * locA.x + rA1 * locA.y + rA2 * locA.z;
+        const float3 offB = rB0 * locB.x + rB1 * locB.y + rB2 * locB.z;
+        const float3 centerA = pA + offA;
+        const float3 centerB = pB + offB;
+        const float radA = nodeA.centerRadius.w;
+        const float radB = nodeB.centerRadius.w;
+        const uint flagsA = nodeA.links.w;
+        const uint flagsB = nodeB.links.w;
 
-        bool leafA = (nodeA.links.w & BVH_LEAF) != 0u;
-        bool leafB = (nodeB.links.w & BVH_LEAF) != 0u;
-        if (leafA && leafB) {
-            uint colliderA = nodeA.links.z, colliderB = nodeB.links.z;
-            if (bpPairListed(shapeExclusions, P.numExcludedShapePairs, min(colliderA, colliderB),
-                             max(colliderA, colliderB)))
+        if (!planePair) {
+            // Cheap velocity-independent sphere envelope first.
+            const float sphereRadius = bpBVHPairRadius(radA, radB, flagsA, flagsB, FLT_MAX, P);
+            const float3 delta = centerA - centerB;
+            if (dot(delta, delta) > sphereRadius * sphereRadius)
                 continue;
-            leafPairs[count] =
-                uchar((nodeA.links.w >> BVH_ORDINAL_SHIFT) | ((nodeB.links.w >> BVH_ORDINAL_SHIFT) << 4));
+            // Bound relative velocity at every descendant collider centre.
+            // Angular inflation covers the subtree radius; the same velocities
+            // feed the narrow phase's directional speculative contact gate.
+            const float3 va = vLinA + cross(wa, offA);
+            const float3 vb = vLinB + cross(wb, offB);
+            const float speedBound = length(vb - va) + wLenA * radA + wLenB * radB;
+            const float radius = bpBVHPairRadius(radA, radB, flagsA, flagsB, speedBound, P);
+            // Tight compound bounds reject distant shelves/walls that overlap a
+            // large enclosing sphere. Every pair keeps the narrow phase's
+            // speculative reach along the box axes, so a fast face-on primitive
+            // is not culled until it already overlaps.
+            const float3 ha = nodeA.halfExtent.xyz;
+            const float3 hb = nodeB.halfExtent.xyz;
+            const float3 ea = absRA0 * ha.x + absRA1 * ha.y + absRA2 * ha.z;
+            const float3 eb = absRB0 * hb.x + absRB1 * hb.y + absRB2 * hb.z;
+            const float speculative = min(speedBound * P.dt, bpSpeculativeCap(radA, radB, P));
+            const float padding = max(radius - radA - radB, speculative);
+            if (any(abs(delta) > ea + eb + padding))
+                continue;
+        }
+
+        const bool leafA = (flagsA & BVH_LEAF) != 0u;
+        const bool leafB = (flagsB & BVH_LEAF) != 0u;
+        if (leafA && leafB) {
+            const uint colliderA = nodeA.links.z;
+            const uint colliderB = nodeB.links.z;
+            const uint lo = min(colliderA, colliderB);
+            const uint hi = max(colliderA, colliderB);
+            if (bpPairListed(shapeExclusions, P.numExcludedShapePairs, lo, hi))
+                continue;
+            if (Emit && count < emitLimit && base + count < P.maxPairs) {
+                pairs[base + count] = uint2(lo, hi);
+            }
             count++;
             continue;
         }
 
-        bool splitB = leafA || (!leafB && nodeB.centerRadius.w > nodeA.centerRadius.w);
+        const bool splitB = leafA || (!leafB && radB > radA);
         if (stackCount + 2u > BP_BVH_STACK_CAPACITY) {
             return HIERARCHY_MAX_LEAF_PAIRS + 1u;
         }
@@ -155,10 +191,10 @@ kernel void bp_count_hierarchy_pairs(device const uint2* proxyPairs [[buffer(0)]
     if (gid >= proxyPairCapacity)
         return;
     uint proxyCount = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
-    uchar leafPairs[HIERARCHY_MAX_LEAF_PAIRS];
-    pairCounts[gid] = gid < proxyCount ? bpExpandHierarchyPair(proxyPairs[gid], proxies, nodes, posLin, posAng, velLin,
-                                                               velAng, shapeExclusions, P, leafPairs)
-                                       : 0u;
+    pairCounts[gid] = gid < proxyCount
+        ? bpExpandHierarchyPair<false>(proxyPairs[gid], proxies, nodes, posLin, posAng, velLin, velAng,
+                                       shapeExclusions, P, nullptr, 0u, 0u)
+        : 0u;
 }
 
 kernel void bp_emit_hierarchy_pairs(device const uint2* proxyPairs [[buffer(0)]],
@@ -176,25 +212,19 @@ kernel void bp_emit_hierarchy_pairs(device const uint2* proxyPairs [[buffer(0)]]
                                     device const float4* velAng [[buffer(13)]],
                                     device const uint2* shapeExclusions [[buffer(14)]],
                                     uint gid [[thread_position_in_grid]]) {
+    (void)proxyLeaves;
     uint proxyCount = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
     if (gid >= proxyCount)
         return;
     uint count = pairCounts[gid];
-    // Overflow is surfaced by finalize, never decoded as cached leaf data.
-    if (count > HIERARCHY_MAX_LEAF_PAIRS)
+    // Skip empty proxy pairs and overflow (surfaced by finalize).
+    if (count == 0u || count > HIERARCHY_MAX_LEAF_PAIRS)
         return;
     uint base = pairStarts[gid];
     uint2 proxy = proxyPairs[gid];
     // The same walk as the count's, at the same poses: the same leaf pairs in the same order.
-    uchar leafPairs[HIERARCHY_MAX_LEAF_PAIRS];
-    count = min(count, bpExpandHierarchyPair(proxy, proxies, nodes, posLin, posAng, velLin, velAng, shapeExclusions, P,
-                                             leafPairs));
-    for (uint i = 0; i < count && base + i < P.maxPairs; i++) {
-        uint code = leafPairs[i];
-        uint a = proxyLeaves[size_t(proxy.x) * HIERARCHY_MAX_LEAVES + (code & 15u)];
-        uint b = proxyLeaves[size_t(proxy.y) * HIERARCHY_MAX_LEAVES + (code >> 4)];
-        pairs[base + i] = uint2(min(a, b), max(a, b));
-    }
+    bpExpandHierarchyPair<true>(proxy, proxies, nodes, posLin, posAng, velLin, velAng, shapeExclusions, P, pairs, base,
+                                count);
 }
 
 kernel void bp_finalize_hierarchy_pairs(device const uint* pairCounts [[buffer(0)]],
