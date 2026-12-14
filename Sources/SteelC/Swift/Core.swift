@@ -947,9 +947,10 @@ final class SteelSimulation {
             return
         }
         let obstacle = builder.builtInObstacle
+        let hasCableLinks = builder.links.contains { $0.desc.joint_type == STEEL_JOINT_CABLE }
         let usePipeline: Bool
         switch desc.contacts {
-        case steel_contacts(STEEL_CONTACTS_AUTO): usePipeline = obstacle != nil
+        case steel_contacts(STEEL_CONTACTS_AUTO): usePipeline = obstacle != nil || (hasCableLinks && builder.links.count > 48)
         case steel_contacts(STEEL_CONTACTS_BUILT_IN):
             if let obstacle {
                 throw SteelCError(
@@ -964,6 +965,15 @@ final class SteelSimulation {
             throw SteelCError.invalid("collision_pair_budget requires the collision pipeline")
         }
         var model = try builder.makeModel(worlds: worlds, builtInShapes: !usePipeline)
+        let resolvedConfiguration: SteelSolverConfiguration
+        if desc.contact_response == steel_contact_response(STEEL_RESPONSE_AUTO),
+           hasCableLinks,
+           model.closureBodyA.isEmpty
+        {
+            resolvedConfiguration = SteelSolverConfiguration(articulatedContactResponse: .propagation)
+        } else {
+            resolvedConfiguration = configuration
+        }
         let linkFriction = try Self.applyWorldParameters(desc, to: &model)
         let geometry = SteelCollisionGeometry(builder)
         if usePipeline {
@@ -1010,14 +1020,14 @@ final class SteelSimulation {
                     model: model, initialState: SteelState(model: model),
                     producer: pipeline.producer, bodyTargets: pipeline.bodyTargets,
                     worldOrigins: Array(repeating: .zero, count: worlds), options: options, capacity: capacity,
-                    configuration: configuration, failurePolicy: policy),
+                    configuration: resolvedConfiguration, failurePolicy: policy),
                 contacts: steel_contacts(STEEL_CONTACTS_PIPELINE))
         } else {
             let capacity = resolvedCapacity(for: model)
             backend = .serial(
                 try SteelResidentSolver(
                     model: model, initialState: SteelState(model: model), options: options,
-                    capacity: capacity, configuration: configuration,
+                    capacity: capacity, configuration: resolvedConfiguration,
                     failurePolicy: policy, device: device), contacts: steel_contacts(STEEL_CONTACTS_BUILT_IN))
         }
         links = builder.links

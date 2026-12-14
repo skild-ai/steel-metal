@@ -274,6 +274,7 @@ public final class SteelMetalSolver {
     var closureRecordWords: Int { hasCableClosures ? 16 : Self.closureWords }
     var bCableJoints: MTLBuffer?
     var bCableState: MTLBuffer?
+    var rodTree: SteelMetalRodTree?
     /// Five 16-byte vectors in the matching Metal structure.
     static let patchFrictionAnchorStride = 80
     /// Two transforms, two header vectors and eight 112-byte anchor records.
@@ -967,6 +968,8 @@ public final class SteelMetalSolver {
         let hasBreakableClosures = model.closureFracture.contains(where: \.isFinite)
         let hasCables = model.jointType.contains(SteelJointType.cable.rawValue)
         let hasCableClosures = model.closureIsCable.contains(1)
+        let useRodTree = SteelMetalRodTree.isEligible(
+            model: model, response: articulatedContactResponse, observables: observables)
         self.hasCables = hasCables
         self.hasCableClosures = hasCableClosures
         let hasClosureRotors = model.closureArmature.contains { $0 > 0 } || model.closureDamping.contains { $0 > 0 } || hasCableClosures
@@ -985,7 +988,7 @@ public final class SteelMetalSolver {
             && (minGroupDofs...64).contains(widest) && denseMatrixFits
         var groupedArticulations: [UInt32] = []
         var sparseMassPlan: SparseMassPlan?
-        if (minGroupDofs...64).contains(widest) && !hasJointFrictionLoad {
+        if !useRodTree && (minGroupDofs...64).contains(widest) && !hasJointFrictionLoad {
             var candidates: [UInt32] = []
             for a in 0..<model.articulationCount where !prescribed[a]
                 && Int(model.articulationDofCount[a]) >= minGroupDofs {
@@ -999,7 +1002,7 @@ public final class SteelMetalSolver {
             } else if smallTrees {
                 groupedArticulations = candidates
             }
-        } else if widest > 64 && !hasJointFrictionLoad {
+        } else if !useRodTree && widest > 64 && !hasJointFrictionLoad {
             let parents = model.dofParentLocal
             for a in 0..<model.articulationCount where !prescribed[a]
                 && Int(model.articulationDofCount[a]) > 64 {
@@ -1042,7 +1045,7 @@ public final class SteelMetalSolver {
             hasBreakableClosures: hasBreakableClosures,
             hasScaledGravity: model.bodyGravityScale.contains { $0 != 1 },
             hasClosureRotors: hasClosureRotors, hasMimics: !model.mimicConstraints.isEmpty,
-            hasCables: hasCables, hasCableClosures: hasCableClosures,
+            hasCables: hasCables, hasCableClosures: hasCableClosures, hasRodTree: useRodTree,
             hasNesterov: options.nesterovMomentum, lateFriction: options.contactFrictionPositionIterations >= 0,
             hasKinematicRotation: !model.kinematicRotations.isEmpty,
             hasContactTree: useContactTrees,
@@ -1235,6 +1238,11 @@ public final class SteelMetalSolver {
             let stateBytes = headerVec4s * MemoryLayout<SIMD4<Float>>.stride
                 + (model.coordCount + model.dofCount) * MemoryLayout<Float>.stride
             bCableState = makeZeros(count: max(stateBytes, 16), stride: 1)
+        }
+        if useRodTree {
+            let maxUnits = max(capacity.maxRowsPerWorld, (model.bodyCount / max(model.worldCount, 1)) * 4)
+            rodTree = try SteelMetalRodTree(
+                device: dev, library: library, model: model, maxUnitsPerWorld: maxUnits)
         }
         if !groupedArticulations.isEmpty { bModel["groupedMassFactorArticulations"] = makeBuf(groupedArticulations) }
         if let sparseMassPlan { bModel["sparseMassPlan"] = makeBuf(sparseMassPlan.data) }
@@ -1666,7 +1674,9 @@ public final class SteelMetalSolver {
             memset(buffer.contents(), 0, buffer.length)
             return buffer
         }
-        if largeDynamics {
+        if useRodTree {
+            bL = makeZeros(count: 1, stride: 4)
+        } else if largeDynamics {
             func deviceFloats(_ count: Int, name: String) throws -> MTLBuffer {
                 let bytes = max(count * MemoryLayout<Float>.stride, 16)
                 guard count <= floatLimit, let buffer = dev.makeBuffer(length: bytes, options: .storageModeShared) else {
@@ -1707,8 +1717,8 @@ public final class SteelMetalSolver {
         // Two more words: the resident-SIMD-group counter of STEEL_COUNT_RESIDENT builds.
         bSolveUnitCount = makeZeros(count: max(model.worldCount, 1) + 2, stride: 4)
         bRowDispatchArgs = makeZeros(count: 16, stride: 4)
-        bRowJ = try makeSparseOrDenseRowBuffer(bytesPerRow: rowStride * 4, label: "solver rowJ")
-        bRowY = try makeSparseOrDenseRowBuffer(bytesPerRow: rowStride * 4, label: "solver rowY")
+        bRowJ = useRodTree ? makeZeros(count: 1, stride: 4) : try makeSparseOrDenseRowBuffer(bytesPerRow: rowStride * 4, label: "solver rowJ")
+        bRowY = useRodTree ? makeZeros(count: 1, stride: 4) : try makeSparseOrDenseRowBuffer(bytesPerRow: rowStride * 4, label: "solver rowY")
         tapeRowBytes = (rowsTotal * 16 + pairWorkCapacity * Self.slotsPerPair * 4) * 4
         let observationWords = observables.isEmpty ? 0 : tapeRowBytes / 4
         let linkWords = compounds ? Self.compoundLinkWords(rows: rowsTotal) : 0
@@ -1833,7 +1843,7 @@ public final class SteelMetalSolver {
             && worldDofs > 0
             && worldDofs <= 1024
 
-        if articulatedContactResponse == .propagation {
+        if articulatedContactResponse == .propagation && !useRodTree {
             // First half stores int2(bodyA, bodyB); when pinch blocks are active, second half stores octahedral normals.
             let bytes = (wantsPinchBlocks ? 2 : 1) * model.worldCount * capacity.maxRowsPerWorld * 8
             BufferLedger.record("solver contact row bodies", bytes: max(bytes, 16))
@@ -1901,6 +1911,7 @@ public final class SteelMetalSolver {
         hasMimics: Bool = false,
         hasCables: Bool = false,
         hasCableClosures: Bool = false,
+        hasRodTree: Bool = false,
         hasNesterov: Bool = false, lateFriction: Bool = false,
         hasKinematicRotation: Bool = false,
         hasContactTree: Bool = false,
@@ -1960,6 +1971,7 @@ public final class SteelMetalSolver {
             + "#define STEEL_HAS_MIMICS " + (hasMimics ? "1\n" : "0\n")
             + "#define STEEL_HAS_CABLES \(hasCables ? 1 : 0)\n"
             + "#define STEEL_HAS_CABLE_CLOSURES \(hasCableClosures ? 1 : 0)\n"
+            + "#define STEEL_HAS_ROD_TREE \(hasRodTree ? 1 : 0)\n"
             + "#define STEEL_LATE_FRICTION \(lateFriction ? 1 : 0)\n"
             + "#define STEEL_HAS_NESTEROV " + (hasNesterov ? "1\n" : "0\n")
             + "#define STEEL_HAS_CONTACT_TREE " + (hasContactTree ? "1\n" : "0\n")
@@ -1971,6 +1983,7 @@ public final class SteelMetalSolver {
             + (try SteelShaderResources.serialSource())
             + (hasCompoundPatches ? try SteelShaderResources.source("Serial/CompoundFriction") : "")
             + (hasPropagation ? try propagationSource() : "")
+            + (hasRodTree ? try SteelShaderResources.source("Serial/RodTree") : "")
             + (hasArticulatedTorsion ? try SteelShaderResources.source("Serial/ArticulatedTorsion") : "")
         let options = MTLCompileOptions()
         if #available(macOS 15.0, *) {
@@ -3602,6 +3615,55 @@ public final class SteelMetalSolver {
         let pairContactSlot =
             useExternalContacts
             ? bExternalContactSlot : M("pairContactSlot")
+
+        // O(N) Featherstone ABA fast path for pure cable/rod propagation worlds.
+        if let rodTree, recordingTape == nil {
+            rodTree.encodeDynamics(encoder: enc, solver: self, bindParams: bindPositionParameters)
+            try splitStage("Steel contacts")
+            bindPositionParameters()
+            encodeContactStage(
+                into: enc, stream: contactStream, bodyA: pairBodyA, bodyB: pairBodyB, pairWorld: pairWorld,
+                parameters: p, detectionInterval: contactInterval, reusesContacts: reusesContacts,
+                dispatchPairs: dispatchPairs)
+            try splitStage("Steel rod ABA solve")
+            rodTree.encodePrepareAndSolve(
+                encoder: enc, solver: self,
+                pairBodyA: pairBodyA, pairBodyB: pairBodyB, worldPairStart: worldPairStart,
+                bindParams: bindPositionParameters)
+            try splitStage("Steel integrate")
+            bindPositionParameters()
+            enc.setBuffer(M("artJointStart"), offset: 0, index: 1)
+            enc.setBuffer(M("artDofStart"), offset: 0, index: 2)
+            enc.setBuffer(M("artRootIsFree"), offset: 0, index: 3)
+            enc.setBuffer(M("jointType"), offset: 0, index: 4)
+            enc.setBuffer(M("jointParent"), offset: 0, index: 5)
+            enc.setBuffer(M("jointChild"), offset: 0, index: 6)
+            enc.setBuffer(M("jointQStart"), offset: 0, index: 7)
+            enc.setBuffer(M("jointQdStart"), offset: 0, index: 8)
+            enc.setBuffer(M("jointXc"), offset: 0, index: 9)
+            enc.setBuffer(M("bodyCom"), offset: 0, index: 10)
+            enc.setBuffer(bVOut, offset: 0, index: 11)
+            enc.setBuffer(bQ, offset: 0, index: 12)
+            enc.setBuffer(bQd, offset: 0, index: 13)
+            enc.setBuffer(bVOut, offset: 0, index: 14)
+            enc.setBuffer(M("artWorld"), offset: 0, index: 15)
+            enc.setBuffer(bRowCount, offset: 0, index: 16)
+            enc.setBuffer(bRunDiagnostics, offset: 0, index: 17)
+            enc.setBuffer(M("bodyInertia"), offset: 0, index: 18)
+            enc.setBuffer(M("dofParams"), offset: 0, index: 19)
+            enc.setBuffer(M("jointXp"), offset: 0, index: 20)
+            enc.setBuffer(bBodyQ, offset: 0, index: 21)
+            enc.setBuffer(bBodyComWorld, offset: 0, index: 22)
+            enc.setBuffer(bArtOrigin, offset: 0, index: 23)
+            enc.setBuffer(bJointS, offset: 0, index: 24)
+            enc.setBuffer(M("jointAncestor"), offset: 0, index: 25)
+            if let bCableJoints { enc.setBuffer(bCableJoints, offset: 0, index: 26) }
+            if let bCableState { enc.setBuffer(bCableState, offset: 0, index: 27) }
+            enc.setBuffer(bArtAsleep, offset: 0, index: 30)
+            dispatch(enc, integrate, threads: model.articulationCount)
+            if debugGroups { enc.popDebugGroup() }
+            return enc
+        }
 
         // K1 dynamics (fused per-articulation pipeline)
         bindPositionParameters()
