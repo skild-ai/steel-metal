@@ -3242,13 +3242,17 @@ public final class SteelMetalSolver {
         enc.setComputePipelineState(pipeline)
         let tg: Int
         if threadgroup > 0 {
-            tg = min(threadgroup, pipeline.maxTotalThreadsPerThreadgroup)
+            precondition(
+                threadgroup <= pipeline.maxTotalThreadsPerThreadgroup,
+                "explicit threadgroup \(threadgroup) exceeds pipeline maximum \(pipeline.maxTotalThreadsPerThreadgroup)")
+            tg = threadgroup
         } else {
-            var width = min(pipeline.maxTotalThreadsPerThreadgroup, 256)
+            let maxWidth = min(pipeline.maxTotalThreadsPerThreadgroup, 256)
+            var width = maxWidth >= 32 ? (maxWidth / 32) * 32 : max(maxWidth, 1)
             // Keep at least 64 threadgroups (down to one 32-lane SIMD group) so
             // small per-world and per-articulation dispatches saturate multi-core GPUs.
-            while width > 32 && threads < width * 64 {
-                width >>= 1
+            while width >= 64 && threads < width * 64 {
+                width = (width >> 1) & ~31
             }
             tg = max(width, 1)
         }
