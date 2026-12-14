@@ -248,6 +248,13 @@ struct NewtonSceneConverter {
         }
         if !joint.isLoopClosure { joint.sourceArticulation = joints.articulation[j] }
         joint.position = Array(joints.q[joints.coordRange(j)])
+        if case .cable = kind {
+            if let rest = joints.restQ, rest.count == joints.q.count {
+                joint.restPosition = Array(rest[joints.coordRange(j)])
+            }
+            joint.dahlEpsMax = element(joints.dahlEpsMax, j) ?? 0
+            joint.dahlTau = element(joints.dahlTau, j) ?? 0
+        }
         joint.velocity = initialVelocity(j)
         if let (leader, c) = joints.mimic(of: j) { joint.mimic = .init(leader: leader, offset: c.c0, scale: c.c1) }
         let scalar =

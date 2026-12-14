@@ -138,7 +138,8 @@ public enum SceneFolderWriter {
         for (steel, index) in compiled.sceneJointOfSteelJoint.enumerated() {
             articulations[index] = joints[index].sourceArticulation ?? Int(compiled.model.jointArticulation[steel])
         }
-        var q = [Double](), qd = [Double](), targets = [Double]()
+        var q = [Double](), qd = [Double](), targets = [Double](), restQ = [Double]()
+        var hasCables = false
         for joint in joints {
             let type: SceneJointType
             let linear: Int
@@ -150,12 +151,15 @@ public enum SceneFolderWriter {
             case .free: (type, linear) = (.free, 3)
             case .distance: (type, linear) = (.distance, 3)
             case .d6(let l, _): (type, linear) = (.d6, l)
-            case .cable: throw SteelSceneError.invalid("joints", "cable export is unsupported")
+            case .cable(let l, _):
+                (type, linear) = (.cable, l)
+                hasCables = true
             }
             types.append(type.rawValue)
             dimensions.append(.init(linear: linear, angular: joint.dofs.count - linear))
             let positions = joint.position ?? joint.kind.neutralCoordinates
             q += positions
+            restQ += joint.restPosition ?? joint.kind.neutralCoordinates
             qd += joint.velocity ?? Array(repeating: 0, count: joint.dofs.count)
             var target = positions
             for (k, dof) in joint.dofs.enumerated() {
@@ -181,7 +185,10 @@ public enum SceneFolderWriter {
             friction: dofs.map(\.friction),
             frictionLoadCoefficient: dofs.map(\.frictionLoadCoefficient), springStiffness: dofs.map(\.passiveStiffness),
             springRef: dofs.map(\.springReference), passiveDamping: dofs.map(\.passiveDamping),
-            targetQ: targets, targetQd: dofs.map { $0.drive?.targetVelocity ?? 0 }, label: joints.map(\.name), qd: qd)
+            targetQ: targets, targetQd: dofs.map { $0.drive?.targetVelocity ?? 0 }, label: joints.map(\.name), qd: qd,
+            restQ: hasCables ? restQ : nil,
+            dahlEpsMax: hasCables ? joints.map(\.dahlEpsMax) : nil,
+            dahlTau: hasCables ? joints.map(\.dahlTau) : nil)
     }
 
     fileprivate static func vector(_ v: SIMD3<Double>) -> SceneVec3 { SceneVec3(v.x, v.y, v.z) }
