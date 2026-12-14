@@ -475,7 +475,7 @@ public enum ColoredScenePacker {
         }
         let coupled = options.frictionMode != .fixedNormal
         let angularArticulated = options.articulatedAngularFriction, compliance = options.compliance
-        let anchorBeta = coupled || angularArticulated ? 0 : options.frictionAnchorBeta ?? 0.2
+        let anchorBeta = coupled || angularArticulated ? 0 : (options.frictionAnchorBeta ?? (compliance ? 0 : 0.2))
         let patchRadii = reserve("SF_PATCH_RADIUS", anchorBeta > 0 ? (shapeCount + bodyCount + 3) / 4 : 0, in: &floatOffsets)
         let fields = input.localWorldGravities
         guard fields.isEmpty || fields.count == input.localWorldCount && fields.allSatisfy({

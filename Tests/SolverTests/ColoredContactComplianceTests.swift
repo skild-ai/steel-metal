@@ -48,12 +48,14 @@ final class ColoredContactComplianceTests: XCTestCase {
         return scene
     }
 
-    func testDefaultFrictionAnchorBetaRemainsActiveWithContactCompliance() {
+    func testDefaultFrictionAnchorBetaRemainsZeroWithContactComplianceUnlessExplicit() {
         var options = SteelOptions()
         options.contactCompliance = true
+        XCTAssertEqual(options.frictionAnchorBeta, 0)
+        options.frictionAnchorBeta = 0.2
         XCTAssertEqual(options.frictionAnchorBeta, 0.2)
         options.frictionModel = .newtonBisection
-        XCTAssertEqual(options.frictionAnchorBeta, 0)
+        XCTAssertEqual(options.frictionAnchorBeta, 0.2)
     }
 
     func testCompliantContactsAllowFrictionAnchorsAndWarmStart() throws {
