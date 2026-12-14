@@ -23,17 +23,10 @@ enum CableMultiphysicsGallery {
         points: [SIMD3<Double>],
         color: SIMD3<Double>
     ) {
-        for i in 0..<cable.bodyIndices.count {
-            let p0 = points[i], p1 = points[(i + 1) % points.count]
-            let h = 0.5 * simd_length(p1 - p0)
-            let b = cable.bodyIndices[i]
-            desc.visuals.append(
-                SceneDescription.Visual(
-                    name: "vis_cab_\(b)", body: b,
-                    geometry: .shape(.capsule(radius: radius, halfLength: h)),
-                    color: color
-                )
-            )
+        let bodySet = Set(cable.bodyIndices)
+        for i in desc.shapes.indices where desc.shapes[i].body.map(bodySet.contains) == true {
+            desc.shapes[i].color = color
+            desc.shapes[i].visible = true
         }
     }
 
@@ -368,11 +361,11 @@ enum CableMultiphysicsGallery {
             var fs = SceneDescription.Shape(name: "\(name)_fshape_\(fIdx)", body: fb, geometry: .box(halfExtents: padHalf))
             fs.material.friction = 1.6
             fs.material.restitution = 0.0
+            fs.color = padCol
             let sIdx = desc.shapes.count
             desc.shapes.append(fs)
             fingerShapes.append(sIdx)
             armShapeIndices.append(sIdx)
-            desc.visuals.append(SceneDescription.Visual(name: "\(name)_fvis_\(fIdx)", body: fb, geometry: .shape(.box(halfExtents: padHalf)), color: padCol))
         }
         // Exclude finger-finger collision when fully closed
         desc.excludedShapePairs.append(SceneDescription.ShapePair(fingerShapes[0], fingerShapes[1]))
@@ -400,9 +393,20 @@ enum CableMultiphysicsGallery {
         desc.joints.append(.free("mouse_free", child: mouseBody, pose: ScenePose(position: mousePos)))
         var mouseShape = SceneDescription.Shape(name: "mouse_col", body: mouseBody, geometry: .box(halfExtents: mouseHalf))
         mouseShape.material.friction = 0.25
+        mouseShape.visible = false
         let mouseShapeIdx = desc.shapes.count
         desc.shapes.append(mouseShape)
-        desc.visuals.append(SceneDescription.Visual(name: "mouse_vis", body: mouseBody, geometry: .shape(.box(halfExtents: mouseHalf)), color: SIMD3(0.18, 0.20, 0.24)))
+        // Sculpted desktop mouse visuals (charcoal rounded shell + metallic scroll wheel + strain-relief boot)
+        desc.visuals.append(SceneDescription.Visual(
+            name: "mouse_shell_vis", body: mouseBody,
+            pose: ScenePose(position: SIMD3(0, 0, -0.002), rotation: simd_quatd(angle: .pi * 0.5, axis: SIMD3(0, 1, 0))),
+            geometry: .shape(.capsule(radius: 0.022, halfLength: 0.036)), color: SIMD3(0.20, 0.22, 0.26)
+        ))
+        desc.visuals.append(SceneDescription.Visual(
+            name: "mouse_wheel_vis", body: mouseBody,
+            pose: ScenePose(position: SIMD3(-0.022, 0, 0.017)),
+            geometry: .shape(.box(halfExtents: SIMD3(0.010, 0.004, 0.005))), color: SIMD3(0.75, 0.78, 0.82)
+        ))
 
         let usbSegs = 20
         let usbRadius = 0.006
@@ -438,9 +442,13 @@ enum CableMultiphysicsGallery {
         desc.joints.append(.free("brick_free", child: brickBody, pose: ScenePose(position: brickPos)))
         var brickShape = SceneDescription.Shape(name: "brick_col", body: brickBody, geometry: .box(halfExtents: brickHalf))
         brickShape.material.friction = 0.65
+        brickShape.visible = false
         let brickShapeIdx = desc.shapes.count
         desc.shapes.append(brickShape)
-        desc.visuals.append(SceneDescription.Visual(name: "brick_vis", body: brickBody, geometry: .shape(.box(halfExtents: brickHalf)), color: SIMD3(0.15, 0.16, 0.18)))
+        // Power brick body + green LED indicator + strain relief boot
+        desc.visuals.append(SceneDescription.Visual(name: "brick_vis", body: brickBody, geometry: .shape(.box(halfExtents: brickHalf)), color: SIMD3(0.16, 0.17, 0.20)))
+        desc.visuals.append(SceneDescription.Visual(name: "brick_led_vis", body: brickBody, pose: ScenePose(position: SIMD3(0.035, 0.015, brickHalf.z + 0.001)), geometry: .shape(.box(halfExtents: SIMD3(0.006, 0.006, 0.0015))), color: SIMD3(0.18, 0.92, 0.35)))
+        desc.visuals.append(SceneDescription.Visual(name: "brick_boot_vis", body: brickBody, pose: ScenePose(position: SIMD3(brickHalf.x + 0.008, 0, 0), rotation: simd_quatd(angle: .pi * 0.5, axis: SIMD3(0, 1, 0))), geometry: .shape(.capsule(radius: 0.012, halfLength: 0.010)), color: SIMD3(0.25, 0.26, 0.28)))
 
         let cordSegs = 22
         let cordRadius = 0.009
@@ -479,12 +487,17 @@ enum CableMultiphysicsGallery {
                                   parentFrame: ScenePose(position: SIMD3(0, 0, 0.5 * lastSegLen + plugHalf.z))))
         var plugShape = SceneDescription.Shape(name: "ac_plug_col", body: plugBody, geometry: .box(halfExtents: plugHalf))
         plugShape.material.friction = 0.5
+        plugShape.visible = false
         let plugShapeIdx = desc.shapes.count
         desc.shapes.append(plugShape)
         if let lastSegShape = desc.shapes.firstIndex(where: { $0.body == lastCordSeg }) {
             desc.excludedShapePairs.append(SceneDescription.ShapePair(plugShapeIdx, lastSegShape))
         }
-        desc.visuals.append(SceneDescription.Visual(name: "ac_plug_vis", body: plugBody, geometry: .shape(.box(halfExtents: plugHalf)), color: SIMD3(0.88, 0.88, 0.90)))
+        // Sculpted AC plug body + 2 metallic prongs
+        desc.visuals.append(SceneDescription.Visual(name: "ac_plug_vis", body: plugBody, geometry: .shape(.box(halfExtents: plugHalf)), color: SIMD3(0.22, 0.23, 0.26)))
+        for sgn in [-1.0, 1.0] {
+            desc.visuals.append(SceneDescription.Visual(name: "ac_prong_\(sgn)", body: plugBody, pose: ScenePose(position: SIMD3(0, sgn * 0.008, plugHalf.z + 0.010)), geometry: .shape(.box(halfExtents: SIMD3(0.002, 0.002, 0.010))), color: SIMD3(0.84, 0.85, 0.88)))
+        }
 
         return (
             Card(
@@ -510,7 +523,7 @@ enum CableMultiphysicsGallery {
         desc.shapes.append(.ground(friction: 0.6))
 
         let z0 = 0.09
-        // Rigid RJ45 plug body (scaled 2.5x for crisp visibility: 5.5cm x 3.0cm x 2.4cm) on a driven X-insertion rail
+        // Rigid RJ45 plug body (5.6cm x 3.0cm x 2.4cm) on a driven X-insertion rail
         let plugHalf = SIMD3<Double>(0.028, 0.015, 0.012)
         let plugStartX = -0.09
         let plugBody = desc.bodies.count
@@ -523,34 +536,39 @@ enum CableMultiphysicsGallery {
         slideJ.position = [0.0]
         slideJ.dofs[0].axis = SIMD3(1, 0, 0)
         slideJ.dofs[0].armature = 0.02
-        slideJ.dofs[0].drive = SceneDescription.Drive(stiffness: 180, damping: 18, targetPosition: 0.0, maxForce: 40)
+        slideJ.dofs[0].drive = SceneDescription.Drive(stiffness: 320, damping: 28, targetPosition: 0.0, maxForce: 120)
         desc.joints.append(slideJ)
         var plugShape = SceneDescription.Shape(name: "rj45_plug_col", body: plugBody, geometry: .box(halfExtents: plugHalf))
-        plugShape.material.friction = 0.08
+        plugShape.material.friction = 0.05
+        plugShape.visible = false
         let plugShapeIdx = desc.shapes.count
         desc.shapes.append(plugShape)
-        desc.visuals.append(SceneDescription.Visual(name: "rj45_plug_vis", body: plugBody, geometry: .shape(.box(halfExtents: plugHalf)), color: SIMD3(0.88, 0.90, 0.95)))
+        // Sculpted RJ45 plug housing + gold contact pins + blue strain-relief boot
+        desc.visuals.append(SceneDescription.Visual(name: "rj45_plug_vis", body: plugBody, geometry: .shape(.box(halfExtents: plugHalf)), color: SIMD3(0.84, 0.88, 0.94)))
+        desc.visuals.append(SceneDescription.Visual(name: "rj45_pins_vis", body: plugBody, pose: ScenePose(position: SIMD3(plugHalf.x - 0.006, 0, -plugHalf.z + 0.002)), geometry: .shape(.box(halfExtents: SIMD3(0.006, 0.012, 0.002))), color: SIMD3(0.95, 0.78, 0.20)))
+        desc.visuals.append(SceneDescription.Visual(name: "rj45_boot_vis", body: plugBody, pose: ScenePose(position: SIMD3(-plugHalf.x - 0.006, 0, 0), rotation: simd_quatd(angle: .pi * 0.5, axis: SIMD3(0, 1, 0))), geometry: .shape(.capsule(radius: 0.010, halfLength: 0.008)), color: SIMD3(0.14, 0.45, 0.88)))
 
-        // Hinged spring-loaded latch on top of the RJ45 plug (deflects downward on entry, snaps up behind catch lip!)
-        let latchHalf = SIMD3<Double>(0.018, 0.008, 0.003)
+        // Hinged spring-loaded latch on top of the RJ45 plug (deflects downward under catch lip, snaps up behind it!)
+        let latchHalf = SIMD3<Double>(0.018, 0.007, 0.0025)
         let latchBody = desc.bodies.count
-        desc.bodies.append(SceneDescription.Body(name: "rj45_latch", mass: 0.015, inertia: boxInertia(mass: 0.015, half: latchHalf)))
+        desc.bodies.append(SceneDescription.Body(name: "rj45_latch", mass: 0.012, inertia: boxInertia(mass: 0.012, half: latchHalf)))
         var latchJ = SceneDescription.Joint(
             name: "rj45_latch_hinge", kind: .revolute, parent: plugBody, child: latchBody,
-            parentFrame: ScenePose(position: SIMD3(plugHalf.x - 0.006, 0, plugHalf.z + 0.003)),
+            parentFrame: ScenePose(position: SIMD3(plugHalf.x - 0.004, 0, plugHalf.z + 0.002)),
             childFrame: ScenePose(position: SIMD3(latchHalf.x, 0, 0))
         )
-        latchJ.position = [0.28] // angled up ~16 deg at rest
+        latchJ.position = [0.26] // rear tail rises +9.3mm above hinge at rest
         latchJ.dofs[0].axis = SIMD3(0, 1, 0)
         latchJ.dofs[0].armature = 1e-4
-        latchJ.dofs[0].lower = -0.05
-        latchJ.dofs[0].upper = 0.35
-        latchJ.dofs[0].passiveStiffness = 0.35
-        latchJ.dofs[0].passiveDamping = 0.025
-        latchJ.dofs[0].springReference = 0.28
+        latchJ.dofs[0].lower = -0.02
+        latchJ.dofs[0].upper = 0.30
+        latchJ.dofs[0].passiveStiffness = 0.12
+        latchJ.dofs[0].passiveDamping = 0.015
+        latchJ.dofs[0].springReference = 0.26
         desc.joints.append(latchJ)
         var latchShape = SceneDescription.Shape(name: "rj45_latch_col", body: latchBody, geometry: .box(halfExtents: latchHalf))
-        latchShape.material.friction = 0.05
+        latchShape.material.friction = 0.02
+        latchShape.visible = false
         let latchShapeIdx = desc.shapes.count
         desc.shapes.append(latchShape)
         desc.excludedShapePairs.append(SceneDescription.ShapePair(plugShapeIdx, latchShapeIdx))
@@ -580,43 +598,44 @@ enum CableMultiphysicsGallery {
         )
         addCableVisuals(to: &desc, cable: ethCable, radius: cabR, points: cabPts, color: SIMD3(0.14, 0.52, 0.96))
 
-        // Static open-sided RJ45 socket housing (floor, backstop, top catch lip so latch deflection is clearly visible!)
-        let sockCol = SIMD3<Double>(0.36, 0.40, 0.48)
+        // Static open-sided RJ45 socket housing (clear underside on catch lip at z0 + 0.0185 so latch slides under & snaps behind!)
+        let sockCol = SIMD3<Double>(0.34, 0.38, 0.46)
+        let lipCol = SIMD3<Double>(0.45, 0.52, 0.64)
         let sockCenterX = 0.055
-        let wallParts: [(String, SIMD3<Double>, SIMD3<Double>)] = [
-            ("sock_floor", SIMD3(sockCenterX, 0, z0 - plugHalf.z - 0.006), SIMD3(0.040, 0.024, 0.005)),
-            ("sock_back", SIMD3(sockCenterX + 0.036, 0, z0 + 0.003), SIMD3(0.005, 0.024, 0.022)),
-            ("sock_lip", SIMD3(sockCenterX - 0.026, 0, z0 + plugHalf.z + 0.008), SIMD3(0.014, 0.024, 0.004)),
-            ("sock_side_r", SIMD3(sockCenterX, 0.021, z0 + 0.002), SIMD3(0.040, 0.004, 0.020)),
+        let wallParts: [(String, SIMD3<Double>, SIMD3<Double>, SIMD3<Double>)] = [
+            ("sock_floor", SIMD3(sockCenterX, 0, z0 - plugHalf.z - 0.006), SIMD3(0.042, 0.024, 0.005), sockCol),
+            ("sock_back", SIMD3(sockCenterX + 0.038, 0, z0 + 0.006), SIMD3(0.005, 0.024, 0.024), sockCol),
+            ("sock_lip", SIMD3(0.024, 0, z0 + 0.0225), SIMD3(0.012, 0.024, 0.004), lipCol),
+            ("sock_side_r", SIMD3(sockCenterX, 0.021, z0 + 0.006), SIMD3(0.042, 0.004, 0.024), sockCol),
         ]
-        for (wName, pos, half) in wallParts {
+        for (wName, pos, half, col) in wallParts {
             var s = SceneDescription.Shape(name: wName, body: nil, pose: ScenePose(position: pos), geometry: .box(halfExtents: half))
-            s.material.friction = 0.08
+            s.material.friction = 0.04
+            s.color = col
             desc.shapes.append(s)
-            desc.visuals.append(SceneDescription.Visual(name: "\(wName)_vis", body: nil, pose: ScenePose(position: pos), geometry: .shape(.box(halfExtents: half)), color: sockCol))
         }
 
-        // Smooth insertion -> hold -> pull-test cycle at 60 Hz (240 frames = 4 s)
+        // Smooth insertion -> full seat & latch snap -> tug-test against latch at 60 Hz (240 frames = 4 s)
         let rate = 60.0
         let totalFrames = 240
         var posTrack = [Double](repeating: 0, count: totalFrames)
-        let insertDist = 0.142
+        let insertDist = 0.147
         for f in 0..<totalFrames {
             let t = Double(f) / rate
-            if t < 0.4 {
+            if t < 0.3 {
                 posTrack[f] = 0.0
-            } else if t < 1.8 {
-                let u = (t - 0.4) / 1.4
+            } else if t < 1.7 {
+                let u = (t - 0.3) / 1.4
                 let s = u * u * (3 - 2 * u)
                 posTrack[f] = s * insertDist
             } else if t < 2.6 {
                 posTrack[f] = insertDist
-            } else if t < 3.5 {
-                let u = (t - 2.6) / 0.9
+            } else if t < 3.4 {
+                let u = (t - 2.6) / 0.8
                 let s = u * u * (3 - 2 * u)
-                posTrack[f] = insertDist * (1.0 - 0.35 * s) // gentle tug against the snapped latch!
+                posTrack[f] = insertDist * (1.0 - 0.15 * s) // tug back against the snapped latch!
             } else {
-                posTrack[f] = insertDist * 0.65
+                posTrack[f] = insertDist * 0.85
             }
         }
         let control = makeDriveCycleJSON(rate: rate, repeatFrom: 156, tracks: [(dof: slideDof, positions: posTrack)])

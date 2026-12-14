@@ -31,20 +31,10 @@ final class CableSceneGalleryTests: XCTestCase {
         closed: Bool = false,
         color: SIMD3<Double>
     ) {
-        let segCount = cable.bodyIndices.count
-        for i in 0..<segCount {
-            let p0 = points[i]
-            let p1 = points[(i + 1) % points.count]
-            let h = 0.5 * simd_length(p1 - p0)
-            let b = cable.bodyIndices[i]
-            desc.visuals.append(
-                SceneDescription.Visual(
-                    name: "vis_\(b)",
-                    body: b,
-                    geometry: .shape(.capsule(radius: radius, halfLength: h)),
-                    color: color
-                )
-            )
+        let bodySet = Set(cable.bodyIndices)
+        for i in desc.shapes.indices where desc.shapes[i].body.map(bodySet.contains) == true {
+            desc.shapes[i].color = color
+            desc.shapes[i].visible = true
         }
     }
 
@@ -248,8 +238,8 @@ final class CableSceneGalleryTests: XCTestCase {
             )
             var s = SceneDescription.Shape(name: "bar_\(idx)", body: nil, pose: pose, geometry: .capsule(radius: 0.04, halfLength: 0.35))
             s.material.friction = 0.4
+            s.color = SIMD3(0.55, 0.58, 0.64)
             desc.shapes.append(s)
-            desc.visuals.append(SceneDescription.Visual(name: "bar_vis_\(idx)", body: nil, pose: pose, geometry: .shape(.capsule(radius: 0.04, halfLength: 0.35)), color: SIMD3(0.55, 0.58, 0.64)))
         }
         return (
             GalleryCard(
@@ -460,8 +450,8 @@ final class CableSceneGalleryTests: XCTestCase {
                 let pose = ScenePose(position: SIMD3(sx * postOff, sy * postOff, 0.18))
                 var s = SceneDescription.Shape(name: "post_\(sx)_\(sy)", body: nil, pose: pose, geometry: .capsule(radius: postR, halfLength: 0.16))
                 s.material.friction = 0.3
+                s.color = SIMD3(0.22, 0.48, 0.85)
                 desc.shapes.append(s)
-                desc.visuals.append(SceneDescription.Visual(name: "post_vis_\(sx)_\(sy)", body: nil, pose: pose, geometry: .shape(.capsule(radius: postR, halfLength: 0.16)), color: SIMD3(0.22, 0.48, 0.85)))
             }
         }
         return (
