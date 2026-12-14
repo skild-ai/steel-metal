@@ -525,7 +525,14 @@ class Sim:
 
     @property
     def joint_qd(self) -> Buffer:
-        """Joint velocities [worlds, dofs_per_world] (output)."""
+        """Joint velocities [worlds, dofs_per_world] (output).
+
+        A floating root stores the linear velocity of the root body's center
+        of mass (COM) in m/s, then angular velocity in rad/s, both in world
+        axes. Its joint_q position tracks the body origin. For body-to-world
+        rotation R and local COM offset c, the origin velocity is
+        ``v_origin = v_com - cross(omega, R @ c)``.
+        """
         return self._buffers["joint_qd"]
 
     @property
@@ -945,6 +952,9 @@ class Sim:
         """Write the state of chosen worlds; rows broadcast to [len(worlds), n].
         numpy values are copied from the host, MLX arrays on the GPU. Rows are
         validated (finite, unit quaternions) before anything is written.
+
+        For floating roots, supply the body origin position in joint_q and
+        the body's COM velocity in joint_qd. See :attr:`joint_qd`.
 
         With ``worlds`` (indices or a bool mask): writes those worlds' joint_q
         and joint_qd (None = zero velocity), clears their solver history and

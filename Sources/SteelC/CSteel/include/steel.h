@@ -492,6 +492,10 @@ steel_status steel_sim_get_link_info(const steel_sim* sim, uint32_t link, steel_
 
 typedef int32_t steel_buffer_id;
 enum {
+    /* Floating root: JOINT_Q stores the body origin and orientation. JOINT_QD
+       stores that body's COM velocity (m/s) then angular velocity (rad/s),
+       both in world axes. The linear velocity differs from the origin velocity
+       by omega cross the world-space vector from the origin to the COM. */
     STEEL_BUFFER_JOINT_Q = 0,      /* output [worlds, coords_per_world] */
     STEEL_BUFFER_JOINT_QD = 1,     /* output [worlds, dofs_per_world] */
     STEEL_BUFFER_TARGET_POS = 2,   /* input  [worlds, dofs_per_world] drive position target */

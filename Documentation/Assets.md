@@ -17,6 +17,10 @@ with sm.Sim(arm, worlds=4) as sim:
 
 The import report lists conversions and ignored elements. Inspect `model.import_report` when importing a new asset. Strict compilation reports unsupported features. Passing `lenient=True` permits the documented approximations and records them in the report. Imported triangle meshes commonly collide as convex hulls, which can fill concavities. A scene folder's mesh colliders that collide as hulls are listed in the report in both modes. [Hull-only mesh colliders](SceneFormat.md#hull-only-mesh-colliders) [Collision geometry](Collision.md)
 
+## MJCF mass properties
+
+With the default `inertiafromgeom="auto"`, an explicit `<inertial>` takes precedence over geometry. With `true`, geometry supplies mass and inertia. With `false`, collision shapes still participate in contacts, but their mass and density contribute nothing. A moving frame can carry no mass of its own if a descendant connected entirely by fixed joints supplies explicit mass and inertia. Each body keeps its authored mass and COM offset.
+
 ## Swift
 
 The `Assets` product provides `URDFImporter`, `MJCFImporter` and `USDAImporter`. They return an `ImportedAsset` containing a native scene description and an import report. A Swift program can also author a `SceneDescription` directly.

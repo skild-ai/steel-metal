@@ -9,6 +9,54 @@ import Solver
 import XCTest
 
 final class MJCFImporterTests: XCTestCase {
+    func testDisabledGeometryInertiaRespectsWeldedBodies() throws {
+        let inertia = #"<inertial pos="0 0 0" mass="5" diaginertia=".02 .03 .04"/>"#
+        func load(_ parent: String, _ child: String, joint: String = "") throws -> SceneDescription {
+            let xml = """
+                <mujoco><compiler inertiafromgeom="false"/><worldbody>
+                  <body name="root"><freejoint/>\(parent)<geom type="sphere" size=".1" mass="3"/>
+                    <body name="mount">
+                      <body name="fixture">\(joint)\(child)<geom type="sphere" size=".1" mass="2"/></body>
+                    </body>
+                  </body>
+                </worldbody></mujoco>
+                """
+            return try MJCFImporter().load(xml: Data(xml.utf8), base: fixtures).scene
+        }
+        for (p, c, masses) in [(inertia, "", [5.0, 0.0, 0.0]), ("", inertia, [0.0, 0.0, 5.0])] {
+            let scene = try load(p, c)
+            XCTAssertEqual(scene.bodies.map(\.mass), masses)
+            for body in scene.bodies where body.mass == 0 {
+                XCTAssertEqual(body.inertia, Array(repeating: 0, count: 9))
+            }
+            XCTAssertEqual(scene.shapes.filter { $0.body != nil }.count, 2)
+            let compiled = try SceneCompiler.compile(scene)
+            XCTAssertEqual(compiled.model.bodyMass.reduce(0, +), 5)
+        }
+        XCTAssertThrowsError(try load("", ""))
+        XCTAssertThrowsError(try load("", inertia.replacingOccurrences(of: ".02 .03 .04", with: "0 .02 .02")))
+        XCTAssertThrowsError(try load("", inertia, joint: "<joint/>"))
+    }
+
+    func testFreeBodyOriginAndCOMVelocities() throws {
+        let xml = """
+            <mujoco><worldbody><body name="base">
+              <freejoint/>
+              <inertial pos="0 0 -.1" mass="1" diaginertia=".02 .02 .02"/>
+            </body></worldbody></mujoco>
+            """
+        let asset = try MJCFImporter().load(xml: Data(xml.utf8), base: fixtures)
+        let scene = try SceneCompiler.compile(asset.scene)
+        let solver = SteelCPUSolver(model: scene.model, options: scene.options, capacity: scene.capacity)
+        var state = scene.initialState
+        state.qd = [0.8, 0, 0, 0, 2, 0]
+        let origins = solver.worldBodyStates(state)
+        let bodies = scene.bodyStates(origins)
+        XCTAssertEqual(origins[0].linearVelocity.x, 1, accuracy: 1e-6)
+        XCTAssertEqual(bodies[0].linearVelocity.x, 0.8, accuracy: 1e-6)
+        XCTAssertEqual(bodies[0].position, origins[0].pose.position)
+    }
+
     func testDeepBodyHierarchyCanIncludeItsFingertip() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
