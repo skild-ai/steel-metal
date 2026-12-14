@@ -1701,34 +1701,23 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
         return;
     const bool publishLocal = (publishFlags & 1u) != 0u;
     const bool cullSleeping = (publishFlags & 2u) != 0u;
-    const bool cullWorldOnly = (publishFlags & 4u) != 0u;
     bool frozenForBroadphase = false;
     if (cullSleeping && artAsleep[art] != 0u) {
-        const uint perWorld = P.articulationCount / P.worldCount;
-        const uint wFirst = (art / perWorld) * perWorld;
-        const uint checkStart = cullWorldOnly ? wFirst : art;
-        const uint checkEnd = cullWorldOnly ? (wFirst + perWorld) : (art + 1u);
         frozenForBroadphase = true;
-        for (uint a = checkStart; frozenForBroadphase && a < checkEnd; ++a) {
-            if (artAsleep[a] == 0u) {
-                frozenForBroadphase = false;
-                break;
-            }
-            const int j0 = T_AJS(a), j1 = T_AJS(a + 1u);
-            for (int jj = j0; frozenForBroadphase && jj < j1; ++jj) {
-                const int d0 = T_JQD(jj), d1 = T_JQD(jj + 1);
-                for (int d = d0; d < d1; ++d) {
-                    if (controls[2 * P.dofCount + d] != 0.0f) {
-                        frozenForBroadphase = false;
-                        break;
-                    }
+        const int j0 = T_AJS(art), j1 = T_AJS(art + 1u);
+        for (int jj = j0; frozenForBroadphase && jj < j1; ++jj) {
+            const int d0 = T_JQD(jj), d1 = T_JQD(jj + 1);
+            for (int d = d0; d < d1; ++d) {
+                if (controls[2 * P.dofCount + d] != 0.0f) {
+                    frozenForBroadphase = false;
+                    break;
                 }
-                if (frozenForBroadphase && P.hasBodyWrenches) {
-                    const device packed_float3* wrench =
-                        (const device packed_float3*)(controls + 3 * P.dofCount + 6 * T_JC(jj));
-                    if (any(float3(wrench[0]) != 0.0f) || any(float3(wrench[1]) != 0.0f)) {
-                        frozenForBroadphase = false;
-                    }
+            }
+            if (frozenForBroadphase && P.hasBodyWrenches) {
+                const device packed_float3* wrench =
+                    (const device packed_float3*)(controls + 3 * P.dofCount + 6 * T_JC(jj));
+                if (any(float3(wrench[0]) != 0.0f) || any(float3(wrench[1]) != 0.0f)) {
+                    frozenForBroadphase = false;
                 }
             }
         }

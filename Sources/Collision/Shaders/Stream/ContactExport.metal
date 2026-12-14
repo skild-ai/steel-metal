@@ -32,9 +32,9 @@ inline float3
 rigid_contact_witness(float3 stored, uint body, bool round, device const float4* posLin, device const float4* posAng) {
     float4 p = posLin[body];
     float4 q = posAng[body];
-    if (p.w > 0.0f) {
-        // Body-local already, except centred round primitives, which store
-        // a world-space offset so they can roll.
+    if (p.w != 0.0f) {
+        // Dynamic body (awake w = 1 or sleeping w = -1): body-local already,
+        // except centred round primitives, which store a world-space offset so they can roll.
         return round ? q_rotate(q_inv(q), stored) : stored;
     }
     // Static witnesses are world points in the public stream.

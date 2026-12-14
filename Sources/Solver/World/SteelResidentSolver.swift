@@ -581,8 +581,7 @@ public final class SteelResidentSolver {
     /// Publish motion (to the producer, if any) and the body poses.
     private func encodePoses(into encoder: MTLComputeCommandEncoder, time: Double? = nil) {
         publication.encode(into: encoder, time: time ?? solver.simulationTime,
-            localPoses: producer == nil ? nil : (bodyPositions, bodyRotations),
-            cullSleepingWorldOnly: false)
+            localPoses: producer == nil ? nil : (bodyPositions, bodyRotations))
     }
 
     private func computeEncoder(_ command: MTLCommandBuffer) throws -> MTLComputeCommandEncoder {

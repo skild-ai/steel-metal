@@ -71,8 +71,7 @@ final class SteelDeviceMotionPublication {
 
     func encode(
         into encoder: MTLComputeCommandEncoder, time: Double = 0,
-        localPoses: (positions: MTLBuffer, rotations: MTLBuffer)? = nil,
-        cullSleepingWorldOnly: Bool = false
+        localPoses: (positions: MTLBuffer, rotations: MTLBuffer)? = nil
     ) {
         var parameters = solver.params(dt: 1, velocityPass: false)
         encoder.setBytes(&parameters, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
@@ -87,11 +86,9 @@ final class SteelDeviceMotionPublication {
         if let scratch = model["largeDynamicsScratch"] { encoder.setBuffer(scratch, offset: 0, index: 16) }
         // Collision may use a sparse body mapping and shifted world origins. The resident
         // view exposes every body in model order and its own world-local coordinates.
-        // Bit 0: publish local poses; bit 1: cull sleeping bodies in broadphase (posLin.w = -1);
-        // bit 2: only cull when the entire world is asleep (safe with multi-substep contact reuse).
+        // Bit 0: publish local poses; bit 1: cull sleeping bodies in broadphase (posLin.w = -1).
         var publishFlags: UInt32 = (localPoses == nil ? 0 : 1)
             | (solver.options.sleepEnabled ? 2 : 0)
-            | (cullSleepingWorldOnly ? 4 : 0)
         encoder.setBytes(&publishFlags, length: MemoryLayout<UInt32>.stride, index: 17)
         encoder.setBuffer(localPoses?.positions ?? positions, offset: 0, index: 18)
         encoder.setBuffer(localPoses?.rotations ?? rotations, offset: 0, index: 19)

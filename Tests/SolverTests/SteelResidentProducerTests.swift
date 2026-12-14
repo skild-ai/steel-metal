@@ -161,6 +161,44 @@ final class SteelResidentProducerTests: XCTestCase {
         XCTAssertEqual(resident.sleepingArticulationCount, 2)
     }
 
+    func testAwakeBodyLandingOnSleepingBodyAwayFromOriginWakesIt() throws {
+        var scene = PhysicsScene(name: "awake lands on sleeping off-origin")
+        let offset = F3(3.5, -2.25, 0)
+        _ = scene.addBody(size: F3(4, 4, 0.2), density: 0, friction: 0.5, position: offset + F3(0, 0, -0.1))
+        // Bottom box rests on the floor and sleeps before the upper box reaches it.
+        _ = scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5, position: offset + F3(0, 0, 0.1))
+        _ = scene.addBody(size: F3(repeating: 0.2), density: 100, friction: 0.5, position: offset + F3(0, 0, 1.3))
+        let setup = try Setup(scene, worlds: 1)
+        let producer = try setup.producer()
+        var options = SteelOptions()
+        options.sleepEnabled = true
+        options.sleepSteps = 15
+        let resident = try SteelResidentSolver(
+            model: setup.compiled.model, initialState: setup.compiled.initialState, producer: producer,
+            bodyTargets: setup.bodyTargets, worldOrigins: [.zero], options: options,
+            capacity: SteelCapacity(maxRowsPerWorld: 128, maxContactPairsPerWorld: 16))
+        try resident.run(steps: 25, dt: Self.dt)
+        XCTAssertEqual(resident.sleepingArticulationCount, 1, "bottom box should sleep while upper box is falling")
+
+        var wokeOnImpact = false
+        for _ in 0..<150 {
+            try resident.run(steps: 1, dt: Self.dt)
+            if resident.sleepingArticulationCount == 0 {
+                wokeOnImpact = true
+                break
+            }
+        }
+        XCTAssertTrue(wokeOnImpact, "awake box landing on sleeping box must wake it")
+
+        try resident.run(steps: 60, dt: Self.dt)
+        let finalState = try state(resident, setup.compiled)
+        // Free bodies have 7 q coords each: [x, y, z, qx, qy, qz, qw].
+        let bottomZ = finalState.q[2]
+        let topZ = finalState.q[9]
+        XCTAssertGreaterThan(bottomZ, 0.08, "bottom box should remain on floor")
+        XCTAssertGreaterThan(topZ, 0.27, "upper box must rest on top of the sleeping box without penetrating")
+    }
+
     func testSnapshotRestoreReplaysBitwiseWithProducer() throws {
         let setup = try Setup(Self.pile(), worlds: 3)
         let (resident, _) = try setup.resident()
