@@ -103,4 +103,75 @@ final class MeshSDFGPUCookTests: XCTestCase {
                           "256^3 torus should allocate fewer than half of its 8x8x8 bricks")
         XCTAssertLessThan(ratio, 0.65, "256^3 torus sparse SDF (2x coarse + active 8x8x8 bricks) should stay well below dense size")
     }
+
+    func testSparseMatchesDenseInBandAndIsContinuousAcrossBrickFaces() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "needs Metal")
+        let mesh = torus(segments: 48, rings: 24)
+        let sdf = try MeshSDF(mesh: mesh, resolution: 64, padding: 0.01)
+        let field = try TriangleMeshDistanceField(
+            mesh: SurfaceMesh(vertices: sdf.vertices, normals: [], triangles: sdf.triangles.map { (Int($0.x), Int($0.y), Int($0.z)) }),
+            buildsSurfaceGrid: false)
+        let queries = TriangleMeshCookingQueries(field)
+        let dense = try XCTUnwrap(MeshSDFGPUCook.distances(
+            field: field, queries: queries, origin: sdf.origin, cell: sdf.cellSize, dims: sdf.dimensions))
+
+        // 1) Inside the narrow band (|d| < 1.5 * voxel), sparse matches dense to float rounding.
+        let bandLimit = 1.5 * sdf.voxelSize
+        var inBandChecked = 0
+        var maxInBandDiff: Float = 0
+        for z in 1..<(sdf.dimensions.z - 1) {
+            for y in 1..<(sdf.dimensions.y - 1) {
+                for x in 1..<(sdf.dimensions.x - 1) {
+                    let idx = x + sdf.dimensions.x * (y + sdf.dimensions.y * z)
+                    let d = dense[idx]
+                    if abs(d) < bandLimit {
+                        let p = sdf.origin + sdf.cellSize * F3(Float(x), Float(y), Float(z))
+                        let s = try XCTUnwrap(sdf.sample(p)).distance
+                        maxInBandDiff = max(maxInBandDiff, abs(s - d))
+                        inBandChecked += 1
+                    }
+                }
+            }
+        }
+        XCTAssertGreaterThan(inBandChecked, 100)
+        XCTAssertLessThan(maxInBandDiff, 1e-5, "sparse SDF must match dense cook inside the narrow band")
+
+        // 2) Across every active/empty brick face (both lower and upper), distance must be C0-continuous.
+        let bd = sdf.sparseGrid.brickDimensions
+        let table = sdf.sparseGrid.brickTable
+        let eps: Float = 1e-3
+        var facesChecked = 0
+        var maxJump: Float = 0
+        for bz in 0..<bd.z {
+            for by in 0..<bd.y {
+                for bx in 0..<bd.x {
+                    let cur = table[bx + bd.x * (by + bd.y * bz)] != MeshSDF.SparseGrid.emptyBrick
+                    for axis in 0..<3 {
+                        let nbx = bx + (axis == 0 ? 1 : 0)
+                        let nby = by + (axis == 1 ? 1 : 0)
+                        let nbz = bz + (axis == 2 ? 1 : 0)
+                        guard nbx < bd.x, nby < bd.y, nbz < bd.z else { continue }
+                        let nbr = table[nbx + bd.x * (nby + bd.y * nbz)] != MeshSDF.SparseGrid.emptyBrick
+                        guard cur != nbr else { continue }
+                        // Sample on both sides of the shared face at an odd fine coordinate (maximum coarse error).
+                        var g = F3(Float(bx * 8 + 3), Float(by * 8 + 3), Float(bz * 8 + 3))
+                        g[axis] = Float((axis == 0 ? nbx : (axis == 1 ? nby : nbz)) * 8)
+                        var gMinus = g; gMinus[axis] -= eps
+                        var gPlus = g; gPlus[axis] += eps
+                        let pMinus = sdf.origin + sdf.cellSize * gMinus
+                        let pPlus = sdf.origin + sdf.cellSize * gPlus
+                        if let sMinus = sdf.sample(pMinus), let sPlus = sdf.sample(pPlus) {
+                            // Continuity: |d(+eps) - d(-eps)| <= ~2 * eps * cellSize (since |grad d| <= 1).
+                            let expected = 2 * eps * sdf.cellSize[axis]
+                            let jump = max(0, abs(sPlus.distance - sMinus.distance) - expected * 1.5)
+                            maxJump = max(maxJump, jump)
+                            facesChecked += 1
+                        }
+                    }
+                }
+            }
+        }
+        XCTAssertGreaterThan(facesChecked, 20, "torus grid should have active/empty brick boundaries")
+        XCTAssertLessThan(maxJump, 1e-4 * sdf.voxelSize, "active/empty brick faces must be C0-continuous")
+    }
 }

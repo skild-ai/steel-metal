@@ -154,9 +154,10 @@ enum MeshSDFGPUCook {
     }
 
     /// Three-stage sparse GPU cook sharing one BVH upload:
-    /// 1) cooks the 8× coarse grid (`mesh_sdf_cook`),
-    /// 2) selects active narrow-band bricks on GPU using coarse corners + BVH AABB culling (`mesh_sdf_select_bricks`),
-    /// 3) cooks only active `9×9×9` bricks (`mesh_sdf_cook_bricks`) and quantizes each brick to UInt16 (`mesh_sdf_quantize_bricks`).
+    /// 1) cooks the 2× coarse grid (`mesh_sdf_cook`),
+    /// 2) selects active narrow-band bricks on GPU using coarse center + BVH AABB culling (`mesh_sdf_select_bricks`),
+    /// 3) cooks only active `8×8×8` Float32 bricks (`mesh_sdf_cook_bricks`), storing the coarse trilinear value
+    ///    at any fine node touching a cell in an empty brick so active/empty brick faces stay continuous.
     static func sparseGrid(
         field: TriangleMeshDistanceField,
         queries: TriangleMeshCookingQueries,
@@ -237,6 +238,9 @@ enum MeshSDFGPUCook {
               }),
               let out = pipeline.device.makeBuffer(length: totalSamples * MemoryLayout<Float>.stride,
                                                    options: .storageModeShared) else { return nil }
+        var brickGrid = SIMD4<UInt32>(
+            UInt32(brickDims.x), UInt32(brickDims.y), UInt32(brickDims.z), UInt32(coarseDims.x))
+        var coarseY = UInt32(coarseDims.y)
         let chunk = 1 << 20
         let width = pipeline.bricksState.threadExecutionWidth
         var first = 0
@@ -253,6 +257,10 @@ enum MeshSDFGPUCook {
             encoder.setBuffer(out, offset: 0, index: 10)
             encoder.setBytes(&params, length: MemoryLayout<Params>.stride, index: 11)
             encoder.setBuffer(coordsBuffer, offset: 0, index: 12)
+            encoder.setBuffer(coarseBuf, offset: 0, index: 13)
+            encoder.setBuffer(flagsBuf, offset: 0, index: 14)
+            encoder.setBytes(&brickGrid, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 15)
+            encoder.setBytes(&coarseY, length: MemoryLayout<UInt32>.stride, index: 16)
             encoder.dispatchThreads(MTLSize(width: n, height: 1, depth: 1),
                                     threadsPerThreadgroup: MTLSize(width: min(4 * width, 256), height: 1, depth: 1))
             encoder.endEncoding()
@@ -438,6 +446,25 @@ enum MeshSDFGPUCook {
                                   faceNormals, vertexNormals, edgeNormals, params);
     }
 
+    inline float sample_coarse_node(device const float* coarseDistances, uint cxDim, uint cyDim,
+                                    uint gx, uint gy, uint gz) {
+        const uint cx = gx >> 1u, cy = gy >> 1u, cz = gz >> 1u;
+        const float fx = float(gx & 1u) * 0.5f, fy = float(gy & 1u) * 0.5f, fz = float(gz & 1u) * 0.5f;
+        const uint strideY = cxDim, strideZ = cxDim * cyDim;
+        const uint base = cx + strideY * cy + strideZ * cz;
+        const float d000 = coarseDistances[base];
+        const float d100 = coarseDistances[base + 1u];
+        const float d010 = coarseDistances[base + strideY];
+        const float d110 = coarseDistances[base + strideY + 1u];
+        const float d001 = coarseDistances[base + strideZ];
+        const float d101 = coarseDistances[base + strideZ + 1u];
+        const float d011 = coarseDistances[base + strideZ + strideY];
+        const float d111 = coarseDistances[base + strideZ + strideY + 1u];
+        const float z0 = mix(mix(d000, d100, fx), mix(d010, d110, fx), fy);
+        const float z1 = mix(mix(d001, d101, fx), mix(d011, d111, fx), fy);
+        return mix(z0, z1, fz);
+    }
+
     kernel void mesh_sdf_cook_bricks(device const float4* nodeA [[buffer(0)]],
                                      device const float4* nodeB [[buffer(1)]],
                                      device const float4* nodeC [[buffer(2)]],
@@ -451,6 +478,10 @@ enum MeshSDFGPUCook {
                                      device float* out [[buffer(10)]],
                                      constant Params& params [[buffer(11)]],
                                      device const uint4* activeBricks [[buffer(12)]],
+                                     device const float* coarseDistances [[buffer(13)]],
+                                     device const uint* brickFlags [[buffer(14)]],
+                                     constant uint4& brickGrid [[buffer(15)]],
+                                     constant uint& coarseY [[buffer(16)]],
                                      uint tid [[thread_position_in_grid]]) {
         const uint index = params.counts.w + tid;
         const uint total = params.dims.x * 512u;
@@ -459,8 +490,23 @@ enum MeshSDFGPUCook {
         const uint local = index & 511u;
         const uint lx = local & 7u, ly = (local >> 3u) & 7u, lz = local >> 6u;
         const uint3 bi = activeBricks[brickIdx].xyz;
-        const float3 gridCoord = float3(float(bi.x * 8u + lx), float(bi.y * 8u + ly), float(bi.z * 8u + lz));
-        const float3 p = params.originVoxel.xyz + params.cell.xyz * gridCoord;
+        const uint gx = bi.x * 8u + lx, gy = bi.y * 8u + ly, gz = bi.z * 8u + lz;
+        // Any fine node touching a cell in an empty brick stores the 2x coarse trilinear value
+        // so active/empty brick faces, edges, and corners are C0-continuous.
+        const uint x0 = (lx == 0u && bi.x > 0u) ? (bi.x - 1u) : bi.x;
+        const uint y0 = (ly == 0u && bi.y > 0u) ? (bi.y - 1u) : bi.y;
+        const uint z0 = (lz == 0u && bi.z > 0u) ? (bi.z - 1u) : bi.z;
+        bool touchesEmpty = false;
+        for (uint nz = z0; nz <= bi.z && !touchesEmpty; ++nz)
+            for (uint ny = y0; ny <= bi.y && !touchesEmpty; ++ny)
+                for (uint nx = x0; nx <= bi.x && !touchesEmpty; ++nx)
+                    if (brickFlags[nx + brickGrid.x * (ny + brickGrid.y * nz)] == 0u)
+                        touchesEmpty = true;
+        if (touchesEmpty) {
+            out[index] = sample_coarse_node(coarseDistances, brickGrid.w, coarseY, gx, gy, gz);
+            return;
+        }
+        const float3 p = params.originVoxel.xyz + params.cell.xyz * float3(float(gx), float(gy), float(gz));
         out[index] = evaluate_sdf(p, nodeA, nodeB, nodeC, nodeD, leafTriangles, vertices, triangles,
                                   faceNormals, vertexNormals, edgeNormals, params);
     }
