@@ -673,7 +673,7 @@ extension ColoredSolver {
                     if let beforeStep {
                         try beforeStep(cmd, index)
                         try self.encodeUploadControls(from: controls, readsBodyWrenches: readsBodyWrenches, into: cmd)
-                    } else if index == 0 {
+                    } else if index % interval == 0 {
                         try self.encodeUploadControls(from: controls, readsBodyWrenches: readsBodyWrenches, into: cmd)
                     }
                 },

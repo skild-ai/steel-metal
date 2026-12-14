@@ -420,4 +420,105 @@ final class StepEncodedTests: XCTestCase {
             XCTAssertTrue(message.contains("colored"), message)
         }
     }
+
+    func testAfterOnlyTargetBlitParity() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let model = makeHybridModel()
+        defer { steel_model_destroy(model) }
+
+        let substeps = 16
+        let interval = 4
+        let intervals = substeps / interval
+
+        for mode in [steel_solve_mode(STEEL_SOLVE_SERIAL), steel_solve_mode(STEEL_SOLVE_COLORED)] {
+            var desc = steel_sim_desc()
+            steel_sim_desc_init(&desc)
+            desc.solve_mode = mode
+            desc.contact_response = mode == steel_solve_mode(STEEL_SOLVE_COLORED)
+                ? steel_contact_response(STEEL_RESPONSE_PROPAGATION)
+                : steel_contact_response(STEEL_RESPONSE_IMMEDIATE)
+            var refSimOpt: OpaquePointer?
+            var encSimOpt: OpaquePointer?
+            requireOK(steel_sim_create(model, &desc, &refSimOpt))
+            requireOK(steel_sim_create(model, &desc, &encSimOpt))
+            let refSim = try XCTUnwrap(refSimOpt)
+            let encSim = try XCTUnwrap(encSimOpt)
+            defer { steel_sim_destroy(refSim); steel_sim_destroy(encSim) }
+
+            var info = steel_sim_info()
+            requireOK(steel_sim_get_info(refSim, &info))
+            let totalDofs = Int(info.worlds * info.dofs_per_world)
+            let totalCoords = Int(info.worlds * info.coords_per_world)
+
+            var targetPosPerStep: [[Float]] = []
+            var torquePerStep: [[Float]] = []
+            for s in 0..<substeps {
+                let k = s / interval
+                let sign: Float = (k % 2 == 0) ? 1.0 : -1.0
+                targetPosPerStep.append((0..<totalDofs).map { d in sign * (0.35 + 0.05 * Float(d % 4)) })
+                torquePerStep.append([Float](repeating: 0, count: totalDofs))
+            }
+
+            // Reference: step one interval at a time writing each interval's targets.
+            let refTargetView = getBufferView(refSim, steel_buffer_id(STEEL_BUFFER_TARGET_POS))
+            let refQView = getBufferView(refSim, steel_buffer_id(STEEL_BUFFER_JOINT_Q))
+            let refQdView = getBufferView(refSim, steel_buffer_id(STEEL_BUFFER_JOINT_QD))
+            var refQHist: [[Float]] = []
+            var refQdHist: [[Float]] = []
+            for k in 0..<intervals {
+                writeFloats(refTargetView, targetPosPerStep[k * interval])
+                requireOK(steel_sim_step(refSim, UInt32(interval)))
+                refQHist.append(readFloats(refQView, count: totalCoords))
+                refQdHist.append(readFloats(refQdView, count: totalDofs))
+            }
+
+            // Encoded: seed interval 0 targets up front, pass before == nil, and let `after`
+            // record the interval state and blit the next interval's targets.
+            let encTargetView = getBufferView(encSim, steel_buffer_id(STEEL_BUFFER_TARGET_POS))
+            writeFloats(encTargetView, targetPosPerStep[0])
+            let ctx = TrajectoryContext(
+                device: device, sim: encSim, info: info,
+                targetPosPerStep: targetPosPerStep, torquePerStep: torquePerStep,
+                intervals: intervals, interval: interval)
+            let rawCtx = Unmanaged.passUnretained(ctx).toOpaque()
+
+            let afterOnlyCB: steel_metal_step_encoder = { context, cmdPtr, substep in
+                let c = Unmanaged<TrajectoryContext>.fromOpaque(context!).takeUnretainedValue()
+                c.afterCalls.append(substep)
+                let slot = (Int(substep) + 1) / c.interval - 1
+                let cmd = Unmanaged<AnyObject>.fromOpaque(cmdPtr!).takeUnretainedValue() as! MTLCommandBuffer
+                guard let blit = cmd.makeBlitCommandEncoder() else { return 2 }
+                blit.copy(
+                    from: c.qSrc, sourceOffset: c.qSrcOffset,
+                    to: c.qHistory, destinationOffset: slot * c.qBytes, size: c.qBytes)
+                blit.copy(
+                    from: c.qdSrc, sourceOffset: c.qdSrcOffset,
+                    to: c.qdHistory, destinationOffset: slot * c.dofBytes, size: c.dofBytes)
+                let nextSubstep = Int(substep) + 1
+                if nextSubstep * c.dofBytes < c.targetPosSrc.length {
+                    blit.copy(
+                        from: c.targetPosSrc, sourceOffset: nextSubstep * c.dofBytes,
+                        to: c.targetPosDst, destinationOffset: c.targetPosDstOffset, size: c.dofBytes)
+                }
+                blit.endEncoding()
+                return 0
+            }
+
+            requireOK(steel_sim_step_encoded(encSim, UInt32(substeps), UInt32(interval), nil, afterOnlyCB, rawCtx))
+            XCTAssertEqual(ctx.afterCalls, (0..<intervals).map { UInt32(($0 + 1) * interval - 1) })
+
+            let qHistPtr = ctx.qHistory.contents().assumingMemoryBound(to: Float.self)
+            let qdHistPtr = ctx.qdHistory.contents().assumingMemoryBound(to: Float.self)
+            for k in 0..<intervals {
+                for i in 0..<totalCoords {
+                    XCTAssertEqual(qHistPtr[k * totalCoords + i], refQHist[k][i], accuracy: 1e-5,
+                                   "mode=\(mode) interval=\(k) q[\(i)]")
+                }
+                for i in 0..<totalDofs {
+                    XCTAssertEqual(qdHistPtr[k * totalDofs + i], refQdHist[k][i], accuracy: 1e-4,
+                                   "mode=\(mode) interval=\(k) qd[\(i)]")
+                }
+            }
+        }
+    }
 }

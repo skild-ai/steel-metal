@@ -82,8 +82,9 @@
  *
  * Version 8 (from 7): the backward API uses implicit endpoint pullbacks.
  *
- * Version 9 (from 8): steel_sim_desc gained pinch_blocks. Recompile C clients
- * and check steel_abi_version() before initializing any descriptors.
+ * Version 9 (from 8): steel_sim_desc gained pinch_blocks; steel_sim_step_encoded
+ * was added for device-encoded rollouts on both serial and colored solvers.
+ * Recompile C clients and check steel_abi_version() before initializing any descriptors.
  */
 #ifndef STEEL_H
 #define STEEL_H

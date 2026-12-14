@@ -889,13 +889,6 @@ public final class ColoredSolver {
             peakColors: Int(words[2]), peakDenseRows: Int(words[7]), peakLargeShapes: Int(words[12]))
     }
 
-    /// Encodes and commits one frame; returns without waiting for the GPU. Blocks only when the
-    /// GPU is already `framesInFlight` frames behind.
-    ///
-    /// What a frame reports (a capacity overflow, a torsion material error) is thrown by the first
-    /// `step()` or `checkCapacity()` after that frame has run, not by the step that encoded it.
-    /// `advance(frames:substeps:dt:)` waits for each frame and checks it, so it throws on the
-    /// frame itself.
     /// Encodes one substep of the current frame into `encoder`.
     func encodeSubstep(
         _ substep: Int, parameterBuffer: MTLBuffer, parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder
@@ -909,6 +902,13 @@ public final class ColoredSolver {
         encoder.popDebugGroup()
     }
 
+    /// Encodes and commits one frame; returns without waiting for the GPU. Blocks only when the
+    /// GPU is already `framesInFlight` frames behind.
+    ///
+    /// What a frame reports (a capacity overflow, a torsion material error) is thrown by the first
+    /// `step()` or `checkCapacity()` after that frame has run, not by the step that encoded it.
+    /// `advance(frames:substeps:dt:)` waits for each frame and checks it, so it throws on the
+    /// frame itself.
     @discardableResult
     public func step() throws -> MTLCommandBuffer {
         inFlight.wait()
