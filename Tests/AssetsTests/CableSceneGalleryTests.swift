@@ -684,7 +684,7 @@ final class CableSceneGalleryTests: XCTestCase {
     // MARK: - Round-trip & Optional Gallery Export
 
     func testCableGalleryExportAndRoundTrip() throws {
-        let scenes: [(GalleryCard, SceneDescription)] = [
+        let baseScenes: [(GalleryCard, SceneDescription, JSONValue?)] = [
             Self.makeCablePile(),
             Self.makeInitialRestPose(),
             Self.makeBundleHysteresis(),
@@ -697,7 +697,9 @@ final class CableSceneGalleryTests: XCTestCase {
             Self.makeMichellThreshold(),
             Self.makeTwistTransfer(),
             Self.makeInextensibleWhip(),
-        ]
+        ].map { ($0.0, $0.1, nil) }
+        let multiphysics = CableMultiphysicsGallery.allScenes.map { ($0.card, $0.desc, $0.control) }
+        let scenes = multiphysics + baseScenes
 
         let exportPath = ProcessInfo.processInfo.environment["STEEL_EXPORT_CABLE_GALLERY"]
         let rootURL: URL
@@ -717,9 +719,9 @@ final class CableSceneGalleryTests: XCTestCase {
         }
 
         var cards: [GalleryCard] = []
-        for (card, desc) in scenes {
+        for (card, desc, control) in scenes {
             let folder = rootURL.appendingPathComponent(card.name, isDirectory: true)
-            try SceneFolderWriter.write(desc, to: folder)
+            try SceneFolderWriter.write(desc, to: folder, control: control)
             let loaded = try SteelScene.load(from: folder)
             let compiled = try SceneCompiler.compile(loaded)
             XCTAssertGreaterThan(compiled.model.bodyCount, 0, "\(card.name) compiled with no bodies")

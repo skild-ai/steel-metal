@@ -54,6 +54,8 @@ final class SteelMetalRodTree {
                     || t == SteelJointType.free.rawValue
                     || t == SteelJointType.fixed.rawValue
                     || t == SteelJointType.ball.rawValue
+                    || t == SteelJointType.revolute.rawValue
+                    || t == SteelJointType.prismatic.rawValue
             else { return false }
         }
         return true

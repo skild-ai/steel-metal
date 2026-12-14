@@ -37,6 +37,9 @@
 #define D_PK(i) dofParams[7 * P.dofCount + (i)]
 #define D_PC(i) dofParams[8 * P.dofCount + (i)]
 #define D_EFF(i) dofParams[3 * P.dofCount + (i)]
+#define D_LOW(i) dofParams[5 * P.dofCount + (i)]
+#define D_HIGH(i) dofParams[6 * P.dofCount + (i)]
+#define D_SREF(i) dofParams[10 * P.dofCount + (i)]
 #define S_Q(i) q[(i)]
 #define S_QD(i) qd[(i)]
 #define S_TP(i) ctrlIn[(i)]
@@ -326,6 +329,21 @@ kernel void steel_rod_aba_dynamics(constant Params& P [[buffer(0)]],
                 }
                 vjComAng = qrot(rot, float3(qdWork[ds], qdWork[ds + 1], qdWork[ds + 2]));
                 vjComLin = cross(vjComAng, childArm);
+            } else if (t == JOINT_REVOLUTE) {
+                float3 childArm = qrot(bodyQ[child].q, bodyCom[child].xyz - jointXc[j].p.xyz);
+                float3 axis = qrot(rot, jointAxis[j].xyz);
+                float3 lin = cross(axis, -anchorLocal);
+                device float* S = jointS + ds * 6;
+                S[0] = lin.x; S[1] = lin.y; S[2] = lin.z;
+                S[3] = axis.x; S[4] = axis.y; S[5] = axis.z;
+                vjComAng = axis * qdWork[ds];
+                vjComLin = cross(vjComAng, childArm);
+            } else if (t == JOINT_PRISMATIC) {
+                float3 axis = qrot(rot, jointAxis[j].xyz);
+                device float* S = jointS + ds * 6;
+                S[0] = axis.x; S[1] = axis.y; S[2] = axis.z;
+                S[3] = 0.0f; S[4] = 0.0f; S[5] = 0.0f;
+                vjComLin = axis * qdWork[ds];
             }
 
             float3 vCom = vParLin + cross(vParAng, eOff) + vjComLin;
@@ -351,6 +369,10 @@ kernel void steel_rod_aba_dynamics(constant Params& P [[buffer(0)]],
                     aAng = aParAng + cross(va, vjComAng);
                     aCom = aParLin + cross(aParAng, eOff) + cross(vParAng, cross(vParAng, eOff))
                          + 2.0f * cross(vParAng, vjComLin) + cross(vjComLin, vjComAng);
+                } else if (t == JOINT_PRISMATIC) {
+                    aAng = aParAng;
+                    aCom = aParLin + cross(aParAng, eOff) + cross(vParAng, cross(vParAng, eOff))
+                         + 2.0f * cross(vParAng, vjComLin);
                 } else {
                     float3 childArm = qrot(bodyQ[child].q, bodyCom[child].xyz - jointXc[j].p.xyz);
                     aAng = aParAng + cross(vParAng, vjComAng);
@@ -482,6 +504,44 @@ kernel void steel_rod_aba_dynamics(constant Params& P [[buffer(0)]],
                     jointTauScratch[ds + 4] += loadAng.y;
                     jointTauScratch[ds + 5] += loadAng.z;
                 }
+            } else if (t == JOINT_REVOLUTE || t == JOINT_PRISMATIC) {
+                float qj = S_Q(cs);
+                float qdj = qdWork[ds];
+                // Implicit PD drive with effort bound
+                float ke = D_KE(ds), kd = D_KD(ds);
+                if (ke > 0.0f || kd > 0.0f) {
+                    float tp = S_TP(ds), tv = S_TV(ds);
+                    float raw = ke * (tp - qj) + kd * (tv - qdj);
+                    float eff = fabs(D_EFF(ds));
+                    bool bounded = (eff > 0.0f && isfinite(eff));
+                    if (bounded && fabs(raw) > eff) {
+                        jointTauScratch[ds] += copysign(eff, raw);
+                    } else {
+                        jointTauScratch[ds] += raw;
+                        M[0] += dt * (dt * ke + kd);
+                    }
+                }
+                // Passive joint spring + damping
+                float pk = D_PK(ds), pc = D_PC(ds);
+                if (pk > 0.0f || pc > 0.0f) {
+                    float sref = D_SREF(ds);
+                    jointTauScratch[ds] += pk * (sref - qj) - pc * qdj;
+                    M[0] += dt * (dt * pk + pc);
+                }
+                // Implicit unilateral joint limits
+                float lo = D_LOW(ds), hi = D_HIGH(ds);
+                float qPred = qj + dt * qdj;
+                if (isfinite(lo) && qPred < lo) {
+                    float kLim = max(2000.0f, 10.0f * max(ke, pk));
+                    float cLim = max(20.0f, 2.0f * dt * kLim);
+                    jointTauScratch[ds] += kLim * (lo - qj) - cLim * qdj;
+                    M[0] += dt * (dt * kLim + cLim);
+                } else if (isfinite(hi) && qPred > hi) {
+                    float kLim = max(2000.0f, 10.0f * max(ke, pk));
+                    float cLim = max(20.0f, 2.0f * dt * kLim);
+                    jointTauScratch[ds] += kLim * (hi - qj) - cLim * qdj;
+                    M[0] += dt * (dt * kLim + cLim);
+                }
             }
         }
     }
@@ -575,6 +635,15 @@ kernel void steel_rod_aba_dynamics(constant Params& P [[buffer(0)]],
                 rowS[3] = rowRp.x; rowS[4] = rowRp.y; rowS[5] = rowRp.z;
             }
             (void)col;
+        } else if (dc == 1) {
+            float3 axis = qrot(rotP, jointAxis[j].xyz);
+            if (t == JOINT_PRISMATIC) {
+                if (r < 3) rowS[0] = axis[r];
+            } else {
+                float3 childArm = qrot(rotB, bodyCom[child].xyz - jointXc[j].p.xyz);
+                if (r < 3) rowS[0] = cross(axis, childArm)[r];
+                else rowS[0] = axis[r - 3];
+            }
         } else {
             // dc == 3 (inextensible cable / ball): S = [[ [childArm]_x^T R_p ], [ R_p ]]
             // Column a of S is (axis_a x childArm, axis_a).
@@ -1097,8 +1166,10 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
         if (twoCount > 0) {
             if (multiSimd) threadgroup_barrier(mem_flags::mem_device);
             else simdgroup_barrier(mem_flags::mem_device);
-            // 1b. Two-body (dynamic-dynamic) contact sweep.
+            // 1b. Two-body (dynamic-dynamic) contact sweep (sub-iterated when small for pinch convergence).
             if (tidInWorld == 0) {
+                int subIters = (twoCount <= 32) ? 4 : 1;
+                for (int sub = 0; sub < subIters; ++sub) {
                 for (int ti = 0; ti < twoCount; ++ti) {
                     int i = wTwo[ti];
                     RodContactUnit u = wUnits[i];
@@ -1149,6 +1220,7 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
                     wUnits[i].solve.y = lamN;
                     wUnits[i].solve.z = lamT1;
                     wUnits[i].solve.w = lamT2;
+                }
                 }
             }
         }
@@ -1255,6 +1327,9 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
 #undef D_PK
 #undef D_PC
 #undef D_EFF
+#undef D_LOW
+#undef D_HIGH
+#undef D_SREF
 #undef S_Q
 #undef S_QD
 #undef S_TP

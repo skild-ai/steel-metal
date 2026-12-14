@@ -9,7 +9,7 @@ import Solver
 /// Writes the authored bodies, joints, initial state and geometry to a new Newton scene folder.
 /// Meshes are already in local coordinates in SceneDescription and are embedded in scene.bin.
 public enum SceneFolderWriter {
-    public static func write(_ scene: SceneDescription, to folder: URL) throws {
+    public static func write(_ scene: SceneDescription, to folder: URL, control: JSONValue? = nil) throws {
         try scene.validate()
         guard scene.worldCount == 1, scene.worldGravities.isEmpty,
             scene.bodies.allSatisfy({ $0.world == 0 && $0.passthrough == nil }),
@@ -77,7 +77,7 @@ public enum SceneFolderWriter {
             metalActuators: scene.actuators.isEmpty ? nil : scene.actuators,
             metalSolver: try SceneFolderSolver.overrides(for: authored, relativeTo: baseline.options),
             targets: BinRange(off: 0, n: 0), targetFrames: 0, driven: 0, integralCount: 0, demo: scene.name,
-            solver: portable)
+            control: control, solver: portable)
         let camera = scene.camera.map { SceneCamera(eye: vector($0.eye), target: vector($0.target)) }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
