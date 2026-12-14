@@ -94,6 +94,8 @@ extension ColoredSceneInput {
             case .free: kind = .free
             case .ball: kind = .ball
             case .d6: kind = .d6
+            case .cable:
+                throw ColoredSceneError.unsupported("a cable joint; the colored step has no elastic rods")
             }
             let child = Int(model.jointChild[j])
             var joint = Joint(

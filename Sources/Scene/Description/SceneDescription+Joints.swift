@@ -30,18 +30,19 @@ extension SceneDescription {
             case distance
             /// Generic joint: `linear` translations then `angular` rotations about the dof axes.
             case d6(linear: Int, angular: Int)
-            /// An elastic rod (not supported).
+            /// An elastic rod: extensible `(3, 3)` (7 coords, 6 dofs) or inextensible `(0, 3)` (4 coords, 3 dofs).
             case cable(linear: Int, angular: Int)
 
-            /// Generalized coordinates: 1 per scalar joint, ball `qx qy qz qw`, free and distance
-            /// `px py pz qx qy qz qw`, one per dof for D6 and cable.
+            /// Generalized coordinates: 1 per scalar joint, ball and inextensible cable `qx qy qz qw`,
+            /// free, distance and extensible cable `px py pz qx qy qz qw`, one per dof for D6.
             public var coordinateCount: Int {
                 switch self {
                 case .revolute, .prismatic: return 1
                 case .ball: return 4
                 case .fixed: return 0
                 case .free, .distance: return 7
-                case let .d6(l, a), let .cable(l, a): return l + a
+                case let .d6(l, a): return l + a
+                case let .cable(l, a): return l + (a == 3 ? 4 : a)
                 }
             }
 
@@ -73,6 +74,8 @@ extension SceneDescription {
                 switch self {
                 case .ball: return [0, 0, 0, 1]
                 case .free, .distance: return [0, 0, 0, 0, 0, 0, 1]
+                case let .cable(l, a) where a == 3:
+                    return [Double](repeating: 0, count: l) + [0, 0, 0, 1]
                 default: return [Double](repeating: 0, count: coordinateCount)
                 }
             }
@@ -107,6 +110,11 @@ extension SceneDescription {
         /// Initial velocities, one per DOF. Free joints use COM linear velocity and angular
         /// velocity in world axes. Distance joints use relative anchor linear and angular velocity.
         public var velocity: [Double]?
+        /// Structural rest coordinates for elastic cable joints (`kind.coordinateCount`); nil: neutral.
+        public var restPosition: [Double]?
+        /// Optional Dahl hysteresis parameters for elastic cable joints (0 disables hysteresis).
+        public var dahlEpsMax = 0.0
+        public var dahlTau = 0.0
         public var isLoopClosure = false
         /// Whether a loop closure emits rows initially. Only meaningful for loop joints.
         public var loopEnabled = true

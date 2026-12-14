@@ -215,7 +215,7 @@ final class SteelResidentWorldOps {
         let closures = model.closureBodyA.count / worlds
         let warmRows = SteelWarmLayout.rowsPerPair
         let anchorWords = SteelMetalSolver.patchFrictionAnchorStride / 4
-        let closureWords = SteelMetalSolver.closureWords * 4
+        let closureWords = solver.closureRecordWords * 4
         // Pair slots of one world: the built-in pairs are replicated per world
         // in world order; an external producer gets bounded world-local slots.
         let pairs: Int
@@ -354,9 +354,17 @@ final class SteelResidentWorldOps {
                     width: pairs * SteelMetalSolver.slotsPerPair * 2))
             }
         }
-        carried = (newtonHistory + [warmPairs, warmClosures] + steelAnchors + [rowLambda, positionLambda] + sleeping + extra
-            + outputs)
-            .filter { $0.width > 0 }
+        var allCarried: [S] = []
+        allCarried.append(contentsOf: newtonHistory)
+        allCarried.append(warmPairs)
+        allCarried.append(warmClosures)
+        allCarried.append(contentsOf: steelAnchors)
+        allCarried.append(rowLambda)
+        allCarried.append(positionLambda)
+        allCarried.append(contentsOf: sleeping)
+        allCarried.append(contentsOf: extra)
+        allCarried.append(contentsOf: outputs)
+        carried = allCarried.filter { $0.width > 0 }
 
         var starts: [UInt32] = []
         for joint in 0..<(model.jointCount / worlds) {
@@ -365,6 +373,8 @@ final class SteelResidentWorldOps {
                 starts.append(UInt32(model.jointQStart[joint] + 3))
             } else if type == SteelJointType.ball.rawValue {
                 starts.append(UInt32(model.jointQStart[joint]))
+            } else if type == SteelJointType.cable.rawValue {
+                starts.append(UInt32(model.jointQStart[joint] + (model.jointIsInextensibleCable(joint) ? 0 : 3)))
             }
         }
         quaternionStarts = starts

@@ -8,12 +8,15 @@ import Scene
 
 extension steel_link_desc {
     var coordinateWidth: Int {
-        joint_type == STEEL_JOINT_D6
-            ? Int(d6_linear) + Int(d6_angular) : SteelJointType(rawValue: joint_type)!.coordCount
+        if joint_type == STEEL_JOINT_D6 { return Int(d6_linear) + Int(d6_angular) }
+        if joint_type == STEEL_JOINT_CABLE { return d6_linear == 0 ? 4 : 7 }
+        return SteelJointType(rawValue: joint_type)!.coordCount
     }
 
     var velocityWidth: Int {
-        joint_type == STEEL_JOINT_D6 ? coordinateWidth : SteelJointType(rawValue: joint_type)!.dofCount
+        if joint_type == STEEL_JOINT_D6 { return coordinateWidth }
+        if joint_type == STEEL_JOINT_CABLE { return d6_linear == 0 ? 3 : 6 }
+        return SteelJointType(rawValue: joint_type)!.dofCount
     }
 
     var axes: [steel_dof_desc] {
@@ -22,6 +25,20 @@ extension steel_link_desc {
     }
 
     func validateAxes() throws {
+        if joint_type == STEEL_JOINT_CABLE {
+            guard (d6_linear == 0 || d6_linear == 3), d6_angular == 3 else {
+                throw SteelCError.invalid("a cable joint requires (3, 3) extensible or (0, 3) inextensible dofs")
+            }
+            guard dahl_eps_max.isFinite && dahl_eps_max >= 0 && dahl_tau.isFinite && dahl_tau >= 0 else {
+                throw SteelCError.invalid("cable Dahl hysteresis parameters must be finite and nonnegative")
+            }
+            for a in axes {
+                guard [a.armature, a.passive_stiffness, a.passive_damping].allSatisfy({ $0.isFinite && $0 >= 0 }) else {
+                    throw SteelCError.invalid("cable dof stiffness, damping, and armature must be finite and nonnegative")
+                }
+            }
+            return
+        }
         guard d6_linear <= 3, d6_angular <= 3,
             (joint_type == STEEL_JOINT_D6) == (d6_linear + d6_angular > 0)
         else {

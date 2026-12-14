@@ -326,6 +326,7 @@ struct CompileBuilder {
             switch joint.kind {
             case .ball: quats.append(coordStarts[j])
             case .free, .distance: quats.append(coordStarts[j] + 3)
+            case let .cable(l, a) where a == 3: quats.append(coordStarts[j] + l)
             default: break
             }
         }
@@ -368,6 +369,11 @@ struct CompileBuilder {
                         for (k, axis) in joint.d6Axes.enumerated() {
                             model.jointDofAxis[start + k] = simd_normalize(axis)
                         }
+                    }
+                    if joint.type == .cable {
+                        model.jointRestQ[g] = joint.restRotation.normalized
+                        model.jointDahlEpsMax[g] = joint.dahlEpsMax
+                        model.jointDahlTau[g] = joint.dahlTau
                     }
                     localJoint += 1
                 }

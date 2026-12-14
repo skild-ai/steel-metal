@@ -269,6 +269,11 @@ public final class SteelMetalSolver {
     /// Closure record layout on the device: meta, rA, rB, restRotation,
     /// fracture, target linear and target angular velocity, as 16-byte words.
     static let closureWords = 8
+    let hasCables: Bool
+    let hasCableClosures: Bool
+    var closureRecordWords: Int { hasCableClosures ? 16 : Self.closureWords }
+    var bCableJoints: MTLBuffer?
+    var bCableState: MTLBuffer?
     /// Five 16-byte vectors in the matching Metal structure.
     static let patchFrictionAnchorStride = 80
     /// Two transforms, two header vectors and eight 112-byte anchor records.
@@ -960,7 +965,11 @@ public final class SteelMetalSolver {
         queue = dev.makeCommandQueue()!
 
         let hasBreakableClosures = model.closureFracture.contains(where: \.isFinite)
-        let hasClosureRotors = model.closureArmature.contains { $0 > 0 } || model.closureDamping.contains { $0 > 0 }
+        let hasCables = model.jointType.contains(SteelJointType.cable.rawValue)
+        let hasCableClosures = model.closureIsCable.contains(1)
+        self.hasCables = hasCables
+        self.hasCableClosures = hasCableClosures
+        let hasClosureRotors = model.closureArmature.contains { $0 > 0 } || model.closureDamping.contains { $0 > 0 } || hasCableClosures
         let dynamicsBlockDofs = rowBlockDofs
         let dynamicsWorldDofs = serialWorldDofs
         usesBodyCorrectionLimits = model.bodyMotionParameters.contains { $0.z > 0 }
@@ -1033,6 +1042,7 @@ public final class SteelMetalSolver {
             hasBreakableClosures: hasBreakableClosures,
             hasScaledGravity: model.bodyGravityScale.contains { $0 != 1 },
             hasClosureRotors: hasClosureRotors, hasMimics: !model.mimicConstraints.isEmpty,
+            hasCables: hasCables, hasCableClosures: hasCableClosures,
             hasNesterov: options.nesterovMomentum, lateFriction: options.contactFrictionPositionIterations >= 0,
             hasKinematicRotation: !model.kinematicRotations.isEmpty,
             hasContactTree: useContactTrees,
@@ -1203,9 +1213,29 @@ public final class SteelMetalSolver {
             : makeZeros(count: model.articulationCount, stride: MemoryLayout<SIMD4<Float>>.stride)
         let groupedSet = Set(groupedArticulations)
         let rootFlags = model.articulationRootIsFree.enumerated().map {
-            $0.element | (prescribed[$0.offset] ? 16 : 0) | (groupedSet.contains(UInt32($0.offset)) ? 32 : 0)
+            let a = $0.offset
+            let spatialCable: Int32 = hasCables && model.articulationIsSpatialCable(a) ? 64 : 0
+            let inextCable: Int32 = hasCables && model.articulationIsInextensibleCable(a) ? 128 : 0
+            return $0.element | (prescribed[a] ? 16 : 0) | (groupedSet.contains(UInt32(a)) ? 32 : 0) | spatialCable | inextCable
         }
         bModel["artRootIsFree"] = makeBuf(rootFlags)
+        if hasCables {
+            struct CableJointGPU {
+                var restQ: SIMD4<Float>
+                var dahlParams: SIMD4<Float>
+            }
+            let cableJoints = (0..<model.jointCount).map { j -> CableJointGPU in
+                let q = j < model.jointRestQ.count ? model.jointRestQ[j] : Quat(real: 1, imag: .zero)
+                let eps = j < model.jointDahlEpsMax.count ? model.jointDahlEpsMax[j] : 0
+                let tau = j < model.jointDahlTau.count ? model.jointDahlTau[j] : 0
+                return CableJointGPU(restQ: SIMD4(q.imag, q.real), dahlParams: SIMD4(eps, tau, 0, 0))
+            }
+            bCableJoints = makeBuf(cableJoints)
+            let headerVec4s = 2 * model.jointCount + 4 * model.bodyCount + model.articulationCount
+            let stateBytes = headerVec4s * MemoryLayout<SIMD4<Float>>.stride
+                + (model.coordCount + model.dofCount) * MemoryLayout<Float>.stride
+            bCableState = makeZeros(count: max(stateBytes, 16), stride: 1)
+        }
         if !groupedArticulations.isEmpty { bModel["groupedMassFactorArticulations"] = makeBuf(groupedArticulations) }
         if let sparseMassPlan { bModel["sparseMassPlan"] = makeBuf(sparseMassPlan.data) }
         bModel["jointType"] = makeBuf(model.jointType)
@@ -1408,16 +1438,82 @@ public final class SteelMetalSolver {
                     targetLinear: SIMD4(0, 0, 0, released), targetAngular: .zero,
                     hingeAxisA: SIMD4(model.closureHingeAxisA[c], model.closureIsInitiallyEnabled(c) ? 0 : 1)))
         }
-        bModel["closures"] = makeBuf(
-            closuresGPU.isEmpty
-                ? [
-                    ClosureGPU(
-                        meta: .zero, rA: .zero, rB: .zero,
-                        restRotation: SIMD4(0, 0, 0, 1),
-                        fracture: SIMD4(-1, 0, 0, 0),
-                        targetLinear: .zero, targetAngular: .zero, hingeAxisA: .zero)
-                ]
-                : closuresGPU)
+        if hasCableClosures {
+            struct CableClosureGPU {
+                var meta: SIMD4<Int32>
+                var rA: SIMD4<Float>
+                var rB: SIMD4<Float>
+                var restRotation: SIMD4<Float>
+                var fracture: SIMD4<Float>
+                var targetLinear: SIMD4<Float>
+                var targetAngular: SIMD4<Float>
+                var hingeAxisA: SIMD4<Float>
+                var cableParentRot: SIMD4<Float>
+                var cableChildRot: SIMD4<Float>
+                var cableKeLin: SIMD4<Float>
+                var cableKdLin: SIMD4<Float>
+                var cableKeAng: SIMD4<Float>
+                var cableKdAng: SIMD4<Float>
+                var cableDahlStrain: SIMD4<Float>
+                var cableDahlStress: SIMD4<Float>
+            }
+            var cableClosuresGPU: [CableClosureGPU] = []
+            for c in 0..<model.closureBodyA.count {
+                let released: Float =
+                    c < model.closureStartsReleased.count
+                        && model.closureStartsReleased[c] != 0 ? 1 : 0
+                let isCable = c < model.closureIsCable.count && model.closureIsCable[c] != 0
+                let hinge = !isCable && model.closureHingeAxisA[c] != .zero
+                let rotKind: Int32 = isCable ? 3 : (hinge ? 2 : model.closureLockRotation[c])
+                let pRot = isCable ? model.closureCableParentRot[c].vector : SIMD4<Float>(0, 0, 0, 1)
+                let cRot = isCable ? model.closureCableChildRot[c].vector : SIMD4<Float>(0, 0, 0, 1)
+                let restRot = isCable
+                    ? model.closureCableRestQ[c].vector
+                    : (hinge ? SIMD4(model.closureHingeAxisB[c], 0) : model.closureRestRotation[c].vector)
+                let b6 = c * 6
+                let keLin = isCable ? SIMD4(model.closureCableKe[b6], model.closureCableKe[b6 + 1], model.closureCableKe[b6 + 2], model.closureCableDahlEpsMax[c]) : .zero
+                let kdLin = isCable ? SIMD4(model.closureCableKd[b6], model.closureCableKd[b6 + 1], model.closureCableKd[b6 + 2], model.closureCableDahlTau[c]) : .zero
+                let keAng = isCable ? SIMD4(model.closureCableKe[b6 + 3], model.closureCableKe[b6 + 4], model.closureCableKe[b6 + 5], 0) : .zero
+                let kdAng = isCable ? SIMD4(model.closureCableKd[b6 + 3], model.closureCableKd[b6 + 4], model.closureCableKd[b6 + 5], 0) : .zero
+                cableClosuresGPU.append(
+                    CableClosureGPU(
+                        meta: SIMD4(model.closureBodyA[c], model.closureBodyB[c], rotKind, 0),
+                        rA: SIMD4(model.closureRA[c], model.closureDamping[c]),
+                        rB: SIMD4(model.closureRB[c], 0),
+                        restRotation: restRot,
+                        fracture: SIMD4(
+                            model.closureFracture[c].isFinite ? model.closureFracture[c] : -1,
+                            model.closureFractureLinear[c] != 0 ? 1 : 0, released,
+                            model.closureArmature[c]),
+                        targetLinear: SIMD4(0, 0, 0, released), targetAngular: .zero,
+                        hingeAxisA: SIMD4(model.closureHingeAxisA[c], model.closureIsInitiallyEnabled(c) ? 0 : 1),
+                        cableParentRot: pRot, cableChildRot: cRot,
+                        cableKeLin: keLin, cableKdLin: kdLin, cableKeAng: keAng, cableKdAng: kdAng,
+                        cableDahlStrain: .zero, cableDahlStress: .zero))
+            }
+            bModel["closures"] = makeBuf(
+                cableClosuresGPU.isEmpty
+                    ? [
+                        CableClosureGPU(
+                            meta: .zero, rA: .zero, rB: .zero, restRotation: SIMD4(0, 0, 0, 1),
+                            fracture: SIMD4(-1, 0, 0, 0), targetLinear: .zero, targetAngular: .zero, hingeAxisA: .zero,
+                            cableParentRot: SIMD4(0, 0, 0, 1), cableChildRot: SIMD4(0, 0, 0, 1),
+                            cableKeLin: .zero, cableKdLin: .zero, cableKeAng: .zero, cableKdAng: .zero,
+                            cableDahlStrain: .zero, cableDahlStress: .zero)
+                    ]
+                    : cableClosuresGPU)
+        } else {
+            bModel["closures"] = makeBuf(
+                closuresGPU.isEmpty
+                    ? [
+                        ClosureGPU(
+                            meta: .zero, rA: .zero, rB: .zero,
+                            restRotation: SIMD4(0, 0, 0, 1),
+                            fracture: SIMD4(-1, 0, 0, 0),
+                            targetLinear: .zero, targetAngular: .zero, hingeAxisA: .zero)
+                    ]
+                    : closuresGPU)
+        }
         bModel["closureWorldStart"] = makeBuf(model.closureWorldStart)
         if !model.mimicConstraints.isEmpty {
             let dofJoint = model.dofJoint
@@ -1466,7 +1562,7 @@ public final class SteelMetalSolver {
                 .assumingMemoryBound(to: SIMD4<Int32>.self)
             for c in 0..<model.closureBodyA.count {
                 // The identity base is in the first vector of each ClosureGPU.
-                ptr[c * SteelMetalSolver.closureWords].w = base + Int32(c * 6)
+                ptr[c * (hasCableClosures ? 16 : Self.closureWords)].w = base + Int32(c * 6)
             }
         }
         if adhesive {
@@ -1803,6 +1899,8 @@ public final class SteelMetalSolver {
         hasScaledGravity: Bool = false,
         hasClosureRotors: Bool = false,
         hasMimics: Bool = false,
+        hasCables: Bool = false,
+        hasCableClosures: Bool = false,
         hasNesterov: Bool = false, lateFriction: Bool = false,
         hasKinematicRotation: Bool = false,
         hasContactTree: Bool = false,
@@ -1860,6 +1958,8 @@ public final class SteelMetalSolver {
             + "#define STEEL_HAS_CLOSURE_ROTORS "
             + (hasClosureRotors ? "1\n" : "0\n")
             + "#define STEEL_HAS_MIMICS " + (hasMimics ? "1\n" : "0\n")
+            + "#define STEEL_HAS_CABLES \(hasCables ? 1 : 0)\n"
+            + "#define STEEL_HAS_CABLE_CLOSURES \(hasCableClosures ? 1 : 0)\n"
             + "#define STEEL_LATE_FRICTION \(lateFriction ? 1 : 0)\n"
             + "#define STEEL_HAS_NESTEROV " + (hasNesterov ? "1\n" : "0\n")
             + "#define STEEL_HAS_CONTACT_TREE " + (hasContactTree ? "1\n" : "0\n")
@@ -2173,11 +2273,19 @@ public final class SteelMetalSolver {
         }
         let closureData = bModel["closures"]!.contents()
             .assumingMemoryBound(to: SIMD4<Float>.self)
+        let cw = closureRecordWords
         for c in 0..<model.closureBodyA.count {
             // A slot compiled released stays released: only a fractured
             // closure is re-armed here.
-            closureData[c * SteelMetalSolver.closureWords + 4].z =
-                closureData[c * SteelMetalSolver.closureWords + 5].w
+            closureData[c * cw + 4].z = closureData[c * cw + 5].w
+            if hasCableClosures {
+                closureData[c * cw + 12].w = 0
+                closureData[c * cw + 14] = .zero
+                closureData[c * cw + 15] = .zero
+            }
+        }
+        if let bCableState {
+            memset(bCableState.contents(), 0, bCableState.length)
         }
         externalPairIdentities.removeAll(keepingCapacity: true)
         externalPairKeyByIdentity = Array(
@@ -2198,7 +2306,7 @@ public final class SteelMetalSolver {
         let closureData = bModel["closures"]!.contents()
             .assumingMemoryBound(to: SIMD4<Float>.self)
         return (0..<model.closureBodyA.count).reduce(0) {
-            $0 + (closureData[$1 * SteelMetalSolver.closureWords + 4].z != 0 ? 1 : 0)
+            $0 + (closureData[$1 * closureRecordWords + 4].z != 0 ? 1 : 0)
         }
     }
 
@@ -3527,6 +3635,8 @@ public final class SteelMetalSolver {
         enc.setBuffer(M("worldGravity"), offset: 0, index: 27)
         if let scratch = bModel["largeDynamicsScratch"] { enc.setBuffer(scratch, offset: 0, index: 28) }
         if let bParentWrenchBodies { enc.setBuffer(bParentWrenchBodies, offset: 0, index: 29) }
+        if let bCableJoints { enc.setBuffer(bCableJoints, offset: 0, index: 23) }
+        if let bCableState { enc.setBuffer(bCableState, offset: 0, index: 30) }
         let dynamicsCount = model.articulationCount
         var reused = 0
         var groupedOrder = runGroupFactor ? bModel["groupedMassFactorArticulations"] : nil
@@ -4194,6 +4304,16 @@ public final class SteelMetalSolver {
             enc.setBuffer(bRunDiagnostics, offset: 0, index: 17)
             enc.setBuffer(M("bodyInertia"), offset: 0, index: 18)
             enc.setBuffer(M("dofParams"), offset: 0, index: 19)
+            if hasCables {
+                enc.setBuffer(M("jointXp"), offset: 0, index: 20)
+                enc.setBuffer(bBodyQ, offset: 0, index: 21)
+                enc.setBuffer(bBodyComWorld, offset: 0, index: 22)
+                enc.setBuffer(bArtOrigin, offset: 0, index: 23)
+                enc.setBuffer(bJointS, offset: 0, index: 24)
+                enc.setBuffer(M("jointAncestor"), offset: 0, index: 25)
+                if let bCableJoints { enc.setBuffer(bCableJoints, offset: 0, index: 26) }
+                if let bCableState { enc.setBuffer(bCableState, offset: 0, index: 27) }
+            }
             enc.setBuffer(bArtAsleep, offset: 0, index: 30)
             dispatch(enc, integrate, threads: model.articulationCount)
         }

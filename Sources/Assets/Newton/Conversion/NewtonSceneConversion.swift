@@ -262,6 +262,13 @@ struct NewtonSceneConverter {
             dof.friction = settings.jointFriction ? joints.friction[sd] : 0
             dof.frictionLoadCoefficient = settings.jointFriction ? joints.frictionLoadCoefficient(dof: sd) : 0
             let ke = joints.ke[sd], kd = joints.kd[sd]
+            if case .cable = kind {
+                // Newton stores rod material stiffness/damping in joint_target_ke / joint_target_kd
+                // without enabling drive rows (actuator_mode = NONE).
+                dof.passiveStiffness = max(dof.passiveStiffness, ke)
+                dof.passiveDamping = max(dof.passiveDamping, kd)
+                return dof
+            }
             let driven = ke > 0 || kd > 0
             if scalar || driven {
                 var drive = SceneDescription.Drive(

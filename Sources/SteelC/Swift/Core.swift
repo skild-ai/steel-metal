@@ -601,6 +601,8 @@ final class SteelModelBuilder {
                 return body
             }
             let joints = links.enumerated().map { index, link in
+                let isD6 = link.joint_type == STEEL_JOINT_D6
+                let isCable = link.joint_type == STEEL_JOINT_CABLE
                 var joint = SteelJoint(
                     type: SteelJointType(rawValue: link.joint_type)!, parent: link.parent, child: Int32(index),
                     parentAnchor: transform(link.parent_anchor), childAnchor: transform(link.child_anchor),
@@ -609,7 +611,19 @@ final class SteelModelBuilder {
                     passiveStiffness: link.passive_stiffness, passiveDamping: link.passive_damping,
                     effortLimit: link.effort_limit, limitLower: link.limit_lower,
                     limitUpper: link.limit_upper, velocityLimit: link.velocity_limit,
-                    d6Axes: link.axes.map { simd_normalize($0.direction) }, d6LinearDofCount: Int(link.d6_linear))
+                    d6Axes: isD6 ? link.axes.map { simd_normalize($0.direction) } : [],
+                    d6LinearDofCount: isD6 ? Int(link.d6_linear) : 0)
+                if isCable {
+                    joint.cableInextensible = link.d6_linear == 0
+                    let rq = SIMD4<Float>(tuple4(link.cable_rest_rotation))
+                    joint.restRotation = simd_length_squared(rq) > 1e-12
+                        ? Quat(vector: simd_normalize(rq))
+                        : Quat(real: 1, imag: .zero)
+                    joint.dahlEpsMax = link.dahl_eps_max
+                    joint.dahlTau = link.dahl_tau
+                    joint.cableStiffness = link.axes.map(\.passive_stiffness)
+                    joint.cableDamping = link.axes.map(\.passive_damping)
+                }
                 joint.springReference = link.spring_reference
                 joint.friction = link.joint_friction
                 joint.frictionLoadCoefficient = link.joint_friction_load_coefficient

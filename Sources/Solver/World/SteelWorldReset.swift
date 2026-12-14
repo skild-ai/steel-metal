@@ -221,10 +221,16 @@ extension SteelMetalSolver: SteelMaskedResettableSolver {
             }
             (diag + w * 16).initializeMemory(as: UInt32.self, repeating: 0, count: 4)
             flags?[w] = 0
+            let cw = closureRecordWords
             for c in Int(model.closureWorldStart[w])..<Int(model.closureWorldStart[w + 1]) {
-                let base = Int(closureMeta[c * Self.closureWords].w)
+                let base = Int(closureMeta[c * cw].w)
                 for i in 0..<6 { warm[base + i] = 0 }
-                closures[c * Self.closureWords + 4].z = closures[c * Self.closureWords + 5].w
+                closures[c * cw + 4].z = closures[c * cw + 5].w
+                if hasCableClosures {
+                    closures[c * cw + 12].w = 0
+                    closures[c * cw + 14] = .zero
+                    closures[c * cw + 15] = .zero
+                }
             }
             for i in w * rows..<(w + 1) * rows {
                 rowLambda[i] = 0

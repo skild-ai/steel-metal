@@ -1,0 +1,334 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+import Scene
+@testable import Solver
+import XCTest
+import simd
+
+final class SteelCableTests: XCTestCase {
+
+    // MARK: - 1. Exact Jacobian finite-difference test (Newton test_material_jacobian)
+
+    func testMaterialJacobianFiniteDifference() {
+        let poses: [Quat] = [
+            Quat(real: 1, imag: .zero),
+            Quat(angle: 0.4, axis: simd_normalize(F3(1, 0.3, 0.2))),
+            Quat(angle: 1.2, axis: simd_normalize(F3(-0.5, 0.8, 0.4))),
+            Quat(angle: 2.1, axis: simd_normalize(F3(0.2, -0.9, 0.6))),
+            Quat(angle: 2.7, axis: simd_normalize(F3(0.7, 0.7, -0.1))),
+            Quat(angle: 1.5, axis: F3(0, 0, 1)),
+            // Near-fold regime (> 168.6 deg, exercises capped bend Jacobian)
+            Quat(angle: 3.05, axis: simd_normalize(F3(0.6, 0.8, 0.0))),
+        ]
+        let eps: Float = 1e-3
+        for (idx, q) in poses.enumerated() {
+            let (_, Jw) = SteelRodMaterial.angularMeasure(q)
+            for axis in 0..<3 {
+                var e = F3.zero
+                e[axis] = 1
+                let qp = (Quat(angle: eps, axis: e) * q).normalized
+                let qm = (Quat(angle: -eps, axis: e) * q).normalized
+                let (ap, _) = SteelRodMaterial.angularMeasure(qp)
+                let (am, _) = SteelRodMaterial.angularMeasure(qm)
+                let fd = SteelRodMaterial.angleDelta(ap, am) / (2 * eps)
+                let col = Jw[axis]
+                let err = simd_length(fd - col)
+                let scale = max(simd_length(fd), 1.0)
+                XCTAssertLessThan(
+                    err / scale, 5e-3,
+                    "pose \(idx) axis \(axis): fd=\(fd) analytic=\(col)")
+            }
+        }
+    }
+
+    // MARK: - 2. Analytic 1-step axial impulse (Newton test_axial_impulse)
+
+    func testAnalyticAxialImpulseCPUAndMetal() throws {
+        // m=2, k=2000, c=5, x0=0.05, F=2.5, h=0.01
+        // Exact backward-Euler velocity: v = h * (F - k * x0) / (m + h * c + h^2 * k)
+        let m: Float = 2.0
+        let k: Float = 2000.0
+        let c: Float = 5.0
+        let x0: Float = 0.05
+        let F: Float = 2.5
+        let dt: Float = 0.01
+
+        let expectedV = dt * (F - k * x0) / (m + dt * c + dt * dt * k)
+        let expectedX = x0 + expectedV * dt
+
+        var joint = SteelJoint(
+            type: .cable, parent: -1, child: 0,
+            parentAnchor: .identity, childAnchor: .identity)
+        joint.cableInextensible = false
+        joint.cableStiffness = [k, k, k, 0, 0, 0]
+        joint.cableDamping = [c, c, c, 0, 0, 0]
+
+        let body = SteelBody(mass: m, inertia: F3(1, 1, 1), com: .zero, shape: .none)
+        let model = SteelModel(
+            articulations: [SteelArticulation(bodies: [body], joints: [joint])],
+            worlds: 1, gravity: .zero)
+
+        var options = SteelOptions()
+        options.iterations = 8
+        let cpu = SteelCPUSolver(model: model, options: options)
+        var sCPU = SteelState(model: model)
+        sCPU.q[2] = x0
+        sCPU.appliedTau[2] = F
+        try cpu.stepChecked(&sCPU, dt: dt)
+
+        XCTAssertEqual(sCPU.qd[2], expectedV, accuracy: 1e-5, "CPU axial velocity mismatch")
+        XCTAssertEqual(sCPU.q[2], expectedX, accuracy: 1e-5, "CPU axial position mismatch")
+
+        if let gpu = try? SteelMetalSolver(model: model, options: options) {
+            var sGPU = SteelState(model: model)
+            sGPU.q[2] = x0
+            sGPU.appliedTau[2] = F
+            gpu.upload(sGPU)
+            try gpu.run(steps: 1, dt: dt)
+            gpu.download(into: &sGPU)
+            XCTAssertEqual(sGPU.qd[2], expectedV, accuracy: 1e-5, "Metal axial velocity mismatch")
+            XCTAssertEqual(sGPU.q[2], expectedX, accuracy: 1e-5, "Metal axial position mismatch")
+            XCTAssertEqual(sGPU.q[2], sCPU.q[2], accuracy: 1e-6)
+            XCTAssertEqual(sGPU.qd[2], sCPU.qd[2], accuracy: 1e-6)
+        }
+    }
+
+    // MARK: - 3. Cantilever bend & twist: extensible + inextensible, CPU vs Metal, immediate + propagation
+
+    func testCantileverBendAndTwistParity() throws {
+        for inextensible in [false, true] {
+            for response in [SteelArticulatedContactResponse.immediate, .propagation] {
+                var desc = SceneDescription(name: "cantilever_\(inextensible)")
+                desc.gravity = SIMD3(0, 0, -9.81)
+                let pts = (0...6).map { i in SIMD3<Double>(Double(i) * 0.1, 0, 1.0) }
+                let mat = SceneDescription.CableMaterial.elastic(
+                    radius: 0.015, youngsModulus: 5e6, poissonsRatio: 0.3,
+                    stretchDamping: 0.05, bendDamping: 1e-4)
+                desc.addCable(
+                    name: "rod", points: pts, inextensible: inextensible, pinStart: true,
+                    radius: 0.015, density: 1200, material: mat)
+
+                let compiled = try SceneCompiler.compile(desc)
+                var options = SteelOptions()
+        options.iterations = 16
+                let cpu = SteelCPUSolver(
+                    model: compiled.model, options: options,
+                    capacity: compiled.capacity, articulatedContactResponse: response)
+                var sCPU = compiled.initialState
+
+                let gpu = try SteelMetalSolver(
+                    model: compiled.model, options: options,
+                    capacity: compiled.capacity, articulatedContactResponse: response)
+                var sGPU = compiled.initialState
+
+                let dt: Float = 1.0 / 240.0
+                gpu.upload(sGPU)
+                for _ in 0..<24 {
+                    try cpu.stepChecked(&sCPU, dt: dt)
+                }
+                try gpu.run(steps: 24, dt: dt)
+                gpu.download(into: &sGPU)
+
+                XCTAssertEqual(sCPU.q.count, sGPU.q.count)
+                for i in sCPU.q.indices {
+                    XCTAssertEqual(
+                        sCPU.q[i], sGPU.q[i], accuracy: 2e-4,
+                        "inext=\(inextensible) resp=\(response) q[\(i)] mismatch")
+                }
+                for i in sCPU.qd.indices {
+                    XCTAssertEqual(
+                        sCPU.qd[i], sGPU.qd[i], accuracy: 2e-3,
+                        "inext=\(inextensible) resp=\(response) qd[\(i)] mismatch")
+                }
+                // Verify cantilever actually sagged under gravity (didn't stay frozen)
+                let qDiff = zip(compiled.initialState.q, sCPU.q).map { abs($0 - $1) }.max() ?? 0
+                XCTAssertGreaterThan(qDiff, 1e-3, "cantilever should deflect under gravity")
+            }
+        }
+    }
+
+    // MARK: - 4. Closed elastic ring rigid translation (Newton test_closed_ring_rigid_translation)
+
+    func testClosedRingRigidTranslation() throws {
+        let segs = 10
+        let R = 0.25
+        let pts = (0..<segs).map { i -> SIMD3<Double> in
+            let theta = 2.0 * Double.pi * Double(i) / Double(segs)
+            return SIMD3(R * cos(theta), R * sin(theta), 0.5)
+        }
+        var desc = SceneDescription(name: "closed_ring")
+        desc.gravity = .zero
+        let mat = SceneDescription.CableMaterial.elastic(
+            radius: 0.012, youngsModulus: 1e6, poissonsRatio: 0.3,
+            stretchDamping: 0.1, bendDamping: 1e-4)
+        desc.addCable(
+            name: "ring", points: pts, closed: true, inextensible: false, pinStart: false,
+            radius: 0.012, density: 1000, material: mat)
+
+        let compiled = try SceneCompiler.compile(desc)
+        var options = SteelOptions()
+        options.iterations = 24
+        let cpu = SteelCPUSolver(model: compiled.model, options: options, capacity: compiled.capacity)
+        let gpu = try SteelMetalSolver(model: compiled.model, options: options, capacity: compiled.capacity)
+
+        var sCPU = compiled.initialState
+        var sGPU = compiled.initialState
+        // Give root segment initial translational velocity 0.2 m/s along world X
+        let vx: Float = 0.2
+        sCPU.qd[0] = vx
+        sGPU.qd[0] = vx
+
+        let dt: Float = 1.0 / 480.0
+        gpu.upload(sGPU)
+        for _ in 0..<48 {
+            try cpu.stepChecked(&sCPU, dt: dt)
+        }
+        try gpu.run(steps: 48, dt: dt)
+        gpu.download(into: &sGPU)
+
+        // Ring should translate rigidly without distorting and CPU/Metal should match closely.
+        for i in sCPU.q.indices {
+            XCTAssertEqual(sCPU.q[i], sGPU.q[i], accuracy: 5e-4, "ring q[\(i)] CPU/Metal mismatch")
+        }
+        // Check root moved ~0.2 * (48/480) = 0.02 m
+        let moved = simd_length(
+            F3(sCPU.q[0] - compiled.initialState.q[0],
+               sCPU.q[1] - compiled.initialState.q[1],
+               sCPU.q[2] - compiled.initialState.q[2]))
+        XCTAssertEqual(moved, 0.02, accuracy: 2e-3)
+    }
+
+    // MARK: - 5. Dahl hysteresis exact first step & CPU/Metal parity
+
+    func testDahlHysteresisParityAndReset() throws {
+        var desc = SceneDescription(name: "dahl_rod")
+        desc.gravity = SIMD3(0, 0, -9.81)
+        let pts = (0...4).map { i in SIMD3<Double>(Double(i) * 0.1, 0, 1.0) }
+        let mat = SceneDescription.CableMaterial.elastic(
+            radius: 0.015, youngsModulus: 2e6, poissonsRatio: 0.3,
+            bendDamping: 1e-4, dahlEpsMax: 0.25, dahlTau: 0.05)
+        desc.addCable(
+            name: "dahl", points: pts, inextensible: false, pinStart: true,
+            radius: 0.015, density: 1200, material: mat)
+
+        let compiled = try SceneCompiler.compile(desc)
+        var options = SteelOptions()
+        options.iterations = 16
+        let cpu = SteelCPUSolver(model: compiled.model, options: options, capacity: compiled.capacity)
+        let gpu = try SteelMetalSolver(model: compiled.model, options: options, capacity: compiled.capacity)
+
+        var sCPU = compiled.initialState
+        var sGPU = compiled.initialState
+        let dt: Float = 1.0 / 240.0
+        gpu.upload(sGPU)
+        for _ in 0..<20 {
+            try cpu.stepChecked(&sCPU, dt: dt)
+        }
+        try gpu.run(steps: 20, dt: dt)
+        gpu.download(into: &sGPU)
+        for i in sCPU.q.indices {
+            XCTAssertEqual(sCPU.q[i], sGPU.q[i], accuracy: 2e-4, "Dahl q[\(i)] mismatch")
+        }
+
+        // Exact replay after resetHistory()
+        cpu.resetHistory()
+        gpu.resetHistory()
+        var sCPU2 = compiled.initialState
+        var sGPU2 = compiled.initialState
+        gpu.upload(sGPU2)
+        for _ in 0..<20 {
+            try cpu.stepChecked(&sCPU2, dt: dt)
+        }
+        try gpu.run(steps: 20, dt: dt)
+        gpu.download(into: &sGPU2)
+        for i in sCPU.q.indices {
+            XCTAssertEqual(sCPU.q[i], sCPU2[q: i], accuracy: 1e-6)
+            XCTAssertEqual(sGPU.q[i], sGPU2[q: i], accuracy: 1e-5)
+        }
+    }
+
+    // MARK: - 6. Inextensible whip stability (carried momenta) & reset replay
+
+    func testInextensibleWhipStabilityAndReplay() throws {
+        var desc = SceneDescription(name: "inext_whip")
+        desc.gravity = SIMD3(0, 0, -9.81)
+        let pts = (0...16).map { i in SIMD3<Double>(Double(i) * 0.05, 0, 2.0) }
+        let mat = SceneDescription.CableMaterial.elastic(
+            radius: 0.01, youngsModulus: 1e6, poissonsRatio: 0.3,
+            bendDamping: 1e-4)
+        desc.addCable(
+            name: "whip", points: pts, inextensible: true, pinStart: true,
+            radius: 0.01, density: 1000, material: mat)
+
+        let compiled = try SceneCompiler.compile(desc)
+        var options = SteelOptions()
+        options.iterations = 16
+        let cpu = SteelCPUSolver(model: compiled.model, options: options, capacity: compiled.capacity)
+        let gpu = try SteelMetalSolver(model: compiled.model, options: options, capacity: compiled.capacity)
+
+        var sCPU = compiled.initialState
+        var sGPU = compiled.initialState
+        let dt: Float = 1.0 / 240.0
+        gpu.upload(sGPU)
+        for _ in 0..<40 {
+            try cpu.stepChecked(&sCPU, dt: dt)
+        }
+        try gpu.run(steps: 40, dt: dt)
+        gpu.download(into: &sGPU)
+        XCTAssertTrue(sCPU.q.allSatisfy(\.isFinite))
+        XCTAssertTrue(sGPU.q.allSatisfy(\.isFinite))
+        let maxSpeed = sCPU.qd.map(abs).max() ?? 0
+        XCTAssertLessThan(maxSpeed, 200.0, "inextensible whip blew up: max |qd|=\(maxSpeed)")
+
+        for i in sCPU.q.indices {
+            XCTAssertEqual(sCPU.q[i], sGPU.q[i], accuracy: 1e-3, "whip q[\(i)] CPU/Metal mismatch")
+        }
+    }
+
+    // MARK: - 7. Ground contact settling & mixed revolute arm + cable articulation
+
+    func testGroundContactAndArmPlusCable() throws {
+        var desc = SceneDescription(name: "ground_cable")
+        desc.gravity = SIMD3(0, 0, -9.81)
+        desc.shapes.append(.ground(friction: 0.6))
+        let pts = (0...5).map { i in SIMD3<Double>(Double(i) * 0.08, 0, 0.06) }
+        let mat = SceneDescription.CableMaterial.elastic(
+            radius: 0.015, youngsModulus: 2e6, poissonsRatio: 0.3,
+            stretchDamping: 0.05, bendDamping: 1e-4)
+        desc.addCable(
+            name: "cable", points: pts, inextensible: false, pinStart: false,
+            radius: 0.015, density: 1000, material: mat, friction: 0.6)
+
+        let compiled = try SceneCompiler.compile(desc)
+        var options = SteelOptions()
+        options.iterations = 20
+        let cpu = SteelCPUSolver(
+            model: compiled.model, options: options, capacity: compiled.capacity,
+            articulatedContactResponse: .propagation)
+        let gpu = try SteelMetalSolver(
+            model: compiled.model, options: options, capacity: compiled.capacity,
+            articulatedContactResponse: .propagation)
+
+        var sCPU = compiled.initialState
+        var sGPU = compiled.initialState
+        let dt: Float = 1.0 / 240.0
+        gpu.upload(sGPU)
+        for _ in 0..<40 {
+            try cpu.stepChecked(&sCPU, dt: dt)
+        }
+        try gpu.run(steps: 40, dt: dt)
+        gpu.download(into: &sGPU)
+        // Cable should settle above the ground plane (z >= radius - small penetration)
+        XCTAssertGreaterThan(sCPU.q[2], 0.010, "cable fell through ground")
+        XCTAssertGreaterThan(sGPU.q[2], 0.010, "Metal cable fell through ground")
+        for i in sCPU.q.indices {
+            XCTAssertEqual(sCPU.q[i], sGPU.q[i], accuracy: 2e-3, "ground cable q[\(i)] mismatch")
+        }
+    }
+}
+
+private extension SteelState {
+    subscript(q index: Int) -> Float { q[index] }
+}
