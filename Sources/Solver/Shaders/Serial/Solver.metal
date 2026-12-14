@@ -1683,11 +1683,15 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
 #if STEEL_DEVICE_DYNAMICS_SCRATCH
                                  device float4* scratch [[buffer(16)]],
 #endif
-                                 constant uint& publishLocal [[buffer(17)]],
+                                 constant uint& publishFlags [[buffer(17)]],
                                  device float4* localPositions [[buffer(18)]],
                                  device float4* localRotations [[buffer(19)]],
 #if STEEL_SMALL_GROUP_MASS && STEEL_DYNAMICS_JOINTS <= 64
                                  device const int* jointDepth [[buffer(20)]],
+#endif
+                                 const device uint* artAsleep [[buffer(21)]],
+                                 const device float* controls [[buffer(22)]],
+#if STEEL_SMALL_GROUP_MASS && STEEL_DYNAMICS_JOINTS <= 64
                                  uint art [[threadgroup_position_in_grid]],
                                  uint lane [[thread_index_in_threadgroup]]) {
 #else
@@ -1695,6 +1699,40 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
 #endif
     if (art >= P.articulationCount)
         return;
+    const bool publishLocal = (publishFlags & 1u) != 0u;
+    const bool cullSleeping = (publishFlags & 2u) != 0u;
+    const bool cullWorldOnly = (publishFlags & 4u) != 0u;
+    bool frozenForBroadphase = false;
+    if (cullSleeping && artAsleep[art] != 0u) {
+        const uint perWorld = P.articulationCount / P.worldCount;
+        const uint wFirst = (art / perWorld) * perWorld;
+        const uint checkStart = cullWorldOnly ? wFirst : art;
+        const uint checkEnd = cullWorldOnly ? (wFirst + perWorld) : (art + 1u);
+        frozenForBroadphase = true;
+        for (uint a = checkStart; frozenForBroadphase && a < checkEnd; ++a) {
+            if (artAsleep[a] == 0u) {
+                frozenForBroadphase = false;
+                break;
+            }
+            const int j0 = T_AJS(a), j1 = T_AJS(a + 1u);
+            for (int jj = j0; frozenForBroadphase && jj < j1; ++jj) {
+                const int d0 = T_JQD(jj), d1 = T_JQD(jj + 1);
+                for (int d = d0; d < d1; ++d) {
+                    if (controls[2 * P.dofCount + d] != 0.0f) {
+                        frozenForBroadphase = false;
+                        break;
+                    }
+                }
+                if (frozenForBroadphase && P.hasBodyWrenches) {
+                    const device packed_float3* wrench =
+                        (const device packed_float3*)(controls + 3 * P.dofCount + 6 * T_JC(jj));
+                    if (any(float3(wrench[0]) != 0.0f) || any(float3(wrench[1]) != 0.0f)) {
+                        frozenForBroadphase = false;
+                    }
+                }
+            }
+        }
+    }
     int start = T_AJS(art), end = T_AJS(art + 1);
 #if STEEL_SMALL_GROUP_MASS && STEEL_DYNAMICS_JOINTS <= 64
     // Dependencies run from parent to child. Siblings can publish together.
@@ -1769,7 +1807,9 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
         if (target < 0)
             continue;
         uint world = uint(child) / (P.bodyCount / P.worldCount);
-        positions[target] = float4(pose.p.xyz + worldOrigins[world].xyz, positions[target].w);
+        const float wPrev = positions[target].w;
+        const float wOut = wPrev == 0.0f ? 0.0f : (frozenForBroadphase ? -1.0f : 1.0f);
+        positions[target] = float4(pose.p.xyz + worldOrigins[world].xyz, wOut);
         rotations[target] = pose.q;
         linear[target] = float4(v + cross(w, pose.p.xyz - origin), 0);
         angular[target] = float4(w, 0);
@@ -1950,9 +1990,9 @@ kernel void steel_update_sleep(
         const bool wasAsleep = asleep[art] != 0;
         const uint previous = state[art].z;
         // Frozen contacts can disappear from detection. Keep the last sleeping
-        // component connected until something wakes it.
+        // component connected and supported until something wakes it.
         const bool keepParent = wasAsleep && previous >= first && previous <= art;
-        state[art].zw = uint2(keepParent ? previous : art, wasAsleep ? 0u : sleep_previously_awake);
+        state[art].zw = uint2(keepParent ? previous : art, wasAsleep ? sleep_supported : sleep_previously_awake);
     }
     if (timing.x == 0) {
         for (uint art = first; art < end; ++art) {
