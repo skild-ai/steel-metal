@@ -380,7 +380,10 @@ enum CableMultiphysicsGallery {
         desc.gravity = SIMD3(0, 0, -9.81)
         desc.timing.frameDuration = 1.0 / 60.0
         desc.timing.substeps = 2
-        desc.solver.options.iterations = 10
+        desc.solver.options.contactRegularization = 0
+        desc.solver.options.iterations = 24
+        desc.solver.options.omega = 1.5
+        desc.solver.options.beta = 0.35
         desc.solver.articulatedContactResponse = .propagation
         desc.camera = SceneDescription.Camera(eye: SIMD3(0.55, -1.15, 0.72), target: SIMD3(0.35, 0.0, 0.06))
         desc.shapes.append(.ground(friction: 0.6))
@@ -517,7 +520,10 @@ enum CableMultiphysicsGallery {
         desc.gravity = SIMD3(0, 0, -9.81)
         desc.timing.frameDuration = 1.0 / 60.0
         desc.timing.substeps = 3
-        desc.solver.options.iterations = 14
+        desc.solver.options.contactRegularization = 0
+        desc.solver.options.iterations = 20
+        desc.solver.options.omega = 1.5
+        desc.solver.options.beta = 0.35
         desc.solver.articulatedContactResponse = .propagation
         desc.camera = SceneDescription.Camera(eye: SIMD3(0.05, -0.42, 0.22), target: SIMD3(0.0, 0.0, 0.08))
         desc.shapes.append(.ground(friction: 0.6))
@@ -658,7 +664,10 @@ enum CableMultiphysicsGallery {
         desc.gravity = SIMD3(0, 0, -9.81)
         desc.timing.frameDuration = 1.0 / 60.0
         desc.timing.substeps = 2
-        desc.solver.options.iterations = 10
+        desc.solver.options.contactRegularization = 0
+        desc.solver.options.iterations = 18
+        desc.solver.options.omega = 1.5
+        desc.solver.options.beta = 0.35
         desc.solver.options.pinchBlocks = true
         desc.solver.articulatedContactResponse = .propagation
         desc.camera = SceneDescription.Camera(eye: SIMD3(0.95, -0.95, 0.72), target: SIMD3(0.32, 0.0, 0.24))
@@ -744,7 +753,10 @@ enum CableMultiphysicsGallery {
         desc.gravity = SIMD3(0, 0, -9.81)
         desc.timing.frameDuration = 1.0 / 60.0
         desc.timing.substeps = 2
-        desc.solver.options.iterations = 10
+        desc.solver.options.contactRegularization = 0
+        desc.solver.options.iterations = 18
+        desc.solver.options.omega = 1.5
+        desc.solver.options.beta = 0.35
         desc.solver.options.pinchBlocks = true
         desc.solver.articulatedContactResponse = .propagation
         desc.camera = SceneDescription.Camera(eye: SIMD3(1.15, -0.85, 0.85), target: SIMD3(0.35, 0.0, 0.28))

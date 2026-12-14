@@ -45,6 +45,8 @@ public enum SceneFolderWriter {
         let authored = scene.solver.options
         var options: [String: JSONValue] = [
             "baumgarte": .number(Double(authored.beta)),
+            "contact_regularization": .number(Double(authored.contactRegularization)),
+            "relaxation": .number(Double(authored.omega)),
             "contact_speculative_scale": .number(Double(authored.contactSpeculativeScale)),
             "velocity_limit_activation_fraction": .number(Double(authored.velocityLimitActivationFraction)),
             "contact_warmstart": .bool(authored.contactWarmStart),

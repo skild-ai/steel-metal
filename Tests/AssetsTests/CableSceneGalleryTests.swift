@@ -74,7 +74,12 @@ final class CableSceneGalleryTests: XCTestCase {
         d.gravity = SIMD3(0, 0, -9.81)
         d.timing.frameDuration = 1.0 / 60.0
         d.timing.substeps = substeps
-        d.solver.options.iterations = iterations
+        d.solver.options.contactRegularization = 0
+        d.solver.options.iterations = propagation ? max(iterations, 16) : iterations
+        if propagation {
+            d.solver.options.omega = 1.5
+            d.solver.options.beta = 0.35
+        }
         d.solver.articulatedContactResponse = propagation ? .propagation : .immediate
         d.camera = SceneDescription.Camera(eye: eye, target: target)
         if ground {
