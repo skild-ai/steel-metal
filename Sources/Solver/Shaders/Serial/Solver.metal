@@ -6219,6 +6219,10 @@ kernel void steel_row_dispatch_args(constant Params& P [[buffer(0)]],
         args[6] = (active + 63u) / 64u;
         args[7] = 1u;
         args[8] = 1u;
+        // Offset 36: 2D world-coherent dispatch (x = row in world, y = world), tgWidth = 32.
+        args[9] = (maxRows + 31u) / 32u;
+        args[10] = P.worldCount;
+        args[11] = 1u;
     }
 }
 
@@ -6251,10 +6255,10 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
 #if STEEL_RECORD_PULLBACK && STEEL_FACTOR_ROWS
                            device float* physicalResponse [[buffer(24)]],
 #endif
-                           uint tid [[thread_position_in_grid]]) {
-    uint i = tid / P.worldCount;
-    uint w = tid - i * P.worldCount;
-    if (i >= P.mappedMaxRows || (int)i >= rowCount[w])
+                           uint2 tid [[thread_position_in_grid]]) {
+    uint i = tid.x;
+    uint w = tid.y;
+    if (w >= P.worldCount || i >= P.mappedMaxRows || (int)i >= rowCount[w])
         return;
     const uint gi = w * MAX_ROWS + i;
     const uint slotIdx = steel_row_slot(w, i, P.worldCount);
@@ -6319,62 +6323,112 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
 #else
         constexpr bool prescribed = false;
 #endif
-        for (int k = 0; k < n; k++)
-            y[k] = prescribed ? 0.0f : J[slot * BLOCK_DOFS + k];
-#if STEEL_FACTOR_ROWS
-        if (prescribed)
-            for (int k = 0; k < n; k++)
-                prescribedVelocity += J[slot * BLOCK_DOFS + k] * vHat[start + k];
+        const bool needsPhysicalY =
+#if !STEEL_FACTOR_ROWS || STEEL_RECORD_PULLBACK
+            true;
+#else
+            firstTangent || patchTangent || (momentRole == 3 || momentRole == 4)
+#if STEEL_COUPLED_MODE
+            || coupledTangent
 #endif
+            ;
+#endif
+        const device float* Jslot = J + slot * BLOCK_DOFS;
+        const device float* Jprev =
+            classifySlip ? (rowJ + steel_row_slot(gi - 1, P.worldCount) * ROW_STRIDE + slot * BLOCK_DOFS) : nullptr;
+        const device float* Jspin =
+            patchTangent ? (rowJ + steel_row_slot(uint(spinGi), P.worldCount) * ROW_STRIDE + slot * BLOCK_DOFS)
+                         : nullptr;
+        for (int k = 0; k < n; k++) {
+            const float jk = Jslot[k];
+            y[k] = prescribed ? 0.0f : jk;
+            if (jk != 0.0f) {
+                const float vhk = vHat[start + k];
+                incident += jk * vhk;
+#if STEEL_FACTOR_ROWS
+                if (prescribed)
+                    prescribedVelocity += jk * vhk;
+#endif
+                if (canImpact)
+                    initial += jk * vStart[start + k];
+                if (classifySlip)
+                    incomingSlip.y += jk * vStart[start + k];
+            }
+            if (classifySlip) {
+                const float vsk = vStart[start + k];
+                incomingSlip.x += Jprev[k] * vsk;
+                if (patchTangent)
+                    incomingSlip.z += Jspin[k] * vsk;
+            }
+        }
+        int firstNz = n;
         for (int r = n - 1; r >= 0; r--) {
-            if (y[r] == 0)
+            if (y[r] == 0.0f)
                 continue;
-            y[r] /= L[r * n + r];
+            firstNz = r;
+            const float yr = y[r] / L[r * n + r];
+            y[r] = yr;
             for (int k = 0; k < r; k++)
-                y[k] -= L[r * n + k] * y[r];
+                y[k] -= L[r * n + k] * yr;
         }
 #if STEEL_FACTOR_ROWS
         // At most the two bodies' ancestor chains: the host sizes BLOCK_DOFS
         // for them (SteelMetalSolver.rowBlockDofs).
-        for (int k = 0; k < n; k++)
-            if (y[k] != 0)
-                entries[entryCount++] = float2(y[k], as_type<float>(uint(start + k - worldBase)));
-#endif
-        for (int r = 0; r < n; r++) {
-            float sv = y[r];
-            for (int k = 0; k < r; k++)
-                sv -= L[r * n + k] * y[k];
-            y[r] = sv / L[r * n + r];
-        }
-        for (int k = 0; k < n; k++) {
-#if !STEEL_FACTOR_ROWS
-            Y[slot * BLOCK_DOFS + k] = y[k];
-#elif STEEL_RECORD_PULLBACK
-            // The solve keeps packed Z, but the endpoint differentiates the physical response.
-            physicalResponse[gi * ROW_STRIDE + slot * BLOCK_DOFS + k] = y[k];
-#endif
-            diag += J[slot * BLOCK_DOFS + k] * y[k];
-            if (firstTangent)
-                tangentCross += rowJ[steel_row_slot(gi + 1, P.worldCount) * ROW_STRIDE + slot * BLOCK_DOFS + k] * y[k];
-#if STEEL_COUPLED_MODE
-            if (coupledTangent)
-                coupledCross += rowJ[steel_row_slot(uint(contactNormal), P.worldCount) * ROW_STRIDE + slot * BLOCK_DOFS + k] * y[k];
-#endif
-            if (patchTangent)
-                spinCross += rowJ[steel_row_slot(uint(spinGi), P.worldCount) * ROW_STRIDE + slot * BLOCK_DOFS + k] * y[k];
-            if (momentRole == 3 || momentRole == 4) {
-                normalCross += rowJ[steel_row_slot(uint(normalGi), P.worldCount) * ROW_STRIDE + slot * BLOCK_DOFS + k] * y[k];
-                if (momentRole == 4)
-                    tippingCross += rowJ[steel_row_slot(gi - 1, P.worldCount) * ROW_STRIDE + slot * BLOCK_DOFS + k] * y[k];
+        for (int k = firstNz; k < n; k++) {
+            const float zk = y[k];
+            if (zk != 0.0f) {
+                entries[entryCount++] = float2(zk, as_type<float>(uint(start + k - worldBase)));
+                if (!needsPhysicalY)
+                    diag += zk * zk;
             }
-            incident += J[slot * BLOCK_DOFS + k] * vHat[start + k];
-            if (canImpact)
-                initial += J[slot * BLOCK_DOFS + k] * vStart[start + k];
-            if (classifySlip) {
-                incomingSlip.xy += float2(rowJ[steel_row_slot(gi - 1, P.worldCount) * ROW_STRIDE + slot * BLOCK_DOFS + k], J[slot * BLOCK_DOFS + k])
-                                   * vStart[start + k];
+        }
+#endif
+        if (needsPhysicalY) {
+            for (int r = firstNz; r < n; r++) {
+                float sv = y[r];
+                for (int k = firstNz; k < r; k++)
+                    sv -= L[r * n + k] * y[k];
+                y[r] = sv / L[r * n + r];
+            }
+            const device float* Jnext =
+                firstTangent ? (rowJ + steel_row_slot(gi + 1, P.worldCount) * ROW_STRIDE + slot * BLOCK_DOFS) : nullptr;
+#if STEEL_COUPLED_MODE
+            const device float* Jcoupled =
+                coupledTangent
+                    ? (rowJ + steel_row_slot(uint(contactNormal), P.worldCount) * ROW_STRIDE + slot * BLOCK_DOFS)
+                    : nullptr;
+#endif
+            const device float* Jnormal =
+                (momentRole == 3 || momentRole == 4)
+                    ? (rowJ + steel_row_slot(uint(normalGi), P.worldCount) * ROW_STRIDE + slot * BLOCK_DOFS)
+                    : nullptr;
+            const device float* Jtip =
+                (momentRole == 4) ? (rowJ + steel_row_slot(gi - 1, P.worldCount) * ROW_STRIDE + slot * BLOCK_DOFS)
+                                  : nullptr;
+            for (int k = 0; k < n; k++) {
+                const float yk = y[k];
+#if !STEEL_FACTOR_ROWS
+                Y[slot * BLOCK_DOFS + k] = yk;
+#elif STEEL_RECORD_PULLBACK
+                // The solve keeps packed Z, but the endpoint differentiates the physical response.
+                physicalResponse[gi * ROW_STRIDE + slot * BLOCK_DOFS + k] = yk;
+#endif
+                if (yk == 0.0f)
+                    continue;
+                diag += Jslot[k] * yk;
+                if (firstTangent)
+                    tangentCross += Jnext[k] * yk;
+#if STEEL_COUPLED_MODE
+                if (coupledTangent)
+                    coupledCross += Jcoupled[k] * yk;
+#endif
                 if (patchTangent)
-                    incomingSlip.z += rowJ[steel_row_slot(uint(spinGi), P.worldCount) * ROW_STRIDE + slot * BLOCK_DOFS + k] * vStart[start + k];
+                    spinCross += Jspin[k] * yk;
+                if (momentRole == 3 || momentRole == 4) {
+                    normalCross += Jnormal[k] * yk;
+                    if (momentRole == 4)
+                        tippingCross += Jtip[k] * yk;
+                }
             }
         }
     }

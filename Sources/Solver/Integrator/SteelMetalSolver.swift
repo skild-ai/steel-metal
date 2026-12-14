@@ -3845,10 +3845,16 @@ public final class SteelMetalSolver {
             physicalResponse = y
             enc.setBuffer(y, offset: 0, index: 24)
             let capture = try SteelShaderResources.backwardPipeline("steel_response", in: library)
-            dispatchActiveRows(capture)
+            enc.setComputePipelineState(capture)
+            enc.dispatchThreadgroups(
+                indirectBuffer: bRowDispatchArgs, indirectBufferOffset: 36,
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         } else {
             physicalResponse = nil
-            dispatchActiveRows(response)
+            enc.setComputePipelineState(response)
+            enc.dispatchThreadgroups(
+                indirectBuffer: bRowDispatchArgs, indirectBufferOffset: 36,
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         }
         if !model.closureBodyA.isEmpty {
             enc.setComputePipelineState(prepareClosures)
