@@ -24,6 +24,8 @@ public struct SimulationContent {
     public var source: Source
     /// The solve mode the content was loaded for.
     public var mode: SteelSolveMode
+    /// The articulated contact response authored by the scene (`.immediate` by default).
+    public var articulatedContactResponse: SteelArticulatedContactResponse = .immediate
     /// The state the scene starts from, in the source's joint layout.
     public var initialState: SteelState
     public var options: SteelOptions

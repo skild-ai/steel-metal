@@ -40,7 +40,7 @@ public struct SimulationSettings: Equatable, Sendable {
         velocityIterations = content.options.velocityIterations
         mode = content.mode
         self.backend = backend
-        articulatedContactResponse = .immediate
+        articulatedContactResponse = content.articulatedContactResponse
         preset = .loaded
         gravityScale = 1
         contactRegularization = content.options.contactRegularization

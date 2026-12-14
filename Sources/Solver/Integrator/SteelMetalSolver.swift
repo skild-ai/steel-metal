@@ -1676,6 +1676,9 @@ public final class SteelMetalSolver {
         }
         if useRodTree {
             bL = makeZeros(count: 1, stride: 4)
+            if largeDynamics {
+                bModel["largeDynamicsScratch"] = makeZeros(count: 24 * model.jointCount + 2 * model.dofCount, stride: 4)
+            }
         } else if largeDynamics {
             func deviceFloats(_ count: Int, name: String) throws -> MTLBuffer {
                 let bytes = max(count * MemoryLayout<Float>.stride, 16)

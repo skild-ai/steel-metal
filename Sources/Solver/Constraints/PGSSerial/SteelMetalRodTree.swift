@@ -47,9 +47,7 @@ final class SteelMetalRodTree {
               observables.isEmpty,
               !model.hasContactTorsion,
               !model.hasContactAdhesion,
-              model.kinematicRotations.isEmpty,
-              model.authoredLinearDamping == 0,
-              model.authoredAngularDamping == 0
+              model.kinematicRotations.isEmpty
         else { return false }
         for t in model.jointType {
             guard t == SteelJointType.cable.rawValue

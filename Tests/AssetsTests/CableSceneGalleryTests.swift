@@ -154,15 +154,15 @@ final class CableSceneGalleryTests: XCTestCase {
             name: "cable_initial_rest_pose", substeps: 2, iterations: 8, groundFriction: 0.1,
             eye: SIMD3(0.0, -3.2, 1.3), target: SIMD3(0.0, 0.0, 0.22)
         )
-        let nSeg = 50
-        let radius = 0.024
-        let helixR = 0.20
-        let axisLen = 2.2
-        let turns = 2.5
+        let nSeg = 40
+        let radius = 0.022
+        let helixR = 0.18
+        let axisLen = 2.0
+        let turns = 2.0
         let height = radius + helixR + 0.02
         let mat = SceneDescription.CableMaterial(
-            stretchRigidity: 1e6, bendRigidity: 500.0, twistRigidity: 400.0,
-            stretchDamping: 5.0, bendDamping: 1.0, twistDamping: 1.0
+            stretchRigidity: 2e4, bendRigidity: 4.0, twistRigidity: 3.0,
+            stretchDamping: 1.0, bendDamping: 0.15, twistDamping: 0.15
         )
         func helix(center: SIMD3<Double>) -> [SIMD3<Double>] {
             (0...nSeg).map { i in
@@ -172,23 +172,23 @@ final class CableSceneGalleryTests: XCTestCase {
             }
         }
         // Orange: helical initial pose, straight rest pose -> relaxes straight
-        let leftPts = helix(center: SIMD3(0, -0.65, height))
+        let leftPts = helix(center: SIMD3(0, -0.55, height))
         let leftCable = desc.addCable(
             name: "orange_helix_to_straight", points: leftPts, restStraight: true,
-            inextensible: false, pinStart: false, radius: radius, density: 800, material: mat, friction: 0.1
+            inextensible: false, pinStart: false, radius: radius, density: 800, material: mat, friction: 0.5
         )
         addVisuals(to: &desc, cable: leftCable, radius: radius, points: leftPts, color: SIMD3(0.95, 0.35, 0.12))
 
         // Blue: straight initial pose, helical rest pose -> coils into helix
-        let rightRest = helix(center: SIMD3(0, 0.65, height))
+        let rightRest = helix(center: SIMD3(0, 0.55, height))
         let segL = simd_length(rightRest[1] - rightRest[0])
         let totalL = Double(nSeg) * segL
         let rightPts = (0...nSeg).map { i in
-            SIMD3<Double>(-0.5 * totalL + Double(i) * segL, 0.65, height)
+            SIMD3<Double>(-0.5 * totalL + Double(i) * segL, 0.55, height)
         }
         let rightCable = desc.addCable(
             name: "blue_straight_to_helix", points: rightPts, restPoints: rightRest, restStraight: false,
-            inextensible: false, pinStart: false, radius: radius, density: 800, material: mat, friction: 0.1
+            inextensible: false, pinStart: false, radius: radius, density: 800, material: mat, friction: 0.5
         )
         addVisuals(to: &desc, cable: rightCable, radius: radius, points: rightPts, color: SIMD3(0.15, 0.65, 1.0))
 
@@ -206,11 +206,11 @@ final class CableSceneGalleryTests: XCTestCase {
 
     private static func makeBundleHysteresis() -> (GalleryCard, SceneDescription) {
         var desc = baseScene(
-            name: "cable_bundle_hysteresis", substeps: 3, iterations: 12,
+            name: "cable_bundle_hysteresis", substeps: 2, iterations: 8,
             eye: SIMD3(1.1, -1.6, 0.9), target: SIMD3(0.9, 0.0, 0.12)
         )
-        let nSeg = 36
-        let segLen = 0.05
+        let nSeg = 28
+        let segLen = 0.064
         let radius = 0.014
         let mat = SceneDescription.CableMaterial.elastic(
             radius: radius, youngsModulus: 3e6, poissonsRatio: 0.3,
@@ -350,17 +350,17 @@ final class CableSceneGalleryTests: XCTestCase {
             name: "cable_twist", substeps: 2, iterations: 8,
             eye: SIMD3(1.0, -2.0, 0.9), target: SIMD3(1.0, 0.0, 0.25)
         )
-        let nSeg = 40
+        let nSeg = 36
         let segLen = 0.05
         let radius = 0.015
         let mat = SceneDescription.CableMaterial.elastic(
-            radius: radius, youngsModulus: 5e6, poissonsRatio: 0.3,
-            stretchDamping: 1.0, bendDamping: 0.005, twistDamping: 0.005
+            radius: radius, youngsModulus: 3e6, poissonsRatio: 0.3,
+            stretchDamping: 1.0, bendDamping: 0.02, twistDamping: 0.05
         )
         let twists: [(Double, Double, SIMD3<Double>)] = [
-            (-0.35, 2.0 * .pi, SIMD3(0.20, 0.65, 0.95)),
-            (0.0, 5.0 * .pi, SIMD3(0.95, 0.55, 0.15)),
-            (0.35, 8.0 * .pi, SIMD3(0.88, 0.22, 0.35)),
+            (-0.35, 1.0 * .pi, SIMD3(0.20, 0.65, 0.95)),
+            (0.0, 2.0 * .pi, SIMD3(0.95, 0.55, 0.15)),
+            (0.35, 3.0 * .pi, SIMD3(0.88, 0.22, 0.35)),
         ]
         for (idx, cfg) in twists.enumerated() {
             let pts = (0...nSeg).map { i in SIMD3<Double>(Double(i) * segLen, cfg.0, 0.45) }
@@ -385,17 +385,17 @@ final class CableSceneGalleryTests: XCTestCase {
 
     private static func makePlectoneme() -> (GalleryCard, SceneDescription) {
         var desc = baseScene(
-            name: "cable_plectoneme", substeps: 3, iterations: 12, propagation: false,
+            name: "cable_plectoneme", substeps: 2, iterations: 8, propagation: false,
             eye: SIMD3(0.0, -1.6, 0.8), target: SIMD3(0.0, 0.0, 0.35)
         )
-        let nSeg = 36
-        let radius = 0.012
-        let span = 1.1
+        let nSeg = 16
+        let radius = 0.014
+        let span = 1.0
         let mat = SceneDescription.CableMaterial.elastic(
-            radius: radius, youngsModulus: 6e6, poissonsRatio: 0.3,
-            stretchDamping: 1.0, bendDamping: 0.008, twistDamping: 0.008
+            radius: radius, youngsModulus: 4e6, poissonsRatio: 0.3,
+            stretchDamping: 1.0, bendDamping: 0.015, twistDamping: 0.04
         )
-        // Gentle slack arch between two pinned ends with 6 turns of stored twist -> buckles into a plectoneme!
+        // Gentle slack arch between two pinned ends with stored twist -> buckles into a plectoneme!
         let pts = (0...nSeg).map { i -> SIMD3<Double> in
             let t = Double(i) / Double(nSeg)
             let x = (t - 0.5) * span
@@ -407,7 +407,7 @@ final class CableSceneGalleryTests: XCTestCase {
             name: "plectoneme", points: pts, restStraight: true,
             inextensible: false, pinStart: true, radius: radius, density: 1000, material: mat, friction: 0.4
         )
-        applyTwistRest(to: &desc, cable: cable, totalTwistRad: 12.0 * .pi)
+        applyTwistRest(to: &desc, cable: cable, totalTwistRad: 4.0 * .pi)
         // Pin the far tip to the world via a loop-closing fixed joint
         let tipBody = cable.bodyIndices.last!
         let frames = SceneDescription.parallelTransportFrames(points: pts, closed: false)
@@ -431,11 +431,11 @@ final class CableSceneGalleryTests: XCTestCase {
 
     private static func makeCrossSlideLoop() -> (GalleryCard, SceneDescription) {
         var desc = baseScene(
-            name: "cable_cross_slide_table", substeps: 3, iterations: 12, propagation: false,
+            name: "cable_cross_slide_table", substeps: 2, iterations: 8, propagation: false,
             eye: SIMD3(0.0, -1.6, 1.2), target: SIMD3(0.0, 0.0, 0.15)
         )
-        let nSeg = 36
-        let radius = 0.012
+        let nSeg = 16
+        let radius = 0.014
         let loopR = 0.42
         let z0 = 0.20
         let mat = SceneDescription.CableMaterial.elastic(
@@ -561,17 +561,17 @@ final class CableSceneGalleryTests: XCTestCase {
 
     private static func makeMichellThreshold() -> (GalleryCard, SceneDescription) {
         var desc = baseScene(
-            name: "cable_michell_threshold", substeps: 3, iterations: 12, propagation: false,
+            name: "cable_michell_threshold", substeps: 2, iterations: 8, propagation: false,
             eye: SIMD3(0.0, -2.0, 1.3), target: SIMD3(0.0, 0.0, 0.35)
         )
         desc.gravity = SIMD3(0, 0, -0.5) // light gravity so rings float & writhe visibly
-        let nSeg = 28
-        let radius = 0.012
+        let nSeg = 16
+        let radius = 0.014
         let ringR = 0.30
         // Left ring: subcritical twist (stays planar). Right ring: supercritical twist (buckles out of plane into figure-8!).
         let configs: [(Double, Double, Double, SIMD3<Double>)] = [
-            (-0.55, 0.5, 2.0 * .pi, SIMD3(0.20, 0.65, 0.95)),  // subcritical GJ/EI
-            (0.55, 2.2, 4.0 * .pi, SIMD3(0.95, 0.35, 0.18)),   // supercritical GJ/EI -> Michell writhe!
+            (-0.55, 0.5, 1.5 * .pi, SIMD3(0.20, 0.65, 0.95)),  // subcritical GJ/EI
+            (0.55, 2.2, 3.0 * .pi, SIMD3(0.95, 0.35, 0.18)),   // supercritical GJ/EI -> Michell writhe!
         ]
         for (idx, cfg) in configs.enumerated() {
             let pts = (0..<nSeg).map { i -> SIMD3<Double> in
@@ -611,13 +611,13 @@ final class CableSceneGalleryTests: XCTestCase {
         let nSeg = 28
         let radius = 0.014
         let mat = SceneDescription.CableMaterial.elastic(
-            radius: radius, youngsModulus: 6e6, poissonsRatio: 0.3,
-            stretchDamping: 1.0, bendDamping: 0.005, twistDamping: 0.005
+            radius: radius, youngsModulus: 3e6, poissonsRatio: 0.3,
+            stretchDamping: 1.0, bendDamping: 0.02, twistDamping: 0.05
         )
         // 1. Straight cable
         let straightPts = (0...nSeg).map { i in SIMD3<Double>(Double(i) * 0.045, -0.45, 0.70) }
         let c0 = desc.addCable(name: "straight", points: straightPts, inextensible: false, pinStart: true, radius: radius, density: 1000, material: mat)
-        applyTwistRest(to: &desc, cable: c0, totalTwistRad: 4.0 * .pi)
+        applyTwistRest(to: &desc, cable: c0, totalTwistRad: 2.0 * .pi)
         addVisuals(to: &desc, cable: c0, radius: radius, points: straightPts, color: SIMD3(0.20, 0.65, 0.95))
 
         // 2. V-kink cable
@@ -628,7 +628,7 @@ final class CableSceneGalleryTests: XCTestCase {
             return SIMD3(x, 0.0, z)
         }
         let c1 = desc.addCable(name: "v_kink", points: vPts, inextensible: false, pinStart: true, radius: radius, density: 1000, material: mat)
-        applyTwistRest(to: &desc, cable: c1, totalTwistRad: 4.0 * .pi)
+        applyTwistRest(to: &desc, cable: c1, totalTwistRad: 2.0 * .pi)
         addVisuals(to: &desc, cable: c1, radius: radius, points: vPts, color: SIMD3(0.95, 0.55, 0.15))
 
         // 3. Semicircular arc cable
@@ -637,7 +637,7 @@ final class CableSceneGalleryTests: XCTestCase {
             return SIMD3(0.6 - 0.55 * cos(a), 0.45, 0.55 + 0.40 * sin(a))
         }
         let c2 = desc.addCable(name: "semicircle", points: arcPts, inextensible: false, pinStart: true, radius: radius, density: 1000, material: mat)
-        applyTwistRest(to: &desc, cable: c2, totalTwistRad: 4.0 * .pi)
+        applyTwistRest(to: &desc, cable: c2, totalTwistRad: 2.0 * .pi)
         addVisuals(to: &desc, cable: c2, radius: radius, points: arcPts, color: SIMD3(0.22, 0.78, 0.48))
 
         return (

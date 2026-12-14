@@ -367,11 +367,13 @@ kernel void steel_rod_aba_dynamics(constant Params& P [[buffer(0)]],
             float3 principal = bodyInertia[child].xyz;
             float m = bodyMass[child];
             float3 momentum = qrot(rotation, principal * qrot(qconj(rotation), va));
-            float3 torque = qrot(rotation, principal * qrot(qconj(rotation), aAng)) + cross(va, momentum);
+            float angularRate = max(P.jointAngularDamping, 0.0f);
+            float3 torque = qrot(rotation, principal * qrot(qconj(rotation), aAng)) + cross(va, momentum) + angularRate * momentum;
+            float drag = m * max(P.linearDamping, 0.0f);
 #if STEEL_HAS_SCALED_GRAVITY
-            float3 force = m * (aCom - gravity * bodyInertia[child].w);
+            float3 force = m * (aCom - gravity * bodyInertia[child].w) + drag * vCom;
 #else
-            float3 force = m * (aCom - gravity);
+            float3 force = m * (aCom - gravity) + drag * vCom;
 #endif
             if (carriedOk) {
                 float3 cLin = cableState[carriedBase + 2u * uint(child)].xyz;
@@ -508,9 +510,12 @@ kernel void steel_rod_aba_dynamics(constant Params& P [[buffer(0)]],
         float3 eOff = (parent >= 0) ? (bodyComWorld[child].xyz - bodyComWorld[parent].xyz) : float3(0.0f);
 
         // Load child body world inertia at child COM + accumulated child I_red.
+        float dampingTime = steel_drag_time(max(P.linearDamping, P.jointAngularDamping), dt);
+        float linearScale = 1.0f + dampingTime * max(P.linearDamping, 0.0f);
+        float angularScale = 1.0f + dampingTime * max(P.jointAngularDamping, 0.0f);
         float4 rotB = bodyQ[child].q;
-        float3 principal = bodyInertia[child].xyz;
-        float m = bodyMass[child];
+        float3 principal = bodyInertia[child].xyz * angularScale;
+        float m = bodyMass[child] * linearScale;
         float3x3 R = float3x3(qrot(rotB, float3(1, 0, 0)),
                               qrot(rotB, float3(0, 1, 0)),
                               qrot(rotB, float3(0, 0, 1)));
