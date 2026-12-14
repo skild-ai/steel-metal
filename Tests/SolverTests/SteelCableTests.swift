@@ -327,6 +327,69 @@ final class SteelCableTests: XCTestCase {
             XCTAssertEqual(sCPU.q[i], sGPU.q[i], accuracy: 2e-3, "ground cable q[\(i)] mismatch")
         }
     }
+
+    // MARK: - 8. RodTree closed ring & contact warmstart on Metal propagation
+
+    func testRodTreeClosedRingAndWarmstart() throws {
+        // Closed cable ring under gravity on Metal propagation (RodTree.metal loop closures).
+        let nSeg = 12
+        let radius = 0.25
+        let pts = (0..<nSeg).map { i -> SIMD3<Double> in
+            let theta = 2.0 * .pi * Double(i) / Double(nSeg)
+            return SIMD3(radius * cos(theta), radius * sin(theta), 0.5)
+        }
+        var desc = SceneDescription(name: "rod_tree_ring")
+        desc.gravity = SIMD3(0, 0, -9.81)
+        desc.solver.articulatedContactResponse = .propagation
+        desc.solver.options.iterations = 12
+        desc.solver.options.contactRegularization = 0
+        _ = desc.addCable(
+            name: "ring", points: pts, closed: true, radius: 0.01, density: 1000,
+            material: .init(stretchRigidity: 1e4, bendRigidity: 10.0, twistRigidity: 10.0,
+                            stretchDamping: 0.2, bendDamping: 0.05, twistDamping: 0.05)
+        )
+        let compiled = try SceneCompiler.compile(desc)
+        let gpu = try SteelMetalSolver(
+            model: compiled.model, options: compiled.options,
+            articulatedContactResponse: .propagation)
+        XCTAssertNotNil(gpu.rodTree, "Closed cable ring should use the O(N) RodTree fast path")
+        var s = compiled.initialState
+        gpu.upload(s)
+        try gpu.run(steps: 30, dt: 1.0 / 120.0)
+        gpu.download(into: &s)
+        XCTAssertTrue(s.q.allSatisfy(\.isFinite), "Closed ring state must stay finite")
+        // Verify rigid-body free-fall Z displacement (~ 0.5 * g * t^2 = 0.306m from z=0.5 -> z~0.194)
+        let t = 30.0 / 120.0
+        let expectedZ = Float(0.5 - 0.5 * 9.81 * t * t)
+        XCTAssertEqual(s.q[2], expectedZ, accuracy: 0.03, "Closed ring should free-fall cleanly under gravity")
+
+        // Ground-resting cable with contactWarmStart = true on Metal propagation (RodTree.metal).
+        var gDesc = SceneDescription(name: "rod_tree_warm")
+        gDesc.gravity = SIMD3(0, 0, -9.81)
+        gDesc.solver.articulatedContactResponse = .propagation
+        gDesc.solver.options.iterations = 12
+        gDesc.solver.options.contactWarmStart = true
+        gDesc.solver.options.contactWarmStartDecay = 0.85
+        gDesc.solver.options.contactRegularization = 0
+        gDesc.shapes.append(.ground(friction: 0.6))
+        let gPts = (0...10).map { i in SIMD3<Double>(Double(i) * 0.05, 0, 0.05) }
+        _ = gDesc.addCable(
+            name: "warm_cable", points: gPts, radius: 0.015, density: 1000,
+            material: .init(stretchRigidity: 1e5, bendRigidity: 20.0, twistRigidity: 20.0,
+                            stretchDamping: 1.0, bendDamping: 0.1, twistDamping: 0.1)
+        )
+        let gCompiled = try SceneCompiler.compile(gDesc)
+        let gGpu = try SteelMetalSolver(
+            model: gCompiled.model, options: gCompiled.options,
+            articulatedContactResponse: .propagation)
+        XCTAssertNotNil(gGpu.rodTree)
+        var gs = gCompiled.initialState
+        gGpu.upload(gs)
+        try gGpu.run(steps: 60, dt: 1.0 / 120.0)
+        gGpu.download(into: &gs)
+        XCTAssertTrue(gs.q.allSatisfy(\.isFinite))
+        XCTAssertGreaterThan(gs.q[2], 0.012, "Warm-started cable should rest cleanly above floor")
+    }
 }
 
 private extension SteelState {

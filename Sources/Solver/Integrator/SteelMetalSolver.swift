@@ -817,6 +817,8 @@ public final class SteelMetalSolver {
         compiledCoupledFrictionMode = options.frictionModel.coupledMode
         observables = options.observables
         if articulatedContactResponse == .propagation,
+            !SteelMetalRodTree.isEligible(
+                model: model, response: articulatedContactResponse, observables: observables),
             let reason = model.propagationUnsupportedReason()
         {
             throw SteelConfigurationError.unsupported(reason)

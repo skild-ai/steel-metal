@@ -50,13 +50,21 @@ constant constexpr uint ROD_CHAIN_REC_FLOATS = 148u; // B(36), W(36), S(36), Q(3
 constant constexpr uint ROD_ABA_ACCUM_FLOATS = 48u;  // I(36), p(6), a(6)
 
 struct RodContactUnit {
-    int4 bodies;      // x = bodyA, y = bodyB, z = artA, w = artB
+    int4 bodies;      // x = bodyA, y = bodyB, z = pairSlot (for warmstart), w = reserved
     float4 rA;        // xyz = pA - comA, w = phi
     float4 rB;        // xyz = pB - comB, w = mu
     float4 normal;    // xyz = unit normal A->B, w = rhsN
     float4 tangent1;  // xyz = unit tangent 1, w = diagN
     float4 tangent2;  // xyz = unit tangent 2, w = diagT1
     float4 solve;     // x = diagT2, y = lambdaN, z = lambdaT1, w = lambdaT2
+};
+
+struct RodClosureRow {
+    int4 bodies;      // x = bodyA (-1 if world), y = bodyB, z = isAngular (0=lin, 1=ang), w = closureIdx
+    float4 dir;       // xyz = Jacobian direction, w = rhs (target relative velocity)
+    float4 armA;      // xyz = pA - comA (0 if angular), w = compliance alpha
+    float4 armB;      // xyz = pB - comB (0 if angular), w = diag (J R J^T)
+    float4 solve;     // x = lambda, yzw = 0
 };
 
 // ── 6-lane SIMD subgroup primitives (lane r in 0..5, baseLane = (tid/6)*6) ──
@@ -798,7 +806,7 @@ kernel void steel_rod_aba_dynamics(constant Params& P [[buffer(0)]],
 }
 
 // ════════════════════════════════════════════════════════════════════════
-// Kernel 2: Build compact RodContactUnits & count jointShare (1 TG / world)
+// Kernel 2: Build compact RodContactUnits, RodClosureRows & count jointShare
 // ════════════════════════════════════════════════════════════════════════
 kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                                            const device StagedPair* staged [[buffer(1)]],
@@ -818,19 +826,33 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                                            const device int* artWorldStart [[buffer(15)]],
                                            const device int* artJointStart [[buffer(16)]],
                                            const device int* jointChild [[buffer(17)]],
-                                           constant uint& maxUnitsPerWorld [[buffer(18)]],
+                                           constant uint4& collectConfig [[buffer(18)]], // x=maxUnits, y=maxClosRows, z=warmStep, w=hasClosures
                                            device int* bodyUnitHead [[buffer(19)]],
                                            device int* unitNext [[buffer(20)]],
                                            device int* twoBodyUnits [[buffer(21)]],
                                            device int* worldTwoBodyCount [[buffer(22)]],
+                                           device ClosureGPU* closures [[buffer(23)]],
+                                           const device int* closureWorldStart [[buffer(24)]],
+                                           const device XForm* bodyQ [[buffer(25)]],
+                                           device RodClosureRow* closureRows [[buffer(26)]],
+                                           device int* worldClosureRowCount [[buffer(27)]],
+                                           const device float4* warmImpulses [[buffer(28)]],
+                                           device int* artMaxActiveJ [[buffer(29)]],
                                            uint w [[thread_position_in_grid]]) {
     if (w >= P.worldCount)
         return;
+
+    const uint maxUnitsPerWorld = collectConfig.x;
+    const uint maxClosRowsPerWorld = collectConfig.y;
+    const uint curWarmStep = collectConfig.z;
+    const bool hasClosures = (collectConfig.w != 0u);
+    const bool useWarm = (curWarmStep > 1u && P.warmDecay > 0.0f);
 
     // Clear per-world marks for this world's articulations/joints/bodies.
     int a0 = artWorldStart[w], a1 = artWorldStart[w + 1];
     for (int a = a0; a < a1; ++a) {
         artTouched[a] = 0;
+        artMaxActiveJ[a] = artJointStart[a] - 1;
         for (int j = artJointStart[a]; j < artJointStart[a + 1]; ++j) {
             jointShare[j] = 0;
             int child = jointChild[j];
@@ -877,14 +899,25 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                 rhsN = -scale * phi / P.dt;
             }
 
+            int pairSlot = pair * SLOTS_PER_PAIR + s;
+            float4 seed = float4(0.0f);
+            if (useWarm) {
+                float4 prev = warmImpulses[pairSlot];
+                if (as_type<uint>(prev.w) == curWarmStep - 1u) {
+                    seed.y = max(prev.x * P.warmDecay, 0.0f);
+                    seed.z = prev.y * P.warmDecay;
+                    seed.w = prev.z * P.warmDecay;
+                }
+            }
+
             RodContactUnit u;
-            u.bodies = int4(bA, bB, artA, artB);
+            u.bodies = int4(bA, bB, pairSlot, 0);
             u.rA = float4(rA, phi);
             u.rB = float4(rB, c.material.x); // mu
             u.normal = float4(n, rhsN);
             u.tangent1 = float4(t1, 0.0f);
             u.tangent2 = float4(t2, 0.0f);
-            u.solve = float4(0.0f);
+            u.solve = seed;
             int idx = count++;
             out[idx] = u;
             if (bA >= 0 && bB < 0) {
@@ -897,22 +930,178 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                 wTwo[twoCount++] = idx;
             }
 
-            if (bA >= 0 && bodyContactMark[bA] == 0) {
-                bodyContactMark[bA] = 1;
-                artTouched[artA] = 1;
-                for (int jj = bodyJoint[bA]; jj >= 0; jj = jointAncestor[jj])
-                    jointShare[jj] += 1;
+            if (bA >= 0) {
+                int jA = bodyJoint[bA];
+                artMaxActiveJ[artA] = max(artMaxActiveJ[artA], jA);
+                if (bodyContactMark[bA] == 0) {
+                    bodyContactMark[bA] = 1;
+                    artTouched[artA] = 1;
+                    for (int jj = jA; jj >= 0; jj = jointAncestor[jj])
+                        jointShare[jj] += 1;
+                }
             }
-            if (bB >= 0 && bodyContactMark[bB] == 0) {
-                bodyContactMark[bB] = 1;
-                artTouched[artB] = 1;
-                for (int jj = bodyJoint[bB]; jj >= 0; jj = jointAncestor[jj])
-                    jointShare[jj] += 1;
+            if (bB >= 0) {
+                int jB = bodyJoint[bB];
+                artMaxActiveJ[artB] = max(artMaxActiveJ[artB], jB);
+                if (bodyContactMark[bB] == 0) {
+                    bodyContactMark[bB] = 1;
+                    artTouched[artB] = 1;
+                    for (int jj = jB; jj >= 0; jj = jointAncestor[jj])
+                        jointShare[jj] += 1;
+                }
             }
         }
     }
     worldUnitCount[w] = count;
     worldTwoBodyCount[w] = twoCount;
+
+    // Collect loop closure rows (cable rings + rigid pin/weld closures).
+    int closCount = 0;
+    if (hasClosures && maxClosRowsPerWorld > 0u) {
+        int c0 = closureWorldStart[w], c1 = closureWorldStart[w + 1];
+        device RodClosureRow* cOut = closureRows + w * maxClosRowsPerWorld;
+        for (int c = c0; c < c1; ++c) {
+            if (closures[c].fracture.z != 0.0f || closures[c].hingeAxisA.w != 0.0f)
+                continue;
+            int bA = closures[c].meta.x;
+            int bB = closures[c].meta.y;
+            int rotKind = closures[c].meta.z;
+            if (bA >= 0) {
+                int jA = bodyJoint[bA];
+                int artA = jointArticulation[jA];
+                artMaxActiveJ[artA] = max(artMaxActiveJ[artA], jA);
+                if (bodyContactMark[bA] == 0) {
+                    bodyContactMark[bA] = 1;
+                    artTouched[artA] = 1;
+                    for (int jj = jA; jj >= 0; jj = jointAncestor[jj])
+                        jointShare[jj] += 1;
+                }
+            }
+            if (bB >= 0) {
+                int jB = bodyJoint[bB];
+                int artB = jointArticulation[jB];
+                artMaxActiveJ[artB] = max(artMaxActiveJ[artB], jB);
+                if (bodyContactMark[bB] == 0) {
+                    bodyContactMark[bB] = 1;
+                    artTouched[artB] = 1;
+                    for (int jj = jB; jj >= 0; jj = jointAncestor[jj])
+                        jointShare[jj] += 1;
+                }
+            }
+            float3 pA = (bA >= 0) ? xpoint(bodyQ[bA], closures[c].rA.xyz) : closures[c].rA.xyz;
+            float3 pB = xpoint(bodyQ[bB], closures[c].rB.xyz);
+            float3 comA = (bA >= 0) ? bodyComWorld[bA].xyz : float3(0.0f);
+            float3 comB = bodyComWorld[bB].xyz;
+#if STEEL_HAS_CABLE_CLOSURES
+            if (rotKind == 3) {
+                float4 qA = (bA >= 0) ? bodyQ[bA].q : float4(0, 0, 0, 1);
+                float4 Rp = normalize(qmul(qA, closures[c].cableParentRot));
+                float4 Rc = normalize(qmul(bodyQ[bB].q, closures[c].cableChildRot));
+                float4 qRel = normalize(qmul(qconj(Rp), Rc));
+                float3 eLin = qrot(qconj(Rp), pB - pA);
+                RodAngularMeasure ang = rod_angular_measure(qRel);
+                RodAngularMeasure ref = rod_angular_measure(closures[c].restRotation);
+                float3 eAng = rod_angle_delta(ang.alpha, ref.alpha);
+                float dahlLimit = closures[c].cableKeLin.w;
+                float dahlDecay = closures[c].cableKdLin.w;
+                bool hasDahl = (dahlLimit > 0.0f && dahlDecay > 0.0f);
+                if (hasDahl) {
+                    if (closures[c].cableKeAng.w == 0.0f) {
+                        closures[c].cableDahlStrain = float4(eAng, 0.0f);
+                        closures[c].cableDahlStress = float4(0.0f);
+                        closures[c].cableKeAng.w = 1.0f;
+                    } else {
+                        float3 prevStrain = closures[c].cableDahlStrain.xyz;
+                        float3 prevStress = closures[c].cableDahlStress.xyz;
+                        float3 dCommit = rod_angle_delta(eAng, prevStrain);
+                        float3 newStress = float3(0.0f);
+                        for (int i = 0; i < 3; ++i) {
+                            float bound = dahlLimit * closures[c].cableKeAng[i];
+                            if (bound > 0.0f) {
+                                float sVal = rod_advance_dahl_stress(prevStress[i], dCommit[i], bound, dahlDecay);
+                                newStress[i] = clamp(sVal, -bound, bound);
+                            }
+                        }
+                        closures[c].cableDahlStrain = float4(eAng, 0.0f);
+                        closures[c].cableDahlStress = float4(newStress, 0.0f);
+                    }
+                }
+                float3 omegaA = (bA >= 0) ? float3(bodyTwists[bA * 6 + 3], bodyTwists[bA * 6 + 4], bodyTwists[bA * 6 + 5]) : float3(0.0f);
+                float3 omegaB = float3(bodyTwists[bB * 6 + 3], bodyTwists[bB * 6 + 4], bodyTwists[bB * 6 + 5]);
+                float3 relOmega = omegaB - omegaA;
+                for (int axis = 0; axis < 3; ++axis) {
+                    float ke = closures[c].cableKeLin[axis];
+                    float kd = closures[c].cableKdLin[axis];
+                    float dEff = kd + P.dt * ke;
+                    if (dEff > 0.0f && uint(closCount) < maxClosRowsPerWorld) {
+                        float3 dir = qrot(Rp, float3(axis == 0, axis == 1, axis == 2));
+                        RodClosureRow cr;
+                        cr.bodies = int4(bA, bB, 0, c);
+                        cr.dir = float4(dir, -(ke * eLin[axis]) / dEff);
+                        cr.armA = float4((bA >= 0) ? (pB - comA) : float3(0.0f), 1.0f / (P.dt * dEff));
+                        cr.armB = float4(pB - comB, 0.0f);
+                        cr.solve = float4(0.0f);
+                        cOut[closCount++] = cr;
+                    }
+                }
+                float3 jwRows[3] = {ang.JwRow0, ang.JwRow1, ang.JwRow2};
+                for (int axis = 0; axis < 3; ++axis) {
+                    float ke = closures[c].cableKeAng[axis];
+                    float kd = closures[c].cableKdAng[axis];
+                    float3 dir = qrot(Rp, jwRows[axis]);
+                    float rate = dot(dir, relOmega);
+                    float2 dahl = hasDahl ? rod_dahl_terms(closures[c].cableDahlStress[axis], 0.0f, dahlLimit, dahlDecay, ke, rate) : float2(0.0f);
+                    float dEff = kd + P.dt * (ke + dahl.y);
+                    if (dEff > 0.0f && uint(closCount) < maxClosRowsPerWorld) {
+                        RodClosureRow cr;
+                        cr.bodies = int4(bA, bB, 1, c);
+                        cr.dir = float4(dir, -(ke * eAng[axis] + dahl.x) / dEff);
+                        cr.armA = float4(0.0f, 0.0f, 0.0f, 1.0f / (P.dt * dEff));
+                        cr.armB = float4(0.0f);
+                        cr.solve = float4(0.0f);
+                        cOut[closCount++] = cr;
+                    }
+                }
+                continue;
+            }
+#endif
+            // Rigid pin (rotKind == 0) or weld (rotKind == 1) closure.
+            float3 gapv = pA - pB; // want vB - vA = beta * (pA - pB) / dt + targetLinear
+            float maxRec = P.closureMaxRecovery;
+            for (int axis = 0; axis < 3; ++axis) {
+                if (uint(closCount) >= maxClosRowsPerWorld) break;
+                float3 dir = float3(axis == 0, axis == 1, axis == 2);
+                float rhs = clamp((P.beta * gapv[axis]) / P.dt, -maxRec, maxRec) + closures[c].targetLinear[axis];
+                RodClosureRow cr;
+                cr.bodies = int4(bA, bB, 0, c);
+                cr.dir = float4(dir, rhs);
+                cr.armA = float4((bA >= 0) ? (pA - comA) : float3(0.0f), P.closureCompliance);
+                cr.armB = float4(pB - comB, 0.0f);
+                cr.solve = float4(0.0f);
+                cOut[closCount++] = cr;
+            }
+            if (rotKind == 1) {
+                float4 qA = (bA >= 0) ? bodyQ[bA].q : float4(0, 0, 0, 1);
+                float4 qTarget = normalize(qmul(qA, closures[c].restRotation));
+                float4 qErr = qmul(qTarget, qconj(bodyQ[bB].q));
+                if (qErr.w < 0.0f) qErr = -qErr;
+                float3 rotErr = 2.0f * qErr.xyz; // small-angle world rotation bringing B to qTarget
+                for (int axis = 0; axis < 3; ++axis) {
+                    if (uint(closCount) >= maxClosRowsPerWorld) break;
+                    float3 dir = float3(axis == 0, axis == 1, axis == 2);
+                    float rhs = clamp((P.beta * rotErr[axis]) / P.dt, -maxRec, maxRec) + closures[c].targetAngular[axis];
+                    RodClosureRow cr;
+                    cr.bodies = int4(bA, bB, 1, c);
+                    cr.dir = float4(dir, rhs);
+                    cr.armA = float4(0.0f, 0.0f, 0.0f, P.closureCompliance);
+                    cr.armB = float4(0.0f);
+                    cr.solve = float4(0.0f);
+                    cOut[closCount++] = cr;
+                }
+            }
+        }
+    }
+    worldClosureRowCount[w] = closCount;
 }
 
 // ════════════════════════════════════════════════════════════════════════
@@ -1001,6 +1190,36 @@ inline void rod_apply_local_twist(device float* bodyTwists, const device float* 
     }
 }
 
+// Helper: evaluate J^T * R * J for a pure angular torque wrench (0, dir)
+inline float rod_angular_diag(const device float* R, float3 dir) {
+    float f[3] = {dir.x, dir.y, dir.z};
+    float s = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        float ri = 0.0f;
+        for (int j = 0; j < 3; ++j) ri = fma(R[(i + 3) * 6 + (j + 3)], f[j], ri);
+        s = fma(f[i], ri, s);
+    }
+    return s;
+}
+
+// Helper: apply deltaTwist = R * (sign * dl * [0, dir]) to bodyTwist
+inline void rod_apply_local_angular(device float* bodyTwists, const device float* R,
+                                    int body, float sdl, float3 dir,
+                                    device float* bodyImpulses) {
+    float3 t = sdl * dir;
+    float w[3] = {t.x, t.y, t.z};
+    device float* bt = bodyTwists + uint(body) * 6u;
+    device float* bi = bodyImpulses + uint(body) * 6u;
+    for (int i = 0; i < 6; ++i) {
+        float acc = 0.0f;
+        for (int j = 0; j < 3; ++j) acc = fma(R[i * 6 + (j + 3)], w[j], acc);
+        bt[i] += acc;
+    }
+    bi[3] += t.x;
+    bi[4] += t.y;
+    bi[5] += t.z;
+}
+
 // ════════════════════════════════════════════════════════════════════════
 // Kernel 4: Fused Body-Twist PGS + O(N) ABA Tree Propagation
 // ════════════════════════════════════════════════════════════════════════
@@ -1014,14 +1233,18 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
                                 const device int* worldUnitCount [[buffer(7)]],
                                 device float* bodyTwists [[buffer(8)]],   // bodyCount * 6
                                 device float* bodyImpulses [[buffer(9)]], // bodyCount * 6
-                                device float* bodyExtra [[buffer(10)]],    // bodyCount * 12 (p_extra[6], d_twist[6])
+                                device float* bodyExtra [[buffer(10)]],    // bodyCount * 18 (p_extra[6], w[6], d_total[6])
                                 device float* vOut [[buffer(11)]],
-                                constant uint2& solveConfig [[buffer(12)]], // x = maxUnitsPerWorld, y = simdsPerWorld
+                                constant uint4& solveConfig [[buffer(12)]], // x=maxUnits, y=simdsPerWorld, z=maxClosRows, w=warmStep
                                 const device int* bodyUnitHead [[buffer(13)]],
                                 const device int* unitNext [[buffer(14)]],
                                 const device int* twoBodyUnits [[buffer(15)]],
                                 const device int* worldTwoBodyCount [[buffer(16)]],
                                 const device int* worldBodyStart [[buffer(17)]],
+                                device RodClosureRow* closureRows [[buffer(18)]],
+                                const device int* worldClosureRowCount [[buffer(19)]],
+                                device float4* warmImpulses [[buffer(20)]],
+                                const device int* artMaxActiveJ [[buffer(21)]],
                                 uint tidInTG [[thread_index_in_threadgroup]],
                                 uint simdLane [[thread_index_in_simdgroup]],
                                 uint simdGroup [[simdgroup_index_in_threadgroup]],
@@ -1029,12 +1252,15 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
                                 uint simdsPerTG [[simdgroups_per_threadgroup]]) {
     const uint maxUnitsPerWorld = solveConfig.x;
     const uint simdsPerWorld = solveConfig.y;
+    const uint maxClosRowsPerWorld = solveConfig.z;
+    const uint curWarmStep = solveConfig.w;
     const bool multiSimd = (simdsPerWorld > 1u);
     const uint w = multiSimd ? tgPos : (tgPos * simdsPerTG + simdGroup);
     if (w >= P.worldCount)
         return;
     const int unitCount = worldUnitCount[w];
-    if (unitCount <= 0)
+    const int closCount = (maxClosRowsPerWorld > 0u) ? worldClosureRowCount[w] : 0;
+    if (unitCount <= 0 && closCount <= 0)
         return;
 
     const uint tidInWorld = multiSimd ? tidInTG : simdLane;
@@ -1044,6 +1270,7 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
     device RodContactUnit* wUnits = units + w * maxUnitsPerWorld;
     const device int* wNext = unitNext + w * maxUnitsPerWorld;
     const device int* wTwo = twoBodyUnits + w * maxUnitsPerWorld;
+    device RodClosureRow* wClos = closureRows + w * maxClosRowsPerWorld;
     const int twoCount = worldTwoBodyCount[w];
     const int a0 = artWorldStart[w], a1 = artWorldStart[w + 1];
     const int b0 = worldBodyStart[w], b1 = worldBodyStart[w + 1];
@@ -1070,9 +1297,29 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
         wUnits[i].solve.x = dT2;
     }
 
-    // Zero bodyImpulses for all bodies in this world in parallel.
+    // Precompute closure row diagonals in parallel.
+    for (int i = int(tidInWorld); i < closCount; i += int(nThreadsInWorld)) {
+        RodClosureRow cr = wClos[i];
+        int bA = cr.bodies.x, bB = cr.bodies.y;
+        bool isAng = (cr.bodies.z != 0);
+        float dC = P.cfm;
+        if (bA >= 0) {
+            const device float* RA = bodyRespSplit + uint(bA) * 36u;
+            dC += isAng ? rod_angular_diag(RA, cr.dir.xyz) : rod_contact_diag(RA, cr.dir.xyz, cr.armA.xyz);
+        }
+        if (bB >= 0) {
+            const device float* RB = bodyRespSplit + uint(bB) * 36u;
+            dC += isAng ? rod_angular_diag(RB, cr.dir.xyz) : rod_contact_diag(RB, cr.dir.xyz, cr.armB.xyz);
+        }
+        wClos[i].armB.w = dC;
+    }
+
+    // Zero bodyImpulses and accumulated d_total for all bodies in this world in parallel.
     for (int b = b0 + int(tidInWorld); b < b1; b += int(nThreadsInWorld)) {
-        for (uint k = 0; k < 6u; ++k) bodyImpulses[uint(b) * 6u + k] = 0.0f;
+        for (uint k = 0; k < 6u; ++k) {
+            bodyImpulses[uint(b) * 6u + k] = 0.0f;
+            bodyExtra[uint(b) * 18u + 12u + k] = 0.0f;
+        }
     }
     if (multiSimd) threadgroup_barrier(mem_flags::mem_device);
     else simdgroup_barrier(mem_flags::mem_device);
@@ -1082,6 +1329,92 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
     const uint baseLane = slot * 6u;
     const uint iters = max(P.iterations, 1u);
     const int artStride = int(simdsPerWorld) * 5;
+
+    // Realize warm-started contact impulses (if enabled) with one exact ABA propagation pass.
+    if (curWarmStep > 1u && P.warmDecay > 0.0f && unitCount > 0) {
+        if (tidInWorld == 0) {
+            for (int i = 0; i < unitCount; ++i) {
+                RodContactUnit u = wUnits[i];
+                float lamN = u.solve.y, lamT1 = u.solve.z, lamT2 = u.solve.w;
+                if (lamN == 0.0f && lamT1 == 0.0f && lamT2 == 0.0f) continue;
+                float3 f = lamN * u.normal.xyz + lamT1 * u.tangent1.xyz + lamT2 * u.tangent2.xyz;
+                int bA = u.bodies.x, bB = u.bodies.y;
+                if (bA >= 0) {
+                    float3 fA = -f;
+                    float3 tA = cross(u.rA.xyz, fA);
+                    device float* bi = bodyImpulses + uint(bA) * 6u;
+                    bi[0] += fA.x; bi[1] += fA.y; bi[2] += fA.z;
+                    bi[3] += tA.x; bi[4] += tA.y; bi[5] += tA.z;
+                }
+                if (bB >= 0) {
+                    float3 tB = cross(u.rB.xyz, f);
+                    device float* bi = bodyImpulses + uint(bB) * 6u;
+                    bi[0] += f.x; bi[1] += f.y; bi[2] += f.z;
+                    bi[3] += tB.x; bi[4] += tB.y; bi[5] += tB.z;
+                }
+            }
+        }
+        if (multiSimd) threadgroup_barrier(mem_flags::mem_device);
+        else simdgroup_barrier(mem_flags::mem_device);
+        for (int aBase = a0; aBase < a1; aBase += artStride) {
+            int a = aBase + int(simdInWorld) * 5 + int(slot);
+            bool activeArt = (slot < 5u) && (a < a1) && (artTouched[a] != 0);
+            if (activeArt) {
+                int jStart = T_AJS(a), maxJ = artMaxActiveJ[a];
+                for (int j = jStart; j <= maxJ; ++j) {
+                    int child = T_JC(j);
+                    bodyExtra[uint(child) * 18u + r] = 0.0f;
+                    bodyExtra[uint(child) * 18u + 6u + r] = 0.0f;
+                }
+                for (int j = maxJ; j >= jStart; --j) {
+                    int parent = T_JP(j), child = T_JC(j);
+                    const device float* rec = rodRecords + uint(j) * ROD_CHAIN_REC_FLOATS;
+                    float imp_r = bodyImpulses[uint(child) * 6u + r];
+                    bodyImpulses[uint(child) * 6u + r] = 0.0f;
+                    float p_r = -imp_r + bodyExtra[uint(child) * 18u + r];
+                    float rowW[6];
+                    for (uint c = 0; c < 6; ++c) rowW[c] = rec[36 + r * 6 + c];
+                    bodyExtra[uint(child) * 18u + 6u + r] = rod_matvec6(rowW, p_r, baseLane);
+                    if (parent >= 0) {
+                        float rowB[6];
+                        for (uint c = 0; c < 6; ++c) rowB[c] = rec[0 + r * 6 + c];
+                        bodyExtra[uint(parent) * 18u + r] += rod_matvec6(rowB, p_r, baseLane);
+                    }
+                }
+                for (int j = jStart; j <= maxJ; ++j) {
+                    int parent = T_JP(j), child = T_JC(j);
+                    int ds = T_JQD(j), dc = T_JQD(j + 1) - ds;
+                    const device float* rec = rodRecords + uint(j) * ROD_CHAIN_REC_FLOATS;
+                    float3 eOff = float3(rec[144], rec[145], rec[146]);
+                    float dPar = (parent >= 0) ? bodyExtra[uint(parent) * 18u + r] : 0.0f;
+                    float w_r = bodyExtra[uint(child) * 18u + 6u + r];
+                    float rowS[6], rowQ[6];
+                    for (uint c = 0; c < 6; ++c) {
+                        rowS[c] = rec[72 + r * 6 + c];
+                        rowQ[c] = rec[108 + r * 6 + c];
+                    }
+                    float btD = 0.0f;
+                    if (parent >= 0) {
+                        for (uint k = 0; k < 6; ++k)
+                            btD = fma(rec[0 + k * 6 + r], rod_shfl(dPar, k, baseLane), btD);
+                    }
+                    float dChild = btD + rod_matvec6(rowS, w_r, baseLane);
+                    bodyExtra[uint(child) * 18u + r] = dChild;
+                    bodyExtra[uint(child) * 18u + 12u + r] += dChild;
+                    float dq = rod_matvec6(rowQ, dPar, baseLane) + w_r;
+                    float vNew = 0.0f;
+                    if (int(r) < dc) {
+                        vNew = vOut[ds + int(r)] + dq;
+                        vOut[ds + int(r)] = vNew;
+                    }
+                    float vPar = (parent >= 0) ? bodyTwists[uint(parent) * 6u + r] : 0.0f;
+                    bodyTwists[uint(child) * 6u + r] = rod_shift_twist_vec(vPar, eOff, r, baseLane) + rod_matvec6(rowS, vNew, baseLane);
+                }
+            }
+            if (multiSimd) threadgroup_barrier(mem_flags::mem_device);
+            else simdgroup_barrier(mem_flags::mem_device);
+        }
+    }
 
     for (uint iter = 0; iter < iters; ++iter) {
         // 1a. Parallel single-body (ground/static) contact sweep across all threads in world!
@@ -1224,70 +1557,110 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
                 }
             }
         }
+        if (closCount > 0) {
+            if (multiSimd) threadgroup_barrier(mem_flags::mem_device);
+            else simdgroup_barrier(mem_flags::mem_device);
+            // 1c. Bilateral loop closure rows (cable rings + rigid pin/weld closures).
+            if (tidInWorld == 0) {
+                float omegaClos = min(P.omega, 1.0f);
+                int subC = (closCount <= 36) ? 4 : 1;
+                for (int sub = 0; sub < subC; ++sub) {
+                    for (int ci = 0; ci < closCount; ++ci) {
+                        RodClosureRow cr = wClos[ci];
+                        int bA = cr.bodies.x, bB = cr.bodies.y;
+                        bool isAng = (cr.bodies.z != 0);
+                        float vn = 0.0f;
+                        if (isAng) {
+                            float3 wA = (bA >= 0) ? float3(bodyTwists[bA * 6 + 3], bodyTwists[bA * 6 + 4], bodyTwists[bA * 6 + 5]) : float3(0.0f);
+                            float3 wB = float3(bodyTwists[bB * 6 + 3], bodyTwists[bB * 6 + 4], bodyTwists[bB * 6 + 5]);
+                            vn = dot(cr.dir.xyz, wB - wA);
+                        } else {
+                            float3 vA = (bA >= 0)
+                                ? (float3(bodyTwists[bA * 6 + 0], bodyTwists[bA * 6 + 1], bodyTwists[bA * 6 + 2]) +
+                                   cross(float3(bodyTwists[bA * 6 + 3], bodyTwists[bA * 6 + 4], bodyTwists[bA * 6 + 5]), cr.armA.xyz))
+                                : float3(0.0f);
+                            float3 vB = float3(bodyTwists[bB * 6 + 0], bodyTwists[bB * 6 + 1], bodyTwists[bB * 6 + 2]) +
+                                cross(float3(bodyTwists[bB * 6 + 3], bodyTwists[bB * 6 + 4], bodyTwists[bB * 6 + 5]), cr.armB.xyz);
+                            vn = dot(cr.dir.xyz, vB - vA);
+                        }
+                        float alpha = cr.armA.w;
+                        float denom = cr.armB.w + alpha;
+                        if (denom > 1.0e-12f) {
+                            float lam = cr.solve.x;
+                            float dl = omegaClos * (cr.dir.w - vn - alpha * lam) / denom;
+                            if (dl != 0.0f) {
+                                wClos[ci].solve.x = lam + dl;
+                                if (isAng) {
+                                    if (bA >= 0) rod_apply_local_angular(bodyTwists, bodyRespSplit + uint(bA) * 36u, bA, -dl, cr.dir.xyz, bodyImpulses);
+                                    rod_apply_local_angular(bodyTwists, bodyRespSplit + uint(bB) * 36u, bB, +dl, cr.dir.xyz, bodyImpulses);
+                                } else {
+                                    if (bA >= 0) rod_apply_local_twist(bodyTwists, bodyRespSplit + uint(bA) * 36u, bA, -dl, cr.dir.xyz, cr.armA.xyz, bodyImpulses);
+                                    rod_apply_local_twist(bodyTwists, bodyRespSplit + uint(bB) * 36u, bB, +dl, cr.dir.xyz, cr.armB.xyz, bodyImpulses);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if (multiSimd) threadgroup_barrier(mem_flags::mem_device);
         else simdgroup_barrier(mem_flags::mem_device);
 
-        // 2. O(N) ABA propagation across all touched articulations in this world
-        // (5 trees per SIMD group, up to 20 trees in parallel per world!).
+        // 2. O(N) ABA propagation across all touched articulations (active-subtree pruned: jStart..maxJ).
         for (int aBase = a0; aBase < a1; aBase += artStride) {
             int a = aBase + int(simdInWorld) * 5 + int(slot);
             bool activeArt = (slot < 5u) && (a < a1) && (artTouched[a] != 0);
             if (activeArt) {
-                int jStart = T_AJS(a), jEnd = T_AJS(a + 1);
-                // Zero extra wrench accumulator.
-                for (int j = jStart; j < jEnd; ++j) {
+                int jStart = T_AJS(a), maxJ = artMaxActiveJ[a];
+                // Zero extra wrench accumulator on active prefix.
+                for (int j = jStart; j <= maxJ; ++j) {
                     int child = T_JC(j);
-                    bodyExtra[uint(child) * 12u + r] = 0.0f;
-                    bodyExtra[uint(child) * 12u + 6u + r] = 0.0f;
+                    bodyExtra[uint(child) * 18u + r] = 0.0f;
+                    bodyExtra[uint(child) * 18u + 6u + r] = 0.0f;
                 }
-                // Backward pass: accumulate impulses -> parent extra wrench & joint w_k = W_k * p_k.
-                for (int j = jEnd - 1; j >= jStart; --j) {
+                // Backward pass: maxJ down to jStart (untouched tail j > maxJ has zero impulse).
+                for (int j = maxJ; j >= jStart; --j) {
                     int parent = T_JP(j);
                     int child = T_JC(j);
                     const device float* rec = rodRecords + uint(j) * ROD_CHAIN_REC_FLOATS;
                     float imp_r = bodyImpulses[uint(child) * 6u + r];
-                    // Clear impulse as we consume it.
                     bodyImpulses[uint(child) * 6u + r] = 0.0f;
-                    // p_k = -imp_k + extra_k (ABA sign: external impulse +imp gives -imp in bias wrench)
-                    float p_r = -imp_r + bodyExtra[uint(child) * 12u + r];
+                    float p_r = -imp_r + bodyExtra[uint(child) * 18u + r];
                     float rowW[6];
                     for (uint c = 0; c < 6; ++c) rowW[c] = rec[36 + r * 6 + c];
-                    // w_k = W_k * p_k = -D^-1 S^T (-imp + extra) = +D^-1 S^T imp - D^-1 S^T extra
                     float w_r = rod_matvec6(rowW, p_r, baseLane);
-                    // Stash w_r in bodyExtra[child*12 + 6 + r] for forward pass!
-                    bodyExtra[uint(child) * 12u + 6u + r] = w_r;
+                    bodyExtra[uint(child) * 18u + 6u + r] = w_r;
                     if (parent >= 0) {
                         float rowB[6];
                         for (uint c = 0; c < 6; ++c) rowB[c] = rec[0 + r * 6 + c];
                         float pPar = rod_matvec6(rowB, p_r, baseLane);
-                        bodyExtra[uint(parent) * 12u + r] += pPar;
+                        bodyExtra[uint(parent) * 18u + r] += pPar;
                     }
                 }
-                // Forward pass: d_k = B_k^T * d_parent + S_k * w_k, vOut += Q_k * d_parent + w_k,
-                // and exact twist refresh from vOut (zero rounding drift!).
-                for (int j = jStart; j < jEnd; ++j) {
+                // Forward pass: jStart up to maxJ, accumulating d_total for exact post-loop tail propagation.
+                for (int j = jStart; j <= maxJ; ++j) {
                     int parent = T_JP(j);
                     int child = T_JC(j);
                     int ds = T_JQD(j), de = T_JQD(j + 1);
                     int dc = de - ds;
                     const device float* rec = rodRecords + uint(j) * ROD_CHAIN_REC_FLOATS;
                     float3 eOff = float3(rec[144], rec[145], rec[146]);
-                    float dPar = (parent >= 0) ? bodyExtra[uint(parent) * 12u + r] : 0.0f;
-                    float w_r = bodyExtra[uint(child) * 12u + 6u + r];
+                    float dPar = (parent >= 0) ? bodyExtra[uint(parent) * 18u + r] : 0.0f;
+                    float w_r = bodyExtra[uint(child) * 18u + 6u + r];
 
                     float rowS[6], rowQ[6];
                     for (uint c = 0; c < 6; ++c) {
                         rowS[c] = rec[72 + r * 6 + c];
                         rowQ[c] = rec[108 + r * 6 + c];
                     }
-                    // B_k^T * dPar: column r of B is row r of B^T
                     float btD = 0.0f;
                     if (parent >= 0) {
                         for (uint k = 0; k < 6; ++k)
                             btD = fma(rec[0 + k * 6 + r], rod_shfl(dPar, k, baseLane), btD);
                     }
                     float dChild = btD + rod_matvec6(rowS, w_r, baseLane);
-                    bodyExtra[uint(child) * 12u + r] = dChild;
+                    bodyExtra[uint(child) * 18u + r] = dChild;
+                    bodyExtra[uint(child) * 18u + 12u + r] += dChild;
 
                     float dq = rod_matvec6(rowQ, dPar, baseLane) + w_r;
                     float vNew = 0.0f;
@@ -1295,7 +1668,6 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
                         vNew = vOut[ds + int(r)] + dq;
                         vOut[ds + int(r)] = vNew;
                     }
-                    // Exact twist refresh: twist_c = T_v(e) * twist_p + S * vOut
                     float vPar = (parent >= 0) ? bodyTwists[uint(parent) * 6u + r] : 0.0f;
                     float vChild = rod_shift_twist_vec(vPar, eOff, r, baseLane) + rod_matvec6(rowS, vNew, baseLane);
                     bodyTwists[uint(child) * 6u + r] = vChild;
@@ -1303,6 +1675,42 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
             }
             if (multiSimd) threadgroup_barrier(mem_flags::mem_device);
             else simdgroup_barrier(mem_flags::mem_device);
+        }
+    }
+
+    // Exact single-pass tail propagation for untouched joints j > maxJ (w_k == 0, strictly linear in d_total).
+    for (int aBase = a0; aBase < a1; aBase += artStride) {
+        int a = aBase + int(simdInWorld) * 5 + int(slot);
+        bool activeArt = (slot < 5u) && (a < a1) && (artTouched[a] != 0);
+        if (activeArt) {
+            int maxJ = artMaxActiveJ[a], jEnd = T_AJS(a + 1);
+            for (int j = maxJ + 1; j < jEnd; ++j) {
+                int parent = T_JP(j);
+                int child = T_JC(j);
+                int ds = T_JQD(j), de = T_JQD(j + 1);
+                int dc = de - ds;
+                const device float* rec = rodRecords + uint(j) * ROD_CHAIN_REC_FLOATS;
+                float dPar = (parent >= 0) ? bodyExtra[uint(parent) * 18u + 12u + r] : 0.0f;
+                float rowQ[6];
+                for (uint c = 0; c < 6; ++c) rowQ[c] = rec[108 + r * 6 + c];
+                float btD = 0.0f;
+                if (parent >= 0) {
+                    for (uint k = 0; k < 6; ++k)
+                        btD = fma(rec[0 + k * 6 + r], rod_shfl(dPar, k, baseLane), btD);
+                }
+                bodyExtra[uint(child) * 18u + 12u + r] = btD;
+                float dq = rod_matvec6(rowQ, dPar, baseLane);
+                if (int(r) < dc) vOut[ds + int(r)] += dq;
+            }
+        }
+    }
+
+    // Store warmstart impulses for next substep (when warmstart is enabled).
+    if (curWarmStep > 0u) {
+        for (int i = int(tidInWorld); i < unitCount; i += int(nThreadsInWorld)) {
+            RodContactUnit u = wUnits[i];
+            int pairSlot = u.bodies.z;
+            warmImpulses[pairSlot] = float4(u.solve.y, u.solve.z, u.solve.w, as_type<float>(curWarmStep));
         }
     }
 }

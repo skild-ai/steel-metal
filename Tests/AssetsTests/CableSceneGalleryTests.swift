@@ -380,7 +380,7 @@ final class CableSceneGalleryTests: XCTestCase {
 
     private static func makePlectoneme() -> (GalleryCard, SceneDescription) {
         var desc = baseScene(
-            name: "cable_plectoneme", substeps: 2, iterations: 8, propagation: false,
+            name: "cable_plectoneme", substeps: 2, iterations: 12, propagation: true,
             eye: SIMD3(0.0, -1.6, 0.8), target: SIMD3(0.0, 0.0, 0.35)
         )
         let nSeg = 16
@@ -426,7 +426,7 @@ final class CableSceneGalleryTests: XCTestCase {
 
     private static func makeCrossSlideLoop() -> (GalleryCard, SceneDescription) {
         var desc = baseScene(
-            name: "cable_cross_slide_table", substeps: 2, iterations: 8, propagation: false,
+            name: "cable_cross_slide_table", substeps: 2, iterations: 12, propagation: true,
             eye: SIMD3(0.0, -1.6, 1.2), target: SIMD3(0.0, 0.0, 0.15)
         )
         let nSeg = 16
@@ -556,7 +556,7 @@ final class CableSceneGalleryTests: XCTestCase {
 
     private static func makeMichellThreshold() -> (GalleryCard, SceneDescription) {
         var desc = baseScene(
-            name: "cable_michell_threshold", substeps: 2, iterations: 8, propagation: false,
+            name: "cable_michell_threshold", substeps: 2, iterations: 12, propagation: true,
             eye: SIMD3(0.0, -2.0, 1.3), target: SIMD3(0.0, 0.0, 0.35)
         )
         desc.gravity = SIMD3(0, 0, -0.5) // light gravity so rings float & writhe visibly
