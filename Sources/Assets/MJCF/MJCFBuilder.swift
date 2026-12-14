@@ -112,13 +112,22 @@ struct MJCFBuilder {
             }
             if let auto = try a.bool("autolimits") { compiler.autoLimits = auto }
             if a.string("inertiafromgeom") != nil { compiler.inertiaFromGeoms = try a.bool("inertiafromgeom") }
+            if let boundMass = try a.number("boundmass") {
+                guard boundMass >= 0 else { throw a.invalid("boundmass", "must be non-negative") }
+                compiler.boundMass = boundMass
+            }
+            if let boundInertia = try a.number("boundinertia") {
+                guard boundInertia >= 0 else { throw a.invalid("boundinertia", "must be non-negative") }
+                compiler.boundInertia = boundInertia
+            }
             if a.string("coordinate") == "global" {
                 throw AssetImportError.invalidValue(
                     file: file, element: "compiler", attribute: "coordinate", value: "global",
                     reason: "global coordinates were removed from MuJoCo and are not read")
             }
             let known: Set<String> = [
-                "angle", "eulerseq", "meshdir", "assetdir", "autolimits", "inertiafromgeom", "coordinate", "texturedir",
+                "angle", "eulerseq", "meshdir", "assetdir", "autolimits", "inertiafromgeom", "boundmass",
+                "boundinertia", "coordinate", "texturedir",
             ]
             for key in a.unknown(known) { report.ignore("compiler", key, "compiler setting not read") }
         }
@@ -263,6 +272,35 @@ struct MJCFBuilder {
     /// The body's mass properties: `<inertial>`, or the sum of its geoms' (MuJoCo's
     /// `inertiafromgeom`).
     mutating func bodyMass(
+        _ e: XMLElement, name: String,
+        geoms: [(mass: Double, com: SIMD3<Double>, inertia: [Double])], path: String
+    ) throws -> SceneDescription.Body {
+        let rawBody = try rawBodyMass(e, name: name, geoms: geoms, path: path)
+        return applyMassBounds(rawBody)
+    }
+
+    private func applyMassBounds(_ body: SceneDescription.Body) -> SceneDescription.Body {
+        guard compiler.boundMass > 0 || compiler.boundInertia > 0 else { return body }
+        let mass = max(body.mass, compiler.boundMass)
+        var inertia = body.inertia
+        if compiler.boundInertia > 0 {
+            let axes = PrincipalAxes(rowMajor: inertia)
+            let clamped = simd_max(axes.moments, SIMD3(repeating: compiler.boundInertia))
+            if clamped != axes.moments {
+                let r = axes.rotation
+                let scaled = simd_double3x3(columns: (r.columns.0 * clamped.x, r.columns.1 * clamped.y, r.columns.2 * clamped.z))
+                let rebuilt = scaled * r.transpose
+                inertia = [
+                    rebuilt[0][0], rebuilt[1][0], rebuilt[2][0],
+                    rebuilt[0][1], rebuilt[1][1], rebuilt[2][1],
+                    rebuilt[0][2], rebuilt[1][2], rebuilt[2][2],
+                ]
+            }
+        }
+        return SceneDescription.Body(name: body.name, mass: mass, inertia: inertia, centerOfMass: body.centerOfMass)
+    }
+
+    private mutating func rawBodyMass(
         _ e: XMLElement, name: String,
         geoms: [(mass: Double, com: SIMD3<Double>, inertia: [Double])], path: String
     ) throws -> SceneDescription.Body {

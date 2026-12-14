@@ -38,6 +38,42 @@ final class MJCFImporterTests: XCTestCase {
         XCTAssertThrowsError(try load("", inertia, joint: "<joint/>"))
     }
 
+    func testDisabledGeometryInertiaAppliesCompilerBounds() throws {
+        // 1) Missing <inertial> with inertiafromgeom="false" succeeds when boundmass & boundinertia are set.
+        let xmlNoInertial = """
+            <mujoco>
+              <compiler inertiafromgeom="false" boundmass="0.5" boundinertia="0.01"/>
+              <worldbody>
+                <body name="root"><freejoint/><geom type="sphere" size=".1" mass="2"/>
+                  <body name="mount"/>
+                </body>
+              </worldbody>
+            </mujoco>
+            """
+        let scene1 = try MJCFImporter().load(xml: Data(xmlNoInertial.utf8), base: fixtures).scene
+        XCTAssertEqual(scene1.bodies.map(\.mass), [0.5, 0.5])
+        for b in scene1.bodies {
+            XCTAssertEqual(b.inertia, [0.01, 0, 0, 0, 0.01, 0, 0, 0, 0.01])
+        }
+
+        // 2) Zero mass or zero principal moment in <inertial> is clamped before the support check.
+        let xmlZeroTerms = """
+            <mujoco>
+              <compiler inertiafromgeom="false" boundmass="0.5" boundinertia="0.01"/>
+              <worldbody>
+                <body name="a"><freejoint/><inertial pos="0 0 0" mass="0" diaginertia="1 1 1"/></body>
+                <body name="b"><freejoint/><inertial pos="0 0 0" mass="2" diaginertia="0 1 1"/></body>
+              </worldbody>
+            </mujoco>
+            """
+        let scene2 = try MJCFImporter().load(xml: Data(xmlZeroTerms.utf8), base: fixtures).scene
+        XCTAssertEqual(scene2.bodies[0].mass, 0.5)
+        XCTAssertEqual(scene2.bodies[0].inertia[0], 1.0, accuracy: 1e-12)
+        XCTAssertEqual(scene2.bodies[1].mass, 2.0)
+        XCTAssertEqual(scene2.bodies[1].inertia[0], 0.01, accuracy: 1e-12)
+        XCTAssertEqual(scene2.bodies[1].inertia[4], 1.0, accuracy: 1e-12)
+    }
+
     func testFreeBodyOriginAndCOMVelocities() throws {
         let xml = """
             <mujoco><worldbody><body name="base">

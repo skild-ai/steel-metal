@@ -82,6 +82,8 @@ struct MJCFCompiler {
     var autoLimits = true
     /// `inertiafromgeom`: true, false, or nil for auto (geoms only where `<inertial>` is absent).
     var inertiaFromGeoms: Bool?
+    var boundMass: Double = 0
+    var boundInertia: Double = 0
 
     func angle(_ value: Double) -> Double { degrees ? value * .pi / 180 : value }
 
