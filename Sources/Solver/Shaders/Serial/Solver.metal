@@ -3107,6 +3107,12 @@ struct ClosureGPU {
     float4 hingeAxisA; // xyz parent-local hinge axis; w when explicitly disabled
 };
 
+struct ClosureRowInfo {
+    int4 meta;     // x: world, y: firstRow (-1 if inactive), z: directFactored (0/1), w: pad
+    float4 scale0; // row normalization scales 0..3 (inverse row norm when eigenbasis active, else 1)
+    float4 scale1; // row normalization scales 4..5 in xy, pad in zw
+};
+
 inline int steel_closure_row_count(int rotationKind, float impedance) {
     return rotationKind == 2 ? 5 : (rotationKind == 1 || impedance > 0 ? 6 : 3);
 }
@@ -3168,7 +3174,8 @@ inline void steel_write_closure_rows(int c,
                                      device float* rowRest,
                                      device float* rowTargetVel,
                                      device int* rowType,
-                                     device int* rowParent) {
+                                     device int* rowParent,
+                                     device ClosureRowInfo& rowInfo) {
     const uint rowStep = P.worldCount * ROW_STRIDE;
     device float* J = rowJ + w * ROW_STRIDE;
     int bodyA = closures[c].meta.x;
@@ -3324,6 +3331,8 @@ inline void steel_write_closure_rows(int c,
     // Stage 1 closure row robustness (Newton PRs #84, #98, #101):
     // eigenbasis rotation + unit normalization + finite normalized phi clamp (0.5).
     const int activeCount = impedance > 0 ? min(closureRows, 3) : closureRows;
+    rowInfo.scale0 = float4(1.0f);
+    rowInfo.scale1 = float4(1.0f, 1.0f, 0.0f, 0.0f);
     const int g0 = int(w) * MAX_ROWS + closureStart;
     const int w0 = rowBlockMeta[g0 * 8 + 1];
     const int w1 = rowBlockMeta[g0 * 8 + 2] >= 0 ? rowBlockMeta[g0 * 8 + 3] : 0;
@@ -3520,6 +3529,7 @@ inline void steel_write_closure_rows(int c,
                 float sp = rowPhi[gi] * inv;
                 rowPhi[gi] = isfinite(sp) ? clamp(sp, -kClosurePhiMax, kClosurePhiMax) : sp;
                 rowTargetVel[gi] *= inv;
+                if (r < 4) rowInfo.scale0[r] = inv; else rowInfo.scale1[r - 4] = inv;
             } else {
                 for (int slot = 0; slot < 2; slot++) {
                     const int width = slot == 0 ? w0 : w1;
@@ -3529,6 +3539,7 @@ inline void steel_write_closure_rows(int c,
                 }
                 rowPhi[gi] = 0.f;
                 rowTargetVel[gi] = 0.f;
+                if (r < 4) rowInfo.scale0[r] = 0.f; else rowInfo.scale1[r - 4] = 0.f;
             }
         }
     } else if (activeCount > 0) {
@@ -3568,7 +3579,7 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
                              const device float* q [[buffer(12)]],
                              const device float* vHat [[buffer(13)]], // predictor gates vel-limit rows
                              const device float* controls [[buffer(14)]],
-                             device int2* closureRowStart [[buffer(15)]],
+                             device ClosureRowInfo* closureRowStart [[buffer(15)]],
 #if STEEL_HAS_CLOSURE_ROTORS
                              const device float4* closureMotion [[buffer(16)]],
 #endif
@@ -3739,7 +3750,8 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
 
     // Closure blocks, in world order.
     for (int c = closureWorldStart[w]; c < closureWorldStart[w + 1]; c++) {
-        closureRowStart[c] = int2(int(w), -1);
+        closureRowStart[c].meta.x = int(w);
+        closureRowStart[c].meta.y = -1;
         if (closures[c].hingeAxisA.w != 0)
             continue;
 #if STEEL_HAS_BREAKABLE_CLOSURES
@@ -3754,14 +3766,14 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
         demanded += n;
         if (count + n > rowLimit)
             continue;
-        closureRowStart[c].y = count;
+        closureRowStart[c].meta.y = count;
         steel_write_closure_rows(c, count, w, P, bodyQ, rowBlockMeta, jointQdStart, jointAncestor, jointArticulation,
                                  artDofStart, artDofCount, closures,
 #if STEEL_HAS_CLOSURE_ROTORS
                                  closureMotion,
 #endif
                                  artOrigin, jointS, bodyJoint, rowJ, rowPhi, rowMu, rowRest, rowTargetVel, rowType,
-                                 rowParent);
+                                 rowParent, closureRowStart[c]);
         count += n;
     }
 
@@ -6860,14 +6872,14 @@ kernel void steel_prepare_closures(constant Params& P [[buffer(0)]],
                                    const device float* rowY [[buffer(5)]],
                                    const device float* rowDiag [[buffer(6)]],
                                    const device int* rowParent [[buffer(9)]],
-                                   const device int2* closureRowStart [[buffer(17)]],
+                                   const device ClosureRowInfo* closureRowStart [[buffer(17)]],
                                    device float* closureFactors [[buffer(18)]],
                                    uint c [[threadgroup_position_in_grid]],
                                    uint lane [[thread_index_in_simdgroup]]) {
-    int2 location = closureRowStart[c];
+    int4 location = closureRowStart[c].meta;
     uint w = uint(location.x);
     int first = location.y;
-    if (first < 0)
+    if (first < 0 || location.z != 0)
         return;
     int n = rowParent[w * MAX_ROWS + first] - first;
     threadgroup float A[36];
@@ -7134,7 +7146,9 @@ inline float steel_row_dot(int gi, RM meta, RJ J, int dofBase, uint lane, Veloci
 #else
     const device float* R = J.row(uint(gi));
     for (int slot = 0; slot < 2; slot++) {
-        int base = meta[gi * 8 + slot * 2] - dofBase, width = meta[gi * 8 + slot * 2 + 1];
+        int width = meta[gi * 8 + slot * 2 + 1];
+        if (width <= 0) continue;
+        int base = meta[gi * 8 + slot * 2] - dofBase;
 #pragma unroll
         for (int offset = 0; offset < BLOCK_DOFS; offset += Lanes) {
             int d = offset + int(lane);
@@ -7174,7 +7188,9 @@ inline void steel_row_add(int gi, float impulse, RM meta, RY Y, int dofBase, uin
 #else
     const device float* R = Y.row(uint(gi));
     for (int slot = 0; slot < 2; slot++) {
-        int base = meta[gi * 8 + slot * 2] - dofBase, width = meta[gi * 8 + slot * 2 + 1];
+        int width = meta[gi * 8 + slot * 2 + 1];
+        if (width <= 0) continue;
+        int base = meta[gi * 8 + slot * 2] - dofBase;
 #pragma unroll
         for (int offset = 0; offset < BLOCK_DOFS; offset += Lanes) {
             int d = offset + int(lane);
@@ -7215,6 +7231,17 @@ inline void steel_solve_closure_block(int first,
     const int n = end - first;
     int c = rowBlockMeta[(w * MAX_ROWS + first) * 8 + 5];
     const device float* A = closureFactors + c * 36;
+    if (A[0] < 0.0f) {
+        bool allSkipped = true;
+        for (int a = 1; a < n; a++) {
+            if (A[a * n + a] >= 0.0f) {
+                allSkipped = false;
+                break;
+            }
+        }
+        if (allSkipped)
+            return;
+    }
     Scratch residual = scratch;
     Scratch delta = residual + 6;
 
@@ -9392,22 +9419,25 @@ kernel void steel_warm_clear_active_history(const device int* pairIdentity [[buf
 kernel void steel_fracture_closures(constant Params& P [[buffer(0)]],
                                     device ClosureGPU* closures [[buffer(1)]],
                                     device float* warmStore [[buffer(2)]],
+                                    const device ClosureRowInfo* closureRowStart [[buffer(3)]],
                                     uint c [[thread_position_in_grid]]) {
     float threshold = closures[c].fracture.x;
     if (threshold < 0 || closures[c].fracture.z != 0)
         return;
     int id = closures[c].meta.w;
     float invDt = 1.0f / max(P.dt, 1e-12f);
+    ClosureRowInfo info = closureRowStart[c];
     float magnitudeSquared = 0;
     if (closures[c].fracture.y != 0) {
         for (int axis = 0; axis < 3; axis++) {
-            float force = warmStore[id + axis] * invDt;
+            float force = warmStore[id + axis] * info.scale0[axis] * invDt;
             magnitudeSquared += force * force;
         }
     }
     if (closures[c].meta.z != 0 || closures[c].fracture.w > 0 || closures[c].rA.w > 0) {
         for (int axis = 3; axis < 6; axis++) {
-            float torque = warmStore[id + axis] * invDt;
+            float scale = axis == 3 ? info.scale0.w : info.scale1[axis - 4];
+            float torque = warmStore[id + axis] * scale * invDt;
             magnitudeSquared += torque * torque;
         }
     }

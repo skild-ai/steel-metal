@@ -32,7 +32,11 @@ extension SteelCPUSolver {
     /// Run the coupled direct loop-closure solve `K = H + J_c^T W J_c` for all looped articulations,
     /// update `vOut`, write initial closure impulses, zero factored closure diagonals so PGS skips them,
     /// and replace the mechanism's block of `Y` (and `diag`) for every non-closure row with `K^-1 J^T`.
-    func solveDirectClosuresCPU(unbiased: Bool) -> [DirectClosureStepState] {
+    func solveDirectClosuresCPU(
+        unbiased: Bool,
+        previousStates: [DirectClosureStepState]? = nil,
+        activeWorlds: [Bool]? = nil
+    ) -> [DirectClosureStepState] {
         guard let modelPlan = closureDirectPlan else { return [] }
         let eps = options.closureDirectEps
         let nsolve = max(1, 1 + options.closureDirectRefinements)
@@ -41,13 +45,15 @@ extension SteelCPUSolver {
         let pivotFloor = 1.0e-4 * min(1.0, eps / 1.0e-3)
         let massLoad = max(options.massMatrixRelativeLoad, 0)
         let closurePairBase = contactPairWarmCapacity * SteelWarmLayout.rowsPerPair
+        let skipSweep = previousStates != nil
 
         var states: [DirectClosureStepState] = []
         states.reserveCapacity(modelPlan.instances.count)
 
-        for inst in modelPlan.instances {
+        for (instIdx, inst) in modelPlan.instances.enumerated() {
             let plan = modelPlan.plans[inst.planIndex]
             let w = inst.world
+            if let activeWorlds, !activeWorlds[w] { continue }
             let r = rows[w]
             let n = inst.dofCount
             let dofStart = inst.dofStart
@@ -190,46 +196,53 @@ extension SteelCPUSolver {
             // 5. Sweep contact coupling (Newton PRs #135, #136, #138):
             //    Replace this articulation's block of Y with K^-1 J^T (plus optional refinement)
             //    and adjust diag accordingly for every non-closure row touching this articulation.
+            //    On the unbiased velocity pass, Y/diag/refinedZ are already coupled from the position pass.
             var refinedZ: [Int: [Float]] = [:]
-            for rowIdx in 0..<r.count where !closureRowSet.contains(rowIdx) {
-                for slot in 0..<2 {
-                    guard Int(r.blockStart[rowIdx][slot]) == dofStart,
-                          Int(r.blockWidth[rowIdx][slot]) == n
-                    else { continue }
-                    let base = rowIdx * rowStride + slot * blockDofs
-                    var rhsPerm = [Float](repeating: 0, count: n)
-                    var oldDot: Float = 0
-                    var anyNonzero = false
-                    for d in 0..<n {
-                        let jv = r.J[base + d]
-                        if jv != 0 {
-                            anyNonzero = true
-                            rhsPerm[Int(plan.iperm[d])] = jv
-                            oldDot += jv * r.Y[base + d]
+            if skipSweep {
+                if let prev = previousStates, instIdx < prev.count {
+                    refinedZ = prev[instIdx].refinedZ
+                }
+            } else {
+                for rowIdx in 0..<r.count where !closureRowSet.contains(rowIdx) {
+                    for slot in 0..<2 {
+                        guard Int(r.blockStart[rowIdx][slot]) == dofStart,
+                              Int(r.blockWidth[rowIdx][slot]) == n
+                        else { continue }
+                        let base = rowIdx * rowStride + slot * blockDofs
+                        var rhsPerm = [Float](repeating: 0, count: n)
+                        var oldDot: Float = 0
+                        var anyNonzero = false
+                        for d in 0..<n {
+                            let jv = r.J[base + d]
+                            if jv != 0 {
+                                anyNonzero = true
+                                rhsPerm[Int(plan.iperm[d])] = jv
+                                oldDot += jv * r.Y[base + d]
+                            }
                         }
-                    }
-                    guard anyNonzero else { continue }
-                    plan.trisolve(L: L, x: &rhsPerm)
-                    var zSumPerm = rhsPerm
-                    if responseRefinements > 0 {
-                        for _ in 0..<responseRefinements {
-                            rhsPerm = plan.mulH(
-                                ha: ha, x: rhsPerm, diagK: diagK, shifted: shifted, pivotShift: pivotShift)
-                            plan.trisolve(L: L, x: &rhsPerm)
-                            for i in 0..<n { zSumPerm[i] += rhsPerm[i] }
+                        guard anyNonzero else { continue }
+                        plan.trisolve(L: L, x: &rhsPerm)
+                        var zSumPerm = rhsPerm
+                        if responseRefinements > 0 {
+                            for _ in 0..<responseRefinements {
+                                rhsPerm = plan.mulH(
+                                    ha: ha, x: rhsPerm, diagK: diagK, shifted: shifted, pivotShift: pivotShift)
+                                plan.trisolve(L: L, x: &rhsPerm)
+                                for i in 0..<n { zSumPerm[i] += rhsPerm[i] }
+                            }
                         }
-                    }
-                    var newDot: Float = 0
-                    for d in 0..<n {
-                        let yNew = rhsPerm[Int(plan.iperm[d])]
-                        r.Y[base + d] = yNew
-                        newDot += r.J[base + d] * yNew
-                    }
-                    r.diag[rowIdx] = max(0, r.diag[rowIdx] + (newDot - oldDot))
-                    if responseRefinements > 0 {
-                        var zOrig = [Float](repeating: 0, count: n)
-                        for i in 0..<n { zOrig[Int(plan.perm[i])] = zSumPerm[i] }
-                        refinedZ[rowIdx] = zOrig
+                        var newDot: Float = 0
+                        for d in 0..<n {
+                            let yNew = rhsPerm[Int(plan.iperm[d])]
+                            r.Y[base + d] = yNew
+                            newDot += r.J[base + d] * yNew
+                        }
+                        r.diag[rowIdx] = max(0, r.diag[rowIdx] + (newDot - oldDot))
+                        if responseRefinements > 0 {
+                            var zOrig = [Float](repeating: 0, count: n)
+                            for i in 0..<n { zOrig[Int(plan.perm[i])] = zSumPerm[i] }
+                            refinedZ[rowIdx] = zOrig
+                        }
                     }
                 }
             }

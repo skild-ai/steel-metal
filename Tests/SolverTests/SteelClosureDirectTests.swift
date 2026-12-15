@@ -367,9 +367,40 @@ final class SteelClosureDirectTests: XCTestCase {
     func testDirectSweepCouplingLatencyAndThroughputPathParity() throws {
         // worlds = 4 exercises the latency-oriented parallel row-sweep path (<= 16 instances),
         // while worlds = 20 exercises the throughput-oriented fused inline Step 7 path (> 16).
+        // A PD drive on j0 guarantees an active non-closure row touching the linkage so Step 7 runs.
         guard MTLCreateSystemDefaultDevice() != nil else { return }
-        func runGPU(worlds: Int) throws -> [Float] {
-            let model = makeFourBarModel(worlds: worlds, worldOffset: F3(0, 0, 0.3), includeFreeBox: true)
+        func makeDrivenFourBar(worlds: Int) -> SteelModel {
+            let body = SteelBody(
+                mass: 1, inertia: F3(0.02, 0.02, 0.02), com: .zero,
+                shape: .none, friction: 0.5, restitution: 0)
+            let offset = F3(0, 0, 0.3)
+            var j0 = SteelJoint(
+                type: .revolute, parent: -1, child: 0,
+                parentAnchor: tr(offset + F3(0, 0, 0)), childAnchor: tr(F3(-0.25, 0, 0)),
+                axis: F3(0, 1, 0))
+            j0.targetKe = 2.0
+            j0.targetKd = 0.1
+            j0.targetPosition = -0.5
+            j0.effortLimit = 2.0
+            let j1 = SteelJoint(
+                type: .revolute, parent: 0, child: 1,
+                parentAnchor: tr(F3(0.25, 0, 0)), childAnchor: tr(F3(-0.25, 0, 0)),
+                axis: F3(0, 1, 0))
+            let j2 = SteelJoint(
+                type: .revolute, parent: 1, child: 2,
+                parentAnchor: tr(F3(0.25, 0, 0)), childAnchor: tr(F3(-0.25, 0, 0)),
+                axis: F3(0, 1, 0))
+            let art = SteelArticulation(bodies: [body, body, body], joints: [j0, j1, j2])
+            let closure = SteelLoopClosure(
+                bodyA: -1, bodyB: 2,
+                rA: offset + F3(0.5, 0, 0), rB: F3(0.25, 0, 0),
+                lockRotation: false)
+            return SteelModel(
+                articulations: [art], worlds: worlds,
+                gravity: F3(0, 0, -9.81), closures: [closure])
+        }
+        func runGPU(worlds: Int) throws -> (q: [Float], qd: [Float]) {
+            let model = makeDrivenFourBar(worlds: worlds)
             var state = SteelState(model: model)
             let qPerWorld = state.q.count / worlds
             let dofPerWorld = model.dofCount / worlds
@@ -377,7 +408,6 @@ final class SteelClosureDirectTests: XCTestCase {
                 state.q[w * qPerWorld + 0] = -.pi / 2
                 state.q[w * qPerWorld + 1] = .pi / 2
                 state.q[w * qPerWorld + 2] = .pi / 2
-                state.appliedTau[w * dofPerWorld + 0] = 1.5
             }
             var options = SteelOptions()
             options.closureDirectSolve = true
@@ -387,6 +417,8 @@ final class SteelClosureDirectTests: XCTestCase {
             let gpu = try SteelMetalSolver(model: model, options: options, capacity: cap)
             gpu.upload(state)
             try gpu.run(steps: 40, dt: 1.0 / 240.0)
+            // Verify Step 7 actually executed on an active non-closure row (> 3 closure rows) in every world.
+            XCTAssertTrue(gpu.rowCapacityUsage.allSatisfy { $0.emitted > 3 })
             var out = state
             gpu.download(into: &out)
             XCTAssertTrue(out.q.allSatisfy(\.isFinite) && out.qd.allSatisfy(\.isFinite))
@@ -395,15 +427,21 @@ final class SteelClosureDirectTests: XCTestCase {
                 for k in 0..<qPerWorld {
                     XCTAssertEqual(out.q[w * qPerWorld + k], out.q[k], accuracy: 1e-5)
                 }
+                for k in 0..<dofPerWorld {
+                    XCTAssertEqual(out.qd[w * dofPerWorld + k], out.qd[k], accuracy: 1e-4)
+                }
             }
-            return Array(out.q.prefix(qPerWorld))
+            return (Array(out.q.prefix(qPerWorld)), Array(out.qd.prefix(dofPerWorld)))
         }
 
-        let qLatency = try runGPU(worlds: 4)
-        let qThroughput = try runGPU(worlds: 20)
-        XCTAssertEqual(qLatency.count, qThroughput.count)
-        for i in 0..<qLatency.count {
-            XCTAssertEqual(qLatency[i], qThroughput[i], accuracy: 1e-5)
+        let latency = try runGPU(worlds: 4)
+        let throughput = try runGPU(worlds: 20)
+        XCTAssertEqual(latency.q.count, throughput.q.count)
+        for i in 0..<latency.q.count {
+            XCTAssertEqual(latency.q[i], throughput.q[i], accuracy: 1e-5)
+        }
+        for i in 0..<latency.qd.count {
+            XCTAssertEqual(latency.qd[i], throughput.qd[i], accuracy: 1e-4)
         }
     }
 
@@ -534,6 +572,165 @@ final class SteelClosureDirectTests: XCTestCase {
                 XCTAssertTrue(sGPU.qd.allSatisfy(\.isFinite))
                 XCTAssertLessThan(maxGPU, 1e-3, "Metal 15-DOF direct=\(direct) peak |qd|=\(maxGPU)")
             }
+        }
+    }
+
+    func testMixedDirectAndIterativeClosuresKeepPinFixedOnCPUAndMetal() throws {
+        // Two separate unit-mass Z sliders at the origin: slider 0 has a world point pin
+        // (factored by closureDirect), and an unfactored cross-articulation point closure
+        // connects slider 0 to slider 1. The cross-articulation closure must see slider 0's
+        // constrained response (and refreshed block factor) so the pin stays fixed.
+        let body = SteelBody(
+            mass: 1, inertia: F3(0.1, 0.1, 0.1), com: .zero,
+            shape: .none, friction: 0, restitution: 0)
+        let j = SteelJoint(
+            type: .prismatic, parent: -1, child: 0,
+            parentAnchor: tr(.zero), childAnchor: tr(.zero), axis: F3(0, 0, 1))
+        let art0 = SteelArticulation(bodies: [body], joints: [j])
+        let art1 = SteelArticulation(bodies: [body], joints: [j])
+        let pin0 = SteelLoopClosure(bodyA: -1, bodyB: 0, rA: .zero, rB: .zero, lockRotation: false)
+        let link01 = SteelLoopClosure(bodyA: 0, bodyB: 1, rA: .zero, rB: .zero, lockRotation: false)
+
+        var options = SteelOptions()
+        options.closureDirectSolve = true
+        options.closureCompliance = 0
+        options.closureComplianceSoft = 0
+        options.iterations = 32
+        let dt: Float = 1.0 / 240.0
+
+        // Cover both latency parallel sweep (worlds = 1) and throughput fused sweep (worlds = 20).
+        for worlds in [1, 20] {
+            let model = SteelModel(
+                articulations: [art0, art1], worlds: worlds, gravity: .zero,
+                closures: [pin0, link01])
+            var initial = SteelState(model: model)
+            for w in 0..<worlds {
+                initial.qd[w * 2 + 0] = 0
+                initial.qd[w * 2 + 1] = 1
+            }
+
+            if worlds == 1 {
+                var sCPU = initial
+                SteelCPUSolver(model: model, options: options).step(&sCPU, dt: dt)
+                XCTAssertLessThan(abs(sCPU.qd[0]), 1e-3, "CPU pin velocity \(sCPU.qd[0])")
+                XCTAssertLessThan(abs(sCPU.qd[1]), 1e-3, "CPU coupled slider velocity \(sCPU.qd[1])")
+                XCTAssertLessThan(abs(sCPU.q[0]), 1e-5, "CPU pin displacement \(sCPU.q[0])")
+            }
+
+            if MTLCreateSystemDefaultDevice() != nil {
+                let gpu = try SteelMetalSolver(model: model, options: options)
+                gpu.upload(initial)
+                try gpu.run(steps: 1, dt: dt)
+                var sGPU = initial
+                gpu.download(into: &sGPU)
+                for w in 0..<worlds {
+                    XCTAssertLessThan(abs(sGPU.qd[w * 2 + 0]), 1e-3, "Metal W=\(worlds) pin vel \(sGPU.qd[w * 2])")
+                    XCTAssertLessThan(abs(sGPU.qd[w * 2 + 1]), 1e-3, "Metal W=\(worlds) slider1 vel \(sGPU.qd[w * 2 + 1])")
+                    XCTAssertLessThan(abs(sGPU.q[w * 2 + 0]), 1e-5, "Metal W=\(worlds) pin disp \(sGPU.q[w * 2])")
+                }
+            }
+        }
+    }
+
+    func testNormalizedClosureFractureRespectsPhysicalForceThreshold() throws {
+        // Revolute Z joint with world point pin at (L, 0, 0) and applied 10 N*m torque carries
+        // physical force 10 / L regardless of row normalization:
+        // - L = 2.0 m -> 5 N must survive a 7.5 N threshold.
+        // - L = 0.5 m -> 20 N must break a 15 N threshold.
+        let cases: [(lever: Float, threshold: Float, shouldBreak: Bool)] = [
+            (2.0, 7.5, false),
+            (0.5, 15.0, true),
+        ]
+        let modes: [(eigen: Bool, direct: Bool)] = [
+            (true, false),
+            (true, true),
+        ]
+        let dt: Float = 1.0 / 240.0
+        for (lever, threshold, shouldBreak) in cases {
+            let body = SteelBody(
+                mass: 1, inertia: F3(0.1, 0.1, 0.1), com: .zero,
+                shape: .none, friction: 0, restitution: 0)
+            let j = SteelJoint(
+                type: .revolute, parent: -1, child: 0,
+                parentAnchor: tr(.zero), childAnchor: tr(.zero), axis: F3(0, 0, 1))
+            let pin = SteelLoopClosure(
+                bodyA: -1, bodyB: 0,
+                rA: F3(lever, 0, 0), rB: F3(lever, 0, 0),
+                lockRotation: false,
+                fracture: threshold, fractureLinear: true)
+            let model = SteelModel(
+                articulations: [SteelArticulation(bodies: [body], joints: [j])],
+                worlds: 1, gravity: .zero, closures: [pin])
+            var initial = SteelState(model: model)
+            initial.appliedTau[0] = 10.0
+
+            for (eigen, direct) in modes {
+                var options = SteelOptions()
+                options.closureEigenbasis = eigen
+                options.closureDirectSolve = direct
+                options.closureCompliance = 0
+                options.closureComplianceSoft = 0
+                options.iterations = 32
+
+                let cpu = SteelCPUSolver(model: model, options: options)
+                var sCPU = initial
+                cpu.step(&sCPU, dt: dt)
+                XCTAssertEqual(
+                    cpu.brokenClosureCount > 0, shouldBreak,
+                    "CPU L=\(lever) thr=\(threshold) eigen=\(eigen) direct=\(direct)")
+
+                if MTLCreateSystemDefaultDevice() != nil {
+                    let gpu = try SteelMetalSolver(model: model, options: options)
+                    gpu.upload(initial)
+                    try gpu.run(steps: 1, dt: dt)
+                    XCTAssertEqual(
+                        gpu.brokenClosureCount > 0, shouldBreak,
+                        "Metal L=\(lever) thr=\(threshold) eigen=\(eigen) direct=\(direct)")
+                }
+            }
+        }
+    }
+
+    func testDirectClosureVelocityPassRemovesPositionalRecoveryVelocity() throws {
+        // Unit-mass Z slider pinned to origin with initial position error q = 0.01 m, qd = 0.
+        // With velocityIterations = 4, position correction is integrated from the position pass
+        // while the unbiased velocity pass removes artificial positional recovery velocity (qd ~ 0).
+        let body = SteelBody(
+            mass: 1, inertia: F3(0.1, 0.1, 0.1), com: .zero,
+            shape: .none, friction: 0, restitution: 0)
+        let j = SteelJoint(
+            type: .prismatic, parent: -1, child: 0,
+            parentAnchor: tr(.zero), childAnchor: tr(.zero), axis: F3(0, 0, 1))
+        let pin = SteelLoopClosure(bodyA: -1, bodyB: 0, rA: .zero, rB: .zero, lockRotation: false)
+        let model = SteelModel(
+            articulations: [SteelArticulation(bodies: [body], joints: [j])],
+            worlds: 1, gravity: .zero, closures: [pin])
+        var initial = SteelState(model: model)
+        initial.q[0] = 0.01
+
+        var options = SteelOptions()
+        options.closureDirectSolve = true
+        options.closureCompliance = 0
+        options.closureComplianceSoft = 0
+        options.iterations = 32
+        options.velocityIterations = 4
+        let dt: Float = 1.0 / 240.0
+
+        var sCPU = initial
+        SteelCPUSolver(model: model, options: options).step(&sCPU, dt: dt)
+        XCTAssertLessThan(sCPU.q[0], 0.009, "CPU position correction not integrated: q=\(sCPU.q[0])")
+        XCTAssertLessThan(abs(sCPU.qd[0]), 1e-3, "CPU recovery velocity retained: qd=\(sCPU.qd[0])")
+
+        if MTLCreateSystemDefaultDevice() != nil {
+            let gpu = try SteelMetalSolver(model: model, options: options)
+            gpu.upload(initial)
+            try gpu.run(steps: 1, dt: dt)
+            var sGPU = initial
+            gpu.download(into: &sGPU)
+            XCTAssertLessThan(sGPU.q[0], 0.009, "Metal position correction not integrated: q=\(sGPU.q[0])")
+            XCTAssertLessThan(abs(sGPU.qd[0]), 1e-3, "Metal recovery velocity retained: qd=\(sGPU.qd[0])")
+            XCTAssertEqual(sGPU.q[0], sCPU.q[0], accuracy: 1e-5)
+            XCTAssertEqual(sGPU.qd[0], sCPU.qd[0], accuracy: 1e-4)
         }
     }
 }

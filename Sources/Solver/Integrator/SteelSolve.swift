@@ -1104,11 +1104,12 @@ extension SteelCPUSolver {
     /// - Otherwise: apply the normalized singular-pose clamp `|phi| <= 0.5 * |J|` to finite `phi`
     ///   without changing legacy PGS row scaling.
     private func finalizeClosureRowGroup(
-        world w: Int, start: Int, count: Int, isHinge: Bool, isRotor: Bool
+        world w: Int, closure c: Int, start: Int, count: Int, isHinge: Bool, isRotor: Bool
     ) {
         let phiMax: Float = 0.5
         let useEigenbasis = options.closureEigenbasis || options.closureDirectSolve
         let activeCount = isRotor ? min(count, 3) : count
+        for axis in 0..<6 { closureRowScale[c * 6 + axis] = 1 }
         guard activeCount > 0 else { return }
 
         // Helper: 3x3 cyclic Jacobi eigenvectors as rows of E (descending eigenvalue, largest component >= 0).
@@ -1308,6 +1309,7 @@ extension SteelCPUSolver {
                     let scaledPhi = rows[w].phi[i] * inv
                     rows[w].phi[i] = scaledPhi.isFinite ? min(max(scaledPhi, -phiMax), phiMax) : scaledPhi
                     rows[w].targetVelocity[i] *= inv
+                    closureRowScale[c * 6 + r] = inv
                 } else {
                     for (slot, width) in [(0, w0), (1, w1)] where width > 0 {
                         let base = i * rowStride + slot * blockDofs
@@ -1315,6 +1317,7 @@ extension SteelCPUSolver {
                     }
                     rows[w].phi[i] = 0
                     rows[w].targetVelocity[i] = 0
+                    closureRowScale[c * 6 + r] = 0
                 }
             }
         } else {
@@ -1679,7 +1682,7 @@ extension SteelCPUSolver {
                     }
                 }
                 finalizeClosureRowGroup(
-                    world: w, start: closureStart, count: closureRows,
+                    world: w, closure: c, start: closureStart, count: closureRows,
                     isHinge: isHinge, isRotor: impedance > 0)
             }
         }
@@ -3822,7 +3825,7 @@ extension SteelCPUSolver {
                 var magnitudeSquared: Float = 0
                 if model.closureFractureLinear[c] != 0 {
                     for axis in 0..<3 {
-                        let force = warmLambda[id + axis] * invDt
+                        let force = warmLambda[id + axis] * closureRowScale[c * 6 + axis] * invDt
                         magnitudeSquared += force * force
                     }
                 }
@@ -3830,7 +3833,7 @@ extension SteelCPUSolver {
                     || model.closureArmature[c] > 0 || model.closureDamping[c] > 0
                 {
                     for axis in 3..<6 {
-                        let torque = warmLambda[id + axis] * invDt
+                        let torque = warmLambda[id + axis] * closureRowScale[c * 6 + axis] * invDt
                         magnitudeSquared += torque * torque
                     }
                 }
@@ -3860,6 +3863,13 @@ extension SteelCPUSolver {
             start = DispatchTime.now().uptimeNanoseconds
             vSnap = vOut
             computeVelocityPassRhs(dt: dt)
+            let velocityActiveWorlds = (0..<model.worldCount).map { w in
+                budget.velocityIterations > 0 || (0..<rows[w].count).contains(where: {
+                    rows[w].contactFlags[$0] & Self.contactImpact != 0
+                })
+            }
+            let velDirectStates = solveDirectClosuresCPU(
+                unbiased: true, previousStates: directClosureStates, activeWorlds: velocityActiveWorlds)
             for w in 0..<model.worldCount {
                 let worldImpact = (0..<rows[w].count).contains(where: {
                     rows[w].contactFlags[$0] & Self.contactImpact != 0
@@ -3880,6 +3890,7 @@ extension SteelCPUSolver {
                         budget.closureIterationsPerIteration,
                     unbiased: true, resetLambda: false, dt: dt, solvedRows: solvedRows)
             }
+            applyDirectClosureReactionCPU(velDirectStates)
             if options.contactWarmStart && options.frictionModel != .steelMetal {
                 for w in 0..<model.worldCount {
                     let r = rows[w]

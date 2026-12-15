@@ -96,6 +96,15 @@ inline void steel_cd_update_row_diag(device float* rowDiag, int gi, float delta)
     }
 }
 
+inline bool steel_cd_is_factored_row(int rowIdxW, int klCount, const device int* track) {
+    for (int kl = 0; kl < klCount; kl++) {
+        int r0 = track[kl * 2 + 0];
+        int rc = track[kl * 2 + 1];
+        if (r0 >= 0 && rowIdxW >= r0 && rowIdxW < r0 + rc) return true;
+    }
+    return false;
+}
+
 template <mem_flags BarrierFlag, typename MatPtr, typename VecPtr>
 inline void steel_cd_trisolve(
     int n,
@@ -426,12 +435,13 @@ inline void steel_cd_solve_body(
         }
     }
 
-    // Fast exit if this world has no non-closure rows to couple via sweep.
-    if (totalClosureRows >= m) return;
+    // Fast exit if this world has no non-factored rows to couple via sweep, or if this is the
+    // unbiased velocity pass (parallelSweep == 2) where rowY/rowDiag/refinedZ are already coupled.
+    if (totalClosureRows >= m || CP.parallelSweep == 2u) return;
 
     // Latency path (small instanceCount): publish factored data to L2-cached workspace and
-    // defer Step 7 to steel_closure_direct_sweep_rows (1 SIMD-group per non-closure row).
-    if (CP.parallelSweep != 0u) {
+    // defer Step 7 to steel_closure_direct_sweep_rows (1 SIMD-group per non-factored row).
+    if (CP.parallelSweep == 1u) {
         if (CP.useTG != 0u) {
             device float* HaOut = work + inst.haOff;
             device float* LOut = work + inst.lOff;
@@ -449,11 +459,11 @@ inline void steel_cd_solve_body(
 
     // 7. Throughput path: inline sweep contact coupling (Newton PRs #135, #136, #138):
     //    Replace this articulation's block of rowY with K^-1 J^T (plus optional refinement)
-    //    and update rowDiag for every active non-closure row touching this articulation.
+    //    and update rowDiag for every active non-factored row touching this articulation.
     device float* refinedZ = work + inst.zOff;
     for (int rowIdxW = 0; rowIdxW < m; rowIdxW++) {
         int gi = w * MAX_ROWS + rowIdxW;
-        if (steel_closure_row(rowType[gi])) continue;
+        if (steel_closure_row(rowType[gi]) && steel_cd_is_factored_row(rowIdxW, klCount, track)) continue;
         for (int slot = 0; slot < 2; slot++) {
             if (rowBlockMeta[gi * 8 + slot * 2 + 0] != dofStart || rowBlockMeta[gi * 8 + slot * 2 + 1] != n) {
                 continue;
@@ -554,6 +564,7 @@ kernel void steel_closure_direct_solve(
     const int n = inst.dofCount;
     const int naMax = pl.naMax;
     const int w = inst.world;
+    if (P.velocityPass == 2 && rowCount[2 * P.worldCount + w] == 0) return;
     const int klCount = inst.closureCount;
     const int m = rowCount[w];
 
@@ -673,6 +684,7 @@ kernel void steel_closure_direct_sweep_rows(
     device float* rowY [[buffer(10)]],
     device float* rowDiag [[buffer(11)]],
     device float* work [[buffer(12)]],
+    const device int* rowTrack [[buffer(13)]],
     threadgroup float* tgMem [[threadgroup(0)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_threadgroup]]
@@ -688,7 +700,8 @@ kernel void steel_closure_direct_sweep_rows(
     if (rowIdxW >= m) return;
 
     const int gi = w * MAX_ROWS + rowIdxW;
-    if (steel_closure_row(rowType[gi])) return;
+    const device int* track = rowTrack + inst.rowTrackOff;
+    if (steel_closure_row(rowType[gi]) && steel_cd_is_factored_row(rowIdxW, inst.closureCount, track)) return;
 
     const int n = inst.dofCount;
     const int dofStart = inst.dofStart;
@@ -792,7 +805,7 @@ kernel void steel_closure_direct_reaction(
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
-    if (CP.parallelSweep != 0u && tgid == 0u && tid == 0u) {
+    if (CP.parallelSweep == 1u && tgid == 0u && tid == 0u) {
         sweepArgs[0] = 0u;
     }
     const uint sgid = tid >> 5u;
@@ -805,6 +818,7 @@ kernel void steel_closure_direct_reaction(
     const ClosureDirectPlanGPU pl = plans[inst.planIndex];
     const int n = inst.dofCount;
     const int w = inst.world;
+    if (P.velocityPass == 2 && rowCount[2 * P.worldCount + w] == 0) return;
     const int dofStart = inst.dofStart;
     const int klCount = inst.closureCount;
     const int maxSup = pl.maxSupport;
@@ -846,7 +860,7 @@ kernel void steel_closure_direct_reaction(
             simdgroup_barrier(mem_flags::mem_threadgroup);
             for (int rowIdxW = 0; rowIdxW < m; rowIdxW++) {
                 int gi = w * MAX_ROWS + rowIdxW;
-                if (steel_closure_row(rowType[gi])) continue;
+                if (steel_closure_row(rowType[gi]) && steel_cd_is_factored_row(rowIdxW, klCount, track)) continue;
                 float lam = rowLambda[gi];
                 if (lam == 0.0f) continue;
                 bool touches = (rowBlockMeta[gi * 8 + 0] == dofStart && rowBlockMeta[gi * 8 + 1] == n)
@@ -890,7 +904,7 @@ kernel void steel_closure_direct_reaction(
             simdgroup_barrier(mem_flags::mem_device);
             for (int rowIdxW = 0; rowIdxW < m; rowIdxW++) {
                 int gi = w * MAX_ROWS + rowIdxW;
-                if (steel_closure_row(rowType[gi])) continue;
+                if (steel_closure_row(rowType[gi]) && steel_cd_is_factored_row(rowIdxW, klCount, track)) continue;
                 float lam = rowLambda[gi];
                 if (lam == 0.0f) continue;
                 bool touches = (rowBlockMeta[gi * 8 + 0] == dofStart && rowBlockMeta[gi * 8 + 1] == n)
@@ -1263,9 +1277,9 @@ inline void steel_cd_solve_thread_body(
         }
     }
 
-    if (totalClosureRows >= m) return;
+    if (totalClosureRows >= m || CP.parallelSweep == 2u) return;
 
-    if (CP.parallelSweep != 0u) {
+    if (CP.parallelSweep == 1u) {
         device float* HaOut = work + inst.haOff;
         device float* LOut = work + inst.lOff;
         device float* dKOut = work + inst.vecOff + 3 * n;
@@ -1281,7 +1295,7 @@ inline void steel_cd_solve_thread_body(
     device float* refinedZ = work + inst.zOff;
     for (int rowIdxW = 0; rowIdxW < m; rowIdxW++) {
         int gi = w * MAX_ROWS + rowIdxW;
-        if (steel_closure_row(rowType[gi])) continue;
+        if (steel_closure_row(rowType[gi]) && steel_cd_is_factored_row(rowIdxW, klCount, track)) continue;
         for (int slot = 0; slot < 2; slot++) {
             if (rowBlockMeta[gi * 8 + slot * 2 + 0] != dofStart || rowBlockMeta[gi * 8 + slot * 2 + 1] != n) {
                 continue;
@@ -1363,6 +1377,7 @@ kernel void steel_closure_direct_solve_thread(
     if (steel_sparse_aborted(P)) return;
 
     const ClosureDirectInstanceGPU inst = instances[gid];
+    if (P.velocityPass == 2 && rowCount[2 * P.worldCount + inst.world] == 0) return;
     const ClosureDirectPlanGPU pl = plans[inst.planIndex];
     const int n = inst.dofCount;
     const int m = rowCount[inst.world];
@@ -1403,7 +1418,7 @@ kernel void steel_closure_direct_reaction_thread(
     device uint* sweepArgs [[buffer(12)]],
     uint gid [[thread_position_in_grid]]
 ) {
-    if (CP.parallelSweep != 0u && gid == 0u) {
+    if (CP.parallelSweep == 1u && gid == 0u) {
         sweepArgs[0] = 0u;
     }
     if (gid >= CP.instanceCount) return;
@@ -1413,6 +1428,7 @@ kernel void steel_closure_direct_reaction_thread(
     const ClosureDirectPlanGPU pl = plans[inst.planIndex];
     const int n = inst.dofCount;
     const int w = inst.world;
+    if (P.velocityPass == 2 && rowCount[2 * P.worldCount + w] == 0) return;
     const int dofStart = inst.dofStart;
     const int klCount = inst.closureCount;
     const int maxSup = pl.maxSupport;
@@ -1448,7 +1464,7 @@ kernel void steel_closure_direct_reaction_thread(
         for (int d = 0; d < n; d++) dv[d] = 0.0f;
         for (int rowIdxW = 0; rowIdxW < m; rowIdxW++) {
             int gi = w * MAX_ROWS + rowIdxW;
-            if (steel_closure_row(rowType[gi])) continue;
+            if (steel_closure_row(rowType[gi]) && steel_cd_is_factored_row(rowIdxW, klCount, track)) continue;
             float lam = rowLambda[gi];
             if (lam == 0.0f) continue;
             bool touches = (rowBlockMeta[gi * 8 + 0] == dofStart && rowBlockMeta[gi * 8 + 1] == n)

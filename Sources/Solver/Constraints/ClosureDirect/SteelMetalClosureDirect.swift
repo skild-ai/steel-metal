@@ -104,6 +104,7 @@ final class SteelMetalClosureDirect {
     private static let parallelSweepMaxL2Bytes = 4 * 1024 * 1024
 
     let modelPlan: SteelClosureDirectModelPlan
+    var hasUnfactoredClosures: Bool { modelPlan.isFactoredClosure.contains(false) }
     private let solvePipeline: MTLComputePipelineState
     private let sweepRowsPipeline: MTLComputePipelineState
     private let reactionPipeline: MTLComputePipelineState
@@ -385,7 +386,8 @@ final class SteelMetalClosureDirect {
         options: SteelOptions,
         simdGroupsPerTG: Int,
         tgStrideFloats: Int,
-        useTG: Bool
+        useTG: Bool,
+        skipSweep: Bool = false
     ) -> ClosureDirectParamsGPU {
         let eps = options.closureDirectEps
         let pivotFloor = 1.0e-4 * min(1.0, eps / 1.0e-3)
@@ -399,20 +401,22 @@ final class SteelMetalClosureDirect {
             simdGroupsPerTG: UInt32(simdGroupsPerTG),
             tgStride: UInt32(tgStrideFloats),
             useTG: useTG ? 1 : 0,
-            parallelSweep: useParallelSweep ? 1 : 0)
+            parallelSweep: skipSweep ? 2 : (useParallelSweep ? 1 : 0))
     }
 
     func encodeSolve(
         _ solver: SteelMetalSolver,
         _ enc: MTLComputeCommandEncoder,
         params: inout SteelMetalSolver.Params,
-        rhs: MTLBuffer
+        rhs: MTLBuffer,
+        skipSweep: Bool = false
     ) {
         var cp = makeParams(
             options: solver.options,
             simdGroupsPerTG: solveSimdGroupsPerTG,
             tgStrideFloats: solveTGStrideFloats,
-            useTG: solveUseTG)
+            useTG: solveUseTG,
+            skipSweep: skipSweep)
         enc.setComputePipelineState(solvePipeline)
         enc.setBytes(&params, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
         enc.setBytes(&cp, length: MemoryLayout<ClosureDirectParamsGPU>.stride, index: 1)
@@ -438,14 +442,14 @@ final class SteelMetalClosureDirect {
                 MTLSize(width: tgCount, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: solveSimdGroupsPerTG * 32, height: 1, depth: 1))
         }
-        if useParallelSweep {
+        if useParallelSweep && !skipSweep {
             enc.setComputePipelineState(sweepRowsPipeline)
             enc.setBytes(&params, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
             enc.setBytes(&cp, length: MemoryLayout<ClosureDirectParamsGPU>.stride, index: 1)
             let sweepBuffers: [MTLBuffer] = [
                 bPlans, bInstances, bPlanInts, bPlanVec2,
                 solver.bRowCount, solver.bRowType, solver.bRowBlockMeta,
-                solver.bRowJ, solver.bRowY, solver.bRowDiag, bWork,
+                solver.bRowJ, solver.bRowY, solver.bRowDiag, bWork, bRowTrack,
             ]
             for (i, b) in sweepBuffers.enumerated() {
                 enc.setBuffer(b, offset: 0, index: i + 2)

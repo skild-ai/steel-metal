@@ -361,6 +361,10 @@ public final class SteelCPUSolver {
     /// Persistent topology state for finite-strength closures. Breakage is
     /// committed after the position solve and takes effect next substep.
     var closureBroken: [Bool]
+    /// Inverse row norm (`1 / |J_r|`) for each closure row when eigenbasis normalization
+    /// is active (1.0 otherwise, 0.0 for zeroed redundant rows), used to convert normalized
+    /// multipliers back to physical forces/torques before fracture evaluation.
+    var closureRowScale: [Float]
     public var brokenClosureCount: Int {
         closureBroken.lazy.filter { $0 }.count
     }
@@ -599,6 +603,9 @@ public final class SteelCPUSolver {
         closureBroken = Array(
             repeating: false,
             count: model.closureBodyA.count)
+        closureRowScale = Array(
+            repeating: 1,
+            count: model.closureBodyA.count * 6)
         patchFrictionAnchors = Array(
             repeating: PatchFrictionAnchor(), count: contactPairWarmCapacity)
         externalPairIdentityLimit = externalCapacity
@@ -634,6 +641,9 @@ public final class SteelCPUSolver {
         closureBroken = Array(
             repeating: false,
             count: model.closureBodyA.count)
+        closureRowScale = Array(
+            repeating: 1,
+            count: model.closureBodyA.count * 6)
         for world in rows.indices {
             for i in 0..<capacity.maxRowsPerWorld {
                 rows[world].lambda[i] = 0

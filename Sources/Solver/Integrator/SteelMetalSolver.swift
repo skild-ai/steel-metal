@@ -1651,7 +1651,29 @@ public final class SteelMetalSolver {
         bRowRest = makeZeros(count: rowsTotal, stride: 4)
         bRowTargetVel = makeZeros(count: rowsTotal, stride: 4)
         bRowDiag = makeZeros(count: rowsTotal, stride: 4)
-        bClosureRowStart = makeZeros(count: model.closureBodyA.count, stride: 8)
+        struct ClosureRowInfoGPU {
+            var meta: SIMD4<Int32>
+            var scale0: SIMD4<Float>
+            var scale1: SIMD4<Float>
+        }
+        var closureRowInfos: [ClosureRowInfoGPU] = []
+        closureRowInfos.reserveCapacity(max(model.closureBodyA.count, 1))
+        for c in 0..<model.closureBodyA.count {
+            let factored: Int32 =
+                (closureDirectPlan != nil && c < closureDirectPlan!.isFactoredClosure.count
+                 && closureDirectPlan!.isFactoredClosure[c]) ? 1 : 0
+            closureRowInfos.append(ClosureRowInfoGPU(
+                meta: SIMD4(0, -1, factored, 0),
+                scale0: SIMD4(1, 1, 1, 1),
+                scale1: SIMD4(1, 1, 0, 0)))
+        }
+        if closureRowInfos.isEmpty {
+            closureRowInfos.append(ClosureRowInfoGPU(
+                meta: SIMD4(0, -1, 0, 0),
+                scale0: SIMD4(1, 1, 1, 1),
+                scale1: SIMD4(1, 1, 0, 0)))
+        }
+        bClosureRowStart = makeBuf(closureRowInfos)
         bClosureFactors = makeZeros(count: model.closureBodyA.count * 36, stride: 4)
         if options.nesterovMomentum {
             bMomentumHistory = makeZeros(count: model.worldCount * maxRows * 2, stride: 4)
@@ -3882,8 +3904,11 @@ public final class SteelMetalSolver {
                 indirectBuffer: bRowDispatchArgs, indirectBufferOffset: 36,
                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         }
-        if !model.closureBodyA.isEmpty {
+        func encodePrepareClosures() {
+            guard !model.closureBodyA.isEmpty else { return }
             enc.setComputePipelineState(prepareClosures)
+            bindPositionParameters()
+            enc.setBuffer(bRowBlockMeta, offset: 0, index: 1)
             enc.setBuffer(bRowJ, offset: 0, index: 4)
             enc.setBuffer(bRowY, offset: 0, index: 5)
             enc.setBuffer(bRowDiag, offset: 0, index: 6)
@@ -3893,6 +3918,9 @@ public final class SteelMetalSolver {
             enc.dispatchThreadgroups(
                 MTLSize(width: model.closureBodyA.count, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        }
+        if closureDirect == nil {
+            encodePrepareClosures()
         }
         propagation?.encodePrepare(self, enc, bind: bindPositionParameters)
         try splitStage("Steel warm start")
@@ -4116,6 +4144,9 @@ public final class SteelMetalSolver {
         }
         if let closureDirect {
             closureDirect.encodeSolve(self, enc, params: &p, rhs: bRowRhs)
+            if closureDirect.hasUnfactoredClosures {
+                encodePrepareClosures()
+            }
         }
         if let pinchBlocks {
             pinchBlocks.encodeDetectAndBuild(self, enc, params: &p)
@@ -4184,6 +4215,7 @@ public final class SteelMetalSolver {
             bindPositionParameters()
             enc.setBuffer(M("closures"), offset: 0, index: 1)
             enc.setBuffer(bWarmStore, offset: 0, index: 2)
+            enc.setBuffer(bClosureRowStart, offset: 0, index: 3)
             dispatch(enc, fractureK, threads: model.closureBodyA.count)
         }
         try splitStage("Steel velocity solve")
@@ -4260,8 +4292,14 @@ public final class SteelMetalSolver {
             dispatchActiveRows(targetSlopes == nil ? velocityRhs : linearizedVelocityRhs!)
 
             encodeContactTrees(&pVel, rhs: bRowRhsU)
+            if let closureDirect {
+                closureDirect.encodeSolve(self, enc, params: &pVel, rhs: bRowRhsU, skipSweep: true)
+            }
             // GS velocity pass continues on the position lambdas + vOut.
             try encodeGS(&pVel, rhs: bRowRhsU)
+            if let closureDirect {
+                closureDirect.encodeReaction(self, enc, params: &pVel)
+            }
             if options.contactWarmStart, options.frictionModel != .steelMetal, let newtonWarmStore {
                 bindPositionParameters()
                 let buffers = [bRowBlockMeta, bRowCount, bRowType, bRowLambda, bWarmStore]
