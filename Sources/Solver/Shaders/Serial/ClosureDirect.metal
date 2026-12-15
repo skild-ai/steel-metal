@@ -596,6 +596,7 @@ kernel void steel_closure_direct_solve(
         }
     }
     simdgroup_barrier(mem_flags::mem_device);
+    if (totalClosureRows == 0) return;
 
     const device float* artL = Lbuf + artLStart[inst.articulation];
     if (CP.useTG != 0u) {
@@ -701,6 +702,9 @@ kernel void steel_closure_direct_sweep_rows(
 
     const int gi = w * MAX_ROWS + rowIdxW;
     const device int* track = rowTrack + inst.rowTrackOff;
+    int totalClosureRows = 0;
+    for (int kl = 0; kl < inst.closureCount; kl++) totalClosureRows += track[kl * 2 + 1];
+    if (totalClosureRows == 0) return;
     if (steel_closure_row(rowType[gi]) && steel_cd_is_factored_row(rowIdxW, inst.closureCount, track)) return;
 
     const int n = inst.dofCount;
@@ -836,6 +840,7 @@ kernel void steel_closure_direct_reaction(
     for (int kl = 0; kl < klCount; kl++) {
         totalClosureRows += track[kl * 2 + 1];
     }
+    if (totalClosureRows == 0) return;
 
     // Fast path: no non-closure rows in this world => dv == 0, publish initLambda directly.
     if (totalClosureRows >= m) {
@@ -1099,6 +1104,7 @@ inline void steel_cd_solve_thread_body(
         track[kl * 2 + 0] = cnt > 0 ? first : -1;
         track[kl * 2 + 1] = cnt;
     }
+    if (totalClosureRows == 0) return;
 
     // 1. Reconstruct sparse ancestor-layout Ha = L^T L from reverse-Cholesky bL.
     const device float* artL = Lbuf + artLStart[inst.articulation];
@@ -1446,6 +1452,7 @@ kernel void steel_closure_direct_reaction_thread(
     for (int kl = 0; kl < klCount; kl++) {
         totalClosureRows += track[kl * 2 + 1];
     }
+    if (totalClosureRows == 0) return;
     if (totalClosureRows >= m) {
         for (int kl = 0; kl < klCount; kl++) {
             int rStart = track[kl * 2 + 0];

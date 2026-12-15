@@ -3629,6 +3629,10 @@ public final class SteelMetalSolver {
             enc.setBuffer(M("worldGravity"), offset: 0, index: 22)
             enc.setBuffer(bFrictionPatches, offset: 0, index: 23)
             enc.setBuffer(pairIdentity, offset: 0, index: 24)
+            enc.setBuffer(M("closures"), offset: 0, index: 25)
+            enc.setBuffer(M("closureWorldStart"), offset: 0, index: 26)
+            enc.setBuffer(bClosureRowStart, offset: 0, index: 27)
+            enc.setBuffer(bBodyQ, offset: 0, index: 28)
             dispatch(enc, updateSleep, threads: model.worldCount)
             hadSleepEnabled = options.sleepEnabled
         }

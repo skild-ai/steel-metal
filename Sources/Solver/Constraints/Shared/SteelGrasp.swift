@@ -92,6 +92,16 @@ extension SteelMetalSolver {
     /// held body relative to its parent in world axes. Without it the rows
     /// only chase the position error, which a Baumgarte recovery clamp limits
     /// to about a metre or radian per second however fast the hand moves.
+    private func wakeClosureSlot(_ slot: Int) {
+        let meta = bModel["closures"]!.contents()
+            .assumingMemoryBound(to: SIMD4<Int32>.self)
+        let header = meta[closureWord(slot, 0)]
+        var bodies: [Int] = []
+        if header.x >= 0 { bodies.append(Int(header.x)) }
+        if header.y >= 0 { bodies.append(Int(header.y)) }
+        if !bodies.isEmpty { wake(bodies: bodies) }
+    }
+
     public func setGraspTargetVelocity(
         slot: Int, linear: F3 = .zero,
         angular: F3 = .zero
@@ -100,6 +110,7 @@ extension SteelMetalSolver {
             .assumingMemoryBound(to: SIMD4<Float>.self)
         words[closureWord(slot, 5)] = SIMD4(linear, words[closureWord(slot, 5)].w)
         words[closureWord(slot, 6)] = SIMD4(angular, 0)
+        if linear != .zero || angular != .zero { wakeClosureSlot(slot) }
     }
 
     /// Weld `body` to `parent` (or to the world when `parent` is negative)
@@ -117,6 +128,7 @@ extension SteelMetalSolver {
         let meta = bModel["closures"]!.contents()
             .assumingMemoryBound(to: SIMD4<Int32>.self)
         var header = meta[closureWord(slot, 0)]
+        let prevParent = Int(header.x), prevBody = Int(header.y)
         let retarget = header.y != Int32(body) || header.x != Int32(parent)
         header.x = Int32(parent < 0 ? -1 : parent)
         header.y = Int32(body)
@@ -131,6 +143,11 @@ extension SteelMetalSolver {
         words[closureWord(slot, 4)] = fracture
         words[closureWord(slot, 5)] = SIMD4(0, 0, 0, words[closureWord(slot, 5)].w)
         words[closureWord(slot, 6)] = .zero
+        var toWake = [body]
+        if parent >= 0 { toWake.append(parent) }
+        if prevBody >= 0 { toWake.append(prevBody) }
+        if prevParent >= 0 { toWake.append(prevParent) }
+        wake(bodies: toWake)
     }
 
     /// Move an active hold's target without disturbing its impulse history.
@@ -139,6 +156,7 @@ extension SteelMetalSolver {
             .assumingMemoryBound(to: SIMD4<Float>.self)
         words[closureWord(slot, 1)] = SIMD4(worldAnchor, 0)
         words[closureWord(slot, 3)] = restRotation.normalized.vector
+        wakeClosureSlot(slot)
     }
 
     /// Release the hold. The body keeps the pose and velocity it had.
@@ -150,6 +168,7 @@ extension SteelMetalSolver {
         fracture.z = 1
         words[closureWord(slot, 4)] = fracture
         clearClosureHistory(slot)
+        wakeClosureSlot(slot)
     }
 
     public func graspIsActive(slot: Int) -> Bool {
