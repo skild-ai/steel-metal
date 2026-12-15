@@ -81,49 +81,121 @@ inline float3 fxinv_point(Pose xf, float3 p) {
     float4 qc = float4(-xf.q.xyz, xf.q.w);
     return frotate(qc, p - xf.p.xyz);
 }
-inline void rod_cable_residual(int dc,
-                               float3 pLin,
-                               float4 qAng,
-                               float4 qRest,
-                               float3 rAc,
-                               float3 vLin,
-                               float3 vAng,
-                               float3 aLin,
-                               float3 aAng,
-                               float3 keLin,
-                               float3 kdLin,
-                               float3 keAng,
-                               float3 kdAng,
-                               float dt,
-                               thread float out[6]) {
+inline void rod_cable_residual_dtheta(int dc,
+                                      float3 pLin,
+                                      float4 qAng,
+                                      float4 qRest,
+                                      float3 rAc,
+                                      float3 vLin,
+                                      float3 vAng,
+                                      float3 aLin,
+                                      float3 aAng,
+                                      float3 keLin,
+                                      float3 kdLin,
+                                      float3 keAng,
+                                      float3 kdAng,
+                                      float dt,
+                                      float3 dtheta,
+                                      thread float out[6]) {
     for (int i = 0; i < 6; ++i) out[i] = 0.0f;
-    RodAngularMeasure ang = rod_angular_measure(qAng);
+    // Exact analytical forward-mode derivative of rod_angular_measure(qAng) along dtheta.
+    float3 t = rod_qrot(qAng, float3(0.0f, 0.0f, 1.0f));
+    float3 dtv = cross(dtheta, t);
+    float denom = 2.0f * (qAng.w * qAng.w + qAng.z * qAng.z);
+    float ddenom = dtv.z;
+    float3 cr = float3(-t.y, t.x, 0.0f);
+    float3 dcr = float3(-dtv.y, dtv.x, 0.0f);
+    float c = length(cr);
+    float3 dCross0 = float3(t.z, 0.0f, -t.x);
+    float3 ddCross0 = float3(dtv.z, 0.0f, -dtv.x);
+    float3 dCross1 = float3(0.0f, t.z, -t.y);
+    float3 ddCross1 = float3(0.0f, dtv.z, -dtv.y);
+
+    float3 bend, dbend, Jw0, dJw0, Jw1, dJw1;
+    if (denom > 1.0e-12f && 2.0f * c <= 20.0f * denom) {
+        float invD = 1.0f / denom;
+        float dInvD = -ddenom * invD * invD;
+        bend = (2.0f * invD) * cr;
+        dbend = (2.0f * dInvD) * cr + (2.0f * invD) * dcr;
+        Jw0 = (2.0f * invD) * dCross0 + (bend.x * invD) * cr;
+        dJw0 = (2.0f * dInvD) * dCross0 + (2.0f * invD) * ddCross0
+             + (dbend.x * invD + bend.x * dInvD) * cr + (bend.x * invD) * dcr;
+        Jw1 = (2.0f * invD) * dCross1 + (bend.y * invD) * cr;
+        dJw1 = (2.0f * dInvD) * dCross1 + (2.0f * invD) * ddCross1
+             + (dbend.y * invD + bend.y * dInvD) * cr + (bend.y * invD) * dcr;
+    } else {
+        float invC = (c > 1.0e-12f) ? (1.0f / c) : 0.0f;
+        float3 unit = (c > 1.0e-12f) ? (cr * invC) : float3(1.0f, 0.0f, 0.0f);
+        float dcVal = (c > 1.0e-12f) ? dot(unit, dcr) : 0.0f;
+        float3 dunit = (c > 1.0e-12f) ? ((dcr - unit * dcVal) * invC) : float3(0.0f);
+        bend = 20.0f * unit;
+        float gain = 20.0f / max(c, 1.0e-3f);
+        float dgain = (c > 1.0e-3f) ? (-gain * dcVal / c) : 0.0f;
+        float p00 = 1.0f - unit.x * unit.x;
+        float p01 = -unit.x * unit.y;
+        float p11 = 1.0f - unit.y * unit.y;
+        float dp00 = -2.0f * unit.x * dunit.x;
+        float dp01 = -(dunit.x * unit.y + unit.x * dunit.y);
+        float dp11 = -2.0f * unit.y * dunit.y;
+        float3 v0 = p00 * dCross0 + p01 * dCross1;
+        float3 dv0 = dp00 * dCross0 + p00 * ddCross0 + dp01 * dCross1 + p01 * ddCross1;
+        float3 v1 = p01 * dCross0 + p11 * dCross1;
+        float3 dv1 = dp01 * dCross0 + p01 * ddCross0 + dp11 * dCross1 + p11 * ddCross1;
+        Jw0 = gain * v0;
+        dJw0 = dgain * v0 + gain * dv0;
+        Jw1 = gain * v1;
+        dJw1 = dgain * v1 + gain * dv1;
+    }
+
+    float twist;
+    float3 Jw2, dJw2;
+    if (denom > 1.0e-12f) {
+        float invD = 1.0f / denom;
+        float dInvD = -ddenom * invD * invD;
+        twist = atan2(2.0f * qAng.z * qAng.w, qAng.w * qAng.w - qAng.z * qAng.z);
+        Jw2 = float3(t.x * invD, t.y * invD, 1.0f);
+        dJw2 = float3(dtv.x * invD + t.x * dInvD, dtv.y * invD + t.y * dInvD, 0.0f);
+    } else {
+        float3 normal = rod_qrot(qAng, float3(1.0f, 0.0f, 0.0f));
+        twist = atan2(-normal.y, normal.x);
+        Jw2 = t;
+        dJw2 = dtv;
+    }
+
     RodAngularMeasure ref = rod_angular_measure(qRest);
-    float3 a0 = rod_angle_delta(ang.alpha, ref.alpha);
+    float3 a0 = rod_angle_delta(float3(bend.x, bend.y, twist), ref.alpha);
+    float3 dAlpha = float3(dot(Jw0, dtheta), dot(Jw1, dtheta), dot(Jw2, dtheta));
     float3 wTot = vAng + dt * aAng;
-    float3 rateAng = float3(dot(ang.JwRow0, wTot), dot(ang.JwRow1, wTot), dot(ang.JwRow2, wTot));
-    float3 fAng;
+    float3 rateAng = float3(dot(Jw0, wTot), dot(Jw1, wTot), dot(Jw2, wTot));
+    float3 dRateAng = float3(dot(dJw0, wTot), dot(dJw1, wTot), dot(dJw2, wTot));
+    float3 fAng, dFAng;
     for (int i = 0; i < 3; ++i) {
         float dEff = kdAng[i] + dt * keAng[i];
         fAng[i] = keAng[i] * a0[i] + dEff * rateAng[i];
+        dFAng[i] = keAng[i] * dAlpha[i] + dEff * dRateAng[i];
     }
-    float3 tauAng = ang.JwRow0 * fAng.x + ang.JwRow1 * fAng.y + ang.JwRow2 * fAng.z;
+    float3 dTauAng = (dJw0 * fAng.x + Jw0 * dFAng.x)
+                   + (dJw1 * fAng.y + Jw1 * dFAng.y)
+                   + (dJw2 * fAng.z + Jw2 * dFAng.z);
     if (dc == 3) {
-        out[0] = tauAng.x; out[1] = tauAng.y; out[2] = tauAng.z;
+        out[0] = dTauAng.x; out[1] = dTauAng.y; out[2] = dTauAng.z;
     } else {
         float3 lever = frotate(qAng, rAc);
+        float3 dlever = cross(dtheta, lever);
         float3 vTot = vLin + dt * aLin;
         float3 rateLin = vTot + cross(lever, wTot);
-        float3 fLin;
+        float3 dRateLin = cross(dlever, wTot);
+        float3 fLin, dFLin;
         for (int i = 0; i < 3; ++i) {
             float dEff = kdLin[i] + dt * keLin[i];
             fLin[i] = keLin[i] * pLin[i] + dEff * rateLin[i];
+            dFLin[i] = dEff * dRateLin[i];
         }
-        float3 tauLin = cross(fLin, lever);
-        out[0] = fLin.x; out[1] = fLin.y; out[2] = fLin.z;
-        out[3] = tauLin.x + tauAng.x;
-        out[4] = tauLin.y + tauAng.y;
-        out[5] = tauLin.z + tauAng.z;
+        float3 dTauLin = cross(dFLin, lever) + cross(fLin, dlever);
+        out[0] = dFLin.x; out[1] = dFLin.y; out[2] = dFLin.z;
+        out[3] = dTauLin.x + dTauAng.x;
+        out[4] = dTauLin.y + dTauAng.y;
+        out[5] = dTauLin.z + dTauAng.z;
     }
 }
 inline void general_motion(FreeLink t,
@@ -359,16 +431,11 @@ kernel void free_inverse_differential(constant Config& c [[buffer(0)]],
                         result[d + 3] += tL.x; result[d + 4] += tL.y; result[d + 5] += tL.z;
                     } else {
                         int aIdx = kLocal - angOff;
-                        const float eps = 1.0e-4f;
                         float3 eAxis = float3(aIdx == 0, aIdx == 1, aIdx == 2);
-                        float4 qPlus = normalize(fqmul(float4(0.5f * eps * eAxis, 1.0f), qAng));
-                        float4 qMinus = normalize(fqmul(float4(-0.5f * eps * eAxis, 1.0f), qAng));
-                        float rPlus[6], rMinus[6];
-                        rod_cable_residual(dc, pLin, qPlus, qRest, rAc, vLin, vAng, aLin, aAng, keLin, kdLin, keAng, kdAng, p.dt, rPlus);
-                        rod_cable_residual(dc, pLin, qMinus, qRest, rAc, vLin, vAng, aLin, aAng, keLin, kdLin, keAng, kdAng, p.dt, rMinus);
-                        float inv2Eps = 0.5f / eps;
+                        float dR[6];
+                        rod_cable_residual_dtheta(dc, pLin, qAng, qRest, rAc, vLin, vAng, aLin, aAng, keLin, kdLin, keAng, kdAng, p.dt, eAxis, dR);
                         for (int r = 0; r < dc; ++r)
-                            result[d + r] += (rPlus[r] - rMinus[r]) * inv2Eps;
+                            result[d + r] += dR[r];
                     }
                 }
             }
