@@ -84,6 +84,10 @@
  *
  * Version 9 (from 8): steel_sim_desc gained pinch_blocks; steel_sim_step_encoded
  * was added for device-encoded rollouts on both serial and colored solvers.
+ *
+ * Version 10 (from 9): steel_link_info gained principal_rotation[4] (unit
+ * quaternion xyzw from the authored link frame to the solver's principal-axis
+ * inertia frame; authored rotation = body_rotation * conj(principal_rotation)).
  * Recompile C clients and check steel_abi_version() before initializing any descriptors.
  */
 #ifndef STEEL_H
@@ -97,7 +101,7 @@ extern "C" {
 #endif
 
 /* See the version history above. */
-#define STEEL_ABI_VERSION 9u
+#define STEEL_ABI_VERSION 10u
 
 typedef int32_t steel_status;
 enum {
@@ -486,6 +490,11 @@ typedef struct steel_link_info {
     int32_t driven;       /* nonzero when target_ke or target_kd is nonzero */
     float limit_lower, limit_upper;
     float effort_limit;
+    /* Unit quaternion (x, y, z, w) from the authored link frame to the solver's
+       principal-axis inertia frame. Identity (0, 0, 0, 1) when the authored
+       inertia is already diagonal. Convert STEEL_BUFFER_BODY_ROTATION back to
+       the authored link frame via: q_authored = q_body * conj(principal_rotation). */
+    float principal_rotation[4];
 } steel_link_info;
 
 steel_status steel_model_get_link_info(const steel_model* model, uint32_t link, steel_link_info* out);
@@ -508,8 +517,10 @@ enum {
        frame (x, y, z, 0), from forward kinematics of joint_q. Links are in
        model order (articulation by articulation, parents first). */
     STEEL_BUFFER_BODY_POSITION = 5,
-    /* output [worlds, links_per_world, 4]: each link's orientation, a unit
-       quaternion (x, y, z, w). Same layout as the renderer's pose buffers. */
+    /* output [worlds, links_per_world, 4]: each link's orientation in the
+       solver's principal-axis inertia frame, a unit quaternion (x, y, z, w).
+       Multiply on the right by conj(steel_link_info.principal_rotation) to
+       recover the authored link frame orientation. */
     STEEL_BUFFER_BODY_ROTATION = 6,
     /* input [worlds, links_per_world, 6]: world force xyz [N] and torque xyz
        about the body centre of mass [N m]. Held until overwritten. */

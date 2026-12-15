@@ -165,9 +165,11 @@ class LinkLayout:
     driven: bool
     limits: tuple[float, float]
     effort_limit: float
+    principal_rotation: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
 
     @staticmethod
     def _from(index: int, info: native.LinkInfo) -> "LinkLayout":
+        pr = info.principal_rotation
         return LinkLayout(index=index, name=(info.name or b"").decode(), joint_name=(info.joint_name or b"").decode(),
                           joint=native.JOINT_NAMES[info.joint_type], parent=int(info.parent),
                           articulation=int(info.articulation),
@@ -175,7 +177,8 @@ class LinkLayout:
                           dofs=slice(int(info.dof_start), int(info.dof_start + info.dof_count)),
                           shape_count=int(info.shape_count), driven=bool(info.driven),
                           limits=(float(info.limit_lower), float(info.limit_upper)),
-                          effort_limit=float(info.effort_limit))
+                          effort_limit=float(info.effort_limit),
+                          principal_rotation=(float(pr[0]), float(pr[1]), float(pr[2]), float(pr[3])))
 
 
 class Joint:
@@ -543,8 +546,29 @@ class Sim:
 
     @property
     def body_rotation(self) -> Buffer:
-        """[worlds, links, 4]: each link's orientation as a unit quaternion (x, y, z, w) (output)."""
+        """[worlds, links, 4]: each link's orientation in the solver's principal-axis inertia frame
+        as a unit quaternion (x, y, z, w) (zero-copy output). Use ``authored_body_rotation()`` or
+        multiply on the right by ``conj(link.principal_rotation)`` to recover the authored link frame."""
         return self._buffers["body_rotation"]
+
+    def authored_body_rotation(self) -> np.ndarray:
+        """Return ``[worlds, links, 4]`` unit quaternions ``(x, y, z, w)`` in the authored link frame.
+
+        Imported scenes with off-diagonal inertia tensors are compiled into each link's principal-axis
+        frame, so the zero-copy ``body_rotation`` buffer reports the principal frame. This method
+        applies ``q_authored = q_body * conj(link.principal_rotation)`` (normalized) for every link."""
+        q = self.body_rotation.numpy()
+        pr = np.asarray([link.principal_rotation for link in self.links], dtype=np.float32)  # [L, 4]
+        # Conjugate of principal_rotation: (-rx, -ry, -rz, rw)
+        rx, ry, rz, rw = -pr[:, 0], -pr[:, 1], -pr[:, 2], pr[:, 3]
+        qx, qy, qz, qw = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
+        ox = qw * rx + qx * rw + qy * rz - qz * ry
+        oy = qw * ry - qx * rz + qy * rw + qz * rx
+        oz = qw * rz + qx * ry - qy * rx + qz * rw
+        ow = qw * rw - qx * rx - qy * ry - qz * rz
+        out = np.stack((ox, oy, oz, ow), axis=-1)
+        norms = np.linalg.norm(out, axis=-1, keepdims=True)
+        return np.where(norms > 0, out / norms, out)
 
     @property
     def target_pos(self) -> Buffer:

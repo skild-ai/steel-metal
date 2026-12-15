@@ -724,6 +724,10 @@ final class SteelModelBuilder {
         info.limit_lower = record.desc.limit_lower
         info.limit_upper = record.desc.limit_upper
         info.effort_limit = record.desc.effort_limit
+        let r = (imported?.layout.principalRotation.indices.contains(link) == true)
+            ? imported!.layout.principalRotation[link]
+            : Quat(real: 1, imag: .zero)
+        info.principal_rotation = (r.imag.x, r.imag.y, r.imag.z, r.real)
         return info
     }
 }
@@ -1462,6 +1466,10 @@ extension SteelSimulation {
         info.limit_lower = record.desc.limit_lower
         info.limit_upper = record.desc.limit_upper
         info.effort_limit = record.desc.effort_limit
+        let r = principalRotation.indices.contains(link)
+            ? principalRotation[link]
+            : Quat(real: 1, imag: .zero)
+        info.principal_rotation = (r.imag.x, r.imag.y, r.imag.z, r.real)
         return info
     }
 }

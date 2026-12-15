@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .errors import raise_for_status
 
-ABI_VERSION = 9
+ABI_VERSION = 10
 
 
 class BackwardRecordFlag(IntFlag):
@@ -145,6 +145,7 @@ class LinkInfo(ctypes.Structure):
         ("limit_lower", ctypes.c_float),
         ("limit_upper", ctypes.c_float),
         ("effort_limit", ctypes.c_float),
+        ("principal_rotation", ctypes.c_float * 4),
     ]
 
 
