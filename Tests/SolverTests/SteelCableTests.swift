@@ -545,15 +545,18 @@ final class SteelCableTests: XCTestCase {
             // With lamN == 0, tangential friction must be released (zero braking on vx).
             XCTAssertEqual(s.qd[0], vxBeforeLift, accuracy: 2e-2,
                            "unloaded contact (warmStart=\(warmStart)) should release friction cleanly")
-            // Also verify RodTree's stored contact units have lamT1 == lamT2 == 0 wherever lamN == 0.
+            // Also verify RodTree's stored contact units have lamT1 == lamT2 == 0 wherever lamN == 0
+            // (when bUnits is CPU-readable; placement sparse buffers are GPU-private).
             let rodTree = try XCTUnwrap(gpu.rodTree)
-            let unitCount = Int(gpu.bRowCount.contents().assumingMemoryBound(to: Int32.self)[0])
-            let unitPtr = rodTree.bUnits.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-            for u in 0..<unitCount {
-                let solve = unitPtr[u * 7 + 6] // solve = (diagT2, lamN, lamT1, lamT2)
-                if solve.y == 0 {
-                    XCTAssertEqual(solve.z, 0, accuracy: 1e-7, "lamT1 must be 0 when lamN == 0")
-                    XCTAssertEqual(solve.w, 0, accuracy: 1e-7, "lamT2 must be 0 when lamN == 0")
+            if rodTree.bUnits.storageMode == .shared {
+                let unitCount = Int(gpu.bRowCount.contents().assumingMemoryBound(to: Int32.self)[0])
+                let unitPtr = rodTree.bUnits.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+                for u in 0..<unitCount {
+                    let solve = unitPtr[u * 7 + 6] // solve = (diagT2, lamN, lamT1, lamT2)
+                    if solve.y == 0 {
+                        XCTAssertEqual(solve.z, 0, accuracy: 1e-7, "lamT1 must be 0 when lamN == 0")
+                        XCTAssertEqual(solve.w, 0, accuracy: 1e-7, "lamT2 must be 0 when lamN == 0")
+                    }
                 }
             }
         }
@@ -701,6 +704,49 @@ final class SteelCableTests: XCTestCase {
         rodSolver.options.contactRegularization = 0.05
         rodSolver.upload(compiled.initialState)
         XCTAssertThrowsError(try rodSolver.run(steps: 1, dt: 1.0 / 120.0))
+    }
+
+    // MARK: - 15. RodTree Metal 4 placement sparse row buffers (grow & replay)
+
+    func testRodTreeSparseRowBuffersGrowAndReplay() throws {
+        let worldCount = 16
+        var desc = SceneDescription(name: "rod_sparse")
+        desc.worldCount = worldCount
+        desc.gravity = SIMD3(0, 0, -9.81)
+        desc.solver.articulatedContactResponse = .propagation
+        desc.solver.options.iterations = 12
+        desc.solver.options.contactRegularization = 0
+        desc.solver.options.contactWarmStart = true
+        desc.shapes.append(.ground(friction: 0.6))
+        let pts = (0...16).map { i in SIMD3<Double>(Double(i) * 0.05, 0, 0.015) }
+        for w in 0..<worldCount {
+            let cable = desc.addCable(
+                name: "sparse_cable_w\(w)", points: pts, radius: 0.015, density: 1000,
+                material: .init(stretchRigidity: 1e5, bendRigidity: 20.0, twistRigidity: 20.0,
+                                stretchDamping: 0.5, bendDamping: 0.1, twistDamping: 0.1)
+            )
+            for b in cable.bodyIndices { desc.bodies[b].world = w }
+        }
+        let compiled = try SceneCompiler.compile(desc)
+        // Large virtual row budget (2048) with 16 worlds so Metal 4 placement sparse buffers activate.
+        let cap = SteelCapacity(maxRowsPerWorld: 2048, maxContactPairsPerWorld: 128)
+        let gpu = try SteelMetalSolver(
+            model: compiled.model, options: compiled.options, capacity: cap,
+            articulatedContactResponse: .propagation)
+        XCTAssertNotNil(gpu.rodTree)
+        let initialMapped = gpu.mappedRowCapacity
+        var state = compiled.initialState
+        gpu.upload(state)
+        try gpu.run(steps: 10, dt: 1.0 / 120.0)
+        gpu.download(into: &state)
+        XCTAssertTrue(state.q.allSatisfy(\.isFinite))
+        if gpu.usesSparseRowBuffers {
+            XCTAssertGreaterThan(gpu.sparseRowVirtualBytes, 0)
+            XCTAssertGreaterThan(gpu.sparseRowResidentBytes, 0)
+            XCTAssertLessThan(gpu.sparseRowResidentBytes, gpu.sparseRowVirtualBytes,
+                              "RodTree sparse buffers should keep physical memory well below virtual budget")
+            XCTAssertGreaterThanOrEqual(gpu.mappedRowCapacity, initialMapped)
+        }
     }
 }
 

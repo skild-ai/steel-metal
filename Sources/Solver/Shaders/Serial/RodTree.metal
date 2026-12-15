@@ -857,13 +857,13 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
         return;
 
     const uint maxUnitsPerWorld = collectConfig.x;
+    const uint activeUnitsCap = min(maxUnitsPerWorld, max(P.mappedMaxRows, 1u));
     const uint maxClosRowsPerWorld = collectConfig.y;
     const uint curWarmStep = collectConfig.z;
     const bool hasClosures = (collectConfig.w != 0u);
     const bool useWarm = (curWarmStep > 1u && P.warmDecay > 0.0f);
     const uint prevBank = (curWarmStep - 1u) & 1u;
-    const int prevWarmCount = useWarm ? warmCounts[prevBank * P.worldCount + w] : 0;
-    device RodWarmEntry* prevWarm = warmEntries + (prevBank * P.worldCount + w) * maxUnitsPerWorld;
+    const int prevWarmCount = useWarm ? min(warmCounts[prevBank * P.worldCount + w], int(activeUnitsCap)) : 0;
 
     // Clear per-world marks for this world's articulations/joints/bodies.
     int a0 = artWorldStart[w], a1 = artWorldStart[w + 1];
@@ -882,9 +882,6 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
     int totalDemanded = 0;
     int twoCount = 0;
     int p0 = worldPairStart[w], p1 = worldPairStart[w + 1];
-    device RodContactUnit* out = units + w * maxUnitsPerWorld;
-    device int* wNext = unitNext + w * maxUnitsPerWorld;
-    device int* wTwo = twoBodyUnits + w * maxUnitsPerWorld;
     for (int pair = p0; pair < p1; ++pair) {
         int bA = pairBodyA[pair];
         int bB = pairBodyB[pair];
@@ -895,7 +892,7 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
             if (c.normal.w == 0.0f)
                 continue;
             totalDemanded += 1;
-            if (uint(count) >= maxUnitsPerWorld)
+            if (uint(count) >= activeUnitsCap)
                 continue;
             float3 n = c.normal.xyz;
             float phi = dot(c.pointB.xyz - c.pointA.xyz, n);
@@ -927,10 +924,11 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                 int best = -1;
                 float bestD2 = 0.0004f; // (2 cm)^2 spatial matching threshold
                 for (int k = 0; k < prevWarmCount; ++k) {
-                    int4 key = prevWarm[k].key;
+                    uint wSlot = uint(k) * P.worldCount + w;
+                    int4 key = warmEntries[wSlot].key;
                     if (key.z != int(curWarmStep - 1u)) continue;
                     if (key.x != bA || key.y != bB) continue;
-                    float3 dp = worldPos - prevWarm[k].posAndLamN.xyz;
+                    float3 dp = worldPos - warmEntries[wSlot].posAndLamN.xyz;
                     float d2 = dot(dp, dp);
                     if (d2 <= bestD2) {
                         bestD2 = d2;
@@ -938,9 +936,10 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                     }
                 }
                 if (best >= 0) {
-                    prevWarm[best].key.z = 0; // consume so no other contact reuses it
-                    float lamN0 = max(prevWarm[best].posAndLamN.w * P.warmDecay, 0.0f);
-                    float3 fOld = prevWarm[best].worldFric.xyz * P.warmDecay;
+                    uint bSlot = uint(best) * P.worldCount + w;
+                    warmEntries[bSlot].key.z = 0; // consume so no other contact reuses it
+                    float lamN0 = max(warmEntries[bSlot].posAndLamN.w * P.warmDecay, 0.0f);
+                    float3 fOld = warmEntries[bSlot].worldFric.xyz * P.warmDecay;
                     float lamT1_0 = dot(fOld, t1);
                     float lamT2_0 = dot(fOld, t2);
                     float limit = mu * lamN0;
@@ -968,15 +967,16 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
             u.tangent2 = float4(t2, 0.0f);
             u.solve = seed;
             int idx = count++;
-            out[idx] = u;
+            uint uSlot = uint(idx) * P.worldCount + w;
+            units[uSlot] = u;
             if (bA >= 0 && bB < 0) {
-                wNext[idx] = bodyUnitHead[bA];
+                unitNext[uSlot] = bodyUnitHead[bA];
                 bodyUnitHead[bA] = idx;
             } else if (bB >= 0 && bA < 0) {
-                wNext[idx] = bodyUnitHead[bB];
+                unitNext[uSlot] = bodyUnitHead[bB];
                 bodyUnitHead[bB] = idx;
             } else if (bA >= 0 && bB >= 0) {
-                wTwo[twoCount++] = idx;
+                twoBodyUnits[uint(twoCount++) * P.worldCount + w] = idx;
             }
 
             if (bA >= 0) {
@@ -1003,7 +1003,11 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
     }
     rowCount[w] = count;
     rowCount[P.worldCount + w] = totalDemanded;
-    if (totalDemanded > int(maxUnitsPerWorld)) {
+    if (totalDemanded > int(activeUnitsCap)) {
+        if (activeUnitsCap < maxUnitsPerWorld) {
+            device atomic_uint* growDemand = (device atomic_uint*)(rowCount + P.worldCount * 4u);
+            atomic_fetch_max_explicit(growDemand, uint(totalDemanded), memory_order_relaxed);
+        }
         device atomic_uint* overStep = (device atomic_uint*)(rowCount + P.worldCount * 4u + 1u);
         uint expected = 0u;
         atomic_compare_exchange_weak_explicit(overStep, &expected, P.stepIndex + 1u, memory_order_relaxed, memory_order_relaxed);
@@ -1328,9 +1332,7 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
     const uint nThreadsInWorld = multiSimd ? (simdsPerWorld * 32u) : 32u;
     const uint simdInWorld = multiSimd ? simdGroup : 0u;
 
-    device RodContactUnit* wUnits = units + w * maxUnitsPerWorld;
-    const device int* wNext = unitNext + w * maxUnitsPerWorld;
-    const device int* wTwo = twoBodyUnits + w * maxUnitsPerWorld;
+    const uint wCount = P.worldCount;
     device RodClosureRow* wClos = closureRows + w * maxClosRowsPerWorld;
     const int twoCount = worldTwoBodyCount[w];
     const int a0 = artWorldStart[w], a1 = artWorldStart[w + 1];
@@ -1338,7 +1340,8 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
 
     // Precompute contact diagonals in parallel across all threads in this world!
     for (int i = int(tidInWorld); i < unitCount; i += int(nThreadsInWorld)) {
-        RodContactUnit u = wUnits[i];
+        uint uSlot = uint(i) * wCount + w;
+        RodContactUnit u = units[uSlot];
         int bA = u.bodies.x, bB = u.bodies.y;
         float dN = P.cfm, dT1 = P.cfm, dT2 = P.cfm;
         if (bA >= 0) {
@@ -1353,9 +1356,9 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
             dT1 += rod_contact_diag(RB, u.tangent1.xyz, u.rB.xyz);
             dT2 += rod_contact_diag(RB, u.tangent2.xyz, u.rB.xyz);
         }
-        wUnits[i].tangent1.w = dN;
-        wUnits[i].tangent2.w = dT1;
-        wUnits[i].solve.x = dT2;
+        units[uSlot].tangent1.w = dN;
+        units[uSlot].tangent2.w = dT1;
+        units[uSlot].solve.x = dT2;
     }
 
     // Precompute closure row diagonals in parallel.
@@ -1395,7 +1398,7 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
     if (curWarmStep > 1u && P.warmDecay > 0.0f && unitCount > 0) {
         if (tidInWorld == 0) {
             for (int i = 0; i < unitCount; ++i) {
-                RodContactUnit u = wUnits[i];
+                RodContactUnit u = units[uint(i) * wCount + w];
                 float lamN = u.solve.y, lamT1 = u.solve.z, lamT2 = u.solve.w;
                 if (lamN == 0.0f && lamT1 == 0.0f && lamT2 == 0.0f) continue;
                 float3 f = lamN * u.normal.xyz + lamT1 * u.tangent1.xyz + lamT2 * u.tangent2.xyz;
@@ -1488,8 +1491,9 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
             for (int k = 0; k < 6; ++k) bt[k] = bodyTwists[uint(b) * 6u + k];
             float imp[6] = {0, 0, 0, 0, 0, 0};
 
-            for (int idx = head; idx >= 0; idx = wNext[idx]) {
-                RodContactUnit u = wUnits[idx];
+            for (int idx = head; idx >= 0; idx = unitNext[uint(idx) * wCount + w]) {
+                uint uSlot = uint(idx) * wCount + w;
+                RodContactUnit u = units[uSlot];
                 bool isA = (u.bodies.x == b);
                 float sgn = isA ? -1.0f : 1.0f;
                 float3 arm = isA ? u.rA.xyz : u.rB.xyz;
@@ -1551,9 +1555,9 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
                         }
                     }
                 }
-                wUnits[idx].solve.y = lamN;
-                wUnits[idx].solve.z = lamT1;
-                wUnits[idx].solve.w = lamT2;
+                units[uSlot].solve.y = lamN;
+                units[uSlot].solve.z = lamT1;
+                units[uSlot].solve.w = lamT2;
             }
             for (int k = 0; k < 6; ++k) {
                 bodyTwists[uint(b) * 6u + k] = bt[k];
@@ -1568,8 +1572,9 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
                 int subIters = (pinchBlocksEnabled && twoCount <= 32) ? 4 : 1;
                 for (int sub = 0; sub < subIters; ++sub) {
                 for (int ti = 0; ti < twoCount; ++ti) {
-                    int i = wTwo[ti];
-                    RodContactUnit u = wUnits[i];
+                    int i = twoBodyUnits[uint(ti) * wCount + w];
+                    uint uSlot = uint(i) * wCount + w;
+                    RodContactUnit u = units[uSlot];
                     int bA = u.bodies.x, bB = u.bodies.y;
                     float3 vA = float3(bodyTwists[bA * 6 + 0], bodyTwists[bA * 6 + 1], bodyTwists[bA * 6 + 2]) + cross(float3(bodyTwists[bA * 6 + 3], bodyTwists[bA * 6 + 4], bodyTwists[bA * 6 + 5]), u.rA.xyz);
                     float3 vB = float3(bodyTwists[bB * 6 + 0], bodyTwists[bB * 6 + 1], bodyTwists[bB * 6 + 2]) + cross(float3(bodyTwists[bB * 6 + 3], bodyTwists[bB * 6 + 4], bodyTwists[bB * 6 + 5]), u.rB.xyz);
@@ -1617,9 +1622,9 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
                             rod_apply_local_twist(bodyTwists, bodyRespSplit + uint(bB) * 36u, bB, +1.0f, fDir, u.rB.xyz, bodyImpulses);
                         }
                     }
-                    wUnits[i].solve.y = lamN;
-                    wUnits[i].solve.z = lamT1;
-                    wUnits[i].solve.w = lamT2;
+                    units[uSlot].solve.y = lamN;
+                    units[uSlot].solve.z = lamT1;
+                    units[uSlot].solve.w = lamT2;
                 }
                 }
             }
@@ -1775,20 +1780,20 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
     // Store contact-matched world-space warmstart impulses for next substep.
     if (curWarmStep > 0u) {
         uint currBank = curWarmStep & 1u;
-        device RodWarmEntry* currWarm = warmEntries + (currBank * P.worldCount + w) * maxUnitsPerWorld;
         for (int i = int(tidInWorld); i < unitCount; i += int(nThreadsInWorld)) {
-            RodContactUnit u = wUnits[i];
+            uint uSlot = uint(i) * wCount + w;
+            RodContactUnit u = units[uSlot];
             int bA = u.bodies.x, bB = u.bodies.y;
             float3 pA = (bA >= 0) ? (bodyComWorld[bA].xyz + u.rA.xyz) : (bodyComWorld[bB].xyz + u.rB.xyz);
             float3 pB = (bB >= 0) ? (bodyComWorld[bB].xyz + u.rB.xyz) : pA;
             float3 worldPos = 0.5f * (pA + pB);
             float3 fWorld = (u.solve.y > 0.0f) ? (u.solve.z * u.tangent1.xyz + u.solve.w * u.tangent2.xyz) : float3(0.0f);
-            currWarm[i].key = int4(bA, bB, int(curWarmStep), 0);
-            currWarm[i].posAndLamN = float4(worldPos, u.solve.y);
-            currWarm[i].worldFric = float4(fWorld, 0.0f);
+            warmEntries[uSlot].key = int4(bA, bB, int(curWarmStep), 0);
+            warmEntries[uSlot].posAndLamN = float4(worldPos, u.solve.y);
+            warmEntries[uSlot].worldFric = float4(fWorld, 0.0f);
         }
         if (tidInWorld == 0) {
-            warmCounts[currBank * P.worldCount + w] = unitCount;
+            warmCounts[currBank * wCount + w] = unitCount;
         }
     }
 }

@@ -1244,11 +1244,6 @@ public final class SteelMetalSolver {
                 + (model.coordCount + model.dofCount) * MemoryLayout<Float>.stride
             bCableState = makeZeros(count: max(stateBytes, 16), stride: 1)
         }
-        if useRodTree {
-            let maxUnits = max(capacity.maxRowsPerWorld, 1)
-            rodTree = try SteelMetalRodTree(
-                device: dev, library: library, model: model, maxUnitsPerWorld: maxUnits)
-        }
         if !groupedArticulations.isEmpty { bModel["groupedMassFactorArticulations"] = makeBuf(groupedArticulations) }
         if let sparseMassPlan { bModel["sparseMassPlan"] = makeBuf(sparseMassPlan.data) }
         bModel["jointType"] = makeBuf(model.jointType)
@@ -1684,6 +1679,12 @@ public final class SteelMetalSolver {
             if largeDynamics {
                 bModel["largeDynamicsScratch"] = makeZeros(count: 24 * model.jointCount + 2 * model.dofCount, stride: 4)
             }
+            let maxUnits = max(capacity.maxRowsPerWorld, 1)
+            rodTree = try SteelMetalRodTree(
+                device: dev, library: library, model: model, maxUnitsPerWorld: maxUnits,
+                makeRowBuffer: { bytesPerRow, label in
+                    try makeSparseOrDenseRowBuffer(bytesPerRow: bytesPerRow, label: label)
+                })
         } else if largeDynamics {
             func deviceFloats(_ count: Int, name: String) throws -> MTLBuffer {
                 let bytes = max(count * MemoryLayout<Float>.stride, 16)
