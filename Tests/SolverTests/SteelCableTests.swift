@@ -748,6 +748,155 @@ final class SteelCableTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(gpu.mappedRowCapacity, initialMapped)
         }
     }
+
+    // MARK: - 16. Serial backward tape finite-difference verification (extensible & inextensible cables)
+
+    func testCableBackwardTapeMatchesFiniteDifferences() throws {
+        let dt: Float = 0.002
+        for inextensible in [true, false] {
+            var desc = SceneDescription(name: "cable_bw_\(inextensible)")
+            desc.gravity = SIMD3(0, 0, -9.81)
+            desc.solver.articulatedContactResponse = .immediate
+            desc.solver.options.iterations = 8
+            desc.solver.options.contactRegularization = 0
+            // 2-segment pinned cantilever (1 active cable joint: 3 DOFs inextensible or 6 DOFs extensible)
+            let pts: [SIMD3<Double>] = [
+                SIMD3(0.0, 0.0, 0.5),
+                SIMD3(0.2, 0.0, 0.5),
+                SIMD3(0.38, 0.06, 0.44),
+            ]
+            let mat = SceneDescription.CableMaterial(
+                stretchRigidity: 200.0, shearRigidity: 120.0,
+                bendRigidity: 1.5, twistRigidity: 1.0,
+                stretchDamping: 0.2, shearDamping: 0.15,
+                bendDamping: 0.02, twistDamping: 0.015
+            )
+            _ = desc.addCable(
+                name: "bw_cable", points: pts, inextensible: inextensible, pinStart: true,
+                radius: 0.015, density: 1000, material: mat
+            )
+            let compiled = try SceneCompiler.compile(desc)
+            var s0 = compiled.initialState
+            let n = compiled.model.dofCount
+            for i in 0..<n { s0.qd[i] = 0.25 * Float(i + 1) - 0.3 }
+            let tau0 = (0..<n).map { Float($0 + 1) * 0.1 }
+            s0.appliedTau = tau0
+
+            let resident = try SteelResidentSolver(
+                model: compiled.model, initialState: s0, options: compiled.options)
+            let tape = try SteelBackwardTape(resident: resident)
+            try tape.record(substeps: 1, dt: dt) {
+                try resident.run(steps: 1, dt: dt)
+            }
+
+            // Seed dL/dq_next = 0 and dL/dqd_next = seedV to check velocity & torque & pose gradients,
+            // and also seed dL/dq_next = seedQ!
+            let seedQ = (0..<n).map { Float($0 % 3 + 1) * 0.4 }
+            let seedV = (0..<n).map { Float(($0 + 1) % 3 + 1) * 0.7 }
+            let dev = resident.solver.device
+            let seedBuf = dev.makeBuffer(length: 8 * n, options: .storageModeShared)!
+            let gradBuf = dev.makeBuffer(length: 20 * n, options: .storageModeShared)!
+            let sp = seedBuf.contents().assumingMemoryBound(to: Float.self)
+            for i in 0..<n {
+                sp[i] = seedQ[i]
+                sp[n + i] = seedV[i]
+            }
+            let cmd = resident.solver.queue.makeCommandBuffer()!
+            let enc = cmd.makeComputeCommandEncoder()!
+            try tape.encodeBackward(into: enc, stateSeeds: seedBuf, gradients: gradBuf)
+            enc.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            let gp = gradBuf.contents().assumingMemoryBound(to: Float.self)
+            let gradQ = (0..<n).map { gp[$0] }
+            let gradV = (0..<n).map { gp[n + $0] }
+            let gradTau = (0..<n).map { gp[4 * n + $0] }
+
+            // Forward loss helper: L = sum_i seedQ[i] * delta_q_tangent[i] + sum_i seedV[i] * qd_next[i]
+            // where delta_q_tangent for quaternion q_1 relative to baseline q_base is 2 * (q_1 * conj(q_base)).xyz.
+            resident.solver.upload(s0, resetSolverHistory: true)
+            try resident.run(steps: 1, dt: dt)
+            var baseOut = compiled.initialState
+            resident.solver.download(into: &baseOut)
+
+            func evalLoss(_ st: SteelState) throws -> Double {
+                resident.solver.upload(st, resetSolverHistory: true)
+                try resident.run(steps: 1, dt: dt)
+                var out = compiled.initialState
+                resident.solver.download(into: &out)
+                var loss = 0.0
+                for i in 0..<n { loss += Double(seedV[i]) * Double(out.qd[i]) }
+                let angOff = inextensible ? 0 : 3
+                if !inextensible {
+                    for i in 0..<3 {
+                        loss += Double(seedQ[i]) * Double(out.q[i] - baseOut.q[i])
+                    }
+                }
+                let qBase = simd_quatf(ix: baseOut.q[angOff], iy: baseOut.q[angOff + 1], iz: baseOut.q[angOff + 2], r: baseOut.q[angOff + 3])
+                let qOut = simd_quatf(ix: out.q[angOff], iy: out.q[angOff + 1], iz: out.q[angOff + 2], r: out.q[angOff + 3])
+                var dq = qOut * qBase.inverse
+                if dq.real < 0 { dq = -dq }
+                let rot = 2.0 * dq.imag
+                loss += Double(seedQ[angOff + 0]) * Double(rot.x)
+                    + Double(seedQ[angOff + 1]) * Double(rot.y)
+                    + Double(seedQ[angOff + 2]) * Double(rot.z)
+                return loss
+            }
+
+            let eps: Float = 1e-3
+            for i in 0..<n {
+                // dL / dtau[i]
+                var spT = s0; spT.appliedTau[i] += eps
+                var smT = s0; smT.appliedTau[i] -= eps
+                let lpT = try evalLoss(spT), lmT = try evalLoss(smT)
+                let fdTau = Float((lpT - lmT) / Double(2 * eps))
+                XCTAssertEqual(gradTau[i], fdTau, accuracy: max(5e-3, abs(fdTau) * 2e-2),
+                               "inext=\(inextensible) dL/dtau[\(i)] mismatch (tape=\(gradTau[i]), fd=\(fdTau))")
+
+                // dL / dqd[i]
+                var spV = s0; spV.qd[i] += eps
+                var smV = s0; smV.qd[i] -= eps
+                let lpV = try evalLoss(spV), lmV = try evalLoss(smV)
+                let fdV = Float((lpV - lmV) / Double(2 * eps))
+                XCTAssertEqual(gradV[i], fdV, accuracy: max(5e-3, abs(fdV) * 2e-2),
+                               "inext=\(inextensible) dL/dqd[\(i)] mismatch (tape=\(gradV[i]), fd=\(fdV))")
+
+                // dL / dq[i] (pose tangent)
+                var spQ = s0; var smQ = s0
+                let angOff = inextensible ? 0 : 3
+                if !inextensible && i < 3 {
+                    spQ.q[i] += eps
+                    smQ.q[i] -= eps
+                } else {
+                    let axisIdx = i - angOff
+                    let axis = SIMD3<Float>(axisIdx == 0 ? 1 : 0, axisIdx == 1 ? 1 : 0, axisIdx == 2 ? 1 : 0)
+                    let q0 = simd_quatf(ix: s0.q[angOff], iy: s0.q[angOff + 1], iz: s0.q[angOff + 2], r: s0.q[angOff + 3])
+                    let qp = (simd_quatf(angle: eps, axis: axis) * q0).normalized
+                    let qm = (simd_quatf(angle: -eps, axis: axis) * q0).normalized
+                    spQ.q[angOff] = qp.imag.x; spQ.q[angOff + 1] = qp.imag.y; spQ.q[angOff + 2] = qp.imag.z; spQ.q[angOff + 3] = qp.real
+                    smQ.q[angOff] = qm.imag.x; smQ.q[angOff + 1] = qm.imag.y; smQ.q[angOff + 2] = qm.imag.z; smQ.q[angOff + 3] = qm.real
+                }
+                let lpQ = try evalLoss(spQ), lmQ = try evalLoss(smQ)
+                let fdQ = Float((lpQ - lmQ) / Double(2 * eps))
+                XCTAssertEqual(gradQ[i], fdQ, accuracy: max(5e-2, abs(fdQ) * 5e-2),
+                               "inext=\(inextensible) dL/dq[\(i)] mismatch (tape=\(gradQ[i]), fd=\(fdQ))")
+            }
+        }
+
+        // Verify Dahl hysteresis is explicitly rejected by SteelBackwardTape.
+        var dahlDesc = SceneDescription(name: "cable_bw_dahl")
+        dahlDesc.gravity = SIMD3(0, 0, -9.81)
+        dahlDesc.solver.articulatedContactResponse = .immediate
+        _ = dahlDesc.addCable(
+            name: "dahl", points: [SIMD3(0, 0, 0.5), SIMD3(0.2, 0, 0.5), SIMD3(0.4, 0, 0.5)],
+            pinStart: true, radius: 0.015, density: 1000,
+            material: .init(stretchRigidity: 1e4, bendRigidity: 5.0, twistRigidity: 5.0, dahlEpsMax: 0.2, dahlTau: 0.05)
+        )
+        let dahlComp = try SceneCompiler.compile(dahlDesc)
+        let dahlRes = try SteelResidentSolver(
+            model: dahlComp.model, initialState: dahlComp.initialState, options: dahlComp.options)
+        XCTAssertThrowsError(try SteelBackwardTape(resident: dahlRes))
+    }
 }
 
 private extension SteelState {
