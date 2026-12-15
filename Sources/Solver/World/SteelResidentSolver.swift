@@ -367,6 +367,9 @@ public final class SteelResidentSolver {
               worlds.allSatisfy({ (0..<model.worldCount).contains($0) }) else {
             throw SteelConfigurationError.unsupported("invalid body or world for shape material")
         }
+        if solver.rodTree != nil, let r = restitution, r > 0 {
+            throw SteelConfigurationError.unsupported("nonzero restitution is not supported on the active RodTree fast path; rebuild the solver")
+        }
         if let producer {
             guard let editor = producer as? RigidContactMaterialEditing else {
                 throw SteelConfigurationError.unsupported("this collision producer has no live material input")

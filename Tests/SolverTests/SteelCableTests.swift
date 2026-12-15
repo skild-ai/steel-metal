@@ -1255,33 +1255,51 @@ final class SteelCableTests: XCTestCase {
         XCTAssertThrowsError(try gpu.updateShapeMaterial(body: 0, restitution: 0.4))
         XCTAssertEqual(gpu.model.bodyRestitution[0], 0, "Failed restitution edit must not mutate model")
 
-        // 2. Ball loop closure with nonzero closure damping or armature must be rejected from RodTree.
-        var ballLoop = SceneDescription(name: "rod_ball_closure_damping")
-        ballLoop.gravity = SIMD3(0, 0, -9.81)
-        _ = ballLoop.addCable(
-            name: "cable",
-            points: [SIMD3(0, 0, 0.5), SIMD3(0.2, 0, 0.5)],
-            pinStart: true, radius: 0.012, density: 1000,
-            material: .init(stretchRigidity: 1e4, bendRigidity: 1.0, twistRigidity: 1.0)
-        )
-        let a = ballLoop.bodies.count
-        ballLoop.bodies.append(.init(name: "a", mass: 1.0, inertia: [0.02, 0, 0, 0, 0.02, 0, 0, 0, 0.02]))
-        ballLoop.joints.append(.init(
-            name: "freeA", kind: .free, parent: nil, child: a,
-            parentFrame: .init(position: SIMD3(1, 0, 1)), childFrame: .identity))
-        var close = SceneDescription.Joint(
-            name: "ballClose", kind: .ball, parent: nil, child: a,
-            parentFrame: .init(position: SIMD3(1, 0, 1)), childFrame: .identity)
-        for k in 0..<3 { close.dofs[k].passiveDamping = 0.2 }
-        close.isLoopClosure = true
-        ballLoop.joints.append(close)
-        let ballCompiled = try SceneCompiler.compile(ballLoop)
-        var ballOpts = ballCompiled.options
-        ballOpts.contactRegularization = 0
+        // 2. Ball loop closure with nonzero closure damping or armature must be rejected from RodTree,
+        //    while an undamped, zero-armature ball closure on the same cable scene remains eligible.
+        func makeBallClosureScene(damping: Double, armature: Double) throws -> (SteelModel, SteelOptions) {
+            var ballLoop = SceneDescription(name: "rod_ball_closure_damping")
+            ballLoop.gravity = SIMD3(0, 0, -9.81)
+            _ = ballLoop.addCable(
+                name: "cable",
+                points: [SIMD3(0, 0, 0.5), SIMD3(0.2, 0, 0.5), SIMD3(0.4, 0, 0.5)],
+                pinStart: true, radius: 0.012, density: 1000,
+                material: .init(stretchRigidity: 1e4, bendRigidity: 1.0, twistRigidity: 1.0)
+            )
+            let a = ballLoop.bodies.count
+            ballLoop.bodies.append(.init(name: "a", mass: 1.0, inertia: [0.02, 0, 0, 0, 0.02, 0, 0, 0, 0.02]))
+            ballLoop.joints.append(.init(
+                name: "freeA", kind: .free, parent: nil, child: a,
+                parentFrame: .init(position: SIMD3(1, 0, 1)), childFrame: .identity))
+            var close = SceneDescription.Joint(
+                name: "ballClose", kind: .ball, parent: nil, child: a,
+                parentFrame: .init(position: SIMD3(1, 0, 1)), childFrame: .identity)
+            for k in 0..<3 {
+                close.dofs[k].passiveDamping = damping
+                close.dofs[k].armature = armature
+            }
+            close.isLoopClosure = true
+            ballLoop.joints.append(close)
+            let ballCompiled = try SceneCompiler.compile(ballLoop)
+            var ballOpts = ballCompiled.options
+            ballOpts.contactRegularization = 0
+            return (ballCompiled.model, ballOpts)
+        }
+        let (cleanModel, cleanOpts) = try makeBallClosureScene(damping: 0, armature: 0)
+        XCTAssertTrue(
+            SteelMetalRodTree.isEligible(
+                model: cleanModel, options: cleanOpts, response: .propagation, observables: []),
+            "Undamped zero-armature ball closure with a real cable joint should be RodTree-eligible")
+        let (dampedModel, dampedOpts) = try makeBallClosureScene(damping: 0.2, armature: 0)
         XCTAssertFalse(
             SteelMetalRodTree.isEligible(
-                model: ballCompiled.model, options: ballOpts, response: .propagation, observables: []),
+                model: dampedModel, options: dampedOpts, response: .propagation, observables: []),
             "RodTree must reject ball loop closures with nonzero closure damping")
+        let (armModel, armOpts) = try makeBallClosureScene(damping: 0, armature: 0.05)
+        XCTAssertFalse(
+            SteelMetalRodTree.isEligible(
+                model: armModel, options: armOpts, response: .propagation, observables: []),
+            "RodTree must reject ball loop closures with nonzero closure armature")
     }
 
     func testCableSleepsAtRestAndWakesOnTorque() throws {
