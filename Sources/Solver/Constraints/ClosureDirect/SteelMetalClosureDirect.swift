@@ -17,8 +17,10 @@ final class SteelMetalClosureDirect {
         var nsolve: UInt32
         var responseRefinements: UInt32
         var instanceCount: UInt32
+        var simdGroupsPerTG: UInt32
+        var tgStride: UInt32
+        var useTG: UInt32
         var pad0: UInt32 = 0
-        var pad1: UInt32 = 0
     }
 
     private struct PlanGPU {
@@ -95,6 +97,8 @@ final class SteelMetalClosureDirect {
     let modelPlan: SteelClosureDirectModelPlan
     private let solvePipeline: MTLComputePipelineState
     private let reactionPipeline: MTLComputePipelineState
+    private let useThreadSolveKernel: Bool
+    private let useThreadReactionKernel: Bool
 
     private let bPlans: MTLBuffer
     private let bInstances: MTLBuffer
@@ -107,6 +111,16 @@ final class SteelMetalClosureDirect {
     private let bRowTrack: MTLBuffer
     private let responseRefinements: Int
 
+    private let solveSimdGroupsPerTG: Int
+    private let solveTGStrideFloats: Int
+    private let solveUseTG: Bool
+    private let solveTGBytes: Int
+
+    private let reactSimdGroupsPerTG: Int
+    private let reactTGStrideFloats: Int
+    private let reactUseTG: Bool
+    private let reactTGBytes: Int
+
     init(
         device: MTLDevice,
         library: MTLLibrary,
@@ -116,9 +130,18 @@ final class SteelMetalClosureDirect {
     ) throws {
         self.modelPlan = modelPlan
         self.responseRefinements = options.closureDirectResponseRefinements
+        let maxPlanN = modelPlan.plans.map(\.n).max() ?? 0
+        let maxPlanNNZ = modelPlan.plans.map(\.nnz).max() ?? 0
+        let maxPlanHa = modelPlan.plans.map { $0.n * $0.naMax }.max() ?? 0
+        // 1-thread-per-articulation register-resident path wins 4-5x for small/medium linkages
+        // (n <= 8, nnz <= 36); larger mechanisms use the 32-lane SIMD-group TG-SRAM kernel.
+        self.useThreadSolveKernel = maxPlanN <= 8 && maxPlanNNZ <= 36 && maxPlanHa <= 64
+        self.useThreadReactionKernel = maxPlanN <= 32
 
-        self.solvePipeline = try device.makeLabeledPipeline(library.makeFunction(name: "steel_closure_direct_solve")!)
-        self.reactionPipeline = try device.makeLabeledPipeline(library.makeFunction(name: "steel_closure_direct_reaction")!)
+        self.solvePipeline = try device.makeLabeledPipeline(
+            library.makeFunction(name: useThreadSolveKernel ? "steel_closure_direct_solve_thread" : "steel_closure_direct_solve")!)
+        self.reactionPipeline = try device.makeLabeledPipeline(
+            library.makeFunction(name: useThreadReactionKernel ? "steel_closure_direct_reaction_thread" : "steel_closure_direct_reaction")!)
 
         func upload<T>(_ array: [T], label: String) throws -> MTLBuffer {
             let bytes = max(array.count * MemoryLayout<T>.stride, 16)
@@ -269,9 +292,66 @@ final class SteelMetalClosureDirect {
             throw SteelMetalRunError.scratchAllocationFailed(name: "closure direct row track", bytes: trackBytes)
         }
         self.bRowTrack = tb
+
+        // Size on-chip threadgroup SRAM for hot per-instance working arrays:
+        // Ha (n*naMax) + L/artL (max(nnz, n*n)) + 5*n vectors.
+        // Cap multi-SIMD-group TG footprint at 16 KB so multiple TGs stay resident per core.
+        let tgMaxBytes = min(Int(device.maxThreadgroupMemoryLength), 28_672)
+        let tgMultiBudgetBytes = min(tgMaxBytes, 16_384)
+        let maxSolveFloats = modelPlan.plans.map { p in
+            p.n * p.naMax + max(p.nnz, p.n * p.n) + 5 * p.n
+        }.max() ?? 0
+        let solveStride = (maxSolveFloats + 3) & ~3
+        let solvePerInstBytes = solveStride * MemoryLayout<Float>.stride
+        if solvePerInstBytes > 0 && solvePerInstBytes * 4 <= tgMultiBudgetBytes {
+            self.solveSimdGroupsPerTG = 4
+            self.solveTGStrideFloats = solveStride
+            self.solveUseTG = true
+            self.solveTGBytes = solvePerInstBytes * 4
+        } else if solvePerInstBytes > 0 && solvePerInstBytes * 2 <= tgMultiBudgetBytes {
+            self.solveSimdGroupsPerTG = 2
+            self.solveTGStrideFloats = solveStride
+            self.solveUseTG = true
+            self.solveTGBytes = solvePerInstBytes * 2
+        } else if solvePerInstBytes > 0 && solvePerInstBytes <= tgMaxBytes {
+            self.solveSimdGroupsPerTG = 1
+            self.solveTGStrideFloats = solveStride
+            self.solveUseTG = true
+            self.solveTGBytes = solvePerInstBytes
+        } else {
+            self.solveSimdGroupsPerTG = 1
+            self.solveTGStrideFloats = 0
+            self.solveUseTG = false
+            self.solveTGBytes = 16
+        }
+
+        let maxN = modelPlan.plans.map(\.n).max() ?? 0
+        let reactStride = (maxN + 3) & ~3
+        let reactPerInstBytes = reactStride * MemoryLayout<Float>.stride
+        if reactPerInstBytes > 0 && reactPerInstBytes * 4 <= tgMultiBudgetBytes {
+            self.reactSimdGroupsPerTG = 4
+            self.reactTGStrideFloats = reactStride
+            self.reactUseTG = true
+            self.reactTGBytes = reactPerInstBytes * 4
+        } else if reactPerInstBytes > 0 && reactPerInstBytes <= tgMaxBytes {
+            self.reactSimdGroupsPerTG = 1
+            self.reactTGStrideFloats = reactStride
+            self.reactUseTG = true
+            self.reactTGBytes = reactPerInstBytes
+        } else {
+            self.reactSimdGroupsPerTG = 1
+            self.reactTGStrideFloats = 0
+            self.reactUseTG = false
+            self.reactTGBytes = 16
+        }
     }
 
-    private func makeParams(options: SteelOptions) -> ClosureDirectParamsGPU {
+    private func makeParams(
+        options: SteelOptions,
+        simdGroupsPerTG: Int,
+        tgStrideFloats: Int,
+        useTG: Bool
+    ) -> ClosureDirectParamsGPU {
         let eps = options.closureDirectEps
         let pivotFloor = 1.0e-4 * min(1.0, eps / 1.0e-3)
         return ClosureDirectParamsGPU(
@@ -280,7 +360,10 @@ final class SteelMetalClosureDirect {
             pivotShift: options.closureDirectPivotShift,
             nsolve: UInt32(max(1, 1 + options.closureDirectRefinements)),
             responseRefinements: UInt32(max(0, responseRefinements)),
-            instanceCount: UInt32(modelPlan.instances.count))
+            instanceCount: UInt32(modelPlan.instances.count),
+            simdGroupsPerTG: UInt32(simdGroupsPerTG),
+            tgStride: UInt32(tgStrideFloats),
+            useTG: useTG ? 1 : 0)
     }
 
     func encodeSolve(
@@ -289,7 +372,11 @@ final class SteelMetalClosureDirect {
         params: inout SteelMetalSolver.Params,
         rhs: MTLBuffer
     ) {
-        var cp = makeParams(options: solver.options)
+        var cp = makeParams(
+            options: solver.options,
+            simdGroupsPerTG: solveSimdGroupsPerTG,
+            tgStrideFloats: solveTGStrideFloats,
+            useTG: solveUseTG)
         enc.setComputePipelineState(solvePipeline)
         enc.setBytes(&params, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
         enc.setBytes(&cp, length: MemoryLayout<ClosureDirectParamsGPU>.stride, index: 1)
@@ -302,9 +389,19 @@ final class SteelMetalClosureDirect {
         for (i, b) in buffers.enumerated() {
             enc.setBuffer(b, offset: 0, index: i + 2)
         }
-        enc.dispatchThreadgroups(
-            MTLSize(width: modelPlan.instances.count, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        if useThreadSolveKernel {
+            let tgSize = min(64, max(32, solvePipeline.threadExecutionWidth))
+            let tgCount = (modelPlan.instances.count + tgSize - 1) / tgSize
+            enc.dispatchThreadgroups(
+                MTLSize(width: tgCount, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: tgSize, height: 1, depth: 1))
+        } else {
+            enc.setThreadgroupMemoryLength(solveTGBytes, index: 0)
+            let tgCount = (modelPlan.instances.count + solveSimdGroupsPerTG - 1) / solveSimdGroupsPerTG
+            enc.dispatchThreadgroups(
+                MTLSize(width: tgCount, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: solveSimdGroupsPerTG * 32, height: 1, depth: 1))
+        }
     }
 
     func encodeReaction(
@@ -312,7 +409,11 @@ final class SteelMetalClosureDirect {
         _ enc: MTLComputeCommandEncoder,
         params: inout SteelMetalSolver.Params
     ) {
-        var cp = makeParams(options: solver.options)
+        var cp = makeParams(
+            options: solver.options,
+            simdGroupsPerTG: reactSimdGroupsPerTG,
+            tgStrideFloats: reactTGStrideFloats,
+            useTG: reactUseTG)
         enc.setComputePipelineState(reactionPipeline)
         enc.setBytes(&params, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
         enc.setBytes(&cp, length: MemoryLayout<ClosureDirectParamsGPU>.stride, index: 1)
@@ -324,8 +425,18 @@ final class SteelMetalClosureDirect {
         for (i, b) in buffers.enumerated() {
             enc.setBuffer(b, offset: 0, index: i + 2)
         }
-        enc.dispatchThreadgroups(
-            MTLSize(width: modelPlan.instances.count, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        if useThreadReactionKernel {
+            let tgSize = min(64, max(32, reactionPipeline.threadExecutionWidth))
+            let tgCount = (modelPlan.instances.count + tgSize - 1) / tgSize
+            enc.dispatchThreadgroups(
+                MTLSize(width: tgCount, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: tgSize, height: 1, depth: 1))
+        } else {
+            enc.setThreadgroupMemoryLength(reactTGBytes, index: 0)
+            let tgCount = (modelPlan.instances.count + reactSimdGroupsPerTG - 1) / reactSimdGroupsPerTG
+            enc.dispatchThreadgroups(
+                MTLSize(width: tgCount, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: reactSimdGroupsPerTG * 32, height: 1, depth: 1))
+        }
     }
 }
