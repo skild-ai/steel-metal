@@ -2443,9 +2443,13 @@ extension SteelCPUSolver {
                                 sum -= matrix[a * n + k] * matrix[b * n + k]
                             }
                             if a == b {
+                                // Float32 Delassus roundoff on a redundant closure direction
+                                // is O(1e-6..1e-5) * A_aa; a 1e-4 relative pivot floor drops
+                                // numerically rank-deficient rows cleanly instead of dividing
+                                // residual noise by a near-zero Schur complement.
                                 let floor = max(
                                     options.cfm,
-                                    abs(matrix[a * n + a]) * 1e-7)
+                                    abs(matrix[a * n + a]) * 1e-4)
                                 matrix[a * n + a] =
                                     sum > floor
                                     ? sum.squareRoot() : -1
