@@ -1972,6 +1972,22 @@ struct ClosureRowInfo {
     float4 scale1; // row normalization scales 4..5 in xy, pad in zw
 };
 
+inline bool steel_sleep_endpoint_at_rest(
+    int art,
+    const device uint* asleep,
+    const device uint2* nodes,
+    const device int* dofStart,
+    const device float* velocity
+) {
+    if (art < 0) return true;
+    if (asleep[art] != 0u) return true;
+    if ((nodes[art].y & 2u) == 0u) return false;
+    for (int d = dofStart[art]; d < dofStart[art + 1]; ++d) {
+        if (velocity[d] != 0.0f) return false;
+    }
+    return true;
+}
+
 kernel void steel_update_sleep(
     constant Params& p [[buffer(0)]],
     const device int* pairStart [[buffer(1)]],
@@ -2000,6 +2016,7 @@ kernel void steel_update_sleep(
     const device ClosureGPU* closures [[buffer(25)]],
     const device int* closureWorldStart [[buffer(26)]],
     device ClosureRowInfo* closureRowStart [[buffer(27)]],
+    const device XForm* bodyQ [[buffer(28)]],
     uint world [[thread_position_in_grid]]) {
     if (steel_sparse_aborted(p) || (p.mappedTotalPairs > 0 && uint(pairStart[p.worldCount]) > p.mappedTotalPairs))
         return;
@@ -2059,14 +2076,48 @@ kernel void steel_update_sleep(
     // moving closure targets veto sleep, and cross-articulation closures couple endpoints
     // into the same sleep island so they sleep and wake together.
     const int firstClosure = closureWorldStart[world], endClosure = closureWorldStart[world + 1];
+    const float closurePosTol = max(1.0e-4f, thresholds.x * p.dt);
+    const float closurePosTolSq = closurePosTol * closurePosTol;
+    const float closureAngTol = max(1.0e-3f, thresholds.y * p.dt);
+    const float closureAngTolSq = closureAngTol * closureAngTol;
     for (int c = firstClosure; c < endClosure; ++c) {
         if (closures[c].hingeAxisA.w != 0.0f) continue;
 #if STEEL_HAS_BREAKABLE_CLOSURES
         if (closures[c].fracture.x >= 0.0f && closures[c].fracture.z != 0.0f) continue;
 #endif
-        int a = closures[c].meta.x >= 0 ? bodyArt[closures[c].meta.x] : -1;
-        int b = closures[c].meta.y >= 0 ? bodyArt[closures[c].meta.y] : -1;
-        if (any(closures[c].targetLinear.xyz != 0.0f) || any(closures[c].targetAngular.xyz != 0.0f)) {
+        const int bodyAIdx = closures[c].meta.x;
+        const int bodyBIdx = closures[c].meta.y;
+        int a = bodyAIdx >= 0 ? bodyArt[bodyAIdx] : -1;
+        int b = bodyBIdx >= 0 ? bodyArt[bodyBIdx] : -1;
+        bool veto = any(closures[c].targetLinear.xyz != 0.0f) || any(closures[c].targetAngular.xyz != 0.0f);
+        if (!veto) {
+            const float3 pA = bodyAIdx >= 0
+                ? (bodyQ[bodyAIdx].p.xyz + qrot(bodyQ[bodyAIdx].q, closures[c].rA.xyz))
+                : closures[c].rA.xyz;
+            const float3 pB = bodyBIdx >= 0
+                ? (bodyQ[bodyBIdx].p.xyz + qrot(bodyQ[bodyBIdx].q, closures[c].rB.xyz))
+                : closures[c].rB.xyz;
+            const float3 dP = pB - pA;
+            if (dot(dP, dP) > closurePosTolSq) {
+                veto = true;
+            } else {
+                const int rotKind = closures[c].meta.z;
+                if (rotKind == 1) {
+                    const float4 qA = bodyAIdx >= 0 ? bodyQ[bodyAIdx].q : float4(0.0f, 0.0f, 0.0f, 1.0f);
+                    const float4 qB = bodyBIdx >= 0 ? bodyQ[bodyBIdx].q : float4(0.0f, 0.0f, 0.0f, 1.0f);
+                    const float4 qErr = qmul(qB, qconj(qmul(qA, closures[c].restRotation)));
+                    if (4.0f * dot(qErr.xyz, qErr.xyz) > closureAngTolSq) veto = true;
+                } else if (rotKind == 2) {
+                    const float4 qA = bodyAIdx >= 0 ? bodyQ[bodyAIdx].q : float4(0.0f, 0.0f, 0.0f, 1.0f);
+                    const float4 qB = bodyBIdx >= 0 ? bodyQ[bodyBIdx].q : float4(0.0f, 0.0f, 0.0f, 1.0f);
+                    const float3 axisA = qrot(qA, closures[c].hingeAxisA.xyz);
+                    const float3 axisB = qrot(qB, closures[c].restRotation.xyz);
+                    const float3 cAxis = cross(axisA, axisB);
+                    if (dot(axisA, axisB) < 0.0f || dot(cAxis, cAxis) > closureAngTolSq) veto = true;
+                }
+            }
+        }
+        if (veto) {
             if (a >= 0) state[a].w |= sleep_vetoed;
             if (b >= 0) state[b].w |= sleep_vetoed;
         }
@@ -2158,8 +2209,8 @@ kernel void steel_update_sleep(
         const int b = closures[c].meta.y >= 0 ? bodyArt[closures[c].meta.y] : -1;
         const bool skip = p.sleepSkipConstraints != 0
             && (a >= 0 || b >= 0)
-            && (a < 0 || asleep[a] != 0)
-            && (b < 0 || asleep[b] != 0);
+            && steel_sleep_endpoint_at_rest(a, asleep, nodes, dofStart, velocity)
+            && steel_sleep_endpoint_at_rest(b, asleep, nodes, dofStart, velocity);
         closureRowStart[c].meta.w = skip ? 1 : 0;
     }
 }

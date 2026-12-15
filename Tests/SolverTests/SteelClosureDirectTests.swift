@@ -805,4 +805,117 @@ final class SteelClosureDirectTests: XCTestCase {
         gpu.download(into: &kicked)
         XCTAssertLessThan(abs(kicked.q[0]), 1e-4, "World pin must remain fixed when island wakes")
     }
+
+    func testMisalignedClosureStaysAwakeUntilGapCloses() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { return }
+        let body = SteelBody(
+            mass: 1, inertia: F3(0.1, 0.1, 0.1), com: .zero,
+            shape: .none, friction: 0, restitution: 0)
+        let freeJoint = SteelJoint(
+            type: .free, parent: -1, child: 0,
+            parentAnchor: tr(.zero), childAnchor: tr(.zero), axis: F3(0, 0, 1))
+
+        // 1. Positional misalignment on a world pin with sleepSteps = 1.
+        let pin = SteelLoopClosure(bodyA: -1, bodyB: 0, rA: .zero, rB: .zero, lockRotation: false)
+        let pinModel = SteelModel(
+            articulations: [SteelArticulation(bodies: [body], joints: [freeJoint])],
+            worlds: 1, gravity: .zero, closures: [pin])
+        var pinInit = SteelState(model: pinModel)
+        pinInit.q[0] = 0.05  // 5 cm offset at rest
+
+        // 2. Orientation misalignment on a world weld with sleepSteps = 1.
+        let weld = SteelLoopClosure(bodyA: -1, bodyB: 0, rA: .zero, rB: .zero, lockRotation: true)
+        let weldModel = SteelModel(
+            articulations: [SteelArticulation(bodies: [body], joints: [freeJoint])],
+            worlds: 1, gravity: .zero, closures: [weld])
+        var weldInit = SteelState(model: weldModel)
+        let halfAngle: Float = 0.1  // 0.2 rad about Z
+        weldInit.q[5] = sin(halfAngle)
+        weldInit.q[6] = cos(halfAngle)
+
+        for direct in [false, true] {
+            var options = SteelOptions()
+            options.closureDirectSolve = direct
+            options.closureCompliance = 0
+            options.closureComplianceSoft = 0
+            options.sleepEnabled = true
+            options.sleepSteps = 1
+            options.iterations = 32
+            options.velocityIterations = 4
+
+            // Pin positional gap must stay awake and shrink on step 1, then eventually sleep.
+            let pinGPU = try SteelMetalSolver(model: pinModel, options: options)
+            pinGPU.upload(pinInit)
+            try pinGPU.run(steps: 1, dt: 1.0 / 240.0)
+            XCTAssertEqual(pinGPU.sleepingArticulationCount, 0, "direct=\(direct): misaligned pin must not sleep on step 1")
+            XCTAssertGreaterThanOrEqual(pinGPU.rowCapacityUsage[0].emitted, 3)
+            var after1 = pinInit
+            pinGPU.download(into: &after1)
+            XCTAssertLessThan(closureGap(model: pinModel, state: after1, closure: 0), 0.049,
+                              "direct=\(direct): pin gap must decrease on step 1")
+
+            try pinGPU.run(steps: 80, dt: 1.0 / 240.0)
+            var settled = pinInit
+            pinGPU.download(into: &settled)
+            XCTAssertLessThan(closureGap(model: pinModel, state: settled, closure: 0), 1e-3)
+            XCTAssertEqual(pinGPU.sleepingArticulationCount, 1, "direct=\(direct): aligned pin should sleep once settled")
+            XCTAssertEqual(pinGPU.rowCapacityUsage[0].emitted, 0)
+
+            // Weld orientation error must also veto sleep on step 1 and decrease.
+            let weldGPU = try SteelMetalSolver(model: weldModel, options: options)
+            weldGPU.upload(weldInit)
+            try weldGPU.run(steps: 1, dt: 1.0 / 240.0)
+            XCTAssertEqual(weldGPU.sleepingArticulationCount, 0, "direct=\(direct): misaligned weld must not sleep on step 1")
+            var weldAfter1 = weldInit
+            weldGPU.download(into: &weldAfter1)
+            XCTAssertLessThan(abs(weldAfter1.q[5]), sin(halfAngle) * 0.99,
+                              "direct=\(direct): weld orientation error must decrease on step 1")
+        }
+    }
+
+    func testClosureAgainstStationaryFixedBoundarySkipsRowsWhenAsleepAndResumesOnWake() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { return }
+        let body = SteelBody(
+            mass: 1, inertia: F3(0.1, 0.1, 0.1), com: .zero,
+            shape: .none, friction: 0, restitution: 0)
+        let fixedJoint = SteelJoint(
+            type: .fixed, parent: -1, child: 0,
+            parentAnchor: tr(.zero), childAnchor: tr(.zero), axis: F3(0, 0, 1))
+        let sliderJoint = SteelJoint(
+            type: .prismatic, parent: -1, child: 0,
+            parentAnchor: tr(.zero), childAnchor: tr(.zero), axis: F3(0, 0, 1))
+        let fixedArt = SteelArticulation(bodies: [body], joints: [fixedJoint])
+        let dynArt = SteelArticulation(bodies: [body], joints: [sliderJoint])
+        let pin = SteelLoopClosure(bodyA: 0, bodyB: 1, rA: .zero, rB: .zero, lockRotation: false)
+        let model = SteelModel(
+            articulations: [fixedArt, dynArt], worlds: 1, gravity: .zero, closures: [pin])
+
+        for direct in [false, true] {
+            var options = SteelOptions()
+            options.closureDirectSolve = direct
+            options.closureCompliance = 0
+            options.closureComplianceSoft = 0
+            options.sleepEnabled = true
+            options.sleepSteps = 8
+            options.iterations = 32
+
+            let gpu = try SteelMetalSolver(model: model, options: options)
+            let rest = SteelState(model: model)
+            gpu.upload(rest)
+            try gpu.run(steps: 20, dt: 1.0 / 240.0)
+            XCTAssertEqual(gpu.sleepingArticulationCount, 1, "direct=\(direct): dynamic endpoint should sleep")
+            XCTAssertEqual(gpu.rowCapacityUsage[0].emitted, 0,
+                           "direct=\(direct): closure against stationary fixed boundary should skip rows when asleep")
+
+            var kicked = rest
+            kicked.appliedTau[0] = 5.0
+            gpu.upload(kicked)
+            try gpu.run(steps: 5, dt: 1.0 / 240.0)
+            XCTAssertEqual(gpu.sleepingArticulationCount, 0, "direct=\(direct): dynamic endpoint should wake on torque")
+            XCTAssertGreaterThanOrEqual(gpu.rowCapacityUsage[0].emitted, 3,
+                                        "direct=\(direct): closure rows must resume on wake")
+            gpu.download(into: &kicked)
+            XCTAssertLessThan(closureGap(model: model, state: kicked, closure: 0), 1e-3)
+        }
+    }
 }
