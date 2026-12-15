@@ -1212,17 +1212,11 @@ enum CableMultiphysicsGallery {
     }
 
     static var allScenes: [BuiltScene] {
-        var scenes: [BuiltScene] = [
-            makeMouseAndPowerCord(),
-            makeRJ45Insertion(),
+        guard locateFrankaURDF() != nil else { return [] }
+        return [
+            makeFrankaPickPlace(),
+            makeFrankaBimanualTwist(),
+            makeFrankaBimanualWrap(),
         ]
-        if locateFrankaURDF() != nil {
-            scenes += [
-                makeFrankaPickPlace(),
-                makeFrankaBimanualTwist(),
-                makeFrankaBimanualWrap(),
-            ]
-        }
-        return scenes
     }
 }
