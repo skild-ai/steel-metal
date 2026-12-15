@@ -1221,6 +1221,122 @@ final class SteelCableTests: XCTestCase {
         XCTAssertThrowsError(try SceneCompiler.compile(makeScene(rest: [0.05, 0, 0, 0, 0, 0, 1], loopClosure: false)))
         XCTAssertThrowsError(try SceneCompiler.compile(makeScene(rest: [0, 0.02, 0, 0, 0, 0, 1], loopClosure: true)))
     }
+
+    func testRodTreeRejectsIncompatibleLiveEditsAndBallClosureDamping() throws {
+        // 1. Live edit enabling joint friction or nonzero restitution on an active RodTree must throw without mutating model.
+        var d = SceneDescription(name: "rod_live_edit_guard")
+        d.gravity = SIMD3(0, 0, -9.81)
+        d.shapes.append(.ground(friction: 0.6))
+        d.solver.articulatedContactResponse = .propagation
+        _ = d.addCable(
+            name: "cable",
+            points: [SIMD3(0, 0, 0.5), SIMD3(0.2, 0, 0.5), SIMD3(0.4, 0, 0.5)],
+            pinStart: true, radius: 0.012, density: 1000,
+            material: .init(stretchRigidity: 1e4, bendRigidity: 1.0, twistRigidity: 1.0)
+        )
+        let link = d.bodies.count
+        d.bodies.append(.init(name: "pendulum", mass: 1.0, inertia: [0.01, 0, 0, 0, 0.01, 0, 0, 0, 0.01]))
+        var rev = SceneDescription.Joint(
+            name: "hinge", kind: .revolute, parent: nil, child: link,
+            parentFrame: .init(position: SIMD3(1, 0, 1)),
+            childFrame: .init(position: SIMD3(-0.3, 0, 0)))
+        rev.dofs[0].axis = SIMD3(0, 1, 0)
+        d.joints.append(rev)
+        let compiled = try SceneCompiler.compile(d)
+        var opts = compiled.options
+        opts.contactRegularization = 0
+        let gpu = try SteelMetalSolver(
+            model: compiled.model, options: opts, capacity: compiled.capacity,
+            articulatedContactResponse: .propagation)
+        XCTAssertNotNil(gpu.rodTree)
+        let revDof = compiled.model.dofCount - 1
+        XCTAssertThrowsError(try gpu.updateJointDOFs([revDof], SteelJointDOFUpdate(friction: 0.5)))
+        XCTAssertEqual(gpu.model.jointFriction[revDof], 0, "Failed live edit must not mutate model")
+        XCTAssertThrowsError(try gpu.updateShapeMaterial(body: 0, restitution: 0.4))
+        XCTAssertEqual(gpu.model.bodyRestitution[0], 0, "Failed restitution edit must not mutate model")
+
+        // 2. Ball loop closure with nonzero closure damping or armature must be rejected from RodTree.
+        var ballLoop = SceneDescription(name: "rod_ball_closure_damping")
+        ballLoop.gravity = SIMD3(0, 0, -9.81)
+        _ = ballLoop.addCable(
+            name: "cable",
+            points: [SIMD3(0, 0, 0.5), SIMD3(0.2, 0, 0.5)],
+            pinStart: true, radius: 0.012, density: 1000,
+            material: .init(stretchRigidity: 1e4, bendRigidity: 1.0, twistRigidity: 1.0)
+        )
+        let a = ballLoop.bodies.count
+        ballLoop.bodies.append(.init(name: "a", mass: 1.0, inertia: [0.02, 0, 0, 0, 0.02, 0, 0, 0, 0.02]))
+        ballLoop.joints.append(.init(
+            name: "freeA", kind: .free, parent: nil, child: a,
+            parentFrame: .init(position: SIMD3(1, 0, 1)), childFrame: .identity))
+        var close = SceneDescription.Joint(
+            name: "ballClose", kind: .ball, parent: nil, child: a,
+            parentFrame: .init(position: SIMD3(1, 0, 1)), childFrame: .identity)
+        for k in 0..<3 { close.dofs[k].passiveDamping = 0.2 }
+        close.isLoopClosure = true
+        ballLoop.joints.append(close)
+        let ballCompiled = try SceneCompiler.compile(ballLoop)
+        var ballOpts = ballCompiled.options
+        ballOpts.contactRegularization = 0
+        XCTAssertFalse(
+            SteelMetalRodTree.isEligible(
+                model: ballCompiled.model, options: ballOpts, response: .propagation, observables: []),
+            "RodTree must reject ball loop closures with nonzero closure damping")
+    }
+
+    func testCableSleepsAtRestAndWakesOnTorque() throws {
+        var desc = SceneDescription(name: "cable_sleep_test")
+        desc.gravity = SIMD3(0, 0, -9.81)
+        desc.shapes.append(.ground(friction: 0.8))
+        desc.solver.articulatedContactResponse = .propagation
+        let pts = (0...3).map { i in SIMD3<Double>(Double(i) * 0.12, 0, 0.016) }
+        _ = desc.addCable(
+            name: "resting_cable", points: pts, pinStart: false, radius: 0.015, density: 1200,
+            material: .init(
+                stretchRigidity: 1e4, bendRigidity: 1.0, twistRigidity: 1.0,
+                stretchDamping: 2.0, bendDamping: 0.5, twistDamping: 0.5
+            ),
+            friction: 0.8
+        )
+        let compiled = try SceneCompiler.compile(desc)
+        var opts = compiled.options
+        opts.contactRegularization = 0
+        opts.sleepEnabled = true
+        opts.sleepQuietTime = nil
+        opts.sleepSteps = 10
+        opts.sleepLinearSpeed = 0.05
+        opts.sleepAngularSpeed = 0.25
+        let gpu = try SteelMetalSolver(
+            model: compiled.model, options: opts, capacity: compiled.capacity,
+            articulatedContactResponse: .propagation)
+        XCTAssertNotNil(gpu.rodTree, "Expected RodTree fast path for sleeping cable")
+        XCTAssertEqual(compiled.model.sleepNodes[0].x, 1, "Cable articulation must be sleep-eligible")
+
+        gpu.upload(compiled.initialState, resetSolverHistory: true)
+        try gpu.run(steps: 120, dt: 1.0 / 240.0)
+
+        let asleepPtr = gpu.bArtAsleep.contents().assumingMemoryBound(to: UInt32.self)
+        XCTAssertEqual(asleepPtr[0], 1, "Settled cable on ground should enter sleep")
+        let unitCount = gpu.bRowCount.contents().assumingMemoryBound(to: Int32.self)[0]
+        XCTAssertEqual(unitCount, 0, "Sleeping cable should skip contact constraints in RodTree")
+
+        var frozenBefore = compiled.initialState
+        gpu.download(into: &frozenBefore)
+        try gpu.run(steps: 10, dt: 1.0 / 240.0)
+        var frozenAfter = compiled.initialState
+        gpu.download(into: &frozenAfter)
+        XCTAssertEqual(frozenBefore.q, frozenAfter.q, "Sleeping cable pose must stay bit-for-bit frozen")
+
+        // Apply an external torque to wake the sleeping cable.
+        var wakeState = frozenAfter
+        wakeState.appliedTau[0] = 5.0
+        gpu.upload(wakeState)
+        try gpu.run(steps: 5, dt: 1.0 / 240.0)
+        XCTAssertEqual(asleepPtr[0], 0, "External torque must wake sleeping cable")
+        var woke = compiled.initialState
+        gpu.download(into: &woke)
+        XCTAssertGreaterThan(abs(woke.q[0] - frozenAfter.q[0]), 1e-4, "Woken cable should respond to torque")
+    }
 }
 
 private extension SteelState {

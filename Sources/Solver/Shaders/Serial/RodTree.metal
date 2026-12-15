@@ -828,8 +828,8 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                                            const device int* pairBodyB [[buffer(4)]],
                                            const device float4* bodyComWorld [[buffer(5)]],
                                            const device int* bodyJoint [[buffer(6)]],
-                                           const device int* jointArticulation [[buffer(7)]],
-                                           const device int* jointAncestor [[buffer(8)]],
+                                           const device int* topo [[buffer(7)]],
+                                           const device int* worldBodyStart [[buffer(8)]],
                                            const device float* bodyTwists [[buffer(9)]],
                                            device RodContactUnit* units [[buffer(10)]],
                                            device int* rowCount [[buffer(11)]],
@@ -837,8 +837,8 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                                            device int* bodyContactMark [[buffer(13)]],
                                            device int* artTouched [[buffer(14)]],
                                            const device int* artWorldStart [[buffer(15)]],
-                                           const device int* artJointStart [[buffer(16)]],
-                                           const device int* jointChild [[buffer(17)]],
+                                           const device uint* artAsleep [[buffer(16)]],
+                                           const device int* jointArticulation [[buffer(17)]],
                                            constant uint4& collectConfig [[buffer(18)]], // x=maxUnits, y=maxClosRows, z=warmStep, w=hasClosures
                                            device int* bodyUnitHead [[buffer(19)]],
                                            device int* unitNext [[buffer(20)]],
@@ -866,12 +866,13 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
 
     // Clear per-world marks for this world's articulations/joints/bodies.
     int a0 = artWorldStart[w], a1 = artWorldStart[w + 1];
+    const int b0 = worldBodyStart[w];
     for (int a = a0; a < a1; ++a) {
         artTouched[a] = 0;
-        artMaxActiveJ[a] = artJointStart[a] - 1;
-        for (int j = artJointStart[a]; j < artJointStart[a + 1]; ++j) {
+        artMaxActiveJ[a] = T_AJS(a) - 1;
+        for (int j = T_AJS(a); j < T_AJS(a + 1); ++j) {
             jointShare[j] = 0;
-            int child = jointChild[j];
+            int child = T_JC(j);
             bodyContactMark[child] = 0;
             bodyUnitHead[child] = -1;
         }
@@ -886,6 +887,13 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
         int bB = pairBodyB[pair];
         int artA = (bA >= 0) ? jointArticulation[bodyJoint[bA]] : -1;
         int artB = (bB >= 0) ? jointArticulation[bodyJoint[bB]] : -1;
+        if (P.sleepSkipConstraints != 0u &&
+            (artA < 0 || artAsleep[artA] != 0u) &&
+            (artB < 0 || artAsleep[artB] != 0u)) {
+            continue;
+        }
+        int localA = (bA >= 0) ? (bA - b0) : -1;
+        int localB = (bB >= 0) ? (bB - b0) : -1;
         for (int s = 0; s < SLOTS_PER_PAIR; ++s) {
             StagedContact c = staged[pair].contacts[s];
             if (c.normal.w == 0.0f)
@@ -926,7 +934,7 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                     uint wSlot = uint(k) * P.worldCount + w;
                     int4 key = warmEntries[wSlot].key;
                     if (key.z != 1) continue;
-                    if (key.x != bA || key.y != bB) continue;
+                    if (key.x != localA || key.y != localB) continue;
                     float3 dp = worldPos - warmEntries[wSlot].posAndLamN.xyz;
                     float d2 = dot(dp, dp);
                     if (d2 <= bestD2) {
@@ -984,7 +992,7 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                 if (bodyContactMark[bA] == 0) {
                     bodyContactMark[bA] = 1;
                     artTouched[artA] = 1;
-                    for (int jj = jA; jj >= 0; jj = jointAncestor[jj])
+                    for (int jj = jA; jj >= 0; jj = T_JA(jj))
                         jointShare[jj] += 1;
                 }
             }
@@ -994,7 +1002,7 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                 if (bodyContactMark[bB] == 0) {
                     bodyContactMark[bB] = 1;
                     artTouched[artB] = 1;
-                    for (int jj = jB; jj >= 0; jj = jointAncestor[jj])
+                    for (int jj = jB; jj >= 0; jj = T_JA(jj))
                         jointShare[jj] += 1;
                 }
             }
@@ -1034,7 +1042,7 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                 if (bodyContactMark[bA] == 0) {
                     bodyContactMark[bA] = 1;
                     artTouched[artA] = 1;
-                    for (int jj = jA; jj >= 0; jj = jointAncestor[jj])
+                    for (int jj = jA; jj >= 0; jj = T_JA(jj))
                         jointShare[jj] += 1;
                 }
             }
@@ -1045,7 +1053,7 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                 if (bodyContactMark[bB] == 0) {
                     bodyContactMark[bB] = 1;
                     artTouched[artB] = 1;
-                    for (int jj = jB; jj >= 0; jj = jointAncestor[jj])
+                    for (int jj = jB; jj >= 0; jj = T_JA(jj))
                         jointShare[jj] += 1;
                 }
             }
@@ -1786,7 +1794,9 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
             float3 pB = (bB >= 0) ? (bodyComWorld[bB].xyz + u.rB.xyz) : pA;
             float3 worldPos = 0.5f * (pA + pB);
             float3 fWorld = (u.solve.y > 0.0f) ? (u.solve.z * u.tangent1.xyz + u.solve.w * u.tangent2.xyz) : float3(0.0f);
-            warmEntries[uSlot].key = int4(bA, bB, 1, 0);
+            int localA = (bA >= 0) ? (bA - b0) : -1;
+            int localB = (bB >= 0) ? (bB - b0) : -1;
+            warmEntries[uSlot].key = int4(localA, localB, 1, 0);
             warmEntries[uSlot].posAndLamN = float4(worldPos, u.solve.y);
             warmEntries[uSlot].worldFric = float4(fWorld, 0.0f);
         }

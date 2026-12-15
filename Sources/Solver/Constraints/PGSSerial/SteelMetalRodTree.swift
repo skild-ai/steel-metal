@@ -75,6 +75,7 @@ final class SteelMetalRodTree {
               unsupportedRuntimeOptionReason(options) == nil,
               model.groundRestitution == 0,
               !model.bodyRestitution.contains(where: { $0 > 0 }),
+              !model.staticRestitution.contains(where: { $0 > 0 }),
               !model.bodyAngularFriction.contains(where: { $0.x > 0 || $0.y > 0 }),
               !model.jointFriction.contains(where: { $0 > 0 }),
               !model.jointFrictionLoadCoefficient.contains(where: { $0 > 0 }),
@@ -84,8 +85,13 @@ final class SteelMetalRodTree {
             let isCable = c < model.closureIsCable.count && model.closureIsCable[c] != 0
             let hinge = !isCable && c < model.closureHingeAxisA.count && model.closureHingeAxisA[c] != .zero
             let lockRot = c < model.closureLockRotation.count ? model.closureLockRotation[c] : 0
+            let damp = c < model.closureDamping.count ? model.closureDamping[c] : 0
+            let arm = c < model.closureArmature.count ? model.closureArmature[c] : 0
             let frac = c < model.closureFracture.count ? model.closureFracture[c] : .infinity
-            guard !hinge, (isCable || lockRot == 0 || lockRot == 1), (!frac.isFinite || frac < 0) else { return false }
+            guard !hinge,
+                  (isCable || ((lockRot == 0 || lockRot == 1) && damp == 0 && arm == 0)),
+                  (!frac.isFinite || frac < 0)
+            else { return false }
         }
         for j in 0..<model.jointType.count {
             let t = model.jointType[j]
@@ -276,8 +282,8 @@ final class SteelMetalRodTree {
         enc.setBuffer(pairBodyB, offset: 0, index: 4)
         enc.setBuffer(solver.bBodyComWorld, offset: 0, index: 5)
         enc.setBuffer(M("bodyJoint"), offset: 0, index: 6)
-        enc.setBuffer(M("jointArticulation"), offset: 0, index: 7)
-        enc.setBuffer(M("jointAncestor"), offset: 0, index: 8)
+        enc.setBuffer(M("topo"), offset: 0, index: 7)
+        enc.setBuffer(bWorldBodyStart, offset: 0, index: 8)
         enc.setBuffer(bBodyTwists, offset: 0, index: 9)
         enc.setBuffer(bUnits, offset: 0, index: 10)
         enc.setBuffer(solver.bRowCount, offset: 0, index: 11)
@@ -285,8 +291,8 @@ final class SteelMetalRodTree {
         enc.setBuffer(bBodyContactMark, offset: 0, index: 13)
         enc.setBuffer(bArtTouched, offset: 0, index: 14)
         enc.setBuffer(bArtWorldStart, offset: 0, index: 15)
-        enc.setBuffer(M("artJointStart"), offset: 0, index: 16)
-        enc.setBuffer(M("jointChild"), offset: 0, index: 17)
+        enc.setBuffer(solver.bArtAsleep, offset: 0, index: 16)
+        enc.setBuffer(M("jointArticulation"), offset: 0, index: 17)
         var collectConfig = SIMD4<UInt32>(maxUnitsPerWorld, maxClosureRowsPerWorld, warmFlag, hasClosures ? 1 : 0)
         enc.setBytes(&collectConfig, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 18)
         enc.setBuffer(bBodyUnitHead, offset: 0, index: 19)

@@ -813,8 +813,11 @@ public final class SteelMetalSolver {
         else {
             throw SteelConfigurationError.unsupported("adhesion requires one finite, non-negative force [N] per shape")
         }
+        let rodTreeEligible = SteelMetalRodTree.isEligible(
+            model: model, options: options, response: articulatedContactResponse, observables: options.observables)
         if let reason = options.metalContactUnsupportedReason(
-            model: model, adhesive: adhesive, torsion: torsion, response: articulatedContactResponse)
+            model: model, adhesive: adhesive, torsion: torsion, response: articulatedContactResponse,
+            allowPropagationSleep: rodTreeEligible)
         {
             throw SteelConfigurationError.unsupported(reason)
         }
@@ -3081,7 +3084,8 @@ public final class SteelMetalSolver {
             throw SteelConfigurationError.unsupported("force observables are selected at solver construction")
         }
         if let reason = options.metalContactUnsupportedReason(
-            model: model, adhesive: builtinAdhesiveCount > 0 || externalAdhesiveCount > 0, torsion: articulatedTorsionK != nil, response: articulatedContactResponse)
+            model: model, adhesive: builtinAdhesiveCount > 0 || externalAdhesiveCount > 0, torsion: articulatedTorsionK != nil, response: articulatedContactResponse,
+            allowPropagationSleep: rodTree != nil)
         {
             throw SteelConfigurationError.unsupported(reason)
         }
@@ -3638,6 +3642,28 @@ public final class SteelMetalSolver {
             useExternalContacts
             ? bExternalContactSlot : M("pairContactSlot")
 
+        func encodeSleepUpdate() {
+            guard options.sleepEnabled || hadSleepEnabled else { return }
+            bindPositionParameters()
+            var thresholds = SIMD4(options.sleepLinearSpeed, options.sleepAngularSpeed, options.sleepRequiresPhysicalSupport ? 1 : 0, 0)
+            let interval: Float = options.sleepQuietTime == nil ? 1 : p.dt
+            var timing = SIMD2(options.sleepEnabled ? interval : 0,
+                               options.sleepQuietTime ?? Float(max(1, options.sleepSteps)))
+            let buffers = [worldPairStart, pairBodyA, pairBodyB, bStaged, bQd, bControls,
+                           M("jointArticulation"), M("artDofStart"), M("sleepNodes"), bSleepState, bArtAsleep]
+            for (index, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 1) }
+            enc.setBytes(&thresholds, length: MemoryLayout<SIMD4<Float>>.stride, index: 12)
+            enc.setBytes(&timing, length: MemoryLayout<SIMD2<Float>>.stride, index: 13)
+            let kinematics = [M("artJointStart"), M("jointChild"), M("jointAncestor"), M("jointQdStart"),
+                              bJointS, bBodyComWorld, bArtOrigin]
+            for (index, buffer) in kinematics.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 14) }
+            enc.setBuffer(M("worldGravity"), offset: 0, index: 22)
+            enc.setBuffer(bFrictionPatches, offset: 0, index: 23)
+            enc.setBuffer(pairIdentity, offset: 0, index: 24)
+            dispatch(enc, updateSleep, threads: model.worldCount)
+            hadSleepEnabled = options.sleepEnabled
+        }
+
         // O(N) Featherstone ABA fast path for pure cable/rod propagation worlds.
         if let rodTree, recordingTape == nil {
             rodTree.encodeDynamics(encoder: enc, solver: self, bindParams: bindPositionParameters)
@@ -3647,6 +3673,7 @@ public final class SteelMetalSolver {
                 into: enc, stream: contactStream, bodyA: pairBodyA, bodyB: pairBodyB, pairWorld: pairWorld,
                 parameters: p, detectionInterval: contactInterval, reusesContacts: reusesContacts,
                 dispatchPairs: dispatchPairs)
+            encodeSleepUpdate()
             try splitStage("Steel rod ABA solve")
             rodTree.encodePrepareAndSolve(
                 encoder: enc, solver: self,
@@ -3772,26 +3799,7 @@ public final class SteelMetalSolver {
             into: enc, stream: contactStream, bodyA: pairBodyA, bodyB: pairBodyB, pairWorld: pairWorld,
             parameters: p, detectionInterval: contactInterval, reusesContacts: reusesContacts,
             dispatchPairs: dispatchPairs)
-        if options.sleepEnabled || hadSleepEnabled {
-            bindPositionParameters()
-            var thresholds = SIMD4(options.sleepLinearSpeed, options.sleepAngularSpeed, options.sleepRequiresPhysicalSupport ? 1 : 0, 0)
-            let interval: Float = options.sleepQuietTime == nil ? 1 : p.dt
-            var timing = SIMD2(options.sleepEnabled ? interval : 0,
-                               options.sleepQuietTime ?? Float(max(1, options.sleepSteps)))
-            let buffers = [worldPairStart, pairBodyA, pairBodyB, bStaged, bQd, bControls,
-                           M("jointArticulation"), M("artDofStart"), M("sleepNodes"), bSleepState, bArtAsleep]
-            for (index, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 1) }
-            enc.setBytes(&thresholds, length: MemoryLayout<SIMD4<Float>>.stride, index: 12)
-            enc.setBytes(&timing, length: MemoryLayout<SIMD2<Float>>.stride, index: 13)
-            let kinematics = [M("artJointStart"), M("jointChild"), M("jointAncestor"), M("jointQdStart"),
-                              bJointS, bBodyComWorld, bArtOrigin]
-            for (index, buffer) in kinematics.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 14) }
-            enc.setBuffer(M("worldGravity"), offset: 0, index: 22)
-            enc.setBuffer(bFrictionPatches, offset: 0, index: 23)
-            enc.setBuffer(pairIdentity, offset: 0, index: 24)
-            dispatch(enc, updateSleep, threads: model.worldCount)
-            hadSleepEnabled = options.sleepEnabled
-        }
+        encodeSleepUpdate()
         if let compound, let leaves = externalPatchLeafSupport {
             bindPositionParameters()
             var stride = UInt32(externalPatchLeafStride)
