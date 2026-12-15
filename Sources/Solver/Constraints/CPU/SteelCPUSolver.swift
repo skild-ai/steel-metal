@@ -353,6 +353,7 @@ public final class SteelCPUSolver {
     /// as external contacts; geometry is never discarded to preserve a slot.
     var nativeFeatureSlots: [SteelContactFeatureSlots]
     var closureFactors: [Float]
+    var closureDirectPlan: SteelClosureDirectModelPlan?
     var previousWarmDt: Float?
     var warmContactNormals: [F3]
     var warmLambda: [Float]
@@ -588,6 +589,7 @@ public final class SteelCPUSolver {
         // Built-in and external collision paths are mutually exclusive and
         // share the bounded pair region. Closure rows live after it.
         closureFactors = Array(repeating: 0, count: model.closureBodyA.count * 36)
+        closureDirectPlan = options.closureDirectSolve ? SteelClosureDirectModelPlan.build(for: model) : nil
         warmContactNormals = Array(repeating: .zero, count: options.contactWarmStart && options.frictionModel != .steelMetal ? contactPairWarmCapacity * SteelWarmLayout.contactsPerPair : 0)
         warmLambda = Array(
             repeating: 0,

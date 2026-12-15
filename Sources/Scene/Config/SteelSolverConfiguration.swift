@@ -157,6 +157,17 @@ extension SteelModel {
         if options.observables.contains(.bodyParentForce) {
             if !closureBodyA.isEmpty { return "body_parent_f does not account for loop-closure loads" }
         }
+        if options.closureDirectSolve {
+            if !options.closureDirectEps.isFinite || options.closureDirectEps <= 0 {
+                return "closureDirectEps must be finite and positive"
+            }
+            if options.closureDirectRefinements < 0 || options.closureDirectResponseRefinements < 0 {
+                return "closureDirectRefinements and closureDirectResponseRefinements must be nonnegative"
+            }
+            if !options.closureDirectPivotShift.isFinite || options.closureDirectPivotShift < 0 {
+                return "closureDirectPivotShift must be finite and nonnegative"
+            }
+        }
         return nil
     }
 

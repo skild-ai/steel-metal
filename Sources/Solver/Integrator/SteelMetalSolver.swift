@@ -250,6 +250,7 @@ public final class SteelMetalSolver {
     let copyDofs: MTLComputePipelineState
     var kickDifferential: SteelKickDifferential?
     var pinchBlocks: SteelPinchBlocks?
+    var closureDirect: SteelMetalClosureDirect?
     let integrate: MTLComputePipelineState
     let warmSeed: MTLComputePipelineState
     let warmClearActiveHistory: MTLComputePipelineState
@@ -630,6 +631,7 @@ public final class SteelMetalSolver {
         var warmSlotStride: UInt32 = 0
         var contactWarmStart: UInt32 = 1
         var convergenceEpsilon: Float = 0
+        var closureEigenbasis: UInt32 = 0
     }
 
     struct XFormGPU {
@@ -837,8 +839,10 @@ public final class SteelMetalSolver {
         // Newton point friction cannot use the direct wrench-tree accelerator.
         let useContactTrees = steelSupportsContactTreeLayout(model) && options.frictionModel == .steelMetal
             && !options.nesterovMomentum
+        let closureDirectPlan = options.closureDirectSolve ? SteelClosureDirectModelPlan.build(for: model) : nil
         factorRows =
             articulatedContactResponse != .propagation && !useContactTrees && !hasKinematicBodies
+            && closureDirectPlan == nil
             && ProcessInfo.processInfo.environment["STEEL_ROWS"] != "dense"
         // Independent narrow worlds can fill SIMD lanes with useful work.
         // Bound private velocity storage; wider articulations keep one SIMD
@@ -1038,6 +1042,7 @@ public final class SteelMetalSolver {
             hasContactTree: useContactTrees,
             hasPassiveMaterial: hasCompiledPassiveMaterial,
             hasPropagation: articulatedContactResponse == .propagation, hasAdhesion: adhesive, hasArticulatedTorsion: torsion,
+            hasClosureDirect: closureDirectPlan != nil,
             hasShapeAngularFriction: shapeAngular, hasCompoundPatches: compounds, predictsContacts: options.speculativeContactGapMax != nil,
             hasVelocityLimits: hasVelocityLimits, hasLimitedDrive: hasCompiledLimitedDrive, observables: observables,
             coupledFrictionMode: options.frictionModel.coupledMode, factorRows: factorRows,
@@ -1765,6 +1770,11 @@ public final class SteelMetalSolver {
             bRowBodies = rowBodies
             pinchBlocks = try SteelPinchBlocks(device: dev, library: library, worldCount: model.worldCount)
         }
+        if let closureDirectPlan {
+            closureDirect = try SteelMetalClosureDirect(
+                device: dev, library: library, modelPlan: closureDirectPlan,
+                maxRowsPerWorld: capacity.maxRowsPerWorld, options: options)
+        }
         sparseContextStorage = localSparseContext
         sparseRowEntries = localSparseEntries
         sparsePairSlotEntries = localSparsePairSlotEntries
@@ -1808,7 +1818,7 @@ public final class SteelMetalSolver {
         hasContactTree: Bool = false,
         hasPassiveMaterial: Bool = false,
         hasPropagation: Bool = false,
-        hasAdhesion: Bool = false, hasArticulatedTorsion: Bool = false, hasShapeAngularFriction: Bool = false, hasCompoundPatches: Bool = false, predictsContacts: Bool = false,
+        hasAdhesion: Bool = false, hasArticulatedTorsion: Bool = false, hasClosureDirect: Bool = false, hasShapeAngularFriction: Bool = false, hasCompoundPatches: Bool = false, predictsContacts: Bool = false,
         hasVelocityLimits: Bool = false, hasLimitedDrive: Bool = false, observables: SteelObservables = [],
         coupledFrictionMode: UInt32 = 0,
         factorRows: Bool = false,
@@ -1872,6 +1882,7 @@ public final class SteelMetalSolver {
             + (hasCompoundPatches ? try SteelShaderResources.source("Serial/CompoundFriction") : "")
             + (hasPropagation ? try propagationSource() : "")
             + (hasArticulatedTorsion ? try SteelShaderResources.source("Serial/ArticulatedTorsion") : "")
+            + (hasClosureDirect ? try SteelShaderResources.source("Serial/ClosureDirect") : "")
         let options = MTLCompileOptions()
         if #available(macOS 15.0, *) {
             options.mathMode = .fast
@@ -2034,6 +2045,7 @@ public final class SteelMetalSolver {
         p.closureSingularDiag = options.closureSingularDiag
         p.closureExtraIters = UInt32(
             budget.closureIterationsPerIteration)
+        p.closureEigenbasis = (options.closureEigenbasis || options.closureDirectSolve) ? 1 : 0
         p.patchWrench = usesPatchWrenches ? 1 : 0
         p.propagation = articulatedContactResponse == .propagation ? 1 : 0
         p.nesterovMomentum = p.propagation == 0 && options.nesterovMomentum ? 1 : 0
@@ -4102,11 +4114,17 @@ public final class SteelMetalSolver {
         {
             encodeContactTrees(&p, rhs: bRowRhs)
         }
+        if let closureDirect {
+            closureDirect.encodeSolve(self, enc, params: &p, rhs: bRowRhs)
+        }
         if let pinchBlocks {
             pinchBlocks.encodeDetectAndBuild(self, enc, params: &p)
         }
         try splitStage("Steel position solve")
         try encodeGS(&p, rhs: bRowRhs)
+        if let closureDirect {
+            closureDirect.encodeReaction(self, enc, params: &p)
+        }
 
         try splitStage("Steel warm persistence")
 

@@ -232,6 +232,7 @@ struct Params {
     uint warmSlotStride;
     uint contactWarmStart;
     float convergenceEpsilon;
+    uint closureEigenbasis;
 };
 
 inline bool steel_sparse_aborted(constant Params& P) {
@@ -3179,13 +3180,33 @@ inline void steel_write_closure_rows(int c,
     armature = closures[c].fracture.w;
     impedance = armature + P.dt * closures[c].rA.w;
 #endif
+    int closureStart = count;
     int closureRows = steel_closure_row_count(rotationKind, impedance);
-    int closureEnd = count + closureRows;
-    float3 pA = bodyA >= 0 ? xpoint(bodyQ[bodyA], closures[c].rA.xyz) : closures[c].rA.xyz;
-    float3 pB = xpoint(bodyQ[bodyB], closures[c].rB.xyz);
-    float3 gapv = pA - pB;
+    int closureEnd = closureStart + closureRows;
     // Same-articulation closures merge into one block (see SteelSolve).
     int artA = bodyA >= 0 ? jointArticulation[bodyJoint[bodyA]] : -1;
+    int artB = jointArticulation[bodyJoint[bodyB]];
+    float3 originB = artOrigin[artB].xyz;
+    float3 relA, relB, gapv;
+    bool useRel = false;
+    float3 pA = 0, pB = 0;
+    if (bodyA < 0) {
+        relA = closures[c].rA.xyz - originB;
+        relB = (bodyQ[bodyB].p.xyz - originB) + qrot(bodyQ[bodyB].q, closures[c].rB.xyz);
+        gapv = relA - relB;
+        useRel = true;
+    } else if (artA == artB) {
+        relA = (bodyQ[bodyA].p.xyz - originB) + qrot(bodyQ[bodyA].q, closures[c].rA.xyz);
+        relB = (bodyQ[bodyB].p.xyz - originB) + qrot(bodyQ[bodyB].q, closures[c].rB.xyz);
+        gapv = relA - relB;
+        useRel = true;
+    } else {
+        pA = xpoint(bodyQ[bodyA], closures[c].rA.xyz);
+        pB = xpoint(bodyQ[bodyB], closures[c].rB.xyz);
+        relA = pA;
+        relB = pB;
+        gapv = pA - pB;
+    }
     for (int axis = 0; axis < 3; axis++) {
         BEGIN_ROW();
         int gi = w * MAX_ROWS + count;
@@ -3193,7 +3214,7 @@ inline void steel_write_closure_rows(int c,
         float3 dir = float3(axis == 0, axis == 1, axis == 2);
         int bodies2[2] = {bodyA, bodyB};
         float signs2[2] = {1.0f, -1.0f};
-        float3 pts2[2] = {pA, pB};
+        float3 pts2[2] = {useRel ? relA : pA, useRel ? relB : pB};
         for (int sd = 0; sd < 2; sd++) {
             int body = bodies2[sd];
             if (body < 0)
@@ -3205,7 +3226,7 @@ inline void steel_write_closure_rows(int c,
             rowBlockMeta[gi * 8 + slot * 2 + 0] = artBase;
             rowBlockMeta[gi * 8 + slot * 2 + 1] = artDofCount[art];
             device float* Jb = Jr + slot * BLOCK_DOFS;
-            float3 rel = pts2[sd] - artOrigin[art].xyz;
+            float3 rel = useRel ? pts2[sd] : (pts2[sd] - artOrigin[art].xyz);
             int jj = joint;
             while (jj >= 0) {
                 int ds = jointQdStart[jj], de = jointQdStart[jj + 1];
@@ -3297,6 +3318,196 @@ inline void steel_write_closure_rows(int c,
             }
             rowBlockMeta[gi * 8 + 4] = idBase + 3 + axis;
             count++;
+        }
+    }
+
+    // Stage 1 closure row robustness (Newton PRs #84, #98, #101):
+    // eigenbasis rotation + unit normalization + finite normalized phi clamp (0.5).
+    const int activeCount = impedance > 0 ? min(closureRows, 3) : closureRows;
+    const int g0 = int(w) * MAX_ROWS + closureStart;
+    const int w0 = rowBlockMeta[g0 * 8 + 1];
+    const int w1 = rowBlockMeta[g0 * 8 + 2] >= 0 ? rowBlockMeta[g0 * 8 + 3] : 0;
+    constexpr float kClosurePhiMax = 0.5f;
+    if (P.closureEigenbasis != 0u && activeCount > 0) {
+        const int groupCount = activeCount == 6 ? 2 : 1;
+        for (int grp = 0; grp < groupCount; grp++) {
+            const int b0 = closureStart + grp * 3;
+            float g6[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            for (int slot = 0; slot < 2; slot++) {
+                const int width = slot == 0 ? w0 : w1;
+                if (width <= 0) continue;
+                const int off = slot * BLOCK_DOFS;
+                device float* J0 = J + uint(b0) * rowStep + off;
+                device float* J1 = J + uint(b0 + 1) * rowStep + off;
+                device float* J2 = J + uint(b0 + 2) * rowStep + off;
+                for (int d = 0; d < width; d++) {
+                    float x0 = J0[d], x1 = J1[d], x2 = J2[d];
+                    g6[0] += x0 * x0; g6[1] += x1 * x1; g6[2] += x2 * x2;
+                    g6[3] += x0 * x1; g6[4] += x0 * x2; g6[5] += x1 * x2;
+                }
+            }
+            float a_[3][3] = {{g6[0], g6[3], g6[4]}, {g6[3], g6[1], g6[5]}, {g6[4], g6[5], g6[2]}};
+            float V_[3][3] = {{1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 0.f, 1.f}};
+            for (int sw = 0; sw < 6; sw++) {
+                for (int pr = 0; pr < 3; pr++) {
+                    int p = pr == 2 ? 1 : 0, q = pr == 0 ? 1 : 2;
+                    float apq = a_[p][q];
+                    if (apq == 0.f || fabs(apq) <= 1.0e-30f * (fabs(a_[p][p]) + fabs(a_[q][q]))) continue;
+                    float th = (a_[q][q] - a_[p][p]) / (2.f * apq);
+                    float t = fabs(th) > 1.0e15f ? 0.5f / th : copysign(1.f, th) / (fabs(th) + sqrt(th * th + 1.f));
+                    float cs = 1.f / sqrt(t * t + 1.f), sn = t * cs;
+                    for (int k = 0; k < 3; k++) { float x = a_[k][p], y = a_[k][q]; a_[k][p] = cs * x - sn * y; a_[k][q] = sn * x + cs * y; }
+                    for (int k = 0; k < 3; k++) { float x = a_[p][k], y = a_[q][k]; a_[p][k] = cs * x - sn * y; a_[q][k] = sn * x + cs * y; }
+                    for (int k = 0; k < 3; k++) { float x = V_[k][p], y = V_[k][q]; V_[k][p] = cs * x - sn * y; V_[k][q] = sn * x + cs * y; }
+                }
+            }
+            int o_[3] = {0, 1, 2};
+            if (a_[o_[1]][o_[1]] > a_[o_[0]][o_[0]]) { int tmp = o_[0]; o_[0] = o_[1]; o_[1] = tmp; }
+            if (a_[o_[2]][o_[2]] > a_[o_[1]][o_[1]]) { int tmp = o_[1]; o_[1] = o_[2]; o_[2] = tmp; }
+            if (a_[o_[1]][o_[1]] > a_[o_[0]][o_[0]]) { int tmp = o_[0]; o_[0] = o_[1]; o_[1] = tmp; }
+            float E[3][3];
+            for (int r = 0; r < 3; r++) {
+                float x0 = V_[0][o_[r]], x1 = V_[1][o_[r]], x2 = V_[2][o_[r]];
+                float best = x0;
+                if (fabs(x1) > fabs(best)) best = x1;
+                if (fabs(x2) > fabs(best)) best = x2;
+                float sg = best < 0.f ? -1.f : 1.f;
+                E[r][0] = sg * x0; E[r][1] = sg * x1; E[r][2] = sg * x2;
+            }
+            float m11 = 0.f, m22 = 0.f, m12 = 0.f;
+            for (int slot = 0; slot < 2; slot++) {
+                const int width = slot == 0 ? w0 : w1;
+                if (width <= 0) continue;
+                const int off = slot * BLOCK_DOFS;
+                device float* J0 = J + uint(b0) * rowStep + off;
+                device float* J1 = J + uint(b0 + 1) * rowStep + off;
+                device float* J2 = J + uint(b0 + 2) * rowStep + off;
+                for (int d = 0; d < width; d++) {
+                    float x0 = J0[d], x1 = J1[d], x2 = J2[d];
+                    float y1 = E[1][0] * x0 + E[1][1] * x1 + E[1][2] * x2;
+                    float y2 = E[2][0] * x0 + E[2][1] * x1 + E[2][2] * x2;
+                    m11 += y1 * y1; m22 += y2 * y2; m12 += y1 * y2;
+                }
+            }
+            float th2 = (m12 == 0.f && m11 == m22) ? 0.f : 0.5f * atan2(2.f * m12, m11 - m22);
+            float c2 = cos(th2), s2 = sin(th2);
+            for (int q = 0; q < 3; q++) {
+                float u = E[1][q], v = E[2][q];
+                E[1][q] = c2 * u + s2 * v;
+                E[2][q] = -s2 * u + c2 * v;
+            }
+            for (int slot = 0; slot < 2; slot++) {
+                const int width = slot == 0 ? w0 : w1;
+                if (width <= 0) continue;
+                const int off = slot * BLOCK_DOFS;
+                device float* J0 = J + uint(b0) * rowStep + off;
+                device float* J1 = J + uint(b0 + 1) * rowStep + off;
+                device float* J2 = J + uint(b0 + 2) * rowStep + off;
+                for (int d = 0; d < width; d++) {
+                    float x0 = J0[d], x1 = J1[d], x2 = J2[d];
+                    J0[d] = E[0][0] * x0 + E[0][1] * x1 + E[0][2] * x2;
+                    J1[d] = E[1][0] * x0 + E[1][1] * x1 + E[1][2] * x2;
+                    J2[d] = E[2][0] * x0 + E[2][1] * x1 + E[2][2] * x2;
+                }
+            }
+            const int gb = int(w) * MAX_ROWS + b0;
+            float p0 = rowPhi[gb], p1 = rowPhi[gb + 1], p2 = rowPhi[gb + 2];
+            float t0 = rowTargetVel[gb], t1 = rowTargetVel[gb + 1], t2 = rowTargetVel[gb + 2];
+            for (int i = 0; i < 3; i++) {
+                float e0 = E[i][0], e1 = E[i][1], e2 = E[i][2];
+                rowPhi[gb + i] = (e0 != 0.f ? e0 * p0 : 0.f) + (e1 != 0.f ? e1 * p1 : 0.f) + (e2 != 0.f ? e2 * p2 : 0.f);
+                rowTargetVel[gb + i] = (e0 != 0.f ? e0 * t0 : 0.f) + (e1 != 0.f ? e1 * t1 : 0.f) + (e2 != 0.f ? e2 * t2 : 0.f);
+            }
+        }
+        if (rotationKind == 2 && activeCount == 5) {
+            const int b3 = closureStart + 3, b4 = closureStart + 4;
+            float th = 0.f;
+            for (int pass = 0; pass < 2; pass++) {
+                float c1 = cos(th), s1 = sin(th);
+                float h00 = 0.f, h11 = 0.f, h01 = 0.f;
+                for (int slot = 0; slot < 2; slot++) {
+                    const int width = slot == 0 ? w0 : w1;
+                    if (width <= 0) continue;
+                    const int off = slot * BLOCK_DOFS;
+                    device float* J3 = J + uint(b3) * rowStep + off;
+                    device float* J4 = J + uint(b4) * rowStep + off;
+                    for (int d = 0; d < width; d++) {
+                        float r3 = J3[d], r4 = J4[d];
+                        float x3 = c1 * r3 + s1 * r4, x4 = -s1 * r3 + c1 * r4;
+                        h00 += x3 * x3; h11 += x4 * x4; h01 += x3 * x4;
+                    }
+                }
+                if (h01 != 0.f || h00 != h11) th += 0.5f * atan2(2.f * h01, h00 - h11);
+            }
+            float cs = cos(th), sn = sin(th);
+            for (int slot = 0; slot < 2; slot++) {
+                const int width = slot == 0 ? w0 : w1;
+                if (width <= 0) continue;
+                const int off = slot * BLOCK_DOFS;
+                device float* J3 = J + uint(b3) * rowStep + off;
+                device float* J4 = J + uint(b4) * rowStep + off;
+                for (int d = 0; d < width; d++) {
+                    float r3 = J3[d], r4 = J4[d];
+                    J3[d] = cs * r3 + sn * r4;
+                    J4[d] = -sn * r3 + cs * r4;
+                }
+            }
+            const int g3 = int(w) * MAX_ROWS + b3, g4 = int(w) * MAX_ROWS + b4;
+            float p3 = rowPhi[g3], p4 = rowPhi[g4];
+            float t3 = rowTargetVel[g3], t4 = rowTargetVel[g4];
+            rowPhi[g3] = (cs != 0.f ? cs * p3 : 0.f) + (sn != 0.f ? sn * p4 : 0.f);
+            rowPhi[g4] = (sn != 0.f ? -sn * p3 : 0.f) + (cs != 0.f ? cs * p4 : 0.f);
+            rowTargetVel[g3] = (cs != 0.f ? cs * t3 : 0.f) + (sn != 0.f ? sn * t4 : 0.f);
+            rowTargetVel[g4] = (sn != 0.f ? -sn * t3 : 0.f) + (cs != 0.f ? cs * t4 : 0.f);
+        }
+        for (int r = 0; r < activeCount; r++) {
+            const int rowIdx = closureStart + r;
+            const int gi = int(w) * MAX_ROWS + rowIdx;
+            float normSq = 0.f;
+            for (int slot = 0; slot < 2; slot++) {
+                const int width = slot == 0 ? w0 : w1;
+                if (width <= 0) continue;
+                device float* Jr = J + uint(rowIdx) * rowStep + slot * BLOCK_DOFS;
+                for (int d = 0; d < width; d++) normSq += Jr[d] * Jr[d];
+            }
+            if (isfinite(normSq) && normSq > 1.0e-16f) {
+                float inv = rsqrt(normSq);
+                for (int slot = 0; slot < 2; slot++) {
+                    const int width = slot == 0 ? w0 : w1;
+                    if (width <= 0) continue;
+                    device float* Jr = J + uint(rowIdx) * rowStep + slot * BLOCK_DOFS;
+                    for (int d = 0; d < width; d++) Jr[d] *= inv;
+                }
+                float sp = rowPhi[gi] * inv;
+                rowPhi[gi] = isfinite(sp) ? clamp(sp, -kClosurePhiMax, kClosurePhiMax) : sp;
+                rowTargetVel[gi] *= inv;
+            } else {
+                for (int slot = 0; slot < 2; slot++) {
+                    const int width = slot == 0 ? w0 : w1;
+                    if (width <= 0) continue;
+                    device float* Jr = J + uint(rowIdx) * rowStep + slot * BLOCK_DOFS;
+                    for (int d = 0; d < width; d++) Jr[d] = 0.f;
+                }
+                rowPhi[gi] = 0.f;
+                rowTargetVel[gi] = 0.f;
+            }
+        }
+    } else if (activeCount > 0) {
+        for (int r = 0; r < activeCount; r++) {
+            const int rowIdx = closureStart + r;
+            const int gi = int(w) * MAX_ROWS + rowIdx;
+            float normSq = 0.f;
+            for (int slot = 0; slot < 2; slot++) {
+                const int width = slot == 0 ? w0 : w1;
+                if (width <= 0) continue;
+                device float* Jr = J + uint(rowIdx) * rowStep + slot * BLOCK_DOFS;
+                for (int d = 0; d < width; d++) normSq += Jr[d] * Jr[d];
+            }
+            float p = rowPhi[gi];
+            if (isfinite(normSq) && normSq > 1.0e-16f && isfinite(p)) {
+                float cap = kClosurePhiMax * sqrt(normSq);
+                rowPhi[gi] = clamp(p, -cap, cap);
+            }
         }
     }
 }
