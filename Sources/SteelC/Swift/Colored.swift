@@ -24,6 +24,9 @@ final class SteelColoredSimulation {
     var readsBodyWrenches = false
     let coordinates, velocities, controls: MTLBuffer
     let poses: SteelPoseTarget
+    /// Per body of one world: the turn from its compiled (principal-axes) frame back to the
+    /// authored link frame; nil when every body is compiled in its link frame.
+    private let linkFrames: [Quat]?
 
     init(builder: SteelModelBuilder, model: SteelModel, options: SteelOptions, worlds: Int, dt: Float, device: MTLDevice,
          familyLimits: SteelConstraintFamilyLimits?, response: SteelArticulatedContactResponse) throws {
@@ -58,6 +61,9 @@ final class SteelColoredSimulation {
         poses = SteelPoseTarget(
             positions: try buffer(4 * model.bodyCount), rotations: try buffer(4 * model.bodyCount),
             posesPerWorld: model.bodyCount)
+        let principal = builder.imported?.layout.principalRotation ?? []
+        linkFrames = principal.count == model.bodyCount && principal.contains(where: { $0.vector != SIMD4(0, 0, 0, 1) })
+            ? principal.map(\.inverse) : nil
         let initialPacked = try Self.pack(model: model, options: options, colliders: colliders, state: initial, dt: dt)
         defaultResetPacked = initialPacked
         solver = try ColoredSolver(scene: initialPacked, device: device, batchWorlds: worlds)
@@ -395,5 +401,13 @@ final class SteelColoredSimulation {
         Self.write(state.q, to: coordinates.contents().assumingMemoryBound(to: Float.self))
         Self.write(state.qd, to: velocities.contents().assumingMemoryBound(to: Float.self))
         solver.publishPoses(into: poses)
+        guard let linkFrames else { return }
+        let rotations = poses.rotations.contents().assumingMemoryBound(to: Quat.self)
+        for world in status.indices {
+            for (body, frame) in linkFrames.enumerated() {
+                let i = world * poses.posesPerWorld + body
+                rotations[i] = rotations[i] * frame
+            }
+        }
     }
 }

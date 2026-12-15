@@ -2,6 +2,10 @@
 
 A Metal port of Newton’s Steel rigid-body solver for Apple silicon. Simulate batches of articulated robots and rigid bodies from Swift, C or Python. [Steel in Newton](https://github.com/skild-ai/newton/tree/main/newton/_src/solvers/steel) · [Newton feature parity](Documentation/NewtonFeatureParity.md) · [steel-webgpu examples](https://github.com/skild-ai/steel-webgpu/tree/main/assets/scenes)
 
+## Open the scene editor
+
+On an Apple silicon Mac, double-click **New Scene.command** in the cloned repository. The first launch builds the viewer and opens an empty checkerboard floor. Choose **Add Object → Table**, **Add Robot → SO-101**, then **Add Object → Cube**. The first time you choose SO-101, the editor downloads its model and meshes (15.4 MiB). Select an item to place or rotate it, press **Play** to simulate, or use **Save As…** to keep an editable copy. [Editor controls and command-line launch](Documentation/Viewer.md#scene-editor)
+
 ## Requirements
 
 An Apple silicon Mac with macOS 14 or later, and Xcode 16 or later or its Command Line Tools (Swift 6 and the macOS 15 SDK). The package uses Swift tools version 5.10 and the Swift 5 language mode. The Python bindings require Python 3.10 or later and use NumPy. MLX is optional.
@@ -63,6 +67,6 @@ with sm.Sim(model, worlds=16) as sim:
 | Python | Batched state, controls and zero-copy NumPy or MLX views. [Python API](Documentation/PythonAPI.md) |
 | Swift | The `Scene`, `Solver` and `Assets` SwiftPM products. [Solver example and modes](Documentation/Modes.md) |
 | C | The `SteelC` dynamic library. [Public header](Sources/SteelC/CSteel/include/steel.h) |
-| Viewer | An optional Swift package with a separate renderer dependency. [Viewer setup](Documentation/Viewer.md) |
+| Viewer | Double-click **New Scene.command** to edit a scene. [Editor and viewer controls](Documentation/Viewer.md) |
 
 See [Contributing](CONTRIBUTING.md) for development checks. Licensed under [Apache-2.0](LICENSE). Third-party code and assets carry their own notices. [Notices](NOTICE) · [Third-party licenses](Documentation/THIRD_PARTY_NOTICES.md)

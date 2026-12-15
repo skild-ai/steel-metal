@@ -22,6 +22,8 @@ final class OrbitMTKView: MTKView {
         /// A camera gesture by `button`, with the pointer's last position (top-left origin).
         case camera(CameraGesture, button: Int, last: CGPoint)
     }
+    var onDelete: (() -> Void)?
+    var onClick: ((PointerRay) -> Void)?
     private var interaction: Interaction?
     private static let dragThreshold: CGFloat = 4
 
@@ -98,14 +100,25 @@ final class OrbitMTKView: MTKView {
 
     override func cursorUpdate(with event: NSEvent) { cursor.set() }
 
+    override func keyDown(with event: NSEvent) {
+        if let onDelete, event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+            event.keyCode == 51 || event.keyCode == 117
+        {
+            onDelete()
+            return
+        }
+        super.keyDown(with: event)
+    }
+
     override func mouseMoved(with event: NSEvent) {
         guard interaction == nil else { return }
-        cursor = stage.player.canPull(at: ray(event)) ? .openHand : .arrow
+        cursor = onClick != nil ? .crosshair : (stage.player.canPull(at: ray(event)) ? .openHand : .arrow)
     }
 
     override func mouseDown(with event: NSEvent) {
         guard interaction == nil else { return }
-        if stage.objectClicked != nil {
+        if onClick != nil { window?.makeFirstResponder(self) }
+        if onClick != nil || stage.objectClicked != nil {
             interaction = .primaryPress(event)
         } else {
             beginPrimaryDrag(event)
@@ -113,7 +126,8 @@ final class OrbitMTKView: MTKView {
     }
 
     private func beginPrimaryDrag(_ event: NSEvent) {
-        if stage.player.grab(ray(event)) {
+        // Editing moves the camera even when the gesture starts over a movable body.
+        if onClick == nil, stage.player.grab(ray(event)) {
             interaction = .pulling
             cursor = .closedHand
             return
@@ -176,7 +190,11 @@ final class OrbitMTKView: MTKView {
         if case .primaryPress(let press) = interaction {
             interaction = nil
             if !isDrag(from: press, to: event) {
-                stage.objectClicked?(ray(press), press.clickCount == 2)
+                if let onClick {
+                    onClick(ray(press))
+                } else {
+                    stage.objectClicked?(ray(press), press.clickCount == 2)
+                }
             }
         } else {
             end(event)
@@ -196,7 +214,7 @@ final class OrbitMTKView: MTKView {
             return
         }
         interaction = nil
-        cursor = stage.player.canPull(at: ray(event)) ? .openHand : .arrow
+        cursor = onClick != nil ? .crosshair : (stage.player.canPull(at: ray(event)) ? .openHand : .arrow)
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -224,5 +242,6 @@ final class OrbitMTKView: MTKView {
         var camera = OrbitCamera(renderer: stage.renderer)
         change(&camera)
         camera.apply(to: stage.renderer)
+        if isPaused { needsDisplay = true }
     }
 }

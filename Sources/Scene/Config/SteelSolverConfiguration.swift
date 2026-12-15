@@ -15,7 +15,7 @@ public enum SteelSolveMode: String, Codable, Sendable, CaseIterable, Hashable {
 
 /// Newton `SolverSteel(articulated_contact_response=...)`: how contacts of
 /// articulated bodies are solved.
-public enum SteelArticulatedContactResponse: String, Sendable, CaseIterable, Hashable {
+public enum SteelArticulatedContactResponse: String, Sendable, Codable, CaseIterable, Hashable {
     /// Dense rows over the articulation's generalized coordinates,
     /// `Y = H^-1 J^T` per row; every row updates the generalized velocity
     /// immediately. Newton's default.

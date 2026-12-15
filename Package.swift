@@ -2,7 +2,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
 
+import Foundation
 import PackageDescription
+
+// The editor's fast build keeps mesh import responsive on detailed robot models.
+let editorGeometrySettings: [SwiftSetting] =
+    ProcessInfo.processInfo.environment["STEEL_EDITOR_BUILD"] == "1"
+    ? [.unsafeFlags(["-O"], .when(configuration: .debug))] : []
 
 // steel-metal: the Steel rigid-body solver on Metal. Simulation only: no renderer, no learning code.
 let package = Package(
@@ -22,7 +28,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "Utils"),
-        .target(name: "Geometry", dependencies: ["Utils"]),
+        .target(name: "Geometry", dependencies: ["Utils"], swiftSettings: editorGeometrySettings),
         .target(name: "Scene", dependencies: ["Utils", "Geometry"]),
         // Broad and narrow phase producing the solver's contact stream on the CPU and on Metal
         // (Documentation/Collision.md). Depends on Scene's contact ABI only, not on the solver.

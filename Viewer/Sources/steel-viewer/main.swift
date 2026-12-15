@@ -4,6 +4,7 @@
 import Foundation
 import Solver
 import SteelViewer
+import SteelViewerEditor
 
 // steel-viewer: open external scenes and scene galleries with rendering. See Documentation/Viewer.md.
 
@@ -21,6 +22,9 @@ func run(_ arguments: ViewerArguments) throws {
     switch arguments.command {
     case .help:
         print(ViewerArguments.usage)
+        return
+    case .edit(let robot):
+        try SceneEditorWindow.run(suggestedRobot: robot)
         return
     case .gallery(let directory):
         guard let viewer = Bundle.main.executableURL else {

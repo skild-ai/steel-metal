@@ -120,7 +120,7 @@ extension CompileBuilder {
             }
             // A body's shape sits on the body origin, axis-aligned with the Steel body frame.
             let local = frames[body].toPrincipal(s.pose)
-            guard simd_length(local.position) <= 1e-6, let aligned = align(shape, local.rotation) else {
+            guard simd_length(local.position) <= 1e-6, let aligned = Self.align(shape, local.rotation) else {
                 try report(
                     .shapeOffset, "\(loc).pose",
                     "shape is offset or rotated relative to body \(body)'s (principal) frame; the built-in narrow phase centres one shape on the body origin"
@@ -145,7 +145,7 @@ extension CompileBuilder {
 
     /// Expresses a shape whose frame is rotated by `r` relative to the body frame as an axis-aligned
     /// shape of the body frame, when the rotation is a symmetry-preserving axis permutation.
-    func align(_ shape: SteelShape, _ r: Quat) -> SteelShape? {
+    static func align(_ shape: SteelShape, _ r: Quat) -> SteelShape? {
         let m = simd_float3x3(r)
         let tol: Float = 1e-5
         switch shape {

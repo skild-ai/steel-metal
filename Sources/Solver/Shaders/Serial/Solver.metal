@@ -2201,6 +2201,19 @@ kernel void steel_publish_prescribed_motion(
 }
 #endif
 
+// Body orientations in the authored link frames: the compiled (principal-axes) orientation turned
+// back by each body's link frame, the inverse of its principal rotation. Without link frames the
+// compiled orientation is copied as is.
+kernel void steel_publish_link_rotations(
+    const device float4* rotations [[buffer(0)]],
+    const device float4* linkFrames [[buffer(1)]],
+    device float4* linkRotations [[buffer(2)]],
+    constant uint2& shape [[buffer(3)]],  // bodies, has link frames
+    uint body [[thread_position_in_grid]]) {
+    if (body >= shape.x) return;
+    linkRotations[body] = shape.y != 0u ? qmul(rotations[body], linkFrames[body]) : rotations[body];
+}
+
 
 // The recorded mass pullback reads the same packed articulation topology.
 #if !STEEL_RECORD_PULLBACK

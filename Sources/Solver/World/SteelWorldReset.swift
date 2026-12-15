@@ -180,41 +180,19 @@ extension SteelMetalSolver: SteelMaskedResettableSolver {
         invalidateObservations(worlds: worlds)
         clearBodyParentForces(worlds: worlds)
         invalidateMassMatrix(worlds: worlds)
-        let rowsPerPair = SteelWarmLayout.rowsPerPair
         let warm = bWarmStore.contents().assumingMemoryBound(to: Float.self)
-        let anchorBytes = Self.patchFrictionAnchorStride
-        // A cleared anchor must look like one at the start of a run: there the
-        // shaders see `meta.x + 1 == stepIndex` with meta.x = 0, stepIndex = 1.
-        let lastSeen = UInt32(truncatingIfNeeded: stepCounter)
-        func clearPair(_ identity: Int) {
-            for i in identity * rowsPerPair..<(identity + 1) * rowsPerPair { warm[i] = 0 }
-            let anchor = bPatchFrictionAnchor.contents().advanced(by: identity * anchorBytes)
-            memset(anchor, 0, anchorBytes)
-            anchor.advanced(by: 64).assumingMemoryBound(to: UInt32.self).pointee = lastSeen
-            clearFrictionPatches(pair: identity)
-            if let normals = bNewtonWarmNormals {
-                let stride = Self.slotsPerPair * 16
-                if (identity + 1) * stride <= normals.length {
-                    memset(normals.contents().advanced(by: identity * stride), 0, stride)
-                }
-            }
-        }
         for w in worlds {
             rodTree?.resetWarmStart(world: w)
         }
         if contactStorage == .compatible {
             let starts = bModel["worldPairStart"]!.contents().assumingMemoryBound(to: Int32.self)
-            let stagedBytes = bStaged.length / max(warmPairCapacity, 1)
             for w in worlds {
-                for p in Int(starts[w])..<Int(starts[w + 1]) {
-                    clearPair(p)
-                    memset(bStaged.contents().advanced(by: p * stagedBytes), 0, stagedBytes)
-                }
+                for p in Int(starts[w])..<Int(starts[w + 1]) { clearPairHistory(p) }
             }
         }
         var released: [Int32] = []
         for (key, identity) in externalPairIdentities where worlds.contains(Int(key.world)) {
-            clearPair(Int(identity))
+            clearPairHistory(Int(identity), staged: false)
             externalPairIdentities[key] = nil
             externalPairKeyByIdentity[Int(identity)] = nil
             externalFeatureSlots[Int(identity)] = SteelContactFeatureSlots()
@@ -277,6 +255,31 @@ extension SteelMetalSolver: SteelMaskedResettableSolver {
                     cableVecs[2 * j + 1] = .zero
                 }
             }
+        }
+    }
+
+    /// Clear one contact pair's warm impulses, friction anchor and patches, warm normals and, for a
+    /// built-in pair, its staged contacts.
+    func clearPairHistory(_ identity: Int, staged: Bool = true) {
+        let rowsPerPair = SteelWarmLayout.rowsPerPair
+        let warm = bWarmStore.contents().assumingMemoryBound(to: Float.self)
+        for i in identity * rowsPerPair..<(identity + 1) * rowsPerPair { warm[i] = 0 }
+        // A cleared anchor must look like one at the start of a run: there the
+        // shaders see `meta.x + 1 == stepIndex` with meta.x = 0, stepIndex = 1.
+        let anchorBytes = Self.patchFrictionAnchorStride
+        let anchor = bPatchFrictionAnchor.contents().advanced(by: identity * anchorBytes)
+        memset(anchor, 0, anchorBytes)
+        anchor.advanced(by: 64).assumingMemoryBound(to: UInt32.self).pointee = UInt32(truncatingIfNeeded: stepCounter)
+        clearFrictionPatches(pair: identity)
+        if let normals = bNewtonWarmNormals {
+            let stride = Self.slotsPerPair * 16
+            if (identity + 1) * stride <= normals.length {
+                memset(normals.contents().advanced(by: identity * stride), 0, stride)
+            }
+        }
+        if staged {
+            let stagedBytes = bStaged.length / max(warmPairCapacity, 1)
+            memset(bStaged.contents().advanced(by: identity * stagedBytes), 0, stagedBytes)
         }
     }
 }

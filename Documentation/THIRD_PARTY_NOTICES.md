@@ -1,5 +1,17 @@
 # Third-party notices
 
+## SO-101 follower arm
+
+The viewer's SO-101 catalog entry fetches TheRobotStudio's MJCF and STL meshes at revision
+`141aea7bcac2744d92998e30268c413202a56f96`. TheRobotStudio designed the arm in collaboration
+with Hugging Face. A scene saved with this catalog entry includes its attribution and the full
+upstream license in `ThirdPartyNotices/SO101/`.
+[Source model](https://github.com/TheRobotStudio/SO-ARM100/tree/141aea7bcac2744d92998e30268c413202a56f96/Simulation/SO101) · [Full Apache 2.0 license supplied with this catalog entry](../Viewer/Sources/SteelViewerEditor/Resources/Robots/SO101-LICENSE.txt)
+
+## Unitree G1
+
+The editor fetches the 29-DOF G1 model and its meshes from Newton Assets at revision `50157c6f6a19a179d7205586a6609da84f01665c`. The model is copyright Unitree Robotics. Scenes saved with the catalog robot include its source credit and BSD 3-Clause license in `ThirdPartyNotices/G1/`. [Pinned source](https://github.com/newton-physics/newton-assets/tree/50157c6f6a19a179d7205586a6609da84f01665c/unitree_g1) · [Full license](../Viewer/Sources/SteelViewerEditor/Resources/Robots/G1-LICENSE.txt)
+
 ## Newton
 
 `Sources/Collision/NarrowPhase/CPU/ConvexNarrowPhase.swift` and the generic convex path in
