@@ -48,7 +48,7 @@ public struct SimulationContent {
     /// The collision shapes, drawn instead of `visuals` when asked (scene descriptions; nil when the
     /// visuals already are the collision shapes).
     public var collisionVisuals: VisualScene?
-    public var startsWithCollisionShapes: Bool { collisionVisuals?.hasConvexDecomposition == true }
+    public var startsWithCollisionShapes: Bool { false }
 
     @MainActor
     func makeRenderScene(
