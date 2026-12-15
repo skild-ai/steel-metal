@@ -6692,7 +6692,9 @@ kernel void steel_prepare_closures(constant Params& P [[buffer(0)]],
                     sum -= A[a * n + k] * A[b * n + k];
                 }
                 if (a == b) {
-                    float floor = max(P.cfm, fabs(A[a * n + a]) * 1e-7f);
+                    // Float32 Delassus roundoff on a redundant closure direction is O(1e-6..1e-5) * A_aa;
+                    // a 1e-4 relative pivot floor drops rank-deficient rows instead of dividing by noise.
+                    float floor = max(P.cfm, fabs(A[a * n + a]) * 1e-4f);
                     A[a * n + a] = sum > floor ? sqrt(sum) : -1.0f;
                 } else if (A[b * n + b] < 0) {
                     A[a * n + b] = 0;
