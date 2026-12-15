@@ -2658,7 +2658,7 @@ struct Solve {
                         art[qs + r] += joint_rate[d + r] * dt;
                     }
                 }
-                if (type == JT_BALL) {
+                if (type == JT_BALL || (type == JT_CABLE && links.link_dof_count(link) == 3u)) {
                     const float4 q =
                         advance_rotation(float4(art[qs], art[qs + 1u], art[qs + 2u], art[qs + 3u]),
                                          float3(joint_rate[d], joint_rate[d + 1u], joint_rate[d + 2u]), dt);
@@ -2667,7 +2667,7 @@ struct Solve {
                     art[qs + 2u] = q.z;
                     art[qs + 3u] = q.w;
                 }
-                if (type == JT_FREE || type == JT_DISTANCE) {
+                if (type == JT_FREE || type == JT_DISTANCE || (type == JT_CABLE && links.link_dof_count(link) == 6u)) {
                     for (uint c = 0; c < 3u; c++) {
                         art[qs + c] += joint_rate[d + c] * dt;
                     }
@@ -2679,6 +2679,30 @@ struct Solve {
                     art[qs + 5u] = q.z;
                     art[qs + 6u] = q.w;
                 }
+#if HAS_CABLE_DAHL
+                if (type == JT_CABLE) {
+                    const float4 dahlP = scene_f[SF_CABLE + link * 2u + 1u];
+                    if (dahlP.x > 0.0f && dahlP.y > 0.0f) {
+                        const uint angOff = (links.link_dof_count(link) == 6u) ? 3u : 0u;
+                        const float4 qNew = float4(art[qs + angOff], art[qs + angOff + 1u], art[qs + angOff + 2u], art[qs + angOff + 3u]);
+                        const float4 qRest = scene_f[SF_CABLE + link * 2u];
+                        const float3 aNew = colored_rod_angle_delta(
+                            colored_rod_angular_measure(qNew).alpha,
+                            colored_rod_angular_measure(qRest).alpha);
+                        const uint ds = A_CABLE_DAHL + link * 8u;
+                        const float3 prevStrain = float3(art[ds], art[ds + 1u], art[ds + 2u]);
+                        const float3 prevStress = float3(art[ds + 4u], art[ds + 5u], art[ds + 6u]);
+                        const float3 delta = colored_rod_angle_delta(aNew, prevStrain);
+                        float3 newStress = float3(0.0f);
+                        for (uint i = 0; i < 3u; ++i) {
+                            const float k = links.dof_spring(d + angOff + i).x;
+                            newStress[i] = colored_rod_dahl_terms(prevStress[i], delta[i], dahlP.x, dahlP.y, k, 0.0f).x;
+                        }
+                        art[ds + 0u] = aNew.x; art[ds + 1u] = aNew.y; art[ds + 2u] = aNew.z; art[ds + 3u] = 1.0f;
+                        art[ds + 4u] = newStress.x; art[ds + 5u] = newStress.y; art[ds + 6u] = newStress.z;
+                    }
+                }
+#endif
             }
             links.forward_kinematics(a);
             for (uint k = 0; k < info.y; k++) {

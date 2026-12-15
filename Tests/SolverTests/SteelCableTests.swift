@@ -1355,6 +1355,67 @@ final class SteelCableTests: XCTestCase {
         gpu.download(into: &woke)
         XCTAssertGreaterThan(abs(woke.q[0] - frozenAfter.q[0]), 1e-4, "Woken cable should respond to torque")
     }
+
+    func testColoredSolverCableParity() throws {
+        for inextensible in [false, true] {
+            var desc = SceneDescription(name: "colored_cable_\(inextensible ? "inext" : "ext")")
+            desc.gravity = SIMD3(0, 0, -9.81)
+            desc.shapes.append(.ground(friction: 0.6))
+            _ = desc.addCable(
+                name: "cable",
+                points: [SIMD3(0, 0, 0.35), SIMD3(0.15, 0, 0.35), SIMD3(0.30, 0, 0.35), SIMD3(0.45, 0, 0.35)],
+                inextensible: inextensible,
+                pinStart: true,
+                radius: 0.012,
+                density: 1000,
+                material: .init(
+                    stretchRigidity: 1e4,
+                    bendRigidity: 1.5,
+                    twistRigidity: 1.5,
+                    stretchDamping: 0.2,
+                    bendDamping: 0.05,
+                    twistDamping: 0.05,
+                    dahlEpsMax: inextensible ? 0 : 0.15,
+                    dahlTau: inextensible ? 0 : 0.05
+                )
+            )
+            let compiled = try SceneCompiler.compile(desc)
+            var opts = compiled.options
+            opts.contactRegularization = 0
+            opts.iterations = 12
+            let dt: Float = 1.0 / 240.0
+            let cpu = SteelCPUSolver(
+                model: compiled.model, options: opts, capacity: compiled.capacity,
+                articulatedContactResponse: .propagation)
+            var sCpu = compiled.initialState
+            for _ in 0..<25 {
+                cpu.step(&sCpu, dt: dt)
+            }
+
+            let coloredInput = try ColoredSceneInput(
+                name: desc.name, model: compiled.model, state: compiled.initialState,
+                options: opts, frameDuration: Double(dt), substeps: 1)
+            let packed = try ColoredScenePacker.pack(coloredInput)
+            let colored = try ColoredSolver(scene: packed, device: MTLCreateSystemDefaultDevice()!, keepsGPUWarm: false)
+            for _ in 0..<25 {
+                let cmd = try colored.step()
+                cmd.waitUntilCompleted()
+                XCTAssertNil(cmd.error)
+            }
+            var sColored = compiled.initialState
+            colored.readJointState(coordinates: &sColored.q, rates: &sColored.qd)
+            let gpuStates = cpu.worldBodyStates(sColored)
+            let cpuStates = cpu.worldBodyStates(sCpu)
+            XCTAssertEqual(gpuStates.count, cpuStates.count)
+            for b in 0..<gpuStates.count {
+                let pGpu = gpuStates[b].pose.position
+                let pCpu = cpuStates[b].pose.position
+                XCTAssertEqual(pGpu.x, pCpu.x, accuracy: 3e-3, "inext=\(inextensible) body \(b) x mismatch")
+                XCTAssertEqual(pGpu.y, pCpu.y, accuracy: 3e-3, "inext=\(inextensible) body \(b) y mismatch")
+                XCTAssertEqual(pGpu.z, pCpu.z, accuracy: 3e-3, "inext=\(inextensible) body \(b) z mismatch")
+            }
+        }
+    }
 }
 
 private extension SteelState {

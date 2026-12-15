@@ -67,6 +67,21 @@ extension ColoredSceneInput {
                 throw ColoredSceneError.unsupported("disabling an articulation tree joint")
             }
             joint.linearDofs = element(joints.dofDim, j)?.linear ?? 0
+            if kind == .cable {
+                if joint.articulation < 0 {
+                    throw ColoredSceneError.unsupported("cable loop closures in the colored solver")
+                }
+                if let q0 = joints.restQ, q0.count == joints.q.count {
+                    let cr = joints.coordRange(j)
+                    let qi = cr.lowerBound + (joint.linearDofs == 0 ? 0 : 3)
+                    if qi + 3 < cr.upperBound {
+                        let q = simd_quatd(ix: q0[qi], iy: q0[qi + 1], iz: q0[qi + 2], r: q0[qi + 3]).normalized
+                        joint.cableRestRotation = SIMD4(q.imag.x, q.imag.y, q.imag.z, q.real)
+                    }
+                }
+                joint.dahlEpsMax = element(joints.dahlEpsMax, j) ?? 0
+                joint.dahlTau = element(joints.dahlTau, j) ?? 0
+            }
             joint.dofs = joints.dofRange(j).map { d in
                 var dof = Dof(axis: joints.axis[d].simd)
                 dof.armature = joints.armature[d]

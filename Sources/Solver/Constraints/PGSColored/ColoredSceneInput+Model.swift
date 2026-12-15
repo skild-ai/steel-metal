@@ -94,15 +94,22 @@ extension ColoredSceneInput {
             case .free: kind = .free
             case .ball: kind = .ball
             case .d6: kind = .d6
-            case .cable:
-                throw ColoredSceneError.unsupported("a cable joint; the colored step has no elastic rods")
+            case .cable: kind = .cable
             }
             let child = Int(model.jointChild[j])
             var joint = Joint(
                 kind: kind, parent: Int(model.jointParent[j]), child: child,
                 articulation: Int(model.jointArticulation[j]),
                 parentFrame: pose(model.jointXp[j]), childFrame: pose(model.jointXc[j]))
-            joint.linearDofs = Int(model.jointD6LinearDofCount[j])
+            joint.linearDofs = type == .cable ? (model.jointIsInextensibleCable(j) ? 0 : 3) : Int(model.jointD6LinearDofCount[j])
+            if type == .cable {
+                if j < model.jointRestQ.count {
+                    let q = model.jointRestQ[j]
+                    joint.cableRestRotation = SIMD4<Double>(Double(q.imag.x), Double(q.imag.y), Double(q.imag.z), Double(q.real))
+                }
+                if j < model.jointDahlEpsMax.count { joint.dahlEpsMax = Double(model.jointDahlEpsMax[j]) }
+                if j < model.jointDahlTau.count { joint.dahlTau = Double(model.jointDahlTau[j]) }
+            }
             let firstCoordinate = Int(model.jointQStart[j]), firstDof = Int(model.jointQdStart[j])
             joint.coordinates = (firstCoordinate..<Int(model.jointQStart[j + 1])).map { Double(state.q[$0]) }
             joint.targetCoordinates = joint.coordinates
@@ -131,7 +138,7 @@ extension ColoredSceneInput {
                 dof.springStiffness = Double(model.passiveStiffness[d])
                 dof.springReference = Double(model.springReference[d])
                 dof.frictionLoadCoefficient = Double(model.jointFrictionLoadCoefficient[d])
-                guard scalar || dof.springStiffness == 0 else {
+                guard scalar || type == .cable || dof.springStiffness == 0 else {
                     throw ColoredSceneError.unsupported(
                         "a passive spring on joint \(j), which is not a hinge or a slider")
                 }
@@ -169,6 +176,9 @@ extension ColoredSceneInput {
         }
         var loopOrder: [AuthoredLoop] = []
         for k in model.closureBodyA.indices {
+            if k < model.closureIsCable.count && model.closureIsCable[k] != 0 {
+                throw ColoredSceneError.unsupported("cable loop closures are not yet supported in the colored solver")
+            }
             let a = Int(model.closureBodyA[k]), b = Int(model.closureBodyB[k])
             let resists = model.closureArmature[k] > 0 || model.closureDamping[k] > 0
             let weld = model.closureLockRotation[k] != 0
