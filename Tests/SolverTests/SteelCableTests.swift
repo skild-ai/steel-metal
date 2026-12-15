@@ -390,6 +390,114 @@ final class SteelCableTests: XCTestCase {
         XCTAssertTrue(gs.q.allSatisfy(\.isFinite))
         XCTAssertGreaterThan(gs.q[2], 0.012, "Warm-started cable should rest cleanly above floor")
     }
+
+    func testRodTreeNonzeroMassMatrixLoadMatchesCPU() throws {
+        var desc = SceneDescription(name: "rod_tree_mass_load")
+        desc.gravity = SIMD3(0, 0, -9.81)
+        desc.solver.articulatedContactResponse = .propagation
+        desc.solver.options.iterations = 8
+        desc.solver.options.contactRegularization = 0
+        let pts = (0...8).map { i in SIMD3<Double>(Double(i) * 0.06, 0, 0.5) }
+        _ = desc.addCable(
+            name: "cantilever", points: pts, pinStart: true, radius: 0.012, density: 1000,
+            material: .init(stretchRigidity: 1e4, bendRigidity: 8.0, twistRigidity: 8.0,
+                            stretchDamping: 0.2, bendDamping: 0.05, twistDamping: 0.05)
+        )
+        desc.solver.options.massMatrixRelativeLoad = 0.5
+        let compiled = try SceneCompiler.compile(desc)
+        let cpu = SteelCPUSolver(
+            model: compiled.model, options: compiled.options,
+            articulatedContactResponse: .propagation)
+        let gpu = try SteelMetalSolver(
+            model: compiled.model, options: compiled.options,
+            articulatedContactResponse: .propagation)
+        XCTAssertNotNil(gpu.rodTree)
+        var sCPU = compiled.initialState
+        var sGPU = compiled.initialState
+        gpu.upload(sGPU)
+        let dt: Float = 1.0 / 120.0
+        for _ in 0..<25 {
+            try cpu.stepChecked(&sCPU, dt: dt)
+        }
+        try gpu.run(steps: 25, dt: dt)
+        gpu.download(into: &sGPU)
+        for i in sCPU.q.indices {
+            XCTAssertEqual(sGPU.q[i], sCPU.q[i], accuracy: 2e-3, "massLoad cantilever q[\(i)] mismatch")
+        }
+    }
+
+    func testMaskedResetClearsDahlHistoryAndRodTreeWarmStart() throws {
+        func makeDesc() -> SceneDescription {
+            var desc = SceneDescription(name: "dahl_warm_masked_reset")
+            desc.gravity = SIMD3(0, 0, -9.81)
+            desc.solver.articulatedContactResponse = .propagation
+            desc.solver.options.iterations = 10
+            desc.solver.options.contactWarmStart = true
+            desc.solver.options.contactWarmStartDecay = 0.85
+            desc.solver.options.contactRegularization = 0
+            desc.shapes.append(.ground(friction: 0.6))
+            let pts = (0...6).map { i in SIMD3<Double>(Double(i) * 0.05, 0, 0.05) }
+            _ = desc.addCable(
+                name: "cable", points: pts, pinStart: true, radius: 0.015, density: 1000,
+                material: .init(stretchRigidity: 1e4, bendRigidity: 6.0, twistRigidity: 6.0,
+                                stretchDamping: 0.2, bendDamping: 0.05, twistDamping: 0.05,
+                                dahlEpsMax: 0.25, dahlTau: 0.05)
+            )
+            return desc
+        }
+        let freshCompiled = try SceneCompiler.compile(makeDesc())
+        let pairCompiled = try SceneCompiler.compile(makeDesc().replicated(worlds: 2))
+        let dt: Float = 1.0 / 120.0
+        let nq = freshCompiled.model.coordCount
+        let nd = freshCompiled.model.dofCount
+
+        // CPU masked reset parity
+        let cpuFresh = SteelCPUSolver(
+            model: freshCompiled.model, options: freshCompiled.options,
+            articulatedContactResponse: .propagation)
+        let cpuPair = SteelCPUSolver(
+            model: pairCompiled.model, options: pairCompiled.options,
+            articulatedContactResponse: .propagation)
+        var sFreshCPU = freshCompiled.initialState
+        for _ in 0..<20 { try cpuFresh.stepChecked(&sFreshCPU, dt: dt) }
+
+        var sPairCPU = pairCompiled.initialState
+        for _ in 0..<30 { try cpuPair.stepChecked(&sPairCPU, dt: dt) }
+        try cpuPair.resetHistory(worldMask: [false, true])
+        for i in 0..<nq { sPairCPU.q[nq + i] = pairCompiled.initialState.q[nq + i] }
+        for i in 0..<nd { sPairCPU.qd[nd + i] = pairCompiled.initialState.qd[nd + i] }
+        for _ in 0..<20 { try cpuPair.stepChecked(&sPairCPU, dt: dt) }
+        for i in 0..<nq {
+            XCTAssertEqual(sPairCPU.q[nq + i], sFreshCPU.q[i], accuracy: 1e-5, "CPU masked reset q[\(i)]")
+        }
+
+        // Metal RodTree masked reset parity (covers both Dahl history and bWarmImpulses)
+        let gpuFresh = try SteelMetalSolver(
+            model: freshCompiled.model, options: freshCompiled.options,
+            articulatedContactResponse: .propagation)
+        let gpuPair = try SteelMetalSolver(
+            model: pairCompiled.model, options: pairCompiled.options,
+            articulatedContactResponse: .propagation)
+        XCTAssertNotNil(gpuPair.rodTree)
+        var sFreshGPU = freshCompiled.initialState
+        gpuFresh.upload(sFreshGPU)
+        try gpuFresh.run(steps: 20, dt: dt)
+        gpuFresh.download(into: &sFreshGPU)
+
+        var sPairGPU = pairCompiled.initialState
+        gpuPair.upload(sPairGPU)
+        try gpuPair.run(steps: 30, dt: dt)
+        gpuPair.download(into: &sPairGPU)
+        try gpuPair.resetHistory(worldMask: [false, true])
+        for i in 0..<nq { sPairGPU.q[nq + i] = pairCompiled.initialState.q[nq + i] }
+        for i in 0..<nd { sPairGPU.qd[nd + i] = pairCompiled.initialState.qd[nd + i] }
+        gpuPair.upload(sPairGPU)
+        try gpuPair.run(steps: 20, dt: dt)
+        gpuPair.download(into: &sPairGPU)
+        for i in 0..<nq {
+            XCTAssertEqual(sPairGPU.q[nq + i], sFreshGPU.q[i], accuracy: 1e-4, "Metal masked reset q[\(i)]")
+        }
+    }
 }
 
 private extension SteelState {

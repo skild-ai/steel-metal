@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
 
@@ -680,8 +681,14 @@ kernel void steel_rod_aba_dynamics(constant Params& P [[buffer(0)]],
         rod_matmul6_AT(rowS, rowU, r, baseLane, rowD);
         for (uint c = 0; c < 6; ++c) {
             if (int(r) < dc && int(c) < dc) {
-                rowD[c] += rowK[c];
-                if (r == c) rowD[c] *= (1.0f + P.massLoad);
+                const float stu = rowD[c];
+                rowD[c] = stu + rowK[c];
+                if (r == c) {
+                    rowD[c] *= (1.0f + P.massLoad);
+                    // Fold effective diagonal load into K so the cancellation-free I_red forms
+                    // remain exact (I_red = I_a - U D^-1 U^T) when massLoad > 0.
+                    rowK[c] = rowD[c] - stu;
+                }
             } else {
                 rowD[c] = (r == c) ? 1.0f : 0.0f;
             }

@@ -86,7 +86,7 @@ public final class SteelBackwardTape {
             throw fail("tape exceeds the device indexing range")
         }
         let tree = Self.jointTree(m)
-        guard tree.allSatisfy({ ($0.z != 3 || $0.x < 0) }),
+        guard tree.allSatisfy({ ($0.z != 3 || $0.x < 0) && $0.z != Int32(SteelJointType.cable.rawValue) }),
             !solver.hasPrescribedMotion, m.authoredLinearDamping == 0, m.authoredAngularDamping == 0,
             w <= Int(UInt32.max) / 2 / n / n
         else {

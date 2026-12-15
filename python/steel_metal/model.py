@@ -161,13 +161,6 @@ class Ground:
     rolling_friction: float = 0.0
     contact_dimension: Optional[int] = None
     margin: float = 0.0
-    # Cable joint parameters (used when joint == "cable").
-    cable_inextensible: bool = False
-    cable_rest_rotation: Quat = (0.0, 0.0, 0.0, 1.0)
-    cable_stiffness: Optional[Sequence[float]] = None
-    cable_damping: Optional[Sequence[float]] = None
-    dahl_eps_max: float = 0.0
-    dahl_tau: float = 0.0
 
 
 @dataclass(frozen=True)

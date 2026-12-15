@@ -2305,6 +2305,7 @@ public final class SteelMetalSolver {
         if let bCableState {
             memset(bCableState.contents(), 0, bCableState.length)
         }
+        rodTree?.resetWarmStart()
         externalPairIdentities.removeAll(keepingCapacity: true)
         externalPairKeyByIdentity = Array(
             repeating: nil, count: externalPairCapacity)

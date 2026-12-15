@@ -134,10 +134,27 @@ extension SteelCPUSolver: SteelMaskedResettableSolver {
             for c in Int(model.closureWorldStart[w])..<Int(model.closureWorldStart[w + 1]) {
                 closureBroken[c] = false
                 for i in 0..<6 { warmLambda[closureBase + c * 6 + i] = 0 }
+                if c < dahlClosureInitialized.count {
+                    dahlClosureInitialized[c] = false
+                    dahlClosureStrain[c] = .zero
+                    dahlClosureStress[c] = .zero
+                }
             }
             for i in 0..<capacity.maxRowsPerWorld {
                 rows[w].lambda[i] = 0
                 positionLambdaSnapshot[w][i] = 0
+            }
+        }
+        for art in 0..<model.articulationCount where worlds.contains(Int(model.articulationWorld[art])) {
+            if art < carriedValid.count {
+                carriedValid[art] = false
+            }
+            if !dahlJointInitialized.isEmpty {
+                for j in Int(model.articulationJointStart[art])..<Int(model.articulationJointStart[art + 1]) where j < dahlJointInitialized.count {
+                    dahlJointInitialized[j] = false
+                    dahlJointStrain[j] = .zero
+                    dahlJointStress[j] = .zero
+                }
             }
         }
         if mask.includesGlobal {
@@ -181,6 +198,7 @@ extension SteelMetalSolver: SteelMaskedResettableSolver {
                     memset(normals.contents().advanced(by: identity * stride), 0, stride)
                 }
             }
+            rodTree?.resetWarmStart(pair: identity)
         }
         if contactStorage == .compatible {
             let starts = bModel["worldPairStart"]!.contents().assumingMemoryBound(to: Int32.self)
@@ -246,6 +264,17 @@ extension SteelMetalSolver: SteelMaskedResettableSolver {
         for art in arts {
             sleep[art] = .zero
             asleep[art] = 0
+        }
+        if let bCableState {
+            let cableVecs = bCableState.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+            let validBase = 2 * model.jointCount + 4 * model.bodyCount
+            for art in arts {
+                cableVecs[validBase + art] = .zero
+                for j in Int(model.articulationJointStart[art])..<Int(model.articulationJointStart[art + 1]) {
+                    cableVecs[2 * j] = .zero
+                    cableVecs[2 * j + 1] = .zero
+                }
+            }
         }
     }
 }

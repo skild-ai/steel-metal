@@ -207,6 +207,22 @@ final class SteelMetalRodTree {
             threadsPerThreadgroup: MTLSize(width: threadsPerTG, height: 1, depth: 1))
     }
 
+    func resetWarmStart() {
+        warmStepCounter = 0
+        if warmCapacitySlots > 0 {
+            memset(bWarmImpulses.contents(), 0, bWarmImpulses.length)
+        }
+    }
+
+    func resetWarmStart(pair: Int) {
+        let slots = SteelMetalSolver.slotsPerPair
+        let byteStride = slots * MemoryLayout<SIMD4<Float>>.stride
+        let offset = pair * byteStride
+        if pair >= 0, offset + byteStride <= bWarmImpulses.length {
+            memset(bWarmImpulses.contents().advanced(by: offset), 0, byteStride)
+        }
+    }
+
     func encodePrepareAndSolve(
         encoder enc: MTLComputeCommandEncoder,
         solver: SteelMetalSolver,
