@@ -498,6 +498,210 @@ final class SteelCableTests: XCTestCase {
             XCTAssertEqual(sPairGPU.q[nq + i], sFreshGPU.q[i], accuracy: 1e-4, "Metal masked reset q[\(i)]")
         }
     }
+
+    // MARK: - 11. RodTree friction release on contact unload (warm start on and off)
+
+    func testRodTreeUnloadingContactReleasesFriction() throws {
+        let dt: Float = 1.0 / 120.0
+        for warmStart in [false, true] {
+            var desc = SceneDescription(name: "rod_unload_\(warmStart)")
+            desc.gravity = SIMD3(0, 0, -9.81)
+            desc.solver.articulatedContactResponse = .propagation
+            desc.solver.options.iterations = 16
+            desc.solver.options.contactRegularization = 0
+            desc.solver.options.contactWarmStart = warmStart
+            desc.solver.options.contactWarmStartDecay = 0.9
+            desc.shapes.append(.ground(friction: 0.8))
+            let pts = (0...4).map { i in SIMD3<Double>(Double(i) * 0.05, 0, 0.015) }
+            _ = desc.addCable(
+                name: "slider", points: pts, radius: 0.015, density: 1000,
+                material: .init(stretchRigidity: 1e5, bendRigidity: 20.0, twistRigidity: 20.0,
+                                stretchDamping: 0.5, bendDamping: 0.1, twistDamping: 0.1),
+                friction: 0.8
+            )
+            let compiled = try SceneCompiler.compile(desc)
+            var model = compiled.model
+            model.contactBodyOfShape = [0, 1, 2, -1]
+            let gpu = try SteelMetalSolver(
+                model: model, options: compiled.options,
+                articulatedContactResponse: .propagation)
+            XCTAssertNotNil(gpu.rodTree)
+            var s = compiled.initialState
+            // Give initial horizontal sliding velocity along +X so friction builds up on the floor.
+            s.qd[0] = 2.0
+            gpu.upload(s)
+            try gpu.run(steps: 5, dt: dt)
+            gpu.download(into: &s)
+            let vxBeforeLift = s.qd[0]
+            XCTAssertGreaterThan(vxBeforeLift, 0.5, "cable should still be sliding before lift")
+
+            // Now apply an upward velocity (+2.0 m/s in Z) so the contact unloads (lamN -> 0) while still
+            // inside the speculative contact list on the very next substep.
+            s.qd[2] = 2.0
+            gpu.upload(s)
+            try gpu.run(steps: 1, dt: dt)
+            gpu.download(into: &s)
+
+            // With lamN == 0, tangential friction must be released (zero braking on vx).
+            XCTAssertEqual(s.qd[0], vxBeforeLift, accuracy: 2e-2,
+                           "unloaded contact (warmStart=\(warmStart)) should release friction cleanly")
+            // Also verify RodTree's stored contact units have lamT1 == lamT2 == 0 wherever lamN == 0.
+            let rodTree = try XCTUnwrap(gpu.rodTree)
+            let unitCount = Int(gpu.bRowCount.contents().assumingMemoryBound(to: Int32.self)[0])
+            let unitPtr = rodTree.bUnits.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+            for u in 0..<unitCount {
+                let solve = unitPtr[u * 7 + 6] // solve = (diagT2, lamN, lamT1, lamT2)
+                if solve.y == 0 {
+                    XCTAssertEqual(solve.z, 0, accuracy: 1e-7, "lamT1 must be 0 when lamN == 0")
+                    XCTAssertEqual(solve.w, 0, accuracy: 1e-7, "lamT2 must be 0 when lamN == 0")
+                }
+            }
+        }
+    }
+
+    // MARK: - 12. RodTree contact warm-start permutation invariance
+
+    func testRodTreeWarmStartInvariantToContactPermutation() throws {
+        let dt: Float = 1.0 / 120.0
+        func makeStream(_ order: [(shapeA: Int32, x: Float)]) -> RigidContactStream {
+            var stream = RigidContactStream(capacity: order.count)
+            for (idx, item) in order.enumerated() {
+                stream.append(
+                    RigidContactRecord(
+                        shapeA: item.shapeA, shapeB: 3, worldIndex: 0, feature: Int32(idx),
+                        pointA: F3(item.x, 0, 0.0), thicknessA: 0,
+                        pointB: F3(item.x, 0, 0.001), thicknessB: 0,
+                        normal: F3(0, 0, -1), friction: 0.6),
+                    material: RigidContactMaterial(restitution: 0, staticFriction: 0.6))
+            }
+            return stream
+        }
+        // Shape 0 = seg0 (body 0), shape 2 = seg2 (body 2), shape 3 = ground (body -1).
+        func makeSolverWithGround() throws -> (CompiledScene, SteelMetalSolver) {
+            var desc = SceneDescription(name: "rod_warm_perm")
+            desc.gravity = SIMD3(0, 0, -9.81)
+            desc.solver.articulatedContactResponse = .propagation
+            desc.solver.options.iterations = 8
+            desc.solver.options.contactRegularization = 0
+            desc.solver.options.contactWarmStart = true
+            desc.solver.options.contactWarmStartDecay = 0.85
+            let pts = (0...3).map { i in SIMD3<Double>(Double(i) * 0.08, 0, 0.015) }
+            _ = desc.addCable(
+                name: "perm_cable", points: pts, radius: 0.015, density: 1000,
+                material: .init(stretchRigidity: 1e5, bendRigidity: 20.0, twistRigidity: 20.0,
+                                stretchDamping: 0.5, bendDamping: 0.1, twistDamping: 0.1),
+                friction: 0.6
+            )
+            desc.shapes.append(.ground(friction: 0.6))
+            let compiled = try SceneCompiler.compile(desc)
+            var model = compiled.model
+            model.contactBodyOfShape = [0, 1, 2, -1]
+            let gpu = try SteelMetalSolver(
+                model: model, options: compiled.options,
+                articulatedContactResponse: .propagation)
+            XCTAssertNotNil(gpu.rodTree)
+            return (compiled, gpu)
+        }
+
+        let s01 = makeStream([(0, 0.04), (2, 0.20)])
+        let s10 = makeStream([(2, 0.20), (0, 0.04)])
+
+        // Run A: same contact order on steps 1 and 2.
+        let (compA, gpuA) = try makeSolverWithGround()
+        var sA = compA.initialState
+        sA.qd[0] = 0.4
+        gpuA.upload(sA)
+        try gpuA.run(steps: 1, dt: dt, contacts: s01)
+        try gpuA.run(steps: 1, dt: dt, contacts: s01)
+        gpuA.download(into: &sA)
+
+        // Run B: permuted contact order on step 2.
+        let (compB, gpuB) = try makeSolverWithGround()
+        var sB = compB.initialState
+        sB.qd[0] = 0.4
+        gpuB.upload(sB)
+        try gpuB.run(steps: 1, dt: dt, contacts: s01)
+        try gpuB.run(steps: 1, dt: dt, contacts: s10)
+        gpuB.download(into: &sB)
+
+        for i in sA.q.indices {
+            XCTAssertEqual(sA.q[i], sB.q[i], accuracy: 1e-5, "permuted warm-start q[\(i)] mismatch")
+        }
+        for i in sA.qd.indices {
+            XCTAssertEqual(sA.qd[i], sB.qd[i], accuracy: 1e-4, "permuted warm-start qd[\(i)] mismatch")
+        }
+    }
+
+    // MARK: - 13. RodTree contact overflow reporting
+
+    func testRodTreeContactOverflowReported() throws {
+        var desc = SceneDescription(name: "rod_overflow")
+        desc.gravity = SIMD3(0, 0, -9.81)
+        desc.solver.articulatedContactResponse = .propagation
+        desc.solver.options.iterations = 8
+        desc.solver.options.contactRegularization = 0
+        desc.shapes.append(.ground(friction: 0.6))
+        let pts = (0...8).map { i in SIMD3<Double>(Double(i) * 0.05, 0, 0.014) }
+        _ = desc.addCable(
+            name: "long_cable", points: pts, radius: 0.015, density: 1000,
+            material: .init(stretchRigidity: 1e5, bendRigidity: 20.0, twistRigidity: 20.0)
+        )
+        let compiled = try SceneCompiler.compile(desc)
+        // Deliberately undersized row capacity (2 units for 8 ground-touching segments).
+        let cap = SteelCapacity(maxRowsPerWorld: 2, maxContactPairsPerWorld: 64)
+        let gpu = try SteelMetalSolver(
+            model: compiled.model, options: compiled.options, capacity: cap,
+            articulatedContactResponse: .propagation)
+        XCTAssertNotNil(gpu.rodTree)
+        gpu.upload(compiled.initialState)
+        var didOverflow = false
+        do {
+            try gpu.run(steps: 1, dt: 1.0 / 120.0)
+        } catch SteelMetalRunError.rowCapacityExceeded(let usage) {
+            didOverflow = true
+            XCTAssertTrue(usage[0].overflowed)
+            XCTAssertEqual(usage[0].capacity, 2)
+            XCTAssertGreaterThan(usage[0].demanded, 2)
+        }
+        XCTAssertTrue(didOverflow, "Undersized RodTree buffer should report rowCapacityOverflow")
+    }
+
+    // MARK: - 14. RodTree unsupported options fall back or reject explicitly
+
+    func testRodTreeUnsupportedOptionsFallBackOrReject() throws {
+        var desc = SceneDescription(name: "rod_opts")
+        desc.gravity = SIMD3(0, 0, -9.81)
+        desc.solver.articulatedContactResponse = .propagation
+        desc.solver.options.iterations = 8
+        desc.shapes.append(.ground(friction: 0.6))
+        let pts = (0...3).map { i in SIMD3<Double>(Double(i) * 0.05, 0, 0.1) }
+        _ = desc.addCable(
+            name: "c", points: pts, radius: 0.015, density: 1000,
+            material: .init(stretchRigidity: 1e5, bendRigidity: 10.0, twistRigidity: 10.0)
+        )
+        let compiled = try SceneCompiler.compile(desc)
+
+        // Construction with contactRegularization > 0 or velocityIterations > 0 falls back off RodTree.
+        var regOpts = compiled.options
+        regOpts.contactRegularization = 0.05
+        let regSolver = try SteelMetalSolver(
+            model: compiled.model, options: regOpts, articulatedContactResponse: .propagation)
+        XCTAssertNil(regSolver.rodTree, "contactRegularization > 0 should fall back to general solver")
+
+        var velOpts = compiled.options
+        velOpts.velocityIterations = 2
+        let velSolver = try SteelMetalSolver(
+            model: compiled.model, options: velOpts, articulatedContactResponse: .propagation)
+        XCTAssertNil(velSolver.rodTree, "velocityIterations > 0 should fall back to general solver")
+
+        // Mutating an active RodTree solver to an unsupported runtime option throws explicitly.
+        let rodSolver = try SteelMetalSolver(
+            model: compiled.model, options: compiled.options, articulatedContactResponse: .propagation)
+        XCTAssertNotNil(rodSolver.rodTree)
+        rodSolver.options.contactRegularization = 0.05
+        rodSolver.upload(compiled.initialState)
+        XCTAssertThrowsError(try rodSolver.run(steps: 1, dt: 1.0 / 120.0))
+    }
 }
 
 private extension SteelState {

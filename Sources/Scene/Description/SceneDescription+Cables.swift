@@ -12,8 +12,11 @@ extension SceneDescription {
         public var shearRigidity: Double
         public var bendRigidity: Double
         public var twistRigidity: Double
-        /// Viscous damping ratios / coefficients per unit dual length:
-        /// `joint_kd = damping / dualLength`.
+        /// Section viscous rigidities divided by dual segment length `lDual = 0.5 * (L_a + L_b)`:
+        /// `stretchDamping` / `shearDamping` in `[N·s]` (`joint_kd = damping / lDual` in `[N·s/m]`),
+        /// `bendDamping` / `twistDamping` in `[N·m²·s]` (`joint_kd = damping / lDual` in `[N·m·s/rad]`).
+        /// Newton's `add_rod` takes per-joint damping without dividing by `lDual`; when porting a
+        /// Newton scene, pass `damping = newton_per_joint_damping * lDual`.
         public var stretchDamping: Double
         public var shearDamping: Double
         public var bendDamping: Double

@@ -28,7 +28,6 @@ final class SteelMetalRodTree {
     let bArtMaxActiveJ: MTLBuffer    // articulationCount ints
     let bArtWorldStart: MTLBuffer    // (worldCount + 1) ints
     let bUnits: MTLBuffer            // worldCount * maxUnitsPerWorld * 112 bytes
-    let bWorldUnitCount: MTLBuffer   // worldCount ints
     let bBodyUnitHead: MTLBuffer     // bodyCount ints (-1 = empty)
     let bUnitNext: MTLBuffer         // worldCount * maxUnitsPerWorld ints
     let bTwoBodyUnits: MTLBuffer     // worldCount * maxUnitsPerWorld ints
@@ -36,16 +35,35 @@ final class SteelMetalRodTree {
     let bWorldBodyStart: MTLBuffer   // (worldCount + 1) ints
     let bClosureRows: MTLBuffer      // worldCount * maxClosureRowsPerWorld * 80 bytes
     let bWorldClosureRowCount: MTLBuffer // worldCount ints
-    var bWarmImpulses: MTLBuffer     // pairWorkCapacity * slotsPerPair * 16 bytes
-    var warmCapacitySlots: Int = 0
+    var bWarmEntries: MTLBuffer      // 2 * worldCount * maxUnitsPerWorld * 48 bytes (RodWarmEntry)
+    let bWarmCounts: MTLBuffer       // 2 * worldCount ints
+    var warmAllocated: Bool = false
     var warmStepCounter: UInt32 = 0
+    let worldCount: Int
     let maxUnitsPerWorld: UInt32
     let maxClosureRowsPerWorld: UInt32
     let hasClosures: Bool
     let solveSimdsPerWorld: UInt32
 
+    static func unsupportedRuntimeOptionReason(_ options: SteelOptions) -> String? {
+        if options.velocityIterations > 0 {
+            return "RodTree fast path does not support velocityIterations > 0"
+        }
+        if options.sanitizedContactRegularization > 0 {
+            return "RodTree fast path does not support contactRegularization > 0"
+        }
+        if options.contactFrictionPositionIterations >= 0 {
+            return "RodTree fast path does not support delayed contact friction"
+        }
+        if options.contactFrictionGapMax.isFinite {
+            return "RodTree fast path does not support finite contactFrictionGapMax"
+        }
+        return nil
+    }
+
     static func isEligible(
         model: SteelModel,
+        options: SteelOptions,
         response: SteelArticulatedContactResponse,
         observables: SteelObservables
     ) -> Bool {
@@ -55,7 +73,11 @@ final class SteelMetalRodTree {
               observables.isEmpty,
               !model.hasContactTorsion,
               !model.hasContactAdhesion,
-              model.kinematicRotations.isEmpty
+              model.kinematicRotations.isEmpty,
+              unsupportedRuntimeOptionReason(options) == nil,
+              model.groundRestitution == 0,
+              !model.bodyRestitution.contains(where: { $0 > 0 }),
+              !model.bodyAngularFriction.contains(where: { $0.x > 0 || $0.y > 0 })
         else { return false }
         for c in 0..<model.closureBodyA.count {
             let isCable = c < model.closureIsCable.count && model.closureIsCable[c] != 0
@@ -93,10 +115,11 @@ final class SteelMetalRodTree {
         solve = try pipe("steel_rod_aba_solve")
 
         self.device = device
+        self.worldCount = model.worldCount
         func buf(_ bytes: Int) -> MTLBuffer {
             device.makeBuffer(length: max(bytes, 16), options: .storageModeShared)!
         }
-        self.maxUnitsPerWorld = UInt32(max(maxUnitsPerWorld, 16))
+        self.maxUnitsPerWorld = UInt32(max(maxUnitsPerWorld, 1))
         self.hasClosures = !model.closureBodyA.isEmpty
         var maxClosPerWorld: Int = 0
         if hasClosures {
@@ -125,14 +148,15 @@ final class SteelMetalRodTree {
         bArtTouched = buf(model.articulationCount * iStride)
         bArtMaxActiveJ = buf(model.articulationCount * iStride)
         bUnits = buf(model.worldCount * Int(self.maxUnitsPerWorld) * unitStride)
-        bWorldUnitCount = buf(model.worldCount * iStride)
         bBodyUnitHead = buf(model.bodyCount * iStride)
         bUnitNext = buf(model.worldCount * Int(self.maxUnitsPerWorld) * iStride)
         bTwoBodyUnits = buf(model.worldCount * Int(self.maxUnitsPerWorld) * iStride)
         bWorldTwoBodyCount = buf(model.worldCount * iStride)
         bClosureRows = buf(model.worldCount * Int(self.maxClosureRowsPerWorld) * closRowStride)
         bWorldClosureRowCount = buf(model.worldCount * iStride)
-        bWarmImpulses = buf(16)
+        bWarmEntries = buf(16)
+        bWarmCounts = buf(2 * model.worldCount * iStride)
+        memset(bWarmCounts.contents(), 0, bWarmCounts.length)
 
         var artWorldStart = [Int32](repeating: 0, count: model.worldCount + 1)
         var worldBodyStart = [Int32](repeating: 0, count: model.worldCount + 1)
@@ -209,18 +233,17 @@ final class SteelMetalRodTree {
 
     func resetWarmStart() {
         warmStepCounter = 0
-        if warmCapacitySlots > 0 {
-            memset(bWarmImpulses.contents(), 0, bWarmImpulses.length)
+        memset(bWarmCounts.contents(), 0, bWarmCounts.length)
+        if warmAllocated {
+            memset(bWarmEntries.contents(), 0, bWarmEntries.length)
         }
     }
 
-    func resetWarmStart(pair: Int) {
-        let slots = SteelMetalSolver.slotsPerPair
-        let byteStride = slots * MemoryLayout<SIMD4<Float>>.stride
-        let offset = pair * byteStride
-        if pair >= 0, offset + byteStride <= bWarmImpulses.length {
-            memset(bWarmImpulses.contents().advanced(by: offset), 0, byteStride)
-        }
+    func resetWarmStart(world: Int) {
+        guard world >= 0 && world < worldCount else { return }
+        let counts = bWarmCounts.contents().assumingMemoryBound(to: Int32.self)
+        counts[world] = 0
+        counts[worldCount + world] = 0
     }
 
     func encodePrepareAndSolve(
@@ -235,14 +258,13 @@ final class SteelMetalRodTree {
         let useWarm = solver.options.contactWarmStart
         let curWarmStep: UInt32
         if useWarm {
-            let pairCap = max(pairBodyA.length / MemoryLayout<Int32>.stride, 1)
-            let neededSlots = max(pairCap * SteelMetalSolver.slotsPerPair, 16)
-            if warmCapacitySlots < neededSlots {
-                bWarmImpulses = device.makeBuffer(
-                    length: neededSlots * MemoryLayout<SIMD4<Float>>.stride,
-                    options: .storageModeShared)!
-                memset(bWarmImpulses.contents(), 0, bWarmImpulses.length)
-                warmCapacitySlots = neededSlots
+            if !warmAllocated {
+                let entryStride = 3 * MemoryLayout<SIMD4<Float>>.stride // RodWarmEntry = 48 bytes
+                let bytes = max(2 * worldCount * Int(maxUnitsPerWorld) * entryStride, 16)
+                bWarmEntries = device.makeBuffer(length: bytes, options: .storageModeShared)!
+                memset(bWarmEntries.contents(), 0, bWarmEntries.length)
+                memset(bWarmCounts.contents(), 0, bWarmCounts.length)
+                warmAllocated = true
                 warmStepCounter = 0
             }
             warmStepCounter &+= 1
@@ -266,7 +288,7 @@ final class SteelMetalRodTree {
         enc.setBuffer(M("jointAncestor"), offset: 0, index: 8)
         enc.setBuffer(bBodyTwists, offset: 0, index: 9)
         enc.setBuffer(bUnits, offset: 0, index: 10)
-        enc.setBuffer(bWorldUnitCount, offset: 0, index: 11)
+        enc.setBuffer(solver.bRowCount, offset: 0, index: 11)
         enc.setBuffer(bJointShare, offset: 0, index: 12)
         enc.setBuffer(bBodyContactMark, offset: 0, index: 13)
         enc.setBuffer(bArtTouched, offset: 0, index: 14)
@@ -284,8 +306,9 @@ final class SteelMetalRodTree {
         enc.setBuffer(solver.bBodyQ, offset: 0, index: 25)
         enc.setBuffer(bClosureRows, offset: 0, index: 26)
         enc.setBuffer(bWorldClosureRowCount, offset: 0, index: 27)
-        enc.setBuffer(bWarmImpulses, offset: 0, index: 28)
-        enc.setBuffer(bArtMaxActiveJ, offset: 0, index: 29)
+        enc.setBuffer(bWarmEntries, offset: 0, index: 28)
+        enc.setBuffer(bWarmCounts, offset: 0, index: 29)
+        enc.setBuffer(bArtMaxActiveJ, offset: 0, index: 30)
         let wCount = solver.model.worldCount
         let wTG = min(max(wCount, 1), 64)
         enc.dispatchThreadgroups(
@@ -315,12 +338,13 @@ final class SteelMetalRodTree {
         enc.setBuffer(bArtWorldStart, offset: 0, index: 4)
         enc.setBuffer(bArtTouched, offset: 0, index: 5)
         enc.setBuffer(bUnits, offset: 0, index: 6)
-        enc.setBuffer(bWorldUnitCount, offset: 0, index: 7)
+        enc.setBuffer(solver.bRowCount, offset: 0, index: 7)
         enc.setBuffer(bBodyTwists, offset: 0, index: 8)
         enc.setBuffer(bBodyImpulses, offset: 0, index: 9)
         enc.setBuffer(bBodyExtra, offset: 0, index: 10)
         enc.setBuffer(solver.bVOut, offset: 0, index: 11)
-        var solveConfig = SIMD4<UInt32>(maxUnitsPerWorld, solveSimdsPerWorld, maxClosureRowsPerWorld, curWarmStep)
+        let solveFlags = solveSimdsPerWorld | (solver.options.pinchBlocks ? (1 << 16) : 0)
+        var solveConfig = SIMD4<UInt32>(maxUnitsPerWorld, solveFlags, maxClosureRowsPerWorld, curWarmStep)
         enc.setBytes(&solveConfig, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 12)
         enc.setBuffer(bBodyUnitHead, offset: 0, index: 13)
         enc.setBuffer(bUnitNext, offset: 0, index: 14)
@@ -329,8 +353,10 @@ final class SteelMetalRodTree {
         enc.setBuffer(bWorldBodyStart, offset: 0, index: 17)
         enc.setBuffer(bClosureRows, offset: 0, index: 18)
         enc.setBuffer(bWorldClosureRowCount, offset: 0, index: 19)
-        enc.setBuffer(bWarmImpulses, offset: 0, index: 20)
-        enc.setBuffer(bArtMaxActiveJ, offset: 0, index: 21)
+        enc.setBuffer(bWarmEntries, offset: 0, index: 20)
+        enc.setBuffer(bWarmCounts, offset: 0, index: 21)
+        enc.setBuffer(bArtMaxActiveJ, offset: 0, index: 22)
+        enc.setBuffer(solver.bBodyComWorld, offset: 0, index: 23)
         if solveSimdsPerWorld > 1 {
             let tgWidth = Int(solveSimdsPerWorld) * 32
             enc.dispatchThreadgroups(

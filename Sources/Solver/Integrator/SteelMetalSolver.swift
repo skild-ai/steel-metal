@@ -818,12 +818,15 @@ public final class SteelMetalSolver {
         observables = options.observables
         if articulatedContactResponse == .propagation,
             !SteelMetalRodTree.isEligible(
-                model: model, response: articulatedContactResponse, observables: observables),
+                model: model, options: options, response: articulatedContactResponse, observables: observables),
             let reason = model.propagationUnsupportedReason()
         {
             throw SteelConfigurationError.unsupported(reason)
         }
         if let reason = model.serialOptionsUnsupportedReason(options, response: articulatedContactResponse) {
+            throw SteelConfigurationError.unsupported(reason)
+        }
+        if rodTree != nil, let reason = SteelMetalRodTree.unsupportedRuntimeOptionReason(options) {
             throw SteelConfigurationError.unsupported(reason)
         }
         let prescribed = model.kinematicArticulations
@@ -971,7 +974,7 @@ public final class SteelMetalSolver {
         let hasCables = model.jointType.contains(SteelJointType.cable.rawValue)
         let hasCableClosures = model.closureIsCable.contains(1)
         let useRodTree = SteelMetalRodTree.isEligible(
-            model: model, response: articulatedContactResponse, observables: observables)
+            model: model, options: options, response: articulatedContactResponse, observables: observables)
         self.hasCables = hasCables
         self.hasCableClosures = hasCableClosures
         let hasClosureRotors = model.closureArmature.contains { $0 > 0 } || model.closureDamping.contains { $0 > 0 } || hasCableClosures
@@ -1242,7 +1245,7 @@ public final class SteelMetalSolver {
             bCableState = makeZeros(count: max(stateBytes, 16), stride: 1)
         }
         if useRodTree {
-            let maxUnits = max(capacity.maxRowsPerWorld, (model.bodyCount / max(model.worldCount, 1)) * 4)
+            let maxUnits = max(capacity.maxRowsPerWorld, 1)
             rodTree = try SteelMetalRodTree(
                 device: dev, library: library, model: model, maxUnitsPerWorld: maxUnits)
         }
@@ -3085,6 +3088,9 @@ public final class SteelMetalSolver {
             throw SteelConfigurationError.unsupported("the coupled friction mode is selected at solver construction")
         }
         if let reason = model.serialOptionsUnsupportedReason(options, response: articulatedContactResponse) {
+            throw SteelConfigurationError.unsupported(reason)
+        }
+        if rodTree != nil, let reason = SteelMetalRodTree.unsupportedRuntimeOptionReason(options) {
             throw SteelConfigurationError.unsupported(reason)
         }
         if options.nesterovMomentum && bMomentumHistory == nil {

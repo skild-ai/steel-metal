@@ -59,3 +59,38 @@ def test_cable_chain_cantilever_and_ground(inextensible):
     assert np.max(np.abs(q1 - q0)) > 1e-4
     # Identical worlds produce identical trajectories
     np.testing.assert_allclose(q1[0], q1[1], atol=1e-6)
+
+
+@pytest.mark.parametrize("inextensible", [False, True])
+def test_cable_chain_preserves_90_degree_bend(inextensible):
+    pts = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0)]
+    model = sm.cable_chain(
+        pts,
+        radius=0.015,
+        density=1000.0,
+        bend_rigidity=2.0,
+        twist_rigidity=2.0,
+        stretch_rigidity=1e4,
+        bend_damping=0.05,
+        inextensible=inextensible,
+        pin_start=True,
+    )
+    model = sm.Model(gravity=(0.0, 0.0, 0.0)).add_articulation(model.links)
+    sim = sm.Sim(model, worlds=1, dt=1.0 / 120.0, iterations=12)
+
+    def _end_of_seg1():
+        p1 = sim.body_position.numpy()[0, 1, :3]
+        qx, qy, qz, qw = sim.body_rotation.numpy()[0, 1]
+        # Local +Z axis rotated by q1, half-length = 0.5
+        zx = 2.0 * (qx * qz + qw * qy)
+        zy = 2.0 * (qy * qz - qw * qx)
+        zz = 1.0 - 2.0 * (qx * qx + qy * qy)
+        return p1 + 0.5 * np.array([zx, zy, zz], dtype=np.float32)
+
+    # Initial endpoints match the authored 90-degree L-shape.
+    np.testing.assert_allclose(_end_of_seg1(), [1.0, 1.0, 0.0], atol=1e-4)
+
+    # Unloaded rest shape under zero gravity retains the 90-degree bend.
+    for _ in range(30):
+        sim.step()
+    np.testing.assert_allclose(_end_of_seg1(), [1.0, 1.0, 0.0], atol=1e-3)

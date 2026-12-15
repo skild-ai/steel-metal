@@ -672,7 +672,23 @@ def cable_chain(
     ground: Optional[Ground] = None,
     name: str = "cable",
 ) -> Model:
-    """Build a discretized elastic cable / rod articulation (Newton `add_rod` math)."""
+    """Build a discretized elastic cable / rod articulation (Newton `add_rod` math).
+
+    Units & Newton conversion:
+    - Stiffnesses (``stretch_rigidity`` [N], ``shear_rigidity`` [N],
+      ``bend_rigidity`` [N·m²], ``twist_rigidity`` [N·m²]) are section rigidities
+      divided by dual segment length ``l_dual = 0.5 * (L_{i-1} + L_i)`` to yield
+      per-joint stiffnesses [N/m] and [N·m/rad].
+    - Dampings (``stretch_damping`` [N·s], ``shear_damping`` [N·s],
+      ``bend_damping`` [N·m²·s], ``twist_damping`` [N·m²·s]) are likewise section
+      viscous rigidities divided by ``l_dual``. Newton's ``add_rod`` takes
+      per-joint damping directly without dividing by ``l_dual``; to port a Newton
+      ``add_rod`` scene with segment length ``l_dual``, pass
+      ``damping = newton_per_joint_damping * l_dual``.
+    - Initial bends in ``points`` are encoded in each joint's ``parent_anchor``
+      rotation via parallel-transported segment frames, so both the initial
+      endpoints and the unloaded rest shape preserve authored bends.
+    """
     pts = [tuple(float(c) for c in p) for p in points]
     if len(pts) < 2:
         raise ValueError("cable_chain requires at least 2 points")
@@ -746,6 +762,19 @@ def cable_chain(
         v = _cross(tc, u)
         frames.append(_mat_to_quat(u, v, tc))
 
+    def _qconj(q):
+        return (-q[0], -q[1], -q[2], q[3])
+
+    def _qmul(a, b):
+        ax, ay, az, aw = a
+        bx, by, bz, bw = b
+        return (
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz,
+        )
+
     area = math.pi * radius * radius
     links = []
     for i in range(seg_count):
@@ -775,10 +804,14 @@ def cable_chain(
             else:
                 stiff = (kGA * inv_l, kGA * inv_l, EA * inv_l, *ke_ang)
                 damp = (c_shear * inv_l, c_shear * inv_l, stretch_damping * inv_l, *kd_ang)
+            q_rel = _qmul(_qconj(frames[i - 1]), frames[i])
+            qn = math.sqrt(sum(c * c for c in q_rel))
+            if qn > 0.0:
+                q_rel = tuple(c / qn for c in q_rel)
             links.append(Link(
                 joint="cable",
                 parent=i - 1,
-                parent_anchor=Pose((0.0, 0.0, 0.5 * lengths[i - 1])),
+                parent_anchor=Pose((0.0, 0.0, 0.5 * lengths[i - 1]), q_rel),
                 child_anchor=Pose((0.0, 0.0, -0.5 * lengths[i])),
                 mass=m, inertia=(i_trans, i_trans, i_axial),
                 shape=shape, friction=friction, restitution=restitution,

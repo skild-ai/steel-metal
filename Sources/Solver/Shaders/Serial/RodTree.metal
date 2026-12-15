@@ -68,6 +68,12 @@ struct RodClosureRow {
     float4 solve;     // x = lambda, yzw = 0
 };
 
+struct RodWarmEntry {
+    int4 key;         // x = bodyA, y = bodyB, z = stamp (0 = empty/consumed), w = 0
+    float4 posAndLamN;// xyz = world contact point, w = lambdaN
+    float4 worldFric; // xyz = world-space friction impulse (lamT1*t1 + lamT2*t2), w = 0
+};
+
 // ── 6-lane SIMD subgroup primitives (lane r in 0..5, baseLane = (tid/6)*6) ──
 
 inline float rod_shfl(float v, uint col, uint baseLane) {
@@ -826,7 +832,7 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                                            const device int* jointAncestor [[buffer(8)]],
                                            const device float* bodyTwists [[buffer(9)]],
                                            device RodContactUnit* units [[buffer(10)]],
-                                           device int* worldUnitCount [[buffer(11)]],
+                                           device int* rowCount [[buffer(11)]],
                                            device int* jointShare [[buffer(12)]],
                                            device int* bodyContactMark [[buffer(13)]],
                                            device int* artTouched [[buffer(14)]],
@@ -843,8 +849,9 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                                            const device XForm* bodyQ [[buffer(25)]],
                                            device RodClosureRow* closureRows [[buffer(26)]],
                                            device int* worldClosureRowCount [[buffer(27)]],
-                                           const device float4* warmImpulses [[buffer(28)]],
-                                           device int* artMaxActiveJ [[buffer(29)]],
+                                           device RodWarmEntry* warmEntries [[buffer(28)]],
+                                           device int* warmCounts [[buffer(29)]],
+                                           device int* artMaxActiveJ [[buffer(30)]],
                                            uint w [[thread_position_in_grid]]) {
     if (w >= P.worldCount)
         return;
@@ -854,6 +861,9 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
     const uint curWarmStep = collectConfig.z;
     const bool hasClosures = (collectConfig.w != 0u);
     const bool useWarm = (curWarmStep > 1u && P.warmDecay > 0.0f);
+    const uint prevBank = (curWarmStep - 1u) & 1u;
+    const int prevWarmCount = useWarm ? warmCounts[prevBank * P.worldCount + w] : 0;
+    device RodWarmEntry* prevWarm = warmEntries + (prevBank * P.worldCount + w) * maxUnitsPerWorld;
 
     // Clear per-world marks for this world's articulations/joints/bodies.
     int a0 = artWorldStart[w], a1 = artWorldStart[w + 1];
@@ -869,6 +879,7 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
     }
 
     int count = 0;
+    int totalDemanded = 0;
     int twoCount = 0;
     int p0 = worldPairStart[w], p1 = worldPairStart[w + 1];
     device RodContactUnit* out = units + w * maxUnitsPerWorld;
@@ -883,13 +894,17 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
             StagedContact c = staged[pair].contacts[s];
             if (c.normal.w == 0.0f)
                 continue;
+            totalDemanded += 1;
+            if (uint(count) >= maxUnitsPerWorld)
+                continue;
             float3 n = c.normal.xyz;
             float phi = dot(c.pointB.xyz - c.pointA.xyz, n);
-            if (uint(count) >= maxUnitsPerWorld)
-                break;
 
             float3 rA = (bA >= 0) ? (c.pointA.xyz - bodyComWorld[bA].xyz) : float3(0.0f);
             float3 rB = (bB >= 0) ? (c.pointB.xyz - bodyComWorld[bB].xyz) : float3(0.0f);
+            float3 pA_w = (bA >= 0) ? c.pointA.xyz : c.pointB.xyz;
+            float3 pB_w = (bB >= 0) ? c.pointB.xyz : pA_w;
+            float3 worldPos = 0.5f * (pA_w + pB_w);
 
             // Orthonormal tangent basis (t1, t2) orthogonal to normal n.
             float3 ref = (fabs(n.x) < 0.9f) ? float3(1.0f, 0.0f, 0.0f) : float3(0.0f, 1.0f, 0.0f);
@@ -906,21 +921,48 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                 rhsN = -scale * phi / P.dt;
             }
 
-            int pairSlot = pair * SLOTS_PER_PAIR + s;
+            float mu = c.material.x;
             float4 seed = float4(0.0f);
-            if (useWarm) {
-                float4 prev = warmImpulses[pairSlot];
-                if (as_type<uint>(prev.w) == curWarmStep - 1u) {
-                    seed.y = max(prev.x * P.warmDecay, 0.0f);
-                    seed.z = prev.y * P.warmDecay;
-                    seed.w = prev.z * P.warmDecay;
+            if (useWarm && prevWarmCount > 0) {
+                int best = -1;
+                float bestD2 = 0.0004f; // (2 cm)^2 spatial matching threshold
+                for (int k = 0; k < prevWarmCount; ++k) {
+                    int4 key = prevWarm[k].key;
+                    if (key.z != int(curWarmStep - 1u)) continue;
+                    if (key.x != bA || key.y != bB) continue;
+                    float3 dp = worldPos - prevWarm[k].posAndLamN.xyz;
+                    float d2 = dot(dp, dp);
+                    if (d2 <= bestD2) {
+                        bestD2 = d2;
+                        best = k;
+                    }
+                }
+                if (best >= 0) {
+                    prevWarm[best].key.z = 0; // consume so no other contact reuses it
+                    float lamN0 = max(prevWarm[best].posAndLamN.w * P.warmDecay, 0.0f);
+                    float3 fOld = prevWarm[best].worldFric.xyz * P.warmDecay;
+                    float lamT1_0 = dot(fOld, t1);
+                    float lamT2_0 = dot(fOld, t2);
+                    float limit = mu * lamN0;
+                    if (limit <= 0.0f) {
+                        lamT1_0 = 0.0f;
+                        lamT2_0 = 0.0f;
+                    } else {
+                        float mag = sqrt(lamT1_0 * lamT1_0 + lamT2_0 * lamT2_0);
+                        if (mag > limit && mag > 1.0e-12f) {
+                            float sc = limit / mag;
+                            lamT1_0 *= sc;
+                            lamT2_0 *= sc;
+                        }
+                    }
+                    seed = float4(0.0f, lamN0, lamT1_0, lamT2_0);
                 }
             }
 
             RodContactUnit u;
-            u.bodies = int4(bA, bB, pairSlot, 0);
+            u.bodies = int4(bA, bB, pair * SLOTS_PER_PAIR + s, 0);
             u.rA = float4(rA, phi);
-            u.rB = float4(rB, c.material.x); // mu
+            u.rB = float4(rB, mu);
             u.normal = float4(n, rhsN);
             u.tangent1 = float4(t1, 0.0f);
             u.tangent2 = float4(t2, 0.0f);
@@ -959,7 +1001,16 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
             }
         }
     }
-    worldUnitCount[w] = count;
+    rowCount[w] = count;
+    rowCount[P.worldCount + w] = totalDemanded;
+    if (totalDemanded > int(maxUnitsPerWorld)) {
+        device atomic_uint* overStep = (device atomic_uint*)(rowCount + P.worldCount * 4u + 1u);
+        uint expected = 0u;
+        atomic_compare_exchange_weak_explicit(overStep, &expected, P.stepIndex + 1u, memory_order_relaxed, memory_order_relaxed);
+    }
+    if (curWarmStep > 0u && count == 0) {
+        warmCounts[(curWarmStep & 1u) * P.worldCount + w] = 0;
+    }
     worldTwoBodyCount[w] = twoCount;
 
     // Collect loop closure rows (cable rings + rigid pin/weld closures).
@@ -1250,15 +1301,18 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
                                 const device int* worldBodyStart [[buffer(17)]],
                                 device RodClosureRow* closureRows [[buffer(18)]],
                                 const device int* worldClosureRowCount [[buffer(19)]],
-                                device float4* warmImpulses [[buffer(20)]],
-                                const device int* artMaxActiveJ [[buffer(21)]],
+                                device RodWarmEntry* warmEntries [[buffer(20)]],
+                                device int* warmCounts [[buffer(21)]],
+                                const device int* artMaxActiveJ [[buffer(22)]],
+                                const device float4* bodyComWorld [[buffer(23)]],
                                 uint tidInTG [[thread_index_in_threadgroup]],
                                 uint simdLane [[thread_index_in_simdgroup]],
                                 uint simdGroup [[simdgroup_index_in_threadgroup]],
                                 uint tgPos [[threadgroup_position_in_grid]],
                                 uint simdsPerTG [[simdgroups_per_threadgroup]]) {
     const uint maxUnitsPerWorld = solveConfig.x;
-    const uint simdsPerWorld = solveConfig.y;
+    const uint simdsPerWorld = solveConfig.y & 0xFFFFu;
+    const bool pinchBlocksEnabled = ((solveConfig.y >> 16u) != 0u);
     const uint maxClosRowsPerWorld = solveConfig.z;
     const uint curWarmStep = solveConfig.w;
     const bool multiSimd = (simdsPerWorld > 1u);
@@ -1465,18 +1519,21 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
 
                 float mu = u.rB.w;
                 float lamT1 = u.solve.z, lamT2 = u.solve.w;
-                if (P.frictionEnabled != 0 && mu > 0.0f && lamN > 0.0f) {
-                    float3 vP2 = float3(bt[0], bt[1], bt[2]) + cross(float3(bt[3], bt[4], bt[5]), arm);
-                    float3 vRel2 = isA ? (-vP2) : vP2;
-                    float dT1 = u.tangent2.w, dT2 = u.solve.x;
-                    float cand1 = (dT1 > 1.0e-12f) ? (lamT1 - P.omega * dot(u.tangent1.xyz, vRel2) / dT1) : lamT1;
-                    float cand2 = (dT2 > 1.0e-12f) ? (lamT2 - P.omega * dot(u.tangent2.xyz, vRel2) / dT2) : lamT2;
-                    float limit = mu * lamN;
-                    float mag = sqrt(cand1 * cand1 + cand2 * cand2);
-                    if (mag > limit && mag > 1.0e-12f) {
-                        float scale = limit / mag;
-                        cand1 *= scale;
-                        cand2 *= scale;
+                if (P.frictionEnabled != 0 && ((mu > 0.0f && lamN > 0.0f) || lamT1 != 0.0f || lamT2 != 0.0f)) {
+                    float cand1 = 0.0f, cand2 = 0.0f;
+                    if (mu > 0.0f && lamN > 0.0f) {
+                        float3 vP2 = float3(bt[0], bt[1], bt[2]) + cross(float3(bt[3], bt[4], bt[5]), arm);
+                        float3 vRel2 = isA ? (-vP2) : vP2;
+                        float dT1 = u.tangent2.w, dT2 = u.solve.x;
+                        cand1 = (dT1 > 1.0e-12f) ? (lamT1 - P.omega * dot(u.tangent1.xyz, vRel2) / dT1) : lamT1;
+                        cand2 = (dT2 > 1.0e-12f) ? (lamT2 - P.omega * dot(u.tangent2.xyz, vRel2) / dT2) : lamT2;
+                        float limit = mu * lamN;
+                        float mag = sqrt(cand1 * cand1 + cand2 * cand2);
+                        if (mag > limit && mag > 1.0e-12f) {
+                            float scale = limit / mag;
+                            cand1 *= scale;
+                            cand2 *= scale;
+                        }
                     }
                     float dl1 = cand1 - lamT1;
                     float dl2 = cand2 - lamT2;
@@ -1506,9 +1563,9 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
         if (twoCount > 0) {
             if (multiSimd) threadgroup_barrier(mem_flags::mem_device);
             else simdgroup_barrier(mem_flags::mem_device);
-            // 1b. Two-body (dynamic-dynamic) contact sweep (sub-iterated when small for pinch convergence).
+            // 1b. Two-body (dynamic-dynamic) contact sweep (4x sub-iterated when pinchBlocks is enabled).
             if (tidInWorld == 0) {
-                int subIters = (twoCount <= 32) ? 4 : 1;
+                int subIters = (pinchBlocksEnabled && twoCount <= 32) ? 4 : 1;
                 for (int sub = 0; sub < subIters; ++sub) {
                 for (int ti = 0; ti < twoCount; ++ti) {
                     int i = wTwo[ti];
@@ -1533,19 +1590,22 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
 
                     float mu = u.rB.w;
                     float lamT1 = u.solve.z, lamT2 = u.solve.w;
-                    if (P.frictionEnabled != 0 && mu > 0.0f && lamN > 0.0f) {
-                        float3 vA2 = float3(bodyTwists[bA * 6 + 0], bodyTwists[bA * 6 + 1], bodyTwists[bA * 6 + 2]) + cross(float3(bodyTwists[bA * 6 + 3], bodyTwists[bA * 6 + 4], bodyTwists[bA * 6 + 5]), u.rA.xyz);
-                        float3 vB2 = float3(bodyTwists[bB * 6 + 0], bodyTwists[bB * 6 + 1], bodyTwists[bB * 6 + 2]) + cross(float3(bodyTwists[bB * 6 + 3], bodyTwists[bB * 6 + 4], bodyTwists[bB * 6 + 5]), u.rB.xyz);
-                        float3 vRel2 = vB2 - vA2;
-                        float dT1 = u.tangent2.w, dT2 = u.solve.x;
-                        float cand1 = (dT1 > 1.0e-12f) ? (lamT1 - P.omega * dot(u.tangent1.xyz, vRel2) / dT1) : lamT1;
-                        float cand2 = (dT2 > 1.0e-12f) ? (lamT2 - P.omega * dot(u.tangent2.xyz, vRel2) / dT2) : lamT2;
-                        float limit = mu * lamN;
-                        float mag = sqrt(cand1 * cand1 + cand2 * cand2);
-                        if (mag > limit && mag > 1.0e-12f) {
-                            float scale = limit / mag;
-                            cand1 *= scale;
-                            cand2 *= scale;
+                    if (P.frictionEnabled != 0 && ((mu > 0.0f && lamN > 0.0f) || lamT1 != 0.0f || lamT2 != 0.0f)) {
+                        float cand1 = 0.0f, cand2 = 0.0f;
+                        if (mu > 0.0f && lamN > 0.0f) {
+                            float3 vA2 = float3(bodyTwists[bA * 6 + 0], bodyTwists[bA * 6 + 1], bodyTwists[bA * 6 + 2]) + cross(float3(bodyTwists[bA * 6 + 3], bodyTwists[bA * 6 + 4], bodyTwists[bA * 6 + 5]), u.rA.xyz);
+                            float3 vB2 = float3(bodyTwists[bB * 6 + 0], bodyTwists[bB * 6 + 1], bodyTwists[bB * 6 + 2]) + cross(float3(bodyTwists[bB * 6 + 3], bodyTwists[bB * 6 + 4], bodyTwists[bB * 6 + 5]), u.rB.xyz);
+                            float3 vRel2 = vB2 - vA2;
+                            float dT1 = u.tangent2.w, dT2 = u.solve.x;
+                            cand1 = (dT1 > 1.0e-12f) ? (lamT1 - P.omega * dot(u.tangent1.xyz, vRel2) / dT1) : lamT1;
+                            cand2 = (dT2 > 1.0e-12f) ? (lamT2 - P.omega * dot(u.tangent2.xyz, vRel2) / dT2) : lamT2;
+                            float limit = mu * lamN;
+                            float mag = sqrt(cand1 * cand1 + cand2 * cand2);
+                            if (mag > limit && mag > 1.0e-12f) {
+                                float scale = limit / mag;
+                                cand1 *= scale;
+                                cand2 *= scale;
+                            }
                         }
                         float dl1 = cand1 - lamT1;
                         float dl2 = cand2 - lamT2;
@@ -1712,12 +1772,23 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
         }
     }
 
-    // Store warmstart impulses for next substep (when warmstart is enabled).
+    // Store contact-matched world-space warmstart impulses for next substep.
     if (curWarmStep > 0u) {
+        uint currBank = curWarmStep & 1u;
+        device RodWarmEntry* currWarm = warmEntries + (currBank * P.worldCount + w) * maxUnitsPerWorld;
         for (int i = int(tidInWorld); i < unitCount; i += int(nThreadsInWorld)) {
             RodContactUnit u = wUnits[i];
-            int pairSlot = u.bodies.z;
-            warmImpulses[pairSlot] = float4(u.solve.y, u.solve.z, u.solve.w, as_type<float>(curWarmStep));
+            int bA = u.bodies.x, bB = u.bodies.y;
+            float3 pA = (bA >= 0) ? (bodyComWorld[bA].xyz + u.rA.xyz) : (bodyComWorld[bB].xyz + u.rB.xyz);
+            float3 pB = (bB >= 0) ? (bodyComWorld[bB].xyz + u.rB.xyz) : pA;
+            float3 worldPos = 0.5f * (pA + pB);
+            float3 fWorld = (u.solve.y > 0.0f) ? (u.solve.z * u.tangent1.xyz + u.solve.w * u.tangent2.xyz) : float3(0.0f);
+            currWarm[i].key = int4(bA, bB, int(curWarmStep), 0);
+            currWarm[i].posAndLamN = float4(worldPos, u.solve.y);
+            currWarm[i].worldFric = float4(fWorld, 0.0f);
+        }
+        if (tidInWorld == 0) {
+            warmCounts[currBank * P.worldCount + w] = unitCount;
         }
     }
 }

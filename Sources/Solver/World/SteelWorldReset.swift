@@ -198,7 +198,9 @@ extension SteelMetalSolver: SteelMaskedResettableSolver {
                     memset(normals.contents().advanced(by: identity * stride), 0, stride)
                 }
             }
-            rodTree?.resetWarmStart(pair: identity)
+        }
+        for w in worlds {
+            rodTree?.resetWarmStart(world: w)
         }
         if contactStorage == .compatible {
             let starts = bModel["worldPairStart"]!.contents().assumingMemoryBound(to: Int32.self)
