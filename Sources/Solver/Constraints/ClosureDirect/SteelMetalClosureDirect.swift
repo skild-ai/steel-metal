@@ -20,7 +20,7 @@ final class SteelMetalClosureDirect {
         var simdGroupsPerTG: UInt32
         var tgStride: UInt32
         var useTG: UInt32
-        var pad0: UInt32 = 0
+        var parallelSweep: UInt32 = 0
     }
 
     private struct PlanGPU {
@@ -89,16 +89,28 @@ final class SteelMetalClosureDirect {
         var vecOff: Int32
 
         var zOff: Int32
-        var pad0: Int32 = 0
+        var shiftedOff: Int32
         var pad1: Int32 = 0
         var pad2: Int32 = 0
     }
 
+    /// Maximum looped-articulation instance count that uses the latency-oriented parallel
+    /// Step 7 row sweep for the register-resident 1-thread kernel (`n <= 8`).
+    private static let parallelSweepMaxThreadInstances = 16
+    /// Maximum looped-articulation instance count and L2 workspace budget for the parallel
+    /// Step 7 row sweep on the cooperative SIMD-group kernel (`n > 8`). Above either bound,
+    /// Step 7 stays fused inside `steel_closure_direct_solve` (throughput path).
+    private static let parallelSweepMaxCoopInstances = 512
+    private static let parallelSweepMaxL2Bytes = 4 * 1024 * 1024
+
     let modelPlan: SteelClosureDirectModelPlan
     private let solvePipeline: MTLComputePipelineState
+    private let sweepRowsPipeline: MTLComputePipelineState
     private let reactionPipeline: MTLComputePipelineState
     private let useThreadSolveKernel: Bool
     private let useThreadReactionKernel: Bool
+    private let useParallelSweep: Bool
+    private let sweepTGBytes: Int
 
     private let bPlans: MTLBuffer
     private let bInstances: MTLBuffer
@@ -109,6 +121,7 @@ final class SteelMetalClosureDirect {
     private let bInstanceClosures: MTLBuffer
     private let bWork: MTLBuffer
     private let bRowTrack: MTLBuffer
+    private let bSweepArgs: MTLBuffer
     private let responseRefinements: Int
 
     private let solveSimdGroupsPerTG: Int
@@ -140,6 +153,8 @@ final class SteelMetalClosureDirect {
 
         self.solvePipeline = try device.makeLabeledPipeline(
             library.makeFunction(name: useThreadSolveKernel ? "steel_closure_direct_solve_thread" : "steel_closure_direct_solve")!)
+        self.sweepRowsPipeline = try device.makeLabeledPipeline(
+            library.makeFunction(name: "steel_closure_direct_sweep_rows")!)
         self.reactionPipeline = try device.makeLabeledPipeline(
             library.makeFunction(name: useThreadReactionKernel ? "steel_closure_direct_reaction_thread" : "steel_closure_direct_reaction")!)
 
@@ -256,6 +271,7 @@ final class SteelMetalClosureDirect {
             } else {
                 zOff = 0
             }
+            let shiftedOff = Int32(workFloats); workFloats += 1
 
             instanceDescs.append(InstanceGPU(
                 articulation: Int32(inst.articulation),
@@ -268,7 +284,7 @@ final class SteelMetalClosureDirect {
                 rowTrackOff: rowTrackOff,
                 haOff: haOff, lOff: lOff, scaledJOff: scaledJOff, sqrtWOff: sqrtWOff,
                 qOff: qOff, initLambdaOff: initLambdaOff, vClosureOff: vClosureOff, vecOff: vecOff,
-                zOff: zOff))
+                zOff: zOff, shiftedOff: shiftedOff))
         }
 
         self.bPlans = try upload(planDescs, label: "closure direct plans")
@@ -292,6 +308,9 @@ final class SteelMetalClosureDirect {
             throw SteelMetalRunError.scratchAllocationFailed(name: "closure direct row track", bytes: trackBytes)
         }
         self.bRowTrack = tb
+
+        let sweepInit: [UInt32] = [0, UInt32(modelPlan.instances.count), 1, 0]
+        self.bSweepArgs = try upload(sweepInit, label: "closure direct sweep args")
 
         // Size on-chip threadgroup SRAM for hot per-instance working arrays:
         // Ha (n*naMax) + L/artL (max(nnz, n*n)) + 5*n vectors.
@@ -326,6 +345,22 @@ final class SteelMetalClosureDirect {
         }
 
         let maxN = modelPlan.plans.map(\.n).max() ?? 0
+        let sweepFloats = ((3 * maxN) + 3) & ~3
+        let sweepBytes = max(sweepFloats * MemoryLayout<Float>.stride, 16)
+        let sweepFactorBytes = modelPlan.instances.reduce(0) { acc, inst in
+            let p = modelPlan.plans[inst.planIndex]
+            return acc + (p.n * p.naMax + p.nnz + p.n + 1) * MemoryLayout<Float>.stride
+        }
+        if useThreadSolveKernel {
+            self.useParallelSweep = modelPlan.instances.count <= Self.parallelSweepMaxThreadInstances
+                && sweepBytes <= tgMaxBytes
+        } else {
+            self.useParallelSweep = modelPlan.instances.count <= Self.parallelSweepMaxCoopInstances
+                && sweepFactorBytes <= Self.parallelSweepMaxL2Bytes
+                && sweepBytes <= tgMaxBytes
+        }
+        self.sweepTGBytes = sweepBytes
+
         let reactStride = (maxN + 3) & ~3
         let reactPerInstBytes = reactStride * MemoryLayout<Float>.stride
         if reactPerInstBytes > 0 && reactPerInstBytes * 4 <= tgMultiBudgetBytes {
@@ -363,7 +398,8 @@ final class SteelMetalClosureDirect {
             instanceCount: UInt32(modelPlan.instances.count),
             simdGroupsPerTG: UInt32(simdGroupsPerTG),
             tgStride: UInt32(tgStrideFloats),
-            useTG: useTG ? 1 : 0)
+            useTG: useTG ? 1 : 0,
+            parallelSweep: useParallelSweep ? 1 : 0)
     }
 
     func encodeSolve(
@@ -384,7 +420,7 @@ final class SteelMetalClosureDirect {
             bPlans, bInstances, bPlanInts, bPlanPairs, bPlanAsmRec, bPlanVec2, bInstanceClosures,
             solver.bModel["artLStart"]!, solver.bL, solver.bRowCount, solver.bRowType, solver.bRowBlockMeta,
             solver.bRowJ, solver.bRowY, solver.bRowDiag, rhs, solver.bRowLambda, solver.bVOut,
-            solver.bClosureFactors, bWork, bRowTrack,
+            solver.bClosureFactors, bWork, bRowTrack, bSweepArgs,
         ]
         for (i, b) in buffers.enumerated() {
             enc.setBuffer(b, offset: 0, index: i + 2)
@@ -401,6 +437,24 @@ final class SteelMetalClosureDirect {
             enc.dispatchThreadgroups(
                 MTLSize(width: tgCount, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: solveSimdGroupsPerTG * 32, height: 1, depth: 1))
+        }
+        if useParallelSweep {
+            enc.setComputePipelineState(sweepRowsPipeline)
+            enc.setBytes(&params, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
+            enc.setBytes(&cp, length: MemoryLayout<ClosureDirectParamsGPU>.stride, index: 1)
+            let sweepBuffers: [MTLBuffer] = [
+                bPlans, bInstances, bPlanInts, bPlanVec2,
+                solver.bRowCount, solver.bRowType, solver.bRowBlockMeta,
+                solver.bRowJ, solver.bRowY, solver.bRowDiag, bWork,
+            ]
+            for (i, b) in sweepBuffers.enumerated() {
+                enc.setBuffer(b, offset: 0, index: i + 2)
+            }
+            enc.setThreadgroupMemoryLength(sweepTGBytes, index: 0)
+            enc.dispatchThreadgroups(
+                indirectBuffer: bSweepArgs,
+                indirectBufferOffset: 0,
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         }
     }
 
@@ -420,7 +474,7 @@ final class SteelMetalClosureDirect {
         let buffers: [MTLBuffer] = [
             bPlans, bInstances, bPlanInts,
             solver.bRowCount, solver.bRowType, solver.bRowBlockMeta,
-            solver.bRowLambda, solver.bVOut, bWork, bRowTrack,
+            solver.bRowLambda, solver.bVOut, bWork, bRowTrack, bSweepArgs,
         ]
         for (i, b) in buffers.enumerated() {
             enc.setBuffer(b, offset: 0, index: i + 2)

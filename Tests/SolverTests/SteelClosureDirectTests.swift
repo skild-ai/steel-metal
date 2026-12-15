@@ -364,6 +364,49 @@ final class SteelClosureDirectTests: XCTestCase {
         }
     }
 
+    func testDirectSweepCouplingLatencyAndThroughputPathParity() throws {
+        // worlds = 4 exercises the latency-oriented parallel row-sweep path (<= 16 instances),
+        // while worlds = 20 exercises the throughput-oriented fused inline Step 7 path (> 16).
+        guard MTLCreateSystemDefaultDevice() != nil else { return }
+        func runGPU(worlds: Int) throws -> [Float] {
+            let model = makeFourBarModel(worlds: worlds, worldOffset: F3(0, 0, 0.3), includeFreeBox: true)
+            var state = SteelState(model: model)
+            let qPerWorld = state.q.count / worlds
+            let dofPerWorld = model.dofCount / worlds
+            for w in 0..<worlds {
+                state.q[w * qPerWorld + 0] = -.pi / 2
+                state.q[w * qPerWorld + 1] = .pi / 2
+                state.q[w * qPerWorld + 2] = .pi / 2
+                state.appliedTau[w * dofPerWorld + 0] = 1.5
+            }
+            var options = SteelOptions()
+            options.closureDirectSolve = true
+            options.closureDirectResponseRefinements = 1
+            options.iterations = 8
+            let cap = SteelCapacity(maxRowsPerWorld: 256, maxContactPairsPerWorld: 64)
+            let gpu = try SteelMetalSolver(model: model, options: options, capacity: cap)
+            gpu.upload(state)
+            try gpu.run(steps: 40, dt: 1.0 / 240.0)
+            var out = state
+            gpu.download(into: &out)
+            XCTAssertTrue(out.q.allSatisfy(\.isFinite) && out.qd.allSatisfy(\.isFinite))
+            for w in 0..<worlds {
+                XCTAssertLessThan(closureGap(model: model, state: out, closure: w), 1e-3)
+                for k in 0..<qPerWorld {
+                    XCTAssertEqual(out.q[w * qPerWorld + k], out.q[k], accuracy: 1e-5)
+                }
+            }
+            return Array(out.q.prefix(qPerWorld))
+        }
+
+        let qLatency = try runGPU(worlds: 4)
+        let qThroughput = try runGPU(worlds: 20)
+        XCTAssertEqual(qLatency.count, qThroughput.count)
+        for i in 0..<qLatency.count {
+            XCTAssertEqual(qLatency[i], qThroughput[i], accuracy: 1e-5)
+        }
+    }
+
     func testTiltedHingedFourBarRestAndRotationInvariance() throws {
         // Stationary closed hinged 4-bar rotated about X to (0, 0.6, 0.8) must stay at rest
         // across ordinary sweep, eigenbasis sweep, and direct solve (small thread kernel path).

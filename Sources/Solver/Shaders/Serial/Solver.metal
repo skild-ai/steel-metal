@@ -3329,7 +3329,9 @@ inline void steel_write_closure_rows(int c,
     const int w1 = rowBlockMeta[g0 * 8 + 2] >= 0 ? rowBlockMeta[g0 * 8 + 3] : 0;
     constexpr float kClosurePhiMax = 0.5f;
     if (P.closureEigenbasis != 0u && activeCount > 0) {
+        float rowNormSq[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         const int groupCount = activeCount == 6 ? 2 : 1;
+        int normFilled = groupCount * 3;
         for (int grp = 0; grp < groupCount; grp++) {
             const int b0 = closureStart + grp * 3;
             float g6[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -3396,6 +3398,7 @@ inline void steel_write_closure_rows(int c,
                 E[1][q] = c2 * u + s2 * v;
                 E[2][q] = -s2 * u + c2 * v;
             }
+            float n0 = 0.f, n1 = 0.f, n2 = 0.f;
             for (int slot = 0; slot < 2; slot++) {
                 const int width = slot == 0 ? w0 : w1;
                 if (width <= 0) continue;
@@ -3405,11 +3408,20 @@ inline void steel_write_closure_rows(int c,
                 device float* J2 = J + uint(b0 + 2) * rowStep + off;
                 for (int d = 0; d < width; d++) {
                     float x0 = J0[d], x1 = J1[d], x2 = J2[d];
-                    J0[d] = E[0][0] * x0 + E[0][1] * x1 + E[0][2] * x2;
-                    J1[d] = E[1][0] * x0 + E[1][1] * x1 + E[1][2] * x2;
-                    J2[d] = E[2][0] * x0 + E[2][1] * x1 + E[2][2] * x2;
+                    float y0 = E[0][0] * x0 + E[0][1] * x1 + E[0][2] * x2;
+                    float y1 = E[1][0] * x0 + E[1][1] * x1 + E[1][2] * x2;
+                    float y2 = E[2][0] * x0 + E[2][1] * x1 + E[2][2] * x2;
+                    J0[d] = y0;
+                    J1[d] = y1;
+                    J2[d] = y2;
+                    n0 += y0 * y0;
+                    n1 += y1 * y1;
+                    n2 += y2 * y2;
                 }
             }
+            rowNormSq[grp * 3 + 0] = n0;
+            rowNormSq[grp * 3 + 1] = n1;
+            rowNormSq[grp * 3 + 2] = n2;
             const int gb = int(w) * MAX_ROWS + b0;
             float p0 = rowPhi[gb], p1 = rowPhi[gb + 1], p2 = rowPhi[gb + 2];
             float t0 = rowTargetVel[gb], t1 = rowTargetVel[gb + 1], t2 = rowTargetVel[gb + 2];
@@ -3423,7 +3435,7 @@ inline void steel_write_closure_rows(int c,
             const int b3 = closureStart + 3, b4 = closureStart + 4;
             float th = 0.f;
             for (int pass = 0; pass < 2; pass++) {
-                float c1 = cos(th), s1 = sin(th);
+                float c1 = pass == 0 ? 1.f : cos(th), s1 = pass == 0 ? 0.f : sin(th);
                 float h00 = 0.f, h11 = 0.f, h01 = 0.f;
                 for (int slot = 0; slot < 2; slot++) {
                     const int width = slot == 0 ? w0 : w1;
@@ -3433,13 +3445,15 @@ inline void steel_write_closure_rows(int c,
                     device float* J4 = J + uint(b4) * rowStep + off;
                     for (int d = 0; d < width; d++) {
                         float r3 = J3[d], r4 = J4[d];
-                        float x3 = c1 * r3 + s1 * r4, x4 = -s1 * r3 + c1 * r4;
+                        float x3 = pass == 0 ? r3 : (c1 * r3 + s1 * r4);
+                        float x4 = pass == 0 ? r4 : (-s1 * r3 + c1 * r4);
                         h00 += x3 * x3; h11 += x4 * x4; h01 += x3 * x4;
                     }
                 }
                 if (h01 != 0.f || h00 != h11) th += 0.5f * atan2(2.f * h01, h00 - h11);
             }
             float cs = cos(th), sn = sin(th);
+            float n3 = 0.f, n4 = 0.f;
             for (int slot = 0; slot < 2; slot++) {
                 const int width = slot == 0 ? w0 : w1;
                 if (width <= 0) continue;
@@ -3448,10 +3462,17 @@ inline void steel_write_closure_rows(int c,
                 device float* J4 = J + uint(b4) * rowStep + off;
                 for (int d = 0; d < width; d++) {
                     float r3 = J3[d], r4 = J4[d];
-                    J3[d] = cs * r3 + sn * r4;
-                    J4[d] = -sn * r3 + cs * r4;
+                    float y3 = cs * r3 + sn * r4;
+                    float y4 = -sn * r3 + cs * r4;
+                    J3[d] = y3;
+                    J4[d] = y4;
+                    n3 += y3 * y3;
+                    n4 += y4 * y4;
                 }
             }
+            rowNormSq[3] = n3;
+            rowNormSq[4] = n4;
+            normFilled = 5;
             const int g3 = int(w) * MAX_ROWS + b3, g4 = int(w) * MAX_ROWS + b4;
             float p3 = rowPhi[g3], p4 = rowPhi[g4];
             float t3 = rowTargetVel[g3], t4 = rowTargetVel[g4];
@@ -3465,8 +3486,7 @@ inline void steel_write_closure_rows(int c,
         // without discarding valid short lever arms.
         constexpr float kClosureAbsNormSqFloor = 1.0e-8f;
         constexpr float kClosureRelNormSqTol = 1.0e-8f;
-        float rowNormSq[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        for (int r = 0; r < activeCount; r++) {
+        for (int r = normFilled; r < activeCount; r++) {
             const int rowIdx = closureStart + r;
             float normSq = 0.f;
             for (int slot = 0; slot < 2; slot++) {

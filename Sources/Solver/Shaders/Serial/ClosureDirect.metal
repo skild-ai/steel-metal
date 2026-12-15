@@ -20,7 +20,7 @@ struct ClosureDirectParams {
     uint simdGroupsPerTG;
     uint tgStride;
     uint useTG;
-    uint _pad0;
+    uint parallelSweep;
 };
 
 struct ClosureDirectPlanGPU {
@@ -78,12 +78,25 @@ struct ClosureDirectInstanceGPU {
     int vClosureOff;
     int vecOff;
     int zOff;
-    int _pad0;
+    int shiftedOff;
     int _pad1;
     int _pad2;
 };
 
-template <mem_flags BarrierFlag, typename FloatPtr>
+inline void steel_cd_update_row_diag(device float* rowDiag, int gi, float delta) {
+    device atomic_uint* addr = reinterpret_cast<device atomic_uint*>(rowDiag + gi);
+    uint oldBits = atomic_load_explicit(addr, memory_order_relaxed);
+    while (true) {
+        float newVal = max(0.0f, as_type<float>(oldBits) + delta);
+        uint newBits = as_type<uint>(newVal);
+        if (atomic_compare_exchange_weak_explicit(
+                addr, &oldBits, newBits, memory_order_relaxed, memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
+template <mem_flags BarrierFlag, typename MatPtr, typename VecPtr>
 inline void steel_cd_trisolve(
     int n,
     uint lane,
@@ -92,8 +105,8 @@ inline void steel_cd_trisolve(
     const device int* rowPtr,
     const device int* rowCol,
     const device int* rowEnt,
-    FloatPtr L,
-    FloatPtr x
+    MatPtr L,
+    VecPtr x
 ) {
     // Forward L y = b
     for (int i = 0; i < n; i++) {
@@ -123,18 +136,18 @@ inline void steel_cd_trisolve(
     }
 }
 
-template <mem_flags BarrierFlag, typename FloatPtr>
+template <mem_flags BarrierFlag, typename MatPtr, typename VecPtr>
 inline void steel_cd_mulH(
     int n,
     uint lane,
     const device int* hPtr,
     const device int2* hList,
-    FloatPtr Ha,
-    FloatPtr x,
-    FloatPtr dK,
+    MatPtr Ha,
+    VecPtr x,
+    MatPtr dK,
     bool shifted,
     float pivotShift,
-    FloatPtr out
+    VecPtr out
 ) {
     for (int i = int(lane); i < n; i += 32) {
         float s = shifted ? pivotShift * dK[i] * x[i] : 0.0f;
@@ -168,6 +181,7 @@ inline void steel_cd_solve_body(
     device float* vOut,
     device float* work,
     const device int* track,
+    device atomic_uint* sweepArgs,
     int m,
     int totalClosureRows,
     uint lane,
@@ -415,7 +429,25 @@ inline void steel_cd_solve_body(
     // Fast exit if this world has no non-closure rows to couple via sweep.
     if (totalClosureRows >= m) return;
 
-    // 7. Sweep contact coupling (Newton PRs #135, #136, #138):
+    // Latency path (small instanceCount): publish factored data to L2-cached workspace and
+    // defer Step 7 to steel_closure_direct_sweep_rows (1 SIMD-group per non-closure row).
+    if (CP.parallelSweep != 0u) {
+        if (CP.useTG != 0u) {
+            device float* HaOut = work + inst.haOff;
+            device float* LOut = work + inst.lOff;
+            device float* dKOut = work + inst.vecOff + 3 * n;
+            for (int idx = int(lane); idx < n * naMax; idx += 32) HaOut[idx] = Ha[idx];
+            for (int e = int(lane); e < nnz; e += 32) LOut[e] = L[e];
+            for (int i = int(lane); i < n; i += 32) dKOut[i] = dK[i];
+        }
+        if (lane == 0) {
+            work[inst.shiftedOff] = shifted ? 1.0f : 0.0f;
+            atomic_fetch_max_explicit(sweepArgs, uint(m), memory_order_relaxed);
+        }
+        return;
+    }
+
+    // 7. Throughput path: inline sweep contact coupling (Newton PRs #135, #136, #138):
     //    Replace this articulation's block of rowY with K^-1 J^T (plus optional refinement)
     //    and update rowDiag for every active non-closure row touching this articulation.
     device float* refinedZ = work + inst.zOff;
@@ -475,7 +507,7 @@ inline void steel_cd_solve_body(
             }
             newDot = simd_sum(newDot);
             if (lane == 0) {
-                rowDiag[gi] = max(0.0f, rowDiag[gi] + (newDot - oldDot));
+                steel_cd_update_row_diag(rowDiag, gi, newDot - oldDot);
             }
             simdgroup_barrier(BarrierFlag);
         }
@@ -506,6 +538,7 @@ kernel void steel_closure_direct_solve(
     device float* closureFactors [[buffer(20)]],
     device float* work [[buffer(21)]],
     device int* rowTrack [[buffer(22)]],
+    device atomic_uint* sweepArgs [[buffer(23)]],
     threadgroup float* tgMem [[threadgroup(0)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
@@ -589,7 +622,7 @@ kernel void steel_closure_direct_solve(
         steel_cd_solve_body<mem_flags::mem_threadgroup>(
             P, CP, inst, pl, planInts, planPairs, planAsmRec, planVec2,
             rowType, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs, rowLambda, vOut, work,
-            track, m, totalClosureRows, lane, Ha, L, x, sm, g0, dK, tv);
+            track, sweepArgs, m, totalClosureRows, lane, Ha, L, x, sm, g0, dK, tv);
     } else {
         device float* Ha = work + inst.haOff;
         device float* L = work + inst.lOff;
@@ -619,7 +652,125 @@ kernel void steel_closure_direct_solve(
         steel_cd_solve_body<mem_flags::mem_device>(
             P, CP, inst, pl, planInts, planPairs, planAsmRec, planVec2,
             rowType, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs, rowLambda, vOut, work,
-            track, m, totalClosureRows, lane, Ha, L, x, sm, g0, dK, tv);
+            track, sweepArgs, m, totalClosureRows, lane, Ha, L, x, sm, g0, dK, tv);
+    }
+}
+
+// Latency-oriented Step 7 kernel: dispatches 1 SIMD-group (32 lanes) per (rowIdxW, instIdx)
+// via indirect dispatch (maxM, instanceCount, 1), keeping x/sm/tv in TG SRAM and reading
+// L/Ha/dK from L2-cached workspace so all non-closure rows run concurrently across GPU cores.
+kernel void steel_closure_direct_sweep_rows(
+    constant Params& P [[buffer(0)]],
+    constant ClosureDirectParams& CP [[buffer(1)]],
+    const device ClosureDirectPlanGPU* plans [[buffer(2)]],
+    const device ClosureDirectInstanceGPU* instances [[buffer(3)]],
+    const device int* planInts [[buffer(4)]],
+    const device int2* planVec2 [[buffer(5)]],
+    const device int* rowCount [[buffer(6)]],
+    const device int* rowType [[buffer(7)]],
+    const device int* rowBlockMeta [[buffer(8)]],
+    const device float* rowJ [[buffer(9)]],
+    device float* rowY [[buffer(10)]],
+    device float* rowDiag [[buffer(11)]],
+    device float* work [[buffer(12)]],
+    threadgroup float* tgMem [[threadgroup(0)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    const uint instIdx = tgid.y;
+    if (instIdx >= CP.instanceCount) return;
+    if (steel_sparse_aborted(P)) return;
+
+    const ClosureDirectInstanceGPU inst = instances[instIdx];
+    const int w = inst.world;
+    const int rowIdxW = int(tgid.x);
+    const int m = rowCount[w];
+    if (rowIdxW >= m) return;
+
+    const int gi = w * MAX_ROWS + rowIdxW;
+    if (steel_closure_row(rowType[gi])) return;
+
+    const int n = inst.dofCount;
+    const int dofStart = inst.dofStart;
+    const bool match0 = rowBlockMeta[gi * 8 + 0] == dofStart && rowBlockMeta[gi * 8 + 1] == n;
+    const bool match1 = rowBlockMeta[gi * 8 + 2] == dofStart && rowBlockMeta[gi * 8 + 3] == n;
+    if (!match0 && !match1) return;
+
+    const ClosureDirectPlanGPU pl = plans[inst.planIndex];
+    const device int* perm = planInts + pl.permOff;
+    const device int* iperm = planInts + pl.ipermOff;
+    const device int* colOff = planInts + pl.colOffOff;
+    const device int* rowIdx = planInts + pl.rowIdxOff;
+    const device int* rowPtr = planInts + pl.rowPtrOff;
+    const device int* rowCol = planInts + pl.rowColOff;
+    const device int* rowEnt = planInts + pl.rowEntOff;
+    const device int* hPtr = planInts + pl.hPtrOff;
+    const device int2* hList = planVec2 + pl.hListOff;
+
+    const device float* Ha = work + inst.haOff;
+    const device float* L = work + inst.lOff;
+    const device float* dK = work + inst.vecOff + 3 * n;
+    const bool shifted = work[inst.shiftedOff] != 0.0f;
+    device float* refinedZ = work + inst.zOff;
+
+    threadgroup float* x = tgMem;
+    threadgroup float* sm = x + n;
+    threadgroup float* tv = sm + n;
+
+    const uint slotIdx = steel_row_slot(uint(w), uint(rowIdxW), P.worldCount);
+    for (int slot = 0; slot < 2; slot++) {
+        if (slot == 0 ? !match0 : !match1) continue;
+        const device float* Jr = rowJ + slotIdx * ROW_STRIDE + slot * BLOCK_DOFS;
+        device float* Yr = rowY + slotIdx * ROW_STRIDE + slot * BLOCK_DOFS;
+
+        float oldDot = 0.0f;
+        bool anyNz = false;
+        for (int d = int(lane); d < n; d += 32) {
+            float jv = Jr[d];
+            x[iperm[d]] = jv;
+            if (jv != 0.0f) {
+                anyNz = true;
+                oldDot += jv * Yr[d];
+            }
+        }
+        anyNz = simd_any(anyNz);
+        if (!anyNz) {
+            if (CP.responseRefinements > 0u) {
+                device float* Zr = refinedZ + rowIdxW * n;
+                for (int d = int(lane); d < n; d += 32) Zr[d] = 0.0f;
+            }
+            continue;
+        }
+        oldDot = simd_sum(oldDot);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        steel_cd_trisolve<mem_flags::mem_threadgroup>(n, lane, colOff, rowIdx, rowPtr, rowCol, rowEnt, L, x);
+        if (CP.responseRefinements > 0u) {
+            for (int i = int(lane); i < n; i += 32) sm[i] = x[i];
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint rit = 0; rit < CP.responseRefinements; rit++) {
+                steel_cd_mulH<mem_flags::mem_threadgroup>(n, lane, hPtr, hList, Ha, x, dK, shifted, CP.pivotShift, tv);
+                for (int i = int(lane); i < n; i += 32) x[i] = tv[i];
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                steel_cd_trisolve<mem_flags::mem_threadgroup>(n, lane, colOff, rowIdx, rowPtr, rowCol, rowEnt, L, x);
+                for (int i = int(lane); i < n; i += 32) sm[i] += x[i];
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            device float* Zr = refinedZ + rowIdxW * n;
+            for (int i = int(lane); i < n; i += 32) Zr[perm[i]] = sm[i];
+        }
+
+        float newDot = 0.0f;
+        for (int d = int(lane); d < n; d += 32) {
+            float yNew = x[iperm[d]];
+            Yr[d] = yNew;
+            newDot += Jr[d] * yNew;
+        }
+        newDot = simd_sum(newDot);
+        if (lane == 0) {
+            steel_cd_update_row_diag(rowDiag, gi, newDot - oldDot);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -636,10 +787,14 @@ kernel void steel_closure_direct_reaction(
     const device float* vOut [[buffer(9)]],
     device float* work [[buffer(10)]],
     const device int* rowTrack [[buffer(11)]],
+    device uint* sweepArgs [[buffer(12)]],
     threadgroup float* tgMem [[threadgroup(0)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
+    if (CP.parallelSweep != 0u && tgid == 0u && tid == 0u) {
+        sweepArgs[0] = 0u;
+    }
     const uint sgid = tid >> 5u;
     const uint lane = tid & 31u;
     const uint instIdx = tgid * CP.simdGroupsPerTG + sgid;
@@ -857,6 +1012,7 @@ inline void steel_cd_solve_thread_body(
     device float* closureFactors,
     device float* work,
     device int* track,
+    device atomic_uint* sweepArgs,
     int m,
     PtrHa Ha,
     PtrL L,
@@ -1109,7 +1265,19 @@ inline void steel_cd_solve_thread_body(
 
     if (totalClosureRows >= m) return;
 
-    // 7. Sweep contact coupling.
+    if (CP.parallelSweep != 0u) {
+        device float* HaOut = work + inst.haOff;
+        device float* LOut = work + inst.lOff;
+        device float* dKOut = work + inst.vecOff + 3 * n;
+        for (int idx = 0; idx < n * naMax; idx++) HaOut[idx] = Ha[idx];
+        for (int e = 0; e < nnz; e++) LOut[e] = L[e];
+        for (int i = 0; i < n; i++) dKOut[i] = dK[i];
+        work[inst.shiftedOff] = shifted ? 1.0f : 0.0f;
+        atomic_fetch_max_explicit(sweepArgs, uint(m), memory_order_relaxed);
+        return;
+    }
+
+    // 7. Throughput path: inline sweep contact coupling.
     device float* refinedZ = work + inst.zOff;
     for (int rowIdxW = 0; rowIdxW < m; rowIdxW++) {
         int gi = w * MAX_ROWS + rowIdxW;
@@ -1159,7 +1327,7 @@ inline void steel_cd_solve_thread_body(
                 Yr[d] = yNew;
                 newDot += Jr[d] * yNew;
             }
-            rowDiag[gi] = max(0.0f, rowDiag[gi] + (newDot - oldDot));
+            steel_cd_update_row_diag(rowDiag, gi, newDot - oldDot);
         }
     }
 }
@@ -1188,6 +1356,7 @@ kernel void steel_closure_direct_solve_thread(
     device float* closureFactors [[buffer(20)]],
     device float* work [[buffer(21)]],
     device int* rowTrack [[buffer(22)]],
+    device atomic_uint* sweepArgs [[buffer(23)]],
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid >= CP.instanceCount) return;
@@ -1206,7 +1375,7 @@ kernel void steel_closure_direct_solve_thread(
         steel_cd_solve_thread_body(
             P, CP, inst, pl, planInts, planPairs, planAsmRec, planVec2, instanceClosures,
             artLStart, Lbuf, rowType, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs, rowLambda,
-            vOut, closureFactors, work, track, m, Ha, L, x, sm, g0, dK, tv);
+            vOut, closureFactors, work, track, sweepArgs, m, Ha, L, x, sm, g0, dK, tv);
     } else {
         device float* Ha = work + inst.haOff;
         device float* L = work + inst.lOff;
@@ -1214,7 +1383,7 @@ kernel void steel_closure_direct_solve_thread(
         steel_cd_solve_thread_body(
             P, CP, inst, pl, planInts, planPairs, planAsmRec, planVec2, instanceClosures,
             artLStart, Lbuf, rowType, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs, rowLambda,
-            vOut, closureFactors, work, track, m, Ha, L, x, sm, g0, dK, tv);
+            vOut, closureFactors, work, track, sweepArgs, m, Ha, L, x, sm, g0, dK, tv);
     }
 }
 
@@ -1231,8 +1400,12 @@ kernel void steel_closure_direct_reaction_thread(
     const device float* vOut [[buffer(9)]],
     device float* work [[buffer(10)]],
     const device int* rowTrack [[buffer(11)]],
+    device uint* sweepArgs [[buffer(12)]],
     uint gid [[thread_position_in_grid]]
 ) {
+    if (CP.parallelSweep != 0u && gid == 0u) {
+        sweepArgs[0] = 0u;
+    }
     if (gid >= CP.instanceCount) return;
     if (steel_sparse_aborted(P)) return;
 
