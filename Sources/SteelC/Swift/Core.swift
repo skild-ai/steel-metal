@@ -903,22 +903,23 @@ final class SteelSimulation {
                 let pipeline = try SteelCollisionPipeline(
                     binding: binding, model: model, linkFriction: linkFriction, device: device,
                     contactPairBudget: collisionPairBudget)
-                backend = .serial(
-                    try SteelResidentSolver(
-                        model: model, initialState: SteelState(model: model),
-                        producer: pipeline.producer, bodyTargets: pipeline.bodyTargets,
-                        worldOrigins: binding.worldOrigins, options: options, capacity: capacity,
-                        configuration: configuration, failurePolicy: policy),
-                    contacts: steel_contacts(STEEL_CONTACTS_PIPELINE))
+                let solver = try SteelResidentSolver(
+                    model: model, initialState: SteelState(model: model),
+                    producer: pipeline.producer, bodyTargets: pipeline.bodyTargets,
+                    worldOrigins: binding.worldOrigins, options: options, capacity: capacity,
+                    configuration: configuration, failurePolicy: policy)
+                try solver.setLinkFrames(compiled.principalRotation)
+                backend = .serial(solver, contacts: steel_contacts(STEEL_CONTACTS_PIPELINE))
             } else {
                 guard collisionPairBudget == nil else {
                     throw SteelCError.invalid("collision_pair_budget requires the collision pipeline")
                 }
-                backend = .serial(
-                    try SteelResidentSolver(
-                        model: model, initialState: SteelState(model: model), options: options,
-                        capacity: capacity, configuration: configuration,
-                        failurePolicy: policy, device: device), contacts: steel_contacts(STEEL_CONTACTS_BUILT_IN))
+                let solver = try SteelResidentSolver(
+                    model: model, initialState: SteelState(model: model), options: options,
+                    capacity: capacity, configuration: configuration,
+                    failurePolicy: policy, device: device)
+                try solver.setLinkFrames(compiled.principalRotation)
+                backend = .serial(solver, contacts: steel_contacts(STEEL_CONTACTS_BUILT_IN))
             }
             links = builder.links
             shapeLinks = builder.shapeLinks
@@ -1063,7 +1064,7 @@ final class SteelSimulation {
             )
         } else {
             let state = try resident.state
-            buffers = (state.coordinates, state.velocities, state.controls, state.bodyPositions, state.bodyRotations)
+            buffers = (state.coordinates, state.velocities, state.controls, state.bodyPositions, state.linkRotations)
         }
         let dofBlock = worlds * dofsPerWorld * 4
         if id == STEEL_BUFFER_BODY_WRENCH {
@@ -1356,6 +1357,33 @@ final class SteelSimulation {
             let selected = world.map { [$0] } ?? Array(0..<worlds)
             try resident.setBodyInertia(selected.map { $0 * linksPerWorld + body }, mass: mass, inertia: inertia)
         }
+    }
+
+    /// Mass properties in the authored link frame. A tensor whose principal axes differ from the
+    /// link's compiled ones turns the compiled frame onto them; the principal rotations follow.
+    func setBodyMassProperties(_ body: Int, _ update: SteelMassPropertiesUpdate, world: Int?) throws {
+        guard (0..<linksPerWorld).contains(body), world.map({ (0..<worlds).contains($0) }) ?? true else {
+            throw SteelCError.invalid("body or world is out of range")
+        }
+        let identity = Quat(real: 1, imag: .zero)
+        if let colored {
+            let frame = principalRotation.isEmpty ? identity : principalRotation[body]
+            try colored.solver.setBodyMassProperties(body, update, principalRotation: frame, world: world)
+            return
+        }
+        let bodies = (world.map { [$0] } ?? Array(0..<worlds)).map { $0 * linksPerWorld + body }
+        let frames = bodies.map { principalRotation.isEmpty ? identity : principalRotation[$0] }
+        let edited = try resident.setBodyMassProperties(bodies, update, principalRotations: frames)
+        // The edit clears the worlds' contact warm starts, and a turned frame their friction anchors,
+        // so a reverse cursor must not carry impulse or anchor gradients across it.
+        invalidateEndpoints(in: bodies.map { $0 / linksPerWorld })
+        guard let frame = edited,
+              !(principalRotation.isEmpty && frame.vector == identity.vector) else { return }
+        if principalRotation.isEmpty { principalRotation = Array(repeating: identity, count: worlds * linksPerWorld) }
+        let turned = bodies.filter { principalRotation[$0].vector != frame.vector }
+        for b in bodies { principalRotation[b] = frame }
+        // body_rotation keeps reporting the authored link frame.
+        if !turned.isEmpty { try resident.setLinkFrames(principalRotation) }
     }
 
     private var currentGravity: [SIMD3<Float>] = []
