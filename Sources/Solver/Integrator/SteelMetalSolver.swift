@@ -1598,7 +1598,8 @@ public final class SteelMetalSolver {
             bModel["torsionRadii"] = makeBuf(body + [model.groundTorsionRadius] + statics)
             bModel["externalTorsionRadii"] = makeBuf(model.contactShapeTorsionRadius.isEmpty
                 ? Array(repeating: Float.zero, count: max(1, model.contactBodyOfShape.count)) : model.contactShapeTorsionRadius)
-            bModel["torsionWitnesses"] = makeZeros(count: rowsTotal, stride: 64)
+            bModel["torsionWitnesses"] = try makeSparseOrDenseRowBuffer(
+                bytesPerRow: 64, label: "solver torsion witnesses")
         }
         let treeNodes = model.articulationCount / model.worldCount + 1
         bTreeValues = makeZeros(

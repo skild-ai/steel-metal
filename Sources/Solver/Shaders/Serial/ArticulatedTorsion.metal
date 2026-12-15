@@ -15,6 +15,10 @@ struct TorsionWitness {
     int anchor;
 };
 
+inline device TorsionWitness& torsion_witness(device TorsionWitness* workspace, uint w, int n, uint worlds) {
+    return workspace[steel_row_slot(w, uint(n), worlds)];
+}
+
 kernel void steel_articulated_torsion(constant Params& P [[buffer(0)]],
                                       const device StagedPair* staged [[buffer(1)]],
                                       const device int* pairA [[buffer(2)]],
@@ -55,10 +59,10 @@ kernel void steel_articulated_torsion(constant Params& P [[buffer(0)]],
     if (m != rowCount[P.worldCount + w]) return; // incomplete contact groups
     const int base = w * MAX_ROWS;
     const bool patched = P.newtonFriction == 2;
-    device TorsionWitness* contact = workspace + base;
+    const uint worlds = P.worldCount;
     for (int n = 0; n < m; ++n) {
         const int row = base + n;
-        contact[n].representative = -1;
+        torsion_witness(workspace, w, n, worlds).representative = -1;
         if (rowType[row] != ROW_CONTACT) continue;
         const int index = meta[row * 8 + 6], pair = index / SLOTS_PER_PAIR;
         const int a = pairA[pair], b = pairB[pair];
@@ -84,15 +88,17 @@ kernel void steel_articulated_torsion(constant Params& P [[buffer(0)]],
         float3 normal = -sc.normal.xyz, point = contact_midpoint(sc.pointA.xyz, sc.pointB.xyz);
         int rep = n;
         for (int r = 0; r < n; ++r) {
-            if (contact[r].representative != r) continue;
+            const device TorsionWitness& wr = torsion_witness(workspace, w, r, worlds);
+            if (wr.representative != r) continue;
             if (patched) {
-                if (contact[r].owner != owner) continue;
+                if (wr.owner != owner) continue;
             } else {
-                if (any(contact[r].shapes != shapes)) continue;
+                if (any(wr.shapes != shapes)) continue;
                 bool coplanar = true;
-                for (int j = r; j >= 0; j = contact[j].next) {
-                    if (dot(normal, contact[j].normalGap.xyz) < 0.999f
-                        || abs(dot(normal, point - contact[j].pointRadius.xyz)) > 1.0e-5f) {
+                for (int j = r; j >= 0; j = torsion_witness(workspace, w, j, worlds).next) {
+                    const device TorsionWitness& wj = torsion_witness(workspace, w, j, worlds);
+                    if (dot(normal, wj.normalGap.xyz) < 0.999f
+                        || abs(dot(normal, point - wj.pointRadius.xyz)) > 1.0e-5f) {
                         coplanar = false;
                         break;
                     }
@@ -102,31 +108,34 @@ kernel void steel_articulated_torsion(constant Params& P [[buffer(0)]],
             rep = r;
             break;
         }
-        contact[n].shapes = shapes;
-        contact[n].normalGap = float4(normal, phi[row]);
-        contact[n].pointRadius = float4(point, radius);
-        contact[n].representative = rep;
-        contact[n].owner = owner;
-        contact[n].next = -1;
+        device TorsionWitness& wn = torsion_witness(workspace, w, n, worlds);
+        wn.shapes = shapes;
+        wn.normalGap = float4(normal, phi[row]);
+        wn.pointRadius = float4(point, radius);
+        wn.representative = rep;
+        wn.owner = owner;
+        wn.next = -1;
+        device TorsionWitness& wrep = torsion_witness(workspace, w, rep, worlds);
         if (rep == n) {
-            contact[n].lead = -1;
-            contact[n].anchor = -1;
+            wn.lead = -1;
+            wn.anchor = -1;
         } else {
-            contact[contact[rep].tail].next = n;
+            torsion_witness(workspace, w, wrep.tail, worlds).next = n;
         }
-        contact[rep].tail = n;
-        if (touching && contact[rep].lead < 0) contact[rep].lead = n;
-        if (anchor && contact[rep].anchor < 0) contact[rep].anchor = n;
+        wrep.tail = n;
+        if (touching && wrep.lead < 0) wrep.lead = n;
+        if (anchor && wrep.anchor < 0) wrep.anchor = n;
     }
     int count = m, requested = m;
     for (int r = 0; r < m; ++r) {
-        if (contact[r].representative != r || contact[r].anchor < 0 || contact[r].lead < 0) continue;
-        const int lead = contact[r].lead;
-        const float coefficient = mu[base + contact[r].anchor]; // undivided surface coefficient
+        const device TorsionWitness& wr = torsion_witness(workspace, w, r, worlds);
+        if (wr.representative != r || wr.anchor < 0 || wr.lead < 0) continue;
+        const int lead = wr.lead;
+        const float coefficient = mu[base + wr.anchor]; // undivided surface coefficient
         if (coefficient <= 0) continue;
         float radius = 0;
-        for (int n = r; n >= 0; n = contact[n].next) {
-            radius = max(radius, contact[n].pointRadius.w);
+        for (int n = r; n >= 0; n = torsion_witness(workspace, w, n, worlds).next) {
+            radius = max(radius, torsion_witness(workspace, w, n, worlds).pointRadius.w);
         }
         if (radius <= 0) continue;
         ++requested;
@@ -150,7 +159,7 @@ kernel void steel_articulated_torsion(constant Params& P [[buffer(0)]],
 #endif
         const device StagedContact& sc = staged[pair].contacts[index % SLOTS_PER_PAIR];
         float3 points[2] = {sc.pointA.xyz, sc.pointB.xyz};
-        float3 axis = contact[lead].normalGap.xyz;
+        float3 axis = torsion_witness(workspace, w, lead, worlds).normalGap.xyz;
         steel_contact_row(P, w, count, bodies, points, axis, bodyJoint, jointArt, jointStart, ancestor,
                           artStart, artWidth, origin, motion, meta, rowJ, phi, mu, rest, targets, rowParent, rowBodies, true);
         rowType[gi] = ROW_TORSION;
@@ -162,7 +171,9 @@ kernel void steel_articulated_torsion(constant Params& P [[buffer(0)]],
 #if STEEL_HAS_KINEMATIC_ROTATION
         targets[gi] = dot(axis, staged[pair].motionB.angular.xyz - staged[pair].motionA.angular.xyz);
 #endif
-        for (int n = r; n >= 0; n = contact[n].next) meta[(base + n) * 8 + 6] = contact[n].next;
+        for (int n = r; n >= 0; n = torsion_witness(workspace, w, n, worlds).next) {
+            meta[(base + n) * 8 + 6] = torsion_witness(workspace, w, n, worlds).next;
+        }
         ++count;
     }
     rowCount[w] = count;

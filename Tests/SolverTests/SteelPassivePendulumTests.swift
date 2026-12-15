@@ -261,7 +261,23 @@ final class SteelPassivePendulumTests: XCTestCase {
             peakCompleted = max(peakCompleted, completedDepth)
             let priorCarried = peakCarried
             let counts = contacts.pairContactCounts.contents().assumingMemoryBound(to: Int32.self)
-            let witnesses = contacts.records.contents().assumingMemoryBound(to: RigidContactRecord.self)
+            let witnessBytes = max(contacts.pairCount * 8 * MemoryLayout<RigidContactRecord>.stride, 16)
+            let witnessBuf: MTLBuffer
+            if contacts.records.storageMode == .private {
+                let dst = try XCTUnwrap(contacts.records.device.makeBuffer(length: witnessBytes, options: .storageModeShared))
+                let queue = try XCTUnwrap(contacts.records.device.makeCommandQueue())
+                let cmd = try XCTUnwrap(queue.makeCommandBuffer())
+                collision.syncRigidSparseMappings(to: cmd)
+                let blit = try XCTUnwrap(cmd.makeBlitCommandEncoder())
+                blit.copy(from: contacts.records, sourceOffset: 0, to: dst, destinationOffset: 0, size: witnessBytes)
+                blit.endEncoding()
+                cmd.commit()
+                cmd.waitUntilCompleted()
+                witnessBuf = dst
+            } else {
+                witnessBuf = contacts.records
+            }
+            let witnesses = witnessBuf.contents().assumingMemoryBound(to: RigidContactRecord.self)
             func point(_ shape: Int32, _ local: F3, _ poses: [Transform]) -> F3 {
                 guard shape >= 0,
                     let body = compiled.bodyMap.steelBodyOfSceneBody[scene.colliders[Int(shape)].body]

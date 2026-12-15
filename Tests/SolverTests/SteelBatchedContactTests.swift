@@ -61,20 +61,51 @@ final class SteelBatchedContactTests: XCTestCase {
         XCTAssertEqual(ints(solver.bExternalWorldPairStart, 4), [0, 1, 1, 3])
         XCTAssertEqual(ints(solver.bExternalSourcePair, 3), [1, 0, 2])
         XCTAssertEqual(ints(solver.bExternalPairBodyA, 3), [1, 6, 7])
-        let warm = solver.bWarmStore.contents().assumingMemoryBound(to: Float.self)
+        func readWarmStore() throws -> [Float] {
+            let count = solver.bWarmStore.length / MemoryLayout<Float>.stride
+            if solver.bWarmStore.storageMode == .private {
+                let dst = try XCTUnwrap(device.makeBuffer(length: solver.bWarmStore.length, options: .storageModeShared))
+                let cmd = try XCTUnwrap(solver.queue.makeCommandBuffer())
+                solver.syncSparseMappings(to: cmd)
+                let blit = try XCTUnwrap(cmd.makeBlitCommandEncoder())
+                blit.copy(from: solver.bWarmStore, sourceOffset: 0, to: dst, destinationOffset: 0, size: solver.bWarmStore.length)
+                blit.endEncoding()
+                cmd.commit()
+                cmd.waitUntilCompleted()
+                return Array(UnsafeBufferPointer(start: dst.contents().assumingMemoryBound(to: Float.self), count: count))
+            }
+            return Array(UnsafeBufferPointer(start: solver.bWarmStore.contents().assumingMemoryBound(to: Float.self), count: count))
+        }
+        func writeWarmFloat(at index: Int, value: Float) throws {
+            let offset = index * MemoryLayout<Float>.stride
+            if solver.bWarmStore.storageMode == .private {
+                let src = try XCTUnwrap(device.makeBuffer(length: MemoryLayout<Float>.stride, options: .storageModeShared))
+                src.contents().assumingMemoryBound(to: Float.self)[0] = value
+                let cmd = try XCTUnwrap(solver.queue.makeCommandBuffer())
+                solver.syncSparseMappings(to: cmd)
+                let blit = try XCTUnwrap(cmd.makeBlitCommandEncoder())
+                blit.copy(from: src, sourceOffset: 0, to: solver.bWarmStore, destinationOffset: offset, size: MemoryLayout<Float>.stride)
+                blit.endEncoding()
+                cmd.commit()
+                cmd.waitUntilCompleted()
+            } else {
+                solver.bWarmStore.contents().assumingMemoryBound(to: Float.self)[index] = value
+            }
+        }
         let stride = SteelWarmLayout.rowsPerPair
         let survivor = try XCTUnwrap(solver.externalPairIdentities[key(2, 1)])
-        warm[Int(survivor) * stride] = 19
+        try writeWarmFloat(at: Int(survivor) * stride, value: 19)
         // Same local shape/feature in distinct worlds must have distinct histories.
         try prepare([(0, 0), (2, 1), (0, 1)])
         XCTAssertNil(solver.externalPairIdentities[key(2, 0)])
         XCTAssertEqual(solver.externalPairIdentities[key(2, 1)], survivor)
-        XCTAssertEqual(warm[Int(survivor) * stride], 19)
+        let warmAfter = try readWarmStore()
+        XCTAssertEqual(warmAfter[Int(survivor) * stride], 19)
         let newID = try XCTUnwrap(solver.externalPairIdentities[key(0, 0)])
-        XCTAssertEqual(warm[Int(newID) * stride], 0)
+        XCTAssertEqual(warmAfter[Int(newID) * stride], 0)
 
         let identities = solver.externalPairIdentities
-        let savedWarm = Data(bytes: solver.bWarmStore.contents(), count: solver.bWarmStore.length)
+        let savedWarm = warmAfter
         let savedStarts = ints(solver.bExternalWorldPairStart, 4)
         var invalid = [
             stream([(0, 0), (3, 1)], device),  // bad late world
@@ -98,7 +129,7 @@ final class SteelBatchedContactTests: XCTestCase {
         for bad in invalid {
             XCTAssertThrowsError(try solver.prepareExternalContacts(bad))
             XCTAssertEqual(solver.externalPairIdentities, identities)
-            XCTAssertEqual(Data(bytes: solver.bWarmStore.contents(), count: solver.bWarmStore.length), savedWarm)
+            XCTAssertEqual(try readWarmStore(), savedWarm)
             XCTAssertEqual(ints(solver.bExternalWorldPairStart, 4), savedStarts)
         }
         _ = try solver.prepareExternalContacts(stream([], device, includeWorlds: false))
