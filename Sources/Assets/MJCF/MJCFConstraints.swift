@@ -58,7 +58,11 @@ extension MJCFBuilder {
                 scene.joints[j].dofs[0].drive = .init(
                     stiffness: (try a.number("kp") ?? 1) * gainScale, damping: (try a.number("kv") ?? 0) * gainScale,
                     targetPosition: target, maxForce: jointBound)
-                scene.actuators.append(.init(name: name, joint: j, kind: .position, gear: gear, controlRange: range))
+                // Position ctrlrange is in actuator units (gear * absolute qpos); shift by gear * ref
+                // so controlRange / gear aligns with Steel's reference-relative joint limits and targets.
+                let ref = jointReference[j] ?? 0
+                let shiftedRange = range.map { ($0.lowerBound - gear * ref)...($0.upperBound - gear * ref) }
+                scene.actuators.append(.init(name: name, joint: j, kind: .position, gear: gear, controlRange: shiftedRange))
             case "velocity":
                 scene.joints[j].dofs[0].drive = .init(
                     stiffness: 0, damping: (try a.number("kv") ?? 1) * gainScale, maxForce: jointBound)

@@ -29,6 +29,9 @@ struct MJCFBuilder {
     var equalitySites: [String: (body: Int?, pose: ScenePose)] = [:]
     var referencedSites = Set<String>()
     var jointOfName: [String: Int] = [:]
+    /// Authored MJCF `ref` (metres for slides, radians for hinges) by joint index,
+    /// used to shift position actuator `ctrlrange` into Steel's reference-relative coordinates.
+    var jointReference: [Int: Double] = [:]
     var firstTopLevel = true
 
     init(options: MJCFImporter.Options, file: String, base: URL, root: XMLElement) {
@@ -377,6 +380,7 @@ struct MJCFBuilder {
             var joint = SceneDescription.Joint.free(spec.name, child: index, pose: pose)
             joint.parent = parent  // a nested free joint: the compiler rejects it
             jointOfName[spec.name] = scene.joints.count
+            if spec.reference != 0 { jointReference[scene.joints.count] = spec.reference }
             scene.joints.append(joint)
             return (index, false)
         }
@@ -399,6 +403,7 @@ struct MJCFBuilder {
                 parentFrame: parentFrameBase * at, childFrame: at)
             if let dofs = spec.dofs { joint.dofs = dofs }
             jointOfName[spec.name] = scene.joints.count
+            if spec.reference != 0 { jointReference[scene.joints.count] = spec.reference }
             scene.joints.append(joint)
             parentBody = index
             parentFrameBase = .identity
@@ -416,6 +421,7 @@ struct MJCFBuilder {
         var kind: SceneDescription.Joint.Kind
         var position: SIMD3<Double>
         var dofs: [SceneDescription.Dof]?
+        var reference: Double = 0
     }
 
     mutating func jointSpec(_ e: XMLElement, childclass: String?, path: String) throws -> JointSpec {
@@ -454,7 +460,8 @@ struct MJCFBuilder {
             dof.passiveStiffness = try a.number("stiffness") ?? 0
             dof.springReference = value(try a.number("springref") ?? 0) - reference
             return JointSpec(
-                name: name, kind: hinge ? .revolute : .prismatic, position: position, dofs: [dof])
+                name: name, kind: hinge ? .revolute : .prismatic, position: position, dofs: [dof],
+                reference: reference)
         case "ball":
             if limited { report.ignore(path, "range", "a ball joint's cone limit is not in the solver") }
             let damping = try a.number("damping") ?? 0, armature = try a.number("armature") ?? 0
