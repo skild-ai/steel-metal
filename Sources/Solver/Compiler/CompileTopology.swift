@@ -153,7 +153,20 @@ extension CompileBuilder {
                 d6LinearDofCount: type == .d6 ? linear : 0)
             if type == .cable {
                 sj.cableInextensible = cableInextensible
-                if let rest = joint.restPosition, rest.count == joint.kind.coordinateCount {
+                if let rest = joint.restPosition {
+                    guard rest.count == joint.kind.coordinateCount else {
+                        throw fail(
+                            .jointType, "joints[\(j)] (\(joint.name)).restPosition",
+                            "cable restPosition has \(rest.count) values; expected \(joint.kind.coordinateCount)")
+                    }
+                    if !cableInextensible {
+                        let linRest = SIMD3<Double>(rest[0], rest[1], rest[2])
+                        guard simd_length_squared(linRest) <= 1e-12 else {
+                            throw fail(
+                                .jointType, "joints[\(j)] (\(joint.name)).restPosition",
+                                "nonzero translational restPosition is not supported on extensible cable joints; encode rest offset in parentFrame/childFrame")
+                        }
+                    }
                     let qi = cableInextensible ? 0 : 3
                     sj.restRotation = Quat(
                         ix: Float(rest[qi]), iy: Float(rest[qi + 1]),
@@ -412,7 +425,18 @@ extension CompileBuilder {
         let xc = frames[joint.child].toPrincipal(joint.childFrame)
         if isCableClosure {
             var qRest = Quat(real: 1, imag: .zero)
-            if let rest = joint.restPosition, rest.count == 7 {
+            if let rest = joint.restPosition {
+                guard rest.count == 7 else {
+                    throw fail(
+                        .loopJoint, "\(loc).restPosition",
+                        "extensible cable closure restPosition has \(rest.count) values; expected 7")
+                }
+                let linRest = SIMD3<Double>(rest[0], rest[1], rest[2])
+                guard simd_length_squared(linRest) <= 1e-12 else {
+                    throw fail(
+                        .loopJoint, "\(loc).restPosition",
+                        "nonzero translational restPosition is not supported on extensible cable closures; encode rest offset in parentFrame/childFrame")
+                }
                 qRest = Quat(
                     ix: Float(rest[3]), iy: Float(rest[4]),
                     iz: Float(rest[5]), r: Float(rest[6])

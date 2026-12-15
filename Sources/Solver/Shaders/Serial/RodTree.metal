@@ -859,11 +859,10 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
     const uint maxUnitsPerWorld = collectConfig.x;
     const uint activeUnitsCap = min(maxUnitsPerWorld, max(P.mappedMaxRows, 1u));
     const uint maxClosRowsPerWorld = collectConfig.y;
-    const uint curWarmStep = collectConfig.z;
+    const uint warmEnabled = collectConfig.z;
     const bool hasClosures = (collectConfig.w != 0u);
-    const bool useWarm = (curWarmStep > 1u && P.warmDecay > 0.0f);
-    const uint prevBank = (curWarmStep - 1u) & 1u;
-    const int prevWarmCount = useWarm ? min(warmCounts[prevBank * P.worldCount + w], int(activeUnitsCap)) : 0;
+    const bool useWarm = (warmEnabled != 0u && P.warmDecay > 0.0f);
+    const int prevWarmCount = useWarm ? min(warmCounts[w], int(activeUnitsCap)) : 0;
 
     // Clear per-world marks for this world's articulations/joints/bodies.
     int a0 = artWorldStart[w], a1 = artWorldStart[w + 1];
@@ -926,7 +925,7 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                 for (int k = 0; k < prevWarmCount; ++k) {
                     uint wSlot = uint(k) * P.worldCount + w;
                     int4 key = warmEntries[wSlot].key;
-                    if (key.z != int(curWarmStep - 1u)) continue;
+                    if (key.z != 1) continue;
                     if (key.x != bA || key.y != bB) continue;
                     float3 dp = worldPos - warmEntries[wSlot].posAndLamN.xyz;
                     float d2 = dot(dp, dp);
@@ -1012,8 +1011,8 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
         uint expected = 0u;
         atomic_compare_exchange_weak_explicit(overStep, &expected, P.stepIndex + 1u, memory_order_relaxed, memory_order_relaxed);
     }
-    if (curWarmStep > 0u && count == 0) {
-        warmCounts[(curWarmStep & 1u) * P.worldCount + w] = 0;
+    if (warmEnabled == 0u || count == 0) {
+        warmCounts[w] = 0;
     }
     worldTwoBodyCount[w] = twoCount;
 
@@ -1395,7 +1394,7 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
     const int artStride = int(simdsPerWorld) * 5;
 
     // Realize warm-started contact impulses (if enabled) with one exact ABA propagation pass.
-    if (curWarmStep > 1u && P.warmDecay > 0.0f && unitCount > 0) {
+    if (curWarmStep != 0u && P.warmDecay > 0.0f && unitCount > 0) {
         if (tidInWorld == 0) {
             for (int i = 0; i < unitCount; ++i) {
                 RodContactUnit u = units[uint(i) * wCount + w];
@@ -1778,8 +1777,7 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
     }
 
     // Store contact-matched world-space warmstart impulses for next substep.
-    if (curWarmStep > 0u) {
-        uint currBank = curWarmStep & 1u;
+    if (curWarmStep != 0u) {
         for (int i = int(tidInWorld); i < unitCount; i += int(nThreadsInWorld)) {
             uint uSlot = uint(i) * wCount + w;
             RodContactUnit u = units[uSlot];
@@ -1788,12 +1786,12 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
             float3 pB = (bB >= 0) ? (bodyComWorld[bB].xyz + u.rB.xyz) : pA;
             float3 worldPos = 0.5f * (pA + pB);
             float3 fWorld = (u.solve.y > 0.0f) ? (u.solve.z * u.tangent1.xyz + u.solve.w * u.tangent2.xyz) : float3(0.0f);
-            warmEntries[uSlot].key = int4(bA, bB, int(curWarmStep), 0);
+            warmEntries[uSlot].key = int4(bA, bB, 1, 0);
             warmEntries[uSlot].posAndLamN = float4(worldPos, u.solve.y);
             warmEntries[uSlot].worldFric = float4(fWorld, 0.0f);
         }
         if (tidInWorld == 0) {
-            warmCounts[currBank * wCount + w] = unitCount;
+            warmCounts[w] = unitCount;
         }
     }
 }

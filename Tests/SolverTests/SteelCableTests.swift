@@ -897,6 +897,330 @@ final class SteelCableTests: XCTestCase {
             model: dahlComp.model, initialState: dahlComp.initialState, options: dahlComp.options)
         XCTAssertThrowsError(try SteelBackwardTape(resident: dahlRes))
     }
+
+    func testRodTreeResidentSnapshotBranchRestoreAndReset() throws {
+        var desc = SceneDescription(name: "rod_resident_history")
+        desc.gravity = SIMD3(0, 0, -9.81)
+        desc.shapes.append(.ground(friction: 0.6))
+        desc.solver.articulatedContactResponse = .propagation
+        _ = desc.addCable(
+            name: "cable",
+            points: [SIMD3(0, 0, 0.04), SIMD3(0.15, 0, 0.04), SIMD3(0.30, 0, 0.04), SIMD3(0.45, 0, 0.04)],
+            pinStart: true,
+            radius: 0.015,
+            density: 1200,
+            material: .init(
+                stretchRigidity: 2e4,
+                bendRigidity: 2.0,
+                twistRigidity: 2.0,
+                dahlEpsMax: 0.15,
+                dahlTau: 0.05
+            )
+        )
+        let twoWorlds = try desc.replicated(worlds: 2)
+        let compiled = try SceneCompiler.compile(twoWorlds)
+        var opts = compiled.options
+        opts.contactRegularization = 0
+        let resident = try SteelResidentSolver(
+            model: compiled.model,
+            initialState: compiled.initialState,
+            options: opts,
+            capacity: compiled.capacity,
+            configuration: SteelSolverConfiguration(articulatedContactResponse: .propagation)
+        )
+        XCTAssertNotNil(resident.solver.rodTree, "Expected RodTree fast path for Dahl cable scene")
+
+        let dt: Float = 1.0 / 240.0
+        // Advance both worlds into ground contact + plastic Dahl deformation.
+        try resident.run(steps: 15, dt: dt)
+        let snap = try resident.snapshot(worlds: [0])
+
+        // Reference continuation from snapshot: advance 5 steps (odd delta) and record world 0.
+        try resident.run(steps: 5, dt: dt)
+        var expectedAfter5 = compiled.initialState
+        resident.solver.download(into: &expectedAfter5)
+
+        // Advance 3 more steps so restore happens at an odd step offset from the snapshot.
+        try resident.run(steps: 3, dt: dt)
+        try resident.restore(snap, worlds: [0])
+        try resident.run(steps: 5, dt: dt)
+        var restoredAfter5 = compiled.initialState
+        resident.solver.download(into: &restoredAfter5)
+
+        let nqPerWorld = compiled.model.coordCount / 2
+        let ndPerWorld = compiled.model.dofCount / 2
+        for i in 0..<nqPerWorld {
+            XCTAssertEqual(restoredAfter5.q[i], expectedAfter5.q[i], accuracy: 1e-5,
+                           "Restored world 0 q[\(i)] diverged from reference trajectory")
+        }
+        for i in 0..<ndPerWorld {
+            XCTAssertEqual(restoredAfter5.qd[i], expectedAfter5.qd[i], accuracy: 1e-4,
+                           "Restored world 0 qd[\(i)] diverged from reference trajectory")
+        }
+
+        // Branch world 0 -> world 1 and verify identical continuation.
+        try resident.branch(from: 0, to: [1])
+        try resident.run(steps: 4, dt: dt)
+        var branched = compiled.initialState
+        resident.solver.download(into: &branched)
+        for i in 0..<nqPerWorld {
+            XCTAssertEqual(branched.q[nqPerWorld + i], branched.q[i], accuracy: 1e-6,
+                           "Branched world 1 q[\(i)] diverged from world 0")
+        }
+
+        // Resident masked reset on world 0 only: world 0 clears Dahl + warmstart history, world 1 is untouched.
+        let world1Before = Array(branched.q[nqPerWorld..<(2 * nqPerWorld)])
+        try resident.reset(worldMask: [true, false])
+        // Step a fresh 1-world reference from initial state for 10 steps, compare against reset world 0.
+        let singleCompiled = try SceneCompiler.compile(desc)
+        var singleOpts = singleCompiled.options
+        singleOpts.contactRegularization = 0
+        let singleResident = try SteelResidentSolver(
+            model: singleCompiled.model,
+            initialState: singleCompiled.initialState,
+            options: singleOpts,
+            capacity: singleCompiled.capacity,
+            configuration: SteelSolverConfiguration(articulatedContactResponse: .propagation)
+        )
+        try resident.run(steps: 10, dt: dt)
+        try singleResident.run(steps: 10, dt: dt)
+        var afterReset = compiled.initialState
+        var freshRef = singleCompiled.initialState
+        resident.solver.download(into: &afterReset)
+        singleResident.solver.download(into: &freshRef)
+        for i in 0..<nqPerWorld {
+            XCTAssertEqual(afterReset.q[i], freshRef.q[i], accuracy: 1e-5,
+                           "Resident-reset world 0 q[\(i)] retained stale cable/Dahl history")
+        }
+        // Confirm world 1 did not jump back to initial pose.
+        let world1Diff = zip(world1Before, Array(afterReset.q[nqPerWorld..<(2 * nqPerWorld)])).map { abs($0 - $1) }.max() ?? 0
+        XCTAssertLessThan(world1Diff, 0.2, "World 1 should continue smoothly while world 0 resets")
+    }
+
+    func testMixedArticulationRodTreeEligibilityAndParity() throws {
+        func makeMixedBase(name: String) -> SceneDescription {
+            var d = SceneDescription(name: name)
+            d.gravity = SIMD3(0, 0, -9.81)
+            d.solver.articulatedContactResponse = .propagation
+            _ = d.addCable(
+                name: "cable",
+                points: [SIMD3(0, 0, 0.5), SIMD3(0.2, 0, 0.5), SIMD3(0.4, 0, 0.5)],
+                pinStart: true,
+                radius: 0.012,
+                density: 1000,
+                material: .init(stretchRigidity: 1e4, bendRigidity: 1.0, twistRigidity: 1.0)
+            )
+            return d
+        }
+        func appendBody(_ d: inout SceneDescription, name: String, mass: Double = 1.0, inertia: Double = 0.01) -> Int {
+            let idx = d.bodies.count
+            d.bodies.append(.init(name: name, mass: mass, inertia: [inertia, 0, 0, 0, inertia, 0, 0, 0, inertia]))
+            return idx
+        }
+
+        // 1. Mixed cable + revolute with joint friction -> must fall back from RodTree & match CPU.
+        do {
+            var d = makeMixedBase(name: "mixed_joint_friction")
+            let link = appendBody(&d, name: "pendulum")
+            var j = SceneDescription.Joint(
+                name: "hinge", kind: .revolute, parent: nil, child: link,
+                parentFrame: .init(position: SIMD3(1, 0, 1)),
+                childFrame: .init(position: SIMD3(-0.3, 0, 0)))
+            j.dofs[0].axis = SIMD3(0, 1, 0)
+            j.dofs[0].friction = 0.8
+            d.joints.append(j)
+            let compiled = try SceneCompiler.compile(d)
+            var opts = compiled.options
+            opts.contactRegularization = 0
+            let gpu = try SteelMetalSolver(
+                model: compiled.model, options: opts, capacity: compiled.capacity,
+                articulatedContactResponse: .propagation)
+            XCTAssertNil(gpu.rodTree, "RodTree must reject models with jointFriction > 0")
+            let cpu = SteelCPUSolver(
+                model: compiled.model, options: opts, capacity: compiled.capacity,
+                articulatedContactResponse: .propagation)
+            var sCpu = compiled.initialState
+            var sGpu = compiled.initialState
+            gpu.upload(sGpu, resetSolverHistory: true)
+            for _ in 0..<20 {
+                cpu.step(&sCpu, dt: 1.0 / 240.0)
+            }
+            try gpu.run(steps: 20, dt: 1.0 / 240.0)
+            gpu.download(into: &sGpu)
+            for i in 0..<sCpu.q.count {
+                XCTAssertEqual(sGpu.q[i], sCpu.q[i], accuracy: 1e-4)
+            }
+        }
+
+        // 2. Mixed cable + revolute with load-dependent friction -> must fall back from RodTree.
+        do {
+            var d = makeMixedBase(name: "mixed_load_friction")
+            let link = appendBody(&d, name: "pendulum")
+            var j = SceneDescription.Joint(
+                name: "hinge", kind: .revolute, parent: nil, child: link,
+                parentFrame: .init(position: SIMD3(1, 0, 1)),
+                childFrame: .init(position: SIMD3(-0.3, 0, 0)))
+            j.dofs[0].axis = SIMD3(0, 1, 0)
+            j.dofs[0].frictionLoadCoefficient = 0.25
+            d.joints.append(j)
+            let compiled = try SceneCompiler.compile(d)
+            var opts = compiled.options
+            opts.contactRegularization = 0
+            let gpu = try SteelMetalSolver(
+                model: compiled.model, options: opts, capacity: compiled.capacity,
+                articulatedContactResponse: .propagation)
+            XCTAssertNil(gpu.rodTree, "RodTree must reject models with jointFrictionLoadCoefficient > 0")
+        }
+
+        // 3. Mixed cable + ball joint with passive damping -> must fall back from RodTree & match CPU.
+        do {
+            var d = makeMixedBase(name: "mixed_ball_damping")
+            let link = appendBody(&d, name: "ball_link")
+            var j = SceneDescription.Joint(
+                name: "ball", kind: .ball, parent: nil, child: link,
+                parentFrame: .init(position: SIMD3(1, 0, 1)),
+                childFrame: .init(position: SIMD3(-0.3, 0, 0)))
+            for k in 0..<3 { j.dofs[k].passiveDamping = 0.5 }
+            d.joints.append(j)
+            let compiled = try SceneCompiler.compile(d)
+            var opts = compiled.options
+            opts.contactRegularization = 0
+            let gpu = try SteelMetalSolver(
+                model: compiled.model, options: opts, capacity: compiled.capacity,
+                articulatedContactResponse: .propagation)
+            XCTAssertNil(gpu.rodTree, "RodTree must reject ball joints with passiveDamping > 0")
+        }
+
+        // 4. Mixed cable + revolute (hinge) loop closure -> must fall back from RodTree & preserve hinge constraint.
+        do {
+            var d = makeMixedBase(name: "mixed_hinge_closure")
+            let b0 = appendBody(&d, name: "a", inertia: 0.02)
+            let b1 = appendBody(&d, name: "b", inertia: 0.02)
+            var j0 = SceneDescription.Joint(
+                name: "root0", kind: .revolute, parent: nil, child: b0,
+                parentFrame: .init(position: SIMD3(1, 0, 1)),
+                childFrame: .init(position: SIMD3(-0.2, 0, 0)))
+            j0.dofs[0].axis = SIMD3(0, 1, 0)
+            var j1 = SceneDescription.Joint(
+                name: "j01", kind: .revolute, parent: b0, child: b1,
+                parentFrame: .init(position: SIMD3(0.2, 0, 0)),
+                childFrame: .init(position: SIMD3(-0.2, 0, 0)))
+            j1.dofs[0].axis = SIMD3(0, 1, 0)
+            var jClose = SceneDescription.Joint(
+                name: "hinge_close", kind: .revolute, parent: nil, child: b1,
+                parentFrame: .init(position: SIMD3(1.8, 0, 1)),
+                childFrame: .init(position: SIMD3(0.2, 0, 0)))
+            jClose.dofs[0].axis = SIMD3(0, 1, 0)
+            jClose.isLoopClosure = true
+            d.joints.append(contentsOf: [j0, j1, jClose])
+            let compiled = try SceneCompiler.compile(d)
+            var opts = compiled.options
+            opts.contactRegularization = 0
+            XCTAssertFalse(
+                SteelMetalRodTree.isEligible(
+                    model: compiled.model, options: opts, response: .propagation, observables: []),
+                "RodTree must reject revolute (hinge) loop closures")
+            XCTAssertThrowsError(
+                try SteelMetalSolver(
+                    model: compiled.model, options: opts, capacity: compiled.capacity,
+                    articulatedContactResponse: .propagation),
+                "Dense propagation solver rejects non-RodTree loop closures")
+            let gpuImm = try SteelMetalSolver(
+                model: compiled.model, options: opts, capacity: compiled.capacity,
+                articulatedContactResponse: .immediate)
+            XCTAssertNil(gpuImm.rodTree)
+            let cpuImm = SteelCPUSolver(
+                model: compiled.model, options: opts, capacity: compiled.capacity,
+                articulatedContactResponse: .immediate)
+            var sCpu = compiled.initialState
+            var sGpu = compiled.initialState
+            gpuImm.upload(sGpu, resetSolverHistory: true)
+            for _ in 0..<20 { cpuImm.step(&sCpu, dt: 1.0 / 240.0) }
+            try gpuImm.run(steps: 20, dt: 1.0 / 240.0)
+            gpuImm.download(into: &sGpu)
+            for i in 0..<sCpu.q.count {
+                XCTAssertEqual(sGpu.q[i], sCpu.q[i], accuracy: 1e-4)
+            }
+        }
+
+        // 5. Clean mixed cable + revolute joint (no friction/damping gaps) -> uses RodTree & matches CPU.
+        do {
+            var d = makeMixedBase(name: "mixed_clean_rod_tree")
+            let link = appendBody(&d, name: "pendulum")
+            var j = SceneDescription.Joint(
+                name: "hinge", kind: .revolute, parent: nil, child: link,
+                parentFrame: .init(position: SIMD3(1, 0, 1)),
+                childFrame: .init(position: SIMD3(-0.3, 0, 0)))
+            j.dofs[0].axis = SIMD3(0, 1, 0)
+            j.dofs[0].passiveStiffness = 2.0
+            j.dofs[0].passiveDamping = 0.1
+            d.joints.append(j)
+            let compiled = try SceneCompiler.compile(d)
+            var opts = compiled.options
+            opts.contactRegularization = 0
+            let gpu = try SteelMetalSolver(
+                model: compiled.model, options: opts, capacity: compiled.capacity,
+                articulatedContactResponse: .propagation)
+            XCTAssertNotNil(gpu.rodTree, "Clean mixed cable + revolute scene should use RodTree")
+            let cpu = SteelCPUSolver(
+                model: compiled.model, options: opts, capacity: compiled.capacity,
+                articulatedContactResponse: .propagation)
+            var sCpu = compiled.initialState
+            var sGpu = compiled.initialState
+            gpu.upload(sGpu, resetSolverHistory: true)
+            for _ in 0..<20 {
+                cpu.step(&sCpu, dt: 1.0 / 240.0)
+            }
+            try gpu.run(steps: 20, dt: 1.0 / 240.0)
+            gpu.download(into: &sGpu)
+            for i in 0..<sCpu.q.count {
+                XCTAssertEqual(sGpu.q[i], sCpu.q[i], accuracy: 2e-3)
+            }
+        }
+    }
+
+    func testExtensibleCableRejectsNonzeroTranslationalRestPosition() throws {
+        func makeScene(rest: [Double], loopClosure: Bool) -> SceneDescription {
+            var d = SceneDescription(name: "cable_rest_check")
+            d.bodies.append(.init(name: "b0", mass: 0.1, inertia: [1e-4, 0, 0, 0, 1e-4, 0, 0, 0, 1e-4]))
+            d.bodies.append(.init(name: "b1", mass: 0.1, inertia: [1e-4, 0, 0, 0, 1e-4, 0, 0, 0, 1e-4]))
+            d.joints.append(.init(
+                name: "root", kind: .fixed, parent: nil, child: 0,
+                parentFrame: .identity, childFrame: .identity))
+            var seg = SceneDescription.Joint(
+                name: "seg", kind: .cable(linear: 3, angular: 3), parent: 0, child: 1,
+                parentFrame: .init(position: SIMD3(0.1, 0, 0)),
+                childFrame: .init(position: SIMD3(-0.1, 0, 0)))
+            for k in 0..<6 {
+                seg.dofs[k].passiveStiffness = 100
+                seg.dofs[k].passiveDamping = 1
+            }
+            if !loopClosure { seg.restPosition = rest }
+            d.joints.append(seg)
+            if loopClosure {
+                var close = SceneDescription.Joint(
+                    name: "close", kind: .cable(linear: 3, angular: 3), parent: 1, child: 0,
+                    parentFrame: .init(position: SIMD3(0.1, 0, 0)),
+                    childFrame: .init(position: SIMD3(-0.1, 0, 0)))
+                for k in 0..<6 {
+                    close.dofs[k].passiveStiffness = 100
+                    close.dofs[k].passiveDamping = 1
+                }
+                close.restPosition = rest
+                close.isLoopClosure = true
+                d.joints.append(close)
+            }
+            return d
+        }
+
+        // Zero translation + unit quaternion succeeds.
+        XCTAssertNoThrow(try SceneCompiler.compile(makeScene(rest: [0, 0, 0, 0, 0, 0, 1], loopClosure: false)))
+        XCTAssertNoThrow(try SceneCompiler.compile(makeScene(rest: [0, 0, 0, 0, 0, 0, 1], loopClosure: true)))
+
+        // Nonzero translation throws loudly.
+        XCTAssertThrowsError(try SceneCompiler.compile(makeScene(rest: [0.05, 0, 0, 0, 0, 0, 1], loopClosure: false)))
+        XCTAssertThrowsError(try SceneCompiler.compile(makeScene(rest: [0, 0.02, 0, 0, 0, 0, 1], loopClosure: true)))
+    }
 }
 
 private extension SteelState {
