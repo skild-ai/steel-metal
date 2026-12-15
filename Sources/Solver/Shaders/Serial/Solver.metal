@@ -1951,6 +1951,27 @@ inline bool steel_sleep_observe_pair(const device StagedPair& pair, thread bool&
     return active;
 }
 
+struct ClosureGPU {
+    int4 meta; // bodyA, bodyB, 0 pin / 1 weld / 2 hinge, identityBase
+    float4 rA; // xyz anchor, w passive angular damping
+    float4 rB;
+    float4 restRotation; // qA^-1 qB for a weld, child-local hinge axis for a hinge
+    float4 fracture;     // threshold, include-linear, broken, armature
+    // Velocity of B relative to A that the rest pose is moving at, in world
+    // axes. An authored closure holds still and leaves these zero; a runtime
+    // hold on a prescribed hand carries the hand's motion, so the rows track
+    // it instead of chasing it through the Baumgarte recovery clamp.
+    float4 targetLinear;
+    float4 targetAngular;
+    float4 hingeAxisA; // xyz parent-local hinge axis; w when explicitly disabled
+};
+
+struct ClosureRowInfo {
+    int4 meta;     // x: world, y: firstRow (-1 if inactive), z: directFactored (0/1), w: sleepingSkip (0/1)
+    float4 scale0; // row normalization scales 0..3 (inverse row norm when eigenbasis active, else 1)
+    float4 scale1; // row normalization scales 4..5 in xy, pad in zw
+};
+
 kernel void steel_update_sleep(
     constant Params& p [[buffer(0)]],
     const device int* pairStart [[buffer(1)]],
@@ -1976,6 +1997,9 @@ kernel void steel_update_sleep(
     const device float4* worldGravity [[buffer(22)]],
     device FrictionPatchPair* patchHistory [[buffer(23)]],
     const device int* pairIdentity [[buffer(24)]],
+    const device ClosureGPU* closures [[buffer(25)]],
+    const device int* closureWorldStart [[buffer(26)]],
+    device ClosureRowInfo* closureRowStart [[buffer(27)]],
     uint world [[thread_position_in_grid]]) {
     if (steel_sparse_aborted(p) || (p.mappedTotalPairs > 0 && uint(pairStart[p.worldCount]) > p.mappedTotalPairs))
         return;
@@ -1993,6 +2017,9 @@ kernel void steel_update_sleep(
         for (uint art = first; art < end; ++art) {
             state[art] = uint4(0);
             asleep[art] = 0;
+        }
+        for (int c = closureWorldStart[world]; c < closureWorldStart[world + 1]; ++c) {
+            closureRowStart[c].meta.w = 0;
         }
         return;
     }
@@ -2026,6 +2053,44 @@ kernel void steel_update_sleep(
         if (a >= 0 && b >= 0) {
             const uint ra = steel_sleep_root(state, uint(a)), rb = steel_sleep_root(state, uint(b));
             state[max(ra, rb)].z = min(ra, rb);
+        }
+    }
+    // Loop closures: world-anchored or fixed-boundary closures supply physical support,
+    // moving closure targets veto sleep, and cross-articulation closures couple endpoints
+    // into the same sleep island so they sleep and wake together.
+    const int firstClosure = closureWorldStart[world], endClosure = closureWorldStart[world + 1];
+    for (int c = firstClosure; c < endClosure; ++c) {
+        if (closures[c].hingeAxisA.w != 0.0f) continue;
+#if STEEL_HAS_BREAKABLE_CLOSURES
+        if (closures[c].fracture.x >= 0.0f && closures[c].fracture.z != 0.0f) continue;
+#endif
+        int a = closures[c].meta.x >= 0 ? bodyArt[closures[c].meta.x] : -1;
+        int b = closures[c].meta.y >= 0 ? bodyArt[closures[c].meta.y] : -1;
+        if (any(closures[c].targetLinear.xyz != 0.0f) || any(closures[c].targetAngular.xyz != 0.0f)) {
+            if (a >= 0) state[a].w |= sleep_vetoed;
+            if (b >= 0) state[b].w |= sleep_vetoed;
+        }
+        if (a < 0 && b >= 0) {
+            state[b].w |= sleep_supported;
+        } else if (b < 0 && a >= 0) {
+            state[a].w |= sleep_supported;
+        } else if (a >= 0 && b >= 0) {
+            const int endpoints[] = {a, b};
+            for (uint side = 0; side < 2; ++side) {
+                const int art = endpoints[side], other = endpoints[1 - side];
+                if (art < 0 || (nodes[art].y & 2u) == 0) continue;
+                if (other >= 0) {
+                    for (int d = dofStart[art]; d < dofStart[art + 1]; ++d) {
+                        if (velocity[d] != 0.0f) state[other].w |= sleep_vetoed;
+                    }
+                    state[other].w |= sleep_supported;
+                }
+                if (side == 0) a = -1; else b = -1;
+            }
+            if (a >= 0 && b >= 0 && a != b) {
+                const uint ra = steel_sleep_root(state, uint(a)), rb = steel_sleep_root(state, uint(b));
+                state[max(ra, rb)].z = min(ra, rb);
+            }
         }
     }
     // Gather support and wake vetoes at the island roots before aging any member.
@@ -2087,6 +2152,15 @@ kernel void steel_update_sleep(
                 previous.extra.yz = as_type<float2>(uint2(witnessMask, p.stepIndex));
             }
         }
+    }
+    for (int c = firstClosure; c < endClosure; ++c) {
+        const int a = closures[c].meta.x >= 0 ? bodyArt[closures[c].meta.x] : -1;
+        const int b = closures[c].meta.y >= 0 ? bodyArt[closures[c].meta.y] : -1;
+        const bool skip = p.sleepSkipConstraints != 0
+            && (a >= 0 || b >= 0)
+            && (a < 0 || asleep[a] != 0)
+            && (b < 0 || asleep[b] != 0);
+        closureRowStart[c].meta.w = skip ? 1 : 0;
     }
 }
 
@@ -3092,27 +3166,6 @@ kernel void steel_contacts(constant Params& P [[buffer(0)]],
 // of staged contacts + limit rows + velocity-limit rows, J via chain walk).
 // ════════════════════════════════════════════════════════════════════════
 
-struct ClosureGPU {
-    int4 meta; // bodyA, bodyB, 0 pin / 1 weld / 2 hinge, identityBase
-    float4 rA; // xyz anchor, w passive angular damping
-    float4 rB;
-    float4 restRotation; // qA^-1 qB for a weld, child-local hinge axis for a hinge
-    float4 fracture;     // threshold, include-linear, broken, armature
-    // Velocity of B relative to A that the rest pose is moving at, in world
-    // axes. An authored closure holds still and leaves these zero; a runtime
-    // hold on a prescribed hand carries the hand's motion, so the rows track
-    // it instead of chasing it through the Baumgarte recovery clamp.
-    float4 targetLinear;
-    float4 targetAngular;
-    float4 hingeAxisA; // xyz parent-local hinge axis; w when explicitly disabled
-};
-
-struct ClosureRowInfo {
-    int4 meta;     // x: world, y: firstRow (-1 if inactive), z: directFactored (0/1), w: pad
-    float4 scale0; // row normalization scales 0..3 (inverse row norm when eigenbasis active, else 1)
-    float4 scale1; // row normalization scales 4..5 in xy, pad in zw
-};
-
 inline int steel_closure_row_count(int rotationKind, float impedance) {
     return rotationKind == 2 ? 5 : (rotationKind == 1 || impedance > 0 ? 6 : 3);
 }
@@ -3752,6 +3805,8 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
     for (int c = closureWorldStart[w]; c < closureWorldStart[w + 1]; c++) {
         closureRowStart[c].meta.x = int(w);
         closureRowStart[c].meta.y = -1;
+        if (closureRowStart[c].meta.w != 0)
+            continue;
         if (closures[c].hingeAxisA.w != 0)
             continue;
 #if STEEL_HAS_BREAKABLE_CLOSURES

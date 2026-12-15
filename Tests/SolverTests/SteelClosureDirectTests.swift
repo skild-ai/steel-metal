@@ -733,4 +733,76 @@ final class SteelClosureDirectTests: XCTestCase {
             XCTAssertEqual(sGPU.qd[0], sCPU.qd[0], accuracy: 1e-4)
         }
     }
+
+    func testPassiveClosedLoopFourBarSleepsAndWakesOnTorque() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { return }
+        let model = makeFourBarModel(worlds: 1, worldOffset: F3(0, 0, 1.0))
+        var initial = SteelState(model: model)
+        initial.q = [-.pi / 2, .pi / 2, .pi / 2]
+
+        for direct in [false, true] {
+            var options = SteelOptions()
+            options.closureDirectSolve = direct
+            options.sleepEnabled = true
+            options.sleepSteps = 8
+            options.iterations = 16
+
+            let gpu = try SteelMetalSolver(model: model, options: options)
+            gpu.upload(initial)
+            try gpu.run(steps: 20, dt: 1.0 / 240.0)
+            XCTAssertEqual(gpu.sleepingArticulationCount, 1, "direct=\(direct): passive 4-bar should sleep")
+            XCTAssertEqual(gpu.rowCapacityUsage[0].emitted, 0, "direct=\(direct): sleeping closure rows should be skipped")
+
+            // Apply a torque to wake the sleeping closed-loop mechanism.
+            var awakeState = initial
+            gpu.download(into: &awakeState)
+            awakeState.appliedTau[0] = 2.0
+            gpu.upload(awakeState)
+            try gpu.run(steps: 5, dt: 1.0 / 240.0)
+            XCTAssertEqual(gpu.sleepingArticulationCount, 0, "direct=\(direct): 4-bar should wake on applied torque")
+            XCTAssertGreaterThanOrEqual(gpu.rowCapacityUsage[0].emitted, 3, "direct=\(direct): closure rows must resume on wake")
+            gpu.download(into: &awakeState)
+            XCTAssertLessThan(closureGap(model: model, state: awakeState, closure: 0), 1e-3)
+        }
+    }
+
+    func testCrossArticulationClosureSleepsAndWakesAsSingleIsland() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { return }
+        let body = SteelBody(
+            mass: 1, inertia: F3(0.1, 0.1, 0.1), com: .zero,
+            shape: .none, friction: 0, restitution: 0)
+        let j = SteelJoint(
+            type: .prismatic, parent: -1, child: 0,
+            parentAnchor: tr(.zero), childAnchor: tr(.zero), axis: F3(0, 0, 1))
+        let art0 = SteelArticulation(bodies: [body], joints: [j])
+        let art1 = SteelArticulation(bodies: [body], joints: [j])
+        let pin0 = SteelLoopClosure(bodyA: -1, bodyB: 0, rA: .zero, rB: .zero, lockRotation: false)
+        let link01 = SteelLoopClosure(bodyA: 0, bodyB: 1, rA: .zero, rB: .zero, lockRotation: false)
+        let model = SteelModel(
+            articulations: [art0, art1], worlds: 1, gravity: .zero, closures: [pin0, link01])
+
+        var options = SteelOptions()
+        options.closureDirectSolve = true
+        options.closureCompliance = 0
+        options.closureComplianceSoft = 0
+        options.sleepEnabled = true
+        options.sleepSteps = 8
+        options.iterations = 32
+
+        let gpu = try SteelMetalSolver(model: model, options: options)
+        let rest = SteelState(model: model)
+        gpu.upload(rest)
+        try gpu.run(steps: 20, dt: 1.0 / 240.0)
+        XCTAssertEqual(gpu.sleepingArticulationCount, 2, "Both linked sliders should sleep together")
+        XCTAssertEqual(gpu.rowCapacityUsage[0].emitted, 0, "Sleeping closures should emit zero rows")
+
+        // Apply force only to slider 1; cross-articulation closure must wake slider 0 too and keep pin fixed.
+        var kicked = rest
+        kicked.appliedTau[1] = 5.0
+        gpu.upload(kicked)
+        try gpu.run(steps: 5, dt: 1.0 / 240.0)
+        XCTAssertEqual(gpu.sleepingArticulationCount, 0, "Both sliders in closure island must wake together")
+        gpu.download(into: &kicked)
+        XCTAssertLessThan(abs(kicked.q[0]), 1e-4, "World pin must remain fixed when island wakes")
+    }
 }
