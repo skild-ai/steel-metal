@@ -3460,9 +3460,14 @@ inline void steel_write_closure_rows(int c,
             rowTargetVel[g3] = (cs != 0.f ? cs * t3 : 0.f) + (sn != 0.f ? sn * t4 : 0.f);
             rowTargetVel[g4] = (sn != 0.f ? -sn * t3 : 0.f) + (cs != 0.f ? cs * t4 : 0.f);
         }
+        // Match Newton's two-part floor (|J|^2 > 1e-8 and |J|^2 > CONNECT_ROW_REL_TOL^2 * groupMax,
+        // CONNECT_ROW_REL_TOL = 1e-4) so float32 roundoff in redundant/planar directions is zeroed
+        // without discarding valid short lever arms.
+        constexpr float kClosureAbsNormSqFloor = 1.0e-8f;
+        constexpr float kClosureRelNormSqTol = 1.0e-8f;
+        float rowNormSq[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         for (int r = 0; r < activeCount; r++) {
             const int rowIdx = closureStart + r;
-            const int gi = int(w) * MAX_ROWS + rowIdx;
             float normSq = 0.f;
             for (int slot = 0; slot < 2; slot++) {
                 const int width = slot == 0 ? w0 : w1;
@@ -3470,7 +3475,21 @@ inline void steel_write_closure_rows(int c,
                 device float* Jr = J + uint(rowIdx) * rowStep + slot * BLOCK_DOFS;
                 for (int d = 0; d < width; d++) normSq += Jr[d] * Jr[d];
             }
-            if (isfinite(normSq) && normSq > 1.0e-16f) {
+            rowNormSq[r] = normSq;
+        }
+        for (int r = 0; r < activeCount; r++) {
+            const int rowIdx = closureStart + r;
+            const int gi = int(w) * MAX_ROWS + rowIdx;
+            const float normSq = rowNormSq[r];
+            float gmax = normSq;
+            if (r < 3) {
+                for (int k = 0; k < min(3, activeCount); k++) gmax = max(gmax, rowNormSq[k]);
+            } else if (activeCount == 6) {
+                for (int k = 3; k < 6; k++) gmax = max(gmax, rowNormSq[k]);
+            } else if (activeCount == 5) {
+                for (int k = 3; k < 5; k++) gmax = max(gmax, rowNormSq[k]);
+            }
+            if (isfinite(normSq) && normSq > kClosureAbsNormSqFloor && normSq > kClosureRelNormSqTol * gmax) {
                 float inv = rsqrt(normSq);
                 for (int slot = 0; slot < 2; slot++) {
                     const int width = slot == 0 ? w0 : w1;

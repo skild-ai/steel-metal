@@ -1270,7 +1270,14 @@ extension SteelCPUSolver {
                 rows[w].targetVelocity[b4] = -s * live(s, t3) + c * live(c, t4)
             }
             // Unit-normalize each active closure row and clamp finite normalized phi to [-0.5, 0.5].
-            for i in start..<(start + activeCount) {
+            // Match Newton's two-part floor (|J|^2 > 1e-8 and |J|^2 > CONNECT_ROW_REL_TOL^2 * groupMax,
+            // CONNECT_ROW_REL_TOL = 1e-4) so float32 roundoff in redundant/planar directions is zeroed
+            // without discarding valid short lever arms.
+            let absNormSqFloor: Float = 1.0e-8
+            let relNormSqTol: Float = 1.0e-8
+            var rowNormSq = [Float](repeating: 0, count: activeCount)
+            for r in 0..<activeCount {
+                let i = start + r
                 var normSq: Float = 0
                 for (slot, width) in [(0, w0), (1, w1)] where width > 0 {
                     let base = i * rowStride + slot * blockDofs
@@ -1279,7 +1286,20 @@ extension SteelCPUSolver {
                         normSq += v * v
                     }
                 }
-                if normSq.isFinite && normSq > 1.0e-16 {
+                rowNormSq[r] = normSq
+            }
+            for r in 0..<activeCount {
+                let i = start + r
+                let normSq = rowNormSq[r]
+                var gmax = normSq
+                if r < 3 {
+                    for k in 0..<min(3, activeCount) { gmax = max(gmax, rowNormSq[k]) }
+                } else if activeCount == 6 {
+                    for k in 3..<6 { gmax = max(gmax, rowNormSq[k]) }
+                } else if activeCount == 5 {
+                    for k in 3..<5 { gmax = max(gmax, rowNormSq[k]) }
+                }
+                if normSq.isFinite && normSq > absNormSqFloor && normSq > relNormSqTol * gmax {
                     let inv = 1 / normSq.squareRoot()
                     for (slot, width) in [(0, w0), (1, w1)] where width > 0 {
                         let base = i * rowStride + slot * blockDofs

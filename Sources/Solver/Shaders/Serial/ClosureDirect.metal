@@ -912,9 +912,10 @@ inline void steel_cd_solve_thread_body(
     int totalClosureRows = 0;
     for (int kl = 0; kl < klCount; kl++) {
         int c = instanceClosures[inst.closureListOff + kl];
-        // steel_solve_closure_block checks diagonal A[a * 6 + a] < 0 (a = 0..5).
-        for (int a = 0; a < 6; a++) {
-            closureFactors[c * 36 + a * 6 + a] = -1.0f;
+        // steel_solve_closure_block checks diagonal A[a * n + a] < 0 with stride n = closureRows (3, 5, or 6);
+        // fill the full 6x6 block with -1 so every diagonal is skipped regardless of closure row count.
+        for (int k = 0; k < 36; k++) {
+            closureFactors[c * 36 + k] = -1.0f;
         }
         int first = m, cnt = 0;
         for (int r = 0; r < m; r++) {

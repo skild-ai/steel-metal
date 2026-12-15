@@ -363,4 +363,134 @@ final class SteelClosureDirectTests: XCTestCase {
             }
         }
     }
+
+    func testTiltedHingedFourBarRestAndRotationInvariance() throws {
+        // Stationary closed hinged 4-bar rotated about X to (0, 0.6, 0.8) must stay at rest
+        // across ordinary sweep, eigenbasis sweep, and direct solve (small thread kernel path).
+        func makeTiltedFourBar(_ axis: F3) -> SteelModel {
+            let body = SteelBody(
+                mass: 1, inertia: F3(repeating: 1.0 / 48), com: .zero,
+                shape: .none, friction: 0, restitution: 0)
+            let joints: [SteelJoint] = (0..<3).map { (i: Int) -> SteelJoint in
+                let px: Float = i == 0 ? 0 : 0.25
+                return SteelJoint(
+                    type: .revolute, parent: Int32(i - 1), child: Int32(i),
+                    parentAnchor: tr(F3(px, 0, 0)),
+                    childAnchor: tr(F3(-0.25, 0, 0)),
+                    axis: axis)
+            }
+            let c = SteelLoopClosure(
+                bodyA: -1, bodyB: 2, rA: F3(0.5, 0, 0), rB: F3(0.25, 0, 0),
+                lockRotation: false, hingeAxes: (parent: axis, child: axis))
+            return SteelModel(
+                articulations: [SteelArticulation(bodies: [body, body, body], joints: joints)],
+                worlds: 1, gravity: .zero, closures: [c])
+        }
+
+        let dt: Float = 1.0 / 1200.0
+        for axis in [F3(0, 1, 0), F3(0, 0.6, 0.8)] {
+            let model = makeTiltedFourBar(axis)
+            var initial = SteelState(model: model)
+            initial.q = [-.pi / 2, .pi / 2, .pi / 2]
+            XCTAssertLessThan(closureGap(model: model, state: initial), 1e-5)
+
+            for mode in 0...2 {
+                var options = SteelOptions()
+                options.iterations = 16
+                options.closureEigenbasis = mode == 1
+                options.closureDirectSolve = mode == 2
+
+                var sCPU = initial
+                SteelCPUSolver(model: model, options: options).step(&sCPU, dt: dt)
+                let maxCPU = sCPU.qd.map(abs).max() ?? 0
+                XCTAssertTrue(sCPU.qd.allSatisfy(\.isFinite))
+                XCTAssertLessThan(maxCPU, 1e-3, "CPU axis=\(axis) mode=\(mode) peak |qd|=\(maxCPU)")
+
+                if MTLCreateSystemDefaultDevice() != nil {
+                    let gpu = try SteelMetalSolver(model: model, options: options)
+                    gpu.upload(initial)
+                    try gpu.run(steps: 1, dt: dt)
+                    var sGPU = initial
+                    gpu.download(into: &sGPU)
+                    let maxGPU = sGPU.qd.map(abs).max() ?? 0
+                    XCTAssertTrue(sGPU.qd.allSatisfy(\.isFinite))
+                    XCTAssertLessThan(maxGPU, 1e-3, "Metal axis=\(axis) mode=\(mode) peak |qd|=\(maxGPU)")
+                }
+            }
+        }
+    }
+
+    func testTiltedHingedLargeMultiLoopRestCooperativeKernel() throws {
+        // 15-DOF mechanism (5 coupled hinged 4-bar bays along +X, n = 15 > 8 -> cooperative
+        // 32-lane SIMD-group TG-SRAM kernel) tilted to axis (0, 0.6, 0.8) must stay at rest.
+        let axis = F3(0, 0.6, 0.8)
+        let bays = 5
+        let nBodies = bays * 3
+        let body = SteelBody(
+            mass: 1, inertia: F3(repeating: 1.0 / 48), com: .zero,
+            shape: .none, friction: 0, restitution: 0)
+        var joints: [SteelJoint] = []
+        var closures: [SteelLoopClosure] = []
+        var qInit: [Float] = []
+        for bay in 0..<bays {
+            let base = bay * 3
+            if bay == 0 {
+                joints.append(SteelJoint(
+                    type: .revolute, parent: -1, child: 0,
+                    parentAnchor: tr(F3(0, 0, 0)), childAnchor: tr(F3(-0.25, 0, 0)), axis: axis))
+                qInit.append(-.pi / 2)
+            } else {
+                // Attach next bay's crank at the tip of the previous bay's last link (which sits at (0.5*bay, 0, 0)).
+                joints.append(SteelJoint(
+                    type: .revolute, parent: Int32(base - 1), child: Int32(base),
+                    parentAnchor: tr(F3(0.25, 0, 0)), childAnchor: tr(F3(-0.25, 0, 0)), axis: axis))
+                qInit.append(-.pi)
+            }
+            joints.append(SteelJoint(
+                type: .revolute, parent: Int32(base), child: Int32(base + 1),
+                parentAnchor: tr(F3(0.25, 0, 0)), childAnchor: tr(F3(-0.25, 0, 0)), axis: axis))
+            qInit.append(.pi / 2)
+            joints.append(SteelJoint(
+                type: .revolute, parent: Int32(base + 1), child: Int32(base + 2),
+                parentAnchor: tr(F3(0.25, 0, 0)), childAnchor: tr(F3(-0.25, 0, 0)), axis: axis))
+            qInit.append(.pi / 2)
+            closures.append(SteelLoopClosure(
+                bodyA: -1, bodyB: Int32(base + 2),
+                rA: F3(Float(bay + 1) * 0.5, 0, 0), rB: F3(0.25, 0, 0),
+                lockRotation: false, hingeAxes: (parent: axis, child: axis)))
+        }
+        let model = SteelModel(
+            articulations: [SteelArticulation(bodies: Array(repeating: body, count: nBodies), joints: joints)],
+            worlds: 1, gravity: .zero, closures: closures)
+        var initial = SteelState(model: model)
+        initial.q = qInit
+        for c in 0..<closures.count {
+            XCTAssertLessThan(closureGap(model: model, state: initial, closure: c), 1e-4)
+        }
+
+        let dt: Float = 1.0 / 1200.0
+        for direct in [false, true] {
+            var options = SteelOptions()
+            options.iterations = 16
+            options.closureEigenbasis = true
+            options.closureDirectSolve = direct
+
+            var sCPU = initial
+            SteelCPUSolver(model: model, options: options).step(&sCPU, dt: dt)
+            let maxCPU = sCPU.qd.map(abs).max() ?? 0
+            XCTAssertTrue(sCPU.qd.allSatisfy(\.isFinite))
+            XCTAssertLessThan(maxCPU, 1e-3, "CPU 15-DOF direct=\(direct) peak |qd|=\(maxCPU)")
+
+            if MTLCreateSystemDefaultDevice() != nil {
+                let gpu = try SteelMetalSolver(model: model, options: options)
+                gpu.upload(initial)
+                try gpu.run(steps: 1, dt: dt)
+                var sGPU = initial
+                gpu.download(into: &sGPU)
+                let maxGPU = sGPU.qd.map(abs).max() ?? 0
+                XCTAssertTrue(sGPU.qd.allSatisfy(\.isFinite))
+                XCTAssertLessThan(maxGPU, 1e-3, "Metal 15-DOF direct=\(direct) peak |qd|=\(maxGPU)")
+            }
+        }
+    }
 }
