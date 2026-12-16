@@ -214,11 +214,13 @@ struct Refresh {
     // in that order. Heavier pairs (smaller reduced compliance; fixed bodies count as infinitely
     // heavy) bid higher in steps of sqrt(2), so when a body overflows into batches its load-bearing
     // contacts (supports, gripper fingers) keep exact colors while lighter partners (such as cereal
-    // inside a held carton) share the batches. Within a heaviness bucket, bids use a 25-bit
-    // bijection preserving the golden-ratio spacing of the index hash so conflict chains stay short.
-    // Consecutive contacts of the same shape pair (one contact manifold) bid as one job so planar
-    // face patches stay ordered, while multi-hull compound grips (distinct shape pairs) interleave
-    // across both sides of a pinch.
+    // inside a held carton) share the batches. Within a heaviness bucket, bids use a 26-bit
+    // odd-multiplier bijection across the full 1 << 26 contact range, approximating the golden-ratio
+    // spacing of the 31-bit 0x9e3779b1u hash so conflict chains stay short; heaviness >= 1 keeps
+    // every run-head bid nonzero so 0 remains reserved for run continuations. Consecutive contacts
+    // of the same shape pair (one contact manifold) bid as one job so planar face patches stay
+    // ordered, while multi-hull compound grips (distinct shape pairs) interleave across both sides
+    // of a pinch.
 #if HAS_MESH_SDF
     // The geometry kind of a contact's shape (narrow phase records valid shape indices).
     uint shape_kind(uint shape) const { return uint(scene_f[SF_SHAPE + shape * 7u + 6u].x); }
@@ -239,8 +241,9 @@ struct Refresh {
                 (bodies.is_fixed(ids.b()) ? 0.0f : bodies.inverse_mass(ids.b()));
             const uint heaviness = compliance > 0
                 ? uint(clamp(32.0f - floor(2.0f * log2(compliance)), 1.0f, 62.0f)) : 63u;
-            // 25-bit bijection preserving the high-bit order of (c * 0x9e3779b1u) & 0x7fffffffu.
-            uint bid = 0x80000000u | (heaviness << 25) | ((c * 0x0078dde7u) & 0x1ffffffu);
+            // 26-bit odd-multiplier bijection over [0, 1 << 26) approximating the 31-bit
+            // 0x9e3779b1u spacing; heaviness is in [1, 63], so bid is always nonzero.
+            uint bid = (heaviness << 26) | ((c * 0x00f1bbcdu) & 0x03ffffffu);
             if (live && c > 0u) {
                 const uint prev = o - candidate_records;
                 const auto old = ManifoldContactIDs::from_storage(candidates[prev + 2u]);
