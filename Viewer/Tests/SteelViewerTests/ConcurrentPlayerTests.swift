@@ -142,24 +142,29 @@ final class ConcurrentPlayerTests: XCTestCase {
         let player = try XCTUnwrap(stage.player as? ConcurrentSessionPlayer)
         defer { player.stop() }
         let settings = SettingsModel(stage: stage, player: player)
-        XCTAssertTrue(settings.drawsCollision)
-        let pieces = player.renderScene.visuals.shapes.filter { $0.attachment == .body(0) }
-        XCTAssertEqual(pieces.count, 2)
-        XCTAssertNotEqual(pieces[0].color, pieces[1].color)
-        guard case .mesh(let vertices, let triangles, _) = pieces[0].geometry else { return XCTFail("expected hull") }
-        XCTAssertEqual(vertices.count, 4)
-        XCTAssertEqual(triangles.count, 4)
+        XCTAssertFalse(settings.drawsCollision)
+        XCTAssertEqual(player.renderScene.visuals.shapes.count, 1)
         player.stepOnce()
         try wait(player) { $0.frame == 1 }
         player.advance(wallSeconds: 0)
         let poses = try XCTUnwrap(player.renderScene.shownPoses)
-        for collision in [false, true] {
+        for collision in [true, false] {
             settings.reload(choices: settings.choices, drawsCollision: collision)
             XCTAssertNil(settings.reloadError)
             XCTAssertTrue(stage.player === player)
             XCTAssertTrue(player.renderScene.shownPoses === poses)
             XCTAssertEqual(player.snapshot.frame, 1)
             XCTAssertEqual(player.renderScene.visuals.shapes.count, collision ? 3 : 1)
+            if collision {
+                let pieces = player.renderScene.visuals.shapes.filter { $0.attachment == .body(0) }
+                XCTAssertEqual(pieces.count, 2)
+                XCTAssertNotEqual(pieces[0].color, pieces[1].color)
+                guard case .mesh(let vertices, let triangles, _) = pieces[0].geometry else {
+                    return XCTFail("expected hull")
+                }
+                XCTAssertEqual(vertices.count, 4)
+                XCTAssertEqual(triangles.count, 4)
+            }
         }
     }
 

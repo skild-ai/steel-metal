@@ -67,7 +67,7 @@ public struct ViewerArguments {
               --mode <m>          serial (default): the solver for batches of worlds; colored: one world
                                   as fast as a frame can go, for files and scene folders (on Metal)
               --backend <b>       \(backends) (default metal)
-              --geometry <view>   auto (default), visual, or collision
+              --geometry <view>   visual (default), collision, or auto
               --paused            open paused (space plays, right arrow steps one frame)
               --no-controller     disable baked target playback for scene folders
               --worlds <n>        batched copies, drawn on a grid (default 1)
