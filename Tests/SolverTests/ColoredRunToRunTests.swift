@@ -219,7 +219,15 @@ final class ColoredRunToRunTests: XCTestCase {
                     while c > 0 && colored.contains(c - 1) && pairs[c - 1] == pairs[c] { c -= 1 }
                     return c
                 }
-                func bid(_ contact: Int) -> UInt32 { (UInt32(head(contact)) &* 0x9e37_79b1) & 0x7fff_ffff }
+                func heaviness(_ contact: Int) -> UInt32 {
+                    let p = pairs[contact]
+                    let compliance = (p.x > 0 ? Float(1.0 / 0.4) : 0) + (p.y > 0 ? Float(1.0 / 0.4) : 0)
+                    return compliance > 0 ? UInt32(max(1.0, min(62.0, 32.0 - floor(2.0 * log2(compliance))))) : 63
+                }
+                func bid(_ contact: Int) -> UInt32 {
+                    let h = head(contact)
+                    return (heaviness(h) << 25) | ((UInt32(h) &* 0x0078_dde7) & 0x01ff_ffff)
+                }
                 func before(_ other: Int, _ contact: Int) -> Bool {
                     head(other) == head(contact) ? other < contact : bid(other) > bid(contact)
                 }
