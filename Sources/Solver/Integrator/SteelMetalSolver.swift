@@ -209,6 +209,7 @@ public final class SteelMetalSolver {
     var reduceContacts: MTLComputePipelineState
     let reductionLibrary: MTLLibrary
     let buildRows: MTLComputePipelineState
+    let fillClosureRows: MTLComputePipelineState?
     let pairCountK: MTLComputePipelineState
     let pairScanK: MTLComputePipelineState
     var articulatedTorsionK: MTLComputePipelineState?
@@ -1074,6 +1075,8 @@ public final class SteelMetalSolver {
         reductionLibrary = library
         reduceContacts = try Self.reductionPipeline(device: dev, library: library)
         buildRows = try pipeline("steel_build_rows")
+        fillClosureRows = model.worldCount == 1 && model.closureBodyA.count > 1
+            ? try pipeline("steel_fill_closure_rows") : nil
         pairCountK = try pipeline("steel_pair_count")
         pairScanK = try pipeline("steel_pair_scan")
         articulatedTorsionK = torsion ? try pipeline("steel_articulated_torsion") : nil
@@ -3691,6 +3694,10 @@ public final class SteelMetalSolver {
         enc.setBuffer(M("artDofStart"), offset: 0, index: 29)
         enc.setBuffer(M("artDofCount"), offset: 0, index: 30)
         dispatch(enc, buildRows, threads: model.worldCount)
+        if let fillClosureRows {
+            // buildRows assigned stable offsets, including any skipped closures.
+            dispatch(enc, fillClosureRows, threads: model.closureBodyA.count)
+        }
 
         // K3b/c/d — contact rows: parallel demand count, serial per-world
         // scan (+ velocity-limit tail, preserving CPU row order), parallel

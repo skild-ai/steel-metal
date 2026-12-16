@@ -3873,6 +3873,12 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
         if (count + n > rowLimit)
             continue;
         closureRowStart[c].meta.y = count;
+        // For a single multi-loop world, reserve in the usual order but let
+        // steel_fill_closure_rows populate the disjoint ranges in parallel.
+        if (P.worldCount == 1 && closureWorldStart[1] > 1) {
+            count += n;
+            continue;
+        }
         steel_write_closure_rows(c, count, w, P, bodyQ, rowBlockMeta, jointQdStart, jointAncestor, jointArticulation,
                                  artDofStart, artDofCount, closures,
 #if STEEL_HAS_CLOSURE_ROTORS
@@ -3894,6 +3900,45 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
         atomic_fetch_max_explicit((device atomic_int*)(rowCount + 4 * P.worldCount), demanded, memory_order_relaxed);
         atomic_fetch_min_explicit((device atomic_uint*)(rowCount + 4 * P.worldCount + 1), P.stepIndex, memory_order_relaxed);
     }
+}
+
+// Single-world latency path. Reuse the build_rows bindings and exact
+// arithmetic. A negative start means disabled, fractured or over capacity.
+kernel void steel_fill_closure_rows(constant Params& P [[buffer(0)]],
+                             const device XForm* bodyQ [[buffer(1)]],
+                             device int* rowBlockMeta [[buffer(2)]], // 8 ints/row (+identity)
+                             const device int* jointQdStart [[buffer(5)]],
+                             const device int* jointAncestor [[buffer(6)]],
+                             const device int* jointArticulation [[buffer(7)]],
+                             const device int* artDofStart [[buffer(29)]],
+                             const device int* artDofCount [[buffer(30)]],
+                             const device ClosureGPU* closures [[buffer(10)]],
+                             device ClosureRowInfo* closureRowStart [[buffer(15)]],
+#if STEEL_HAS_CLOSURE_ROTORS
+                             const device float4* closureMotion [[buffer(16)]],
+#endif
+                             const device float4* artOrigin [[buffer(18)]],
+                             const device float* jointS [[buffer(19)]],
+                             const device int* bodyJoint [[buffer(20)]], // body → its joint
+                             device float* rowJ [[buffer(21)]],
+                             device float* rowPhi [[buffer(22)]],
+                             device float* rowMu [[buffer(23)]],
+                             device float* rowRest [[buffer(24)]],
+                             device float* rowTargetVel [[buffer(25)]],
+                             device int* rowType [[buffer(26)]],
+                             device int* rowParent [[buffer(27)]],
+                             uint c [[thread_position_in_grid]]) {
+    const uint w = 0;
+    const int count = closureRowStart[c].meta.y;
+    if (count < 0)
+        return;
+    steel_write_closure_rows(c, count, w, P, bodyQ, rowBlockMeta, jointQdStart, jointAncestor, jointArticulation,
+                             artDofStart, artDofCount, closures,
+#if STEEL_HAS_CLOSURE_ROTORS
+                             closureMotion,
+#endif
+                             artOrigin, jointS, bodyJoint, rowJ, rowPhi, rowMu, rowRest, rowTargetVel, rowType,
+                             rowParent, closureRowStart[c]);
 }
 
 // Keep the event-time calculation in sync with SteelImpact.swift. Position

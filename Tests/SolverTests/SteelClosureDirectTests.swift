@@ -575,6 +575,50 @@ final class SteelClosureDirectTests: XCTestCase {
         }
     }
 
+    func testSingleWorldClosureFillMatchesBatchedWithDisabledMiddlePin() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal unavailable") }
+        let body = SteelBody(
+            mass: 1, inertia: F3(repeating: 0.1), com: .zero,
+            shape: .none, friction: 0, restitution: 0)
+        let joint = SteelJoint(
+            type: .prismatic, parent: -1, child: 0,
+            parentAnchor: tr(.zero), childAnchor: tr(.zero), axis: F3(0, 0, 1))
+        let slider = SteelArticulation(bodies: [body], joints: [joint])
+        var pins = (0..<3).map {
+            SteelLoopClosure(bodyA: -1, bodyB: Int32($0), rA: .zero, rB: .zero, lockRotation: false)
+        }
+        // The skipped block has no row range. The final pin must still be written.
+        pins[1].enabled = false
+        func run(worlds: Int, direct: Bool) throws -> [Float] {
+            let model = SteelModel(
+                articulations: [slider, slider, slider], worlds: worlds, gravity: .zero, closures: pins)
+            var options = SteelOptions()
+            options.closureDirectSolve = direct
+            options.closureEigenbasis = true
+            options.closureCompliance = 0
+            options.closureComplianceSoft = 0
+            let gpu = try SteelMetalSolver(model: model, options: options)
+            var state = SteelState(model: model)
+            for w in 0..<worlds {
+                state.qd[3 * w] = 1
+                state.qd[3 * w + 1] = 2
+                state.qd[3 * w + 2] = -3
+            }
+            gpu.upload(state)
+            try gpu.run(steps: 4, dt: 1.0 / 600.0)
+            gpu.download(into: &state)
+            return Array(state.q.prefix(3)) + Array(state.qd.prefix(3))
+        }
+        for direct in [false, true] {
+            let single = try run(worlds: 1, direct: direct)
+            let batch = try run(worlds: 2, direct: direct)
+            XCTAssertEqual(single, batch)
+            XCTAssertEqual(single[3], 0, accuracy: 1e-4)
+            XCTAssertEqual(single[4], 2, accuracy: 1e-4)
+            XCTAssertEqual(single[5], 0, accuracy: 1e-4)
+        }
+    }
+
     func testMixedDirectAndIterativeClosuresKeepPinFixedOnCPUAndMetal() throws {
         // Two separate unit-mass Z sliders at the origin: slider 0 has a world point pin
         // (factored by closureDirect), and an unfactored cross-articulation point closure
