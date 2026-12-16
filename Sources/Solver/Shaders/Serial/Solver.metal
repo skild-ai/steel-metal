@@ -3607,9 +3607,9 @@ inline void steel_write_closure_rows(int c,
             rowTargetVel[g3] = (cs != 0.f ? cs * t3 : 0.f) + (sn != 0.f ? sn * t4 : 0.f);
             rowTargetVel[g4] = (sn != 0.f ? -sn * t3 : 0.f) + (cs != 0.f ? cs * t4 : 0.f);
         }
-        // Match Newton's two-part floor (|J|^2 > 1e-8 and |J|^2 > CONNECT_ROW_REL_TOL^2 * groupMax,
-        // CONNECT_ROW_REL_TOL = 1e-4) so float32 roundoff in redundant/planar directions is zeroed
-        // without discarding valid short lever arms.
+        // Two-part floor (|J|^2 > 1e-8 and |J|^2 > (1e-4)^2 * groupMax; slightly tighter than
+        // Newton's 1e-5 CONNECT_ROW_REL_TOL to reliably zero float32 roundoff in redundant/planar
+        // directions under tilted rotations without discarding valid short lever arms).
         constexpr float kClosureAbsNormSqFloor = 1.0e-8f;
         constexpr float kClosureRelNormSqTol = 1.0e-8f;
         for (int r = normFilled; r < activeCount; r++) {

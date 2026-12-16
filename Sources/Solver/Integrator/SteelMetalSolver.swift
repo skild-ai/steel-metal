@@ -2070,7 +2070,9 @@ public final class SteelMetalSolver {
         p.jointAngularDamping = max(model.authoredAngularDamping, 0)
         p.restitutionThreshold = common.restitutionSpeed
         p.velLimitActivationFraction = options.velocityLimitActivationFraction
-        p.fuseVelocityLimits = options.fuseJointVelocityLimits && options.velocityLimitActivationFraction.isFinite ? 1 : 0
+        // Use separate velocity-limit rows when direct loop closures are active so speed limits
+        // receive coupled Y/diag and their impulses enter the refined-Z closure reaction.
+        p.fuseVelocityLimits = options.fuseJointVelocityLimits && options.velocityLimitActivationFraction.isFinite && closureDirect == nil ? 1 : 0
         p.closureMaxRecovery = options.closureMaxRecoveryVelocity
         p.closureComplianceSoft = options.closureComplianceSoft
         p.closureSingularDiag = options.closureSingularDiag

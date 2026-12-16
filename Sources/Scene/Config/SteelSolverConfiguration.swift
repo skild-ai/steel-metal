@@ -161,11 +161,14 @@ extension SteelModel {
             if !options.closureDirectEps.isFinite || options.closureDirectEps <= 0 {
                 return "closureDirectEps must be finite and positive"
             }
-            if options.closureDirectRefinements < 0 || options.closureDirectResponseRefinements < 0 {
-                return "closureDirectRefinements and closureDirectResponseRefinements must be nonnegative"
+            if options.closureDirectRefinements < 0 || options.closureDirectRefinements > 64
+                || options.closureDirectResponseRefinements < 0 || options.closureDirectResponseRefinements > 64
+            {
+                return "closureDirectRefinements and closureDirectResponseRefinements must be in 0...64"
             }
-            if !options.closureDirectPivotShift.isFinite || options.closureDirectPivotShift < 0 {
-                return "closureDirectPivotShift must be finite and nonnegative"
+            let pivotFloor = 1.0e-4 * min(Float(1.0), options.closureDirectEps / 1.0e-3)
+            if !options.closureDirectPivotShift.isFinite || options.closureDirectPivotShift <= pivotFloor {
+                return "closureDirectPivotShift (\(options.closureDirectPivotShift)) must be finite and greater than the pivot floor (\(pivotFloor))"
             }
         }
         return nil

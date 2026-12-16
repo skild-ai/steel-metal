@@ -866,11 +866,11 @@ kernel void steel_closure_direct_reaction(
             for (int rowIdxW = 0; rowIdxW < m; rowIdxW++) {
                 int gi = w * MAX_ROWS + rowIdxW;
                 if (steel_closure_row(rowType[gi]) && steel_cd_is_factored_row(rowIdxW, klCount, track)) continue;
-                float lam = rowLambda[gi];
-                if (lam == 0.0f) continue;
                 bool touches = (rowBlockMeta[gi * 8 + 0] == dofStart && rowBlockMeta[gi * 8 + 1] == n)
                                || (rowBlockMeta[gi * 8 + 2] == dofStart && rowBlockMeta[gi * 8 + 3] == n);
                 if (!touches) continue;
+                float lam = rowLambda[gi];
+                if (lam == 0.0f) continue;
                 const device float* Zr = refinedZ + rowIdxW * n;
                 for (int d = int(lane); d < n; d += 32) {
                     dv[d] += Zr[d] * lam;
@@ -910,11 +910,11 @@ kernel void steel_closure_direct_reaction(
             for (int rowIdxW = 0; rowIdxW < m; rowIdxW++) {
                 int gi = w * MAX_ROWS + rowIdxW;
                 if (steel_closure_row(rowType[gi]) && steel_cd_is_factored_row(rowIdxW, klCount, track)) continue;
-                float lam = rowLambda[gi];
-                if (lam == 0.0f) continue;
                 bool touches = (rowBlockMeta[gi * 8 + 0] == dofStart && rowBlockMeta[gi * 8 + 1] == n)
                                || (rowBlockMeta[gi * 8 + 2] == dofStart && rowBlockMeta[gi * 8 + 3] == n);
                 if (!touches) continue;
+                float lam = rowLambda[gi];
+                if (lam == 0.0f) continue;
                 const device float* Zr = refinedZ + rowIdxW * n;
                 for (int d = int(lane); d < n; d += 32) {
                     dv[d] += Zr[d] * lam;
@@ -1472,11 +1472,11 @@ kernel void steel_closure_direct_reaction_thread(
         for (int rowIdxW = 0; rowIdxW < m; rowIdxW++) {
             int gi = w * MAX_ROWS + rowIdxW;
             if (steel_closure_row(rowType[gi]) && steel_cd_is_factored_row(rowIdxW, klCount, track)) continue;
-            float lam = rowLambda[gi];
-            if (lam == 0.0f) continue;
             bool touches = (rowBlockMeta[gi * 8 + 0] == dofStart && rowBlockMeta[gi * 8 + 1] == n)
                            || (rowBlockMeta[gi * 8 + 2] == dofStart && rowBlockMeta[gi * 8 + 3] == n);
             if (!touches) continue;
+            float lam = rowLambda[gi];
+            if (lam == 0.0f) continue;
             const device float* Zr = refinedZ + rowIdxW * n;
             for (int d = 0; d < n; d++) dv[d] += Zr[d] * lam;
         }

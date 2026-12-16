@@ -1271,9 +1271,9 @@ extension SteelCPUSolver {
                 rows[w].targetVelocity[b4] = -s * live(s, t3) + c * live(c, t4)
             }
             // Unit-normalize each active closure row and clamp finite normalized phi to [-0.5, 0.5].
-            // Match Newton's two-part floor (|J|^2 > 1e-8 and |J|^2 > CONNECT_ROW_REL_TOL^2 * groupMax,
-            // CONNECT_ROW_REL_TOL = 1e-4) so float32 roundoff in redundant/planar directions is zeroed
-            // without discarding valid short lever arms.
+            // Two-part floor (|J|^2 > 1e-8 and |J|^2 > (1e-4)^2 * groupMax; slightly tighter than
+            // Newton's 1e-5 CONNECT_ROW_REL_TOL to reliably zero float32 roundoff in redundant/planar
+            // directions under tilted rotations without discarding valid short lever arms).
             let absNormSqFloor: Float = 1.0e-8
             let relNormSqTol: Float = 1.0e-8
             var rowNormSq = [Float](repeating: 0, count: activeCount)
@@ -2517,7 +2517,7 @@ extension SteelCPUSolver {
                     !model.clampsExplicitDriveEffort[d] && model.effortLimit[d].isFinite
                     && model.effortLimit[d] > 0
                     && model.targetKe[d] * dt + model.targetKd[d] > 0
-                if frac == .infinity || (boundedDrive && options.fuseJointVelocityLimits) { continue }
+                if frac == .infinity || (boundedDrive && options.fuseJointVelocityLimits && closureDirectPlan == nil) { continue }
                 if !boundedDrive, frac > 0, abs(vHat[d]) < frac * limit { continue }
                 guard reserveRows(world: w, count: 2, jointFamily: isFreeRigidOrStatic(Int(model.jointChild[j])) ? 1 : 0) else { continue }
                 for sign in [Float(1), -1] {
@@ -2683,6 +2683,10 @@ extension SteelCPUSolver {
                     precondition(n <= 6, "closure block exceeds 6 rows")
                     let identity = rowIdentity[w][first]
                     let c = (identity - contactPairWarmCapacity * SteelWarmLayout.rowsPerPair) / 6
+                    if let plan = closureDirectPlan, plan.isFactoredClosure[c] {
+                        first = end
+                        continue
+                    }
                     let matrix = factors.baseAddress! + c * 36
                     for a in 0..<n {
                         let rowA = first + a
@@ -3579,7 +3583,8 @@ extension SteelCPUSolver {
                 }
 
                 func clampDrivenSpeeds() {
-                    guard options.fuseJointVelocityLimits, options.velocityLimitActivationFraction.isFinite,
+                    guard options.fuseJointVelocityLimits, closureDirectPlan == nil,
+                          options.velocityLimitActivationFraction.isFinite,
                           !speedLimitedArticulations.isEmpty else { return }
                     for i in 0..<r.limitEnd where r.type[i] == .drive {
                         let limit = r.depenetration[i]
@@ -3770,6 +3775,11 @@ extension SteelCPUSolver {
         // PGS skips them, and replaces the mechanism's Y block with K^-1 J^T before warm-start
         // realization and the regular MF-GS sweep.
         let directClosureStates = solveDirectClosuresCPU(unbiased: false)
+        // Refactor unfactored closure blocks against the coupled Y and diag (matching Metal's
+        // post-direct steel_prepare_closures pass).
+        if !directClosureStates.isEmpty {
+            prepareClosureFactors()
+        }
         // Realize warm-started impulses in the velocity state so the first
         // GS residuals see them (PGS accumulates against the live v).
         start = DispatchTime.now().uptimeNanoseconds

@@ -544,13 +544,24 @@ public struct SteelClosureDirectModelPlan: Sendable {
         guard !model.closureBodyA.isEmpty else { return nil }
 
         // Group eligible closures by articulation.
+        let prescribedArt: [Bool] = (0..<model.articulationCount).map { art in
+            let jStart = Int(model.articulationJointStart[art])
+            let jEnd = Int(model.articulationJointStart[art + 1])
+            return (jStart..<jEnd).contains { model.jointIsPrescribed($0) }
+        }
         var closuresByArt = [[Int]](repeating: [], count: model.articulationCount)
         var isFactored = [Bool](repeating: false, count: model.closureBodyA.count)
         for c in 0..<model.closureBodyA.count {
             let bodyA = Int(model.closureBodyA[c])
             let bodyB = Int(model.closureBodyB[c])
             guard bodyB >= 0 else { continue }
+            // Keep retargetable grasp slots (compiled released on a placeholder body and retargeted
+            // at runtime via setCoupling) on the iterative closure path.
+            if c < model.closureStartsReleased.count && model.closureStartsReleased[c] != 0 { continue }
             let artB = Int(model.jointArticulation[bodyB])
+            // Exclude prescribed/kinematic articulations (whose Metal mass factor is an identity placeholder).
+            if prescribedArt[artB] { continue }
+            if bodyA >= 0 && prescribedArt[Int(model.jointArticulation[bodyA])] { continue }
             let sameOrWorld = bodyA < 0 || Int(model.jointArticulation[bodyA]) == artB
             let hasRotor = model.closureArmature[c] > 0 || model.closureDamping[c] > 0
             // Rotor closures carry explicit physical inertia impedance; keep them on the PGS block path.
