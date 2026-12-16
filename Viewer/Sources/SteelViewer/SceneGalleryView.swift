@@ -121,7 +121,8 @@ private struct GalleryGrid: View {
                             isCurrent: entry.name == gallery.scene?.entry.name)
                     }
                     .buttonStyle(GalleryCardStyle())
-                    .onAppear { thumbnails.prioritize(entry.name) }
+                    .onAppear { thumbnails.cardAppeared(entry.name) }
+                    .onDisappear { thumbnails.cardDisappeared(entry.name) }
                 }
             }
         }
