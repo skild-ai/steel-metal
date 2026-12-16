@@ -69,7 +69,7 @@ public struct SceneDescription: Sendable {
 
     /// Solver settings. The compiler writes `contactMargin` (from the shapes' gaps) and, when free
     /// bodies set it, `angularDamping`; everything else is passed through.
-    public struct Solver: Sendable {
+    public struct Solver: Sendable, Codable {
         public var solveMode: SteelSolveMode
         public var options: SteelOptions
         public var articulatedContactResponse: SteelArticulatedContactResponse

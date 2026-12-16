@@ -1844,6 +1844,19 @@ kernel void steel_publish_prescribed_motion(
 }
 #endif
 
+// Body orientations in the authored link frames: the compiled (principal-axes) orientation turned
+// back by each body's link frame, the inverse of its principal rotation. Without link frames the
+// compiled orientation is copied as is.
+kernel void steel_publish_link_rotations(
+    const device float4* rotations [[buffer(0)]],
+    const device float4* linkFrames [[buffer(1)]],
+    device float4* linkRotations [[buffer(2)]],
+    constant uint2& shape [[buffer(3)]],  // bodies, has link frames
+    uint body [[thread_position_in_grid]]) {
+    if (body >= shape.x) return;
+    linkRotations[body] = shape.y != 0u ? qmul(rotations[body], linkFrames[body]) : rotations[body];
+}
+
 
 // The recorded mass pullback reads the same packed articulation topology.
 #if !STEEL_RECORD_PULLBACK
@@ -7092,7 +7105,9 @@ kernel void steel_prepare_closures(constant Params& P [[buffer(0)]],
                     sum -= A[a * n + k] * A[b * n + k];
                 }
                 if (a == b) {
-                    float floor = max(P.cfm, fabs(A[a * n + a]) * 1e-7f);
+                    // Float32 Delassus roundoff on a redundant closure direction is O(1e-6..1e-5) * A_aa;
+                    // a 1e-4 relative pivot floor drops rank-deficient rows instead of dividing by noise.
+                    float floor = max(P.cfm, fabs(A[a * n + a]) * 1e-4f);
                     A[a * n + a] = sum > floor ? sqrt(sum) : -1.0f;
                 } else if (A[b * n + b] < 0) {
                     A[a * n + b] = 0;

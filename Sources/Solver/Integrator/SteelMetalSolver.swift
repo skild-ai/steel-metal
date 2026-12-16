@@ -88,7 +88,11 @@ public typealias SteelMetalContactStream = Scene.RigidContactMetalStream
 /// so command overhead amortizes across the batch. Numerics mirror
 /// `SteelCPUSolver` (the oracle); parity is enforced by tests.
 public final class SteelMetalSolver {
-    public internal(set) var model: SteelModel
+    public internal(set) var model: SteelModel { didSet { modelRevision &+= 1 } }
+    /// Counts changes to `model`.
+    private(set) var modelRevision = 0
+    /// Frames of bodies whose mass properties were edited, in the edits' frame (`setBodyMassProperties`).
+    var authoredBodyFrames: [Int: SteelAuthoredBodyFrames] = [:]
     public let capacity: SteelCapacity
     public let contactStorage: SteelContactStorage
     var hasJointPositionLimits: Bool
@@ -183,6 +187,7 @@ public final class SteelMetalSolver {
     var bDeviceContactParams: MTLBuffer?
     let publishMotion: MTLComputePipelineState
     let publishPrescribedMotion: MTLComputePipelineState?
+    let publishLinkRotations: MTLComputePipelineState
     let dynamics: MTLComputePipelineState
     struct MassFactorDispatch {
         let pipeline: MTLComputePipelineState
@@ -1059,6 +1064,7 @@ public final class SteelMetalSolver {
         publishMotion = try pipeline("steel_publish_motion")
         updateSleep = try pipeline("steel_update_sleep")
         publishPrescribedMotion = model.kinematicRotations.isEmpty ? nil : try pipeline("steel_publish_prescribed_motion")
+        publishLinkRotations = try pipeline("steel_publish_link_rotations")
         dynamics = try pipeline("steel_dynamics")
         parentWrenches = observables.contains(.bodyParentForce) ? try pipeline("steel_parent_wrenches") : nil
         groupedMassFactor = groupedArticulations.isEmpty ? nil : try MassFactorDispatch(
@@ -3078,6 +3084,7 @@ public final class SteelMetalSolver {
         }
         let savedStepCounter = stepCounter
         let savedMassFactorTimeStep = massFactorTimeStep
+        let savedPendingMassWorlds = pendingMassWorlds
         let savedSimulationTime = simulationTime
         var startStep = 0
         while startStep < steps || (steps == 0 && startStep == 0) {
@@ -3086,6 +3093,8 @@ public final class SteelMetalSolver {
             clearSparseGrowDemand()
             stepCounter = savedStepCounter + startStep
             massFactorTimeStep = startStep == 0 ? savedMassFactorTimeStep : dt
+            // Setting the time step drops the pending per-world refreshes; the first step still owes them.
+            if startStep == 0 { pendingMassWorlds = savedPendingMassWorlds }
             simulationTime = savedSimulationTime + Double(startStep) * Double(dt)
             guard let realCommand = queue.makeCommandBuffer() else {
                 throw SteelMetalRunError.commandBufferUnavailable

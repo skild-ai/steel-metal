@@ -121,7 +121,8 @@ private struct GalleryGrid: View {
                             isCurrent: entry.name == gallery.scene?.entry.name)
                     }
                     .buttonStyle(GalleryCardStyle())
-                    .onAppear { thumbnails.prioritize(entry.name) }
+                    .onAppear { thumbnails.cardAppeared(entry.name) }
+                    .onDisappear { thumbnails.cardDisappeared(entry.name) }
                 }
             }
         }
@@ -134,7 +135,7 @@ private struct GalleryCard: View {
     let entry: SceneIndex.Entry
     let thumbnail: GalleryThumbnails.Thumbnail?
     let isCurrent: Bool
-    @State private var pointing = false
+    @ViewState private var pointing = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {

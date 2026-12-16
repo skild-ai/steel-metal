@@ -85,9 +85,9 @@ private struct FrictionEditor: View {
     let override: Float?
     let change: (Float?) -> Void
 
-    @State private var text: String
-    @State private var sliderMaximum: Double
-    @State private var invalid = false
+    @ViewState private var text: String
+    @ViewState private var sliderMaximum: Double
+    @ViewState private var invalid = false
     @FocusState private var editing: Bool
 
     init(original: ClosedRange<Float>, override: Float?, change: @escaping (Float?) -> Void) {

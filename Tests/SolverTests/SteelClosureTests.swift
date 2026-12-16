@@ -485,4 +485,59 @@ final class SteelClosureTests: XCTestCase {
             }
         }
     }
+
+    func testTiltedFourBarZeroCompliancePreservesEnergyAndRotationInvariance() throws {
+        // Issue #100: freely moving parallelogram 4-bar with zero relative closure compliance
+        // must preserve joint rates [7, -7, 7] rad/s across tilted hinge axes on CPU and Metal.
+        let expected: [Float] = [7, -7, 7]
+        let dt: Float = 1.0 / 1200.0
+        for y in [Float(0), 12, 15, 19] {
+            let axis = simd_normalize(F3(0, y, 15))
+            func tr(_ x: Float) -> Transform {
+                Transform(position: F3(x, 0, 0), rotation: Quat(real: 1, imag: .zero))
+            }
+            let body = SteelBody(
+                mass: 0.01, inertia: F3(repeating: 0.01 * 0.05 * 0.05 / 12),
+                com: .zero, shape: .none, friction: 0, restitution: 0)
+            let joints: [SteelJoint] = (0..<3).map { (i: Int) -> SteelJoint in
+                SteelJoint(
+                    type: .revolute, parent: Int32(i - 1), child: Int32(i),
+                    parentAnchor: tr(i == 0 ? 0 : 0.025),
+                    childAnchor: tr(-0.025), axis: axis)
+            }
+            let closure = SteelLoopClosure(
+                bodyA: -1, bodyB: 2, rA: F3(0.05, 0, 0), rB: F3(0.025, 0, 0),
+                lockRotation: false, hingeAxes: (parent: axis, child: axis))
+            let model = SteelModel(
+                articulations: [SteelArticulation(bodies: [body, body, body], joints: joints)],
+                worlds: 1, gravity: .zero, closures: [closure])
+            var options = SteelOptions()
+            options.iterations = 32
+            options.closureCompliance = 0
+
+            var initial = SteelState(model: model)
+            initial.q = [-.pi / 2, .pi / 2, .pi / 2]
+            initial.qd = expected
+
+            var sCPU = initial
+            let cpu = SteelCPUSolver(model: model, options: options)
+            for _ in 0..<150 { cpu.step(&sCPU, dt: dt) }
+            XCTAssertTrue(sCPU.qd.allSatisfy(\.isFinite))
+            for k in 0..<3 {
+                XCTAssertEqual(sCPU.qd[k], expected[k], accuracy: 5e-2, "CPU y=\(y) dof=\(k)")
+            }
+
+            if MTLCreateSystemDefaultDevice() != nil {
+                let gpu = try SteelMetalSolver(model: model, options: options)
+                gpu.upload(initial)
+                try gpu.run(steps: 150, dt: dt)
+                var sGPU = initial
+                gpu.download(into: &sGPU)
+                XCTAssertTrue(sGPU.qd.allSatisfy(\.isFinite))
+                for k in 0..<3 {
+                    XCTAssertEqual(sGPU.qd[k], expected[k], accuracy: 5e-2, "Metal y=\(y) dof=\(k)")
+                }
+            }
+        }
+    }
 }

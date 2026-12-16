@@ -37,6 +37,7 @@ extension SimulationContent {
                 controller: control,
                 visuals: VisualScene(description: replicated, compiled: compiled, textures: textures),
                 draggable: draggable, notes: notes, contacts: compiled.contacts)
+            content.solverBodyOfDescriptionBody = compiled.steelBodyOfSceneBody
             content.collisionVisuals = VisualScene(description: replicated, compiled: compiled, collisionOnly: true)
             return content
         } catch let error as ViewerError {
