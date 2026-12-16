@@ -250,6 +250,24 @@ public enum SteelContactStreamError: Error, CustomStringConvertible, Equatable {
     }
 }
 
+/// An error thrown when a step demanded more contact pairs than `SteelCapacity.maxContactPairsPerWorld`.
+public protocol SteelPairCapacityError: Error {
+    var pairCapacityDemand: Int? { get }
+}
+
+extension SteelContactStreamError: SteelPairCapacityError {
+    public var pairCapacityDemand: Int? {
+        switch self {
+        case let .pairCapacityExceeded(_, demanded, _):
+            return demanded
+        case let .capacityExceeded(demanded, _):
+            return max(1, (demanded + 7) / 8)
+        default:
+            return nil
+        }
+    }
+}
+
 @inline(__always)
 package func steelContactPayloadIsValid(
     _ record: RigidContactRecord,
@@ -511,10 +529,38 @@ public struct SteelCapacity: Sendable, Equatable {
         return SteelCapacity(maxRowsPerWorld: rows, maxContactPairsPerWorld: pairs)
     }
 
+    /// The capacity to retry with after a step demanded `demanded` contact pairs: at least that,
+    /// and at least double the current one (pair overflow may throw on the first pair past the cap).
+    public func grown(toFitPairs demanded: Int) -> SteelCapacity {
+        let current = maxContactPairsPerWorld
+        let pairs = max(demanded, current * 2)
+        return SteelCapacity(
+            maxRowsPerWorld: maxRowsPerWorld,
+            maxContactPairsPerWorld: pairs,
+            constraintFamilies: constraintFamilies)
+    }
+
     /// The row demand behind a row-capacity error from either backend, or nil for any other error.
     public static func rowOverflowDemand(_ error: Error) -> Int? {
         if let usage = (error as? SteelRowCapacityError)?.rowCapacityUsage {
             return usage.map(\.demanded).max() ?? 0
+        }
+        return nil
+    }
+
+    /// The pair demand behind a contact-pair or contact-stream capacity error, or nil for any other error.
+    public static func pairOverflowDemand(_ error: Error) -> Int? {
+        (error as? SteelPairCapacityError)?.pairCapacityDemand
+    }
+
+    /// The grown capacity to retry with when `error` is a row- or pair-capacity overflow, or nil
+    /// for any other error.
+    public func grown(for error: Error) -> SteelCapacity? {
+        if let demanded = Self.rowOverflowDemand(error) {
+            return grown(toFit: demanded)
+        }
+        if let demanded = Self.pairOverflowDemand(error) {
+            return grown(toFitPairs: demanded)
         }
         return nil
     }

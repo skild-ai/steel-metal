@@ -313,10 +313,10 @@ public final class SimulationSession {
                 try solver.advance(frames: 1, substeps: substeps, dt: dt)
                 return
             } catch {
-                guard let demanded = SteelCapacity.rowOverflowDemand(error) else {
+                guard let next = capacity.grown(for: error) else {
                     throw stop("frame \(frame): \(error)")
                 }
-                capacity = capacity.grown(toFit: demanded)
+                capacity = next
                 let replacement = try content.makeSolver(settings: settings, state: state, capacity: capacity)
                 try restoreFriction(on: replacement)
                 solver = replacement
