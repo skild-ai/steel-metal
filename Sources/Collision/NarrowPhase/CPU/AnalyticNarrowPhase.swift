@@ -337,7 +337,58 @@ extension CPUNarrowPhase {
                 if gap <= margin { witnesses.append((gap, key, point)) }
             }
             if let hull {
-                for (key, vertex) in hull.enumerated() { consider(vertex, key) }
+                // Match GPU hull_on_plane: keep the deepest vertex, then spread up to four
+                // contacts over the support patch with depth weighting scaled by both the
+                // contact margin and the hull's tangent-plane extent.
+                let offset = dot(pose.position - plane.position, normal)
+                var deepest = Float.infinity
+                for vertex in hull {
+                    deepest = min(deepest, dot(n, vertex) + offset)
+                }
+                if deepest <= margin {
+                    let half = shape.localBoundsHalf
+                    let tangentExtent = sqrt(max(0, dot(half * half, F3(repeating: 1) - n * n)))
+                    let depthScale = max(PLANE_EPSILON, max(0.1 * margin, 0.02 * tangentExtent))
+                    var selected: [Int] = []
+                    var projections: [F3] = []
+                    for count in 0..<4 {
+                        var best = -Float.infinity
+                        var winner = -1
+                        var bestProjection = F3.zero
+                        for (index, vertex) in hull.enumerated() {
+                            let height = dot(n, vertex)
+                            let gap = height + offset
+                            if gap > margin { continue }
+                            let tangent = vertex - height * n
+                            var score: Float = count == 0 ? -gap : .infinity
+                            var alreadySelected = false
+                            for j in 0..<count {
+                                if index == selected[j] {
+                                    alreadySelected = true
+                                    break
+                                }
+                                let delta = tangent - projections[j]
+                                score = min(score, dot(delta, delta))
+                            }
+                            if alreadySelected { continue }
+                            if count != 0 {
+                                let depthWeight = 1 + max(0, gap - deepest) / depthScale
+                                score /= depthWeight * depthWeight
+                            }
+                            if score > best {
+                                best = score
+                                winner = index
+                                bestProjection = tangent
+                            }
+                        }
+                        if winner < 0 || (count != 0 && best <= PLANE_EPSILON * PLANE_EPSILON) {
+                            break
+                        }
+                        selected.append(winner)
+                        projections.append(bestProjection)
+                        consider(hull[winner], winner)
+                    }
+                }
             } else {
                 switch shape.shape {
                 case .sphere: consider(-n * (0.5 * size.x), 0)
