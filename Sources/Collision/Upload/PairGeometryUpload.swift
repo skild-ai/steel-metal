@@ -155,12 +155,25 @@ struct PairGeometryUpload {
             vertAdjRanges.append(SIMD2(UInt32(vertAdjNeighbors.count), UInt32(neighbors[v].count)))
             vertAdjNeighbors.append(contentsOf: neighbors[v])
         }
+        var seed: UInt32 = 0
+        var hasSeed = false
+        for i in 0..<source.count where !neighbors[i].isEmpty {
+            if !hasSeed {
+                seed = UInt32(i)
+                hasSeed = true
+            } else {
+                let a = source[i], b = source[Int(seed)]
+                if a.x > b.x || (a.x == b.x && (a.y > b.y || (a.y == b.y && a.z > b.z))) {
+                    seed = UInt32(i)
+                }
+            }
+        }
         var low = SIMD3<Double>(repeating: 1e30), high = SIMD3<Double>(repeating: -1e30)
         for v in source {
             low = simd.min(low, SIMD3<Double>(v))
             high = simd.max(high, SIMD3<Double>(v))
         }
-        hullBounds += [SIMD4(F3((low + high) / 2), 0), SIMD4(F3((high - low) / 2), 0)]
+        hullBounds += [SIMD4(F3((low + high) / 2), Float(bitPattern: seed)), SIMD4(F3((high - low) / 2), 0)]
         hulls.append(SIMD4(UInt32(vertices.count), UInt32(source.count), UInt32(facePlanes.count), UInt32(faceCount)))
         for f in 0..<faceCount {
             faces.append(SIMD2(UInt32(faceVertices.count) + faceStart[f], faceStart[f + 1] - faceStart[f]))

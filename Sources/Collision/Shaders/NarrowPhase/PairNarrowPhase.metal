@@ -67,6 +67,7 @@ struct SerialPairScene {
     uint4 edge(uint hull, uint k) const { return edges[hull_edges[hull].x + k]; }
     float3 hull_centre(uint hull) const { return bounds[hull * 2u].xyz; }
     float3 hull_half(uint hull) const { return bounds[hull * 2u + 1u].xyz; }
+    uint hull_seed(uint hull) const { return as_type<uint>(bounds[hull * 2u].w); }
     uint2 vert_adj_range(uint hull, uint v) const { return vert_adj_ranges[hulls[hull].x + v]; }
     uint vert_adj_neighbor(uint k) const { return vert_adj_neighbors[k]; }
 
@@ -148,7 +149,8 @@ inline void npFinalizePairManifold(thread const SerialPairScene& found, thread c
         distinct = distinct || any(found.normals[i] != found.normals[0]);
     }
     // One manifold normal, unless a pair's contacts carry different ones (a capsule line).
-    NPManifoldView view{found.contacts, nullptr, found.count, -found.normals[0],
+    NPManifoldView view{found.contacts, nullptr, found.count,
+                        found.count > 0 ? -found.normals[0] : float3(0, 0, 1),
                         distinct ? found.normals : nullptr};
     npKeepWithinGaps(view, p, margins, P, colliderFriction, velAng);
     // A centred standalone sphere keeps a world-space anchor offset so it can roll.

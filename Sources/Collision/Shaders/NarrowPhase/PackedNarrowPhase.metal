@@ -601,7 +601,7 @@ struct PackedNarrowPhase {
     void emit(uint sa, uint sb, float3 p, float3 n, float phi, uint key) { scene.emit(sa, sb, p, n, phi, key); }
 
 #if HAS_VERT_ADJ
-    uint hull_edge_seed(uint hull) const { return edge_count(hull) > 0u ? edge(hull, 0u).x : 0u; }
+    uint hull_edge_seed(uint hull) const { return scene.hull_seed(hull); }
 #endif
 
     // The largest, over this lane's faces of A, of the least distance of B's vertices to the face.
@@ -1834,31 +1834,13 @@ struct PackedNarrowPhase {
                 return;
             }
             // Fast O(V_A + V_B) MPR rejection before O(F_A * V_B + F_B * V_A) face queries:
-            // separated broadphase pairs exit in a few support queries instead of scanning all faces.
+            // separated dynamic broadphase pairs exit in a few support queries instead of scanning
+            // all faces. Fixed-support pairs keep the face queries (use_plane can still emit at
+            // threshold even when MPR misses or hits its iteration cap).
             m_large = portal_refinement(ha, hb, rBA, tBA, 0.5f * max(threshold, 0.0f), lane, material_large);
-            if (agree(lane, m_large.w < 0.0f)) {
-                return;
-            }
-            // For shallow contacts between non-fixed large hulls, MPR cannot exit the far side of
-            // a thin wall, so skip the O(F_A * V_B + F_B * V_A) face queries completely.
             const bool has_fixed = agree(lane, scene.fixed(sa) || scene.fixed(sb));
-            if (!has_fixed) {
-                const float3 n = -m_large.xyz;
-                const float3 s_hb = steel_portal::support_vertex<SOLO>(scene, hb, rotate_inverse(rBA, -n), lane);
-                const float3 s_ha = steel_portal::support_vertex<SOLO>(scene, ha, n, lane);
-                const float sep = dot(n, tBA) + dot(n, rotate(rBA, s_hb)) - dot(n, s_ha);
-                if (agree(lane, sep > threshold)) {
-                    return;
-                }
-                const float min_half = min(min(ha_h.x, min(ha_h.y, ha_h.z)), min(hb_h.x, min(hb_h.y, hb_h.z)));
-                if (agree(lane, -sep < 0.5f * min_half)) {
-                    if (lane == 0u) {
-                        queue_manifold(sa, sb, geometry(sa), geometry(sb), pa, qa, rBA, tBA,
-                                       material_large.a, material_large.b, n, threshold);
-                        job.portal = true;
-                    }
-                    return;
-                }
+            if (!has_fixed && agree(lane, m_large.w < 0.0f)) {
+                return;
             }
         }
 
