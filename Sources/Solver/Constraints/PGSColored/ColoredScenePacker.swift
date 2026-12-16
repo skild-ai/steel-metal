@@ -1102,9 +1102,9 @@ public enum ColoredScenePacker {
             if frictionMode != 0 {
                 throw ColoredSceneError.unsupported("pinchBlocks requires a decoupled friction model")
             }
-            if angularArticulated {
+            if angular || torsion {
                 throw ColoredSceneError.unsupported(
-                    "pinchBlocks is incompatible with articulated angular friction (shared Coulomb budget)")
+                    "pinchBlocks is incompatible with angular or torsional contact friction")
             }
         }
         var constants: [String: Double] = [

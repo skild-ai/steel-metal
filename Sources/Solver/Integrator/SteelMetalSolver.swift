@@ -1720,11 +1720,9 @@ public final class SteelMetalSolver {
         // Enable GPU-resident pinch blocks when opted in (SteelOptions.pinchBlocks) and the world
         // has an articulated pinch topology: >= 2 articulations with at least one non-free
         // articulation (Newton's _worlds_can_pinch) and <= 1024 DOFs/world.
-        // PinchBlocks only solves linear 3-DOF normal+tangent rows (ROW_CONTACT + ROW_FRICTION),
-        // leaving torsional/rolling rows (ROW_TORSION, ROW_ROLLING, ROW_SPIN) to PGS sweeps,
-        // so torsional friction is supported rather than silently disabling pinch blocks.
-        // Explicit opt-in with genuinely incompatible contact models throws instead of silently
-        // turning pinchBlocks into a no-op.
+        // Explicit opt-in with incompatible contact models (compliance, coupled friction,
+        // adhesion, contact torsion) or > 1024 DOFs/world throws instead of silently turning
+        // pinchBlocks into a no-op.
         var artsPerWorld = [Int](repeating: 0, count: max(model.worldCount, 1))
         var hasNonFreeArt = false
         for a in 0..<model.articulationCount {
