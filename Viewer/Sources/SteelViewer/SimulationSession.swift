@@ -31,6 +31,8 @@ public final class SimulationSession {
 
     /// The mouse spring, while a body is grabbed; it acts from the next substep on.
     public private(set) var spring: MouseSpring?
+    /// Interactive keyboard arm controller when a fixed-base driven arm is present.
+    public let armController: ArmKeyboardController?
     /// The solver settings in effect (`apply(_:)` changes them).
     public private(set) var settings: SimulationSettings
     /// What the last `apply(_:)` did, in words (nil before any change).
@@ -97,7 +99,16 @@ public final class SimulationSession {
             let rotations = device.makeBuffer(length: bytes, options: .storageModeShared)
         else { throw ViewerError.simulation("cannot allocate the session's pose buffers") }
         poseCopy = SteelPoseTarget(positions: positions, rotations: rotations, posesPerWorld: content.bodiesPerWorld)
+        if let model = content.model {
+            armController = ArmKeyboardController(
+                model: model, jointNames: content.solverJointNames, bodyNames: content.solverBodyNames)
+        } else {
+            armController = nil
+        }
         solver = try content.makeSolver(settings: settings, state: content.initialState, capacity: content.capacity)
+        if let armController, let kinematics {
+            armController.reset(state: state, kinematics: kinematics)
+        }
     }
 
     public var name: String { content.name }
@@ -137,11 +148,29 @@ public final class SimulationSession {
     /// Whether the content lets the mouse spring pull solver body `body` (global index).
     public func canGrab(body: Int) -> Bool { content.canGrab(body: body) }
 
+    /// Whether the loaded scene contains a controllable robot arm.
+    public var hasArmControl: Bool { armController != nil }
+
+    /// Current status of the interactive arm controller, if an arm is present.
+    public var armControlStatus: ArmControlStatus? { armController?.status }
+
+    public func setArmControlInput(_ input: ArmControlInput) {
+        armController?.setInput(input)
+    }
+
+    public func performArmControlAction(_ action: ArmControlAction) {
+        guard let armController, let kinematics else { return }
+        armController.perform(action, state: state, kinematics: kinematics)
+    }
+
     /// Back to the initial state with cleared solver history; the controller is prepared again.
     public func reset() throws {
         state = content.initialState
         spring = nil
         springForces = []
+        if let armController, let kinematics {
+            armController.reset(state: state, kinematics: kinematics)
+        }
         do {
             try content.controller?.prepare(for: layout)
             try solver.upload(state)
@@ -251,16 +280,26 @@ public final class SimulationSession {
             let count =
                 spring != nil && !pulledBySolver
                 ? 1
-                : content.controller != nil ? content.controlSubsteps - done % content.controlSubsteps : substeps - done
+                : (content.controller != nil || armController != nil)
+                    ? content.controlSubsteps - done % content.controlSubsteps
+                    : substeps - done
             var controlsChanged = removeSpringForces()
-            if let controller = content.controller, done % content.controlSubsteps == 0 {
-                controller.control(
-                    ControlTime(
-                        time: state.time, step: controlStep,
-                        period: Double(content.controlSubsteps) * Double(solverDt)),
-                    state: &state, layout: layout)
-                controlStep += 1
-                controlsChanged = true
+            if done % content.controlSubsteps == 0 {
+                let controlPeriod = Double(content.controlSubsteps) * Double(solverDt)
+                if let controller = content.controller {
+                    controller.control(
+                        ControlTime(
+                            time: state.time, step: controlStep,
+                            period: controlPeriod),
+                        state: &state, layout: layout)
+                    controlStep += 1
+                    controlsChanged = true
+                }
+                if let armController, let kinematics,
+                    armController.apply(dt: Float(controlPeriod), state: &state, kinematics: kinematics)
+                {
+                    controlsChanged = true
+                }
             }
             if !pulledBySolver { controlsChanged = try applySpringForces() || controlsChanged }
             do {

@@ -107,6 +107,10 @@ public final class SessionPlayer: Player {
 
     public var pullLine: PullLine? { pull.map { $0.line(pose: shownPoses[$0.body]) } }
 
+    public var hasArmControl: Bool { session.hasArmControl }
+    public func setArmControlInput(_ input: ArmControlInput) { session.setArmControlInput(input) }
+    public func performArmControlAction(_ action: ArmControlAction) { session.performArmControlAction(action) }
+
     public func reset() {
         pull = nil
         do {
@@ -138,6 +142,7 @@ public final class SessionPlayer: Player {
         status.notices = session.notices
         status.millisecondsPerFrame = known(stats.millisecondsPerFrame)
         status.canPull = canPullAny
+        status.armControl = session.armControlStatus
         return status
     }
 }

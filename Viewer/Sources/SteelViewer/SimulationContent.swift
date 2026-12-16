@@ -39,6 +39,9 @@ public struct SimulationContent {
     public var controller: Controller?
     /// Maps authored bodies to solver bodies for picking an object in an imported description.
     package var solverBodyOfDescriptionBody: [Int] = []
+    /// Optional solver-indexed joint and body names for arm/gripper auto-detection.
+    package var solverJointNames: [String] = []
+    package var solverBodyNames: [String] = []
     public var visuals: VisualScene
     /// Which bodies the mouse spring may pull, for content from a model.
     public var draggable: DragPolicy

@@ -36,6 +36,14 @@ public protocol Player: AnyObject {
     var pullLine: PullLine? { get }
     /// Stops background work (a simulation thread) when the viewer closes.
     func stop()
+
+    // Interactive arm keyboard control (WASDQE end-effector + R/F gripper).
+    /// Whether the loaded scene contains a controllable robot arm.
+    var hasArmControl: Bool { get }
+    /// Updates the continuous arm velocity / gripper input from held keys.
+    func setArmControlInput(_ input: ArmControlInput)
+    /// Triggers a one-shot arm action (toggle gripper, resync target, cycle arm).
+    func performArmControlAction(_ action: ArmControlAction)
 }
 
 extension Player {
@@ -48,6 +56,9 @@ extension Player {
     public func release() {}
     public var pullLine: PullLine? { nil }
     public func stop() {}
+    public var hasArmControl: Bool { false }
+    public func setArmControlInput(_ input: ArmControlInput) {}
+    public func performArmControlAction(_ action: ArmControlAction) {}
 }
 
 /// What the heads-up display shows.
@@ -81,6 +92,8 @@ public struct PlayerStatus: Equatable {
     public var notices: [String] = []
     /// Whether the mouse spring may pull any body.
     public var canPull = false
+    /// Interactive keyboard arm controller status when an arm is present in the scene.
+    public var armControl: ArmControlStatus?
 
     public init(
         title: String, backend: String, worlds: Int, time: Double, frame: Int,
