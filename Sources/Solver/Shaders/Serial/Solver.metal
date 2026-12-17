@@ -3723,9 +3723,17 @@ inline void steel_write_closure_rows(int c,
 #endif
         float3 relOmega = omegaB - omegaA;
         int artA = bodyA >= 0 ? jointArticulation[bodyJoint[bodyA]] : -1;
+        // Every row in this block owns the same endpoint slots, even for
+        // inactive material axes. Coloring and dense block scatter both use
+        // the first row's support. BEGIN_ROW keeps disabled Jacobians zero.
+        int artB = jointArticulation[bodyJoint[bodyB]];
+        int firstArt = bodyA >= 0 ? artA : artB;
+        int4 support = int4(artDofStart[firstArt], artDofCount[firstArt], -1, 0);
+        if (artB != firstArt) support.zw = int2(artDofStart[artB], artDofCount[artB]);
         for (int axis = 0; axis < 3; axis++) {
             BEGIN_ROW();
             int gi = w * MAX_ROWS + count;
+            for (int k = 0; k < 4; ++k) rowBlockMeta[gi * 8 + k] = support[k];
             device float* Jr = J + uint(count) * rowStep;
             float ke = closures[c].cableKeLin[axis];
             float kd = closures[c].cableKdLin[axis];
@@ -3741,8 +3749,6 @@ inline void steel_write_closure_rows(int c,
                     int art = jointArticulation[joint];
                     int slot = (sd == 1 && bodyA >= 0 && art != artA) ? 1 : 0;
                     int artBase = artDofStart[art];
-                    rowBlockMeta[gi * 8 + slot * 2 + 0] = artBase;
-                    rowBlockMeta[gi * 8 + slot * 2 + 1] = artDofCount[art];
                     device float* Jb = Jr + slot * BLOCK_DOFS;
                     float3 rel = pB - artOrigin[art].xyz;
                     int jj = joint;
@@ -3773,6 +3779,7 @@ inline void steel_write_closure_rows(int c,
         for (int axis = 0; axis < 3; axis++) {
             BEGIN_ROW();
             int gi = w * MAX_ROWS + count;
+            for (int k = 0; k < 4; ++k) rowBlockMeta[gi * 8 + k] = support[k];
             device float* Jr = J + uint(count) * rowStep;
             float ke = closures[c].cableKeAng[axis];
             float kd = closures[c].cableKdAng[axis];
@@ -3790,8 +3797,6 @@ inline void steel_write_closure_rows(int c,
                     int art = jointArticulation[joint];
                     int slot = (sd == 1 && bodyA >= 0 && art != artA) ? 1 : 0;
                     int artBase = artDofStart[art];
-                    rowBlockMeta[gi * 8 + slot * 2 + 0] = artBase;
-                    rowBlockMeta[gi * 8 + slot * 2 + 1] = artDofCount[art];
                     device float* Jb = Jr + slot * BLOCK_DOFS;
                     int jj = joint;
                     while (jj >= 0) {
@@ -7646,6 +7651,9 @@ kernel void steel_prepare_closures(constant Params& P [[buffer(0)]],
 #ifndef STEEL_WORLD_LANES
 #define STEEL_WORLD_LANES 32
 #endif
+#ifndef STEEL_COLOR_GROUPS
+#define STEEL_COLOR_GROUPS 1
+#endif
 // Factor rows are zero-padded to ROW_BATCH entries; one world a lane, the
 // solve loads that many straight-line, in the scope that uses them.
 constant constexpr int ROW_BATCH = BLOCK_DOFS < 16 ? BLOCK_DOFS : 16;
@@ -7800,12 +7808,16 @@ template <int Lanes> inline uint steel_lane_first(uint x, uint lane) {
 // the nonzero entries of Z = J L^-1, (value, world dof) pairs packed into the
 // row's rowY slice, their count in meta word 7; Z serves as both J and Y.
 // Otherwise two dense blocks of J and Y, as rowBlockMeta places them.
+// One lane computes each closure residual even in a cooperative solve.
+// Only use padded entries with exclusive access to the world. Their index
+// is zero, and another color worker may be updating velocity zero.
 template <int Lanes, typename Velocity, typename RM, typename RJ>
 inline float steel_row_dot(int gi, RM meta, RJ J, int dofBase, uint lane, Velocity v) {
     float partial = 0;
 #if STEEL_FACTOR_ROWS
-    int n = Lanes == 1 && !STEEL_ROW_TAIL ? 0 : meta[gi * 8 + 7];
-    if (Lanes == 1) {
+    constexpr bool padded = Lanes == 1 && STEEL_COLOR_GROUPS == 1;
+    int n = padded && !STEEL_ROW_TAIL ? 0 : meta[gi * 8 + 7];
+    if (padded) {
         // One lane a world. A row's entries load straight-line into registers
         // in this scope (zero past its count): kept in a struct or behind a
         // loop of unknown length they went to per-thread memory, and long rows
@@ -7850,8 +7862,9 @@ template <int Lanes, typename Velocity, typename RM, typename RY>
 inline void steel_row_add(int gi, float impulse, RM meta, RY Y, int dofBase, uint lane,
                           Velocity v) {
 #if STEEL_FACTOR_ROWS
-    int n = Lanes == 1 && !STEEL_ROW_TAIL ? 0 : meta[gi * 8 + 7];
-    if (Lanes == 1) {
+    constexpr bool padded = Lanes == 1 && STEEL_COLOR_GROUPS == 1;
+    int n = padded && !STEEL_ROW_TAIL ? 0 : meta[gi * 8 + 7];
+    if (padded) {
         float2 e[ROW_BATCH];
 #pragma unroll
         for (int j = 0; j < ROW_BATCH; j++)
@@ -9459,6 +9472,12 @@ inline void steel_clamp_driven_speeds(int m, uint w, int dofBase, uint lane,
 }
 #endif
 
+// A worker sees rows in color order, which need not be their original
+// order. Break ties by row both locally and across SIMD groups.
+inline bool steel_friction_peak(float squared, int pair, float peakSquared, int peakPair) {
+    return squared > peakSquared || (squared == peakSquared && pair < peakPair);
+}
+
 template <int Lanes = 32, typename Velocity, typename Scratch, typename Lambdas, typename RM, typename RJ, typename RY, typename RF, typename RI, typename Units>
 inline void steel_gs_iterations(int m,
                                 uint w,
@@ -9623,7 +9642,7 @@ inline void steel_gs_iterations(int m,
                         float2 twoSweeps = delta + previousDelta;
                         reversed = dot(twoSweeps, twoSweeps) < 0.25f * min(squared, dot(previousDelta, previousDelta));
                     }
-                    if (squared > peakSquared) {
+                    if (steel_friction_peak(squared, i, peakSquared, peakPair)) {
                         peakSquared = squared;
                         peakPair = i;
                         peakDelta = delta;
@@ -9669,7 +9688,7 @@ inline void steel_gs_iterations(int m,
                 threadgroup float* p = closureScratch + 12 + 5 * k;
                 int pair = as_type<int>(p[1]);
                 // The first maximum in row order wins, as in the serial sweep.
-                if (p[0] > peakSquared || (p[0] == peakSquared && pair < peakPair)) {
+                if (steel_friction_peak(p[0], pair, peakSquared, peakPair)) {
                     peakSquared = p[0];
                     peakPair = pair;
                     peakDelta = float2(p[2], p[3]);

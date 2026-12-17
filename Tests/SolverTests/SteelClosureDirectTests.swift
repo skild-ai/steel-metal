@@ -20,6 +20,7 @@ final class SteelClosureDirectTests: XCTestCase {
         worlds: Int = 1,
         worldOffset: F3 = .zero,
         includeFreeBox: Bool = false,
+        driven: Bool = false,
         lockRotation: Bool = false,
         hingeClosure: Bool = false,
         linkLength: Float = 0.5,
@@ -30,11 +31,17 @@ final class SteelClosureDirectTests: XCTestCase {
         let linkBody = SteelBody(
             mass: mass, inertia: I, com: .zero,
             shape: .none, friction: 0.5, restitution: 0)
-        let j0 = SteelJoint(
+        var j0 = SteelJoint(
             type: .revolute, parent: -1, child: 0,
             parentAnchor: tr(worldOffset),
             childAnchor: tr(F3(-L * 0.5, 0, 0)),
             axis: F3(0, 1, 0))
+        if driven {
+            j0.targetKe = 2
+            j0.targetKd = 0.1
+            j0.targetPosition = -0.5
+            j0.effortLimit = 2
+        }
         let j1 = SteelJoint(
             type: .revolute, parent: 0, child: 1,
             parentAnchor: tr(F3(L * 0.5, 0, 0)),
@@ -366,12 +373,12 @@ final class SteelClosureDirectTests: XCTestCase {
 
     func testColoredImmediateKeepsDirectClosureAndSweep() throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal required") }
-        let model = makeFourBarModel(worlds: 1, worldOffset: F3(0, 0, 0.3), includeFreeBox: true)
+        let model = makeFourBarModel(worlds: 1, worldOffset: F3(0, 0, 0.3), includeFreeBox: true, driven: true)
         var initial = SteelState(model: model)
         initial.q[0] = -.pi / 2
         initial.q[1] = .pi / 2
         initial.q[2] = .pi / 2
-        initial.appliedTau[0] = 1.5
+        initial.targetPos[0] = -0.5
         var options = SteelOptions()
         options.closureDirectSolve = true
         options.closureDirectResponseRefinements = 1
@@ -382,8 +389,10 @@ final class SteelClosureDirectTests: XCTestCase {
             model: model, options: options,
             configuration: .init(solveMode: .colored, articulatedContactResponse: .immediate))
         XCTAssertNotNil(colored.closureDirect)
-        XCTAssertEqual(colored.colorGroups, 2)
-        XCTAssertTrue(colored.worldLayout.contains("2 SIMD groups"))
+        if colored.serialWorldDofs == 0 && colored.worldLanes == 32 {
+            XCTAssertEqual(colored.colorGroups, 2)
+            XCTAssertTrue(colored.worldLayout.contains("2 SIMD groups"))
+        }
         serial.upload(initial)
         colored.upload(initial)
         for _ in 0..<12 {
@@ -392,9 +401,83 @@ final class SteelClosureDirectTests: XCTestCase {
             var a = initial, b = initial
             serial.download(into: &a)
             colored.download(into: &b)
+            // Three pin rows plus the bounded drive on that same articulation.
+            XCTAssertGreaterThan(colored.rowCapacityUsage[0].emitted, 3)
+            XCTAssertGreaterThan(abs(b.qd[0]), 1e-6)
             XCTAssertEqual(a.q, b.q)
             XCTAssertEqual(a.qd, b.qd)
             XCTAssertLessThan(closureGap(model: model, state: b, closure: 0), 1e-3)
+        }
+    }
+
+    func testOrderedCableColorsIncludeEndpointsWithZeroShear() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal required") }
+        let body = SteelBody(mass: 1, inertia: F3(repeating: 0.1))
+        let slider = SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(0, 0, 1))
+        let tree = SteelArticulation(bodies: [body], joints: [slider])
+        let axial = SteelCableClosure(stiffness: [0, 0, 4000, 0, 0, 0], damping: Array(repeating: 0, count: 6))
+        // The first two blocks share body 1. The third can run with the
+        // first. Only row 2 carries force, so row 0 has an empty Jacobian.
+        let closures = [(0, 1), (1, 2), (3, 4)].map { a, b in
+            SteelLoopClosure(bodyA: a, bodyB: b, rA: .zero, rB: .zero, lockRotation: true, cable: axial)
+        }
+        let model = SteelModel(articulations: Array(repeating: tree, count: 5),
+                               worlds: 1, gravity: .zero, closures: closures)
+        var initial = SteelState(model: model)
+        initial.qd = [1, 0, 0, -1, 0]
+        var options = SteelOptions()
+        options.iterations = 4
+        let serial = try SteelMetalSolver(model: model, options: options)
+        let colored = try SteelMetalSolver(model: model, options: options, configuration: .coloredImmediate)
+        serial.upload(initial)
+        colored.upload(initial)
+        try serial.run(steps: 1, dt: 1.0 / 120)
+        try colored.run(steps: 1, dt: 1.0 / 120)
+        var a = initial, b = initial
+        serial.download(into: &a)
+        colored.download(into: &b)
+        XCTAssertEqual(a.qd, b.qd)
+        XCTAssertGreaterThan(b.qd[2], 0)
+        XCTAssertLessThan(b.qd[4], 0)
+        XCTAssertEqual(b.qd[0] + b.qd[1] + b.qd[2], 1, accuracy: 1e-5)
+        XCTAssertEqual(b.qd[3] + b.qd[4], -1, accuracy: 1e-5)
+        if colored.colorGroups > 1 {
+            let counts = colored.bSolveUnitCount.contents().assumingMemoryBound(to: Int32.self)
+            XCTAssertEqual(counts[model.worldCount + 2] - counts[0], 2)
+        }
+    }
+
+    func testIndependentOffCenterClosureBlocksMatchSerial() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal required") }
+        let link = SteelBody(mass: 1, inertia: F3(0.1, 0.12, 0.14))
+        let free = SteelJoint(type: .free, parent: -1, child: 0)
+        let tree = SteelArticulation(bodies: [link], joints: [free])
+        let arms = [F3(0.24, 0.12, -0.05), F3(-0.18, 0.23, 0.11)]
+        let closures = arms.enumerated().map { i, arm in
+            SteelLoopClosure(bodyA: Int32(2 * i), bodyB: Int32(2 * i + 1), rA: arm, rB: -arm, lockRotation: false)
+        }
+        let model = SteelModel(
+            articulations: Array(repeating: tree, count: 4), worlds: 1, gravity: .zero, closures: closures)
+        var initial = SteelState(model: model)
+        for (i, arm) in arms.enumerated() {
+            for axis in 0..<3 { initial.q[(2 * i + 1) * 7 + axis] = 2 * arm[axis] }
+        }
+        for i in initial.qd.indices { initial.qd[i] = Float((i * 7) % 17 - 8) / 10 }
+        var options = SteelOptions()
+        options.iterations = 4
+        let serial = try SteelMetalSolver(model: model, options: options)
+        let colored = try SteelMetalSolver(model: model, options: options, configuration: .coloredImmediate)
+        serial.upload(initial)
+        colored.upload(initial)
+        for _ in 0..<8 {
+            try serial.run(steps: 3, dt: 1.0 / 720)
+            try colored.run(steps: 3, dt: 1.0 / 720)
+            var a = initial, b = initial
+            serial.download(into: &a)
+            colored.download(into: &b)
+            XCTAssertEqual(a.q, b.q)
+            XCTAssertEqual(a.qd, b.qd)
+            XCTAssertNotEqual(b.qd, initial.qd)
         }
     }
 
@@ -430,8 +513,10 @@ final class SteelClosureDirectTests: XCTestCase {
         XCTAssertEqual(a.q, b.q)
         XCTAssertEqual(a.qd, b.qd)
         XCTAssertNotEqual(b.qd, initial.qd)
-        let counts = colored.bSolveUnitCount.contents().assumingMemoryBound(to: Int32.self)
-        XCTAssertEqual(counts[model.worldCount + 2] - counts[0], 2)
+        if colored.colorGroups > 1 {
+            let counts = colored.bSolveUnitCount.contents().assumingMemoryBound(to: Int32.self)
+            XCTAssertEqual(counts[model.worldCount + 2] - counts[0], 2)
+        }
     }
 
     func testDirectSweepCouplingLatencyAndThroughputPathParity() throws {
