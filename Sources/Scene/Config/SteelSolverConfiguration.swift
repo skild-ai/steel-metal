@@ -11,6 +11,15 @@ public enum SteelSolveMode: String, Codable, Sendable, CaseIterable, Hashable {
     /// Independent blocks may run together. Immediate response conflicts on articulations,
     /// propagation on responding bodies (Documentation/Modes.md).
     case colored
+
+    /// Preserve the existing scene default unless the authored closure solver
+    /// requires generalized-coordinate rows. An explicit response wins.
+    package func defaultResponse(for options: SteelOptions?) -> SteelArticulatedContactResponse {
+        if self == .serial || options?.closureDirectSolve == true || options?.closureEigenbasis == true {
+            return .immediate
+        }
+        return .propagation
+    }
 }
 
 /// Newton `SolverSteel(articulated_contact_response=...)`: how contacts of
@@ -66,7 +75,9 @@ public struct SteelSolverConfiguration: Sendable, Hashable, CustomStringConverti
     /// Every configuration supported by SteelMetalSolver.
     public static let all: [SteelSolverConfiguration] = [immediate, propagation, coloredImmediate]
 
-    public var description: String { solveMode == .serial ? articulatedContactResponse.rawValue : "colored " + articulatedContactResponse.rawValue }
+    public var description: String {
+        solveMode == .serial ? articulatedContactResponse.rawValue : "colored " + articulatedContactResponse.rawValue
+    }
 }
 
 

@@ -69,27 +69,22 @@ func fail(_ message: String) -> Never {
 }
 
 var arguments = Array(CommandLine.arguments.dropFirst())
-var mode = SteelSolveMode.serial
-if let flag = arguments.firstIndex(of: "--mode") {
-    guard flag + 1 < arguments.count, let chosen = SteelSolveMode(rawValue: arguments[flag + 1]) else {
-        fail("--mode: serial or colored")
+// Resolve both selectors before choosing the benchmark driver, regardless
+// of their position relative to the scene path. Keep each driver's defaults.
+func takeSelector<T: RawRepresentable>(_ flag: String, as type: T.Type, choices: String) -> T?
+where T.RawValue == String {
+    guard let index = arguments.firstIndex(of: flag) else { return nil }
+    guard index + 1 < arguments.count, let value = T(rawValue: arguments[index + 1]) else {
+        fail("\(flag) expects \(choices)")
     }
-    arguments.removeSubrange(flag...flag + 1)
-    mode = chosen
-    if mode == .colored {
-        if let index = arguments.firstIndex(of: "--response") {
-            guard index + 1 < arguments.count,
-                let requested = SteelArticulatedContactResponse(rawValue: arguments[index + 1])
-            else { fail("--response: immediate or propagation") }
-            if requested == .propagation {
-                arguments.removeSubrange(index...index + 1)
-                runColoredBench(arguments)
-            }
-        } else {
-            runColoredBench(arguments)
-        }
-    }
+    arguments.removeSubrange(index...index + 1)
+    if arguments.contains(flag) { fail("\(flag) may only be supplied once") }
+    return value
 }
+let mode = takeSelector("--mode", as: SteelSolveMode.self, choices: "serial or colored") ?? .serial
+let response = takeSelector("--response", as: SteelArticulatedContactResponse.self, choices: "immediate or propagation")
+    ?? mode.defaultResponse(for: nil)
+if mode == .colored && response == .propagation { runColoredBench(arguments) }
 guard let target = arguments.first, !target.hasPrefix("-") else { fail(usage) }
 arguments.removeFirst()
 var frames = 120, warmup = 30, repeats = 3, worlds = 1
@@ -101,7 +96,6 @@ var massMatrixInterval: Int?
 var capturePath: String?, captureStep = 60, everySubstep = false, iterationOverride: Int?, substepOverride: Int?
 var convergenceEpsilon: Float?
 var perSubstep = false, profile = false, json = false, noSleep = false
-var response = SteelArticulatedContactResponse.immediate
 var runsTask = false
 var pairsPerBody = RigidContactBinding.defaultMaxPairsPerBody, touchingPairsPerBody = 12
 var rowsPerWorld: Int?, contactPairsPerWorld: Int?
@@ -148,12 +142,6 @@ while !arguments.isEmpty {
         placement = SIMD3(parts[0], parts[1], parts[2])
     case "--rows-per-world": rowsPerWorld = max(1, int())
     case "--contact-pairs-per-world": contactPairsPerWorld = max(1, int())
-    case "--response":
-        switch value() {
-        case "immediate": response = .immediate
-        case "propagation": response = .propagation
-        default: fail("--response: immediate or propagation")
-        }
     case "--max-hull-vertices":
         let count = int()
         guard (8...SceneCompiler.defaultMaxHullVertices).contains(count) else {
@@ -302,6 +290,13 @@ let reportedIterations = "\(options.iterations)+\(options.velocityIterations)"
 enum Stepper {
     case resident(SteelResidentSolver)
     case metal(SteelMetalSolver)
+
+    var worldLayout: String {
+        switch self {
+        case .resident(let r): return r.worldLayout
+        case .metal(let m): return m.worldLayout
+        }
+    }
 }
 
 func makeSolver() throws -> Stepper {
@@ -510,7 +505,7 @@ let wallFrame = median(wall) * 1e3, gpuFrame = median(gpu) * 1e3
 if json {
     var record: [String: Any] = [
         "scene": workload.name, "mode": mode.rawValue, "response": "\(response)", "backend": "metal",
-        "worlds": worlds,
+        "worlds": worlds, "layout": solver.worldLayout,
         "cadence": perSubstep ? "substep" : "frame", "substeps": workload.substeps,
         "massMatrixInterval": options.massMatrixInterval, "iterations": reportedIterations, "path": path, "frames": wall.count,
         "wall_ms_per_frame": wallFrame, "gpu_ms_per_frame": gpuFrame,
@@ -576,10 +571,7 @@ if json {
                         Double(entry.bytes) / 1_048_576 / Double(worlds), entry.name))
             }
         }
-        switch solver {
-        case .resident(let r): print("layout      \(r.worldLayout)")
-        case .metal(let m): print("layout      \(m.worldLayout)")
-        }
+        print("layout      \(solver.worldLayout)")
         print(
             "capacity    a world holds \(capacity.maxRowsPerWorld) rows and \(capacity.maxContactPairsPerWorld) contact pairs; "
                 + "the most any world asked for was \(peakRows) rows and \(peakContactPairs) pairs")

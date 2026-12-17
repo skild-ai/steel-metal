@@ -9285,6 +9285,7 @@ inline bool steel_tangent_pair(int row, int worldBase, int count, const device i
 }
 
 #if STEEL_COLOR_GROUPS > 1
+static_assert(STEEL_COLOR_GROUPS <= 4, "48 floats of closure scratch support at most four workers");
 // Ordered greedy coloring of complete solve units. A factor-space row may
 // touch only part of a tree, but its immediate response can affect the whole
 // articulation. Hash collisions only add dependencies. A bounded window
@@ -9332,7 +9333,8 @@ kernel void steel_solve_plan(constant Params& P [[buffer(0)]],
                              const device ClosureRowInfo* closureInfo [[buffer(10)]],
 #endif
                              uint w [[thread_position_in_grid]]) {
-    if (w >= P.worldCount)
+    // An aborted sparse pass may not have materialized all row metadata.
+    if (w >= P.worldCount || steel_sparse_aborted(P))
         return;
     const int m = rowCount[w];
     int bilEnd = 0;

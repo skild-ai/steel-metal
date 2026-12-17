@@ -146,7 +146,7 @@ public final class SteelMetalSolver {
     }
     /// Power-of-two row block storage specialized to the model.
     public let rowBlockDofs: Int
-    /// Positive for private one-lane worlds; zero for one SIMD group per world.
+    /// Positive for private one-lane worlds, zero for cooperative worlds.
     let serialWorldDofs: Int
     private let cooperativeLambdaBytes: Int
     private static let closureScratchBytes = 48 * MemoryLayout<Float>.stride
@@ -156,8 +156,10 @@ public final class SteelMetalSolver {
     }
     /// How the row solve lays worlds out on the GPU, for a tool to print.
     public var worldLayout: String {
-        serialWorldDofs > 0
-            ? "one world a lane (\(serialWorldDofs) dofs in private storage)" : "one world a SIMD group"
+        if serialWorldDofs > 0 { return "one world a lane (\(serialWorldDofs) dofs in private storage)" }
+        if colorGroups > 1 { return "\(colorGroups) SIMD groups per world (ordered colors)" }
+        if worldLanes < 32 { return "\(32 / worldLanes) worlds per SIMD group" }
+        return "one world a SIMD group"
     }
     var rowStride: Int { 2 * rowBlockDofs }
     /// Runtime gravity, kept separate from immutable compiled topology.
@@ -941,9 +943,12 @@ public final class SteelMetalSolver {
         }
         // Independent immediate updates share one world's on-chip velocity. Keep
         // the existing batch packing and single-articulation specializations.
-        let width = min(4, model.articulationCount / max(1, model.worldCount))
+        // Each worker needs 12 closure scratch floats. The shader also
+        // uses this storage for per-world reductions between phases.
+        let maxWorkers = Self.closureScratchBytes / (12 * MemoryLayout<Float>.stride)
+        let width = min(maxWorkers, model.articulationCount / max(1, model.worldCount))
         colorGroups = configuration.solveMode == .colored && serialWorldDofs == 0 && worldLanes == 32
-            && width > 1 ? width : 1
+            ? max(1, width) : 1
         let remaining = dev.maxThreadgroupMemoryLength / (32 / worldLanes) - perWorldBase
         let cachedRowLimit = max(remaining / 16, 0) * 4
         cooperativeLambdaBytes = capacity.maxRowsPerWorld <= cachedRowLimit
@@ -1196,6 +1201,15 @@ public final class SteelMetalSolver {
         prepareClosures = try pipeline("steel_prepare_closures")
         velocityRhs = try pipeline("steel_velocity_rhs")
         gsSolve = try pipeline("steel_gs_solve")
+        if colorGroups > 1 {
+            guard gsSolve.threadExecutionWidth == 32,
+                gsSolve.maxTotalThreadsPerThreadgroup >= 32 * colorGroups,
+                perWorldBase + cooperativeLambdaBytes + gsSolve.staticThreadgroupMemoryLength <= dev.maxThreadgroupMemoryLength
+            else {
+                throw SteelConfigurationError.unsupported(
+                    "colored immediate requires \(colorGroups) 32-lane SIMD groups and one world's scratch per threadgroup")
+            }
+        }
         solvePlan = try pipeline("steel_solve_plan")
         if serialWorldDofs > 0 && factorRows {
             packRows = try pipeline("steel_pack_rows")
@@ -1750,9 +1764,15 @@ public final class SteelMetalSolver {
             count: useContactTrees ? model.worldCount * (5 * treeNodes + 5 * (capacity.maxRowsPerWorld / 3)) : 1,
             stride: 4)
         bTreeRows = makeZeros(count: useContactTrees ? rowsTotal : 1, stride: 4)
-        bSolveUnits = makeZeros(count: rowsTotal * colorGroups, stride: 8)
-        // Two more words: the resident-SIMD-group counter of STEEL_COUNT_RESIDENT builds.
-        // Colored worlds append the end of their closure colors after the counters.
+        // Every color contains at least one row, so even a completely
+        // serialized sweep fits. The plan overwrites every slot it reads.
+        let planBytes = max(16, rowsTotal * colorGroups * MemoryLayout<SIMD2<Int32>>.stride)
+        guard let planBuffer = dev.makeBuffer(length: planBytes, options: .storageModeShared) else {
+            throw SteelMetalRunError.scratchAllocationFailed(name: "constraint sweep plan", bytes: planBytes)
+        }
+        BufferLedger.record("solver, constraint sweep plan", bytes: planBytes)
+        bSolveUnits = planBuffer
+        // W normal ends, two resident-SIMD counters and, for ordered colors, W closure ends.
         let countWords = colorGroups > 1 ? 2 : 1
         bSolveUnitCount = makeZeros(count: max(model.worldCount, 1) * countWords + 2, stride: 4)
         bRowDispatchArgs = makeZeros(count: 16, stride: 4)

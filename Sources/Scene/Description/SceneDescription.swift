@@ -81,7 +81,7 @@ public struct SceneDescription: Sendable {
         ) {
             self.solveMode = solveMode
             self.options = options
-            self.articulatedContactResponse = articulatedContactResponse ?? (solveMode == .colored ? .propagation : .immediate)
+            self.articulatedContactResponse = articulatedContactResponse ?? solveMode.defaultResponse(for: options)
         }
 
         /// Steel's own defaults with 8 position iterations, an unbounded depenetration speed and

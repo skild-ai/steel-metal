@@ -383,6 +383,7 @@ final class SteelClosureDirectTests: XCTestCase {
             configuration: .init(solveMode: .colored, articulatedContactResponse: .immediate))
         XCTAssertNotNil(colored.closureDirect)
         XCTAssertEqual(colored.colorGroups, 2)
+        XCTAssertTrue(colored.worldLayout.contains("2 SIMD groups"))
         serial.upload(initial)
         colored.upload(initial)
         for _ in 0..<12 {

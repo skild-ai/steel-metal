@@ -33,11 +33,7 @@ extension steel_sim_desc {
 
     func solverSettings(scene: SceneDescription.Solver?, mode: SteelSolveMode) throws -> (SteelArticulatedContactResponse, SteelOptions) {
         let response: SteelArticulatedContactResponse
-        // Preserve packed propagation by default, except when the requested scene
-        // requires the immediate pipeline's direct / eigenbasis closure rows.
-        let direct = options_preset == STEEL_PRESET_SCENE &&
-            (scene?.options.closureDirectSolve == true || scene?.options.closureEigenbasis == true)
-        let automatic: SteelArticulatedContactResponse = mode == .colored && !direct ? .propagation : .immediate
+        let automatic = mode.defaultResponse(for: options_preset == STEEL_PRESET_SCENE ? scene?.options : nil)
         switch contact_response {
         case steel_contact_response(STEEL_RESPONSE_AUTO): response = automatic
         case steel_contact_response(STEEL_RESPONSE_SCENE):
