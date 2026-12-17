@@ -76,7 +76,7 @@ final class SteelModeParityTests: XCTestCase {
         XCTAssertEqual(SteelSolverConfiguration.immediate.description, "immediate")
         XCTAssertEqual(SteelSolverConfiguration.propagation.description, "propagation")
         XCTAssertEqual(SteelSolverConfiguration(articulatedContactResponse: .propagation), .propagation)
-        XCTAssertEqual(SteelSolverConfiguration.all, [.immediate, .propagation])
+        XCTAssertEqual(SteelSolverConfiguration.all, [.immediate, .propagation, .coloredImmediate])
     }
 
     func testSolversExposeConfiguration() throws {
@@ -87,6 +87,10 @@ final class SteelModeParityTests: XCTestCase {
                 configuration: configuration)
             XCTAssertEqual(gpu.configuration, configuration)
             XCTAssertEqual(gpu.articulatedContactResponse, configuration.articulatedContactResponse)
+            if configuration.solveMode == .colored {
+                XCTAssertThrowsError(try SteelCPUSolver(model: model, options: Self.options, configuration: configuration))
+                continue
+            }
             let cpu = try SteelCPUSolver(
                 model: model, options: Self.options,
                 configuration: configuration)

@@ -364,6 +364,75 @@ final class SteelClosureDirectTests: XCTestCase {
         }
     }
 
+    func testColoredImmediateKeepsDirectClosureAndSweep() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal required") }
+        let model = makeFourBarModel(worlds: 1, worldOffset: F3(0, 0, 0.3), includeFreeBox: true)
+        var initial = SteelState(model: model)
+        initial.q[0] = -.pi / 2
+        initial.q[1] = .pi / 2
+        initial.q[2] = .pi / 2
+        initial.appliedTau[0] = 1.5
+        var options = SteelOptions()
+        options.closureDirectSolve = true
+        options.closureDirectResponseRefinements = 1
+        options.iterations = 4
+        options.nesterovMomentum = true
+        let serial = try SteelMetalSolver(model: model, options: options)
+        let colored = try SteelMetalSolver(
+            model: model, options: options,
+            configuration: .init(solveMode: .colored, articulatedContactResponse: .immediate))
+        XCTAssertNotNil(colored.closureDirect)
+        XCTAssertEqual(colored.colorGroups, 2)
+        serial.upload(initial)
+        colored.upload(initial)
+        for _ in 0..<12 {
+            try serial.run(steps: 12, dt: 1.0 / 720)
+            try colored.run(steps: 12, dt: 1.0 / 720)
+            var a = initial, b = initial
+            serial.download(into: &a)
+            colored.download(into: &b)
+            XCTAssertEqual(a.q, b.q)
+            XCTAssertEqual(a.qd, b.qd)
+            XCTAssertLessThan(closureGap(model: model, state: b, closure: 0), 1e-3)
+        }
+    }
+
+    func testOrderedClosureColorsExcludeFactoredPins() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal required") }
+        let link = SteelBody(mass: 1, inertia: F3(repeating: 0.1))
+        let joint = SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(0, 0, 1))
+        let slider = SteelArticulation(bodies: [link], joints: [joint])
+        // Independent pairs (0,1) and (2,3) can run together. The last
+        // block must see the updated velocity of *both* pairs.
+        let closures = [(-1, 0), (0, 1), (2, 3), (1, 2)].map { a, b in
+            SteelLoopClosure(bodyA: a, bodyB: b, rA: .zero, rB: .zero, lockRotation: false)
+        }
+        let model = SteelModel(articulations: Array(repeating: slider, count: 4),
+                               worlds: 1, gravity: .zero, closures: closures)
+        var initial = SteelState(model: model)
+        initial.qd = [0, 1, -1, 2]
+        var options = SteelOptions()
+        options.closureDirectSolve = true
+        options.iterations = 4
+        options.closureExtraIterations = 1
+        options.convergenceEpsilon = 1e-6
+        options.nesterovMomentum = true
+        let serial = try SteelMetalSolver(model: model, options: options)
+        let colored = try SteelMetalSolver(model: model, options: options, configuration: .coloredImmediate)
+        serial.upload(initial)
+        colored.upload(initial)
+        try serial.run(steps: 1, dt: 1.0 / 720)
+        try colored.run(steps: 1, dt: 1.0 / 720)
+        var a = initial, b = initial
+        serial.download(into: &a)
+        colored.download(into: &b)
+        XCTAssertEqual(a.q, b.q)
+        XCTAssertEqual(a.qd, b.qd)
+        XCTAssertNotEqual(b.qd, initial.qd)
+        let counts = colored.bSolveUnitCount.contents().assumingMemoryBound(to: Int32.self)
+        XCTAssertEqual(counts[model.worldCount + 2] - counts[0], 2)
+    }
+
     func testDirectSweepCouplingLatencyAndThroughputPathParity() throws {
         // worlds = 4 exercises the latency-oriented parallel row-sweep path (<= 16 instances),
         // while worlds = 20 exercises the throughput-oriented fused inline Step 7 path (> 16).

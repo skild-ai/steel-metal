@@ -2,6 +2,10 @@
 
 Build `SteelC` and install `./python` from the repository root. To enable MLX, install the extra with `python -m pip install -e './python[mlx]'`. [Runnable quick start](../README.md#quick-start)
 
+## Choosing the schedule
+
+Use `sm.Sim(model, 1, solve_mode="colored", contact_response="immediate", preset="scene")` to retain an imported scene’s direct loop closures while scheduling independent articulations together. For Python-built models omit `preset="scene"`. Colored immediate uses the compiled solver's collision pipeline, capacities and failure policies. See [solver modes](Modes.md) for response selection and batch behavior.
+
 ## Models and stepping
 
 Build a model with `sm.Model` and `sm.Link`, use a helper such as `sm.free_box()`, or load a robot with `sm.load(path)`. A `Sim` owns a batch of independent copies of the model. `dt` is the substep duration in seconds. `sim.step(n)` holds controls across `n` substeps. With no argument it uses the configured `substeps`. [Asset import](Assets.md) · [Model types](../python/steel_metal/model.py)
@@ -33,7 +37,7 @@ In Swift, `SteelCPUSolver.worldBodyStates` reports origin velocity. [`CompiledSc
 
 ## Buffer lifetime
 
-`.numpy()` and `.mlx()` expose live views. A completed step updates the same memory. Copy any state you want to keep and read the views while the simulation is open. On serial, `step(wait=False)` queues work. Call `sim.synchronize()` before reading borrowed outputs or modifying inputs in place. Evaluate lazy MLX expressions that depend on an observation before advancing again. Colored stepping is synchronous. [Buffer and simulation API](../python/steel_metal/sim.py)
+`.numpy()` and `.mlx()` expose live views. A completed step updates the same memory. Copy any state you want to keep and read the views while the simulation is open. On serial and colored immediate, `step(wait=False)` queues work. Call `sim.synchronize()` before reading borrowed outputs or modifying inputs in place. Evaluate lazy MLX expressions that depend on an observation before advancing again. Colored propagation steps synchronously. [Buffer and simulation API](../python/steel_metal/sim.py)
 
 ## Worlds, contacts and failures
 

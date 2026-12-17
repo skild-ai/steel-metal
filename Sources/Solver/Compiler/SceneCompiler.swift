@@ -129,9 +129,6 @@ struct CompileBuilder {
             throw fail(.worlds, "bodies[\(global)]", "shared moving bodies require local-world compilation or a combined colored scene")
         }
         let worldCount = d.worldCount
-        if d.solver.solveMode == .colored && d.solver.articulatedContactResponse != .propagation {
-            throw fail(.solverOption, "solver.articulated_contact_response", "colored solve mode requires propagation")
-        }
         var solverOptions = d.solver.options
         let frames = d.bodies.map { BodyFrame(axes: PrincipalAxes(rowMajor: $0.inertia)) }
         let topology = try deriveTopology()
@@ -270,7 +267,9 @@ struct CompileBuilder {
                 entries, coordinates: steelCoordOfSceneCoord, dofs: steelDofOfSceneDof,
                 coordinateStarts: coordStarts, dofStarts: dofStarts, to: &model)
         }
-        if d.solver.solveMode == .serial, let reason = model.serialOptionsUnsupportedReason(solverOptions, response: d.solver.articulatedContactResponse) {
+        if d.solver.solveMode == .serial || d.solver.articulatedContactResponse == .immediate,
+            let reason = model.serialOptionsUnsupportedReason(solverOptions, response: d.solver.articulatedContactResponse)
+        {
             try report(.solverOption, "solver", reason)
             if solverOptions.nesterovMomentum && d.solver.articulatedContactResponse != .immediate {
                 solverOptions.nesterovMomentum = false

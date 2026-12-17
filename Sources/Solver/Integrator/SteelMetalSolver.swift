@@ -135,9 +135,8 @@ public final class SteelMetalSolver {
     /// Newton `articulated_contact_response`, fixed at construction.
     public let articulatedContactResponse: SteelArticulatedContactResponse
     /// The Newton options this solver runs.
-    public var configuration: SteelSolverConfiguration {
-        SteelSolverConfiguration(articulatedContactResponse: articulatedContactResponse)
-    }
+    public let configuration: SteelSolverConfiguration
+    let colorGroups: Int
     var propagation: SteelMetalPropagation?
     /// Patch-wrench rows are a steel-metal extension of the immediate
     /// response; propagation rows are Newton's point rows.
@@ -752,24 +751,29 @@ public final class SteelMetalSolver {
 
     public convenience init(
         model: SteelModel, options: SteelOptions = SteelOptions(),
-        configuration: SteelSolverConfiguration,
-        capacity: SteelCapacity = SteelCapacity(),
-        device: MTLDevice? = nil,
-        contactStorage: SteelContactStorage = .compatible
-    ) throws {
-        try self.init(
-            model: model, options: options, capacity: capacity, device: device,
-            contactStorage: contactStorage,
-            articulatedContactResponse: configuration.articulatedContactResponse)
-    }
-
-    public init(
-        model: SteelModel, options: SteelOptions = SteelOptions(),
         capacity: SteelCapacity = SteelCapacity(),
         device: MTLDevice? = nil,
         contactStorage: SteelContactStorage = .compatible,
         articulatedContactResponse: SteelArticulatedContactResponse = .immediate
     ) throws {
+        try self.init(
+            model: model, options: options,
+            configuration: SteelSolverConfiguration(articulatedContactResponse: articulatedContactResponse),
+            capacity: capacity, device: device, contactStorage: contactStorage)
+    }
+
+    public init(
+        model: SteelModel, options: SteelOptions = SteelOptions(),
+        configuration: SteelSolverConfiguration,
+        capacity: SteelCapacity = SteelCapacity(),
+        device: MTLDevice? = nil,
+        contactStorage: SteelContactStorage = .compatible
+    ) throws {
+        self.configuration = configuration
+        let articulatedContactResponse = configuration.articulatedContactResponse
+        if configuration.solveMode == .colored && articulatedContactResponse != .immediate {
+            throw SteelConfigurationError.unsupported("colored propagation requires the packed ColoredSolver")
+        }
         let capacity = capacity.constraintFamilies == nil && options.constraintFamilies != nil
             ? SteelCapacity(maxRowsPerWorld: capacity.maxRowsPerWorld, maxContactPairsPerWorld: capacity.maxContactPairsPerWorld,
                             constraintFamilies: options.constraintFamilies) : capacity
@@ -935,6 +939,11 @@ public final class SteelMetalSolver {
         } else {
             worldLanes = 32
         }
+        // Independent immediate updates share one world's on-chip velocity. Keep
+        // the existing batch packing and single-articulation specializations.
+        let width = min(4, model.articulationCount / max(1, model.worldCount))
+        colorGroups = configuration.solveMode == .colored && serialWorldDofs == 0 && worldLanes == 32
+            && width > 1 ? width : 1
         let remaining = dev.maxThreadgroupMemoryLength / (32 / worldLanes) - perWorldBase
         let cachedRowLimit = max(remaining / 16, 0) * 4
         cooperativeLambdaBytes = capacity.maxRowsPerWorld <= cachedRowLimit
@@ -1074,7 +1083,7 @@ public final class SteelMetalSolver {
             hasShapeAngularFriction: shapeAngular, hasCompoundPatches: compounds, predictsContacts: options.speculativeContactGapMax != nil,
             hasVelocityLimits: hasVelocityLimits, hasLimitedDrive: hasCompiledLimitedDrive, observables: observables,
             coupledFrictionMode: options.frictionModel.coupledMode, factorRows: factorRows,
-            worldLanes: worldLanes, deviceSolveLambdas: serialWorldDofs == 0 && cooperativeLambdaBytes == 0,
+            worldLanes: worldLanes, colorGroups: colorGroups, deviceSolveLambdas: serialWorldDofs == 0 && cooperativeLambdaBytes == 0,
             longestFactorRow: longestFactorRow, capture: { compileObservations = $0 }, captureConstraintPullback: { compileConstraintPullback = $0 })
         self.makeConstraintPullbackLibrary = compileConstraintPullback
         observationLibrary = observables.isEmpty ? compileObservations : nil
@@ -1741,9 +1750,11 @@ public final class SteelMetalSolver {
             count: useContactTrees ? model.worldCount * (5 * treeNodes + 5 * (capacity.maxRowsPerWorld / 3)) : 1,
             stride: 4)
         bTreeRows = makeZeros(count: useContactTrees ? rowsTotal : 1, stride: 4)
-        bSolveUnits = makeZeros(count: rowsTotal, stride: 8)
+        bSolveUnits = makeZeros(count: rowsTotal * colorGroups, stride: 8)
         // Two more words: the resident-SIMD-group counter of STEEL_COUNT_RESIDENT builds.
-        bSolveUnitCount = makeZeros(count: max(model.worldCount, 1) + 2, stride: 4)
+        // Colored worlds append the end of their closure colors after the counters.
+        let countWords = colorGroups > 1 ? 2 : 1
+        bSolveUnitCount = makeZeros(count: max(model.worldCount, 1) * countWords + 2, stride: 4)
         bRowDispatchArgs = makeZeros(count: 16, stride: 4)
         bRowJ = useRodTree ? makeZeros(count: 1, stride: 4) : try makeSparseOrDenseRowBuffer(bytesPerRow: rowStride * 4, label: "solver rowJ")
         bRowY = useRodTree ? makeZeros(count: 1, stride: 4) : try makeSparseOrDenseRowBuffer(bytesPerRow: rowStride * 4, label: "solver rowY")
@@ -2002,7 +2013,7 @@ public final class SteelMetalSolver {
         hasVelocityLimits: Bool = false, hasLimitedDrive: Bool = false, observables: SteelObservables = [],
         coupledFrictionMode: UInt32 = 0,
         factorRows: Bool = false,
-        worldLanes: Int = 32, deviceSolveLambdas: Bool = false,
+        worldLanes: Int = 32, colorGroups: Int = 1, deviceSolveLambdas: Bool = false,
         longestFactorRow: Int = Int.max, capture: ((@escaping () throws -> MTLLibrary) -> Void)? = nil,
         captureConstraintPullback: ((@escaping (Bool) throws -> MTLLibrary) -> Void)? = nil
     ) throws -> MTLLibrary {
@@ -2056,6 +2067,7 @@ public final class SteelMetalSolver {
             + "#define STEEL_LATE_FRICTION \(lateFriction ? 1 : 0)\n"
             + "#define STEEL_HAS_NESTEROV " + (hasNesterov ? "1\n" : "0\n")
             + "#define STEEL_HAS_CONTACT_TREE " + (hasContactTree ? "1\n" : "0\n")
+            + "#define STEEL_COLOR_GROUPS \(colorGroups)\n"
             + "#define STEEL_WORLD_LANES \(worldLanes)\n"
             // Rows longer than the solve's straight-line batch need a tail (steel_row_dot).
             + "#define STEEL_ROW_TAIL " + (longestFactorRow > min(blockDofs, 16) ? "1\n" : "0\n")
@@ -4234,6 +4246,10 @@ public final class SteelMetalSolver {
                                     bSolveUnits, bSolveUnitCount].enumerated() {
                 enc.setBuffer(buffer, offset: 0, index: index + 1)
             }
+            if colorGroups > 1 {
+                enc.setBuffer(M("dofArticulation"), offset: 0, index: 9)
+                enc.setBuffer(bClosureRowStart, offset: 0, index: 10)
+            }
             dispatch(enc, solvePlan, threads: model.worldCount)
             try pass?.captureRHS(rhs, solver: self, encoder: enc)
             enc.setBytes(&pp, length: MemoryLayout<Params>.stride, index: 0)
@@ -4313,6 +4329,17 @@ public final class SteelMetalSolver {
             let worldDofs = model.dofCount / model.worldCount
             guard worldDofs > 0 else { return }
             let perWorldBytes = Self.alignedFloatBytes(worldDofs)
+            if colorGroups > 1 {
+                enc.setThreadgroupMemoryLength(perWorldBytes, index: 0)
+                enc.setThreadgroupMemoryLength(Self.closureScratchBytes, index: 1)
+                if cooperativeLambdaBytes > 0 {
+                    enc.setThreadgroupMemoryLength(cooperativeLambdaBytes, index: 2)
+                }
+                enc.dispatchThreadgroups(
+                    MTLSize(width: model.worldCount, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 32 * colorGroups, height: 1, depth: 1))
+                return
+            }
             let perWorldScratch = perWorldBytes + Self.closureScratchBytes + cooperativeLambdaBytes
             let worldsPerSimd = 32 / worldLanes
             let availableTG = max(device.maxThreadgroupMemoryLength - gsSolve.staticThreadgroupMemoryLength, 0)

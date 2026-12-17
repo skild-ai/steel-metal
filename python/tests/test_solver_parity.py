@@ -307,13 +307,63 @@ def test_local_gravity_edit_wakes_only_changed_world(mode):
         np.testing.assert_allclose(sim.joint_qd.numpy()[:, 0], [0., .02], atol=2e-6)
 
 
-def test_colored_reports_its_propagation_response_and_rejects_explicit_immediate():
+@pytest.mark.parametrize("response", ["propagation", "immediate"])
+def test_colored_reports_explicit_response(response):
     model = sm.Model().add_articulation([sm.Link(joint="free", shape=sm.Sphere(.05))])
-    with sm.Sim(model, 1, solve_mode="colored", contact_response="propagation") as sim:
-        assert sim.contact_response == "propagation"
+    with sm.Sim(model, 1, solve_mode="colored", contact_response=response) as sim:
+        assert sim.contact_response == response
         sim.step(1)
-    with pytest.raises(sm.InvalidArgumentError, match="requires the propagation"):
-        sm.Sim(model, 1, solve_mode="colored", contact_response="immediate")
+
+
+@pytest.mark.parametrize("nesterov", [False, True])
+def test_colored_immediate_preserves_shared_contact_order(nesterov):
+    # Each stack couples two articulations through a frictional contact.
+    # Between stacks there are no dependencies. Use different slip velocities
+    # to exercise world-wide friction and momentum decisions.
+    model = sm.Model(ground=sm.Ground())
+    for x in range(4):
+        for z in (.099, .298):
+            model.add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1),
+                                            parent_anchor=sm.Pose((x, 0., z)))])
+    def run(mode):
+        with sm.Sim(model, 2, dt=1/720, iterations=4, nesterov=nesterov,
+                    solve_mode=mode, contact_response="immediate") as sim:
+            v = np.zeros_like(sim.joint_qd.numpy())
+            v[:, ::6] = np.arange(8) * .04
+            v[1] *= -1
+            sim.set_state(sim.joint_q.numpy().copy(), v)
+            history = []
+            for _ in range(6):
+                sim.step(3)
+                history.append(np.hstack([sim.joint_q.numpy(), sim.joint_qd.numpy()]))
+            return np.stack(history)
+    reference = run("serial")
+    assert np.isfinite(reference).all()
+    np.testing.assert_array_equal(run("colored"), reference)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_colored_immediate_direct_closure_scene(tmp_path, explicit):
+    source = Path(__file__).resolve().parents[2] / "Tests" / "AssetsTests" / "Fixtures" / "linkages"
+    shutil.copytree(source, tmp_path / "scene")
+    path = tmp_path / "scene" / "scene.json"
+    scene = json.loads(path.read_text())
+    scene.setdefault("solver", {}).update(solve_mode="colored")
+    if explicit:
+        scene["solver"]["articulated_contact_response"] = "immediate"
+    else:
+        scene["solver"].pop("articulated_contact_response", None)
+    scene.setdefault("steel_metal_solver", {}).update(closureDirectSolve=True)
+    path.write_text(json.dumps(scene))
+    model = sm.load(path)
+    def run(mode):
+        with sm.Sim(model, 1, preset="scene", solve_mode=mode, dt=1/720, iterations=4,
+                    nesterov=True) as sim:
+            assert sim.solve_mode == (mode or "colored")
+            assert sim.contact_response == "immediate"
+            sim.step(12)
+            return np.hstack([sim.joint_q.numpy(), sim.joint_qd.numpy()])
+    np.testing.assert_array_equal(run(None), run("serial"))
 
 
 @pytest.mark.parametrize("mode,source", [("serial","built-in"), ("serial","pipeline"), ("colored","auto")])

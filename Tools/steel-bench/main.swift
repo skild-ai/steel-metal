@@ -12,9 +12,9 @@ import Assets
 let usage = """
     usage: steel-bench <Newton scene folder> [options]
            steel-bench --mode colored <scene folder>... [options]   (its options: run it without a folder)
-      --mode <m>         serial (default): the solver for batches of worlds;
-                         colored: the colored step, one world on Metal; a scene folder gets
-                         its own options (run it with --mode colored and no others to see them)
+      --mode <m>         serial (default) or colored. Use --mode colored --response immediate
+                         for ordered colors on the same compiled scene. Colored propagation
+                         has its own options (run with --mode colored alone to see them).
       --memory           list the largest GPU buffers by name
       --rows-per-world <n>, --contact-pairs-per-world <n>
                          the serial solver's capacities for a world (default: the scene
@@ -31,7 +31,7 @@ let usage = """
       --reduce-contacts  reduce contacts by body pair (SteelOptions.contactReduction, off by default)
       --rows             after the run, the first world's rows by type and their Jacobian nonzeros
       --placement x,y,z  the tracked body's target, for scenes whose `info` names none
-      --response <r>     serial: how contacts answer inside articulations, immediate (default) or
+      --response <r>     how contacts answer inside articulations, immediate (default) or
                          propagation
       --max-hull-vertices <n>  serial scene folder hull vertex budget (at least 8; default retains all vertices)
       --contacts <c>     scene folders: automatic (default, as the viewer), producer or builtin
@@ -69,12 +69,26 @@ func fail(_ message: String) -> Never {
 }
 
 var arguments = Array(CommandLine.arguments.dropFirst())
+var mode = SteelSolveMode.serial
 if let flag = arguments.firstIndex(of: "--mode") {
     guard flag + 1 < arguments.count, let chosen = SteelSolveMode(rawValue: arguments[flag + 1]) else {
         fail("--mode: serial or colored")
     }
     arguments.removeSubrange(flag...flag + 1)
-    if chosen == .colored { runColoredBench(arguments) }
+    mode = chosen
+    if mode == .colored {
+        if let index = arguments.firstIndex(of: "--response") {
+            guard index + 1 < arguments.count,
+                let requested = SteelArticulatedContactResponse(rawValue: arguments[index + 1])
+            else { fail("--response: immediate or propagation") }
+            if requested == .propagation {
+                arguments.removeSubrange(index...index + 1)
+                runColoredBench(arguments)
+            }
+        } else {
+            runColoredBench(arguments)
+        }
+    }
 }
 guard let target = arguments.first, !target.hasPrefix("-") else { fail(usage) }
 arguments.removeFirst()
@@ -291,6 +305,7 @@ enum Stepper {
 }
 
 func makeSolver() throws -> Stepper {
+    let configuration = SteelSolverConfiguration(solveMode: mode, articulatedContactResponse: response)
     if let contacts = workload.contacts {
         let producer = try contacts.makeGPUProducer(
             maxPairsPerBody: pairsPerBody, maxContactPairsPerBody: touchingPairsPerBody)
@@ -300,12 +315,12 @@ func makeSolver() throws -> Stepper {
         let resident = try SteelResidentSolver(
             model: workload.model, initialState: hostState, producer: producer,
             bodyTargets: contacts.bodyTargets, worldOrigins: contacts.worldOrigins, options: options,
-            capacity: capacity, articulatedContactResponse: response)
+            capacity: capacity, configuration: configuration)
         if everySubstep { resident.contactCadence = .everySubstep }
         return .resident(resident)
     }
     let solver = try SteelMetalSolver(
-        model: workload.model, options: options, capacity: capacity, articulatedContactResponse: response)
+        model: workload.model, options: options, configuration: configuration, capacity: capacity)
     if everySubstep { solver.contactCadence = .everySubstep }
     try solver.uploadChecked(hostState, resetSolverHistory: true)
     return .metal(solver)
@@ -494,7 +509,7 @@ case .metal: path = "built-in contacts"
 let wallFrame = median(wall) * 1e3, gpuFrame = median(gpu) * 1e3
 if json {
     var record: [String: Any] = [
-        "scene": workload.name, "mode": "serial", "response": "\(response)", "backend": "metal",
+        "scene": workload.name, "mode": mode.rawValue, "response": "\(response)", "backend": "metal",
         "worlds": worlds,
         "cadence": perSubstep ? "substep" : "frame", "substeps": workload.substeps,
         "massMatrixInterval": options.massMatrixInterval, "iterations": reportedIterations, "path": path, "frames": wall.count,
@@ -517,7 +532,7 @@ if json {
     print(String(decoding: data, as: UTF8.self))
 } else {
     print(
-        "scene       \(workload.name)  mode serial (\(response))  backend metal  worlds \(worlds)  path \(path)"
+        "scene       \(workload.name)  mode \(mode.rawValue) (\(response))  backend metal  worlds \(worlds)  path \(path)"
     )
     let cadence: String
     switch solver {

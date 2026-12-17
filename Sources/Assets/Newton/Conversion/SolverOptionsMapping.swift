@@ -164,8 +164,17 @@ extension SceneCompiler {
         _ scene: SteelScene, dt: Double, acceptsColoredSolveMode: Bool = false,
         report: (SceneCompileIssue) throws -> Void
     ) throws -> CompiledSolverSettings {
+        var solver = scene.solver
+        // A scene asking for a direct loop solve needs immediate rows. Respect
+        // explicit response choices, including the legacy propagation selector.
+        if solver.string("solve_mode") == "colored", solver.string("articulated_contact_response") == nil,
+            solver.string("contact_response") != "propagation_colored",
+            let metal = scene.document.metalSolver,
+            metal["closureDirectSolve"]?.boolValue == true || metal["closureEigenbasis"]?.boolValue == true {
+            solver.raw["articulated_contact_response"] = .string("immediate")
+        }
         var settings = try solverSettings(
-            scene.solver, iterations: scene.document.iterations, dt: dt,
+            solver, iterations: scene.document.iterations, dt: dt,
             acceptsColoredSolveMode: acceptsColoredSolveMode, report: report)
         try scene.validateTorsionDevice(
             propagation: settings.articulatedContactResponse == "propagation"
@@ -238,21 +247,17 @@ extension SceneCompiler {
         o.maxDepenetrationVelocity = SceneCompiler.unboundedDepenetrationVelocity
 
         let legacyColored = string("contact_response") == "propagation_colored"
-        let solveMode = solver.newtonSelectors.mode
+        let (solveMode, response) = solver.newtonSelectors
+        let canColor = acceptsColoredSolveMode || response == "immediate"
         switch solveMode {
         case "serial": break
-        case "colored" where acceptsColoredSolveMode: break
+        case "colored" where canColor: break
         case "colored": try reject("solve_mode", SceneCompiler.coloredUnsupported)
         case let other: try reject("solve_mode", "unknown solve mode \"\(other)\"")
         }
-        let colored = solveMode == "colored" && acceptsColoredSolveMode
+        let colored = solveMode == "colored" && canColor
         if legacyColored && !colored {
             try reject("contact_response", SceneCompiler.coloredUnsupported)
-        }
-        var response = solver.newtonSelectors.response
-        if colored && response != "propagation" {
-            try reject("articulated_contact_response", "colored solve mode requires propagation")
-            response = "propagation"
         }
         // warn_constraint_overflow is accepted and ignored: the overflow flags report overflow.
         let capacityKeys = ["articulation_constraint_max", "free_body_constraint_max", "propagation_constraint_max"]
@@ -295,8 +300,8 @@ extension SceneCompiler {
             }
         }
         o.contactCompliance = bool("contact_compliance") ?? false
-        if o.contactCompliance && !colored {
-            try reject("contact_compliance", "serial rigid contacts lack the per-contact hydroelastic material arrays required for compliance")
+        if o.contactCompliance && (!colored || response == "immediate") {
+            try reject("contact_compliance", "immediate rigid contacts lack the per-contact hydroelastic material arrays required for compliance")
         }
         let coupled = o.frictionModel != .newtonFixedNormal
         if let beta = raw["friction_anchor_beta"], !beta.isNull {
@@ -415,13 +420,11 @@ extension SceneCompiler {
             jointFriction: bool("enable_joint_friction") ?? false)
     }
 
-    /// Newton's `solve_mode="colored"` (and sim.js's `contact_response="propagation_colored"`):
-    /// a scene compiled to a model runs the serial sweep; the colored step runs the scene folder
-    /// itself (`ColoredSolver`).
+    /// The compiled solver accepts colored immediate. Propagation requires the packed solver.
     static let coloredUnsupported =
-        "solve_mode \"colored\" is not supported for a scene compiled to a model: the colored step packs the scene itself (steel-viewer scene <folder> --mode colored)"
+        "colored propagation requires ColoredSolver (steel-viewer scene <folder> --mode colored)"
 
-    /// Newton's `articulated_contact_response`: "immediate" or "propagation" (with the serial sweep).
+    /// Newton's articulated contact response.
     static func applyArticulatedContactResponse(
         _ response: String, to options: inout SteelOptions,
         report: (SceneCompileIssue) throws -> Void

@@ -33,7 +33,11 @@ extension steel_sim_desc {
 
     func solverSettings(scene: SceneDescription.Solver?, mode: SteelSolveMode) throws -> (SteelArticulatedContactResponse, SteelOptions) {
         let response: SteelArticulatedContactResponse
-        let automatic: SteelArticulatedContactResponse = mode == .colored ? .propagation : .immediate
+        // Preserve packed propagation by default, except when the requested scene
+        // requires the immediate pipeline's direct / eigenbasis closure rows.
+        let direct = options_preset == STEEL_PRESET_SCENE &&
+            (scene?.options.closureDirectSolve == true || scene?.options.closureEigenbasis == true)
+        let automatic: SteelArticulatedContactResponse = mode == .colored && !direct ? .propagation : .immediate
         switch contact_response {
         case steel_contact_response(STEEL_RESPONSE_AUTO): response = automatic
         case steel_contact_response(STEEL_RESPONSE_SCENE):
@@ -42,10 +46,6 @@ extension steel_sim_desc {
         case steel_contact_response(STEEL_RESPONSE_IMMEDIATE): response = .immediate
         case steel_contact_response(STEEL_RESPONSE_PROPAGATION): response = .propagation
         default: throw SteelCError.invalid("unknown contact response \(contact_response)")
-        }
-        if mode == .colored && response != .propagation {
-            throw SteelCError.invalid(
-                "colored solve mode requires the propagation contact response ('propagation' or 'auto'); 'immediate' is only available with solve_mode='serial'")
         }
         var options: SteelOptions
         switch options_preset {
@@ -105,7 +105,7 @@ extension steel_sim_desc {
 
         if let v = try nonNegativeFinite(speculative_contact_gap_max, name: "speculative_contact_gap_max") {
             options.speculativeContactGapMax = v > 0 ? v : nil
-        } else if options.speculativeContactGapMax == nil && mode == .serial {
+        } else if options.speculativeContactGapMax == nil && (mode == .serial || response == .immediate) {
             // Default normal-range velocity-gated speculative gap (1.5 cm) with normal-only
             // gating beyond 2 mm under Newton friction so non-touching speculative pairs do not spam friction rows.
             options.speculativeContactGapMax = 0.015

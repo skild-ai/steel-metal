@@ -391,18 +391,20 @@ final class StepEncodedTests: XCTestCase {
             requireOK(steel_sim_step(sim, 2))
         }
 
-        // 2. Colored + immediate contact_response -> rejected with actionable error.
+        // 2. Explicit immediate keeps the compiled contact response with colored scheduling.
         do {
             var desc = steel_sim_desc()
             steel_sim_desc_init(&desc)
             desc.solve_mode = steel_solve_mode(STEEL_SOLVE_COLORED)
             desc.contact_response = steel_contact_response(STEEL_RESPONSE_IMMEDIATE)
+            desc.nesterov = 1
             var sim: OpaquePointer?
-            let status = steel_sim_create(model, &desc, &sim)
-            XCTAssertEqual(status, steel_status(STEEL_ERROR_INVALID_ARGUMENT))
-            let message = lastErrorMessage()
-            XCTAssertTrue(message.contains("requires the propagation"), message)
-            XCTAssertTrue(message.contains("serial"), message)
+            requireOK(steel_sim_create(model, &desc, &sim))
+            defer { steel_sim_destroy(sim) }
+            requireOK(steel_sim_step(sim, 2))
+            var info = steel_sim_info()
+            requireOK(steel_sim_get_info(sim, &info))
+            XCTAssertEqual(info.contact_response, steel_contact_response(STEEL_RESPONSE_IMMEDIATE))
         }
 
         // 3. Serial + propagation + Nesterov -> rejected with actionable error pointing to colored.

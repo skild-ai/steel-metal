@@ -6,9 +6,18 @@ Both Metal solvers advance joint coordinates and velocities. A substep computes 
 | --- | --- | --- | --- |
 | Serial | Immediate (`"auto"` default) | Supported | Each world sweeps its rows in order. Every impulse updates the articulation’s generalized velocity before the next row. |
 | Serial | Propagation | Unsupported | Contacts update body velocities. Each sweep propagates those impulses through the articulation. Same-articulation contacts use dense rows. Serial propagation rejects loop closures and `nesterov=True`. |
-| Colored | Propagation (`"auto"` default; `"immediate"` rejected) | Supported | Independent contacts run in parallel within a color. Shared responding bodies impose an order between colors. Compatible copies of a scene can be batched. Supports `steel_sim_step_encoded` device step encoders. |
+| Colored | Immediate | Supported | Groups independent solve units by articulation. Retains direct closure factorization, response correction and reaction recovery. |
+| Colored | Propagation (usual `"auto"` default) | Supported | Independent contacts run in parallel within a color. Shared responding bodies impose an order between colors. Compatible copies of a scene can be batched. Supports `steel_sim_step_encoded` device step encoders. |
 
 Choose `solve_mode="serial"` or `"colored"` when constructing a Python `Sim`. The default options (`preset="default"`, Swift’s `SteelOptions()`) are Newton `SolverSteel`’s: semi-implicit Euler, Newton’s contact bias and fixed-normal friction, with impulse warm starts off. [Newton feature parity](NewtonFeatureParity.md) · [Contact materials](Friction.md)
+
+## Colored immediate
+
+Select `solve_mode="colored", contact_response="immediate"` in Python or pass `--mode colored --response immediate` to `steel-bench`. For Newton scene folders, use `solve_mode="colored"` with `articulated_contact_response="immediate"`. Keep the existing `closureDirectSolve` option enabled on models that use direct closures. Explicit propagation still selects the packed colored solver. C and Python auto selection normally use propagation with colored scheduling. An imported scene preset requesting direct closures or the closure eigenbasis selects immediate on auto. A response authored in the scene is used with `contact_response="scene"` when its schedule matches.
+
+An immediate impulse can change every generalized velocity in either responding articulation. The GPU assigns a whole solve unit, including coupled normals and tangents, to a color after the last color that touched either articulation. Hash collisions and a bounded scheduling window may serialize extra work. This preserves serial order on shared coordinates. Up to four SIMD groups share one world's velocity, synchronize between colors and make the same world-wide friction, convergence and Nesterov decisions. Each sweep finishes with the iterative closure blocks in a separate range of colors. Blocks handled by the direct solve never enter that range.
+
+The useful parallelism is between independent articulations. Single-articulation worlds, lane-packed batches and worlds packed into a fraction of a SIMD group retain the original ordered sweep. Profile both schedules on the same workload, especially for heavily coupled scenes.
 
 ## Swift
 
@@ -31,7 +40,7 @@ solver.download(into: &state)
 print(state.q[2])
 ```
 
-Use `SteelCPUSolver` to inspect a serial solve on the CPU. For colored execution, construct a `ColoredSceneInput` from a model or scene, pack it with `ColoredScenePacker` and step a `ColoredSolver`. The viewer and benchmark accept `--mode colored`. [Colored solver](../Sources/Solver/Constraints/PGSColored)
+Use `SteelCPUSolver` to inspect a serial solve on the CPU. For colored immediate, pass `configuration: .coloredImmediate` to `SteelMetalSolver` or `SteelResidentSolver`. For colored propagation, construct a `ColoredSceneInput` from a model or scene, pack it with `ColoredScenePacker` and step a `ColoredSolver`. The viewer and benchmark accept `--mode colored`. [Colored solver](../Sources/Solver/Constraints/PGSColored)
 
 ## Control and contact cadence
 
