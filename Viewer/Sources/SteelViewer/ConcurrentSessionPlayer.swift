@@ -23,6 +23,7 @@ public final class ConcurrentSessionPlayer: Player {
     /// Per body, whether the mouse spring may pull it (fixed for the session's lifetime).
     private let draggable: [Bool]
     private let canPullAny: Bool
+    private let hasArm: Bool
     public let supportsSpeed = true
     let objectFriction: [ContactObject: ClosedRange<Float>]
     let runner: SimulationRunner
@@ -45,6 +46,7 @@ public final class ConcurrentSessionPlayer: Player {
         self.objectFriction = session.objectFriction
         draggable = (0..<session.bodiesPerWorld * session.worlds).map { session.canGrab(body: $0) }
         canPullAny = draggable.contains(true)
+        hasArm = session.hasArmControl
         ring = try PoseRing(scene: renderScene)
         runner = SimulationRunner(session: session, ring: ring, playing: playing)
         self.playing = playing
@@ -128,6 +130,7 @@ public final class ConcurrentSessionPlayer: Player {
         status.millisecondsPerFrame = known(stats.millisecondsPerFrame)
         status.realTimeFactor = snapshot.isPlaying ? snapshot.realTimeFactor : nil
         status.canPull = canPullAny
+        status.armControl = snapshot.armControl
         return status
     }
 
@@ -167,6 +170,10 @@ public final class ConcurrentSessionPlayer: Player {
         guard let pull, let shown = ring.current else { return nil }
         return pull.line(pose: shown.pose(pull.body))
     }
+
+    public var hasArmControl: Bool { hasArm }
+    public func setArmControlInput(_ input: ArmControlInput) { runner.send(.setArmControlInput(input)) }
+    public func performArmControlAction(_ action: ArmControlAction) { runner.send(.performArmControlAction(action)) }
 }
 
 extension ConcurrentSessionPlayer {
