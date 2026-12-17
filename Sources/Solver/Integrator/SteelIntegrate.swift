@@ -332,6 +332,7 @@ extension SteelCPUSolver {
     private func prescaleJointVelocities(dt: Float) {
         guard !speedLimitedArticulations.isEmpty else { return }
         let fused = options.fuseJointVelocityLimits && options.velocityLimitActivationFraction.isFinite
+            && closureDirectPlan == nil
         for art in speedLimitedArticulations {
             let joints = Int(model.articulationJointStart[art])..<Int(model.articulationJointStart[art + 1])
             func eligible(_ d: Int) -> Bool {

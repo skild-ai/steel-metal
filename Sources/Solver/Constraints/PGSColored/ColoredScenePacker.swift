@@ -1109,9 +1109,21 @@ public enum ColoredScenePacker {
 
         var depth: [Int] = []
         for link in links { depth.append(link.parent >= 0 ? depth[link.parent] + 1 : 1) }
+        if options.pinchBlocks {
+            if adhesive {
+                throw ColoredSceneError.unsupported("pinchBlocks is incompatible with contact adhesion")
+            }
+            if frictionMode != 0 {
+                throw ColoredSceneError.unsupported("pinchBlocks requires a decoupled friction model")
+            }
+            if angular || torsion {
+                throw ColoredSceneError.unsupported(
+                    "pinchBlocks is incompatible with angular or torsional contact friction")
+            }
+        }
         var constants: [String: Double] = [
             "TGT_HELD": input.bakedTargets?.held == true ? 1 : 0, "NEST": momentum ? 1 : 0,
-            "PINCH_BLOCKS": (options.pinchBlocks && articulationCount > 0 && !adhesive && frictionMode == 0 && !angular) ? 1 : 0,
+            "PINCH_BLOCKS": (options.pinchBlocks && articulationCount > 0) ? 1 : 0,
             "MO": Double(momentumOffset),
             "NB": Double(bodyCount), "NBP": Double(max(bodyCount, 1)), "NBP2": Double(max(bodyCount, 1) * 2),
             "NCOLW": Double(Capacity.colorWords), "NCOL": Double(palette), "NBATCH": Double(Capacity.batches),

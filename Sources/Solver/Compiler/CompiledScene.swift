@@ -47,7 +47,7 @@ public struct CompiledScene {
     public let substeps: Int
     public let worldCount: Int
     /// Row and contact-pair capacity sized for this scene.
-    public let capacity: SteelCapacity
+    public var capacity: SteelCapacity
     /// Features that were not compiled exactly (lenient mode only; empty in strict mode). Front ends
     /// that convert another format first may prepend their own.
     public var issues: [SceneCompileIssue]
@@ -195,9 +195,9 @@ extension CompiledScene {
                     try solver.advance(frames: 1, substeps: substeps, dt: Float(dt))
                     break
                 } catch {
-                    guard let demanded = SteelCapacity.rowOverflowDemand(error), attempts < 6 else { throw error }
+                    guard let next = capacity.grown(for: error), attempts < 6 else { throw error }
                     attempts += 1
-                    capacity = capacity.grown(toFit: demanded)
+                    capacity = next
                     solver = try makeSolver()
                 }
             }

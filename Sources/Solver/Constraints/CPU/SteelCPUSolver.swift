@@ -372,6 +372,7 @@ public final class SteelCPUSolver {
     /// as external contacts; geometry is never discarded to preserve a slot.
     var nativeFeatureSlots: [SteelContactFeatureSlots]
     var closureFactors: [Float]
+    var closureDirectPlan: SteelClosureDirectModelPlan?
     var previousWarmDt: Float?
     var warmContactNormals: [F3]
     var warmLambda: [Float]
@@ -379,6 +380,10 @@ public final class SteelCPUSolver {
     /// Persistent topology state for finite-strength closures. Breakage is
     /// committed after the position solve and takes effect next substep.
     var closureBroken: [Bool]
+    /// Inverse row norm (`1 / |J_r|`) for each closure row when eigenbasis normalization
+    /// is active (1.0 otherwise, 0.0 for zeroed redundant rows), used to convert normalized
+    /// multipliers back to physical forces/torques before fracture evaluation.
+    var closureRowScale: [Float]
     public var brokenClosureCount: Int {
         closureBroken.lazy.filter { $0 }.count
     }
@@ -626,6 +631,7 @@ public final class SteelCPUSolver {
         // Built-in and external collision paths are mutually exclusive and
         // share the bounded pair region. Closure rows live after it.
         closureFactors = Array(repeating: 0, count: model.closureBodyA.count * 36)
+        closureDirectPlan = options.closureDirectSolve ? SteelClosureDirectModelPlan.build(for: model) : nil
         warmContactNormals = Array(repeating: .zero, count: options.contactWarmStart && options.frictionModel != .steelMetal ? contactPairWarmCapacity * SteelWarmLayout.contactsPerPair : 0)
         warmLambda = Array(
             repeating: 0,
@@ -648,6 +654,9 @@ public final class SteelCPUSolver {
         for i in carriedValid.indices {
             carriedValid[i] = false
         }
+        closureRowScale = Array(
+            repeating: 1,
+            count: model.closureBodyA.count * 6)
         patchFrictionAnchors = Array(
             repeating: PatchFrictionAnchor(), count: contactPairWarmCapacity)
         externalPairIdentityLimit = externalCapacity
@@ -696,6 +705,9 @@ public final class SteelCPUSolver {
         for i in carriedValid.indices {
             carriedValid[i] = false
         }
+        closureRowScale = Array(
+            repeating: 1,
+            count: model.closureBodyA.count * 6)
         for world in rows.indices {
             for i in 0..<capacity.maxRowsPerWorld {
                 rows[world].lambda[i] = 0

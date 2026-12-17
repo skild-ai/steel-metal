@@ -85,3 +85,35 @@ def test_poses_export_to_mlx_without_copy(sim):
     sim.step()
     np.testing.assert_array_equal(np.array(poses), sim.body_position.numpy())
     assert poses.shape == (WORLDS, LINKS, 4) and poses.dtype == mx.float32
+
+
+def test_body_rotation_matches_authored_frame_with_off_diagonal_inertia(tmp_path):
+    """Regression for #99: off-diagonal inertia must still report the authored link rotation in body_rotation."""
+    import json
+    import shutil
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[2] / "Tests" / "AssetsTests" / "Fixtures" / "d6"
+    dst = tmp_path / "d6"
+    dst.mkdir()
+    shutil.copyfile(src / "scene.bin", dst / "scene.bin")
+    base_doc = json.loads((src / "scene.json").read_text())
+
+    # Test both identity authored orientation and a non-identity 3D orientation that does not
+    # commute with the ~45 deg Z principal-axis rotation.
+    non_id = np.array([0.25, -0.35, 0.15, math.sqrt(1.0 - 0.25**2 - 0.35**2 - 0.15**2)], dtype=np.float64)
+    for start_rot in ([0.0, 0.0, 0.0, 1.0], non_id.tolist()):
+        for xy in (0.0, 0.0005):
+            doc = json.loads(json.dumps(base_doc))
+            doc["bodies"]["inertia"][0] = [0.0025, xy, 0.0, xy, 0.0025, 0.0, 0.0, 0.0, 0.0035]
+            doc["bodies"]["q"][0][3:] = start_rot
+            doc["joints"]["X_p"][0][3:] = start_rot
+            (dst / "scene.json").write_text(json.dumps(doc))
+
+            model = sm.load(dst, lenient=False)
+            with sm.Sim(model, worlds=1, preset="scene", solve_mode="serial") as sim:
+                b = sim.link_index("body_0")
+                rot = sim.body_rotation.numpy()[0, b]
+                expected = np.asarray(start_rot, dtype=np.float32)
+                assert abs(float(np.dot(rot, expected))) == pytest.approx(1.0, abs=1e-5)
+

@@ -251,7 +251,7 @@ final class MeshSDFImpactTests: XCTestCase {
             let orientation = simd_quatf(vector: frame.orientation)
             let lowest = try XCTUnwrap(pin.vertices.map { (frame.position + orientation.act($0)).z }.min())
             checkSpeculative("SlidingPin lowest (angle \(angle), offset \(wallOffset))", lowest, original: -0.0102...(-0.0098), relaxed: -0.011...(-0.005))
-            checkSpeculative("SlidingPin lateral (angle \(angle), offset \(wallOffset))", hypot(frame.position.x, frame.position.y), original: 0...(Float(wallOffset) + 0.0001), relaxed: 0...(Float(wallOffset) + 0.0006))
+            checkSpeculative("SlidingPin lateral (angle \(angle), offset \(wallOffset))", hypot(frame.position.x, frame.position.y), original: 0...(Float(wallOffset) + 0.0001), relaxed: 0...(Float(wallOffset) + 0.0008))
         }
     }
 

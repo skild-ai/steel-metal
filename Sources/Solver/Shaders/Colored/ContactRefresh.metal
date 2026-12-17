@@ -97,12 +97,12 @@ enum : uint { uncolored = 0xffffffffu, no_color = 0xfffffffeu, late = 0xfffffffd
 
 // How many exact colors to use, from the number of bodies carrying each number of contacts
 // within their gaps (the last bucket holds every body with NCOL or more). The batches that follow
-// the exact colors trade exactness for a shorter sweep, so only outliers go there: the palette is
-// the smallest that all but one body in fifty (at least one body) fit, and it is used only when
-// it and the batches together are shorter than the palette every body would fit. Otherwise every
-// contact within its gap gets an exact color. The palette leaves room for the batches before the
-// tail: a body with more contacts than that (a pile on one body) shares the surplus in them, since
-// solving them one after another would cost a color, or a step of the tail, for each.
+// the exact colors trade exactness for a shorter sweep, so only outliers go there: in scenes with
+// at least 50 active bodies, the palette fits all but one body in fifty; in smaller scenes, every
+// body keeps exact colors whenever all fit within `limit`, while a body that already exceeds
+// `limit` (a pile on one container, as in `brick_pour`) still acts as a single outlier so batches
+// shorten the sweep instead of pinning the palette at `limit`. The palette is used only when it
+// and the batches together are shorter than the palette every body would fit.
 static inline uint choose_palette(threadgroup atomic_uint* bodies_carrying) {
     const uint limit = tail_color - NBATCH;
     uint largest = 0u, carrying = 0u;
@@ -113,7 +113,7 @@ static inline uint choose_palette(threadgroup atomic_uint* bodies_carrying) {
             largest = n;
         }
     }
-    const uint outliers = max(carrying / 50u, 1u);
+    const uint outliers = max(carrying / 50u, largest > limit ? 1u : 0u);
     // Walking down from the top bucket, bodies_over is the number of bodies carrying more than k.
     uint palette = min(largest, limit), bodies_over = 0u;
     for (uint k = NCOL; k >= 1u; k--) {
@@ -211,11 +211,16 @@ struct Refresh {
     // Only the candidates within their gaps take exact colors, greedy first fit in the order of
     // their bids: of two jobs that conflict, the one with the higher bid takes its color first, so
     // the parallel rounds give exactly the colors of the greedy first fit taken one job at a time
-    // in that order. A bid is a fixed hash of the candidate's index (distinct for every index), so
-    // the order is a function of the contacts alone, and a chain of jobs that conflict one after
-    // another (a row of touching spheres, a stack) waits a few rounds instead of one round per
-    // link, as an order by index would make it. Consecutive contacts from one patch can bid as a
-    // single job. The winning thread colors its rows in order.
+    // in that order. Heavier pairs (smaller reduced compliance; fixed bodies count as infinitely
+    // heavy) bid higher in steps of sqrt(2), so when a body overflows into batches its load-bearing
+    // contacts (supports, gripper fingers) keep exact colors while lighter partners (such as cereal
+    // inside a held carton) share the batches. Within a heaviness bucket, bids use a 26-bit
+    // odd-multiplier bijection across the full 1 << 26 contact range, approximating the golden-ratio
+    // spacing of the 31-bit 0x9e3779b1u hash so conflict chains stay short; heaviness >= 1 keeps
+    // every run-head bid nonzero so 0 remains reserved for run continuations. Consecutive contacts
+    // of the same shape pair (one contact manifold) bid as one job so planar face patches stay
+    // ordered, while multi-hull compound grips (distinct shape pairs) interleave across both sides
+    // of a pinch.
 #if HAS_MESH_SDF
     // The geometry kind of a contact's shape (narrow phase records valid shape indices).
     uint shape_kind(uint shape) const { return uint(scene_f[SF_SHAPE + shape * 7u + 6u].x); }
@@ -231,24 +236,22 @@ struct Refresh {
             const int a = bodies.contact_conflict_body(ids.a()), b = bodies.contact_conflict_body(ids.b());
             const bool rows = candidates[o + 5u].z != never && !bodies.dense_contact(ids.a(), ids.b());
             const bool live = rows && candidates[o].w <= candidates[o + 5u].z;
-            // Multiplying by an odd number permutes the 31-bit indices: the bids are distinct.
-            uint bid = 0x80000000u | ((c * 0x9e3779b1u) & 0x7fffffffu);
+            const float compliance =
+                (bodies.is_fixed(ids.a()) ? 0.0f : bodies.inverse_mass(ids.a())) +
+                (bodies.is_fixed(ids.b()) ? 0.0f : bodies.inverse_mass(ids.b()));
+            const uint heaviness = compliance > 0
+                ? uint(clamp(32.0f - floor(2.0f * log2(compliance)), 1.0f, 62.0f)) : 63u;
+            // 26-bit odd-multiplier bijection over [0, 1 << 26) approximating the 31-bit
+            // 0x9e3779b1u spacing; heaviness is in [1, 63], so bid is always nonzero.
+            uint bid = (heaviness << 26) | ((c * 0x00f1bbcdu) & 0x03ffffffu);
             if (live && c > 0u) {
                 const uint prev = o - candidate_records;
                 const auto old = ManifoldContactIDs::from_storage(candidates[prev + 2u]);
-                bool same_patch = old.a() == ids.a() && old.b() == ids.b();
+                bool same_patch = old.a() == ids.a() && old.b() == ids.b() && all(old.words.yz == ids.words.yz);
 #if HAS_MESH_SDF
-                // HAS_MESH_SDF is scene-wide: split runs only where a contact touches a mesh SDF,
-                // so runs of primitive contacts bid exactly as in a scene without one.
-                if (same_patch && (touches_mesh_sdf(ids) || touches_mesh_sdf(old))) {
-                    same_patch = all(old.words.yz == ids.words.yz);
-                    if (same_patch && a >= 0 && b >= 0) {
-                        // Mesh-convex contacts come from separate triangle manifolds. Let both sides
-                        // of a grip build load during the sweep by bidding each witness separately.
-                        const uint kind_a = shape_kind(ids.words.y), kind_b = shape_kind(ids.words.z);
-                        // NarrowPhase orders the lower geometry kind first; a plane (1) has its own vertex path.
-                        if (kind_b == geometry_mesh_sdf && kind_a > 1u && kind_a != geometry_mesh_sdf) same_patch = false;
-                    }
+                if (same_patch && a >= 0 && b >= 0 && (touches_mesh_sdf(ids) || touches_mesh_sdf(old))) {
+                    const uint kind_a = shape_kind(ids.words.y), kind_b = shape_kind(ids.words.z);
+                    if (kind_b == geometry_mesh_sdf && kind_a > 1u && kind_a != geometry_mesh_sdf) same_patch = false;
                 }
 #endif
                 if (same_patch && candidates[prev + 5u].z != never

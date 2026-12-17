@@ -76,6 +76,11 @@ public final class SteelBackwardTape {
         guard solver.articulatedTorsionK == nil else {
             throw fail("articulated contact torsion is not supported")
         }
+        guard solver.closureDirect == nil,
+            !((solver.options.closureEigenbasis || solver.options.closureDirectSolve) && !m.closureBodyA.isEmpty)
+        else {
+            throw fail("closureDirectSolve and closureEigenbasis are not supported")
+        }
         guard solver.articulatedContactResponse == .immediate, !solver.options.sleepEnabled else {
             throw fail("implicit endpoint tape requires immediate articulated contact response and sleep disabled")
         }

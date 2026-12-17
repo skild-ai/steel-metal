@@ -26,6 +26,8 @@ final class OrbitMTKView: MTKView {
     var onClick: ((PointerRay) -> Void)?
     private var interaction: Interaction?
     private static let dragThreshold: CGFloat = 4
+    private var heldArmKeys: Set<String> = []
+    private var armPrecisionHeld = false
 
     private var cursor = NSCursor.arrow {
         didSet { if cursor != oldValue { cursor.set() } }
@@ -74,6 +76,15 @@ final class OrbitMTKView: MTKView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         updateDrawableSize()
+        if let window, stage.player.hasArmControl, !(window.firstResponder is NSText) {
+            window.makeFirstResponder(self)
+        }
+        if window == nil { clearArmKeys() }
+    }
+
+    override func resignFirstResponder() -> Bool {
+        clearArmKeys()
+        return super.resignFirstResponder()
     }
 
     override func viewDidChangeBackingProperties() {
@@ -84,6 +95,13 @@ final class OrbitMTKView: MTKView {
     /// Places the drag marks for the frame just drawn (the delegate calls this after each draw).
     func showPullMarks() {
         marksView.marks = stage.pullMarks(in: bounds.size)
+        if !heldArmKeys.isEmpty {
+            if stage.player.hasArmControl {
+                pushArmControlInput()
+            } else {
+                clearArmKeys()
+            }
+        }
     }
 
     // MARK: Pointer
@@ -107,7 +125,64 @@ final class OrbitMTKView: MTKView {
             onDelete()
             return
         }
+        if stage.player.hasArmControl,
+            event.modifierFlags.intersection([.command, .control, .option]).isEmpty
+        {
+            let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+            if let action = ArmKeyMapping.action(for: key, keyCode: event.keyCode) {
+                if !event.isARepeat {
+                    stage.player.performArmControlAction(action)
+                }
+                return
+            }
+            if ArmKeyMapping.isMovementKey(key) {
+                heldArmKeys.insert(key)
+                armPrecisionHeld = event.modifierFlags.contains(.shift)
+                pushArmControlInput()
+                return
+            }
+        }
         super.keyDown(with: event)
+    }
+
+    override func keyUp(with event: NSEvent) {
+        let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        if heldArmKeys.remove(key) != nil {
+            armPrecisionHeld = event.modifierFlags.contains(.shift)
+            pushArmControlInput()
+            return
+        }
+        super.keyUp(with: event)
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        let shift = event.modifierFlags.contains(.shift)
+        if shift != armPrecisionHeld, !heldArmKeys.isEmpty {
+            armPrecisionHeld = shift
+            pushArmControlInput()
+        }
+        super.flagsChanged(with: event)
+    }
+
+    private func pushArmControlInput() {
+        guard stage.player.hasArmControl else {
+            heldArmKeys.removeAll()
+            return
+        }
+        if heldArmKeys.isEmpty {
+            stage.player.setArmControlInput(.zero)
+            return
+        }
+        let camera = OrbitCamera(renderer: stage.renderer).orbit
+        let input = ArmKeyMapping.input(heldKeys: heldArmKeys, camera: camera, precision: armPrecisionHeld)
+        stage.player.setArmControlInput(input)
+    }
+
+    private func clearArmKeys() {
+        guard !heldArmKeys.isEmpty else { return }
+        heldArmKeys.removeAll()
+        armPrecisionHeld = false
+        stage.player.setArmControlInput(.zero)
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -117,7 +192,7 @@ final class OrbitMTKView: MTKView {
 
     override func mouseDown(with event: NSEvent) {
         guard interaction == nil else { return }
-        if onClick != nil { window?.makeFirstResponder(self) }
+        if onClick != nil || stage.player.hasArmControl { window?.makeFirstResponder(self) }
         if onClick != nil || stage.objectClicked != nil {
             interaction = .primaryPress(event)
         } else {

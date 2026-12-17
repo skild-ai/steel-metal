@@ -41,13 +41,14 @@ public struct ViewerView: View {
                     ControlBar(model: model, onMenu: onMenu)
                     Spacer()
                     if model.stage.settingsPanel != nil {
+                        let armActive = model.status.armControl != nil
                         Button {
                             viewerStage.showsSettings.toggle()
                         } label: {
                             Image(systemName: "slider.horizontal.3")
                         }
-                        .keyboardShortcut("s", modifiers: [])
-                        .help("Settings (S)")
+                        .keyboardShortcut(armActive ? "," : "s", modifiers: armActive ? .command : [])
+                        .help(armActive ? "Settings (⌘,)" : "Settings (S)")
                         .padding(8)
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
                     }
@@ -94,6 +95,12 @@ private struct HUDView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             ForEach(HUDText.lines(status), id: \.self) { Text($0) }
+            if let arm = status.armControl {
+                if arm.active {
+                    Text(HUDText.armControlLine(arm)).foregroundStyle(.primary)
+                }
+                Text(HUDText.armControlHint(arm)).foregroundStyle(.secondary)
+            }
             if let error = status.error {
                 Text(error).foregroundStyle(.red).frame(maxWidth: 240, alignment: .leading)
             }
@@ -123,9 +130,10 @@ private struct ControlBar: View {
             Button(action: model.stepOnce) { Image(systemName: "forward.frame.fill") }
                 .keyboardShortcut(.rightArrow, modifiers: [])
                 .help("Step one frame (right arrow)")
+            let armActive = model.status.armControl != nil
             Button(action: model.reset) { Image(systemName: "arrow.counterclockwise") }
-                .keyboardShortcut("r", modifiers: [])
-                .help("Reset the simulation (R)")
+                .keyboardShortcut("r", modifiers: armActive ? .command : [])
+                .help(armActive ? "Reset the simulation (⌘R)" : "Reset the simulation (R)")
             Button(action: model.resetCamera) { Image(systemName: "camera.metering.center.weighted") }
                 .keyboardShortcut("c", modifiers: [])
                 .help("Reset the camera (C)")

@@ -27,6 +27,8 @@ public final class SimulationRunner: @unchecked Sendable {
         case release
         case apply(SimulationSettings)
         case setFriction(ContactObject, Float?)
+        case setArmControlInput(ArmControlInput)
+        case performArmControlAction(ArmControlAction)
     }
 
     /// The session's status after the last frame, for the HUD.
@@ -49,6 +51,8 @@ public final class SimulationRunner: @unchecked Sendable {
         public var notices: [String] = []
         /// What the last settings change did (`SimulationSession.lastApplied`).
         public var lastApplied: String?
+        /// Interactive arm controller status, when a controllable arm is present.
+        public var armControl: ArmControlStatus?
     }
 
     /// Wall-clock time the simulation may fall behind before the excess is dropped (it then runs as
@@ -75,6 +79,7 @@ public final class SimulationRunner: @unchecked Sendable {
             settings: session.settings, isPlaying: playing, speed: 1)
         shared.frictionOverrides = session.frictionOverrides
         shared.solverPath = session.solverPath
+        shared.armControl = session.armControlStatus
         commands = [.setPlaying(playing)]
     }
 
@@ -192,6 +197,12 @@ public final class SimulationRunner: @unchecked Sendable {
                     } catch {
                         setSettingsError("\(error)")
                     }
+                case .setArmControlInput(let input):
+                    session.setArmControlInput(input)
+                case .performArmControlAction(let action):
+                    session.performArmControlAction(action)
+                    let armStatus = session.armControlStatus
+                    condition.withLock { shared.armControl = armStatus }
                 }
             }
 
@@ -252,6 +263,7 @@ public final class SimulationRunner: @unchecked Sendable {
         let time = session.time, frame = session.frame, statistics = session.statistics
         let settings = session.settings, failure = session.failure.map { "\($0)" }
         let path = session.solverPath, notices = session.notices, applied = session.lastApplied
+        let armStatus = session.armControlStatus
         condition.withLock {
             shared.solverPath = path
             shared.notices = notices
@@ -261,6 +273,7 @@ public final class SimulationRunner: @unchecked Sendable {
             shared.statistics = statistics
             shared.settings = settings
             shared.error = failure
+            shared.armControl = armStatus
         }
     }
 

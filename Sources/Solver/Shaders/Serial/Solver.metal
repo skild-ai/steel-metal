@@ -247,6 +247,7 @@ struct Params {
     uint warmSlotStride;
     uint contactWarmStart;
     float convergenceEpsilon;
+    uint closureEigenbasis;
 };
 
 inline bool steel_sparse_aborted(constant Params& P) {
@@ -2321,6 +2322,53 @@ inline bool steel_sleep_observe_pair(const device StagedPair& pair, thread bool&
     return active;
 }
 
+struct ClosureGPU {
+    int4 meta; // bodyA, bodyB, 0 pin / 1 weld / 2 hinge / 3 cable, identityBase
+    float4 rA; // xyz anchor, w passive angular damping
+    float4 rB;
+    float4 restRotation; // qA^-1 qB for a weld, child-local hinge axis for a hinge, cable qRest for cable
+    float4 fracture;     // threshold, include-linear, broken, armature
+    // Velocity of B relative to A that the rest pose is moving at, in world
+    // axes. An authored closure holds still and leaves these zero; a runtime
+    // hold on a prescribed hand carries the hand's motion, so the rows track
+    // it instead of chasing it through the Baumgarte recovery clamp.
+    float4 targetLinear;
+    float4 targetAngular;
+    float4 hingeAxisA; // xyz parent-local hinge axis; w when explicitly disabled
+#if STEEL_HAS_CABLE_CLOSURES
+    float4 cableParentRot;
+    float4 cableChildRot;
+    float4 cableKeLin; // xyz = ke[0..2], w = dahlEpsMax
+    float4 cableKdLin; // xyz = kd[0..2], w = dahlTau
+    float4 cableKeAng; // xyz = ke[3..5], w = dahlInitialized
+    float4 cableKdAng; // xyz = kd[3..5], w = 0
+    float4 cableDahlStrain;
+    float4 cableDahlStress;
+#endif
+};
+
+struct ClosureRowInfo {
+    int4 meta;     // x: world, y: firstRow (-1 if inactive), z: directFactored (0/1), w: sleepingSkip (0/1)
+    float4 scale0; // row normalization scales 0..3 (inverse row norm when eigenbasis active, else 1)
+    float4 scale1; // row normalization scales 4..5 in xy, pad in zw
+};
+
+inline bool steel_sleep_endpoint_at_rest(
+    int art,
+    const device uint* asleep,
+    const device uint2* nodes,
+    const device int* dofStart,
+    const device float* velocity
+) {
+    if (art < 0) return true;
+    if (asleep[art] != 0u) return true;
+    if ((nodes[art].y & 2u) == 0u) return false;
+    for (int d = dofStart[art]; d < dofStart[art + 1]; ++d) {
+        if (velocity[d] != 0.0f) return false;
+    }
+    return true;
+}
+
 kernel void steel_update_sleep(
     constant Params& p [[buffer(0)]],
     const device int* pairStart [[buffer(1)]],
@@ -2346,6 +2394,10 @@ kernel void steel_update_sleep(
     const device float4* worldGravity [[buffer(22)]],
     device FrictionPatchPair* patchHistory [[buffer(23)]],
     const device int* pairIdentity [[buffer(24)]],
+    const device ClosureGPU* closures [[buffer(25)]],
+    const device int* closureWorldStart [[buffer(26)]],
+    device ClosureRowInfo* closureRowStart [[buffer(27)]],
+    const device XForm* bodyQ [[buffer(28)]],
     uint world [[thread_position_in_grid]]) {
     if (steel_sparse_aborted(p) || (p.mappedTotalPairs > 0 && uint(pairStart[p.worldCount]) > p.mappedTotalPairs))
         return;
@@ -2363,6 +2415,9 @@ kernel void steel_update_sleep(
         for (uint art = first; art < end; ++art) {
             state[art] = uint4(0);
             asleep[art] = 0;
+        }
+        for (int c = closureWorldStart[world]; c < closureWorldStart[world + 1]; ++c) {
+            closureRowStart[c].meta.w = 0;
         }
         return;
     }
@@ -2396,6 +2451,78 @@ kernel void steel_update_sleep(
         if (a >= 0 && b >= 0) {
             const uint ra = steel_sleep_root(state, uint(a)), rb = steel_sleep_root(state, uint(b));
             state[max(ra, rb)].z = min(ra, rb);
+        }
+    }
+    // Loop closures: world-anchored or fixed-boundary closures supply physical support,
+    // moving closure targets veto sleep, and cross-articulation closures couple endpoints
+    // into the same sleep island so they sleep and wake together.
+    const int firstClosure = closureWorldStart[world], endClosure = closureWorldStart[world + 1];
+    const float closurePosTol = max(1.0e-4f, thresholds.x * p.dt);
+    const float closurePosTolSq = closurePosTol * closurePosTol;
+    const float closureAngTol = max(1.0e-3f, thresholds.y * p.dt);
+    const float closureAngTolSq = closureAngTol * closureAngTol;
+    for (int c = firstClosure; c < endClosure; ++c) {
+        if (closures[c].hingeAxisA.w != 0.0f) continue;
+#if STEEL_HAS_BREAKABLE_CLOSURES
+        if (closures[c].fracture.x >= 0.0f && closures[c].fracture.z != 0.0f) continue;
+#endif
+        const int bodyAIdx = closures[c].meta.x;
+        const int bodyBIdx = closures[c].meta.y;
+        int a = bodyAIdx >= 0 ? bodyArt[bodyAIdx] : -1;
+        int b = bodyBIdx >= 0 ? bodyArt[bodyBIdx] : -1;
+        bool veto = any(closures[c].targetLinear.xyz != 0.0f) || any(closures[c].targetAngular.xyz != 0.0f);
+        if (!veto) {
+            const float3 pA = bodyAIdx >= 0
+                ? (bodyQ[bodyAIdx].p.xyz + qrot(bodyQ[bodyAIdx].q, closures[c].rA.xyz))
+                : closures[c].rA.xyz;
+            const float3 pB = bodyBIdx >= 0
+                ? (bodyQ[bodyBIdx].p.xyz + qrot(bodyQ[bodyBIdx].q, closures[c].rB.xyz))
+                : closures[c].rB.xyz;
+            const float3 dP = pB - pA;
+            if (dot(dP, dP) > closurePosTolSq) {
+                veto = true;
+            } else {
+                const int rotKind = closures[c].meta.z;
+                if (rotKind == 1) {
+                    const float4 qA = bodyAIdx >= 0 ? bodyQ[bodyAIdx].q : float4(0.0f, 0.0f, 0.0f, 1.0f);
+                    const float4 qB = bodyBIdx >= 0 ? bodyQ[bodyBIdx].q : float4(0.0f, 0.0f, 0.0f, 1.0f);
+                    const float4 qErr = qmul(qB, qconj(qmul(qA, closures[c].restRotation)));
+                    if (4.0f * dot(qErr.xyz, qErr.xyz) > closureAngTolSq) veto = true;
+                } else if (rotKind == 2) {
+                    const float4 qA = bodyAIdx >= 0 ? bodyQ[bodyAIdx].q : float4(0.0f, 0.0f, 0.0f, 1.0f);
+                    const float4 qB = bodyBIdx >= 0 ? bodyQ[bodyBIdx].q : float4(0.0f, 0.0f, 0.0f, 1.0f);
+                    const float3 axisA = qrot(qA, closures[c].hingeAxisA.xyz);
+                    const float3 axisB = qrot(qB, closures[c].restRotation.xyz);
+                    const float3 cAxis = cross(axisA, axisB);
+                    if (dot(axisA, axisB) < 0.0f || dot(cAxis, cAxis) > closureAngTolSq) veto = true;
+                }
+            }
+        }
+        if (veto) {
+            if (a >= 0) state[a].w |= sleep_vetoed;
+            if (b >= 0) state[b].w |= sleep_vetoed;
+        }
+        if (a < 0 && b >= 0) {
+            state[b].w |= sleep_supported;
+        } else if (b < 0 && a >= 0) {
+            state[a].w |= sleep_supported;
+        } else if (a >= 0 && b >= 0) {
+            const int endpoints[] = {a, b};
+            for (uint side = 0; side < 2; ++side) {
+                const int art = endpoints[side], other = endpoints[1 - side];
+                if (art < 0 || (nodes[art].y & 2u) == 0) continue;
+                if (other >= 0) {
+                    for (int d = dofStart[art]; d < dofStart[art + 1]; ++d) {
+                        if (velocity[d] != 0.0f) state[other].w |= sleep_vetoed;
+                    }
+                    state[other].w |= sleep_supported;
+                }
+                if (side == 0) a = -1; else b = -1;
+            }
+            if (a >= 0 && b >= 0 && a != b) {
+                const uint ra = steel_sleep_root(state, uint(a)), rb = steel_sleep_root(state, uint(b));
+                state[max(ra, rb)].z = min(ra, rb);
+            }
         }
     }
     // Gather support and wake vetoes at the island roots before aging any member.
@@ -2457,6 +2584,15 @@ kernel void steel_update_sleep(
                 previous.extra.yz = as_type<float2>(uint2(witnessMask, p.stepIndex));
             }
         }
+    }
+    for (int c = firstClosure; c < endClosure; ++c) {
+        const int a = closures[c].meta.x >= 0 ? bodyArt[closures[c].meta.x] : -1;
+        const int b = closures[c].meta.y >= 0 ? bodyArt[closures[c].meta.y] : -1;
+        const bool skip = p.sleepSkipConstraints != 0
+            && (a >= 0 || b >= 0)
+            && steel_sleep_endpoint_at_rest(a, asleep, nodes, dofStart, velocity)
+            && steel_sleep_endpoint_at_rest(b, asleep, nodes, dofStart, velocity);
+        closureRowStart[c].meta.w = skip ? 1 : 0;
     }
 }
 
@@ -3462,31 +3598,6 @@ kernel void steel_contacts(constant Params& P [[buffer(0)]],
 // of staged contacts + limit rows + velocity-limit rows, J via chain walk).
 // ════════════════════════════════════════════════════════════════════════
 
-struct ClosureGPU {
-    int4 meta; // bodyA, bodyB, 0 pin / 1 weld / 2 hinge / 3 cable, identityBase
-    float4 rA; // xyz anchor, w passive angular damping
-    float4 rB;
-    float4 restRotation; // qA^-1 qB for a weld, child-local hinge axis for a hinge, cable qRest for cable
-    float4 fracture;     // threshold, include-linear, broken, armature
-    // Velocity of B relative to A that the rest pose is moving at, in world
-    // axes. An authored closure holds still and leaves these zero; a runtime
-    // hold on a prescribed hand carries the hand's motion, so the rows track
-    // it instead of chasing it through the Baumgarte recovery clamp.
-    float4 targetLinear;
-    float4 targetAngular;
-    float4 hingeAxisA; // xyz parent-local hinge axis; w when explicitly disabled
-#if STEEL_HAS_CABLE_CLOSURES
-    float4 cableParentRot;
-    float4 cableChildRot;
-    float4 cableKeLin; // xyz = ke[0..2], w = dahlEpsMax
-    float4 cableKdLin; // xyz = kd[0..2], w = dahlTau
-    float4 cableKeAng; // xyz = ke[3..5], w = dahlInitialized
-    float4 cableKdAng; // xyz = kd[3..5], w = 0
-    float4 cableDahlStrain;
-    float4 cableDahlStress;
-#endif
-};
-
 inline int steel_closure_row_count(int rotationKind, float impedance) {
     return rotationKind == 2 ? 5 : (rotationKind == 1 || rotationKind == 3 || impedance > 0 ? 6 : 3);
 }
@@ -3552,7 +3663,8 @@ inline void steel_write_closure_rows(int c,
                                      device float* rowRest,
                                      device float* rowTargetVel,
                                      device int* rowType,
-                                     device int* rowParent) {
+                                     device int* rowParent,
+                                     device ClosureRowInfo& rowInfo) {
     const uint rowStep = P.worldCount * ROW_STRIDE;
     device float* J = rowJ + w * ROW_STRIDE;
     int bodyA = closures[c].meta.x;
@@ -3564,12 +3676,13 @@ inline void steel_write_closure_rows(int c,
     armature = closures[c].fracture.w;
     impedance = armature + P.dt * closures[c].rA.w;
 #endif
+    int closureStart = count;
     int closureRows = steel_closure_row_count(rotationKind, impedance);
-    int closureEnd = count + closureRows;
-    float3 pA = bodyA >= 0 ? xpoint(bodyQ[bodyA], closures[c].rA.xyz) : closures[c].rA.xyz;
-    float3 pB = xpoint(bodyQ[bodyB], closures[c].rB.xyz);
+    int closureEnd = closureStart + closureRows;
 #if STEEL_HAS_CABLE_CLOSURES
     if (rotationKind == 3) {
+        float3 pA = bodyA >= 0 ? xpoint(bodyQ[bodyA], closures[c].rA.xyz) : closures[c].rA.xyz;
+        float3 pB = xpoint(bodyQ[bodyB], closures[c].rB.xyz);
         float4 qA = bodyA >= 0 ? bodyQ[bodyA].q : float4(0, 0, 0, 1);
         float4 Rp = normalize(qmul(qA, closures[c].cableParentRot));
         float4 Rc = normalize(qmul(bodyQ[bodyB].q, closures[c].cableChildRot));
@@ -3706,9 +3819,30 @@ inline void steel_write_closure_rows(int c,
         return;
     }
 #endif
-    float3 gapv = pA - pB;
     // Same-articulation closures merge into one block (see SteelSolve).
     int artA = bodyA >= 0 ? jointArticulation[bodyJoint[bodyA]] : -1;
+    int artB = jointArticulation[bodyJoint[bodyB]];
+    float3 originB = artOrigin[artB].xyz;
+    float3 relA, relB, gapv;
+    bool useRel = false;
+    float3 pA = 0, pB = 0;
+    if (bodyA < 0) {
+        relA = closures[c].rA.xyz - originB;
+        relB = (bodyQ[bodyB].p.xyz - originB) + qrot(bodyQ[bodyB].q, closures[c].rB.xyz);
+        gapv = relA - relB;
+        useRel = true;
+    } else if (artA == artB) {
+        relA = (bodyQ[bodyA].p.xyz - originB) + qrot(bodyQ[bodyA].q, closures[c].rA.xyz);
+        relB = (bodyQ[bodyB].p.xyz - originB) + qrot(bodyQ[bodyB].q, closures[c].rB.xyz);
+        gapv = relA - relB;
+        useRel = true;
+    } else {
+        pA = xpoint(bodyQ[bodyA], closures[c].rA.xyz);
+        pB = xpoint(bodyQ[bodyB], closures[c].rB.xyz);
+        relA = pA;
+        relB = pB;
+        gapv = pA - pB;
+    }
     for (int axis = 0; axis < 3; axis++) {
         BEGIN_ROW();
         int gi = w * MAX_ROWS + count;
@@ -3716,7 +3850,7 @@ inline void steel_write_closure_rows(int c,
         float3 dir = float3(axis == 0, axis == 1, axis == 2);
         int bodies2[2] = {bodyA, bodyB};
         float signs2[2] = {1.0f, -1.0f};
-        float3 pts2[2] = {pA, pB};
+        float3 pts2[2] = {useRel ? relA : pA, useRel ? relB : pB};
         for (int sd = 0; sd < 2; sd++) {
             int body = bodies2[sd];
             if (body < 0)
@@ -3728,7 +3862,7 @@ inline void steel_write_closure_rows(int c,
             rowBlockMeta[gi * 8 + slot * 2 + 0] = artBase;
             rowBlockMeta[gi * 8 + slot * 2 + 1] = artDofCount[art];
             device float* Jb = Jr + slot * BLOCK_DOFS;
-            float3 rel = pts2[sd] - artOrigin[art].xyz;
+            float3 rel = useRel ? pts2[sd] : (pts2[sd] - artOrigin[art].xyz);
             int jj = joint;
             while (jj >= 0) {
                 int ds = jointQdStart[jj], de = jointQdStart[jj + 1];
@@ -3822,6 +3956,239 @@ inline void steel_write_closure_rows(int c,
             count++;
         }
     }
+
+    // Stage 1 closure row robustness (Newton PRs #84, #98, #101):
+    // eigenbasis rotation + unit normalization + finite normalized phi clamp (0.5).
+    const int activeCount = impedance > 0 ? min(closureRows, 3) : closureRows;
+    rowInfo.scale0 = float4(1.0f);
+    rowInfo.scale1 = float4(1.0f, 1.0f, 0.0f, 0.0f);
+    const int g0 = int(w) * MAX_ROWS + closureStart;
+    const int w0 = rowBlockMeta[g0 * 8 + 1];
+    const int w1 = rowBlockMeta[g0 * 8 + 2] >= 0 ? rowBlockMeta[g0 * 8 + 3] : 0;
+    constexpr float kClosurePhiMax = 0.5f;
+    if (P.closureEigenbasis != 0u && activeCount > 0) {
+        float rowNormSq[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        const int groupCount = activeCount == 6 ? 2 : 1;
+        int normFilled = groupCount * 3;
+        for (int grp = 0; grp < groupCount; grp++) {
+            const int b0 = closureStart + grp * 3;
+            float g6[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            for (int slot = 0; slot < 2; slot++) {
+                const int width = slot == 0 ? w0 : w1;
+                if (width <= 0) continue;
+                const int off = slot * BLOCK_DOFS;
+                device float* J0 = J + uint(b0) * rowStep + off;
+                device float* J1 = J + uint(b0 + 1) * rowStep + off;
+                device float* J2 = J + uint(b0 + 2) * rowStep + off;
+                for (int d = 0; d < width; d++) {
+                    float x0 = J0[d], x1 = J1[d], x2 = J2[d];
+                    g6[0] += x0 * x0; g6[1] += x1 * x1; g6[2] += x2 * x2;
+                    g6[3] += x0 * x1; g6[4] += x0 * x2; g6[5] += x1 * x2;
+                }
+            }
+            float a_[3][3] = {{g6[0], g6[3], g6[4]}, {g6[3], g6[1], g6[5]}, {g6[4], g6[5], g6[2]}};
+            float V_[3][3] = {{1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 0.f, 1.f}};
+            for (int sw = 0; sw < 6; sw++) {
+                for (int pr = 0; pr < 3; pr++) {
+                    int p = pr == 2 ? 1 : 0, q = pr == 0 ? 1 : 2;
+                    float apq = a_[p][q];
+                    if (apq == 0.f || fabs(apq) <= 1.0e-30f * (fabs(a_[p][p]) + fabs(a_[q][q]))) continue;
+                    float th = (a_[q][q] - a_[p][p]) / (2.f * apq);
+                    float t = fabs(th) > 1.0e15f ? 0.5f / th : copysign(1.f, th) / (fabs(th) + sqrt(th * th + 1.f));
+                    float cs = 1.f / sqrt(t * t + 1.f), sn = t * cs;
+                    for (int k = 0; k < 3; k++) { float x = a_[k][p], y = a_[k][q]; a_[k][p] = cs * x - sn * y; a_[k][q] = sn * x + cs * y; }
+                    for (int k = 0; k < 3; k++) { float x = a_[p][k], y = a_[q][k]; a_[p][k] = cs * x - sn * y; a_[q][k] = sn * x + cs * y; }
+                    for (int k = 0; k < 3; k++) { float x = V_[k][p], y = V_[k][q]; V_[k][p] = cs * x - sn * y; V_[k][q] = sn * x + cs * y; }
+                }
+            }
+            int o_[3] = {0, 1, 2};
+            if (a_[o_[1]][o_[1]] > a_[o_[0]][o_[0]]) { int tmp = o_[0]; o_[0] = o_[1]; o_[1] = tmp; }
+            if (a_[o_[2]][o_[2]] > a_[o_[1]][o_[1]]) { int tmp = o_[1]; o_[1] = o_[2]; o_[2] = tmp; }
+            if (a_[o_[1]][o_[1]] > a_[o_[0]][o_[0]]) { int tmp = o_[0]; o_[0] = o_[1]; o_[1] = tmp; }
+            float E[3][3];
+            for (int r = 0; r < 3; r++) {
+                float x0 = V_[0][o_[r]], x1 = V_[1][o_[r]], x2 = V_[2][o_[r]];
+                float best = x0;
+                if (fabs(x1) > fabs(best)) best = x1;
+                if (fabs(x2) > fabs(best)) best = x2;
+                float sg = best < 0.f ? -1.f : 1.f;
+                E[r][0] = sg * x0; E[r][1] = sg * x1; E[r][2] = sg * x2;
+            }
+            float m11 = 0.f, m22 = 0.f, m12 = 0.f;
+            for (int slot = 0; slot < 2; slot++) {
+                const int width = slot == 0 ? w0 : w1;
+                if (width <= 0) continue;
+                const int off = slot * BLOCK_DOFS;
+                device float* J0 = J + uint(b0) * rowStep + off;
+                device float* J1 = J + uint(b0 + 1) * rowStep + off;
+                device float* J2 = J + uint(b0 + 2) * rowStep + off;
+                for (int d = 0; d < width; d++) {
+                    float x0 = J0[d], x1 = J1[d], x2 = J2[d];
+                    float y1 = E[1][0] * x0 + E[1][1] * x1 + E[1][2] * x2;
+                    float y2 = E[2][0] * x0 + E[2][1] * x1 + E[2][2] * x2;
+                    m11 += y1 * y1; m22 += y2 * y2; m12 += y1 * y2;
+                }
+            }
+            float th2 = (m12 == 0.f && m11 == m22) ? 0.f : 0.5f * atan2(2.f * m12, m11 - m22);
+            float c2 = cos(th2), s2 = sin(th2);
+            for (int q = 0; q < 3; q++) {
+                float u = E[1][q], v = E[2][q];
+                E[1][q] = c2 * u + s2 * v;
+                E[2][q] = -s2 * u + c2 * v;
+            }
+            float n0 = 0.f, n1 = 0.f, n2 = 0.f;
+            for (int slot = 0; slot < 2; slot++) {
+                const int width = slot == 0 ? w0 : w1;
+                if (width <= 0) continue;
+                const int off = slot * BLOCK_DOFS;
+                device float* J0 = J + uint(b0) * rowStep + off;
+                device float* J1 = J + uint(b0 + 1) * rowStep + off;
+                device float* J2 = J + uint(b0 + 2) * rowStep + off;
+                for (int d = 0; d < width; d++) {
+                    float x0 = J0[d], x1 = J1[d], x2 = J2[d];
+                    float y0 = E[0][0] * x0 + E[0][1] * x1 + E[0][2] * x2;
+                    float y1 = E[1][0] * x0 + E[1][1] * x1 + E[1][2] * x2;
+                    float y2 = E[2][0] * x0 + E[2][1] * x1 + E[2][2] * x2;
+                    J0[d] = y0;
+                    J1[d] = y1;
+                    J2[d] = y2;
+                    n0 += y0 * y0;
+                    n1 += y1 * y1;
+                    n2 += y2 * y2;
+                }
+            }
+            rowNormSq[grp * 3 + 0] = n0;
+            rowNormSq[grp * 3 + 1] = n1;
+            rowNormSq[grp * 3 + 2] = n2;
+            const int gb = int(w) * MAX_ROWS + b0;
+            float p0 = rowPhi[gb], p1 = rowPhi[gb + 1], p2 = rowPhi[gb + 2];
+            float t0 = rowTargetVel[gb], t1 = rowTargetVel[gb + 1], t2 = rowTargetVel[gb + 2];
+            for (int i = 0; i < 3; i++) {
+                float e0 = E[i][0], e1 = E[i][1], e2 = E[i][2];
+                rowPhi[gb + i] = (e0 != 0.f ? e0 * p0 : 0.f) + (e1 != 0.f ? e1 * p1 : 0.f) + (e2 != 0.f ? e2 * p2 : 0.f);
+                rowTargetVel[gb + i] = (e0 != 0.f ? e0 * t0 : 0.f) + (e1 != 0.f ? e1 * t1 : 0.f) + (e2 != 0.f ? e2 * t2 : 0.f);
+            }
+        }
+        if (rotationKind == 2 && activeCount == 5) {
+            const int b3 = closureStart + 3, b4 = closureStart + 4;
+            float th = 0.f;
+            for (int pass = 0; pass < 2; pass++) {
+                float c1 = pass == 0 ? 1.f : cos(th), s1 = pass == 0 ? 0.f : sin(th);
+                float h00 = 0.f, h11 = 0.f, h01 = 0.f;
+                for (int slot = 0; slot < 2; slot++) {
+                    const int width = slot == 0 ? w0 : w1;
+                    if (width <= 0) continue;
+                    const int off = slot * BLOCK_DOFS;
+                    device float* J3 = J + uint(b3) * rowStep + off;
+                    device float* J4 = J + uint(b4) * rowStep + off;
+                    for (int d = 0; d < width; d++) {
+                        float r3 = J3[d], r4 = J4[d];
+                        float x3 = pass == 0 ? r3 : (c1 * r3 + s1 * r4);
+                        float x4 = pass == 0 ? r4 : (-s1 * r3 + c1 * r4);
+                        h00 += x3 * x3; h11 += x4 * x4; h01 += x3 * x4;
+                    }
+                }
+                if (h01 != 0.f || h00 != h11) th += 0.5f * atan2(2.f * h01, h00 - h11);
+            }
+            float cs = cos(th), sn = sin(th);
+            float n3 = 0.f, n4 = 0.f;
+            for (int slot = 0; slot < 2; slot++) {
+                const int width = slot == 0 ? w0 : w1;
+                if (width <= 0) continue;
+                const int off = slot * BLOCK_DOFS;
+                device float* J3 = J + uint(b3) * rowStep + off;
+                device float* J4 = J + uint(b4) * rowStep + off;
+                for (int d = 0; d < width; d++) {
+                    float r3 = J3[d], r4 = J4[d];
+                    float y3 = cs * r3 + sn * r4;
+                    float y4 = -sn * r3 + cs * r4;
+                    J3[d] = y3;
+                    J4[d] = y4;
+                    n3 += y3 * y3;
+                    n4 += y4 * y4;
+                }
+            }
+            rowNormSq[3] = n3;
+            rowNormSq[4] = n4;
+            normFilled = 5;
+            const int g3 = int(w) * MAX_ROWS + b3, g4 = int(w) * MAX_ROWS + b4;
+            float p3 = rowPhi[g3], p4 = rowPhi[g4];
+            float t3 = rowTargetVel[g3], t4 = rowTargetVel[g4];
+            rowPhi[g3] = (cs != 0.f ? cs * p3 : 0.f) + (sn != 0.f ? sn * p4 : 0.f);
+            rowPhi[g4] = (sn != 0.f ? -sn * p3 : 0.f) + (cs != 0.f ? cs * p4 : 0.f);
+            rowTargetVel[g3] = (cs != 0.f ? cs * t3 : 0.f) + (sn != 0.f ? sn * t4 : 0.f);
+            rowTargetVel[g4] = (sn != 0.f ? -sn * t3 : 0.f) + (cs != 0.f ? cs * t4 : 0.f);
+        }
+        // Two-part floor (|J|^2 > 1e-8 and |J|^2 > (1e-4)^2 * groupMax; slightly tighter than
+        // Newton's 1e-5 CONNECT_ROW_REL_TOL to reliably zero float32 roundoff in redundant/planar
+        // directions under tilted rotations without discarding valid short lever arms).
+        constexpr float kClosureAbsNormSqFloor = 1.0e-8f;
+        constexpr float kClosureRelNormSqTol = 1.0e-8f;
+        for (int r = normFilled; r < activeCount; r++) {
+            const int rowIdx = closureStart + r;
+            float normSq = 0.f;
+            for (int slot = 0; slot < 2; slot++) {
+                const int width = slot == 0 ? w0 : w1;
+                if (width <= 0) continue;
+                device float* Jr = J + uint(rowIdx) * rowStep + slot * BLOCK_DOFS;
+                for (int d = 0; d < width; d++) normSq += Jr[d] * Jr[d];
+            }
+            rowNormSq[r] = normSq;
+        }
+        for (int r = 0; r < activeCount; r++) {
+            const int rowIdx = closureStart + r;
+            const int gi = int(w) * MAX_ROWS + rowIdx;
+            const float normSq = rowNormSq[r];
+            float gmax = normSq;
+            if (r < 3) {
+                for (int k = 0; k < min(3, activeCount); k++) gmax = max(gmax, rowNormSq[k]);
+            } else if (activeCount == 6) {
+                for (int k = 3; k < 6; k++) gmax = max(gmax, rowNormSq[k]);
+            } else if (activeCount == 5) {
+                for (int k = 3; k < 5; k++) gmax = max(gmax, rowNormSq[k]);
+            }
+            if (isfinite(normSq) && normSq > kClosureAbsNormSqFloor && normSq > kClosureRelNormSqTol * gmax) {
+                float inv = rsqrt(normSq);
+                for (int slot = 0; slot < 2; slot++) {
+                    const int width = slot == 0 ? w0 : w1;
+                    if (width <= 0) continue;
+                    device float* Jr = J + uint(rowIdx) * rowStep + slot * BLOCK_DOFS;
+                    for (int d = 0; d < width; d++) Jr[d] *= inv;
+                }
+                float sp = rowPhi[gi] * inv;
+                rowPhi[gi] = isfinite(sp) ? clamp(sp, -kClosurePhiMax, kClosurePhiMax) : sp;
+                rowTargetVel[gi] *= inv;
+                if (r < 4) rowInfo.scale0[r] = inv; else rowInfo.scale1[r - 4] = inv;
+            } else {
+                for (int slot = 0; slot < 2; slot++) {
+                    const int width = slot == 0 ? w0 : w1;
+                    if (width <= 0) continue;
+                    device float* Jr = J + uint(rowIdx) * rowStep + slot * BLOCK_DOFS;
+                    for (int d = 0; d < width; d++) Jr[d] = 0.f;
+                }
+                rowPhi[gi] = 0.f;
+                rowTargetVel[gi] = 0.f;
+                if (r < 4) rowInfo.scale0[r] = 0.f; else rowInfo.scale1[r - 4] = 0.f;
+            }
+        }
+    } else if (activeCount > 0) {
+        for (int r = 0; r < activeCount; r++) {
+            const int rowIdx = closureStart + r;
+            const int gi = int(w) * MAX_ROWS + rowIdx;
+            float normSq = 0.f;
+            for (int slot = 0; slot < 2; slot++) {
+                const int width = slot == 0 ? w0 : w1;
+                if (width <= 0) continue;
+                device float* Jr = J + uint(rowIdx) * rowStep + slot * BLOCK_DOFS;
+                for (int d = 0; d < width; d++) normSq += Jr[d] * Jr[d];
+            }
+            float p = rowPhi[gi];
+            if (isfinite(normSq) && normSq > 1.0e-16f && isfinite(p)) {
+                float cap = kClosurePhiMax * sqrt(normSq);
+                rowPhi[gi] = clamp(p, -cap, cap);
+            }
+        }
+    }
 }
 
 kernel void steel_build_rows(constant Params& P [[buffer(0)]],
@@ -3845,7 +4212,7 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
                              const device float* q [[buffer(12)]],
                              const device float* vHat [[buffer(13)]], // predictor gates vel-limit rows
                              const device float* controls [[buffer(14)]],
-                             device int2* closureRowStart [[buffer(15)]],
+                             device ClosureRowInfo* closureRowStart [[buffer(15)]],
 #if STEEL_HAS_CLOSURE_ROTORS
                              const device float4* closureMotion [[buffer(16)]],
 #endif
@@ -4016,7 +4383,10 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
 
     // Closure blocks, in world order.
     for (int c = closureWorldStart[w]; c < closureWorldStart[w + 1]; c++) {
-        closureRowStart[c] = int2(int(w), -1);
+        closureRowStart[c].meta.x = int(w);
+        closureRowStart[c].meta.y = -1;
+        if (closureRowStart[c].meta.w != 0)
+            continue;
         if (closures[c].hingeAxisA.w != 0)
             continue;
 #if STEEL_HAS_BREAKABLE_CLOSURES
@@ -4031,14 +4401,20 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
         demanded += n;
         if (count + n > rowLimit)
             continue;
-        closureRowStart[c].y = count;
+        closureRowStart[c].meta.y = count;
+        // For a single multi-loop world, reserve in the usual order but let
+        // steel_fill_closure_rows populate the disjoint ranges in parallel.
+        if (P.worldCount == 1 && closureWorldStart[1] > 1) {
+            count += n;
+            continue;
+        }
         steel_write_closure_rows(c, count, w, P, bodyQ, rowBlockMeta, jointQdStart, jointAncestor, jointArticulation,
                                  artDofStart, artDofCount, closures,
 #if STEEL_HAS_CLOSURE_ROTORS
                                  closureMotion,
 #endif
                                  artOrigin, jointS, bodyJoint, rowJ, rowPhi, rowMu, rowRest, rowTargetVel, rowType,
-                                 rowParent);
+                                 rowParent, closureRowStart[c]);
         count += n;
     }
 
@@ -4053,6 +4429,45 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
         atomic_fetch_max_explicit((device atomic_int*)(rowCount + 4 * P.worldCount), demanded, memory_order_relaxed);
         atomic_fetch_min_explicit((device atomic_uint*)(rowCount + 4 * P.worldCount + 1), P.stepIndex, memory_order_relaxed);
     }
+}
+
+// Single-world latency path. Reuse the build_rows bindings and exact
+// arithmetic. A negative start means disabled, fractured or over capacity.
+kernel void steel_fill_closure_rows(constant Params& P [[buffer(0)]],
+                             const device XForm* bodyQ [[buffer(1)]],
+                             device int* rowBlockMeta [[buffer(2)]], // 8 ints/row (+identity)
+                             const device int* jointQdStart [[buffer(5)]],
+                             const device int* jointAncestor [[buffer(6)]],
+                             const device int* jointArticulation [[buffer(7)]],
+                             const device int* artDofStart [[buffer(29)]],
+                             const device int* artDofCount [[buffer(30)]],
+                             device ClosureGPU* closures [[buffer(10)]],
+                             device ClosureRowInfo* closureRowStart [[buffer(15)]],
+#if STEEL_HAS_CLOSURE_ROTORS
+                             const device float4* closureMotion [[buffer(16)]],
+#endif
+                             const device float4* artOrigin [[buffer(18)]],
+                             const device float* jointS [[buffer(19)]],
+                             const device int* bodyJoint [[buffer(20)]], // body → its joint
+                             device float* rowJ [[buffer(21)]],
+                             device float* rowPhi [[buffer(22)]],
+                             device float* rowMu [[buffer(23)]],
+                             device float* rowRest [[buffer(24)]],
+                             device float* rowTargetVel [[buffer(25)]],
+                             device int* rowType [[buffer(26)]],
+                             device int* rowParent [[buffer(27)]],
+                             uint c [[thread_position_in_grid]]) {
+    const uint w = 0;
+    const int count = closureRowStart[c].meta.y;
+    if (count < 0)
+        return;
+    steel_write_closure_rows(c, count, w, P, bodyQ, rowBlockMeta, jointQdStart, jointAncestor, jointArticulation,
+                             artDofStart, artDofCount, closures,
+#if STEEL_HAS_CLOSURE_ROTORS
+                             closureMotion,
+#endif
+                             artOrigin, jointS, bodyJoint, rowJ, rowPhi, rowMu, rowRest, rowTargetVel, rowType,
+                             rowParent, closureRowStart[c]);
 }
 
 // Keep the event-time calculation in sync with SteelImpact.swift. Position
@@ -5509,6 +5924,10 @@ kernel void steel_pair_count(constant Params& P [[buffer(0)]],
         cnt += nRows;
         active++;
     }
+    // Uniform-gap patch wrenches support contactRegularization > 0 (applying alpha on W[0][0]).
+    // The tilted deep-penetration affine extension (maxGap - minGap > END_GAP_SLOP) requires
+    // contactRegularization == 0 so per-witness compliance is not collapsed into a single normal
+    // scalar (reported via SteelSolverActiveFeatures.affinePatchWrench).
     bool wrench = P.patchWrench != 0 && active >= 2
                   && (maxGap - minGap <= END_GAP_SLOP
                       || (P.contactRegularization == 0 && maxGap < -END_GAP_SLOP
@@ -7137,14 +7556,14 @@ kernel void steel_prepare_closures(constant Params& P [[buffer(0)]],
                                    const device float* rowY [[buffer(5)]],
                                    const device float* rowDiag [[buffer(6)]],
                                    const device int* rowParent [[buffer(9)]],
-                                   const device int2* closureRowStart [[buffer(17)]],
+                                   const device ClosureRowInfo* closureRowStart [[buffer(17)]],
                                    device float* closureFactors [[buffer(18)]],
                                    uint c [[threadgroup_position_in_grid]],
                                    uint lane [[thread_index_in_simdgroup]]) {
-    int2 location = closureRowStart[c];
+    int4 location = closureRowStart[c].meta;
     uint w = uint(location.x);
     int first = location.y;
-    if (first < 0)
+    if (first < 0 || location.z != 0)
         return;
     int n = rowParent[w * MAX_ROWS + first] - first;
     threadgroup float A[36];
@@ -7206,7 +7625,9 @@ kernel void steel_prepare_closures(constant Params& P [[buffer(0)]],
                     sum -= A[a * n + k] * A[b * n + k];
                 }
                 if (a == b) {
-                    float floor = max(P.cfm, fabs(A[a * n + a]) * 1e-7f);
+                    // Float32 Delassus roundoff on a redundant closure direction is O(1e-6..1e-5) * A_aa;
+                    // a 1e-4 relative pivot floor drops rank-deficient rows instead of dividing by noise.
+                    float floor = max(P.cfm, fabs(A[a * n + a]) * 1e-4f);
                     A[a * n + a] = sum > floor ? sqrt(sum) : -1.0f;
                 } else if (A[b * n + b] < 0) {
                     A[a * n + b] = 0;
@@ -7411,7 +7832,9 @@ inline float steel_row_dot(int gi, RM meta, RJ J, int dofBase, uint lane, Veloci
 #else
     const device float* R = J.row(uint(gi));
     for (int slot = 0; slot < 2; slot++) {
-        int base = meta[gi * 8 + slot * 2] - dofBase, width = meta[gi * 8 + slot * 2 + 1];
+        int width = meta[gi * 8 + slot * 2 + 1];
+        if (width <= 0) continue;
+        int base = meta[gi * 8 + slot * 2] - dofBase;
 #pragma unroll
         for (int offset = 0; offset < BLOCK_DOFS; offset += Lanes) {
             int d = offset + int(lane);
@@ -7451,7 +7874,9 @@ inline void steel_row_add(int gi, float impulse, RM meta, RY Y, int dofBase, uin
 #else
     const device float* R = Y.row(uint(gi));
     for (int slot = 0; slot < 2; slot++) {
-        int base = meta[gi * 8 + slot * 2] - dofBase, width = meta[gi * 8 + slot * 2 + 1];
+        int width = meta[gi * 8 + slot * 2 + 1];
+        if (width <= 0) continue;
+        int base = meta[gi * 8 + slot * 2] - dofBase;
 #pragma unroll
         for (int offset = 0; offset < BLOCK_DOFS; offset += Lanes) {
             int d = offset + int(lane);
@@ -7492,6 +7917,17 @@ inline void steel_solve_closure_block(int first,
     const int n = end - first;
     int c = rowBlockMeta[(w * MAX_ROWS + first) * 8 + 5];
     const device float* A = closureFactors + c * 36;
+    if (A[0] < 0.0f) {
+        bool allSkipped = true;
+        for (int a = 1; a < n; a++) {
+            if (A[a * n + a] >= 0.0f) {
+                allSkipped = false;
+                break;
+            }
+        }
+        if (allSkipped)
+            return;
+    }
     Scratch residual = scratch;
     Scratch delta = residual + 6;
 
@@ -8879,6 +9315,8 @@ kernel void steel_solve_plan(constant Params& P [[buffer(0)]],
     for (int i = 0; i < m;) {
         uint gi = w * MAX_ROWS + i;
 #if STEEL_HAS_CONTACT_TREE
+        // Contact trees solve exact zero-compliance J*v + rhs = 0; nonzero contactRegularization
+        // keeps rows on the PGS path to preserve authored contact softness (see activeFeatures).
         if (P.iterations > 0 && P.patchWrench && P.frictionEnabled && P.contactRegularization == 0 && treeRows[gi]) {
             i++;
             continue;
@@ -9669,22 +10107,25 @@ kernel void steel_warm_clear_active_history(const device int* pairIdentity [[buf
 kernel void steel_fracture_closures(constant Params& P [[buffer(0)]],
                                     device ClosureGPU* closures [[buffer(1)]],
                                     device float* warmStore [[buffer(2)]],
+                                    const device ClosureRowInfo* closureRowStart [[buffer(3)]],
                                     uint c [[thread_position_in_grid]]) {
     float threshold = closures[c].fracture.x;
     if (threshold < 0 || closures[c].fracture.z != 0)
         return;
     int id = closures[c].meta.w;
     float invDt = 1.0f / max(P.dt, 1e-12f);
+    ClosureRowInfo info = closureRowStart[c];
     float magnitudeSquared = 0;
     if (closures[c].fracture.y != 0) {
         for (int axis = 0; axis < 3; axis++) {
-            float force = warmStore[id + axis] * invDt;
+            float force = warmStore[id + axis] * info.scale0[axis] * invDt;
             magnitudeSquared += force * force;
         }
     }
     if (closures[c].meta.z != 0 || closures[c].fracture.w > 0 || closures[c].rA.w > 0) {
         for (int axis = 3; axis < 6; axis++) {
-            float torque = warmStore[id + axis] * invDt;
+            float scale = axis == 3 ? info.scale0.w : info.scale1[axis - 4];
+            float torque = warmStore[id + axis] * scale * invDt;
             magnitudeSquared += torque * torque;
         }
     }

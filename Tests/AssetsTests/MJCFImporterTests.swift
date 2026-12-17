@@ -93,6 +93,46 @@ final class MJCFImporterTests: XCTestCase {
         XCTAssertEqual(bodies[0].position, origins[0].pose.position)
     }
 
+    func testPositionActuatorControlRangeShiftsByGearTimesRef() throws {
+        let xml = """
+            <mujoco>
+              <compiler angle="degree"/>
+              <worldbody>
+                <body name="slider" pos="1 0 0">
+                  <joint name="s" type="slide" axis="1 0 0" ref="0.25" range="0.2 0.3" limited="true"/>
+                  <geom type="sphere" size="0.1" mass="1"/>
+                  <body name="arm" pos="0 0 0.2">
+                    <joint name="h" type="hinge" axis="0 1 0" ref="60" range="30 90" limited="true"/>
+                    <geom type="sphere" size="0.1" mass="1"/>
+                  </body>
+                </body>
+              </worldbody>
+              <actuator>
+                <position name="pos_s" joint="s" gear="2" ctrlrange="0.4 0.6" ctrllimited="true"/>
+                <position name="pos_h" joint="h" gear="3" ctrlrange="1.5707963267948966 4.71238898038469" ctrllimited="true"/>
+                <velocity name="vel_s" joint="s" gear="2" ctrlrange="-1 1" ctrllimited="true"/>
+              </actuator>
+            </mujoco>
+            """
+        let scene = try MJCFImporter().load(xml: Data(xml.utf8), base: fixtures).scene
+        // Slide limits: [0.2 - 0.25, 0.3 - 0.25] = [-0.05, 0.05]
+        let slideLimits = scene.joints[0].dofs[0]
+        XCTAssertEqual(slideLimits.lower, -0.05, accuracy: 1e-9)
+        XCTAssertEqual(slideLimits.upper, 0.05, accuracy: 1e-9)
+        // Position actuator on slide (gear = 2, ref = 0.25): ctrlrange [0.4, 0.6] - 0.5 = [-0.1, 0.1] -> /2 = [-0.05, 0.05]
+        let posS = try XCTUnwrap(scene.actuators.first { $0.name == "pos_s" }?.controlRange)
+        XCTAssertEqual(posS.lowerBound, -0.1, accuracy: 1e-9)
+        XCTAssertEqual(posS.upperBound, 0.1, accuracy: 1e-9)
+        // Position actuator on hinge (gear = 3, ref = pi/3): ctrlrange [pi/2, 3*pi/2] - pi = [-pi/2, pi/2]
+        let posH = try XCTUnwrap(scene.actuators.first { $0.name == "pos_h" }?.controlRange)
+        XCTAssertEqual(posH.lowerBound, -.pi / 2, accuracy: 1e-9)
+        XCTAssertEqual(posH.upperBound, .pi / 2, accuracy: 1e-9)
+        // Velocity actuator controlRange is NOT shifted.
+        let velS = try XCTUnwrap(scene.actuators.first { $0.name == "vel_s" }?.controlRange)
+        XCTAssertEqual(velS.lowerBound, -1, accuracy: 1e-9)
+        XCTAssertEqual(velS.upperBound, 1, accuracy: 1e-9)
+    }
+
     func testDeepBodyHierarchyCanIncludeItsFingertip() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

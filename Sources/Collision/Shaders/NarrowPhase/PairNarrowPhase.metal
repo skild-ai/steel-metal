@@ -36,6 +36,8 @@ struct SerialPairScene {
     device const uint2* faces;       // first loop entry, loop length
     device const uint* face_vertices;
     device const uint4* edges;       // v0, v1, face 0, face 1
+    device const uint2* vert_adj_ranges;   // per vertex: (first neighbor, neighbor count)
+    device const uint* vert_adj_neighbors; // hull-local neighbor vertex indices
     device const float4* colliderLocalPosition; // w: the collider's gap
     device const float4* posLin;     // w: 1 dynamic, 0 fixed
     device const uint* colliderOwner;
@@ -49,8 +51,8 @@ struct SerialPairScene {
     float margin;        // the pair's contact margin (NPPairMargins)
     float speculative;   // the most an approach may add to it within the step
     // Its contacts: witnesses on the pair's first and second collider, normals from first to second.
-    NPContact contacts[MAX_CONTACTS];
-    float3 normals[MAX_CONTACTS];
+    threadgroup NPContact* contacts;
+    threadgroup float3* normals;
     int count;
 
     float3 hull_vertex(uint hull, uint i) const { return vertices[hulls[hull].x + i].xyz; }
@@ -65,6 +67,9 @@ struct SerialPairScene {
     uint4 edge(uint hull, uint k) const { return edges[hull_edges[hull].x + k]; }
     float3 hull_centre(uint hull) const { return bounds[hull * 2u].xyz; }
     float3 hull_half(uint hull) const { return bounds[hull * 2u + 1u].xyz; }
+    uint hull_seed(uint hull) const { return as_type<uint>(bounds[hull * 2u].w); }
+    uint2 vert_adj_range(uint hull, uint v) const { return vert_adj_ranges[hulls[hull].x + v]; }
+    uint vert_adj_neighbor(uint k) const { return vert_adj_neighbors[k]; }
 
     uint2 pair_shapes(uint index) const { return pairs[index]; }
     float4 geometry_record(uint shape) const { return records[shape * 2u]; }
@@ -143,17 +148,10 @@ inline void npFinalizePairManifold(thread const SerialPairScene& found, thread c
     for (int i = 1; i < found.count; i++) {
         distinct = distinct || any(found.normals[i] != found.normals[0]);
     }
-    NPPairContacts primitive;
-    float3 normals[MAX_CONTACTS];
-    primitive.count = found.count;
-    primitive.normalBA = found.count > 0 ? -found.normals[0] : float3(0, 0, 1);
-    for (int i = 0; i < found.count; i++) {
-        primitive.contacts[i] = found.contacts[i];
-        normals[i] = found.normals[i];
-    }
     // One manifold normal, unless a pair's contacts carry different ones (a capsule line).
-    NPManifoldView view{primitive.contacts, nullptr, primitive.count, primitive.normalBA,
-                        distinct ? normals : nullptr};
+    NPManifoldView view{found.contacts, nullptr, found.count,
+                        found.count > 0 ? -found.normals[0] : float3(0, 0, 1),
+                        distinct ? found.normals : nullptr};
     npKeepWithinGaps(view, p, margins, P, colliderFriction, velAng);
     // A centred standalone sphere keeps a world-space anchor offset so it can roll.
     const bool roundA = (shapeType[p.ia] & COLLIDER_WORLD_ROUND_ANCHOR) != 0u;
@@ -179,7 +177,10 @@ kernel void np_collide_pairs_solo(
     device const float4* planes [[buffer(20)]], device const uint2* faces [[buffer(21)]],
     device uint* manifoldOfPair [[buffer(22)]], constant uint& manifoldCapacity [[buffer(23)]],
     device const uint* faceVertices [[buffer(24)]], device const uint4* edges [[buffer(25)]],
-    uint gid [[thread_position_in_grid]]) {
+    device const uint2* vertAdjRanges [[buffer(26)]], device const uint* vertAdjNeighbors [[buffer(27)]],
+    uint gid [[thread_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup NPContact solo_contacts[64 * MAX_CONTACTS];
+    threadgroup float3 solo_normals[64 * MAX_CONTACTS];
     const uint pairCount = min(atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed), P.maxPairs);
     if (gid >= pairCount) return;
     const uint2 pair = pairs[gid];
@@ -198,6 +199,8 @@ kernel void np_collide_pairs_solo(
         manifoldOfPair[gid] = MANIFOLD_NONE;
         return;
     }
+    threadgroup NPContact* my_contacts = solo_contacts + tid * MAX_CONTACTS;
+    threadgroup float3* my_normals = solo_normals + tid * MAX_CONTACTS;
     PackedNarrowPhase<SerialPairScene, true> narrow{SerialPairScene{records,
                                                                     colliderHulls,
                                                                     hulls,
@@ -208,6 +211,8 @@ kernel void np_collide_pairs_solo(
                                                                     faces,
                                                                     faceVertices,
                                                                     edges,
+                                                                    vertAdjRanges,
+                                                                    vertAdjNeighbors,
                                                                     colliderLocalPosition,
                                                                     posLin,
                                                                     colliderOwner,
@@ -219,8 +224,8 @@ kernel void np_collide_pairs_solo(
                                                                     {p.vA, p.vB},
                                                                     margins.params.collisionMargin,
                                                                     npSpeculativeReach(p, margins),
-                                                                    {},
-                                                                    {},
+                                                                    my_contacts,
+                                                                    my_normals,
                                                                     0},
                                                     false,
                                                     nullptr,
@@ -251,6 +256,7 @@ kernel void np_collide_pairs(
     device const float4* planes [[buffer(20)]], device const uint2* faces [[buffer(21)]],
     device uint* manifoldOfPair [[buffer(22)]], constant uint& manifoldCapacity [[buffer(23)]],
     device const uint* faceVertices [[buffer(24)]], device const uint4* edges [[buffer(25)]],
+    device const uint2* vertAdjRanges [[buffer(26)]], device const uint* vertAdjNeighbors [[buffer(27)]],
     uint group [[threadgroup_position_in_grid]], uint groups [[threadgroups_per_grid]],
     uint lane [[thread_index_in_threadgroup]], uint simd_width [[threads_per_simdgroup]]) {
     threadgroup float lane_value[32];
@@ -259,6 +265,8 @@ kernel void np_collide_pairs(
     threadgroup EdgeQuery shared_edge;
     threadgroup uint shared_flag;
     threadgroup SegmentQuery shared_segment;
+    threadgroup NPContact shared_contacts[MAX_CONTACTS];
+    threadgroup float3 shared_normals[MAX_CONTACTS];
     const uint pairCount = min(atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed), P.maxPairs);
     // Every lane of the threadgroup takes the same pairs, so every branch below is uniform.
     for (uint gid = group; gid < pairCount; gid += max(groups, 1u)) {
@@ -275,38 +283,14 @@ kernel void np_collide_pairs(
             if (lane == 0u) manifoldOfPair[gid] = MANIFOLD_NONE;
             continue;
         }
-        PackedNarrowPhase<SerialPairScene> narrow{SerialPairScene{records,
-                                                                  colliderHulls,
-                                                                  hulls,
-                                                                  hullBounds,
-                                                                  hullEdges,
-                                                                  vertices,
-                                                                  planes,
-                                                                  faces,
-                                                                  faceVertices,
-                                                                  edges,
-                                                                  colliderLocalPosition,
-                                                                  posLin,
-                                                                  colliderOwner,
-                                                                  P,
-                                                                  pairs,
-                                                                  pair,
-                                                                  {p.centerA, p.centerB},
-                                                                  {p.qA, p.qB},
-                                                                  {p.vA, p.vB},
-                                                                  margins.params.collisionMargin,
-                                                                  npSpeculativeReach(p, margins),
-                                                                  {},
-                                                                  {},
-                                                                  0},
-                                                  simd_width == lanes,
-                                                  lane_value,
-                                                  lane_index,
-                                                  &shared_best,
-                                                  &shared_edge,
-                                                  &shared_flag,
-                                                  &shared_segment,
-                                                  ManifoldJob{}};
+        PackedNarrowPhase<SerialPairScene> narrow{
+            SerialPairScene{records, colliderHulls, hulls, hullBounds, hullEdges, vertices, planes, faces,
+                            faceVertices, edges, vertAdjRanges, vertAdjNeighbors, colliderLocalPosition, posLin,
+                            colliderOwner, P, pairs, pair, {p.centerA, p.centerB}, {p.qA, p.qB}, {p.vA, p.vB},
+                            margins.params.collisionMargin, npSpeculativeReach(p, margins), shared_contacts,
+                            shared_normals, 0},
+            simd_width == lanes, lane_value, lane_index, &shared_best, &shared_edge, &shared_flag, &shared_segment,
+            ManifoldJob{}};
         narrow.collide(gid, lane);
         const uint portalSlot = narrow.job.pending ? narrow.run_manifold() : 0;
         if (lane != 0u) {

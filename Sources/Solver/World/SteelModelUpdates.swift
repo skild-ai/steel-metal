@@ -205,9 +205,7 @@ extension SteelModel {
     }
     var sleepNodes: [SIMD2<UInt32>] {
         let model = self, prescribed = kinematicArticulations
-        var constrained = Set((model.closureBodyA + model.closureBodyB).filter { $0 >= 0 }.map {
-            model.jointArticulation[Int($0)]
-        })
+        var constrained = Set<Int32>()
         if !model.mimicConstraints.isEmpty {
             let owners = model.dofJoint
             for mimic in model.mimicConstraints {

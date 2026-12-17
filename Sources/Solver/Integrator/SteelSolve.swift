@@ -1069,7 +1069,8 @@ extension SteelCPUSolver {
     func accumulateBlock(
         _ rows: inout Rows, row: Int, slot: Int,
         body: Int, sign: Float,
-        point: F3, direction: F3
+        point: F3, direction: F3,
+        isRelative: Bool = false
     ) -> Int {
         guard body >= 0 else { return -1 }
         var joint = jointOfBody(body)
@@ -1077,7 +1078,7 @@ extension SteelCPUSolver {
         let artBase = Int(model.articulationDofStart[art])
         let width = Int(model.articulationDofCount[art])
         let origin = articulationOrigin[art]
-        let rel = point - origin
+        let rel = isRelative ? point : (point - origin)
         let offset = slot * blockDofs
         rows.blockStart[row][slot] = Int32(artBase)
         rows.blockWidth[row][slot] = Int32(width)
@@ -1093,6 +1094,250 @@ extension SteelCPUSolver {
             joint = Int(model.jointAncestor[joint])
         }
         return art
+    }
+
+    /// Stage 1 closure row robustness (Newton PRs #84, #98, #101):
+    /// - When `closureEigenbasis || closureDirectSolve`: rotate point (3x3), weld (3x3),
+    ///   and hinge (2x2) closure row groups into the eigenbasis of their Jacobian Gram matrix,
+    ///   unit-normalize each live row, leave degenerate rows inert, and clamp finite normalized
+    ///   `phi` to `[-0.5, 0.5]` while passing non-finite `phi` through unchanged.
+    /// - Otherwise: apply the normalized singular-pose clamp `|phi| <= 0.5 * |J|` to finite `phi`
+    ///   without changing legacy PGS row scaling.
+    private func finalizeClosureRowGroup(
+        world w: Int, closure c: Int, start: Int, count: Int, isHinge: Bool, isRotor: Bool
+    ) {
+        let phiMax: Float = 0.5
+        let useEigenbasis = options.closureEigenbasis || options.closureDirectSolve
+        let activeCount = isRotor ? min(count, 3) : count
+        for axis in 0..<6 { closureRowScale[c * 6 + axis] = 1 }
+        guard activeCount > 0 else { return }
+
+        // Helper: 3x3 cyclic Jacobi eigenvectors as rows of E (descending eigenvalue, largest component >= 0).
+        func sym3Eig(_ g: (Float, Float, Float, Float, Float, Float)) -> [[Float]] {
+            var a: [[Float]] = [
+                [g.0, g.3, g.4],
+                [g.3, g.1, g.5],
+                [g.4, g.5, g.2],
+            ]
+            var V: [[Float]] = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+            for _ in 0..<6 {
+                for pr in 0..<3 {
+                    let p = pr == 2 ? 1 : 0
+                    let q = pr == 0 ? 1 : 2
+                    let apq = a[p][q]
+                    if apq == 0 || abs(apq) <= 1.0e-30 * (abs(a[p][p]) + abs(a[q][q])) { continue }
+                    let th = (a[q][q] - a[p][p]) / (2 * apq)
+                    let t = abs(th) > 1.0e15
+                        ? 0.5 / th
+                        : (th < 0 ? -1 : 1) / (abs(th) + (th * th + 1).squareRoot())
+                    let c = 1 / (t * t + 1).squareRoot()
+                    let s = t * c
+                    for k in 0..<3 {
+                        let x = a[k][p], y = a[k][q]
+                        a[k][p] = c * x - s * y
+                        a[k][q] = s * x + c * y
+                    }
+                    for k in 0..<3 {
+                        let x = a[p][k], y = a[q][k]
+                        a[p][k] = c * x - s * y
+                        a[q][k] = s * x + c * y
+                    }
+                    for k in 0..<3 {
+                        let x = V[k][p], y = V[k][q]
+                        V[k][p] = c * x - s * y
+                        V[k][q] = s * x + c * y
+                    }
+                }
+            }
+            var o = [0, 1, 2]
+            if a[o[1]][o[1]] > a[o[0]][o[0]] { o.swapAt(0, 1) }
+            if a[o[2]][o[2]] > a[o[1]][o[1]] { o.swapAt(1, 2) }
+            if a[o[1]][o[1]] > a[o[0]][o[0]] { o.swapAt(0, 1) }
+            var E: [[Float]] = Array(repeating: [0, 0, 0], count: 3)
+            for r in 0..<3 {
+                let x0 = V[0][o[r]], x1 = V[1][o[r]], x2 = V[2][o[r]]
+                var best = x0
+                if abs(x1) > abs(best) { best = x1 }
+                if abs(x2) > abs(best) { best = x2 }
+                let sg: Float = best < 0 ? -1 : 1
+                E[r] = [sg * x0, sg * x1, sg * x2]
+            }
+            return E
+        }
+
+        @inline(__always) func live(_ weight: Float, _ val: Float) -> Float {
+            weight != 0 ? val : 0
+        }
+
+        let r0 = rows[w]
+        let w0 = Int(r0.blockWidth[start][0])
+        let w1 = r0.blockStart[start][1] >= 0 ? Int(r0.blockWidth[start][1]) : 0
+
+        if useEigenbasis {
+            // Rotate 3x3 point group (and 3x3 weld group when activeCount == 6).
+            let groupCount = activeCount == 6 ? 2 : 1
+            for grp in 0..<groupCount {
+                let b0 = start + grp * 3
+                var g0: Float = 0, g1: Float = 0, g2: Float = 0
+                var g3: Float = 0, g4: Float = 0, g5: Float = 0
+                for (slot, width) in [(0, w0), (1, w1)] where width > 0 {
+                    let off = slot * blockDofs
+                    let j0 = b0 * rowStride + off
+                    let j1 = (b0 + 1) * rowStride + off
+                    let j2 = (b0 + 2) * rowStride + off
+                    for d in 0..<width {
+                        let x0 = rows[w].J[j0 + d]
+                        let x1 = rows[w].J[j1 + d]
+                        let x2 = rows[w].J[j2 + d]
+                        g0 += x0 * x0; g1 += x1 * x1; g2 += x2 * x2
+                        g3 += x0 * x1; g4 += x0 * x2; g5 += x1 * x2
+                    }
+                }
+                var E = sym3Eig((g0, g1, g2, g3, g4, g5))
+                // Second 2x2 Jacobi pass on rows 1 & 2 to separate weak live vs null rows.
+                var m11: Float = 0, m22: Float = 0, m12: Float = 0
+                for (slot, width) in [(0, w0), (1, w1)] where width > 0 {
+                    let off = slot * blockDofs
+                    let j0 = b0 * rowStride + off
+                    let j1 = (b0 + 1) * rowStride + off
+                    let j2 = (b0 + 2) * rowStride + off
+                    for d in 0..<width {
+                        let x0 = rows[w].J[j0 + d], x1 = rows[w].J[j1 + d], x2 = rows[w].J[j2 + d]
+                        let y1 = E[1][0] * x0 + E[1][1] * x1 + E[1][2] * x2
+                        let y2 = E[2][0] * x0 + E[2][1] * x1 + E[2][2] * x2
+                        m11 += y1 * y1; m22 += y2 * y2; m12 += y1 * y2
+                    }
+                }
+                let th2 = 0.5 * atan2(2 * m12, m11 - m22)
+                let c2 = cos(th2), s2 = sin(th2)
+                for q in 0..<3 {
+                    let u = E[1][q], v = E[2][q]
+                    E[1][q] = c2 * u + s2 * v
+                    E[2][q] = -s2 * u + c2 * v
+                }
+                for (slot, width) in [(0, w0), (1, w1)] where width > 0 {
+                    let off = slot * blockDofs
+                    let j0 = b0 * rowStride + off
+                    let j1 = (b0 + 1) * rowStride + off
+                    let j2 = (b0 + 2) * rowStride + off
+                    for d in 0..<width {
+                        let x0 = rows[w].J[j0 + d], x1 = rows[w].J[j1 + d], x2 = rows[w].J[j2 + d]
+                        rows[w].J[j0 + d] = E[0][0] * x0 + E[0][1] * x1 + E[0][2] * x2
+                        rows[w].J[j1 + d] = E[1][0] * x0 + E[1][1] * x1 + E[1][2] * x2
+                        rows[w].J[j2 + d] = E[2][0] * x0 + E[2][1] * x1 + E[2][2] * x2
+                    }
+                }
+                let p0 = rows[w].phi[b0], p1 = rows[w].phi[b0 + 1], p2 = rows[w].phi[b0 + 2]
+                let t0 = rows[w].targetVelocity[b0], t1 = rows[w].targetVelocity[b0 + 1], t2 = rows[w].targetVelocity[b0 + 2]
+                for i in 0..<3 {
+                    let wi = E[i]
+                    rows[w].phi[b0 + i] = wi[0] * live(wi[0], p0) + wi[1] * live(wi[1], p1) + wi[2] * live(wi[2], p2)
+                    rows[w].targetVelocity[b0 + i] = wi[0] * live(wi[0], t0) + wi[1] * live(wi[1], t1) + wi[2] * live(wi[2], t2)
+                }
+            }
+            // Rotate 2x2 hinge alignment group when isHinge && activeCount == 5.
+            if isHinge && activeCount == 5 {
+                let b3 = start + 3, b4 = start + 4
+                var th: Float = 0
+                for _ in 0..<2 {
+                    let c1 = cos(th), s1 = sin(th)
+                    var h00: Float = 0, h11: Float = 0, h01: Float = 0
+                    for (slot, width) in [(0, w0), (1, w1)] where width > 0 {
+                        let off = slot * blockDofs
+                        let j3 = b3 * rowStride + off, j4 = b4 * rowStride + off
+                        for d in 0..<width {
+                            let r3 = rows[w].J[j3 + d], r4 = rows[w].J[j4 + d]
+                            let x3 = c1 * r3 + s1 * r4, x4 = -s1 * r3 + c1 * r4
+                            h00 += x3 * x3; h11 += x4 * x4; h01 += x3 * x4
+                        }
+                    }
+                    th += 0.5 * atan2(2 * h01, h00 - h11)
+                }
+                let c = cos(th), s = sin(th)
+                for (slot, width) in [(0, w0), (1, w1)] where width > 0 {
+                    let off = slot * blockDofs
+                    let j3 = b3 * rowStride + off, j4 = b4 * rowStride + off
+                    for d in 0..<width {
+                        let r3 = rows[w].J[j3 + d], r4 = rows[w].J[j4 + d]
+                        rows[w].J[j3 + d] = c * r3 + s * r4
+                        rows[w].J[j4 + d] = -s * r3 + c * r4
+                    }
+                }
+                let p3 = rows[w].phi[b3], p4 = rows[w].phi[b4]
+                let t3 = rows[w].targetVelocity[b3], t4 = rows[w].targetVelocity[b4]
+                rows[w].phi[b3] = c * live(c, p3) + s * live(s, p4)
+                rows[w].phi[b4] = -s * live(s, p3) + c * live(c, p4)
+                rows[w].targetVelocity[b3] = c * live(c, t3) + s * live(s, t4)
+                rows[w].targetVelocity[b4] = -s * live(s, t3) + c * live(c, t4)
+            }
+            // Unit-normalize each active closure row and clamp finite normalized phi to [-0.5, 0.5].
+            // Two-part floor (|J|^2 > 1e-8 and |J|^2 > (1e-4)^2 * groupMax; slightly tighter than
+            // Newton's 1e-5 CONNECT_ROW_REL_TOL to reliably zero float32 roundoff in redundant/planar
+            // directions under tilted rotations without discarding valid short lever arms).
+            let absNormSqFloor: Float = 1.0e-8
+            let relNormSqTol: Float = 1.0e-8
+            var rowNormSq = [Float](repeating: 0, count: activeCount)
+            for r in 0..<activeCount {
+                let i = start + r
+                var normSq: Float = 0
+                for (slot, width) in [(0, w0), (1, w1)] where width > 0 {
+                    let base = i * rowStride + slot * blockDofs
+                    for d in 0..<width {
+                        let v = rows[w].J[base + d]
+                        normSq += v * v
+                    }
+                }
+                rowNormSq[r] = normSq
+            }
+            for r in 0..<activeCount {
+                let i = start + r
+                let normSq = rowNormSq[r]
+                var gmax = normSq
+                if r < 3 {
+                    for k in 0..<min(3, activeCount) { gmax = max(gmax, rowNormSq[k]) }
+                } else if activeCount == 6 {
+                    for k in 3..<6 { gmax = max(gmax, rowNormSq[k]) }
+                } else if activeCount == 5 {
+                    for k in 3..<5 { gmax = max(gmax, rowNormSq[k]) }
+                }
+                if normSq.isFinite && normSq > absNormSqFloor && normSq > relNormSqTol * gmax {
+                    let inv = 1 / normSq.squareRoot()
+                    for (slot, width) in [(0, w0), (1, w1)] where width > 0 {
+                        let base = i * rowStride + slot * blockDofs
+                        for d in 0..<width { rows[w].J[base + d] *= inv }
+                    }
+                    let scaledPhi = rows[w].phi[i] * inv
+                    rows[w].phi[i] = scaledPhi.isFinite ? min(max(scaledPhi, -phiMax), phiMax) : scaledPhi
+                    rows[w].targetVelocity[i] *= inv
+                    closureRowScale[c * 6 + r] = inv
+                } else {
+                    for (slot, width) in [(0, w0), (1, w1)] where width > 0 {
+                        let base = i * rowStride + slot * blockDofs
+                        for d in 0..<width { rows[w].J[base + d] = 0 }
+                    }
+                    rows[w].phi[i] = 0
+                    rows[w].targetVelocity[i] = 0
+                    closureRowScale[c * 6 + r] = 0
+                }
+            }
+        } else {
+            // Legacy PGS scaling: still bound finite normalized phi (|phi| <= 0.5 * |J|).
+            for i in start..<(start + activeCount) {
+                var normSq: Float = 0
+                for (slot, width) in [(0, w0), (1, w1)] where width > 0 {
+                    let base = i * rowStride + slot * blockDofs
+                    for d in 0..<width {
+                        let v = rows[w].J[base + d]
+                        normSq += v * v
+                    }
+                }
+                let p = rows[w].phi[i]
+                if normSq.isFinite && normSq > 1.0e-16 && p.isFinite {
+                    let cap = phiMax * normSq.squareRoot()
+                    rows[w].phi[i] = min(max(p, -cap), cap)
+                }
+            }
+        }
     }
 
     /// Angular-only row block: projects joint angular motion onto `direction`.
@@ -1405,19 +1650,42 @@ extension SteelCPUSolver {
                 guard reserveRows(world: w, count: closureRows) else {
                     continue
                 }
-                let closureEnd = rows[w].count + closureRows
-                let pA =
-                    bodyA >= 0
-                    ? bodyQ[bodyA].point(model.closureRA[c])
-                    : model.closureRA[c]
-                let pB = bodyQ[bodyB].point(model.closureRB[c])
-                let gap = pA - pB
+                let closureStart = rows[w].count
+                let closureEnd = closureStart + closureRows
                 // Same-articulation closures (cycles inside one tree) must
                 // merge into one block, or GS double-applies the impulse.
+                let artB = Int(model.jointArticulation[jointOfBody(bodyB)])
                 let sameArt =
                     bodyA >= 0
-                    && model.jointArticulation[jointOfBody(bodyA)]
-                        == model.jointArticulation[jointOfBody(bodyB)]
+                    && Int(model.jointArticulation[jointOfBody(bodyA)]) == artB
+                // Root-relative anchor gap (Newton PR #41): subtract the articulation's
+                // reference origin before adding local lever arms so float32 rounding of a
+                // large world translation does not pollute the closure gap.
+                let originB = articulationOrigin[artB]
+                let pA: F3
+                let pB: F3
+                let gap: F3
+                let useRel: Bool
+                if bodyA < 0 {
+                    let relA = model.closureRA[c] - originB
+                    let relB = (bodyQ[bodyB].position - originB) + bodyQ[bodyB].rotation.act(model.closureRB[c])
+                    pA = relA
+                    pB = relB
+                    gap = relA - relB
+                    useRel = true
+                } else if sameArt {
+                    let relA = (bodyQ[bodyA].position - originB) + bodyQ[bodyA].rotation.act(model.closureRA[c])
+                    let relB = (bodyQ[bodyB].position - originB) + bodyQ[bodyB].rotation.act(model.closureRB[c])
+                    pA = relA
+                    pB = relB
+                    gap = relA - relB
+                    useRel = true
+                } else {
+                    pA = bodyQ[bodyA].point(model.closureRA[c])
+                    pB = bodyQ[bodyB].point(model.closureRB[c])
+                    gap = pA - pB
+                    useRel = false
+                }
                 for axis in 0..<3 {
                     var dir = F3.zero
                     dir[axis] = 1
@@ -1426,13 +1694,15 @@ extension SteelCPUSolver {
                             self.accumulateBlock(
                                 &r, row: i, slot: 0,
                                 body: bodyA, sign: 1,
-                                point: pA, direction: dir)
+                                point: pA, direction: dir,
+                                isRelative: useRel)
                         }
                         let slot = (bodyA >= 0 && !sameArt) ? 1 : 0
                         self.accumulateBlock(
                             &r, row: i, slot: slot,
                             body: bodyB, sign: -1,
-                            point: pB, direction: dir)
+                            point: pB, direction: dir,
+                            isRelative: useRel)
                         r.type[i] = .bilateral
                         r.parent[i] = closureEnd
                         r.phi[i] = gap[axis]
@@ -1509,6 +1779,9 @@ extension SteelCPUSolver {
                         }
                     }
                 }
+                finalizeClosureRowGroup(
+                    world: w, closure: c, start: closureStart, count: closureRows,
+                    isHinge: isHinge, isRotor: impedance > 0)
             }
         }
 
@@ -2342,7 +2615,7 @@ extension SteelCPUSolver {
                     !model.clampsExplicitDriveEffort[d] && model.effortLimit[d].isFinite
                     && model.effortLimit[d] > 0
                     && model.targetKe[d] * dt + model.targetKd[d] > 0
-                if frac == .infinity || (boundedDrive && options.fuseJointVelocityLimits) { continue }
+                if frac == .infinity || (boundedDrive && options.fuseJointVelocityLimits && closureDirectPlan == nil) { continue }
                 if !boundedDrive, frac > 0, abs(vHat[d]) < frac * limit { continue }
                 guard reserveRows(world: w, count: 2, jointFamily: isFreeRigidOrStatic(Int(model.jointChild[j])) ? 1 : 0) else { continue }
                 for sign in [Float(1), -1] {
@@ -2508,6 +2781,10 @@ extension SteelCPUSolver {
                     precondition(n <= 6, "closure block exceeds 6 rows")
                     let identity = rowIdentity[w][first]
                     let c = (identity - contactPairWarmCapacity * SteelWarmLayout.rowsPerPair) / 6
+                    if let plan = closureDirectPlan, plan.isFactoredClosure[c] {
+                        first = end
+                        continue
+                    }
                     let matrix = factors.baseAddress! + c * 36
                     for a in 0..<n {
                         let rowA = first + a
@@ -2541,9 +2818,13 @@ extension SteelCPUSolver {
                                 sum -= matrix[a * n + k] * matrix[b * n + k]
                             }
                             if a == b {
+                                // Float32 Delassus roundoff on a redundant closure direction
+                                // is O(1e-6..1e-5) * A_aa; a 1e-4 relative pivot floor drops
+                                // numerically rank-deficient rows cleanly instead of dividing
+                                // residual noise by a near-zero Schur complement.
                                 let floor = max(
                                     options.cfm,
-                                    abs(matrix[a * n + a]) * 1e-7)
+                                    abs(matrix[a * n + a]) * 1e-4)
                                 matrix[a * n + a] =
                                     sum > floor
                                     ? sum.squareRoot() : -1
@@ -3194,6 +3475,12 @@ extension SteelCPUSolver {
 
                             let identity = rowIdentity[w][first]
                             let c = (identity - contactPairWarmCapacity * SteelWarmLayout.rowsPerPair) / 6
+                            if let plan = closureDirectPlan, c >= 0, c < plan.isFactoredClosure.count,
+                               plan.isFactoredClosure[c]
+                            {
+                                first = end
+                                continue
+                            }
                             let factorBase = c * 36
                             for a in 0..<n {
                                 let rowA = first + a
@@ -3394,7 +3681,8 @@ extension SteelCPUSolver {
                 }
 
                 func clampDrivenSpeeds() {
-                    guard options.fuseJointVelocityLimits, options.velocityLimitActivationFraction.isFinite,
+                    guard options.fuseJointVelocityLimits, closureDirectPlan == nil,
+                          options.velocityLimitActivationFraction.isFinite,
                           !speedLimitedArticulations.isEmpty else { return }
                     for i in 0..<r.limitEnd where r.type[i] == .drive {
                         let limit = r.depenetration[i]
@@ -3580,6 +3868,16 @@ extension SteelCPUSolver {
         if options.contactWarmStart && options.frictionModel == .newtonFixedNormal && options.frictionAnchorBeta > 0 {
             seedFrictionPatchImpulses(dt: dt)
         }
+        // Coupled direct loop-closure solve (Stage 2, Newton PRs #46, #135, #136, #138):
+        // factors K = H + J_c^T W J_c, updates vOut, zeroes factored closure diagonals so
+        // PGS skips them, and replaces the mechanism's Y block with K^-1 J^T before warm-start
+        // realization and the regular MF-GS sweep.
+        let directClosureStates = solveDirectClosuresCPU(unbiased: false)
+        // Refactor unfactored closure blocks against the coupled Y and diag (matching Metal's
+        // post-direct steel_prepare_closures pass).
+        if !directClosureStates.isEmpty {
+            prepareClosureFactors()
+        }
         // Realize warm-started impulses in the velocity state so the first
         // GS residuals see them (PGS accumulates against the live v).
         start = DispatchTime.now().uptimeNanoseconds
@@ -3606,6 +3904,9 @@ extension SteelCPUSolver {
                 closureIterationsPerIteration:
                     budget.closureIterationsPerIteration,
                 unbiased: false, resetLambda: false, dt: dt, solvedRows: solvedRows)
+        }
+        applyDirectClosureReactionCPU(directClosureStates)
+        for w in 0..<model.worldCount {
             for i in 0..<rows[w].count {
                 positionLambdaSnapshot[w][i] = rows[w].lambda[i]
             }
@@ -3636,7 +3937,7 @@ extension SteelCPUSolver {
                 var magnitudeSquared: Float = 0
                 if model.closureFractureLinear[c] != 0 {
                     for axis in 0..<3 {
-                        let force = warmLambda[id + axis] * invDt
+                        let force = warmLambda[id + axis] * closureRowScale[c * 6 + axis] * invDt
                         magnitudeSquared += force * force
                     }
                 }
@@ -3644,7 +3945,7 @@ extension SteelCPUSolver {
                     || model.closureArmature[c] > 0 || model.closureDamping[c] > 0
                 {
                     for axis in 3..<6 {
-                        let torque = warmLambda[id + axis] * invDt
+                        let torque = warmLambda[id + axis] * closureRowScale[c * 6 + axis] * invDt
                         magnitudeSquared += torque * torque
                     }
                 }
@@ -3674,6 +3975,13 @@ extension SteelCPUSolver {
             start = DispatchTime.now().uptimeNanoseconds
             vSnap = vOut
             computeVelocityPassRhs(dt: dt)
+            let velocityActiveWorlds = (0..<model.worldCount).map { w in
+                budget.velocityIterations > 0 || (0..<rows[w].count).contains(where: {
+                    rows[w].contactFlags[$0] & Self.contactImpact != 0
+                })
+            }
+            let velDirectStates = solveDirectClosuresCPU(
+                unbiased: true, previousStates: directClosureStates, activeWorlds: velocityActiveWorlds)
             for w in 0..<model.worldCount {
                 let worldImpact = (0..<rows[w].count).contains(where: {
                     rows[w].contactFlags[$0] & Self.contactImpact != 0
@@ -3694,6 +4002,7 @@ extension SteelCPUSolver {
                         budget.closureIterationsPerIteration,
                     unbiased: true, resetLambda: false, dt: dt, solvedRows: solvedRows)
             }
+            applyDirectClosureReactionCPU(velDirectStates)
             if options.contactWarmStart && options.frictionModel != .steelMetal {
                 for w in 0..<model.worldCount {
                     let r = rows[w]

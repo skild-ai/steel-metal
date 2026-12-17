@@ -3,6 +3,7 @@
 
 import Collision
 import Metal
+import simd
 import Solver
 import Scene
 import SteelViewerRender
@@ -41,6 +42,9 @@ public struct SimulationContent {
     public var controller: Controller?
     /// Maps authored bodies to solver bodies for picking an object in an imported description.
     package var solverBodyOfDescriptionBody: [Int] = []
+    /// Optional solver-indexed joint and body names for arm/gripper auto-detection.
+    package var solverJointNames: [String] = []
+    package var solverBodyNames: [String] = []
     public var visuals: VisualScene
     /// Which bodies the mouse spring may pull, for content from a model.
     public var draggable: DragPolicy
@@ -52,7 +56,29 @@ public struct SimulationContent {
     /// The collision shapes, drawn instead of `visuals` when asked (scene descriptions; nil when the
     /// visuals already are the collision shapes).
     public var collisionVisuals: VisualScene?
-    public var startsWithCollisionShapes: Bool { collisionVisuals?.hasConvexDecomposition == true }
+    public var startsWithCollisionShapes: Bool { false }
+
+    /// Initial world poses of all bodies (world-major in solver body order) without compiling any
+    /// GPU solver shaders. Used for frame-0 previews and gallery thumbnails.
+    public func initialBodyPoses() -> [Transform] {
+        switch source {
+        case .model(let model):
+            let solver = SteelCPUSolver(
+                model: model, options: options, capacity: SteelCapacity(maxRowsPerWorld: 64),
+                contactStorage: .externalOnly)
+            return solver.worldPoses(initialState)
+        case .scene(let scene):
+            return scene.bodies.prefix(bodiesPerWorld).map { body in
+                let p = body.pose.position
+                let r = body.pose.rotation
+                let len = simd_length(r)
+                let q = len > 1e-12 ? r / len : SIMD4<Double>(0, 0, 0, 1)
+                return Transform(
+                    position: SIMD3<Float>(Float(p.x), Float(p.y), Float(p.z)),
+                    rotation: Quat(vector: SIMD4<Float>(Float(q.x), Float(q.y), Float(q.z), Float(q.w))))
+            }
+        }
+    }
 
     @MainActor
     func makeRenderScene(
