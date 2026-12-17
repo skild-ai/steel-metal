@@ -600,26 +600,125 @@ struct PackedNarrowPhase {
     }
     void emit(uint sa, uint sb, float3 p, float3 n, float phi, uint key) { scene.emit(sa, sb, p, n, phi, key); }
 
+#if HAS_VERT_ADJ
+    uint hull_edge_seed(uint hull) const { return scene.hull_seed(hull); }
+#endif
+
     // The largest, over this lane's faces of A, of the least distance of B's vertices to the face.
     // B is given in A's frame by (rotation, translation).
-    FaceQuery face_query(uint ha, uint hb, float4 rotation, float3 translation, uint lane) const {
+    FaceQuery face_query(uint ha, uint hb, float4 rotation, float3 translation, uint lane,
+                         float cutoff = 1e30f) const {
         FaceQuery best{-1e30f, 0u};
         const uint fo = first_face(ha), nf = face_count(ha), nv = vertex_count(hb);
+#if HAS_VERT_ADJ
+        uint curr = hull_edge_seed(hb);
+#endif
         for (uint f = lane; f < nf; f += (SOLO ? 1u : lanes)) {
             const float4 plane = face_plane(fo + f);
             const float3 nb = rotate_inverse(rotation, plane.xyz);
+            const float offset = dot(plane.xyz, translation) - plane.w;
+            const float limit = best.separation - offset;
             float m = 1e30f;
+#if HAS_VERT_ADJ
+            if (nv > 32u) {
+                m = dot(nb, hull_vertex(hb, curr));
+                if (m > limit) {
+                    for (uint step = 0u; step < nv; step++) {
+                        const uint2 range = scene.vert_adj_range(hb, curr);
+                        uint next = curr;
+                        for (uint k = 0u; k < range.y; k++) {
+                            const uint nb_v = scene.vert_adj_neighbor(range.x + k);
+                            const float d = dot(nb, hull_vertex(hb, nb_v));
+                            if (d < m) {
+                                m = d;
+                                next = nb_v;
+                                if (d <= limit) {
+                                    next = curr;
+                                    break;
+                                }
+                            }
+                        }
+                        if (next == curr) {
+                            break;
+                        }
+                        curr = next;
+                    }
+                }
+            } else
+#endif
             for (uint v = 0; v < nv; v++) {
-                m = min(m, dot(nb, hull_vertex(hb, v)));
+                const float d = dot(nb, hull_vertex(hb, v));
+                if (d <= limit) {
+                    m = d;
+                    break;
+                }
+                if (d < m) {
+                    m = d;
+                }
             }
-            const float s = m + dot(plane.xyz, translation) - plane.w;
+            const float s = m + offset;
             if (s > best.separation) {
                 best = FaceQuery{s, f};
+                if (s > cutoff) {
+                    break;
+                }
             }
         }
         return best;
     }
+#if HAS_VERT_ADJ
+    // Single-lane vertex-graph hill-climbing support point along d (hull frame).
+    float3 support_hull_hillclimb(uint hull, float3 d, thread uint& seed) const {
+        const uint nv = vertex_count(hull);
+        if (nv <= 32u) {
+            float best = -1e30f;
+            float3 point = float3(0);
+            for (uint v = 0; v < nv; v++) {
+                const float3 x = hull_vertex(hull, v);
+                const float s = dot(x, d);
+                if (s > best) {
+                    best = s;
+                    point = x;
+                }
+            }
+            return point;
+        }
+        const uint fallback = hull_edge_seed(hull);
+        uint curr = (seed < nv && scene.vert_adj_range(hull, seed).y > 0u) ? seed : fallback;
+        float3 point = hull_vertex(hull, curr);
+        float best = dot(point, d);
+        for (uint step = 0u; step < nv; step++) {
+            const uint2 range = scene.vert_adj_range(hull, curr);
+            uint next = curr;
+            for (uint k = 0u; k < range.y; k++) {
+                const uint nb = scene.vert_adj_neighbor(range.x + k);
+                const float3 x = hull_vertex(hull, nb);
+                const float s = dot(x, d);
+                if (s > best) {
+                    best = s;
+                    next = nb;
+                    point = x;
+                }
+            }
+            if (next == curr) {
+                break;
+            }
+            curr = next;
+        }
+        seed = curr;
+        return point;
+    }
+    float3 support_hull_hillclimb(uint hull, float3 d) const {
+        uint seed = hull_edge_seed(hull);
+        return support_hull_hillclimb(hull, d, seed);
+    }
+#endif
     float support_min(uint hull, float3 n) const {
+#if HAS_VERT_ADJ
+        if (vertex_count(hull) > 32u) {
+            return dot(n, support_hull_hillclimb(hull, -n));
+        }
+#endif
         float m = 1e30f;
         for (uint v = 0; v < vertex_count(hull); v++) {
             m = min(m, dot(n, hull_vertex(hull, v)));
@@ -627,6 +726,11 @@ struct PackedNarrowPhase {
         return m;
     }
     float support_max(uint hull, float3 n) const {
+#if HAS_VERT_ADJ
+        if (vertex_count(hull) > 32u) {
+            return dot(n, support_hull_hillclimb(hull, n));
+        }
+#endif
         float m = -1e30f;
         for (uint v = 0; v < vertex_count(hull); v++) {
             m = max(m, dot(n, hull_vertex(hull, v)));
@@ -1069,6 +1173,11 @@ struct PackedNarrowPhase {
             }
             return p;
         }
+#if HAS_VERT_ADJ
+        if (vertex_count(g.hull) > 32u) {
+            return support_hull_hillclimb(g.hull, d);
+        }
+#endif
         float best = -1e10f;
         float3 point = float3(0);
         for (uint v = 0; v < vertex_count(g.hull); v++) {
@@ -1133,16 +1242,35 @@ struct PackedNarrowPhase {
         Tracker tbk = ta;
         const float3 lnb = rotate_inverse(rq, -n), lfb = rotate_inverse(rq, -feature_normal);
         const float3 lta = rotate_inverse(rq, -tb.u), ltb = rotate_inverse(rq, -tb.v);
+#if HAS_VERT_ADJ
+        uint seed_a = ga.type == geometry_convex ? hull_edge_seed(ga.hull) : 0u;
+        uint seed_b = gb.type == geometry_convex ? hull_edge_seed(gb.hull) : 0u;
+#endif
         for (uint e = 0; e < 5u; e++) {
             const float2 cs = pentagon[e] * sin_tilt;
-            const float3 x = feature_support(ga, n * cos_tilt + cs.x * tb.u + cs.y * tb.v, feature_normal);
+            const float3 dir_a = n * cos_tilt + cs.x * tb.u + cs.y * tb.v;
+#if HAS_VERT_ADJ
+            const float3 x = ga.type == geometry_convex
+                ? support_hull_hillclimb(ga.hull, dir_a, seed_a)
+                : feature_support(ga, dir_a, feature_normal);
+#else
+            const float3 x = feature_support(ga, dir_a, feature_normal);
+#endif
             const float3 xa = x - centre;
             if (add_distinct(A, ac, float2(dot(tb.u, xa), dot(tb.v, xa)))) {
                 points_a[ac] = x;
                 ac++;
                 ta = track(ta, x, uint(ac - 1), planar_a);
             }
-            const float3 y = rotate(rq, feature_support(gb, lnb * cos_tilt + cs.x * lta + cs.y * ltb, lfb)) + rt;
+            const float3 dir_b = lnb * cos_tilt + cs.x * lta + cs.y * ltb;
+#if HAS_VERT_ADJ
+            const float3 lb_s = gb.type == geometry_convex
+                ? support_hull_hillclimb(gb.hull, dir_b, seed_b)
+                : feature_support(gb, dir_b, lfb);
+#else
+            const float3 lb_s = feature_support(gb, dir_b, lfb);
+#endif
+            const float3 y = rotate(rq, lb_s) + rt;
             const float3 yb = y - centre;
             if (add_distinct(B, bc, float2(dot(tb.u, yb), dot(tb.v, yb)))) {
                 points_b[bc] = y;
@@ -1688,11 +1816,45 @@ struct PackedNarrowPhase {
             return;
         }
 
-        const FaceQuery fa = reduce(lane, face_query(ha, hb, rBA, tBA, lane));
+        const bool small_hulls = agree(lane, vertex_count(ha) <= 16u && vertex_count(hb) <= 16u);
+        float4 m_large = float4(0, 0, 1, -1);
+        PointPair material_large;
+        if (!small_hulls) {
+            // Fast bounding-sphere + 6-axis OBB pre-reject before MPR / vertex buffer reads.
+            const float3 ha_c = hull_centre(ha), ha_h = hull_half(ha);
+            const float3 hb_c = hull_centre(hb), hb_h = hull_half(hb);
+            const float3x3 rot = rotation_matrix(rBA);
+            const float3 d = rot * hb_c + tBA - ha_c;
+            const float ra = length(ha_h), rb = length(hb_h);
+            const float pad = max(threshold, 0.0f) + 1e-5f * (1.0f + ra + rb);
+            const float r_sum = ra + rb + pad;
+            bool obb_separated = dot(d, d) > r_sum * r_sum;
+            if (!obb_separated) {
+                const float3 abs_r0 = abs(rot[0]), abs_r1 = abs(rot[1]), abs_r2 = abs(rot[2]);
+                const float3 b_in_a = abs_r0 * hb_h.x + abs_r1 * hb_h.y + abs_r2 * hb_h.z;
+                const float3 d_in_b = float3(dot(rot[0], d), dot(rot[1], d), dot(rot[2], d));
+                const float3 a_in_b = float3(dot(abs_r0, ha_h), dot(abs_r1, ha_h), dot(abs_r2, ha_h));
+                obb_separated = any(abs(d) > ha_h + b_in_a + pad) || any(abs(d_in_b) > hb_h + a_in_b + pad);
+            }
+            if (agree(lane, obb_separated)) {
+                return;
+            }
+            // Fast O(V_A + V_B) MPR rejection before O(F_A * V_B + F_B * V_A) face queries:
+            // separated dynamic broadphase pairs exit in a few support queries instead of scanning
+            // all faces. Fixed-support pairs keep the face queries (use_plane can still emit at
+            // threshold even when MPR misses or hits its iteration cap).
+            m_large = portal_refinement(ha, hb, rBA, tBA, 0.5f * max(threshold, 0.0f), lane, material_large);
+            const bool has_fixed = agree(lane, scene.fixed(sa) || scene.fixed(sb));
+            if (!has_fixed && agree(lane, m_large.w < 0.0f)) {
+                return;
+            }
+        }
+
+        const FaceQuery fa = reduce(lane, face_query(ha, hb, rBA, tBA, lane, threshold));
         if (agree(lane, fa.separation > threshold)) {
             return;
         }
-        const FaceQuery fb = reduce(lane, face_query(hb, ha, rAB, tAB, lane));
+        const FaceQuery fb = reduce(lane, face_query(hb, ha, rAB, tAB, lane, threshold));
         if (agree(lane, fb.separation > threshold)) {
             return;
         }
@@ -1720,21 +1882,18 @@ struct PackedNarrowPhase {
         }
         const EdgeQuery no_edge{-1e30f, float3(0), float3(0), float3(0), float3(0), float3(0), 0u};
         EdgeQuery eq = no_edge;
-        const bool small_hulls = agree(lane, vertex_count(ha) <= 16u && vertex_count(hb) <= 16u);
         if (!small_hulls) {
-            // Face-only separating axes misjudge edge contacts on large hulls; use portal
+            // Face-only separating axes misjudge edge contacts on large hulls; reuse portal
             // refinement's normal instead, unless a face axis separates the hulls better (the
             // portal can take the far side of a thin wall in deep overlap).
-            PointPair material;
-            const float4 m = portal_refinement(ha, hb, rBA, tBA, 0.5f * threshold, lane, material);
-            if (lane == 0u && m.w >= 0) {
-                const float3 n = -m.xyz;
+            if (lane == 0u && m_large.w >= 0) {
+                const float3 n = -m_large.xyz;
                 const float sep = dot(n, tBA) + support_min(hb, rotate_inverse(rBA, n)) - support_max(ha, n);
                 if (max(fa.separation, fb.separation) > sep + 1e-4f) {
                     hull_pair(sa, sb, ha, hb, pa, qa, rBA, tBA, threshold, fa, fb, no_edge);
                 } else {
                     queue_manifold(sa, sb, geometry(sa), geometry(sb), pa, qa, rBA, tBA,
-                                   material.a, material.b, n, threshold);
+                                   material_large.a, material_large.b, n, threshold);
                     job.portal = true;
                 }
             }

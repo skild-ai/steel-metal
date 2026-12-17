@@ -230,11 +230,111 @@ final class SharedNarrowPhaseCrossCheckTests: XCTestCase {
                   Placed(kind: .hull(small), position: F3(0.02, 0.01, 0.179), rotation: tilt), expect: 1...5)
         try check("large hull on hull", Placed(kind: .hull(small), position: .zero),
                   Placed(kind: .hull(large), position: F3(0.03, -0.01, 0.139), rotation: tilt), expect: 1...5)
+        let largeWithInteriorV0 = [F3.zero] + large
+        try check("large hull with interior vertex 0 on hull", Placed(kind: .hull(small), position: .zero),
+                  Placed(kind: .hull(largeWithInteriorV0), position: F3(0.03, -0.01, 0.139), rotation: tilt), expect: 1...5)
         try check("sphere on hull", Placed(kind: .hull(small), position: .zero),
                   Placed(kind: .sphere(0.04), position: F3(0.02, 0.01, 0.119)), expect: 1...1)
         try check("capsule on hull", Placed(kind: .hull(large), position: .zero),
                   Placed(kind: .capsule(radius: 0.02, halfHeight: 0.05), position: F3(0.01, 0, 0.079),
                          rotation: Self.rotation(.pi / 2, F3(1, 0.2, 0))), expect: 1...2)
+
+        // Dynamic-dynamic large-hull pair exercises the shallow non-fixed MPR fast path.
+        var dynScene = PhysicsScene(name: "dynamic large hull pair")
+        dynScene.settings.collisionMargin = 0.004
+        dynScene.settings.speculativeContactGapMax = nil
+        let bodyA = dynScene.addBody(size: F3(repeating: 0.24), density: 100, friction: 0.5, position: .zero)
+        dynScene.colliders[0].collisionEnabled = false
+        dynScene.addConvexCollider(body: bodyA, vertices: large, friction: 0.5)
+        let bodyB = dynScene.addBody(size: F3(repeating: 0.24), density: 100, friction: 0.5,
+                                     position: F3(0.02, -0.01, 0.119), rotation: tilt)
+        dynScene.colliders[dynScene.colliders.count - 1].collisionEnabled = false
+        dynScene.addConvexCollider(body: bodyB, vertices: largeWithInteriorV0, friction: 0.5)
+        let dynSerial = try serialContacts(dynScene)
+        XCTAssertTrue((1...5).contains(dynSerial.count), "dynamic large hull pair: \(dynSerial.count) serial contacts")
+        for c in dynSerial { XCTAssertGreaterThan(abs(c.normal.z), 0.99, "dynamic large hull normal \(c.normal)") }
+
+        // Shallow dynamic elongated slabs: 10 mm overlap along x, 5 mm overlap along z.
+        // The centre ray leaves the Minkowski box through +x, so MPR returns +x; face queries must
+        // still win with +z (5 mm) rather than publishing a sideways normal.
+        let h = F3(0.5, 0.125, 0.05)
+        let corners = [-1, 1].flatMap { x in [-1, 1].flatMap { y in [-1, 1].map { z in F3(Float(x), Float(y), Float(z)) * h } } }
+        let slab = corners + [
+            F3(0.25, 0, 0), F3(-0.25, 0, 0), F3(0, 0.06, 0), F3(0, -0.06, 0), F3(0, 0, 0.025),
+            F3(0, 0, -0.025), F3(0.1, 0.03, 0.01), F3(-0.1, -0.03, -0.01), F3(0.1, -0.03, 0.01),
+            F3(-0.1, 0.03, -0.01),
+        ]
+        var slabs = PhysicsScene(name: "shallow dynamic slabs")
+        slabs.settings.collisionMargin = Self.gap
+        slabs.settings.speculativeContactGapMax = nil
+        for position in [F3.zero, F3(0.99, 0.005, 0.095)] {
+            let body = slabs.addBody(size: 2 * h, density: 100, friction: 0.5, position: position)
+            slabs.colliders[slabs.colliders.count - 1].collisionEnabled = false
+            slabs.addConvexCollider(body: body, vertices: slab, friction: 0.5)
+        }
+        let slabContacts = try serialContacts(slabs)
+        XCTAssertFalse(slabContacts.isEmpty)
+        for c in slabContacts { XCTAssertGreaterThan(abs(c.normal.z), 0.99, "slab normal \(c.normal)") }
+
+        // Edge-splitting midpoint at vertex 0 of a 16-sided prism (33 vertices): both top and side
+        // loops pass through vertex 0, whose only neighbours are the two top-edge endpoints.
+        // Seeding hill-climbing from a true extreme corner must match the linear-scan colored path.
+        let sides = 16
+        let r: Float = 0.12, hh: Float = 0.06
+        let ring: [F3] = (0..<sides).map { i in
+            let a = Float(i) * (2 * .pi / Float(sides))
+            return F3(r * cos(a), r * sin(a), 0)
+        }
+        let mid01 = 0.5 * (ring[0] + ring[1]) + F3(0, 0, hh)
+        var splitVerts: [F3] = [mid01]
+        for p in ring { splitVerts.append(p + F3(0, 0, hh)) }  // 1...sides (top)
+        for p in ring { splitVerts.append(p - F3(0, 0, hh)) }  // sides+1...2*sides (bottom)
+        var loopPlanes: [SIMD4<Float>] = []
+        var loopStarts: [UInt32] = [0]
+        var loopIndices: [UInt32] = []
+        // Top face: [1, 0, 2, 3, ..., sides]
+        loopPlanes.append(SIMD4(0, 0, 1, hh))
+        loopIndices.append(1)
+        loopIndices.append(0)
+        for i in 2...sides { loopIndices.append(UInt32(i)) }
+        loopStarts.append(UInt32(loopIndices.count))
+        // Bottom face (CW from +z = CCW from -z)
+        loopPlanes.append(SIMD4(0, 0, -1, hh))
+        for i in stride(from: sides - 1, through: 0, by: -1) { loopIndices.append(UInt32(sides + 1 + i)) }
+        loopStarts.append(UInt32(loopIndices.count))
+        // Side faces
+        for i in 0..<sides {
+            let j = (i + 1) % sides
+            let mid = 0.5 * (ring[i] + ring[j])
+            let n = simd_normalize(mid)
+            loopPlanes.append(SIMD4(n.x, n.y, 0, dot(n, ring[i])))
+            let ti = UInt32(1 + i), tj = UInt32(1 + j)
+            let bi = UInt32(sides + 1 + i), bj = UInt32(sides + 1 + j)
+            if i == 0 {
+                loopIndices += [ti, bi, bj, tj, 0]
+            } else {
+                loopIndices += [ti, bi, bj, tj]
+            }
+            loopStarts.append(UInt32(loopIndices.count))
+        }
+        let splitLoops = ConvexFaceLoops(planes: loopPlanes, starts: loopStarts, indices: loopIndices)
+        var splitScene = PhysicsScene(name: "edge-splitting midpoint v0")
+        splitScene.settings.collisionMargin = Self.gap
+        splitScene.settings.speculativeContactGapMax = nil
+        _ = splitScene.addBody(size: F3(0.6, 0.6, 0.2), density: 0, friction: 0.5, position: .zero)
+        let splitBody = splitScene.addBody(size: F3(0.24, 0.24, 0.12), density: 100, friction: 0.5,
+                                           position: F3(0.01, -0.01, 0.159))
+        splitScene.colliders.removeLast()
+        splitScene.addConvexCollider(body: splitBody, vertices: splitVerts, friction: 0.5)
+        splitScene.colliders[splitScene.colliders.count - 1].convexFaceLoops = splitLoops
+        let splitSerial = try serialContacts(splitScene)
+        let splitColored = try coloredContacts(splitScene)
+        XCTAssertEqual(splitSerial.count, 4, "edge-splitting midpoint v0 must find 4 bottom contacts")
+        XCTAssertEqual(splitSerial.count, splitColored.count, "serial \(splitSerial) vs colored \(splitColored)")
+        for c in splitSerial {
+            XCTAssertGreaterThan(c.normal.z, 0.99, "edge-splitting midpoint v0 normal \(c.normal)")
+            XCTAssertEqual(c.distance, -0.001, accuracy: 5e-5)
+        }
     }
 
     /// A mesh plate (two triangles a face) under every convex kind: each triangle runs the shared
