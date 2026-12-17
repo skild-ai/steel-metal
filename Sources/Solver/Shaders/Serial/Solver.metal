@@ -7808,14 +7808,15 @@ template <int Lanes> inline uint steel_lane_first(uint x, uint lane) {
 // the nonzero entries of Z = J L^-1, (value, world dof) pairs packed into the
 // row's rowY slice, their count in meta word 7; Z serves as both J and Y.
 // Otherwise two dense blocks of J and Y, as rowBlockMeta places them.
-// One lane computes each closure residual even in a cooperative solve.
-// Only use padded entries with exclusive access to the world. Their index
-// is zero, and another color worker may be updating velocity zero.
+// A single lane computes each closure residual even in a cooperative solve.
+// Use only live entries in both cooperative schedules for identical reduction
+// order and to avoid racing on padding's dummy velocity index zero. Retain the
+// straight-line padded loads only for worlds owned entirely by a single lane.
 template <int Lanes, typename Velocity, typename RM, typename RJ>
 inline float steel_row_dot(int gi, RM meta, RJ J, int dofBase, uint lane, Velocity v) {
     float partial = 0;
 #if STEEL_FACTOR_ROWS
-    constexpr bool padded = Lanes == 1 && STEEL_COLOR_GROUPS == 1;
+    constexpr bool padded = Lanes == 1 && STEEL_SERIAL_WORLD_DOFS > 0;
     int n = padded && !STEEL_ROW_TAIL ? 0 : meta[gi * 8 + 7];
     if (padded) {
         // One lane a world. A row's entries load straight-line into registers
@@ -7862,7 +7863,7 @@ template <int Lanes, typename Velocity, typename RM, typename RY>
 inline void steel_row_add(int gi, float impulse, RM meta, RY Y, int dofBase, uint lane,
                           Velocity v) {
 #if STEEL_FACTOR_ROWS
-    constexpr bool padded = Lanes == 1 && STEEL_COLOR_GROUPS == 1;
+    constexpr bool padded = Lanes == 1 && STEEL_SERIAL_WORLD_DOFS > 0;
     int n = padded && !STEEL_ROW_TAIL ? 0 : meta[gi * 8 + 7];
     if (padded) {
         float2 e[ROW_BATCH];

@@ -381,6 +381,27 @@ def test_colored_immediate_layout_and_friction_parity(bodies, worlds, settings):
     np.testing.assert_array_equal(run("colored"), reference)
 
 
+def test_colored_immediate_factor_row_linkage_matches_serial():
+    # An iterative hinge and two mimics exercise the closure residual's
+    # scalar reduction inside a cooperative solve. Both schedules must use
+    # the same accumulation order even when the sparse row has padding.
+    source = Path(__file__).resolve().parents[2] / "Tests" / "AssetsTests" / "Fixtures" / "linkages"
+    model = sm.load(source)
+
+    def run(mode):
+        with sm.Sim(model, 1, preset="scene", solve_mode=mode, contact_response="immediate",
+                    max_rows_per_world=512, dt=1/720, iterations=4, nesterov=True) as sim:
+            history = []
+            for _ in range(70):
+                sim.step(12)
+                history.append(np.hstack([sim.joint_q.numpy(), sim.joint_qd.numpy()]))
+            return np.stack(history)
+
+    reference = run("serial")
+    assert np.isfinite(reference).all()
+    np.testing.assert_array_equal(run("colored"), reference)
+
+
 @pytest.mark.parametrize("explicit", [False, True])
 def test_colored_immediate_direct_closure_scene(tmp_path, explicit):
     source = Path(__file__).resolve().parents[2] / "Tests" / "AssetsTests" / "Fixtures" / "linkages"
