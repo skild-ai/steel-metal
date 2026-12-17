@@ -1319,8 +1319,23 @@ final class SteelSceneCompilerTests: XCTestCase {
         }
         let device = try producer.detectRigidContactsMetal()
         let counts = device.pairContactCounts.contents().assumingMemoryBound(to: UInt32.self)
-        let records = device.records.contents().assumingMemoryBound(to: RigidContactRecord.self)
-        let materials = device.materials.contents().assumingMemoryBound(to: RigidContactMaterial.self)
+        func sharedCopy(_ src: MTLBuffer, bytes: Int) throws -> MTLBuffer {
+            guard src.storageMode == .private else { return src }
+            let dst = try XCTUnwrap(src.device.makeBuffer(length: max(bytes, 16), options: .storageModeShared))
+            let queue = try XCTUnwrap(src.device.makeCommandQueue())
+            let cmd = try XCTUnwrap(queue.makeCommandBuffer())
+            producer.syncRigidSparseMappings(to: cmd)
+            let blit = try XCTUnwrap(cmd.makeBlitCommandEncoder())
+            blit.copy(from: src, sourceOffset: 0, to: dst, destinationOffset: 0, size: bytes)
+            blit.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            return dst
+        }
+        let recordsBuf = try sharedCopy(device.records, bytes: device.pairCount * 8 * MemoryLayout<RigidContactRecord>.stride)
+        let materialsBuf = try sharedCopy(device.materials, bytes: device.pairCount * 8 * MemoryLayout<RigidContactMaterial>.stride)
+        let records = recordsBuf.contents().assumingMemoryBound(to: RigidContactRecord.self)
+        let materials = materialsBuf.contents().assumingMemoryBound(to: RigidContactMaterial.self)
         var checked = 0
         for pair in 0..<device.pairCount {
             for contact in 0..<Int(counts[pair]) {
@@ -1580,5 +1595,31 @@ final class SteelSceneCompilerTests: XCTestCase {
         var state = compiled.initialState
         try solver.step(&state, contacts: contacts, dt: 0.005)
         XCTAssertTrue(state.q.allSatisfy(\.isFinite))
+    }
+
+    func testProducerSceneRecoversFromPairCapacityOverflow() throws {
+        var scene = SceneDescription(name: "pair-overflow-recovery")
+        scene.gravity = .init(0, 0, -9.81)
+        scene.shapes.append(.init(body: nil, geometry: .plane))
+        for i in 0..<8 {
+            let body = scene.bodies.count
+            let x = Double(i) * 0.4
+            scene.bodies.append(.init(
+                name: "box_\(i)", mass: 1.0,
+                principalInertia: .init(repeating: 1.0 / 600)))
+            scene.joints.append(.free("box_\(i)", child: body, pose: .translation(x, 0, 0.05)))
+            scene.shapes.append(.init(body: body, geometry: .box(halfExtents: .init(0.05, 0.05, 0.05))))
+        }
+        var compiled = try SceneCompiler.compile(scene, options: SceneCompileOptions(contacts: .producer))
+        // Force a pair capacity smaller than the 8 active box-ground pairs so the run must grow and retry.
+        compiled.capacity = SteelCapacity(
+            maxRowsPerWorld: compiled.capacity.maxRowsPerWorld,
+            maxContactPairsPerWorld: 2)
+
+        for backend in [SteelBackend.cpu, .metal] {
+            let outcome = try compiled.run(frames: 4, on: backend)
+            XCTAssertTrue(outcome.finite, "expected finite outcome on \(backend)")
+            XCTAssertEqual(outcome.frames, 4)
+        }
     }
 }
