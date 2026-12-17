@@ -296,10 +296,14 @@ extension CompileBuilder {
             worlds: d.worldCount, filter: filter)
     }
 
-    /// Rows for producer contacts, as `SteelSceneCompiler` recommends for its scenes (60 per body,
-    /// closures on top); contact pairs as many as rows. A session grows it on overflow.
+    /// Rows and contact pairs for producer contacts, delegating to `SteelCapacity.recommended(for:)`
+    /// plus loop-closure rows so large scenes stay within the sparse auto-size bounds instead of
+    /// allocating an unbounded 60-rows-per-body capacity. A session grows on overflow if needed.
     static func producerCapacity(model: SteelModel, closuresPerWorld: Int) -> SteelCapacity {
-        let rows = max(64, model.bodyCount / max(model.worldCount, 1) * 60 + 6 * closuresPerWorld)
-        return SteelCapacity(maxRowsPerWorld: rows, maxContactPairsPerWorld: rows)
+        let base = SteelCapacity.recommended(for: model)
+        return SteelCapacity(
+            maxRowsPerWorld: base.maxRowsPerWorld + 6 * closuresPerWorld,
+            maxContactPairsPerWorld: base.maxContactPairsPerWorld,
+            constraintFamilies: base.constraintFamilies)
     }
 }

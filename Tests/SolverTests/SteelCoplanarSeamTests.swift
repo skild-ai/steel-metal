@@ -34,7 +34,23 @@ final class SteelCoplanarSeamTests: XCTestCase {
                     let producer = try RigidContactGPUProducer(scene: scene, maxPairsPerBody: 8)
                     let contacts = try producer.detectRigidContactsMetal()
                     let counts = contacts.pairContactCounts.contents().assumingMemoryBound(to: Int32.self)
-                    let records = contacts.records.contents().assumingMemoryBound(to: RigidContactRecord.self)
+                    let recordBytes = max(contacts.pairCount * 8 * MemoryLayout<RigidContactRecord>.stride, 16)
+                    let recordsBuf: MTLBuffer
+                    if contacts.records.storageMode == .private {
+                        let dst = try XCTUnwrap(contacts.records.device.makeBuffer(length: recordBytes, options: .storageModeShared))
+                        let queue = try XCTUnwrap(contacts.records.device.makeCommandQueue())
+                        let cmd = try XCTUnwrap(queue.makeCommandBuffer())
+                        producer.syncRigidSparseMappings(to: cmd)
+                        let blit = try XCTUnwrap(cmd.makeBlitCommandEncoder())
+                        blit.copy(from: contacts.records, sourceOffset: 0, to: dst, destinationOffset: 0, size: recordBytes)
+                        blit.endEncoding()
+                        cmd.commit()
+                        cmd.waitUntilCompleted()
+                        recordsBuf = dst
+                    } else {
+                        recordsBuf = contacts.records
+                    }
+                    let records = recordsBuf.contents().assumingMemoryBound(to: RigidContactRecord.self)
                     var total = 0
                     let expected = rotation.act(wall ? F3(1, 0, 0) : F3(0, 0, 1))
                     // Known divergence: at a bare corner seam the shared narrow phase (Newton's,

@@ -219,7 +219,15 @@ final class ColoredRunToRunTests: XCTestCase {
                     while c > 0 && colored.contains(c - 1) && pairs[c - 1] == pairs[c] { c -= 1 }
                     return c
                 }
-                func bid(_ contact: Int) -> UInt32 { (UInt32(head(contact)) &* 0x9e37_79b1) & 0x7fff_ffff }
+                func heaviness(_ contact: Int) -> UInt32 {
+                    let p = pairs[contact]
+                    let compliance = (p.x > 0 ? Float(1.0 / 0.4) : 0) + (p.y > 0 ? Float(1.0 / 0.4) : 0)
+                    return compliance > 0 ? UInt32(max(1.0, min(62.0, 32.0 - floor(2.0 * log2(compliance))))) : 63
+                }
+                func bid(_ contact: Int) -> UInt32 {
+                    let h = head(contact)
+                    return (heaviness(h) << 26) | ((UInt32(h) &* 0x00f1_bbcd) & 0x03ff_ffff)
+                }
                 func before(_ other: Int, _ contact: Int) -> Bool {
                     head(other) == head(contact) ? other < contact : bid(other) > bid(contact)
                 }
@@ -406,5 +414,54 @@ final class ColoredRunToRunTests: XCTestCase {
             runs.append(solver.bodyPoses(world: 0).map(\.bitPattern))
         }
         XCTAssertEqual(runs[0], runs[1])
+    }
+
+    /// The coloring bid packs 6-bit heaviness (1...63) above a 26-bit odd-multiplier permutation
+    /// over `[0, 1 << 26)`. Bids must stay nonzero and unique across the full contact capacity
+    /// accepted by `ColoredScenePacker` (including the `1 << 25` and `1 << 26` wrap boundaries),
+    /// and the packer must reject capacities past `1 << 26`.
+    func testColoringBidsStayUniqueAcrossFullSupportedContactRange() throws {
+        let multiplier: UInt32 = 0x00f1_bbcd
+        let mask: UInt32 = 0x03ff_ffff // 26 bits: [0, 1 << 26)
+        XCTAssertEqual(multiplier & 1, 1, "multiplier must be odd to permute [0, 1 << 26) bijectively")
+        // Modular inverse of `multiplier` mod 2^26 via Newton iteration (x *= 2 - m * x).
+        var inv: UInt32 = 1
+        for _ in 0..<5 { inv = inv &* (2 &- multiplier &* inv) }
+        XCTAssertEqual((multiplier &* inv) & mask, 1)
+
+        func bid(heaviness: UInt32, contact: UInt32) -> UInt32 {
+            (heaviness << 26) | ((contact &* multiplier) & mask)
+        }
+        let boundaryContacts: [UInt32] = [
+            0, 1, 2,
+            (1 << 25) - 1, 1 << 25, (1 << 25) + 1,
+            (1 << 26) - 2, (1 << 26) - 1,
+        ]
+        for heaviness in UInt32(1)...63 {
+            var seen = Set<UInt32>()
+            for c in boundaryContacts {
+                let b = bid(heaviness: heaviness, contact: c)
+                XCTAssertNotEqual(b, 0, "run-head bid must remain nonzero (0 is reserved for continuations)")
+                XCTAssertTrue(seen.insert(b).inserted, "duplicate bid at heaviness \(heaviness), contact \(c)")
+                XCTAssertEqual(((b & mask) &* inv) & mask, c, "permutation must invert uniquely at contact \(c)")
+            }
+            if heaviness > 1 {
+                XCTAssertGreaterThan(bid(heaviness: heaviness, contact: 0),
+                                     ((heaviness - 1) << 26) | mask,
+                                     "higher heaviness bucket must outrank every lower-bucket bid")
+            }
+        }
+        // Regression check for the prior 25-bit wrap collision: contacts 0 and 1 << 25 must differ.
+        XCTAssertNotEqual(bid(heaviness: 32, contact: 0), bid(heaviness: 32, contact: 1 << 25))
+
+        // ColoredScenePacker must cap maxContacts at 1 << 26 so every contact index lies in [0, 1 << 26).
+        let ball = SteelBody(mass: 1, inertia: F3(repeating: 0.01), shape: .sphere(radius: 0.1), friction: 0.5)
+        let model = SteelModel(articulations: [.init(bodies: [ball], joints: [
+            .init(type: .free, parent: -1, child: 0, parentAnchor: Transform(position: F3(0, 0, 0.2), rotation: identity))
+        ])], worlds: 1, gravity: F3(0, 0, -9.81))
+        var input = try ColoredSceneInput(name: "contact cap", model: model, state: SteelState(model: model),
+                                          options: SteelOptions(), frameDuration: 1.0 / 120, substeps: 1)
+        input.options.maxContacts = (1 << 26) + 1
+        XCTAssertThrowsError(try ColoredScenePacker.pack(input))
     }
 }

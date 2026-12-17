@@ -45,6 +45,15 @@ public enum SteelResidentError: Error, CustomStringConvertible, Equatable {
     }
 }
 
+extension SteelResidentError: SteelPairCapacityError {
+    public var pairCapacityDemand: Int? {
+        guard case .contactsIncomplete(let failures) = self else { return nil }
+        let pairOverflows = failures.filter(\.contactPairCapacityExceeded)
+        guard !pairOverflows.isEmpty else { return nil }
+        return pairOverflows.map(\.contactPairsDemanded).max() ?? 0
+    }
+}
+
 /// What a run does when a world fails: its constraint rows exceed the
 /// per-world capacity, or its state becomes non-finite. Worlds never share
 /// state, so a failed world cannot disturb the others under any policy.

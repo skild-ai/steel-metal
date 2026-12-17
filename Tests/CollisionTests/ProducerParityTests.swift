@@ -467,4 +467,96 @@ extension ProducerParityTests {
         }
         XCTAssertTrue(failures.isEmpty, "\n" + failures.joined(separator: "\n"))
     }
+
+    func testZeroGapCylinderOnPlaneAndBoxFaceSpreadsSupportContacts() throws {
+        try CollisionTestSupport.requireMetal()
+        let radius: Float = 0.05
+        let halfHeight: Float = 0.05
+        let cylinderVertices = CollisionTestSupport.prismHull(
+            sides: 24, radius: radius, halfHeight: halfHeight)
+
+        for tiltDegrees in [Float(0.05), 0.2] {
+            let tilt = tiltDegrees * .pi / 180
+            let rotation = Quat(angle: tilt, axis: F3(0, 1, 0))
+            // Sink slightly so every bottom rim vertex lies at or below z = 0 with gap == 0.
+            let centerZ = halfHeight * cos(tilt) - radius * sin(tilt) - 5e-4
+
+            // Infinite plane support (both CPU and GPU must spread contacts around the rim).
+            var planeScene = PhysicsScene(name: "zero-gap-cylinder-plane-\(tiltDegrees)")
+            planeScene.settings.collisionMargin = 0
+            planeScene.addBody(size: F3(1, 1, 0.1), density: 0, friction: 0.5, position: .zero)
+            planeScene.colliders[0].isInfinitePlane = true
+            planeScene.colliders[0].contactGap = 0
+            let planeBody = planeScene.addBody(
+                size: F3(repeating: 2 * radius), density: 500, friction: 0.5,
+                position: F3(0, 0, centerZ), rotation: rotation, collisionEnabled: false)
+            planeScene.addConvexCollider(body: planeBody, vertices: cylinderVertices)
+            planeScene.colliders[1].contactGap = 0
+
+            for (label, records) in [
+                ("cpu-plane", try CollisionTestSupport.cpuContacts(planeScene)),
+                ("gpu-plane", try CollisionTestSupport.gpuContacts(planeScene)),
+            ] {
+                let contacts = CollisionTestSupport.world(records, scene: planeScene)
+                XCTAssertEqual(contacts.count, 4, "\(label) tilt \(tiltDegrees) deg")
+                let xs = contacts.map { 0.5 * ($0.pointA.x + $0.pointB.x) }
+                let ys = contacts.map { 0.5 * ($0.pointA.y + $0.pointB.y) }
+                XCTAssertLessThan(xs.min() ?? 0, -0.5 * radius, "\(label) tilt \(tiltDegrees) deg clustered on +x")
+                XCTAssertGreaterThan(xs.max() ?? 0, 0.5 * radius, "\(label) tilt \(tiltDegrees) deg clustered on -x")
+                XCTAssertLessThan(ys.min() ?? 0, -0.5 * radius, "\(label) tilt \(tiltDegrees) deg clustered on +y")
+                XCTAssertGreaterThan(ys.max() ?? 0, 0.5 * radius, "\(label) tilt \(tiltDegrees) deg clustered on -y")
+            }
+
+            // Static box face support (GPU hull_on_plane path with gravity opposing the face normal).
+            var boxScene = PhysicsScene(name: "zero-gap-cylinder-box-\(tiltDegrees)")
+            boxScene.settings.collisionMargin = 0
+            boxScene.addBody(size: F3(2, 2, 0.2), density: 0, friction: 0.5, position: F3(0, 0, -0.1))
+            boxScene.colliders[0].contactGap = 0
+            let boxBody = boxScene.addBody(
+                size: F3(repeating: 2 * radius), density: 500, friction: 0.5,
+                position: F3(0, 0, centerZ), rotation: rotation, collisionEnabled: false)
+            boxScene.addConvexCollider(body: boxBody, vertices: cylinderVertices)
+            boxScene.colliders[1].contactGap = 0
+
+            let boxContacts = CollisionTestSupport.world(
+                try CollisionTestSupport.gpuContacts(boxScene), scene: boxScene)
+            XCTAssertEqual(boxContacts.count, 4, "gpu-box tilt \(tiltDegrees) deg")
+            let xs = boxContacts.map { 0.5 * ($0.pointA.x + $0.pointB.x) }
+            let ys = boxContacts.map { 0.5 * ($0.pointA.y + $0.pointB.y) }
+            XCTAssertLessThan(xs.min() ?? 0, -0.5 * radius, "gpu-box tilt \(tiltDegrees) deg clustered on +x")
+            XCTAssertGreaterThan(xs.max() ?? 0, 0.5 * radius, "gpu-box tilt \(tiltDegrees) deg clustered on -x")
+            XCTAssertLessThan(ys.min() ?? 0, -0.5 * radius, "gpu-box tilt \(tiltDegrees) deg clustered on +y")
+            XCTAssertGreaterThan(ys.max() ?? 0, 0.5 * radius, "gpu-box tilt \(tiltDegrees) deg clustered on -y")
+        }
+
+        // Strongly tilted rim must still keep contacts near the deepest edge.
+        let steepTilt: Float = 15 * .pi / 180
+        let steepRotation = Quat(angle: steepTilt, axis: F3(0, 1, 0))
+        let lowestZ = -(halfHeight * cos(steepTilt) + radius * sin(steepTilt))
+        var steepScene = PhysicsScene(name: "steep-cylinder-plane")
+        steepScene.settings.collisionMargin = 0.01
+        steepScene.addBody(size: F3(1, 1, 0.1), density: 0, friction: 0.5, position: .zero)
+        steepScene.colliders[0].isInfinitePlane = true
+        steepScene.colliders[0].contactGap = 0.005
+        let steepBody = steepScene.addBody(
+            size: F3(repeating: 2 * radius), density: 500, friction: 0.5,
+            position: F3(0, 0, -lowestZ - 5e-4), rotation: steepRotation, collisionEnabled: false)
+        steepScene.addConvexCollider(body: steepBody, vertices: cylinderVertices)
+        steepScene.colliders[1].contactGap = 0.005
+
+        for (label, records) in [
+            ("cpu-steep", try CollisionTestSupport.cpuContacts(steepScene)),
+            ("gpu-steep", try CollisionTestSupport.gpuContacts(steepScene)),
+        ] {
+            let contacts = CollisionTestSupport.world(records, scene: steepScene)
+            XCTAssertFalse(contacts.isEmpty, label)
+            let deepest = try XCTUnwrap(contacts.max(by: { $0.depth < $1.depth }))
+            XCTAssertEqual(deepest.depth, 5e-4, accuracy: 2e-4, label)
+            // Rotating +15 deg about +Y tilts the +x rim downward; every contact must stay there.
+            for c in contacts {
+                let midX = 0.5 * (c.pointA.x + c.pointB.x)
+                XCTAssertGreaterThan(midX, 0, "\(label) contact jumped to raised rim: x=\(midX)")
+            }
+        }
+    }
 }

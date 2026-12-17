@@ -105,6 +105,9 @@ private struct SteelContactTree {
     func solve(unbiased: Bool) -> Set<Int> {
         let model = cpu.model, r = cpu.rows[world], n = model.articulationCount / model.worldCount, boundary = n
         let artBase = world * n
+        // Contact trees solve the exact zero-compliance kinematic tree equality J*v + rhs = 0.
+        // Nonzero contactRegularization adds normal compliance alpha * lambda_n, so regularized
+        // contacts fall back to PGS to preserve authored softness (reported via activeFeatures).
         guard cpu.options.frictionEnabled,
             cpu.options.contactRegularization == 0, r.count > 0
         else { return [] }

@@ -5408,6 +5408,10 @@ kernel void steel_pair_count(constant Params& P [[buffer(0)]],
         cnt += nRows;
         active++;
     }
+    // Uniform-gap patch wrenches support contactRegularization > 0 (applying alpha on W[0][0]).
+    // The tilted deep-penetration affine extension (maxGap - minGap > END_GAP_SLOP) requires
+    // contactRegularization == 0 so per-witness compliance is not collapsed into a single normal
+    // scalar (reported via SteelSolverActiveFeatures.affinePatchWrench).
     bool wrench = P.patchWrench != 0 && active >= 2
                   && (maxGap - minGap <= END_GAP_SLOP
                       || (P.contactRegularization == 0 && maxGap < -END_GAP_SLOP
@@ -8795,6 +8799,8 @@ kernel void steel_solve_plan(constant Params& P [[buffer(0)]],
     for (int i = 0; i < m;) {
         uint gi = w * MAX_ROWS + i;
 #if STEEL_HAS_CONTACT_TREE
+        // Contact trees solve exact zero-compliance J*v + rhs = 0; nonzero contactRegularization
+        // keeps rows on the PGS path to preserve authored contact softness (see activeFeatures).
         if (P.iterations > 0 && P.patchWrench && P.frictionEnabled && P.contactRegularization == 0 && treeRows[gi]) {
             i++;
             continue;

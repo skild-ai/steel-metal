@@ -38,6 +38,16 @@ extension SimulationContent {
                 visuals: VisualScene(description: replicated, compiled: compiled, textures: textures),
                 draggable: draggable, notes: notes, contacts: compiled.contacts)
             content.solverBodyOfDescriptionBody = compiled.steelBodyOfSceneBody
+            content.solverJointNames = compiled.sceneJointOfSteelJoint.map { idx in
+                (idx >= 0 && idx < compiled.jointNames.count) ? compiled.jointNames[idx] : ""
+            }
+            var bodyNames = [String](repeating: "", count: compiled.model.bodyCount)
+            for (sceneIdx, steelIdx) in compiled.steelBodyOfSceneBody.enumerated()
+                where steelIdx >= 0 && steelIdx < bodyNames.count && sceneIdx < compiled.bodyNames.count
+            {
+                bodyNames[steelIdx] = compiled.bodyNames[sceneIdx]
+            }
+            content.solverBodyNames = bodyNames
             content.collisionVisuals = VisualScene(description: replicated, compiled: compiled, collisionOnly: true)
             return content
         } catch let error as ViewerError {

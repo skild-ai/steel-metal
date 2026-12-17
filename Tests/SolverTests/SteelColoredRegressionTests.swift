@@ -206,4 +206,140 @@ final class SteelColoredRegressionTests: XCTestCase {
         XCTAssertLessThan(simd_distance(sFullPos, sEarlyPos), 1e-4)
         XCTAssertLessThan(simd_distance(cFullPos, cEarlyPos), 1e-4)
     }
+
+    func testHeavinessPriorityKeepsLoadBearingContactsExactUnderBatchOverflow() throws {
+        // One heavy tray on the ground carrying a two-block load stack plus 60 tiny grains (2000x
+        // lighter). The lower block has degree 8 (4 on the tray + 4 from the upper block), so with
+        // >50 active bodies choose_palette picks exact >= 8 and overflows the tray's light grains
+        // into mass-split batches; all 8 load-bearing contacts on the tray (ground + lower block)
+        // must keep exact colors while the grains share the batches.
+        let tray = SteelBody(mass: 1.0, inertia: F3(repeating: 0.05), shape: .box(F3(0.45, 0.45, 0.04)), friction: 0.6)
+        let load = SteelBody(mass: 0.2, inertia: F3(repeating: 0.002), shape: .box(F3(0.05, 0.05, 0.04)), friction: 0.6)
+        let grain = SteelBody(mass: 0.0005, inertia: F3(repeating: 1e-7), shape: .sphere(radius: 0.015), friction: 0.5)
+
+        var articulations: [SteelArticulation] = [
+            .init(bodies: [tray], joints: [
+                .init(type: .free, parent: -1, child: 0, parentAnchor: Transform(position: F3(0, 0, 0.04), rotation: identity), armature: 0)
+            ]),
+            .init(bodies: [load], joints: [
+                .init(type: .free, parent: -1, child: 0, parentAnchor: Transform(position: F3(0, 0, 0.12), rotation: identity), armature: 0)
+            ]),
+            .init(bodies: [load], joints: [
+                .init(type: .free, parent: -1, child: 0, parentAnchor: Transform(position: F3(0, 0, 0.20), rotation: identity), armature: 0)
+            ]),
+        ]
+        var placed = 0
+        for ix in -4...4 {
+            for iy in -4...4 {
+                guard placed < 60 else { break }
+                if abs(ix) <= 1 && abs(iy) <= 1 { continue } // leave center clear for the medium block
+                let x = Float(ix) * 0.095
+                let y = Float(iy) * 0.095
+                articulations.append(.init(bodies: [grain], joints: [
+                    .init(type: .free, parent: -1, child: 0,
+                          parentAnchor: Transform(position: F3(x, y, 0.095), rotation: identity), armature: 0)
+                ]))
+                placed += 1
+            }
+        }
+        var model = SteelModel(articulations: articulations, worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        var options = SteelOptions()
+        options.frictionAnchorBeta = 0
+        options.iterations = 10
+        let input = try ColoredSceneInput(name: "heavy over clutter", model: model, state: SteelState(model: model),
+                                          options: options, frameDuration: Double(dt), substeps: 2)
+        let (colored, _) = try solver(input)
+        colored.detectsContactsEverySubstep = true
+        try advance(colored, 8)
+
+        let (pairs, exact) = colored.contactBodies()
+        let colorBuckets = colored.propagationContactColors()
+        var colorOf = [Int: Int]()
+        for (c, list) in colorBuckets.enumerated() {
+            for idx in list { colorOf[idx] = c }
+        }
+        var heavyColors: [Int] = []
+        var grainBatchCount = 0
+        for (idx, pair) in pairs.enumerated() {
+            guard let c = colorOf[idx] else { continue }
+            let a = pair.x, b = pair.y
+            let touchesTray = (a == 0 || b == 0)
+            guard touchesTray else { continue }
+            let other = (a == 0) ? b : a
+            if other == -1 || other == 1 {
+                heavyColors.append(c)
+            } else if other >= 3 && c >= exact {
+                grainBatchCount += 1
+            }
+        }
+        XCTAssertGreaterThanOrEqual(heavyColors.count, 8, "expected ground and load contacts on tray")
+        XCTAssertGreaterThan(grainBatchCount, 0, "expected light grains to overflow into batches")
+        XCTAssertTrue(heavyColors.allSatisfy { $0 < exact },
+                      "load-bearing contacts must stay in exact colors (< \(exact)), got \(heavyColors)")
+    }
+
+    func testSmallScenePaletteAndOpposedMultiShapeGripInterleave() throws {
+        // A plate pinched between two multi-shape fingers of equal mass (3 active bodies, 32
+        // contacts on the plate, 16 per finger). Because carrying < 50 and 32 <= limit, no body
+        // should be forced into Jacobi batches, and per-witness bidding must interleave both
+        // fingers across exact colors instead of serializing one side ahead of the other.
+        let plate = SteelBody(mass: 0.1, inertia: F3(repeating: 0.002), shape: .box(F3(0.02, 0.25, 0.25)), friction: 1.0)
+        let finger = SteelBody(mass: 0.03, inertia: F3(repeating: 0.0005), shape: .sphere(radius: 0.015), friction: 1.0)
+        let model = SteelModel(articulations: [
+            .init(bodies: [plate], joints: [
+                .init(type: .free, parent: -1, child: 0, parentAnchor: Transform(position: F3(0, 0, 0), rotation: identity), armature: 0)
+            ]),
+            .init(bodies: [finger], joints: [
+                .init(type: .free, parent: -1, child: 0, parentAnchor: Transform(position: F3(-0.0345, 0, 0), rotation: identity), armature: 0)
+            ]),
+            .init(bodies: [finger], joints: [
+                .init(type: .free, parent: -1, child: 0, parentAnchor: Transform(position: F3(0.0345, 0, 0), rotation: identity), armature: 0)
+            ]),
+        ], worlds: 1, gravity: .zero)
+        var options = SteelOptions()
+        options.frictionAnchorBeta = 0
+        options.contactReduction = false
+        var input = try ColoredSceneInput(name: "opposed multi-shape grip", model: model, state: SteelState(model: model),
+                                          options: options, frameDuration: Double(dt), substeps: 1)
+        // Replace each finger's single sphere with a 4x4 grid of touching sphere pads (16 contacts/side).
+        let leftTemplate = input.shapes[1]
+        let rightTemplate = input.shapes[2]
+        input.shapes.removeLast(2)
+        for iy in 0..<4 {
+            for iz in 0..<4 {
+                let y = (Double(iy) - 1.5) * 0.08
+                let z = (Double(iz) - 1.5) * 0.08
+                var ls = leftTemplate
+                ls.pose.position = SIMD3(0, y, z)
+                input.shapes.append(ls)
+                var rs = rightTemplate
+                rs.pose.position = SIMD3(0, y, z)
+                input.shapes.append(rs)
+            }
+        }
+        let (colored, _) = try solver(input)
+        colored.detectsContactsEverySubstep = true
+        try advance(colored, 1)
+
+        let (pairs, exact) = colored.contactBodies()
+        let colorBuckets = colored.propagationContactColors()
+        var leftColors: [Int] = [], rightColors: [Int] = []
+        for (c, list) in colorBuckets.enumerated() {
+            for idx in list {
+                let p = pairs[idx]
+                if (p.x == 0 && p.y == 1) || (p.x == 1 && p.y == 0) { leftColors.append(c) }
+                if (p.x == 0 && p.y == 2) || (p.x == 2 && p.y == 0) { rightColors.append(c) }
+            }
+        }
+        XCTAssertGreaterThanOrEqual(leftColors.count, 16)
+        XCTAssertGreaterThanOrEqual(rightColors.count, 16)
+        XCTAssertGreaterThanOrEqual(exact, leftColors.count + rightColors.count,
+                                    "small scene fitting within limit must not force batches")
+        XCTAssertTrue(leftColors.allSatisfy { $0 < exact } && rightColors.allSatisfy { $0 < exact })
+        XCTAssertGreaterThan(try XCTUnwrap(leftColors.max()), try XCTUnwrap(rightColors.min()),
+                             "left and right finger contacts must interleave across colors")
+        XCTAssertGreaterThan(try XCTUnwrap(rightColors.max()), try XCTUnwrap(leftColors.min()),
+                             "left and right finger contacts must interleave across colors")
+    }
 }

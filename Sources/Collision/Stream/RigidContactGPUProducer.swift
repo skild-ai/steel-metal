@@ -111,7 +111,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     private let colliderFriction, colliderRestitution: MTLBuffer
     // The pair narrow phase's shapes and hulls (PairGeometryUpload).
     private let pairRecords, pairColliderHulls, pairHulls, pairHullBounds, pairHullEdges, pairVertices, pairPlanes,
-        pairFaces, pairFaceVertices, pairEdges: MTLBuffer
+        pairFaces, pairFaceVertices, pairEdges, pairVertAdjRanges, pairVertAdjNeighbors: MTLBuffer
     private let meshSDFBuffers: [MTLBuffer]
     private let hasConvexHulls: Bool
     private let hasPrimitiveColliders: Bool
@@ -308,6 +308,8 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         pairFaces = try array(pairGeometry.faces, "pair hull faces")
         pairFaceVertices = try array(pairGeometry.faceVertices, "pair hull face loops")
         pairEdges = try array(pairGeometry.edges, "pair hull edge list")
+        pairVertAdjRanges = try array(pairGeometry.vertAdjRanges, "pair hull vertex adjacency ranges")
+        pairVertAdjNeighbors = try array(pairGeometry.vertAdjNeighbors, "pair hull vertex adjacency neighbors")
         if meshEnabled {
             let sdf = try MeshSDFUpload(scene: scene)
             let grids = try buffer(sdf.distances.byteCount, "mesh SDF distance grids")
@@ -1407,7 +1409,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
                     pairRecords, pairColliderHulls, pairHulls, pairHullBounds, pairHullEdges, pairVertices, pairPlanes,
                     pairFaces,
                 ], offsets: Array(repeating: 0, count: 8), range: 14..<22)
-            encoder.setBuffers([pairFaceVertices, pairEdges], offsets: [0, 0], range: 24..<26)
+            encoder.setBuffers(
+                [pairFaceVertices, pairEdges, pairVertAdjRanges, pairVertAdjNeighbors],
+                offsets: [0, 0, 0, 0], range: 24..<28)
             encoder.dispatchThreadgroups(
                 indirectBuffer: dispatchArgs, indirectBufferOffset: 0,
                 threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
@@ -1421,7 +1425,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
                     pairRecords, pairColliderHulls, pairHulls, pairHullBounds, pairHullEdges, pairVertices, pairPlanes,
                     pairFaces,
                 ], offsets: Array(repeating: 0, count: 8), range: 14..<22)
-            encoder.setBuffers([pairFaceVertices, pairEdges], offsets: [0, 0], range: 24..<26)
+            encoder.setBuffers(
+                [pairFaceVertices, pairEdges, pairVertAdjRanges, pairVertAdjNeighbors],
+                offsets: [0, 0, 0, 0], range: 24..<28)
             encoder.dispatchThreadgroups(
                 indirectBuffer: dispatchArgs, indirectBufferOffset: 24,
                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
