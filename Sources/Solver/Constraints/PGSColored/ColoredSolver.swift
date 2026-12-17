@@ -109,6 +109,31 @@ public final class ColoredSolver {
     public func setRegularization(_ value: Float) throws {
         try setRuntimeRegularization(value)
     }
+
+    /// Current active status of optional solver features and any option/topology downgrades.
+    public var activeFeatures: SteelSolverActiveFeatures {
+        let pinchActive = (scene.constants["PINCH_BLOCKS"] ?? 0) != 0
+        let pinchReason: String?
+        if pinchActive {
+            pinchReason = nil
+        } else if !runtimeOptions.pinchBlocks {
+            pinchReason = "disabled by SteelOptions.pinchBlocks = false"
+        } else {
+            pinchReason = "requires at least one articulation"
+        }
+        var downgrades: [String] = []
+        if runtimeOptions.pinchBlocks && !pinchActive, let reason = pinchReason {
+            downgrades.append("pinchBlocks: \(reason)")
+        }
+        let coloredOnly = "not used by ColoredSolver"
+        return SteelSolverActiveFeatures(
+            pinchBlocks: .init(active: pinchActive, disabledReason: pinchReason),
+            contactTrees: .init(active: false, disabledReason: coloredOnly),
+            patchWrench: .init(active: false, disabledReason: coloredOnly),
+            affinePatchWrench: .init(active: false, disabledReason: coloredOnly),
+            downgrades: downgrades
+        )
+    }
     private let globalContactWorlds: Int
     public let device: MTLDevice
     public internal(set) var frame = 0

@@ -255,6 +255,7 @@ public final class SteelMetalSolver {
     let copyDofs: MTLComputePipelineState
     var kickDifferential: SteelKickDifferential?
     var pinchBlocks: SteelPinchBlocks?
+    let pinchBlocksInactiveReason: String?
     let integrate: MTLComputePipelineState
     let warmSeed: MTLComputePipelineState
     let warmClearActiveHistory: MTLComputePipelineState
@@ -1717,9 +1718,11 @@ public final class SteelMetalSolver {
         externalActiveIdentities.removeAll(keepingCapacity: true)
         externalReservedIdentities = Array(repeating: false, count: externalPairCapacity)
         // Enable GPU-resident pinch blocks when opted in (SteelOptions.pinchBlocks) and the world
-        // matches the block's Coulomb-disk contact model: >= 2 articulations with at least one
-        // non-free articulation (Newton's _worlds_can_pinch), <= 1024 DOFs/world, and no compliance,
-        // coupled friction cone, adhesion, or angular/torsion friction.
+        // has an articulated pinch topology: >= 2 articulations with at least one non-free
+        // articulation (Newton's _worlds_can_pinch) and <= 1024 DOFs/world.
+        // Explicit opt-in with incompatible contact models (compliance, coupled friction,
+        // adhesion, contact torsion) or > 1024 DOFs/world throws instead of silently turning
+        // pinchBlocks into a no-op.
         var artsPerWorld = [Int](repeating: 0, count: max(model.worldCount, 1))
         var hasNonFreeArt = false
         for a in 0..<model.articulationCount {
@@ -1732,16 +1735,40 @@ public final class SteelMetalSolver {
             }
         }
         let maxArtsInWorld = artsPerWorld.max() ?? 0
-        let compatibleContactModel = !options.contactCompliance
-            && options.frictionModel.coupledMode == 0
-            && !adhesive
-            && !torsion
-        let wantsPinchBlocks = options.pinchBlocks
-            && compatibleContactModel
-            && maxArtsInWorld >= 2
-            && hasNonFreeArt
-            && worldDofs > 0
-            && worldDofs <= 1024
+        if options.pinchBlocks {
+            if options.contactCompliance {
+                throw SteelConfigurationError.unsupported("pinchBlocks is incompatible with contactCompliance")
+            }
+            if options.frictionModel.coupledMode != 0 {
+                throw SteelConfigurationError.unsupported(
+                    "pinchBlocks requires a decoupled friction model (incompatible with \(options.frictionModel))")
+            }
+            if adhesive {
+                throw SteelConfigurationError.unsupported("pinchBlocks is incompatible with contact adhesion")
+            }
+            if torsion {
+                throw SteelConfigurationError.unsupported(
+                    "pinchBlocks is incompatible with articulated contact torsion (shared Coulomb budget)")
+            }
+            if worldDofs > 1024 {
+                throw SteelConfigurationError.unsupported(
+                    "pinchBlocks supports at most 1024 DOFs per world (got \(worldDofs))")
+            }
+        }
+        let pinchTopologyReason: String?
+        if !options.pinchBlocks {
+            pinchTopologyReason = "disabled by SteelOptions.pinchBlocks = false"
+        } else if worldDofs <= 0 {
+            pinchTopologyReason = "model has no degrees of freedom"
+        } else if maxArtsInWorld < 2 {
+            pinchTopologyReason = "requires at least 2 articulations per world (found \(maxArtsInWorld))"
+        } else if !hasNonFreeArt {
+            pinchTopologyReason = "requires at least one non-free articulation"
+        } else {
+            pinchTopologyReason = nil
+        }
+        pinchBlocksInactiveReason = pinchTopologyReason
+        let wantsPinchBlocks = options.pinchBlocks && pinchTopologyReason == nil
 
         if articulatedContactResponse == .propagation {
             // First half stores int2(bodyA, bodyB); when pinch blocks are active, second half stores octahedral normals.
@@ -3904,8 +3931,10 @@ public final class SteelMetalSolver {
             dispatch(enc, copyDofs, threads: model.dofCount)
         }
         func encodeContactTrees(_ pp: inout Params, rhs: MTLBuffer) {
-            // The trees were classified when no body was prescribed; a live prescription
-            // makes a six-DOF owner immovable, so its rows return to the PGS path.
+            // Contact trees solve the exact zero-compliance kinematic tree equality J*v + rhs = 0.
+            // Nonzero contactRegularization introduces normal compliance (alpha * lambda_n), so
+            // regularized contacts return to PGS to preserve authored softness (reported via activeFeatures).
+            // Similarly, a live prescription makes a six-DOF owner immovable, so its rows return to PGS.
             guard let contactTrees, pp.contactRegularization == 0, pp.frictionEnabled != 0,
                 pp.patchWrench != 0, pp.iterations > 0, pp.hasPrescribedMotion == 0
             else { return }
