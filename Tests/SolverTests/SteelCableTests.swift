@@ -1416,6 +1416,201 @@ final class SteelCableTests: XCTestCase {
             }
         }
     }
+
+    func testColoredDahlNegativeRateAndReversalParity() throws {
+        var desc = SceneDescription(name: "colored_dahl_reversal")
+        desc.gravity = SIMD3(0, 0, -9.81)
+        _ = desc.addCable(
+            name: "cable",
+            points: [SIMD3(0, 0, 0.5), SIMD3(0.15, 0, 0.5), SIMD3(0.30, 0, 0.5)],
+            inextensible: true,
+            pinStart: true,
+            radius: 0.012,
+            density: 1000,
+            material: .init(
+                stretchRigidity: 1e4,
+                bendRigidity: 4.0,
+                twistRigidity: 2.0,
+                bendDamping: 0.05,
+                twistDamping: 0.05,
+                dahlEpsMax: 0.2,
+                dahlTau: 0.04
+            )
+        )
+        let compiled = try SceneCompiler.compile(desc)
+        var opts = compiled.options
+        opts.contactRegularization = 0
+        opts.iterations = 12
+        let dt: Float = 1.0 / 240.0
+        let cpu = SteelCPUSolver(
+            model: compiled.model, options: opts, capacity: compiled.capacity,
+            articulatedContactResponse: .propagation)
+
+        // Start with negative bending angular rate so Dahl loads negatively, then reverses under gravity.
+        var initial = compiled.initialState
+        for d in 0..<initial.qd.count {
+            initial.qd[d] = (d % 3 == 1) ? -4.0 : 0.0
+        }
+        var sCpu = initial
+        for _ in 0..<40 {
+            cpu.step(&sCpu, dt: dt)
+        }
+
+        let coloredInput = try ColoredSceneInput(
+            name: desc.name, model: compiled.model, state: initial,
+            options: opts, frameDuration: Double(dt), substeps: 1)
+        let packed = try ColoredScenePacker.pack(coloredInput)
+        let colored = try ColoredSolver(scene: packed, device: MTLCreateSystemDefaultDevice()!, keepsGPUWarm: false)
+        for _ in 0..<40 {
+            let cmd = try colored.step()
+            cmd.waitUntilCompleted()
+            XCTAssertNil(cmd.error)
+        }
+        var sColored = initial
+        colored.readJointState(coordinates: &sColored.q, rates: &sColored.qd)
+        for d in 0..<sCpu.qd.count {
+            XCTAssertEqual(sColored.qd[d], sCpu.qd[d], accuracy: 5e-2, "Dahl reversal qd[\(d)] mismatch")
+        }
+        let gpuStates = cpu.worldBodyStates(sColored)
+        let cpuStates = cpu.worldBodyStates(sCpu)
+        for b in 0..<gpuStates.count {
+            XCTAssertEqual(simd_length(gpuStates[b].pose.position - cpuStates[b].pose.position), 0, accuracy: 2e-3)
+        }
+    }
+
+    func testColoredHistoryResetClearsDahlState() throws {
+        var desc = SceneDescription(name: "colored_dahl_reset")
+        desc.gravity = SIMD3(0, 0, -9.81)
+        _ = desc.addCable(
+            name: "cable",
+            points: [SIMD3(0, 0, 0.5), SIMD3(0.15, 0, 0.5), SIMD3(0.30, 0, 0.5)],
+            inextensible: true,
+            pinStart: true,
+            radius: 0.012,
+            density: 1000,
+            material: .init(
+                stretchRigidity: 1e4,
+                bendRigidity: 2.0,
+                twistRigidity: 2.0,
+                bendDamping: 0.02,
+                twistDamping: 0.02,
+                dahlEpsMax: 0.25,
+                dahlTau: 0.04
+            )
+        )
+        let compiled = try SceneCompiler.compile(desc)
+        var opts = compiled.options
+        opts.contactRegularization = 0
+        opts.iterations = 8
+        let dt: Float = 1.0 / 240.0
+        let input = try ColoredSceneInput(
+            name: desc.name, model: compiled.model, state: compiled.initialState,
+            options: opts, frameDuration: Double(dt), substeps: 1)
+        let packed = try ColoredScenePacker.pack(input)
+        let device = MTLCreateSystemDefaultDevice()!
+
+        let fresh = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+        for _ in 0..<20 {
+            let cmd = try fresh.step()
+            cmd.waitUntilCompleted()
+            XCTAssertNil(cmd.error)
+        }
+        var qFresh = compiled.initialState.q, qdFresh = compiled.initialState.qd
+        fresh.readJointState(coordinates: &qFresh, rates: &qdFresh)
+
+        // Step 30 times to build Dahl hysteresis, then resetState(from:worldMask:) + resetHistory().
+        let resettable = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+        for _ in 0..<30 {
+            let cmd = try resettable.step()
+            cmd.waitUntilCompleted()
+            XCTAssertNil(cmd.error)
+        }
+        try resettable.resetState(from: packed, worldMask: [true])
+        try resettable.resetHistory()
+        for _ in 0..<20 {
+            let cmd = try resettable.step()
+            cmd.waitUntilCompleted()
+            XCTAssertNil(cmd.error)
+        }
+        var qReset = compiled.initialState.q, qdReset = compiled.initialState.qd
+        resettable.readJointState(coordinates: &qReset, rates: &qdReset)
+
+        for i in 0..<qFresh.count {
+            XCTAssertEqual(qReset[i], qFresh[i], accuracy: 1e-5, "colored resetState/resetHistory must clear Dahl state (q[\(i)])")
+        }
+        for i in 0..<qdFresh.count {
+            XCTAssertEqual(qdReset[i], qdFresh[i], accuracy: 1e-4, "colored resetState/resetHistory must clear Dahl state (qd[\(i)])")
+        }
+    }
+
+    func testColoredExtensibleCableOffsetCOMRateParity() throws {
+        // 6-DOF extensible cable with offset child joint frame (COM != child joint origin) and
+        // nonzero initial bending angular rate: verifies COM <-> joint-origin rate conversion on
+        // both import and readJointState.
+        var desc = SceneDescription(name: "colored_ext_cable_com_rate")
+        desc.gravity = .zero
+        _ = desc.addCable(
+            name: "cable",
+            points: [SIMD3(0, 0, 0.5), SIMD3(0.2, 0, 0.5), SIMD3(0.4, 0, 0.5)],
+            inextensible: false,
+            pinStart: true,
+            radius: 0.012,
+            density: 1000,
+            material: .init(
+                stretchRigidity: 1e4,
+                bendRigidity: 1.5,
+                twistRigidity: 1.5,
+                stretchDamping: 0.1,
+                bendDamping: 0.05,
+                twistDamping: 0.05
+            )
+        )
+        let compiled = try SceneCompiler.compile(desc)
+        var opts = compiled.options
+        opts.contactRegularization = 0
+        opts.iterations = 8
+        let dt: Float = 1.0 / 240.0
+        let cpu = SteelCPUSolver(
+            model: compiled.model, options: opts, capacity: compiled.capacity,
+            articulatedContactResponse: .propagation)
+
+        // Set nonzero bending angular velocity on the extensible 6-DOF cable joint (dofs 3..5).
+        var initial = compiled.initialState
+        // First joint is fixed (0 dofs); second joint is 6-DOF extensible cable (dofs 0..5).
+        initial.qd[4] = 3.0 // bend about Y (perpendicular to segment axis X -> lever != 0)
+        initial.qd[0] = 0.2
+
+        var sCpu = initial
+        for _ in 0..<10 {
+            cpu.step(&sCpu, dt: dt)
+        }
+
+        let input = try ColoredSceneInput(
+            name: desc.name, model: compiled.model, state: initial,
+            options: opts, frameDuration: Double(dt), substeps: 1)
+        let packed = try ColoredScenePacker.pack(input)
+        let colored = try ColoredSolver(scene: packed, device: MTLCreateSystemDefaultDevice()!, keepsGPUWarm: false)
+        for _ in 0..<10 {
+            let cmd = try colored.step()
+            cmd.waitUntilCompleted()
+            XCTAssertNil(cmd.error)
+        }
+        var sColored = initial
+        colored.readJointState(coordinates: &sColored.q, rates: &sColored.qd)
+        for i in 0..<sCpu.qd.count {
+            XCTAssertEqual(sColored.qd[i], sCpu.qd[i], accuracy: 5e-3, "extensible cable rate qd[\(i)] mismatch")
+        }
+        let cpuBodies = cpu.worldBodyStates(sCpu)
+        let coloredBodies = cpu.worldBodyStates(sColored)
+        for b in 0..<cpuBodies.count {
+            XCTAssertEqual(
+                simd_length(coloredBodies[b].linearVelocity - cpuBodies[b].linearVelocity), 0, accuracy: 5e-3,
+                "extensible cable body \(b) linearVelocity mismatch")
+            XCTAssertEqual(
+                simd_length(coloredBodies[b].angularVelocity - cpuBodies[b].angularVelocity), 0, accuracy: 5e-3,
+                "extensible cable body \(b) angularVelocity mismatch")
+        }
+    }
 }
 
 private extension SteelState {

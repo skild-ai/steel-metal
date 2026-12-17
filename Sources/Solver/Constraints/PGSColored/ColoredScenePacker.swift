@@ -1380,6 +1380,16 @@ public enum ColoredScenePacker {
                     parentFrame: joint.parentFrame, childFrame: joint.childFrame))
         }
         packed.jointLayout.freeRoots = freeRoots
+        var extensibleCables: [ColoredPackedScene.ExtensibleCable] = []
+        for link in links where link.type == JointType.cable {
+            let joint = joints[link.joint]
+            guard joint.dofs.count == 6 else { continue }
+            extensibleCables.append(
+                .init(
+                    coordinate: coordinateStart[link.joint], dof: dofStart[link.joint], body: link.body,
+                    childFrame: joint.childFrame))
+        }
+        packed.jointLayout.extensibleCables = extensibleCables
         for j in loopJoints {
             for (k, value) in joints[j].coordinates.enumerated() {
                 packed.jointLayout.closureCoordinates[coordinateStart[j] + k] = Float(value)

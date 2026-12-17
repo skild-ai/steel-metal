@@ -156,6 +156,17 @@ extension ColoredSceneInput {
                         SIMD3<Double>(states[child].linearVelocity) + simd_cross(angular, arm), angular
                     )
                 }
+            } else if type == .cable, rates.count == 6, joint.coordinates.count == 7 {
+                // Serial extensible cable linear rates are at the child COM in the parent anchor
+                // frame; colored kernels use the child joint-frame origin in the parent anchor frame.
+                let qJoint = simd_normalize(simd_quatd(vector: SIMD4<Double>(
+                    joint.coordinates[3], joint.coordinates[4], joint.coordinates[5], joint.coordinates[6])))
+                let qChild = simd_quatd(vector: joint.childFrame.rotation)
+                let lever = simd_act(qJoint * qChild.inverse, bodies[child].centreOfMass - joint.childFrame.position)
+                let vCom = SIMD3<Double>(rates[0], rates[1], rates[2])
+                let omega = SIMD3<Double>(rates[3], rates[4], rates[5])
+                let vOrigin = vCom - simd_cross(omega, lever)
+                joint.rates = [vOrigin.x, vOrigin.y, vOrigin.z, omega.x, omega.y, omega.z]
             } else {
                 joint.rates = rates
             }

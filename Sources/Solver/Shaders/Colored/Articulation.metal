@@ -73,17 +73,14 @@ inline float3 colored_rod_angle_delta(float3 a, float3 ref) {
 }
 
 inline float2 colored_rod_dahl_terms(float prevStress, float delta, float epsMax, float tau, float k, float rate) {
-    float s = prevStress;
-    float absD = fabs(delta);
-    float sgn = (delta >= 0.0f) ? 1.0f : -1.0f;
-    float sMax = k * epsMax;
-    if (sMax <= 0.0f || tau <= 0.0f) return float2(0.0f);
-    float slope = (sMax - sgn * s) / tau;
-    float e = exp(-absD / tau);
-    float stress = sgn * sMax + (s - sgn * sMax) * e;
-    float dStress = max(slope * e, 0.0f);
-    (void)rate;
-    return float2(stress, dStress);
+    float bound = epsMax * k;
+    if (bound <= 0.0f || tau <= 0.0f) return float2(0.0f);
+    float dir = delta > 0.0f ? 1.0f : (delta < 0.0f ? -1.0f : 0.0f);
+    float x = fabs(delta) / tau;
+    float frac = (x < 1.0e-3f) ? (x * (1.0f - 0.5f * x)) : (1.0f - exp(-x));
+    float stress = prevStress + (dir * bound - prevStress) * frac;
+    float loaded = (rate != 0.0f) ? ((rate > 0.0f ? 1.0f : -1.0f) * stress) : fabs(stress);
+    return float2(stress, max(0.0f, (bound - loaded) / tau));
 }
 #endif
 
