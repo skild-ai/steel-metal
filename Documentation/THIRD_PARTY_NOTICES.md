@@ -36,6 +36,14 @@ inspired by Newton's `newton/_src/geometry/sdf_contact.py`, `contact_reduction.p
 `Sources/Solver/Shaders/Shared/GyroscopicVelocity.metal` is a port of `_gyroscopic_velocity`
 in Newton's `newton/_src/solvers/steel/kernels.py`.
 
+`Sources/Solver/Constraints/ClosureDirect/SteelClosureDirectPlan.swift`,
+`Sources/Solver/Constraints/ClosureDirect/SteelCPUClosureDirect.swift`,
+`Sources/Solver/Constraints/ClosureDirect/SteelMetalClosureDirect.swift`, and
+`Sources/Solver/Shaders/Serial/ClosureDirect.metal` are Swift and Metal ports of the
+sparse direct loop-closure solver (`closure_direct_symbolic.py`, `closure_direct_sparse.py`,
+`closure_direct_sweep.py`) and closure eigenbasis / singular-gap safeguards from Newton
+commit `a43b52fbfac1bfc9d7ab3af41cf7425d0f03540e`.
+
 Copyright (c) 2025 The Newton Developers.
 
 Licensed under the Apache License, Version 2.0 (the "License"); you may not use

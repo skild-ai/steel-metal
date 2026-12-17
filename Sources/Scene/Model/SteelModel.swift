@@ -794,6 +794,26 @@ public struct SteelOptions: Sendable, Codable {
     /// a calm closure keeps the same tight clamp as contacts (a flat 20 m/s
     /// cap injected explosively during violent contact phases).
     public var closureMaxRecoveryVelocity: Float = 1.0
+    /// Rotate each closure's point (3x3), weld rotation (3x3), and hinge alignment (2x2)
+    /// row groups into the eigenbasis of their Jacobian Gram matrix and unit-normalize each
+    /// live row (Newton PR #84). Automatically enabled when `closureDirectSolve` is true.
+    public var closureEigenbasis: Bool = false
+    /// Solve same-articulation and world-anchored loop closures jointly via a sparse direct
+    /// Cholesky factor of `K = H + J_c^T W J_c` per substep, injecting `Y = K^-1 J^T` into
+    /// the regular MF-GS sweep for all other rows (`closure_direct_contacts="sweep"`,
+    /// Newton PRs #46, #135, #136, #138, #139). Construction-time option (cannot be toggled on an
+    /// existing solver).
+    public var closureDirectSolve: Bool = false
+    /// Regularization scale `eps` for direct closure row weights `W_r = 1 / (eps * sum_d J_d^2 / H_dd)`.
+    public var closureDirectEps: Float = 1.0e-3
+    /// Number of primal refinement solves after the initial direct closure solve (`nsolve = 1 + refinements`).
+    public var closureDirectRefinements: Int = 2
+    /// Number of refinement steps for non-closure responses `Y = K^-1 J^T` in direct sweep mode.
+    /// Construction-time option on Metal (determines workspace sizing).
+    public var closureDirectResponseRefinements: Int = 1
+    /// Relative diagonal shift added to `K` when a near-singular pose hits the Cholesky pivot floor.
+    /// Must exceed the pivot floor `1e-4 * min(1, closureDirectEps / 1e-3)` (Newton default `1e-3`).
+    public var closureDirectPivotShift: Float = 1.0e-3
     /// Speculative contact margin [m]. Rows are built when the gap is below
     /// this PLUS the distance the pair can close this step
     /// (contactSpeculativeScale · dt · (speed_a + speed_b)), so resting
