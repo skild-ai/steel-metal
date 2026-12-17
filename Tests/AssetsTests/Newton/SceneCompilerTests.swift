@@ -503,6 +503,14 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(scene.coloredResponse, .immediate)
         XCTAssertThrowsError(try ColoredSceneInput(newtonScene: scene))
         let description = try NewtonSceneConversion.description(of: scene).description
+        XCTAssertThrowsError(try SceneCompiler.coloredInput(description))
+        // Selecting a loop-free local world restores the packed default. An
+        // inferred response on the whole folder must not become an override.
+        var mixed = try description.replicated(worlds: 2)
+        let bodies = mixed.bodies
+        mixed.joints.removeAll { $0.isLoopClosure && bodies[$0.child].world == 1 }
+        XCTAssertEqual(try SceneCompiler.compile(mixed.localWorld(0)).articulatedContactResponse, .immediate)
+        XCTAssertEqual(try SceneCompiler.compile(mixed.localWorld(1)).articulatedContactResponse, .propagation)
         for source in [SceneContactSource.builtIn, .producer] {
             var mechanism = description
             if source == .builtIn {

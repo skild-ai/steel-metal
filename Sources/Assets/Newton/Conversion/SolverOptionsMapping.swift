@@ -6,6 +6,12 @@ import Solver
 import Scene
 
 extension SceneSolverOptions {
+    var hasExplicitResponse: Bool {
+        string("articulated_contact_response") != nil
+            || string("contact_response") == "propagation_colored"
+            || string("contact_response") == "immediate"
+    }
+
     // Scene folders can use sim.js's contact_response.
     var newtonSelectors: (mode: String, response: String) {
         let response = string("articulated_contact_response")
@@ -28,10 +34,8 @@ extension SteelScene {
     /// own selector takes precedence over the mode default.
     public var coloredResponse: SteelArticulatedContactResponse {
         let selectors = solver.newtonSelectors
-        if selectors.mode == "colored" {
-            if selectors.response == "immediate" { return .immediate }
-            if solver.string("articulated_contact_response") != nil
-                || solver.string("contact_response") == "propagation_colored" { return .propagation }
+        if selectors.mode == "colored" && solver.hasExplicitResponse {
+            return selectors.response == "immediate" ? .immediate : .propagation
         }
         return requiresImmediateClosures ? .immediate : .propagation
     }

@@ -31,8 +31,8 @@ let usage = """
       --reduce-contacts  reduce contacts by body pair (SteelOptions.contactReduction, off by default)
       --rows             after the run, the first world's rows by type and their Jacobian nonzeros
       --placement x,y,z  the tracked body's target, for scenes whose `info` names none
-      --response <r>     how contacts answer inside articulations, immediate (default) or
-                         propagation
+      --response <r>     immediate or propagation. Serial defaults to immediate. Colored uses
+                         the folder's colored response or propagation unless loops require immediate.
       --max-hull-vertices <n>  serial scene folder hull vertex budget (at least 8; default retains all vertices)
       --contacts <c>     scene folders: automatic (default, as the viewer), producer or builtin
       --no-sleep         turn free-body sleeping off
@@ -89,7 +89,9 @@ if mode == .colored, requestedResponse == nil, let path = arguments.first, !path
     catch { fail("load: \(error)") }
 }
 let response = requestedResponse ?? prefetchedScene?.coloredResponse ?? (mode == .colored ? .propagation : .immediate)
-if mode == .colored && response == .propagation { runColoredBench(arguments, firstScene: prefetchedScene) }
+if mode == .colored && response == .propagation {
+    runColoredBench(arguments, firstScene: prefetchedScene, responseOverride: requestedResponse)
+}
 guard let target = arguments.first, !target.hasPrefix("-") else { fail(usage) }
 arguments.removeFirst()
 var frames = 120, warmup = 30, repeats = 3, worlds = 1
@@ -216,8 +218,11 @@ func load() throws -> Workload {
     let url = URL(fileURLWithPath: target)
     // The viewer's Newton folder path (NewtonSceneFolderLoader + SimulationContent.description).
     let scene = try prefetchedScene ?? SteelScene.load(from: url)
-    let (description, conversionIssues) = try NewtonSceneConversion.description(of: scene, lenient: true)
-    for issue in conversionIssues { FileHandle.standardError.write(Data("note: \(issue)\n".utf8)) }
+    let converted = try NewtonSceneConversion.description(of: scene, lenient: true, acceptsColoredSolveMode: true)
+    var description = converted.description
+    description.solver.solveMode = mode
+    description.solver.articulatedContactResponse = response
+    for issue in converted.issues { FileHandle.standardError.write(Data("note: \(issue)\n".utf8)) }
     let replicated = worlds > 1 ? try description.replicated(worlds: worlds) : description
     let compiled = try SceneCompiler.compile(
         replicated, options: SceneCompileOptions(lenient: true, contacts: contactSource, maxHullVertices: hullVertexBudget))
@@ -510,7 +515,7 @@ let wallFrame = median(wall) * 1e3, gpuFrame = median(gpu) * 1e3
 if json {
     var record: [String: Any] = [
         "scene": workload.name, "mode": mode.rawValue, "response": "\(response)", "backend": "metal",
-        "worlds": worlds, "layout": solver.worldLayout,
+        "worlds": worlds, "layout": solver.worldLayout, "nesterov": options.nesterovMomentum,
         "cadence": perSubstep ? "substep" : "frame", "substeps": workload.substeps,
         "massMatrixInterval": options.massMatrixInterval, "iterations": reportedIterations, "path": path, "frames": wall.count,
         "wall_ms_per_frame": wallFrame, "gpu_ms_per_frame": gpuFrame,

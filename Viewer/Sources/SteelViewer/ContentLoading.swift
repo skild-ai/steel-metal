@@ -36,7 +36,7 @@ extension SimulationContent {
                 controlSubsteps: control == nil ? compiled.substeps : (controlSubsteps ?? compiled.substeps),
                 controller: control,
                 visuals: VisualScene(description: replicated, compiled: compiled, textures: textures),
-                draggable: draggable, notes: notes, contacts: compiled.contacts)
+                draggable: draggable, notes: notes, contacts: compiled.contacts, mode: compiled.solveMode)
             content.articulatedContactResponse = compiled.articulatedContactResponse
             content.solverBodyOfDescriptionBody = compiled.steelBodyOfSceneBody
             content.solverJointNames = compiled.sceneJointOfSteelJoint.map { idx in

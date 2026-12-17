@@ -99,6 +99,7 @@ final class ColoredSessionTests: XCTestCase {
         for name in ["d6", "linkages", "ragdoll", "kinematic", "load_friction"] {
             let session = try SimulationSession(content: content(Fixtures.sceneIO(name)), backend: .metal)
             XCTAssertEqual(session.settings.mode, .colored, name)
+            XCTAssertEqual(session.settings.articulatedContactResponse, .propagation, name)
             let before = session.bodyPoses()
             try session.step(frames: 30)
             let after = session.bodyPoses()

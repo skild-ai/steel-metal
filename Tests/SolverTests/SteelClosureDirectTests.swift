@@ -410,6 +410,45 @@ final class SteelClosureDirectTests: XCTestCase {
         }
     }
 
+    func testWorldCableKeepsItsImpedanceAlongsideDirectPin() throws {
+        let body = SteelBody(mass: 1, inertia: F3(repeating: 0.1))
+        let slider = SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(0, 0, 1))
+        let tree = SteelArticulation(bodies: [body], joints: [slider])
+        let dt: Float = 1.0 / 120
+        for stiffness: Float in [1, 4000] {
+            let cable = SteelCableClosure(
+                stiffness: [0, 0, stiffness, 0, 0, 0], damping: Array(repeating: 0, count: 6))
+            let model = SteelModel(
+                articulations: [tree, tree], worlds: 1, gravity: .zero, closures: [
+                    SteelLoopClosure(bodyA: -1, bodyB: 0, rA: .zero, rB: .zero, lockRotation: true, cable: cable),
+                    SteelLoopClosure(bodyA: -1, bodyB: 1, rA: .zero, rB: .zero, lockRotation: false),
+                ])
+            let plan = try XCTUnwrap(SteelClosureDirectModelPlan.build(for: model))
+            XCTAssertEqual(plan.isFactoredClosure, [false, true])
+            var initial = SteelState(model: model)
+            initial.qd = [1, 1]
+            var options = SteelOptions()
+            options.iterations = 4
+            options.closureDirectSolve = true
+            // Backward Euler for a unit mass at zero displacement and no damping.
+            let expected = 1 / (1 + stiffness * dt * dt)
+            let cpu = SteelCPUSolver(model: model, options: options)
+            var reference = initial
+            cpu.step(&reference, dt: dt)
+            XCTAssertEqual(reference.qd[0], expected, accuracy: 1e-5)
+            if MTLCreateSystemDefaultDevice() == nil { continue }
+            for configuration in [SteelSolverConfiguration.immediate, .coloredImmediate] {
+                let gpu = try SteelMetalSolver(model: model, options: options, configuration: configuration)
+                gpu.upload(initial)
+                try gpu.run(steps: 1, dt: dt)
+                var result = initial
+                gpu.download(into: &result)
+                XCTAssertEqual(result.qd[0], expected, accuracy: 1e-5)
+                XCTAssertLessThan(abs(result.qd[1]), 0.01)
+            }
+        }
+    }
+
     func testOrderedCableColorsIncludeEndpointsWithZeroShear() throws {
         guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal required") }
         let body = SteelBody(mass: 1, inertia: F3(repeating: 0.1))
