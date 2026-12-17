@@ -37,7 +37,7 @@ extension SimulationContent {
                 controller: control,
                 visuals: VisualScene(description: replicated, compiled: compiled, textures: textures),
                 draggable: draggable, notes: notes, contacts: compiled.contacts)
-            content.articulatedContactResponse = d.solver.articulatedContactResponse
+            content.articulatedContactResponse = compiled.articulatedContactResponse
             content.solverBodyOfDescriptionBody = compiled.steelBodyOfSceneBody
             content.solverJointNames = compiled.sceneJointOfSteelJoint.map { idx in
                 (idx >= 0 && idx < compiled.jointNames.count) ? compiled.jointNames[idx] : ""

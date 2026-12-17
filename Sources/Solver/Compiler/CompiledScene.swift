@@ -185,7 +185,8 @@ extension CompiledScene {
         func makeSolver() throws -> any SteelSolving {
             try backend.makeSolver(
                 model: model, state: state, options: options, capacity: capacity,
-                contacts: contacts, articulatedContactResponse: articulatedContactResponse)
+                mode: solveMode, contacts: contacts, articulatedContactResponse: articulatedContactResponse,
+                frameDuration: Float(dt * Double(substeps)), substeps: substeps)
         }
         var solver = try makeSolver()
         for frame in 0..<frames {

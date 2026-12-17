@@ -705,6 +705,40 @@ def test_scene_overflow_warning_key_is_accepted_and_ignored(tmp_path, mode):
         assert not sim.constraint_overflow.any()
 
 
+@pytest.mark.parametrize("option", ["closureDirectSolve", "closureEigenbasis"])
+@pytest.mark.parametrize("setting", [{"propagation_constraint_max": 32}, {"contact_compliance": True}])
+def test_colored_auto_ignores_unused_closure_options(tmp_path, option, setting):
+    source = Path(__file__).resolve().parents[2] / "Tests" / "AssetsTests" / "Fixtures" / "d6"
+    shutil.copytree(source, tmp_path / "scene")
+    path = tmp_path / "scene" / "scene.json"
+    scene = json.loads(path.read_text())
+    scene.setdefault("solver", {}).update(solve_mode="colored", **setting)
+    scene.setdefault("steel_metal_solver", {})[option] = True
+    path.write_text(json.dumps(scene))
+    model = sm.load(path)
+    for response in (None, "auto"):
+        with sm.Sim(model, 1, preset="scene", contact_response=response) as sim:
+            assert sim.contact_response == "propagation"
+            sim.step(3)
+            assert np.isfinite(sim.joint_q.numpy()).all()
+
+
+@pytest.mark.parametrize("key", ["contact_response", "articulated_contact_response"])
+def test_colored_immediate_folder_without_loops(tmp_path, key):
+    source = Path(__file__).resolve().parents[2] / "Tests" / "AssetsTests" / "Fixtures" / "d6"
+    shutil.copytree(source, tmp_path / "scene")
+    path = tmp_path / "scene" / "scene.json"
+    scene = json.loads(path.read_text())
+    scene.setdefault("solver", {}).update(solve_mode="colored", **{key: "immediate"})
+    path.write_text(json.dumps(scene))
+    with sm.Sim(sm.load(path), 1, preset="scene", substeps=33, observables="body_parent_f") as sim:
+        assert sim.solve_mode == "colored"
+        assert sim.contact_response == "immediate"
+        sim.step(wait=False)
+        sim.synchronize()
+        assert np.isfinite(sim.body_parent_f.numpy()).all()
+
+
 @pytest.mark.parametrize("response", [None, "propagation"])
 def test_scene_preset_preserves_authored_colored_mode(tmp_path, response):
     source = Path(__file__).resolve().parents[2] / "Tests" / "AssetsTests" / "Fixtures" / "d6"

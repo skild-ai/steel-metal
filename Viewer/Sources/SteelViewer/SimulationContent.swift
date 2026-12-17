@@ -116,6 +116,9 @@ public struct SimulationContent {
         self.name = name
         source = .model(model)
         self.mode = mode
+        if mode == .colored && (model.closureBodyA.isEmpty || !(options.closureDirectSolve || options.closureEigenbasis)) {
+            articulatedContactResponse = .propagation
+        }
         self.initialState = initialState
         self.options = options
         self.capacity = capacity

@@ -72,7 +72,20 @@ public struct SceneDescription: Sendable {
     public struct Solver: Sendable, Codable {
         public var solveMode: SteelSolveMode
         public var options: SteelOptions
-        public var articulatedContactResponse: SteelArticulatedContactResponse
+        // Keep an omitted response distinct until compilation sees the actual topology.
+        private var selectedResponse: SteelArticulatedContactResponse?
+        private enum CodingKeys: String, CodingKey {
+            case solveMode, options
+            case selectedResponse = "articulatedContactResponse"
+        }
+        public var articulatedContactResponse: SteelArticulatedContactResponse {
+            get { response(hasClosures: false) }
+            set { selectedResponse = newValue }
+        }
+
+        package func response(hasClosures: Bool) -> SteelArticulatedContactResponse {
+            selectedResponse ?? solveMode.defaultResponse(for: options, hasClosures: hasClosures)
+        }
 
         public init(
             options: SteelOptions = Solver.defaultOptions,
@@ -81,7 +94,7 @@ public struct SceneDescription: Sendable {
         ) {
             self.solveMode = solveMode
             self.options = options
-            self.articulatedContactResponse = articulatedContactResponse ?? solveMode.defaultResponse(for: options)
+            self.selectedResponse = articulatedContactResponse
         }
 
         /// Steel's own defaults with 8 position iterations, an unbounded depenetration speed and

@@ -12,6 +12,10 @@ import Solver
 /// hulls go over as exported, and the `solver` block's options by their Steel names.
 extension ColoredSceneInput {
     public init(newtonScene scene: SteelScene) throws {
+        guard !scene.requiresImmediateClosures else {
+            throw ColoredSceneError.unsupported(
+                "closureDirectSolve and closureEigenbasis require immediate response for scenes with loops")
+        }
         self.init(name: scene.folder.lastPathComponent)
         let document = scene.document, bodies = scene.bodies, joints = scene.joints
         localWorldCount = max(document.worlds?.count ?? 1, 1)

@@ -82,9 +82,14 @@ where T.RawValue == String {
     return value
 }
 let mode = takeSelector("--mode", as: SteelSolveMode.self, choices: "serial or colored") ?? .serial
-let response = takeSelector("--response", as: SteelArticulatedContactResponse.self, choices: "immediate or propagation")
-    ?? mode.defaultResponse(for: nil)
-if mode == .colored && response == .propagation { runColoredBench(arguments) }
+let requestedResponse = takeSelector("--response", as: SteelArticulatedContactResponse.self, choices: "immediate or propagation")
+var prefetchedScene: SteelScene?
+if mode == .colored, requestedResponse == nil, let path = arguments.first, !path.hasPrefix("-") {
+    do { prefetchedScene = try SteelScene.load(from: URL(fileURLWithPath: path)) }
+    catch { fail("load: \(error)") }
+}
+let response = requestedResponse ?? prefetchedScene?.coloredResponse ?? (mode == .colored ? .propagation : .immediate)
+if mode == .colored && response == .propagation { runColoredBench(arguments, firstScene: prefetchedScene) }
 guard let target = arguments.first, !target.hasPrefix("-") else { fail(usage) }
 arguments.removeFirst()
 var frames = 120, warmup = 30, repeats = 3, worlds = 1
@@ -210,7 +215,7 @@ struct Workload {
 func load() throws -> Workload {
     let url = URL(fileURLWithPath: target)
     // The viewer's Newton folder path (NewtonSceneFolderLoader + SimulationContent.description).
-    let scene = try SteelScene.load(from: url)
+    let scene = try prefetchedScene ?? SteelScene.load(from: url)
     let (description, conversionIssues) = try NewtonSceneConversion.description(of: scene, lenient: true)
     for issue in conversionIssues { FileHandle.standardError.write(Data("note: \(issue)\n".utf8)) }
     let replicated = worlds > 1 ? try description.replicated(worlds: worlds) : description

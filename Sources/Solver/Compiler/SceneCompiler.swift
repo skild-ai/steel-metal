@@ -267,11 +267,12 @@ struct CompileBuilder {
                 entries, coordinates: steelCoordOfSceneCoord, dofs: steelDofOfSceneDof,
                 coordinateStarts: coordStarts, dofStarts: dofStarts, to: &model)
         }
-        if d.solver.solveMode == .serial || d.solver.articulatedContactResponse == .immediate,
-            let reason = model.serialOptionsUnsupportedReason(solverOptions, response: d.solver.articulatedContactResponse)
+        let response = d.solver.response(hasClosures: !model.closureBodyA.isEmpty)
+        if d.solver.solveMode == .serial || response == .immediate,
+            let reason = model.serialOptionsUnsupportedReason(solverOptions, response: response)
         {
             try report(.solverOption, "solver", reason)
-            if solverOptions.nesterovMomentum && d.solver.articulatedContactResponse != .immediate {
+            if solverOptions.nesterovMomentum && response != .immediate {
                 solverOptions.nesterovMomentum = false
             }
         }
@@ -336,7 +337,7 @@ struct CompileBuilder {
             : Self.producerCapacity(model: model, closuresPerWorld: worlds[0].closures.count)
         return CompiledScene(
             model: model, options: solverOptions, solveMode: d.solver.solveMode,
-            articulatedContactResponse: d.solver.articulatedContactResponse,
+            articulatedContactResponse: response,
             initialState: SteelState(model: model), dt: d.timing.stepDuration, substeps: d.timing.substeps,
             worldCount: worldCount, capacity: capacity, issues: issues,
             sceneBodyOfSteelBody: sceneBodyOfSteelBody, steelBodyOfSceneBody: steelBodyOfSceneBody,

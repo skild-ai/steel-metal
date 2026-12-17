@@ -18,6 +18,23 @@ final class ColoredSessionTests: XCTestCase {
         return try entry.content(ContentLoadRequest(url: folder), mode: .colored)
     }
 
+    func testColoredFolderKeepsDirectClosures() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.copyItem(at: Fixtures.sceneIO("linkages"), to: folder)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("scene.json")
+        var json = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+        json["steel_metal_solver"] = ["closureDirectSolve": true]
+        try JSONSerialization.data(withJSONObject: json).write(to: url)
+        let loaded = try content(folder)
+        XCTAssertTrue(loaded.options.closureDirectSolve)
+        XCTAssertEqual(loaded.mode, .colored)
+        XCTAssertEqual(loaded.articulatedContactResponse, .immediate)
+        let session = try SimulationSession(content: loaded, backend: .metal)
+        try session.step(frames: 3)
+        XCTAssertTrue(session.bodyPoses().allSatisfy { $0.position.z.isFinite })
+    }
+
     func testObjectFrictionChangesAnActiveSlideAndSurvivesReset() throws {
         let half = SIMD3<Double>(0.15, 0.1, 0.05)
         var description = SceneDescription(name: "slide")

@@ -81,9 +81,9 @@ final class SteelModeParityTests: XCTestCase {
 
     func testColoredSceneResponseFollowsClosureOptionsUnlessExplicit() {
         var options = SteelOptions()
-        func response(_ explicit: SteelArticulatedContactResponse? = nil) -> SteelArticulatedContactResponse {
+        func response(_ explicit: SteelArticulatedContactResponse? = nil, loops: Bool = true) -> SteelArticulatedContactResponse {
             SceneDescription.Solver(options: options, articulatedContactResponse: explicit, solveMode: .colored)
-                .articulatedContactResponse
+                .response(hasClosures: loops)
         }
         XCTAssertEqual(response(), .propagation)
         options.closureEigenbasis = true
@@ -92,6 +92,8 @@ final class SteelModeParityTests: XCTestCase {
         options.closureDirectSolve = true
         XCTAssertEqual(response(), .immediate)
         XCTAssertEqual(response(.propagation), .propagation)
+        XCTAssertEqual(response(loops: false), .propagation)
+        XCTAssertEqual(response(.immediate, loops: false), .immediate)
     }
 
     func testSolversExposeConfiguration() throws {

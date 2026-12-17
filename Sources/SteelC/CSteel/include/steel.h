@@ -338,8 +338,8 @@ steel_status steel_model_get_import_report(const steel_model* model, const char*
 /* ------------------------------------------------------------------ sim --- */
 
 /* Articulated response. Explicit IMMEDIATE supports either schedule and direct closures.
-   AUTO normally uses propagation for colored, except for a scene preset requiring
-   direct closures or the closure eigenbasis. */
+   AUTO normally uses propagation for colored, except when a scene has loop closures
+   and its preset requests a direct solve or the closure eigenbasis. */
 typedef int32_t steel_contact_response;
 enum { STEEL_RESPONSE_IMMEDIATE = 0, STEEL_RESPONSE_PROPAGATION = 1, STEEL_RESPONSE_SCENE = 2, STEEL_RESPONSE_AUTO = 3 };
 
@@ -747,8 +747,8 @@ enum {
 /* out receives one status byte per world; count must equal worlds. */
 enum {
     STEEL_OBSERVE_CONTACT_FORCE = 1u,
-    /* Publishes STEEL_BUFFER_BODY_PARENT_F. Requires the serial solve mode and a
-       model without loop closures; steel_sim_create fails with
+    /* Publishes STEEL_BUFFER_BODY_PARENT_F. Requires serial or colored immediate
+       and a model without loop closures. steel_sim_create fails with
        STEEL_ERROR_UNSUPPORTED otherwise. */
     STEEL_OBSERVE_BODY_PARENT_F = 2u
 };

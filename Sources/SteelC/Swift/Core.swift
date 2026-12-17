@@ -817,7 +817,7 @@ final class SteelSimulation {
         }
         guard desc.iterations >= 1 else { throw SteelCError.invalid("iterations must be at least 1") }
         let mode = try desc.resolvedSolveMode()
-        let (response, requestedOptions) = try desc.solverSettings(scene: builder.imported?.description.solver, mode: mode)
+        let (response, requestedOptions) = try desc.solverSettings(scene: builder.imported?.description, mode: mode)
         let familyLimits = try desc.constraintFamilyLimits() ?? requestedOptions.constraintFamilies
         if familyLimits?.propagation != nil && response != .propagation {
             throw SteelCError.invalid("propagation_constraint_max requires the propagation response")

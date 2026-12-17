@@ -1129,7 +1129,7 @@ class Sim:
         subtree; drives, limits and joint torques act through the motion. A sleeping link keeps its
         last value. ``reset``, ``reset_history`` and ``set_state`` zero the affected worlds;
         ``branch`` and ``restore`` copy it with the rest of the state. Request it with
-        ``observables="body_parent_f"`` (serial solver).
+        ``observables="body_parent_f"`` (serial or colored immediate, without loop closures).
         """
         self._check_open()
         if "body_parent_f" not in self._buffers:

@@ -31,14 +31,17 @@ extension steel_sim_desc {
         return limits
     }
 
-    func solverSettings(scene: SceneDescription.Solver?, mode: SteelSolveMode) throws -> (SteelArticulatedContactResponse, SteelOptions) {
+    func solverSettings(scene description: SceneDescription?, mode: SteelSolveMode) throws -> (SteelArticulatedContactResponse, SteelOptions) {
         let response: SteelArticulatedContactResponse
-        let automatic = mode.defaultResponse(for: options_preset == STEEL_PRESET_SCENE ? scene?.options : nil)
+        let scene = description?.solver
+        let hasClosures = description?.joints.contains(where: \.isLoopClosure) == true
+        let automatic = mode.defaultResponse(
+            for: options_preset == STEEL_PRESET_SCENE ? scene?.options : nil, hasClosures: hasClosures)
         switch contact_response {
         case steel_contact_response(STEEL_RESPONSE_AUTO): response = automatic
         case steel_contact_response(STEEL_RESPONSE_SCENE):
             guard let scene else { throw SteelCError.invalid("scene response requires an imported model") }
-            response = scene.solveMode == mode ? scene.articulatedContactResponse : automatic
+            response = scene.solveMode == mode ? scene.response(hasClosures: hasClosures) : automatic
         case steel_contact_response(STEEL_RESPONSE_IMMEDIATE): response = .immediate
         case steel_contact_response(STEEL_RESPONSE_PROPAGATION): response = .propagation
         default: throw SteelCError.invalid("unknown contact response \(contact_response)")

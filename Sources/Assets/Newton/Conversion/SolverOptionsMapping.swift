@@ -9,6 +9,7 @@ extension SceneSolverOptions {
     // Scene folders can use sim.js's contact_response.
     var newtonSelectors: (mode: String, response: String) {
         let response = string("articulated_contact_response")
+            ?? (string("contact_response") == "immediate" ? "immediate" : nil)
         if response == "propagation_colored" { return ("colored", "propagation") }
         let mode = string("solve_mode") ?? (string("contact_response") == "propagation_colored" ? "colored" : "serial")
         return (mode, response ?? (mode == "colored" ? "propagation" : "immediate"))
@@ -16,6 +17,25 @@ extension SceneSolverOptions {
 }
 
 extension SteelScene {
+    var requiresImmediateClosures: Bool {
+        guard let metal = document.metalSolver,
+            metal["closureDirectSolve"]?.boolValue == true || metal["closureEigenbasis"]?.boolValue == true
+        else { return false }
+        return joints.articulation.contains { $0 < 0 }
+    }
+
+    /// Response when a tool opens this folder in colored mode. A colored scene's
+    /// own selector takes precedence over the mode default.
+    public var coloredResponse: SteelArticulatedContactResponse {
+        let selectors = solver.newtonSelectors
+        if selectors.mode == "colored" {
+            if selectors.response == "immediate" { return .immediate }
+            if solver.string("articulated_contact_response") != nil
+                || solver.string("contact_response") == "propagation_colored" { return .propagation }
+        }
+        return requiresImmediateClosures ? .immediate : .propagation
+    }
+
     func validateTorsionDevice(propagation: Bool) throws {
         let key = "contact_torsion_device"
         if let value = solver.raw[key], value.boolValue == nil {
@@ -165,12 +185,7 @@ extension SceneCompiler {
         report: (SceneCompileIssue) throws -> Void
     ) throws -> CompiledSolverSettings {
         var solver = scene.solver
-        // A scene asking for a direct loop solve needs immediate rows. Respect
-        // explicit response choices, including the legacy propagation selector.
-        if solver.string("solve_mode") == "colored", solver.string("articulated_contact_response") == nil,
-            solver.string("contact_response") != "propagation_colored",
-            let metal = scene.document.metalSolver,
-            metal["closureDirectSolve"]?.boolValue == true || metal["closureEigenbasis"]?.boolValue == true {
+        if solver.newtonSelectors.mode == "colored", scene.coloredResponse == .immediate {
             solver.raw["articulated_contact_response"] = .string("immediate")
         }
         var settings = try solverSettings(

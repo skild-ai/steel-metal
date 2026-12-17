@@ -14,8 +14,8 @@ public enum SteelSolveMode: String, Codable, Sendable, CaseIterable, Hashable {
 
     /// Preserve the existing scene default unless the authored closure solver
     /// requires generalized-coordinate rows. An explicit response wins.
-    package func defaultResponse(for options: SteelOptions?) -> SteelArticulatedContactResponse {
-        if self == .serial || options?.closureDirectSolve == true || options?.closureEigenbasis == true {
+    package func defaultResponse(for options: SteelOptions?, hasClosures: Bool) -> SteelArticulatedContactResponse {
+        if self == .serial || (hasClosures && (options?.closureDirectSolve == true || options?.closureEigenbasis == true)) {
             return .immediate
         }
         return .propagation
