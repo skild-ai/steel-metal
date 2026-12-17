@@ -1366,9 +1366,15 @@ struct PackedNarrowPhase {
         if (deepest > threshold) {
             return;
         }
-        // Compare depths on the scale of the contact margin, independent of hull size.
-        const float depth_scale =
-            max(manifold_epsilon, 0.1f * (scene.gap(sa) + scene.gap(sb)));
+        // Compare depths on the scale of the contact margin or a small fraction of the hull's
+        // tangent-plane extent, so zero-gap shapes do not collapse depth_scale to manifold_epsilon
+        // and cluster contacts on one side of a slightly tilted flat face.
+        const float3 half_extent = hull_half(hull);
+        const float tangent_extent =
+            sqrt(max(0.0f, dot(half_extent * half_extent, float3(1.0f) - local_n * local_n)));
+        const float depth_scale = max(
+            manifold_epsilon,
+            max(0.1f * (scene.gap(sa) + scene.gap(sb)), 0.02f * tangent_extent));
         const uint key = hash(scene.key_seed(sa, sb) + face * 149u);
         uint selected[4];
         float3 projections[4];

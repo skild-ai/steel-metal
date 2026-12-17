@@ -497,4 +497,96 @@ final class ColoredContactDetectionTests: XCTestCase {
         XCTAssertEqual(deferred.constraintOverflow(), [0, 8])
         XCTAssertEqual(solver.statistics.peakDetectedContacts, 32)
     }
+
+    func testZeroGapConvexCylinderSettlesWithoutRocking() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let sides = 24
+        let radius: Float = 0.05
+        let halfHeight: Float = 0.05
+        let bottom = (0..<sides).map { i -> SIMD3<Float> in
+            let a = Float(i) / Float(sides) * 2 * .pi
+            return SIMD3(radius * cos(a), radius * sin(a), -halfHeight)
+        }
+        let top = (0..<sides).map { i -> SIMD3<Float> in
+            let a = Float(i) / Float(sides) * 2 * .pi
+            return SIMD3(radius * cos(a), radius * sin(a), halfHeight)
+        }
+        let vertices = bottom + top
+        var facePlanes: [SIMD4<Float>] = [SIMD4(0, 0, -1, halfHeight), SIMD4(0, 0, 1, halfHeight)]
+        var faceStart: [UInt32] = [0]
+        var faceVertices: [UInt32] = (0..<sides).reversed().map(UInt32.init)
+        faceStart.append(UInt32(faceVertices.count))
+        faceVertices += (0..<sides).map { UInt32(sides + $0) }
+        faceStart.append(UInt32(faceVertices.count))
+        for i in 0..<sides {
+            let next = (i + 1) % sides
+            let a = bottom[i], b = bottom[next], c = top[next]
+            let normal = simd_normalize(simd_cross(b - a, c - a))
+            facePlanes.append(SIMD4(normal, simd_dot(normal, a)))
+            faceVertices += [UInt32(i), UInt32(next), UInt32(sides + next), UInt32(sides + i)]
+            faceStart.append(UInt32(faceVertices.count))
+        }
+
+        let mass = Double(Float.pi * radius * radius * (2 * halfHeight) * 500)
+        let ixx = mass * (3 * Double(radius * radius) + Double((2 * halfHeight) * (2 * halfHeight))) / 12
+        let izz = 0.5 * mass * Double(radius * radius)
+        let initialTilt = 0.05 * Double.pi / 180
+        let initialRotation = simd_quatd(angle: initialTilt, axis: SIMD3(0, 1, 0))
+
+        for onBox in [false, true] {
+            var input = ColoredSceneInput(name: onBox ? "zero-gap-cylinder-on-box" : "zero-gap-cylinder-on-plane")
+            input.gravity = SIMD3(0, 0, -9.81)
+            input.substeps = 4
+            input.bodies = [
+                .init(
+                    mass: mass,
+                    inertia: [ixx, 0, 0, 0, ixx, 0, 0, 0, izz],
+                    centreOfMass: .zero,
+                    pose: .init(
+                        position: SIMD3(0, 0, Double(halfHeight) + 0.0005),
+                        rotation: initialRotation.vector))
+            ]
+            var cylinder = ColoredSceneInput.Shape(body: 0, pose: .init(), geometry: .convexHull, friction: 0.5)
+            cylinder.hull = input.addHull(
+                vertices: vertices, facePlanes: facePlanes,
+                faceStart: faceStart, faceVertices: faceVertices)
+            cylinder.group = 1
+            cylinder.gap = 0
+
+            var support: ColoredSceneInput.Shape
+            if onBox {
+                support = input.box(
+                    body: -1, pose: .init(position: SIMD3(0, 0, -0.1)),
+                    halfExtents: SIMD3(1, 1, 0.1), friction: 0.5)
+                support.group = 1
+            } else {
+                support = ColoredSceneInput.plane(friction: 0.5)
+            }
+            support.gap = 0
+            input.shapes = [support, cylinder]
+
+            let solver = try ColoredSolver(
+                scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)
+            var maxTiltDegrees = 0.0
+            var maxLateVerticalSpeed = 0.0
+            let totalFrames = 120
+            for frame in 0..<totalFrames {
+                try advance(solver)
+                let orientation = solver.bodyFrame(0, world: 0).orientation
+                let q = simd_quatd(
+                    ix: Double(orientation.x), iy: Double(orientation.y),
+                    iz: Double(orientation.z), r: Double(orientation.w))
+                let up = q.act(SIMD3(0, 0, 1))
+                let tiltDegrees = acos(min(1, max(-1, up.z))) * 180 / .pi
+                maxTiltDegrees = max(maxTiltDegrees, tiltDegrees)
+                if frame >= totalFrames / 2 {
+                    let twists = try solver.bodyTwists(world: 0)
+                    maxLateVerticalSpeed = max(maxLateVerticalSpeed, abs(Double(twists[0].linear.z)))
+                }
+            }
+            let label = onBox ? "box" : "plane"
+            XCTAssertLessThan(maxTiltDegrees, 1.0, "\(label) cylinder rocked: max tilt \(maxTiltDegrees) deg")
+            XCTAssertLessThan(maxLateVerticalSpeed, 0.02, "\(label) cylinder bounced: max late |vz| \(maxLateVerticalSpeed) m/s")
+        }
+    }
 }
