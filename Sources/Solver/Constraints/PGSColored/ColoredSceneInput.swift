@@ -61,7 +61,7 @@ public struct ColoredSceneInput: Sendable {
     }
 
     public enum JointKind: Int, Sendable {
-        case prismatic = 0, revolute, ball, fixed, free, distance, d6
+        case prismatic = 0, revolute, ball, fixed, free, distance, d6, cable
     }
 
     public struct Dof: Sendable {
@@ -95,8 +95,12 @@ public struct ColoredSceneInput: Sendable {
         public var articulation: Int
         /// The joint frame in the parent's frame and in the child's.
         public var parentFrame: Pose, childFrame: Pose
-        /// Of a D6 joint: how many of its dofs are linear (they come first).
+        /// Of a D6 or cable joint: how many of its dofs are linear (they come first).
         public var linearDofs = 0
+        /// Rest quaternion (x, y, z, w) for a cable joint.
+        public var cableRestRotation = SIMD4<Double>(0, 0, 0, 1)
+        /// Dahl hysteresis parameters for a cable joint (0 disables Dahl).
+        public var dahlEpsMax = 0.0, dahlTau = 0.0
         /// A revolute closure can have an axis without allocating a joint coordinate or rate.
         public var loopAxis: SIMD3<Double>?
         /// Whether this loop joint emits rows initially.

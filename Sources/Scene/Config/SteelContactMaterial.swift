@@ -61,9 +61,10 @@ package enum SteelContactTorsion {
 
 extension SteelOptions {
     package func metalContactUnsupportedReason(
-        model: SteelModel, adhesive: Bool, torsion: Bool, response: SteelArticulatedContactResponse
+        model: SteelModel, adhesive: Bool, torsion: Bool, response: SteelArticulatedContactResponse,
+        allowPropagationSleep: Bool = false
     ) -> String? {
-        if sleepEnabled && response == .propagation {
+        if sleepEnabled && response == .propagation && !allowPropagationSleep {
             return "sleeping with propagation requires the colored solver"
         }
         if torsion, let reason = SteelContactTorsion.unsupportedReason(

@@ -35,11 +35,14 @@ package enum SteelBackwardBuffer: UInt32 {
 public final class SteelBackwardTape {
     struct FreeParameters {
         var gravity: SIMD4<Float>
-        var totalDofs, wrenches: UInt32
-        init(_ p: SteelMetalSolver.Params) {
+        var totalDofs, wrenches, hasCables: UInt32
+        var dt: Float
+        init(_ p: SteelMetalSolver.Params, hasCables: Bool = false) {
             gravity = SIMD4(p.gravityX, p.gravityY, p.gravityZ, Float(p.hasWorldGravity))
             totalDofs = p.dofCount
             wrenches = p.hasBodyWrenches
+            self.hasCables = hasCables ? 1 : 0
+            dt = p.dt
         }
     }
 
@@ -88,12 +91,18 @@ public final class SteelBackwardTape {
             throw fail("tape exceeds the device indexing range")
         }
         let tree = Self.jointTree(m)
-        guard tree.allSatisfy({ ($0.z != 3 || $0.x < 0) }),
+        guard tree.allSatisfy({ $0.z != 3 || $0.x < 0 }),
             !solver.hasPrescribedMotion, m.authoredLinearDamping == 0, m.authoredAngularDamping == 0,
             w <= Int(UInt32.max) / 2 / n / n
         else {
             throw SteelConfigurationError.unsupported(
-                "free-motion VJP requires a Newton rigid joint tree with scalar joints and optional moving root")
+                "free-motion VJP requires a Newton rigid/cable joint tree with optional moving root")
+        }
+        if m.hasDahlHysteresis {
+            throw SteelConfigurationError.unsupported("serial backward tape does not support Dahl cable hysteresis")
+        }
+        if m.closureIsCable.contains(1) {
+            throw SteelConfigurationError.unsupported("serial backward tape does not support cable loop closures")
         }
         if m.jointFrictionLoadCoefficient.contains(where: { $0 != 0 }) {
             throw SteelConfigurationError.unsupported("free-motion VJP does not support load-dependent joint friction")
@@ -148,6 +157,10 @@ public final class SteelBackwardTape {
             var kind = m.jointType[j]
             if kind == SteelJointType.d6.rawValue {
                 kind += 16 * m.jointD6LinearDofCount[j] + 128 * (m.jointQdStart[j + 1] - m.jointQdStart[j])
+            } else if kind == SteelJointType.cable.rawValue {
+                let dc = m.jointQdStart[j + 1] - m.jointQdStart[j]
+                let lin: Int32 = (dc == 6) ? 3 : 0
+                kind += 16 * lin + 128 * dc
             }
             return SIMD4(m.jointAncestor[j], m.jointChild[j], kind, m.jointQdStart[j])
         }
@@ -171,6 +184,9 @@ public final class SteelBackwardTape {
             enc.setBuffer(b, offset: 0, index: 13 + i)
         }
         enc.setBuffer(m["dofParams"]!, offset: 0, index: 16)
+        enc.setBuffer(solver.bQ, offset: 0, index: 17)
+        enc.setBuffer(m["jointQStart"]!, offset: 0, index: 18)
+        enc.setBuffer(solver.bCableJoints ?? m["dofParams"]!, offset: 0, index: 19)
         solver.dispatch(enc, pipeline, threads: 2 * solver.model.dofCount, threadgroup: 32)
     }
 

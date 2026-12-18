@@ -136,6 +136,25 @@ public final class SteelCPUSolver {
     var L: [[Float]]
     var factorScale: [Float]  // reused diagonal equilibration scratch
 
+    // Cable / rod material state (Newton `rod.py`).
+    /// Per-joint 6x6 symmetric material mass block (row-major 36 floats; top-left 3x3 for inextensible).
+    /// Non-empty only when the model has tree cable joints.
+    var cableMaterialBlocks: [Float] = []
+    let articulationIsSpatialCable: [Bool]
+    let articulationIsInextensibleCable: [Bool]
+    /// Dahl hysteresis history per tree joint and per closure.
+    var dahlJointStrain: [F3] = []
+    var dahlJointStress: [F3] = []
+    var dahlJointInitialized: [Bool] = []
+    var dahlClosureStrain: [F3] = []
+    var dahlClosureStress: [F3] = []
+    var dahlClosureInitialized: [Bool] = []
+    /// Carried world-COM body twists for inextensible 3-DOF cable articulations.
+    var carriedBodyTwist: [SpatialVector] = []
+    var carriedValid: [Bool] = []
+    var carriedExpectedQ: [Float] = []
+    var carriedExpectedQd: [Float] = []
+
     // ── Constraint rows (per world) ─────────────────────────────────────
     // Two-block sparse representation: a row touches at most two
     // articulation DOF slices (contact between two trees). Storage per row is
@@ -498,6 +517,25 @@ public final class SteelCPUSolver {
             return Array(repeating: 0, count: n * n)
         }
         L = H
+        articulationIsSpatialCable = (0..<model.articulationCount).map { model.articulationIsSpatialCable($0) }
+        articulationIsInextensibleCable = (0..<model.articulationCount).map { model.articulationIsInextensibleCable($0) }
+        if model.hasCableJoints {
+            cableMaterialBlocks = Array(repeating: 0, count: model.jointCount * 36)
+        }
+        if model.hasDahlHysteresis {
+            dahlJointStrain = Array(repeating: .zero, count: model.jointCount)
+            dahlJointStress = Array(repeating: .zero, count: model.jointCount)
+            dahlJointInitialized = Array(repeating: false, count: model.jointCount)
+            dahlClosureStrain = Array(repeating: .zero, count: model.closureBodyA.count)
+            dahlClosureStress = Array(repeating: .zero, count: model.closureBodyA.count)
+            dahlClosureInitialized = Array(repeating: false, count: model.closureBodyA.count)
+        }
+        if articulationIsInextensibleCable.contains(true) {
+            carriedBodyTwist = Array(repeating: .zero, count: model.bodyCount)
+            carriedValid = Array(repeating: false, count: model.articulationCount)
+            carriedExpectedQ = Array(repeating: 0, count: model.coordCount)
+            carriedExpectedQd = Array(repeating: 0, count: model.dofCount)
+        }
         let widest = max(6, Int(model.articulationDofCount.max() ?? 6))
         factorScale = Array(repeating: 1, count: widest)
         blockDofs = widest
@@ -562,6 +600,19 @@ public final class SteelCPUSolver {
         closureBroken = Array(
             repeating: false,
             count: model.closureBodyA.count)
+        for i in dahlJointInitialized.indices {
+            dahlJointInitialized[i] = false
+            dahlJointStrain[i] = .zero
+            dahlJointStress[i] = .zero
+        }
+        for i in dahlClosureInitialized.indices {
+            dahlClosureInitialized[i] = false
+            dahlClosureStrain[i] = .zero
+            dahlClosureStress[i] = .zero
+        }
+        for i in carriedValid.indices {
+            carriedValid[i] = false
+        }
         closureRowScale = Array(
             repeating: 1,
             count: model.closureBodyA.count * 6)
@@ -598,6 +649,19 @@ public final class SteelCPUSolver {
         closureBroken = Array(
             repeating: false,
             count: model.closureBodyA.count)
+        for i in dahlJointInitialized.indices {
+            dahlJointInitialized[i] = false
+            dahlJointStrain[i] = .zero
+            dahlJointStress[i] = .zero
+        }
+        for i in dahlClosureInitialized.indices {
+            dahlClosureInitialized[i] = false
+            dahlClosureStrain[i] = .zero
+            dahlClosureStress[i] = .zero
+        }
+        for i in carriedValid.indices {
+            carriedValid[i] = false
+        }
         closureRowScale = Array(
             repeating: 1,
             count: model.closureBodyA.count * 6)
@@ -745,19 +809,27 @@ public final class SteelCPUSolver {
             let aParent = parent >= 0 ? bodyA[parent] : .zero
             let v = vParent + vj
             bodyV[child] = v
-            if type == .free {
-                if parent < 0 {
+            let isExtensibleCable = type == .cable && !model.jointIsInextensibleCable(j)
+            if type == .free || isExtensibleCable {
+                if parent < 0 && type == .free {
                     // Free-root coordinates are COM velocity and angular
                     // velocity in a fixed basis: qdd=0 means zero physical bias.
                     bodyA[child] = .zero
                 } else {
-                    // Preserve the existing non-root free-joint coordinate
+                    // Preserve the non-root free/extensible-cable coordinate
                     // convention through an explicit spatial/physical conversion.
-                    let pc = bodyComWorld[parent] - origin, cc = bodyComWorld[child] - origin
-                    let vp = vParent.lin + simd_cross(vParent.ang, pc)
-                    let parentSpatial = SpatialVector(
-                        lin: aParent.lin - simd_cross(aParent.ang, pc) - simd_cross(vParent.ang, vp), ang: aParent.ang)
-                    let spatial = parentSpatial + v.crossMotion(vj)
+                    let pc = parent >= 0 ? bodyComWorld[parent] - origin : .zero
+                    let cc = bodyComWorld[child] - origin
+                    let vp = parent >= 0 ? vParent.lin + simd_cross(vParent.ang, pc) : .zero
+                    let parentSpatial = parent >= 0
+                        ? SpatialVector(
+                            lin: aParent.lin - simd_cross(aParent.ang, pc) - simd_cross(vParent.ang, vp),
+                            ang: aParent.ang)
+                        : .zero
+                    let cApp = isExtensibleCable
+                        ? SpatialVector(lin: simd_cross(slideVelocity, vj.ang), ang: .zero)
+                        : .zero
+                    let spatial = parentSpatial + v.crossMotion(vj) + cApp
                     let vc = v.lin + simd_cross(v.ang, cc)
                     bodyA[child] = SpatialVector(
                         lin: spatial.lin + simd_cross(spatial.ang, cc) + simd_cross(v.ang, vc), ang: spatial.ang)
@@ -783,7 +855,9 @@ public final class SteelCPUSolver {
     func childCOMOffset(_ j: Int, state: SteelState) -> F3 {
         let parent = Int(model.jointParent[j]), child = Int(model.jointChild[j])
         let type = SteelJointType(rawValue: model.jointType[j])!
-        if type == .free, parent >= 0 { return bodyComWorld[child] - bodyComWorld[parent] }
+        if (type == .free || (type == .cable && !model.jointIsInextensibleCable(j))), parent >= 0 {
+            return bodyComWorld[child] - bodyComWorld[parent]
+        }
         var joint = model.jointXp[j]
         let parentArm: F3
         if parent >= 0 {
@@ -823,6 +897,8 @@ public final class SteelCPUSolver {
             let origin = articulationOrigin[art]
             let jStart = Int(model.articulationJointStart[art])
             let jEnd = Int(model.articulationJointStart[art + 1])
+            let isSpatialCable = articulationIsSpatialCable[art]
+            let useCarried = !carriedValid.isEmpty && carriedValid[art] && step > 0
             for j in jStart..<jEnd {
                 let child = Int(model.jointChild[j])
                 let v = bodyV[child]
@@ -836,18 +912,28 @@ public final class SteelCPUSolver {
                 // Expanding I*a + v×*(I*v) at the articulation origin
                 // subtracts O(m*r²*w²) terms to recover small rotor torques.
                 let vCom = v.lin + simd_cross(v.ang, comLocal)
-                let aCom = a.lin
+                // Pure 6-DOF spatial cable trees use world-COM inertial bias (gravity + gyroscopic only),
+                // matching Newton `_cartesian_inertial_wrench` (`rod.py:387`).
+                let aCom = isSpatialCable ? F3.zero : a.lin
                 let angularMomentum = rotation.act(principal * rotation.inverse.act(v.ang))
                 let angularRate = max(model.authoredAngularDamping, 0)
                 let angularScale = 1 + dampingTime * angularRate
                 let angularForce =
-                    rotation.act(principal * rotation.inverse.act(a.ang))
+                    (isSpatialCable ? F3.zero : rotation.act(principal * rotation.inverse.act(a.ang)))
                     + simd_cross(v.ang, angularMomentum)
                 let drag = step > 0 ? m * linearRate : 0
-                let force = m * (aCom - gravity * model.bodyGravityScale[child]) + drag * vCom
-                bodyBias[child] = SpatialVector(
-                    lin: force,
-                    ang: angularForce + (step > 0 ? angularRate : 0) * angularMomentum)
+                var force = m * (aCom - gravity * model.bodyGravityScale[child]) + drag * vCom
+                var torque = angularForce + (step > 0 ? angularRate : 0) * angularMomentum
+                if useCarried {
+                    // Carried body momenta for inextensible 3-DOF cable chains (Newton `rod.py:515`):
+                    // project previous step's COM twist onto the new pose's joint basis.
+                    let carried = carriedBodyTwist[child]
+                    let invDt = 1 / step
+                    force -= (m * invDt) * (carried.lin - vCom)
+                    let dw = carried.ang - v.ang
+                    torque -= invDt * rotation.act(principal * rotation.inverse.act(dw))
+                }
+                bodyBias[child] = SpatialVector(lin: force, ang: torque)
                 if !state.bodyWrenches.isEmpty {
                     let offset = child * 6, wrench = state.bodyWrenches
                     bodyBias[child].lin -= F3(wrench[offset], wrench[offset + 1], wrench[offset + 2])
@@ -887,12 +973,14 @@ public final class SteelCPUSolver {
             let type = SteelJointType(rawValue: model.jointType[j])!
             let childArm = bodyQ[child].rotation.act(model.bodyCom[child] - model.jointXc[j].position)
             let comLocal = bodyComWorld[child] - articulationOrigin[art]
+            let isInextCable = model.jointIsInextensibleCable(j)
+            let isExtCable = type == .cable && !isInextCable
             for d in ds..<de {
                 let s = jointS[d]
                 let linear =
-                    type == .revolute || type == .ball
+                    type == .revolute || type == .ball || isInextCable
                     ? simd_cross(s.ang, childArm)
-                    : (type == .free || type == .d6) ? s.lin + simd_cross(s.ang, comLocal) : s.lin
+                    : (type == .free || type == .d6 || isExtCable) ? s.lin + simd_cross(s.ang, comLocal) : s.lin
                 tau[d] = -(simd_dot(linear, f.lin) + simd_dot(s.ang, f.ang)) + state.appliedTau[d]
             }
             if parent >= 0 {
@@ -918,6 +1006,81 @@ public final class SteelCPUSolver {
             let type = SteelJointType(rawValue: model.jointType[j])!
             let ds = Int(model.jointQdStart[j]), de = Int(model.jointQdStart[j + 1])
             let cs = Int(model.jointQStart[j])
+
+            if type == .cable {
+                // Cable joints apply full nonlinear-Jacobian implicit material (stiffness + damping + Dahl).
+                // Undo the scalar passive damping added above so kd is not double-counted.
+                for d in ds..<de {
+                    let c = max(model.passiveDamping[d], 0)
+                    driveK[d] = 0
+                    tau[d] += c * qdWork[d]
+                }
+                let qRest = model.jointRestQ[j]
+                let hasDahl = !dahlJointInitialized.isEmpty && model.jointDahlTau[j] > 0 && model.jointDahlEpsMax[j] > 0
+                let blockBase = j * 36
+                if de - ds == 3 {
+                    let q = Quat(ix: state.q[cs], iy: state.q[cs + 1], iz: state.q[cs + 2], r: state.q[cs + 3])
+                    if hasDahl && !dahlJointInitialized[j] {
+                        let (a0, _) = SteelRodMaterial.strain(q, rest: qRest)
+                        dahlJointStrain[j] = a0
+                        dahlJointStress[j] = .zero
+                        dahlJointInitialized[j] = true
+                    }
+                    let w = F3(qdWork[ds], qdWork[ds + 1], qdWork[ds + 2])
+                    let ke = F3(model.passiveStiffness[ds], model.passiveStiffness[ds + 1], model.passiveStiffness[ds + 2])
+                    let kd = F3(model.passiveDamping[ds], model.passiveDamping[ds + 1], model.passiveDamping[ds + 2])
+                    let (t3, m3, _) = SteelRodMaterial.linearize3(
+                        q: q, rest: qRest, w: w, ke: ke, kd: kd, dt: dt,
+                        dahlLimit: hasDahl ? model.jointDahlEpsMax[j] : 0,
+                        dahlDecay: hasDahl ? model.jointDahlTau[j] : 0,
+                        dahlInitialized: hasDahl && dahlJointInitialized[j],
+                        dahlPrevStrain: hasDahl ? dahlJointStrain[j] : .zero,
+                        dahlPrevStress: hasDahl ? dahlJointStress[j] : .zero)
+                    tau[ds] += t3.x
+                    tau[ds + 1] += t3.y
+                    tau[ds + 2] += t3.z
+                    for r in 0..<3 {
+                        for c in 0..<3 {
+                            cableMaterialBlocks[blockBase + r * 6 + c] = m3[c][r]
+                        }
+                    }
+                } else {
+                    let p = F3(state.q[cs], state.q[cs + 1], state.q[cs + 2])
+                    let q = Quat(ix: state.q[cs + 3], iy: state.q[cs + 4], iz: state.q[cs + 5], r: state.q[cs + 6])
+                    if hasDahl && !dahlJointInitialized[j] {
+                        let (a0, _) = SteelRodMaterial.strain(q, rest: qRest)
+                        dahlJointStrain[j] = a0
+                        dahlJointStress[j] = .zero
+                        dahlJointInitialized[j] = true
+                    }
+                    let child = Int(model.jointChild[j])
+                    let lever = q.act(model.jointXc[j].inverse.point(model.bodyCom[child]))
+                    let vCom = F3(qdWork[ds], qdWork[ds + 1], qdWork[ds + 2])
+                    let w = F3(qdWork[ds + 3], qdWork[ds + 4], qdWork[ds + 5])
+                    let keLin = F3(model.passiveStiffness[ds], model.passiveStiffness[ds + 1], model.passiveStiffness[ds + 2])
+                    let kdLin = F3(model.passiveDamping[ds], model.passiveDamping[ds + 1], model.passiveDamping[ds + 2])
+                    let keAng = F3(model.passiveStiffness[ds + 3], model.passiveStiffness[ds + 4], model.passiveStiffness[ds + 5])
+                    let kdAng = F3(model.passiveDamping[ds + 3], model.passiveDamping[ds + 4], model.passiveDamping[ds + 5])
+                    let (tLin, tAng, m6, _) = SteelRodMaterial.linearize6(
+                        p: p, q: q, rest: qRest, vCom: vCom, w: w, lever: lever,
+                        keLin: keLin, kdLin: kdLin, keAng: keAng, kdAng: kdAng, dt: dt,
+                        dahlLimit: hasDahl ? model.jointDahlEpsMax[j] : 0,
+                        dahlDecay: hasDahl ? model.jointDahlTau[j] : 0,
+                        dahlInitialized: hasDahl && dahlJointInitialized[j],
+                        dahlPrevStrain: hasDahl ? dahlJointStrain[j] : .zero,
+                        dahlPrevStress: hasDahl ? dahlJointStress[j] : .zero)
+                    tau[ds] += tLin.x
+                    tau[ds + 1] += tLin.y
+                    tau[ds + 2] += tLin.z
+                    tau[ds + 3] += tAng.x
+                    tau[ds + 4] += tAng.y
+                    tau[ds + 5] += tAng.z
+                    for k in 0..<36 {
+                        cableMaterialBlocks[blockBase + k] = m6[k]
+                    }
+                }
+                continue
+            }
 
             guard type == .revolute || type == .prismatic || type == .d6 else { continue }
             for d in ds..<de {
@@ -998,6 +1161,19 @@ public final class SteelCPUSolver {
         // Armature + implicit-PD stiffness on the diagonal.
         for li in 0..<n {
             H[art][li * n + li] += model.armature[dofBase + li] + driveK[dofBase + li]
+        }
+        // Cable joints: add symmetric 3x3 or 6x6 implicit material mass block M_mat.
+        if !cableMaterialBlocks.isEmpty {
+            for j in jStart..<jEnd where model.jointType[j] == SteelJointType.cable.rawValue {
+                let ds = Int(model.jointQdStart[j]) - dofBase
+                let dc = Int(model.jointQdStart[j + 1]) - Int(model.jointQdStart[j])
+                let blockBase = j * 36
+                for r in 0..<dc {
+                    for c in 0..<dc {
+                        H[art][(ds + r) * n + (ds + c)] += cableMaterialBlocks[blockBase + r * 6 + c]
+                    }
+                }
+            }
         }
     }
 

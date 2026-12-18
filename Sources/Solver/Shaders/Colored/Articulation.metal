@@ -8,6 +8,82 @@
 // at A_LINK holding everything the articulated-body algorithm derives for the link.
 // Spatial vectors are (angular, linear) about the link's centre of mass, in world axes.
 
+#if HAS_CABLE
+struct ColoredRodAng {
+    float3 alpha;
+    float3 jw0;
+    float3 jw1;
+    float3 jw2;
+};
+
+inline ColoredRodAng colored_rod_angular_measure(float4 q) {
+    float4 qn = normalize(q);
+    float3 b = float3(2.0f * (qn.x * qn.z + qn.w * qn.y),
+                      2.0f * (qn.y * qn.z - qn.w * qn.x),
+                      1.0f - 2.0f * (qn.x * qn.x + qn.y * qn.y));
+    float c = clamp(b.z, -1.0f, 1.0f);
+    float theta = acos(c);
+    float sinHalfSq = max(0.5f * (1.0f - c), 0.0f);
+    float3 bend = float3(0.0f);
+    float4 qBend = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float3 jw0 = float3(1.0f, 0.0f, 0.0f);
+    float3 jw1 = float3(0.0f, 1.0f, 0.0f);
+    float3 jw2 = float3(0.0f, 0.0f, 1.0f);
+
+    if (theta > 1.0e-5f && sinHalfSq > 1.0e-10f) {
+        float2 u = float2(-b.y, b.x);
+        float uLen = length(u);
+        if (uLen > 1.0e-7f) {
+            float2 n2 = u / uLen;
+            bend = float3(theta * n2.x, theta * n2.y, 0.0f);
+            float sh = sin(0.5f * theta);
+            float ch = cos(0.5f * theta);
+            qBend = float4(n2.x * sh, n2.y * sh, 0.0f, ch);
+            float halfTheta = 0.5f * theta;
+            float cotHalf = (halfTheta > 1.0e-5f) ? (cos(halfTheta) / max(sin(halfTheta), 1.0e-6f)) : 0.0f;
+            float alpha = 1.0f - halfTheta * cotHalf;
+            float3 a = float3(n2.x, n2.y, 0.0f);
+            float3x3 K = float3x3(float3(0.0f, a.z, -a.y),
+                                  float3(-a.z, 0.0f, a.x),
+                                  float3(a.y, -a.x, 0.0f));
+            float3x3 K2 = K * K;
+            float3x3 JrInv = float3x3(1.0f) + 0.5f * theta * K + alpha * K2;
+            jw0 = float3(JrInv[0][0], JrInv[1][0], JrInv[2][0]);
+            jw1 = float3(JrInv[0][1], JrInv[1][1], JrInv[2][1]);
+            float tanHalf = tan(min(halfTheta, 1.56f));
+            jw2 = float3(-n2.y * tanHalf, n2.x * tanHalf, 1.0f);
+        }
+    }
+    float4 qTwist = multiply(conjugate(qBend), qn);
+    if (qTwist.w < 0.0f) qTwist = -qTwist;
+    float twist = 2.0f * atan2(qTwist.z, max(qTwist.w, 1.0e-7f));
+    ColoredRodAng out;
+    out.alpha = float3(bend.x, bend.y, twist);
+    out.jw0 = jw0;
+    out.jw1 = jw1;
+    out.jw2 = jw2;
+    return out;
+}
+
+inline float3 colored_rod_angle_delta(float3 a, float3 ref) {
+    float3 d = a - ref;
+    constexpr float twoPi = 6.28318530717958647692f;
+    d.z -= twoPi * round(d.z / twoPi);
+    return d;
+}
+
+inline float2 colored_rod_dahl_terms(float prevStress, float delta, float epsMax, float tau, float k, float rate) {
+    float bound = epsMax * k;
+    if (bound <= 0.0f || tau <= 0.0f) return float2(0.0f);
+    float dir = delta > 0.0f ? 1.0f : (delta < 0.0f ? -1.0f : 0.0f);
+    float x = fabs(delta) / tau;
+    float frac = (x < 1.0e-3f) ? (x * (1.0f - 0.5f * x)) : (1.0f - exp(-x));
+    float stress = prevStress + (dir * bound - prevStress) * frac;
+    float loaded = (rate != 0.0f) ? ((rate > 0.0f ? 1.0f : -1.0f) * stress) : fabs(stress);
+    return float2(stress, max(0.0f, (bound - loaded) / tau));
+}
+#endif
+
 // Offsets inside a link block.
 enum LinkField : uint {
     link_motion = 0,     // JM motion subspace columns S
@@ -300,6 +376,54 @@ struct Articulations {
         }
     }
 #endif
+#if STABLE_ABA
+    // Reduced articulated inertia in Joseph form: (I - U D^-1 S^T) I_a (I - S D^-1 U^T) + U D^-1 M_mat D^-1 U^T.
+    void reduce_inertia_matrix(uint link, uint dofs, thread const Matrix6& M_mat,
+                               thread float3x3& angular, thread float3x3& coupling, thread float3x3& linear) const {
+        Spatial gain[6], transform[6], response[6];
+        for (uint r = 0; r < dofs; ++r) {
+            gain[r] = spatial_zero();
+            for (uint c = 0; c < dofs; ++c) {
+                gain[r] = gain[r] + force_column(link, c) * d_inverse(link, r, c);
+            }
+        }
+        for (uint direction = 0; direction < 6; ++direction) {
+            Spatial motion = spatial_zero();
+            if (direction < 3) {
+                motion.angular[direction] = 1.0f;
+            } else {
+                motion.linear[direction - 3] = 1.0f;
+            }
+            for (uint r = 0; r < dofs; ++r) {
+                const float coefficient = direction < 3 ? gain[r].angular[direction] : gain[r].linear[direction - 3];
+                motion = motion - motion_column(link, r) * coefficient;
+            }
+            transform[direction] = motion;
+            response[direction] = apply_inertia(block(link) + link_inertia, motion);
+        }
+        for (uint r = 0; r < 6; ++r) {
+            for (uint c = r; c < 6; ++c) {
+                float value = dot(transform[r], response[c]);
+                for (uint k = 0; k < dofs; ++k) {
+                    const float a = r < 3 ? gain[k].angular[r] : gain[k].linear[r - 3];
+                    float mb = 0.0f;
+                    for (uint l = 0; l < dofs; ++l) {
+                        const float b = c < 3 ? gain[l].angular[c] : gain[l].linear[c - 3];
+                        mb += M_mat.m[k * JM + l] * b;
+                    }
+                    value += a * mb;
+                }
+                if (c < 3) {
+                    angular[c][r] = angular[r][c] = value;
+                } else if (r < 3) {
+                    coupling[c - 3][r] = value;
+                } else {
+                    linear[c - 3][r - 3] = linear[r - 3][c - 3] = value;
+                }
+            }
+        }
+    }
+#endif
     // Add a child's articulated inertia, shifted to the parent's point, into the parent's block.
     void add_shifted_inertia(uint o, float3x3 A, float3x3 B, float3x3 C, float3 r) {
         const float3x3 R = skew(r);
@@ -334,7 +458,7 @@ struct Articulations {
             if (type == JT_PRISMATIC) {
                 p = axis * art[qs];
             }
-            if (type == JT_BALL) {
+            if (type == JT_BALL || (type == JT_CABLE && link_dof_count(link) == 3u)) {
                 q = normalize(float4(art[qs], art[qs + 1u], art[qs + 2u], art[qs + 3u]));
             }
             const uint d0 = link_dof(link);
@@ -367,7 +491,7 @@ struct Articulations {
                     q = multiply(axis_angle(angular_axis[2], art[iq + 2u]), multiply(q1, q0));
                 }
             }
-            if (type == JT_FREE || type == JT_DISTANCE) {
+            if (type == JT_FREE || type == JT_DISTANCE || (type == JT_CABLE && link_dof_count(link) == 6u)) {
                 p = float3(art[qs], art[qs + 1u], art[qs + 2u]);
                 q = normalize(float4(art[qs + 3u], art[qs + 4u], art[qs + 5u], art[qs + 6u]));
             }
@@ -395,7 +519,7 @@ struct Articulations {
             if (type == JT_PRISMATIC) {
                 store_spatial(L + link_motion, Spatial{float3(0), axis_world});
             }
-            if (type == JT_BALL) {
+            if (type == JT_BALL || (type == JT_CABLE && link_dof_count(link) == 3u)) {
                 for (uint c = 0; c < 3u; c++) {
                     float3 e = float3(0);
                     e[c] = 1.0f;
@@ -415,7 +539,7 @@ struct Articulations {
                     store_spatial(L + link_motion + (linear_dofs + c) * 6u, Spatial{ew, cross(ew, from_child)});
                 }
             }
-            if (type == JT_FREE || type == JT_DISTANCE) {
+            if (type == JT_FREE || type == JT_DISTANCE || (type == JT_CABLE && link_dof_count(link) == 6u)) {
                 // Joint velocity is (translation rate, angular velocity) of the joint frame, in the
                 // parent joint frame.
                 for (uint c = 0; c < 3u; c++) {
@@ -536,7 +660,7 @@ struct Articulations {
                 }
                 bias = bias + Spatial{ca, cross(ca, load3(L + link_joint_arm))};
             }
-            if (type == JT_FREE || type == JT_DISTANCE || type == JT_D6) {
+            if (type == JT_FREE || type == JT_DISTANCE || type == JT_D6 || (type == JT_CABLE && dofs == 6u)) {
                 // Translation rates are the joint origin's classical velocity; with rotation dofs
                 // after them, the spatial acceleration differs by omega_j x v_o.
                 const uint linear_dofs = type == JT_D6 ? uint(scene_f[link_record(link) + 5u].w) : 3u;
@@ -682,6 +806,75 @@ struct Articulations {
             for (uint c = 0; c < n; c++) {
                 store_spatial(L + link_force + c * 6u, apply_inertia(L + link_inertia, motion_column(link, c)));
             }
+#if HAS_CABLE
+            const bool is_cable = (link_type(link) == JT_CABLE);
+            Matrix6 cable_mat = {};
+            if (is_cable) {
+                const uint d0 = link_dof(link);
+                const uint qs = A_Q + link_coordinate(link);
+                const float4 qRest = scene_f[SF_CABLE + link * 2u];
+                const float4 dahlP = scene_f[SF_CABLE + link * 2u + 1u];
+                const bool hasDahl = (dahlP.x > 0.0f && dahlP.y > 0.0f);
+                const uint angOff = (n == 6u) ? 3u : 0u;
+                const float4 qj = float4(art[qs + angOff], art[qs + angOff + 1u], art[qs + angOff + 2u], art[qs + angOff + 3u]);
+                const ColoredRodAng ang = colored_rod_angular_measure(qj);
+                const ColoredRodAng ref = colored_rod_angular_measure(qRest);
+                const float3 a0 = colored_rod_angle_delta(ang.alpha, ref.alpha);
+                float3 prevStress = float3(0.0f);
+                float3 delta0 = float3(0.0f);
+#if HAS_CABLE_DAHL
+                if (hasDahl) {
+                    const uint ds = A_CABLE_DAHL + link * 8u;
+                    if (art[ds + 3u] == 0.0f) {
+                        art[ds + 0u] = a0.x; art[ds + 1u] = a0.y; art[ds + 2u] = a0.z; art[ds + 3u] = 1.0f;
+                        art[ds + 4u] = 0.0f; art[ds + 5u] = 0.0f; art[ds + 6u] = 0.0f; art[ds + 7u] = 0.0f;
+                    }
+                    delta0 = colored_rod_angle_delta(a0, float3(art[ds], art[ds + 1u], art[ds + 2u]));
+                    prevStress = float3(art[ds + 4u], art[ds + 5u], art[ds + 6u]);
+                }
+#endif
+                float cableTau[6] = {};
+                if (n == 6u) {
+                    for (uint i = 0; i < 3u; ++i) {
+                        const float k = dof_spring(d0 + i).x;
+                        const float cD = dof_passive(d0 + i).x;
+                        const float dEff = cD + dt * k;
+                        const float p_i = art[qs + i];
+                        const float v_i = art[A_QD + d0 + i];
+                        cableTau[i] = -(k * p_i + dEff * v_i);
+                        cable_mat.m[i * JM + i] = dof_drive(d0 + i).x + dt * dEff;
+                    }
+                }
+                const float3 w = float3(art[A_QD + d0 + angOff], art[A_QD + d0 + angOff + 1u], art[A_QD + d0 + angOff + 2u]);
+                const float3 rateAng = float3(dot(ang.jw0, w), dot(ang.jw1, w), dot(ang.jw2, w));
+                const float3 jwRows[3] = {ang.jw0, ang.jw1, ang.jw2};
+                float3 forceAng = float3(0.0f);
+                for (uint i = 0; i < 3u; ++i) {
+                    const float k = dof_spring(d0 + angOff + i).x;
+                    const float cD = dof_passive(d0 + angOff + i).x;
+                    const float2 dahl = hasDahl ? colored_rod_dahl_terms(prevStress[i], delta0[i], dahlP.x, dahlP.y, k, rateAng[i]) : float2(0.0f);
+                    const float dEff = cD + dt * (k + dahl.y);
+                    forceAng[i] = -(k * a0[i] + dahl.x + dEff * rateAng[i]);
+                    const float hd = dt * dEff;
+                    const float3 jr = jwRows[i];
+                    for (uint rr = 0; rr < 3u; ++rr)
+                        for (uint cc = 0; cc < 3u; ++cc)
+                            cable_mat.m[(angOff + rr) * JM + (angOff + cc)] += hd * jr[rr] * jr[cc];
+                    cable_mat.m[(angOff + i) * JM + (angOff + i)] += dof_drive(d0 + angOff + i).x;
+                }
+                const float3 loadAng = ang.jw0 * forceAng.x + ang.jw1 * forceAng.y + ang.jw2 * forceAng.z;
+                cableTau[angOff + 0u] = loadAng.x;
+                cableTau[angOff + 1u] = loadAng.y;
+                cableTau[angOff + 2u] = loadAng.z;
+                for (uint r = 0; r < n; r++) {
+                    const uint d = d0 + r;
+                    for (uint c = 0; c < n; c++) {
+                        D.m[r * JM + c] = dot(motion_column(link, r), force_column(link, c)) + cable_mat.m[r * JM + c];
+                    }
+                    u[r] = cableTau[r] + art[A_JF + d] - dot(motion_column(link, r), bias_force);
+                }
+            } else
+#endif
             for (uint r = 0; r < n; r++) {
                 const uint d = link_dof(link) + r;
                 for (uint c = 0; c < n; c++) {
@@ -713,9 +906,16 @@ struct Articulations {
             float3x3 A = load_matrix(L + link_inertia), B = load_matrix(L + link_inertia + 9u),
                      C = load_matrix(L + link_inertia + 18u);
 #if STABLE_ABA
-            const bool stable_reduction = n > 0u && (info.w > 64u || link_type(link) == JT_BALL);
+            const bool stable_reduction = n > 0u && (info.w > 64u || link_type(link) == JT_BALL || link_type(link) == JT_CABLE);
             if (stable_reduction) {
-                reduce_inertia(link, n, diagonal, A, B, C);
+#if HAS_CABLE
+                if (is_cable) {
+                    reduce_inertia_matrix(link, n, cable_mat, A, B, C);
+                } else
+#endif
+                {
+                    reduce_inertia(link, n, diagonal, A, B, C);
+                }
             }
 #endif
             Spatial through_joint = spatial_zero();

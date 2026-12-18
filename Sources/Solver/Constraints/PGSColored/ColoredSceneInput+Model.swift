@@ -94,13 +94,22 @@ extension ColoredSceneInput {
             case .free: kind = .free
             case .ball: kind = .ball
             case .d6: kind = .d6
+            case .cable: kind = .cable
             }
             let child = Int(model.jointChild[j])
             var joint = Joint(
                 kind: kind, parent: Int(model.jointParent[j]), child: child,
                 articulation: Int(model.jointArticulation[j]),
                 parentFrame: pose(model.jointXp[j]), childFrame: pose(model.jointXc[j]))
-            joint.linearDofs = Int(model.jointD6LinearDofCount[j])
+            joint.linearDofs = type == .cable ? (model.jointIsInextensibleCable(j) ? 0 : 3) : Int(model.jointD6LinearDofCount[j])
+            if type == .cable {
+                if j < model.jointRestQ.count {
+                    let q = model.jointRestQ[j]
+                    joint.cableRestRotation = SIMD4<Double>(Double(q.imag.x), Double(q.imag.y), Double(q.imag.z), Double(q.real))
+                }
+                if j < model.jointDahlEpsMax.count { joint.dahlEpsMax = Double(model.jointDahlEpsMax[j]) }
+                if j < model.jointDahlTau.count { joint.dahlTau = Double(model.jointDahlTau[j]) }
+            }
             let firstCoordinate = Int(model.jointQStart[j]), firstDof = Int(model.jointQdStart[j])
             joint.coordinates = (firstCoordinate..<Int(model.jointQStart[j + 1])).map { Double(state.q[$0]) }
             joint.targetCoordinates = joint.coordinates
@@ -129,7 +138,7 @@ extension ColoredSceneInput {
                 dof.springStiffness = Double(model.passiveStiffness[d])
                 dof.springReference = Double(model.springReference[d])
                 dof.frictionLoadCoefficient = Double(model.jointFrictionLoadCoefficient[d])
-                guard scalar || dof.springStiffness == 0 else {
+                guard scalar || type == .cable || dof.springStiffness == 0 else {
                     throw ColoredSceneError.unsupported(
                         "a passive spring on joint \(j), which is not a hinge or a slider")
                 }
@@ -147,6 +156,17 @@ extension ColoredSceneInput {
                         SIMD3<Double>(states[child].linearVelocity) + simd_cross(angular, arm), angular
                     )
                 }
+            } else if type == .cable, rates.count == 6, joint.coordinates.count == 7 {
+                // Serial extensible cable linear rates are at the child COM in the parent anchor
+                // frame; colored kernels use the child joint-frame origin in the parent anchor frame.
+                let qJoint = simd_normalize(simd_quatd(vector: SIMD4<Double>(
+                    joint.coordinates[3], joint.coordinates[4], joint.coordinates[5], joint.coordinates[6])))
+                let qChild = simd_quatd(vector: joint.childFrame.rotation)
+                let lever = simd_act(qJoint * qChild.inverse, bodies[child].centreOfMass - joint.childFrame.position)
+                let vCom = SIMD3<Double>(rates[0], rates[1], rates[2])
+                let omega = SIMD3<Double>(rates[3], rates[4], rates[5])
+                let vOrigin = vCom - simd_cross(omega, lever)
+                joint.rates = [vOrigin.x, vOrigin.y, vOrigin.z, omega.x, omega.y, omega.z]
             } else {
                 joint.rates = rates
             }
@@ -167,6 +187,9 @@ extension ColoredSceneInput {
         }
         var loopOrder: [AuthoredLoop] = []
         for k in model.closureBodyA.indices {
+            if k < model.closureIsCable.count && model.closureIsCable[k] != 0 {
+                throw ColoredSceneError.unsupported("cable loop closures are not yet supported in the colored solver")
+            }
             let a = Int(model.closureBodyA[k]), b = Int(model.closureBodyB[k])
             let resists = model.closureArmature[k] > 0 || model.closureDamping[k] > 0
             let weld = model.closureLockRotation[k] != 0

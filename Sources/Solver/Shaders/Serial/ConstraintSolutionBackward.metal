@@ -1960,15 +1960,17 @@ kernel void steel_euler_endpoint_pull(constant Params& P [[buffer(0)]],
         positional[k] = separate ? rate : 0;
         terminal[k] = speedSeed[k] + (separate ? 0 : rate);
     }
-    if (kind != JOINT_FREE && kind != JOINT_BALL)
+    if (kind != JOINT_FREE && kind != JOINT_BALL && kind != JOINT_CABLE)
         return;
 
-    int angular = start + (kind == JOINT_FREE ? 3 : 0), k = seed + angular;
+    bool isExtCable = (kind == JOINT_CABLE && (end - start) == 6);
+    int angular = start + ((kind == JOINT_FREE || isExtCable) ? 3 : 0), k = seed + angular;
     float3 omega(speed[angular], speed[angular + 1], speed[angular + 2]);
     float3 increment = 0.5f * P.dt * omega;
     float4 delta = normalize(float4(increment, 1));
     float3 rotationBar(poseSeed[k], poseSeed[k + 1], poseSeed[k + 2]);
     float3 initialArmBar = 0;
+    float3 leverRate = 0;
     float angularDamping = 1;
     if (kind == JOINT_FREE) {
         int child = T_JC(joint), c = T_JQS(joint) + 3;
@@ -1988,6 +1990,15 @@ kernel void steel_euler_endpoint_pull(constant Params& P [[buffer(0)]],
         angularDamping = max(1 - P.dt * angularDrag, 0.0f);
         for (int d = k - 3; d < k; ++d)
             terminal[d] = linearDamping * speedSeed[d] + (separate ? 0 : P.dt * poseSeed[d]);
+    } else if (isExtCable) {
+        int child = T_JC(joint), c = T_JQS(joint) + 3;
+        float4 before(q[c], q[c + 1], q[c + 2], q[c + 3]);
+        float3 point = xpoint(xinv(childAnchor[joint]), com[child].xyz);
+        float3 armBefore = qrot(before, point);
+        float3 armAfter = qrot(steel_rotation_step(before, omega, P.dt), point);
+        float3 translationBar(poseSeed[k - 3], poseSeed[k - 2], poseSeed[k - 1]);
+        initialArmBar = cross(armBefore, translationBar);
+        rotationBar -= cross(armAfter, translationBar);
     }
     float3 prior = qrot(qconj(delta), rotationBar) + initialArmBar;
     float3 rate = P.dt * delta.w * (delta.w * rotationBar - cross(delta.xyz, rotationBar));

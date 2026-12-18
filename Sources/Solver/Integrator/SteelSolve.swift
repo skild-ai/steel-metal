@@ -1403,6 +1403,104 @@ extension SteelCPUSolver {
                 guard !closureBroken[c], model.closureIsInitiallyEnabled(c) else { continue }
                 let bodyA = Int(model.closureBodyA[c])
                 let bodyB = Int(model.closureBodyB[c])
+                let isCable = !model.closureIsCable.isEmpty && model.closureIsCable[c] != 0
+                if isCable {
+                    guard reserveRows(world: w, count: 6) else { continue }
+                    let closureEnd = rows[w].count + 6
+                    let pA = bodyA >= 0 ? bodyQ[bodyA].point(model.closureRA[c]) : model.closureRA[c]
+                    let pB = bodyQ[bodyB].point(model.closureRB[c])
+                    let qA = bodyA >= 0 ? bodyQ[bodyA].rotation : Quat(real: 1, imag: .zero)
+                    let Rp = (qA * model.closureCableParentRot[c]).normalized
+                    let Rc = (bodyQ[bodyB].rotation * model.closureCableChildRot[c]).normalized
+                    let qRel = (Rp.conjugate * Rc).normalized
+                    let eLin = Rp.inverse.act(pB - pA)
+                    let (eAng, Jw) = SteelRodMaterial.strain(qRel, rest: model.closureCableRestQ[c])
+                    let sameArt =
+                        bodyA >= 0
+                        && model.jointArticulation[jointOfBody(bodyA)]
+                            == model.jointArticulation[jointOfBody(bodyB)]
+                    let hasDahl = !dahlClosureInitialized.isEmpty
+                        && model.closureCableDahlTau[c] > 0 && model.closureCableDahlEpsMax[c] > 0
+                    if hasDahl && !dahlClosureInitialized[c] {
+                        dahlClosureStrain[c] = eAng
+                        dahlClosureStress[c] = .zero
+                        dahlClosureInitialized[c] = true
+                    }
+                    let dahlDelta = hasDahl ? SteelRodMaterial.angleDelta(eAng, dahlClosureStrain[c]) : .zero
+                    let omegaA = bodyA >= 0 ? bodyV[bodyA].ang : .zero
+                    let omegaB = bodyV[bodyB].ang
+                    let relOmega = omegaB - omegaA
+                    let base6 = c * 6
+                    for axis in 0..<3 {
+                        let ke = model.closureCableKe[base6 + axis]
+                        let kd = model.closureCableKd[base6 + axis]
+                        let d = kd + dt * ke
+                        var eVec = F3.zero
+                        eVec[axis] = 1
+                        let dir = Rp.act(eVec)
+                        appendRow(world: w, reserved: true) { r, i in
+                            if d > 0 {
+                                if bodyA >= 0 {
+                                    self.accumulateBlock(
+                                        &r, row: i, slot: 0, body: bodyA, sign: -1, point: pB, direction: dir)
+                                }
+                                let slot = (bodyA >= 0 && !sameArt) ? 1 : 0
+                                self.accumulateBlock(
+                                    &r, row: i, slot: slot, body: bodyB, sign: 1, point: pB, direction: dir)
+                                r.mu[i] = 1 / (dt * d)
+                                r.targetVelocity[i] = -(ke * eLin[axis]) / d
+                            } else {
+                                r.mu[i] = 1
+                                r.targetVelocity[i] = 0
+                            }
+                            r.type[i] = .rotor
+                            r.parent[i] = closureEnd
+                            r.phi[i] = 0
+                            let id = closurePairBase + c * 6 + axis
+                            self.rowIdentity[w][i] = id
+                            r.lambda[i] = self.warmLambda[id]
+                        }
+                    }
+                    for axis in 0..<3 {
+                        let ke = model.closureCableKe[base6 + 3 + axis]
+                        let kd = model.closureCableKd[base6 + 3 + axis]
+                        let jwRow = F3(Jw[0][axis], Jw[1][axis], Jw[2][axis])
+                        let dir = Rp.act(jwRow)
+                        let rate = simd_dot(dir, relOmega)
+                        let (sigma, kDahl) = hasDahl
+                            ? SteelRodMaterial.dahlTerms(
+                                previousStress: dahlClosureStress[c][axis],
+                                delta: dahlDelta[axis],
+                                limit: model.closureCableDahlEpsMax[c],
+                                decay: model.closureCableDahlTau[c],
+                                k: ke, rate: rate)
+                            : (Float(0), Float(0))
+                        let d = kd + dt * (ke + kDahl)
+                        appendRow(world: w, reserved: true) { r, i in
+                            if d > 0 {
+                                if bodyA >= 0 {
+                                    self.accumulateAngularBlock(
+                                        &r, row: i, slot: 0, body: bodyA, sign: -1, direction: dir)
+                                }
+                                let slot = (bodyA >= 0 && !sameArt) ? 1 : 0
+                                self.accumulateAngularBlock(
+                                    &r, row: i, slot: slot, body: bodyB, sign: 1, direction: dir)
+                                r.mu[i] = 1 / (dt * d)
+                                r.targetVelocity[i] = -(ke * eAng[axis] + sigma) / d
+                            } else {
+                                r.mu[i] = 1
+                                r.targetVelocity[i] = 0
+                            }
+                            r.type[i] = .rotor
+                            r.parent[i] = closureEnd
+                            r.phi[i] = 0
+                            let id = closurePairBase + c * 6 + 3 + axis
+                            self.rowIdentity[w][i] = id
+                            r.lambda[i] = self.warmLambda[id]
+                        }
+                    }
+                    continue
+                }
                 let locksRotation = model.closureLockRotation[c] != 0
                 let localHingeAxis = model.closureHingeAxisA[c]
                 let isHinge = localHingeAxis != .zero

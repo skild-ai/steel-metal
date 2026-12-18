@@ -79,6 +79,7 @@ class LinkDesc(ctypes.Structure):
         ("max_linear_speed", ctypes.c_float), ("max_angular_speed", ctypes.c_float), ("max_depenetration_speed", ctypes.c_float),
         ("spring_reference", ctypes.c_float), ("joint_friction", ctypes.c_float), ("joint_friction_load_coefficient", ctypes.c_float),
         ("clamp_explicit_drive_effort", ctypes.c_int32), ("kinematic", ctypes.c_int32),
+        ("cable_rest_rotation", c_float4), ("dahl_eps_max", ctypes.c_float), ("dahl_tau", ctypes.c_float),
     ]
 
 
@@ -247,7 +248,7 @@ class Source(ctypes.Structure):
     ]
 
 
-JOINT = {"prismatic": 0, "revolute": 1, "fixed": 2, "free": 3, "ball": 4, "d6": 5}
+JOINT = {"prismatic": 0, "revolute": 1, "fixed": 2, "free": 3, "ball": 4, "d6": 5, "cable": 6}
 SOLVE_MODE = {"serial": 0, "colored": 1}
 SHAPE = {"plane": 9, "none": 0, "sphere": 1, "box": 2, "capsule": 3, "convex_hull": 5, "cylinder": 6, "cone": 7, "ellipsoid": 8}
 JOINT_NAMES = {code: name for name, code in JOINT.items()}

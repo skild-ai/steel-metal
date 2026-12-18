@@ -627,6 +627,21 @@ public final class ColoredSolver {
         let twists = worldContents(buffers[.twists]!, world).assumingMemoryBound(to: SIMD4<Float>.self)
         for (i, value) in layout.closureCoordinates { coordinates[coordinateOffset + i] = value }
         for (i, value) in layout.closureRates { rates[rateOffset + i] = value }
+        for cable in layout.extensibleCables {
+            let qs = firstCoordinate + layout.coordinate[cable.coordinate]
+            let ds = firstRate + layout.dof[cable.dof]
+            let qJoint = simd_normalize(Quat(vector: SIMD4<Float>(
+                state[qs + 3], state[qs + 4], state[qs + 5], state[qs + 6])))
+            let qChild = Quat(vector: SIMD4<Float>(cable.childFrame.rotation))
+            let lever = (qJoint * qChild.inverse).act(
+                centreOfMass(cable.body, world: world) - SIMD3<Float>(cable.childFrame.position))
+            let vOrigin = SIMD3<Float>(state[ds], state[ds + 1], state[ds + 2])
+            let omega = SIMD3<Float>(state[ds + 3], state[ds + 4], state[ds + 5])
+            let vCom = vOrigin + simd_cross(omega, lever)
+            rates[rateOffset + cable.dof] = vCom.x
+            rates[rateOffset + cable.dof + 1] = vCom.y
+            rates[rateOffset + cable.dof + 2] = vCom.z
+        }
         for root in layout.freeRoots {
             let frame = bodyFrame(root.body, world: world)
             func transform(_ pose: ColoredSceneInput.Pose) -> Transform {

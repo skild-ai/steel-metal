@@ -78,7 +78,12 @@ extension SceneCompiler {
             case .d6(let linear, _):
                 kind = .d6
                 linearDofs = linear
-            case .cable: throw builder.fail(.jointType, location, "a cable joint; the colored step has no elastic rods")
+            case .cable(let linear, _):
+                if source.isLoopClosure {
+                    throw builder.fail(.loopJoint, location, "cable loop closures are not yet supported in the colored solver")
+                }
+                kind = .cable
+                linearDofs = linear
             }
             var joint = ColoredSceneInput.Joint(
                 kind: kind, parent: source.parent ?? -1, child: source.child,
@@ -86,6 +91,17 @@ extension SceneCompiler {
                 parentFrame: pose(source.parentFrame), childFrame: pose(source.childFrame))
             joint.loopEnabled = source.loopEnabled
             joint.linearDofs = linearDofs
+            if kind == .cable {
+                if let rest = source.restPosition {
+                    let qi = linearDofs == 0 ? 0 : 3
+                    if rest.count >= qi + 4 {
+                        let q = simd_quatd(ix: rest[qi], iy: rest[qi + 1], iz: rest[qi + 2], r: rest[qi + 3]).normalized
+                        joint.cableRestRotation = SIMD4(q.imag.x, q.imag.y, q.imag.z, q.real)
+                    }
+                }
+                joint.dahlEpsMax = source.dahlEpsMax
+                joint.dahlTau = source.dahlTau
+            }
             joint.coordinates = source.position ?? source.kind.neutralCoordinates
             joint.targetCoordinates = joint.coordinates
             joint.dofs = source.dofs.enumerated().map { k, dof in

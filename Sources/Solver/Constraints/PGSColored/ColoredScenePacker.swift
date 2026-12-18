@@ -115,7 +115,7 @@ public enum ColoredScenePacker {
     }
 
     private enum JointType {
-        static let prismatic = 0.0, revolute = 1.0, ball = 2.0, fixed = 3.0, free = 4.0, distance = 5.0, d6 = 6.0
+        static let prismatic = 0.0, revolute = 1.0, ball = 2.0, fixed = 3.0, free = 4.0, distance = 5.0, d6 = 6.0, cable = 7.0
     }
 
     /// Floats of one link's block in the articulation buffer.
@@ -324,7 +324,7 @@ public enum ColoredScenePacker {
                             passiveDamping: source.passiveDamping,
                             friction: !isKinematic(body) ? source.friction : 0,
                             axis: array(source.axis), scalar: scalar,
-                            springStiffness: scalar ? source.springStiffness : 0,
+                            springStiffness: (scalar || type == JointType.cable) ? source.springStiffness : 0,
                             springReference: source.springReference,
                             loadCoefficient: !isKinematic(body) && (scalar || type == JointType.ball) ? source.frictionLoadCoefficient : 0,
                             velocityLimit: scalar && velocityLimitsEnabled && source.velocityLimit > 0 && source.velocityLimit < 1e6
@@ -503,6 +503,11 @@ public enum ColoredScenePacker {
         let vertexTable = reserve("SF_VERTS", vertexTotal, in: &floatOffsets)
         let planeTable = reserve("SF_FPLANE", faceTotal, in: &floatOffsets)
         let linkTable = reserve("SF_LINK", max(linkCount, 1) * 6, in: &floatOffsets)
+        let hasCables = links.contains { $0.type == JointType.cable }
+        let hasDahlCables = hasCables && links.contains {
+            $0.type == JointType.cable && joints[$0.joint].dahlEpsMax > 0 && joints[$0.joint].dahlTau > 0
+        }
+        let cableTable = reserve("SF_CABLE", hasCables ? max(linkCount, 1) * 2 : 0, in: &floatOffsets)
         let dofTable = reserve("SF_DOF", max(dofCount, 1) * 5, in: &floatOffsets)
         let pathTable = reserve("SF_PATH", Int((targetFrames * drivenDofs / 4).rounded(.up)), in: &floatOffsets)
         let loopTable = reserve("SF_LOOP", max(loopJoints.count, 1) * 5, in: &floatOffsets)
@@ -882,7 +887,15 @@ public enum ColoredScenePacker {
             sceneFloats.set(
                 [childFrame[0], childFrame[1], childFrame[2], Double(link.coordinate)] + quaternion(childFrame),
                 at: o + 12)
-            sceneFloats.set(axis + [link.type == JointType.d6 ? link.linearDofs : 0], at: o + 20)
+            sceneFloats.set(axis + [link.type == JointType.d6 || link.type == JointType.cable ? link.linearDofs : 0], at: o + 20)
+        }
+        if hasCables {
+            for (i, link) in links.enumerated() {
+                let co = (cableTable + i * 2) * 4
+                let j = joints[link.joint]
+                let rq = j.cableRestRotation
+                sceneFloats.set([rq.x, rq.y, rq.z, rq.w, j.dahlEpsMax, j.dahlTau, 0, 0], at: co)
+            }
         }
         for (i, dof) in dofs.enumerated() {
             sceneFloats.set(
@@ -1072,6 +1085,7 @@ public enum ColoredScenePacker {
             ("A_AVL", articulationCount), ("A_LG", dofCount), ("A_RL", dofCount), ("A_RLN", articulationCount),
             ("A_ULOAD", anchorBeta > 0 ? maxUnits : 0),
             ("A_DENSE", capacity.articulationRows * denseRowSize),
+            ("A_CABLE_DAHL", hasDahlCables ? max(linkCount, 1) * 8 : 0),
         ] {
             _ = reserve(name, max(floats, 1), in: &articulationOffsets)
         }
@@ -1117,7 +1131,9 @@ public enum ColoredScenePacker {
             "NLOOP": Double(loopJoints.count), "NMIMIC": Double(mimics.count), "CTRL_KIND": controlKind,
             "CTRL_A": controlCoordinate, "CTRL_B": controlDof,
             "NLP": Double(max(linkCount, 1)), "NDA": Double(widestArticulation), "JDIM": Double(3 * widestArticulation),
-            "STABLE_ABA": widestArticulation > 64 || links.contains { $0.type == JointType.ball } ? 1 : 0,
+            "STABLE_ABA": widestArticulation > 64 || links.contains { $0.type == JointType.ball || $0.type == JointType.cable } ? 1 : 0,
+            "HAS_CABLE": hasCables ? 1 : 0,
+            "HAS_CABLE_DAHL": hasDahlCables ? 1 : 0,
             "MAXDENSE": Double(capacity.articulationRows), "DHDR": Double(denseHeaderWords), "DPS": Double(denseRowSize),
             "ADHESION": adhesive ? 1 : 0, "ADHO": Double(adhesionOffset), "DADH": Double(denseAdhesionOffset),
             "OBSERVE": observe ? 1 : 0, "OBS_CONTACT": options.observables.contains(.contactForce) ? 1 : 0,
@@ -1162,6 +1178,7 @@ public enum ColoredScenePacker {
             "VLIM_FREE": input.bodies.contains { $0.maxLinearSpeed > 0 || $0.maxAngularSpeed > 0 } ? 1 : 0,
             "JT_REVOLUTE": JointType.revolute, "JT_PRISMATIC": JointType.prismatic, "JT_BALL": JointType.ball,
             "JT_FIXED": JointType.fixed, "JT_FREE": JointType.free, "JT_D6": JointType.d6, "JT_DISTANCE": JointType.distance,
+            "JT_CABLE": JointType.cable,
 
             "PER_DOF_DRIVE_MODE": dofs.contains { $0.driveAsRow != nil } ? 1 : 0,
             "CLIP_AUGMENTED_DRIVE": dofs.contains { $0.clampsExplicitDriveEffort } ? 1 : 0,
@@ -1351,6 +1368,16 @@ public enum ColoredScenePacker {
                     parentFrame: joint.parentFrame, childFrame: joint.childFrame))
         }
         packed.jointLayout.freeRoots = freeRoots
+        var extensibleCables: [ColoredPackedScene.ExtensibleCable] = []
+        for link in links where link.type == JointType.cable {
+            let joint = joints[link.joint]
+            guard joint.dofs.count == 6 else { continue }
+            extensibleCables.append(
+                .init(
+                    coordinate: coordinateStart[link.joint], dof: dofStart[link.joint], body: link.body,
+                    childFrame: joint.childFrame))
+        }
+        packed.jointLayout.extensibleCables = extensibleCables
         for j in loopJoints {
             for (k, value) in joints[j].coordinates.enumerated() {
                 packed.jointLayout.closureCoordinates[coordinateStart[j] + k] = Float(value)

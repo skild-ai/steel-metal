@@ -152,47 +152,33 @@ kernel void steel_prop_prepare(constant Params& P [[buffer(0)]],
                 continue;
             int base = rowBlockMeta[gi * 8 + slot * 2];
             int art = jointArticulation[bodyJoint[body]];
-            device float* F = tree + artLStart[art];
+            const device float* Lc = Lbuf + artLStart[art];
             int n = width;
-            if (artMark[art] == 0) {
-                // H = L^T L (steel_dynamics), then H = L^T D L, unit L.
-                artMark[art] = 1;
-                const device float* Lc = Lbuf + artLStart[art];
-                for (int r = 0; r < n; r++) {
-                    for (int c = 0; c <= r; c++) {
-                        float sum = 0;
-                        for (int k = r; k < n; k++)
-                            sum += Lc[k * n + r] * Lc[k * n + c];
-                        F[r * n + c] = sum;
-                        F[c * n + r] = sum;
-                    }
-                }
-                for (int k = n - 1; k >= 0; k--) {
-                    for (int a = dofParent[base + k]; a >= 0; a = dofParent[base + a]) {
-                        float scale = F[k * n + a] / F[k * n + k];
-                        for (int j = a; j >= 0; j = dofParent[base + j])
-                            F[a * n + j] -= scale * F[k * n + j];
-                        F[k * n + a] = scale;
-                    }
-                }
-            }
 #if STEEL_DEVICE_DYNAMICS_SCRATCH
             device float* y = responseScratch + gi * BLOCK_DOFS;
 #else
             float y[BLOCK_DOFS];
 #endif
+            // H = Lc^T Lc = L_u^T D L_u with Lc = diag(sqrt(D)) L_u, so
+            // L_u^-1 diag((n_j - 1) / D) L_u^-T = Lc^-1 diag(n_j - 1) Lc^-T directly.
             for (int k = 0; k < n; k++)
                 y[k] = J[k];
-            for (int k = n - 1; k >= 0; k--)
+            for (int k = n - 1; k >= 0; k--) {
+                float uk = y[k] / Lc[k * n + k];
+                y[k] = uk;
                 for (int a = dofParent[base + k]; a >= 0; a = dofParent[base + a])
-                    y[a] -= F[k * n + a] * y[k];
+                    y[a] -= Lc[k * n + a] * uk;
+            }
             for (int k = 0; k < n; k++) {
                 float extra = float(jointShare[dofJoint[base + k]] - 1);
-                y[k] = extra > 0 ? extra * y[k] / F[k * n + k] : 0.0f;
+                y[k] = extra > 0 ? extra * y[k] : 0.0f;
             }
-            for (int k = 0; k < n; k++)
+            for (int k = 0; k < n; k++) {
+                float sum = y[k];
                 for (int a = dofParent[base + k]; a >= 0; a = dofParent[base + a])
-                    y[k] -= F[k * n + a] * y[a];
+                    sum -= Lc[k * n + a] * y[a];
+                y[k] = sum / Lc[k * n + k];
+            }
             for (int k = 0; k < n; k++) {
                 Ys[k] += y[k];
                 diag += J[k] * y[k];

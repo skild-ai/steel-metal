@@ -1177,4 +1177,105 @@ final class SteelClosureDirectTests: XCTestCase {
         gpu.download(into: &gpuState)
         XCTAssertEqual(gpuState.qd[0], 0.25, accuracy: 1e-5)
     }
+
+    func testCableClosuresExcludedFromDirectPlanAndPreserveCompliance() throws {
+        // Both world-anchored and same-articulation cable closures carry physical compliance;
+        // direct closure factorization must skip them (while still factoring rigid closures on
+        // other articulations) so enabling closureDirectSolve preserves authored cable stiffness.
+        let L: Float = 0.2
+        let m: Float = 0.5
+        let I = F3(repeating: 0.005)
+        let body = SteelBody(mass: m, inertia: I, com: .zero, shape: .none, friction: 0, restitution: 0)
+
+        // Articulation 0: single body on a vertical prismatic joint tethered to the world by a soft cable closure.
+        let slider = SteelArticulation(
+            bodies: [body],
+            joints: [SteelJoint(
+                type: .prismatic, parent: -1, child: 0,
+                parentAnchor: tr(F3(0, 0, 1.0)), childAnchor: tr(.zero), axis: F3(0, 0, 1))])
+        var worldCableClosure = SteelLoopClosure(
+            bodyA: -1, bodyB: 0, rA: F3(0, 0, 1.0), rB: .zero, lockRotation: true)
+        worldCableClosure.cable = SteelCableClosure(
+            stiffness: [40, 40, 40, 10, 10, 10],
+            damping: [1, 1, 1, 0.2, 0.2, 0.2])
+
+        // Articulation 1: 2-link chain closed back to its own root link by a same-articulation compliant cable closure.
+        let j10 = SteelJoint(
+            type: .revolute, parent: -1, child: 0,
+            parentAnchor: tr(F3(1.0, 0, 1.0)), childAnchor: tr(F3(-L * 0.5, 0, 0)), axis: F3(0, 1, 0))
+        let j11 = SteelJoint(
+            type: .revolute, parent: 0, child: 1,
+            parentAnchor: tr(F3(L * 0.5, 0, 0)), childAnchor: tr(F3(-L * 0.5, 0, 0)), axis: F3(0, 1, 0))
+        let ringArt = SteelArticulation(bodies: [body, body], joints: [j10, j11])
+        var sameArtCableClosure = SteelLoopClosure(
+            bodyA: 1, bodyB: 2, rA: F3(-L * 0.5, 0, 0), rB: F3(L * 0.5, 0, 0), lockRotation: true)
+        sameArtCableClosure.cable = SteelCableClosure(
+            stiffness: [40, 40, 40, 10, 10, 10],
+            damping: [1, 1, 1, 0.2, 0.2, 0.2])
+
+        let cableOnlyModel = SteelModel(
+            articulations: [slider, ringArt],
+            worlds: 1,
+            gravity: F3(0, 0, -9.81),
+            closures: [worldCableClosure, sameArtCableClosure])
+        XCTAssertNil(
+            SteelClosureDirectModelPlan.build(for: cableOnlyModel),
+            "World-anchored and same-articulation cable closures must be excluded from direct closure plans")
+
+        // Also check mixed model (cable closures + rigid world-anchored 4-bar closure):
+        // rigid closure is factored, cable closures stay on the iterative block path.
+        let rigidArt = SteelArticulation(
+            bodies: Array(repeating: SteelBody(mass: 1, inertia: F3(repeating: 1.0 / 48), com: .zero, shape: .none, friction: 0, restitution: 0), count: 3),
+            joints: [
+                SteelJoint(type: .revolute, parent: -1, child: 0, parentAnchor: tr(F3(2.5, 0, 1.0)), childAnchor: tr(F3(-0.25, 0, 0)), axis: F3(0, 1, 0)),
+                SteelJoint(type: .revolute, parent: 0, child: 1, parentAnchor: tr(F3(0.25, 0, 0)), childAnchor: tr(F3(-0.25, 0, 0)), axis: F3(0, 1, 0)),
+                SteelJoint(type: .revolute, parent: 1, child: 2, parentAnchor: tr(F3(0.25, 0, 0)), childAnchor: tr(F3(-0.25, 0, 0)), axis: F3(0, 1, 0)),
+            ])
+        let rigidClosure = SteelLoopClosure(bodyA: -1, bodyB: 5, rA: F3(3.0, 0, 1.0), rB: F3(0.25, 0, 0), lockRotation: false)
+        let mixedModel = SteelModel(
+            articulations: [slider, ringArt, rigidArt],
+            worlds: 1,
+            gravity: F3(0, 0, -9.81),
+            closures: [worldCableClosure, sameArtCableClosure, rigidClosure])
+        let mixedPlan = try XCTUnwrap(SteelClosureDirectModelPlan.build(for: mixedModel))
+        XCTAssertEqual(mixedPlan.isFactoredClosure, [false, false, true])
+
+        // Step the compliant cable model with closureDirectSolve = false vs true on CPU and Metal:
+        // both must agree and visibly sag under gravity (~m*g/k = 0.5*9.81/40 ~= 0.12 m, not rigid 0).
+        var initial = SteelState(model: cableOnlyModel)
+        initial.q = [0, 0, 0]
+        let dt: Float = 1.0 / 240.0
+        var optDirect = SteelOptions()
+        optDirect.closureDirectSolve = true
+        optDirect.iterations = 10
+        var optIter = optDirect
+        optIter.closureDirectSolve = false
+
+        let cpuIter = SteelCPUSolver(model: cableOnlyModel, options: optIter)
+        let cpuDirect = SteelCPUSolver(model: cableOnlyModel, options: optDirect)
+        var sCpuIter = initial
+        var sCpuDirect = initial
+        for _ in 0..<40 {
+            cpuIter.step(&sCpuIter, dt: dt)
+            cpuDirect.step(&sCpuDirect, dt: dt)
+        }
+        // Slider should visibly sag downward under gravity rather than lock rigidly near 0.
+        XCTAssertLessThan(sCpuDirect.q[0], -0.02, "Compliant cable closure must preserve authored stiffness")
+        for i in 0..<sCpuIter.q.count {
+            XCTAssertEqual(sCpuDirect.q[i], sCpuIter.q[i], accuracy: 1e-5)
+        }
+
+        if MTLCreateSystemDefaultDevice() != nil {
+            let gpuDirect = try SteelMetalSolver(model: cableOnlyModel, options: optDirect)
+            XCTAssertNil(gpuDirect.closureDirect)
+            gpuDirect.upload(initial)
+            try gpuDirect.run(steps: 40, dt: dt)
+            var sGpuDirect = initial
+            gpuDirect.download(into: &sGpuDirect)
+            XCTAssertLessThan(sGpuDirect.q[0], -0.02)
+            for i in 0..<sCpuDirect.q.count {
+                XCTAssertEqual(sGpuDirect.q[i], sCpuDirect.q[i], accuracy: 1e-4)
+            }
+        }
+    }
 }

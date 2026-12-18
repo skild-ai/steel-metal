@@ -133,10 +133,27 @@ extension SteelCPUSolver: SteelMaskedResettableSolver {
             for c in Int(model.closureWorldStart[w])..<Int(model.closureWorldStart[w + 1]) {
                 closureBroken[c] = false
                 for i in 0..<6 { warmLambda[closureBase + c * 6 + i] = 0 }
+                if c < dahlClosureInitialized.count {
+                    dahlClosureInitialized[c] = false
+                    dahlClosureStrain[c] = .zero
+                    dahlClosureStress[c] = .zero
+                }
             }
             for i in 0..<capacity.maxRowsPerWorld {
                 rows[w].lambda[i] = 0
                 positionLambdaSnapshot[w][i] = 0
+            }
+        }
+        for art in 0..<model.articulationCount where worlds.contains(Int(model.articulationWorld[art])) {
+            if art < carriedValid.count {
+                carriedValid[art] = false
+            }
+            if !dahlJointInitialized.isEmpty {
+                for j in Int(model.articulationJointStart[art])..<Int(model.articulationJointStart[art + 1]) where j < dahlJointInitialized.count {
+                    dahlJointInitialized[j] = false
+                    dahlJointStrain[j] = .zero
+                    dahlJointStress[j] = .zero
+                }
             }
         }
         if mask.includesGlobal {
@@ -163,6 +180,9 @@ extension SteelMetalSolver: SteelMaskedResettableSolver {
         clearBodyParentForces(worlds: worlds)
         invalidateMassMatrix(worlds: worlds)
         let warm = bWarmStore.contents().assumingMemoryBound(to: Float.self)
+        for w in worlds {
+            rodTree?.resetWarmStart(world: w)
+        }
         if contactStorage == .compatible {
             let starts = bModel["worldPairStart"]!.contents().assumingMemoryBound(to: Int32.self)
             for w in worlds {
@@ -198,10 +218,16 @@ extension SteelMetalSolver: SteelMaskedResettableSolver {
             }
             (diag + w * 16).initializeMemory(as: UInt32.self, repeating: 0, count: 4)
             flags?[w] = 0
+            let cw = closureRecordWords
             for c in Int(model.closureWorldStart[w])..<Int(model.closureWorldStart[w + 1]) {
-                let base = Int(closureMeta[c * Self.closureWords].w)
+                let base = Int(closureMeta[c * cw].w)
                 for i in 0..<6 { warm[base + i] = 0 }
-                closures[c * Self.closureWords + 4].z = closures[c * Self.closureWords + 5].w
+                closures[c * cw + 4].z = closures[c * cw + 5].w
+                if hasCableClosures {
+                    closures[c * cw + 12].w = 0
+                    closures[c * cw + 14] = .zero
+                    closures[c * cw + 15] = .zero
+                }
             }
             for i in w * rows..<(w + 1) * rows {
                 rowLambda[i] = 0
@@ -217,6 +243,17 @@ extension SteelMetalSolver: SteelMaskedResettableSolver {
         for art in arts {
             sleep[art] = .zero
             asleep[art] = 0
+        }
+        if let bCableState {
+            let cableVecs = bCableState.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+            let validBase = 2 * model.jointCount + 4 * model.bodyCount
+            for art in arts {
+                cableVecs[validBase + art] = .zero
+                for j in Int(model.articulationJointStart[art])..<Int(model.articulationJointStart[art + 1]) {
+                    cableVecs[2 * j] = .zero
+                    cableVecs[2 * j + 1] = .zero
+                }
+            }
         }
     }
 
