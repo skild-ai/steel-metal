@@ -71,7 +71,7 @@ final class SteelConstraintSolutionTape {
 
     func captureIntegration(_ solver: SteelMetalSolver, encoder: MTLComputeCommandEncoder, velocity: MTLBuffer) throws {
         if solver.model.jointType.contains(where: {
-            $0 == SteelJointType.ball.rawValue || $0 == SteelJointType.free.rawValue
+            $0 == SteelJointType.ball.rawValue || $0 == SteelJointType.free.rawValue || $0 == SteelJointType.cable.rawValue
         }) {
             eulerCoordinates = try Self.snapshot(solver.bQ, solver: solver, encoder: encoder)
             eulerSpeed = try Self.snapshot(velocity, solver: solver, encoder: encoder)

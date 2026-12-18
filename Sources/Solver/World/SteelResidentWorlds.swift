@@ -232,7 +232,7 @@ final class SteelResidentWorldOps {
         let closures = model.closureBodyA.count / worlds
         let warmRows = SteelWarmLayout.rowsPerPair
         let anchorWords = SteelMetalSolver.patchFrictionAnchorStride / 4
-        let closureWords = SteelMetalSolver.closureWords * 4
+        let closureWords = solver.closureRecordWords * 4
         // Pair slots of one world: the built-in pairs are replicated per world
         // in world order; an external producer gets bounded world-local slots.
         let pairs: Int
@@ -327,7 +327,56 @@ final class SteelResidentWorldOps {
                                    slotStride: sparseSlots ? worlds * record : 0,
                                    linkFrameHistory: true))
         }
-        var clearList = newtonHistory + [warmPairs, warmClosures] + steelAnchors + [rowLambda, positionLambda, rearm] + sleeping
+        var cableClear: [S] = []
+        var cableCarried: [S] = []
+        if let cableState = solver.bCableState {
+            let joints = model.jointCount / worlds
+            let bodies = model.bodyCount / worlds
+            let dahl = S(name: "cable dahl", buffer: cableState, base: 0, stride: joints * 8, width: joints * 8)
+            let carriedMomentum = S(
+                name: "cable carried momentum", buffer: cableState,
+                base: model.jointCount * 8, stride: bodies * 8, width: bodies * 8)
+            let validBase = (2 * model.jointCount + 4 * model.bodyCount) * 4
+            let carriedValid = S(
+                name: "cable carried valid", buffer: cableState,
+                base: validBase, stride: arts * 4, width: arts * 4)
+            let expectedBase = validBase + model.articulationCount * 4
+            let expectedQ = S(
+                name: "cable expected q", buffer: cableState,
+                base: expectedBase, stride: nq, width: nq)
+            let expectedQd = S(
+                name: "cable expected qd", buffer: cableState,
+                base: expectedBase + model.coordCount, stride: nd, width: nd)
+            cableClear += [dahl, carriedValid]
+            cableCarried += [dahl, carriedMomentum, carriedValid, expectedQ, expectedQd]
+        }
+        if solver.hasCableClosures && closures > 0 {
+            // Cable closure Dahl history: word 51 (initialized flag in cableKeAng.w),
+            // words 56..59 (cableDahlStrain), words 60..63 (cableDahlStress).
+            let dahlFields = [51, 56, 57, 58, 59, 60, 61, 62, 63].map { field in
+                S(
+                    name: "cable closure dahl \(field)", buffer: closureRecords, base: 0,
+                    stride: closures * closureWords, width: closures * closureWords,
+                    kind: .field, record: closureWords, field: field)
+            }
+            cableClear += dahlFields
+            cableCarried += dahlFields
+        }
+        if let rodTree = solver.rodTree {
+            let rodWarmCounts = S(
+                name: "rod warm counts", buffer: rodTree.bWarmCounts, base: 0,
+                stride: 1, width: 1, linkFrameHistory: true)
+            let rodWarmRecord = 12 // RodWarmEntry: 48 bytes = 12 uint32 words
+            let rodWarmUnits = Int(rodTree.maxUnitsPerWorld)
+            let rodWarmBank = S(
+                name: "rod warm bank", buffer: rodTree.bWarmBank, base: 0,
+                stride: rodWarmRecord, width: rodWarmUnits * rodWarmRecord,
+                record: rodWarmRecord, slotStride: worlds * rodWarmRecord, linkFrameHistory: true)
+            cableClear.append(rodWarmCounts)
+            cableCarried += [rodWarmCounts, rodWarmBank]
+        }
+
+        var clearList = newtonHistory + [warmPairs, warmClosures] + steelAnchors + [rowLambda, positionLambda, rearm] + sleeping + cableClear
         if let preparation {
             clearList.append(
                 S(
@@ -351,7 +400,10 @@ final class SteelResidentWorldOps {
 
         var broken = rearm
         broken.kind = .field
-        var extra = [broken, S(name: "mass factor", buffer: solver.bL, base: 0, stride: lPerWorld, width: lPerWorld)]
+        var extra: [S] = [broken]
+        if solver.rodTree == nil {
+            extra.append(S(name: "mass factor", buffer: solver.bL, base: 0, stride: lPerWorld, width: lPerWorld))
+        }
         if let preparation {
             // Pair slots are world-local (identity = world * pairs + slot):
             // staged contacts and patch support are indexed by the compacted
@@ -376,9 +428,18 @@ final class SteelResidentWorldOps {
                     width: pairs * SteelMetalSolver.slotsPerPair * 2))
             }
         }
-        carried = (newtonHistory + [warmPairs, warmClosures] + steelAnchors + [rowLambda, positionLambda] + sleeping + extra
-            + outputs)
-            .filter { $0.width > 0 }
+        var allCarried: [S] = []
+        allCarried.append(contentsOf: newtonHistory)
+        allCarried.append(warmPairs)
+        allCarried.append(warmClosures)
+        allCarried.append(contentsOf: steelAnchors)
+        allCarried.append(rowLambda)
+        allCarried.append(positionLambda)
+        allCarried.append(contentsOf: sleeping)
+        allCarried.append(contentsOf: cableCarried)
+        allCarried.append(contentsOf: extra)
+        allCarried.append(contentsOf: outputs)
+        carried = allCarried.filter { $0.width > 0 }
 
         var starts: [UInt32] = []
         for joint in 0..<(model.jointCount / worlds) {
@@ -387,6 +448,8 @@ final class SteelResidentWorldOps {
                 starts.append(UInt32(model.jointQStart[joint] + 3))
             } else if type == SteelJointType.ball.rawValue {
                 starts.append(UInt32(model.jointQStart[joint]))
+            } else if type == SteelJointType.cable.rawValue {
+                starts.append(UInt32(model.jointQStart[joint] + (model.jointIsInextensibleCable(joint) ? 0 : 3)))
             }
         }
         quaternionStarts = starts

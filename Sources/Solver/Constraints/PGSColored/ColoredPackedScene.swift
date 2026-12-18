@@ -148,8 +148,20 @@ public struct ColoredPackedScene: Sendable {
         /// The free joints rooted in the world: those the step holds as free bodies, and the
         /// floating bases of articulations.
         public var freeRoots: [FreeRoot] = []
+        /// Extensible 6-DOF cable joints whose linear rates convert between joint-origin (colored)
+        /// and child-COM (serial) conventions.
+        public var extensibleCables: [ExtensibleCable] = []
         var closureCoordinates: [Int: Float] = [:], closureRates: [Int: Float] = [:]
         public init() {}
+    }
+
+    /// An extensible 6-DOF cable joint. Colored kernels integrate the linear velocity of the child
+    /// joint origin, while the serial convention reports the child COM's linear velocity, both in
+    /// the parent joint frame.
+    struct ExtensibleCable: Sendable {
+        public var coordinate: Int, dof: Int
+        public var body: Int
+        public var childFrame: ColoredSceneInput.Pose
     }
 
     /// A free joint rooted in the world. Its coordinates are the joint's transform and its rates

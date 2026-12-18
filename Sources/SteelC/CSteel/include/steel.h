@@ -85,10 +85,12 @@
  * Version 9 (from 8): steel_sim_desc gained pinch_blocks; steel_sim_step_encoded
  * was added for device-encoded rollouts on both serial and colored solvers.
  *
- * Version 11 (from 9; version 10 is claimed by parallel descriptor PRs #94/#118):
- * steel_sim_desc replaces dimensionless contact_regularization with critically-damped
- * contact_hertz [Hz] at the same offset. Recompile C clients and check
- * steel_abi_version() before initializing any descriptors.
+ * Version 10 (from 9): steel_link_desc gained cable_rest_rotation, dahl_eps_max
+ * and dahl_tau for native cable joints and Dahl hysteresis.
+ *
+ * Version 11 (from 10): steel_sim_desc replaces dimensionless contact_regularization
+ * with critically-damped contact_hertz [Hz] at the same offset. Recompile C clients
+ * and check steel_abi_version() before initializing any descriptors.
  */
 #ifndef STEEL_H
 #define STEEL_H
@@ -148,7 +150,7 @@ enum {
     STEEL_JOINT_REVOLUTE = 1,
     STEEL_JOINT_FIXED = 2,
     STEEL_JOINT_FREE = 3, /* articulation roots only */
-    STEEL_JOINT_BALL = 4, STEEL_JOINT_D6 = 5
+    STEEL_JOINT_BALL = 4, STEEL_JOINT_D6 = 5, STEEL_JOINT_CABLE = 6
 };
 
 /* Collision shape types. Sizes are in the shape's own frame. */
@@ -219,6 +221,8 @@ typedef struct steel_link_desc {
     float spring_reference, joint_friction, joint_friction_load_coefficient;
     int32_t clamp_explicit_drive_effort;
     int32_t kinematic; /* standalone free joint, prescribed pose and twist */
+    float cable_rest_rotation[4]; /* xyzw structural rest rotation for STEEL_JOINT_CABLE */
+    float dahl_eps_max, dahl_tau; /* optional Dahl hysteresis parameters for STEEL_JOINT_CABLE */
 } steel_link_desc;
 
 /* Defaults: revolute about z, parent -1, identity anchors, unit mass and

@@ -36,6 +36,7 @@ void steel_link_desc_init(steel_link_desc* desc) {
     desc->friction = 0.8f;
     desc->restitution = 0.0f;
     desc->gap = NAN;
+    desc->cable_rest_rotation[3] = 1.0f;
 }
 
 void steel_sim_desc_init(steel_sim_desc* desc) {

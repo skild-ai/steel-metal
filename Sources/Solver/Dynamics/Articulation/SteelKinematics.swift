@@ -38,6 +38,19 @@ extension SteelModel {
                 rotation: Quat(
                     ix: q[qs + 3], iy: q[qs + 4],
                     iz: q[qs + 5], r: q[qs + 6]))
+        case .cable:
+            if jointIsInextensibleCable(j) {
+                return Transform(
+                    position: .zero,
+                    rotation: Quat(
+                        ix: q[qs], iy: q[qs + 1],
+                        iz: q[qs + 2], r: q[qs + 3]))
+            }
+            return Transform(
+                position: F3(q[qs], q[qs + 1], q[qs + 2]),
+                rotation: Quat(
+                    ix: q[qs + 3], iy: q[qs + 4],
+                    iz: q[qs + 5], r: q[qs + 6]))
         }
     }
 
@@ -130,6 +143,35 @@ extension SteelModel {
                 rates[ds + 3], rates[ds + 4],
                 rates[ds + 5])
             vj = SpatialVector(lin: rot.act(vLocal), ang: rot.act(wLocal))
+        case .cable:
+            if jointIsInextensibleCable(j) {
+                for a in 0..<3 {
+                    var e = F3.zero
+                    e[a] = 1
+                    let axis = rot.act(e)
+                    subspace[ds + a] = SpatialVector(lin: .zero, ang: axis)
+                        .twistTranslated(destMinusSource: -anchorLocal)
+                    vj = vj + rates[ds + a] * subspace[ds + a]
+                }
+            } else {
+                // Extensible 6-DOF rod: relative linear/angular velocity of child COM in parent anchor frame.
+                let child = Int(jointChild[j])
+                let xwc = frame * jointTransform(j, q: q) * jointXc[j].inverse
+                let pivot = xwc.point(bodyCom[child]) - origin
+                for a in 0..<3 {
+                    var e = F3.zero
+                    e[a] = 1
+                    let axis = rot.act(e)
+                    subspace[ds + a] = SpatialVector(lin: axis, ang: .zero)
+                    subspace[ds + 3 + a] = SpatialVector(lin: .zero, ang: axis)
+                        .twistTranslated(destMinusSource: -pivot)
+                }
+                for d in ds..<(ds + 6) {
+                    vj = vj + rates[d] * subspace[d]
+                }
+                let vRel = rot.act(F3(rates[ds], rates[ds + 1], rates[ds + 2]))
+                slideVelocity = vRel
+            }
         }
 
         return (vj, slideVelocity, angularBias)

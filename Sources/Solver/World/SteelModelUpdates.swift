@@ -213,9 +213,14 @@ extension SteelModel {
                 constrained.insert(model.jointArticulation[Int(owners[mimic.leaderDof])])
             }
         }
+        let owners = model.dofJoint
         return (0..<model.articulationCount).map { art -> SIMD2<UInt32> in
             let dofs = Int(model.articulationDofStart[art])..<Int(model.articulationDofStart[art + 1])
-            let driven = dofs.contains { model.targetKe[$0] > 0 || model.targetKd[$0] > 0 || model.passiveStiffness[$0] > 0 }
+            let driven = dofs.contains { d in
+                if model.targetKe[d] > 0 || model.targetKd[d] > 0 { return true }
+                // Cable passiveStiffness is internal rod elasticity, not an external actuator.
+                return model.passiveStiffness[d] > 0 && model.jointType[Int(owners[d])] != SteelJointType.cable.rawValue
+            }
             let fixedBoundary = prescribed[art] || dofs.isEmpty
             let root = model.jointType[Int(model.articulationJointStart[art])]
             let eligible = !fixedBoundary && !driven && !constrained.contains(Int32(art))
@@ -552,6 +557,9 @@ extension SteelMetalSolver {
     }
 
     public func updateShapeMaterial(body: Int, slot: Int = 0, world: Int? = nil, friction: Float? = nil, restitution: Float? = nil) throws {
+        if rodTree != nil, let r = restitution, r > 0 {
+            throw SteelConfigurationError.unsupported("nonzero restitution is not supported on the active RodTree fast path; rebuild the solver")
+        }
         let worlds = world.map { Set([$0]) } ?? Set(0..<model.worldCount)
         try model.setBuiltinMaterial(body: body, slot: slot, worlds: worlds, friction: friction, restitution: restitution)
         if body >= 0 {
@@ -581,6 +589,11 @@ extension SteelMetalSolver {
 
     public func updateJointDOFs(_ dofs: [Int], _ update: SteelJointDOFUpdate) throws {
         let edited = try model.replacingDOFs(dofs, update)
+        if rodTree != nil && !SteelMetalRodTree.isEligible(
+            model: edited, options: options, response: articulatedContactResponse, observables: observables)
+        {
+            throw SteelConfigurationError.unsupported("joint DOF edit is not supported on the active RodTree fast path; rebuild the solver")
+        }
         guard hasCompiledLimitedDrive || !edited.hasLimitedDrive else {
             throw SteelConfigurationError.unsupported("activating a velocity-limited drive requires rebuilding this solver")
         }
