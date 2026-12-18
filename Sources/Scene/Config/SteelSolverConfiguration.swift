@@ -8,9 +8,18 @@ public enum SteelSolveMode: String, Codable, Sendable, CaseIterable, Hashable {
     /// Each world's rows in order, one SIMD group per world: batches of worlds. `SteelMetalSolver`
     /// and `SteelCPUSolver`, on a compiled model.
     case serial
-    /// Contacts that share no body at the same time: one world, as fast as a frame can go.
-    /// `ColoredSolver`, on a scene packed by `ColoredScenePacker` (Documentation/Modes.md).
+    /// Independent blocks may run together. Immediate response conflicts on articulations,
+    /// propagation on responding bodies (Documentation/Modes.md).
     case colored
+
+    /// Preserve the existing scene default unless the authored closure solver
+    /// requires generalized-coordinate rows. An explicit response wins.
+    package func defaultResponse(for options: SteelOptions?, hasClosures: Bool) -> SteelArticulatedContactResponse {
+        if self == .serial || (hasClosures && (options?.closureDirectSolve == true || options?.closureEigenbasis == true)) {
+            return .immediate
+        }
+        return .propagation
+    }
 }
 
 /// Newton `SolverSteel(articulated_contact_response=...)`: how contacts of
@@ -44,12 +53,14 @@ public enum SteelConfigurationError: Error, Equatable, CustomStringConvertible {
     }
 }
 
-/// The contact response of the serial solvers (`SteelSolveMode.serial`), which sweep each world's
-/// rows in order, one SIMD group per world on Metal (Documentation/Modes.md).
+/// Schedule and response for the compiled-model solvers. Colored immediate preserves
+/// serial dependencies. Colored propagation uses the separate packed ColoredSolver.
 public struct SteelSolverConfiguration: Sendable, Hashable, CustomStringConvertible {
+    public var solveMode: SteelSolveMode
     public var articulatedContactResponse: SteelArticulatedContactResponse
 
-    public init(articulatedContactResponse: SteelArticulatedContactResponse = .immediate) {
+    public init(solveMode: SteelSolveMode = .serial, articulatedContactResponse: SteelArticulatedContactResponse = .immediate) {
+        self.solveMode = solveMode
         self.articulatedContactResponse = articulatedContactResponse
     }
 
@@ -59,10 +70,14 @@ public struct SteelSolverConfiguration: Sendable, Hashable, CustomStringConverti
     public static let propagation = SteelSolverConfiguration(articulatedContactResponse: .propagation)
     /// Newton's constructor defaults.
     public static let newtonDefault = immediate
-    /// Every configuration this backend runs.
-    public static let all: [SteelSolverConfiguration] = [immediate, propagation]
+    /// Ordered independent units with the same immediate response and direct closures.
+    public static let coloredImmediate = SteelSolverConfiguration(solveMode: .colored)
+    /// Every configuration supported by SteelMetalSolver.
+    public static let all: [SteelSolverConfiguration] = [immediate, propagation, coloredImmediate]
 
-    public var description: String { articulatedContactResponse.rawValue }
+    public var description: String {
+        solveMode == .serial ? articulatedContactResponse.rawValue : "colored " + articulatedContactResponse.rawValue
+    }
 }
 
 

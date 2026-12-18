@@ -2,6 +2,10 @@
 
 Build `SteelC` and install `./python` from the repository root. To enable MLX, install the extra with `python -m pip install -e './python[mlx]'`. [Runnable quick start](../README.md#quick-start)
 
+## Choosing the schedule
+
+Use `sm.Sim(model, 1, solve_mode="colored", contact_response="immediate", preset="scene")` to retain an imported scene’s direct loop closures while scheduling independent articulations together. For Python-built models omit `preset="scene"`. Colored immediate uses the compiled solver's collision pipeline, capacities and failure policies. See [solver modes](Modes.md) for response selection and batch behavior.
+
 ## Models and stepping
 
 Build a model with `sm.Model` and `sm.Link`, use a helper such as `sm.free_box()`, or load a robot with `sm.load(path)`. A `Sim` owns a batch of independent copies of the model. `dt` is the substep duration in seconds. `sim.step(n)` holds controls across `n` substeps. With no argument it uses the configured `substeps`. [Asset import](Assets.md) · [Model types](../python/steel_metal/model.py)
@@ -33,13 +37,13 @@ In Swift, `SteelCPUSolver.worldBodyStates` reports origin velocity. [`CompiledSc
 
 ## Buffer lifetime
 
-`.numpy()` and `.mlx()` expose live views. A completed step updates the same memory. Copy any state you want to keep and read the views while the simulation is open. On serial, `step(wait=False)` queues work. Call `sim.synchronize()` before reading borrowed outputs or modifying inputs in place. Evaluate lazy MLX expressions that depend on an observation before advancing again. Colored stepping is synchronous. [Buffer and simulation API](../python/steel_metal/sim.py)
+`.numpy()` and `.mlx()` expose live views. A completed step updates the same memory. Copy any state you want to keep and read the views while the simulation is open. On serial and colored immediate, `step(wait=False)` queues work. Call `sim.synchronize()` before reading borrowed outputs or modifying inputs in place. Evaluate lazy MLX expressions that depend on an observation before advancing again. Colored propagation steps synchronously. [Buffer and simulation API](../python/steel_metal/sim.py)
 
 ## Worlds, contacts and failures
 
 - `reset(mask)` restores selected worlds to their reset states. `reset_history(mask)` clears solver history while retaining published coordinates and velocities. For serial rollout branching, `snapshot` and `restore` capture and reinstate state, and `branch(source, targets)` copies one world into other replicas.
 - `set_gravity`, `set_body_inertia`, `set_body_mass_properties`, `update_joint_dof` and `update_shape_material` change supported parameters between steps. The optional `world` argument selects a replica. `set_body_inertia` sets principal moments along a link's compiled axes; `set_body_mass_properties` sets the mass, the center of mass and the full inertia tensor in the frame the link was authored in. With `update_mass_matrix_interval` greater than one, an edit refreshes the cached mass factor of the edited worlds at the next step, as does a `branch` or `restore` onto a world whose mass properties differ from the copied ones; the other worlds keep their schedule and step bitwise as without the edit. [Newton parity and edit limits](NewtonFeatureParity.md)
-- Request `observables="contact_f"` to read contact forces, `"body_awake"` to read sleeping state or `"body_parent_f"` to read joint reaction wrenches. A tuple requests several. `body_parent_f` is the inverse dynamics of the solved motion less gravity, `body_wrench` (except on kinematic links, as in Newton) and the contact forces on the link's subtree, so drives, limits and joint torques act through the motion. It requires the serial solver and a model without loop closures, and adds no work unless requested. [Newton feature parity](NewtonFeatureParity.md)
+- Request `observables="contact_f"` to read contact forces, `"body_awake"` to read sleeping state or `"body_parent_f"` to read joint reaction wrenches. A tuple requests several. `body_parent_f` is the inverse dynamics of the solved motion less gravity, `body_wrench` (except on kinematic links, as in Newton) and the contact forces on the link's subtree, so drives, limits and joint torques act through the motion. It requires a model without loop closures and either serial or colored immediate, and adds no work unless requested. [Newton feature parity](NewtonFeatureParity.md)
 - A world needs more constraint rows than `max_rows_per_world` (default 64) when it has many joints, limits, drives and contacts. The `CapacityError` message reports the largest demand; pass that or more as `max_rows_per_world`.
 - The default failure policy raises on a failed step. For serial batches, `on_failure="isolate"` leaves failed worlds flagged in `sim.failed`, and `"reset"` restores them. [Collision](Collision.md)
 - For serial batches using the GPU collision pipeline (`contacts="pipeline"`, or `contacts="auto"` when meshes or convex hulls select it), `collision_pair_budget` caps the aggregate manifold and export buffers across all worlds independently of `max_contact_pairs_per_world`. Exceeding it raises `CapacityError`.

@@ -218,7 +218,7 @@ public final class SteelResidentSolver {
         try self.init(
             model: model, initialState: initialState, producer: nil, bodyTargets: nil,
             worldOrigins: nil, options: options, capacity: capacity, device: device,
-            articulatedContactResponse: configuration.articulatedContactResponse,
+            configuration: configuration,
             failurePolicy: failurePolicy)
     }
 
@@ -234,7 +234,7 @@ public final class SteelResidentSolver {
             model: model, initialState: initialState, producer: producer,
             bodyTargets: bodyTargets, worldOrigins: worldOrigins, options: options,
             capacity: capacity, device: producer.device,
-            articulatedContactResponse: configuration.articulatedContactResponse,
+            configuration: configuration,
             failurePolicy: failurePolicy)
     }
 
@@ -250,14 +250,14 @@ public final class SteelResidentSolver {
             model: model, initialState: initialState, producer: producer,
             bodyTargets: bodyTargets, worldOrigins: worldOrigins, options: options,
             capacity: capacity, device: producer.device,
-            articulatedContactResponse: articulatedContactResponse, failurePolicy: failurePolicy)
+            configuration: SteelSolverConfiguration(articulatedContactResponse: articulatedContactResponse), failurePolicy: failurePolicy)
     }
 
     private init(
         model: SteelModel, initialState: SteelState, producer: RigidContactMetalProducer?,
         bodyTargets: [Int]?, worldOrigins: [F3]?, options: SteelOptions, capacity: SteelCapacity,
         device: MTLDevice,
-        articulatedContactResponse: SteelArticulatedContactResponse,
+        configuration: SteelSolverConfiguration,
         failurePolicy: SteelResidentFailurePolicy
     ) throws {
         guard model.kinematicRotations.isEmpty || producer != nil else {
@@ -275,9 +275,8 @@ public final class SteelResidentSolver {
         self.device = device
         self.failurePolicy = failurePolicy
         solver = try SteelMetalSolver(
-            model: model, options: options, capacity: capacity, device: device,
-            contactStorage: producer == nil ? .compatible : .externalOnly,
-            articulatedContactResponse: articulatedContactResponse)
+            model: model, options: options, configuration: configuration, capacity: capacity, device: device,
+            contactStorage: producer == nil ? .compatible : .externalOnly)
         solver.differentiableCollisionProducer = producer as? RigidContactGPUProducer
         try solver.validateSolveSchedule()
         try solver.uploadChecked(initialState, resetSolverHistory: true)

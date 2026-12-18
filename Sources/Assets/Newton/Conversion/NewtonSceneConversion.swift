@@ -144,9 +144,14 @@ struct NewtonSceneConverter {
         let settings = try SceneCompiler.solverSettings(scene, dt: scene.substepDuration, acceptsColoredSolveMode: acceptsColoredSolveMode) { issue in
             try self.report(issue.feature, issue.location, issue.detail)
         }
+        // Resolve an omitted response after world selection. Only some of a
+        // folder's worlds may contain loops that need immediate response.
+        let inferred = settings.solveMode == .colored && !scene.solver.hasExplicitResponse
+        let response: SteelArticulatedContactResponse = settings.articulatedContactResponse == "propagation"
+            ? .propagation : .immediate
         d.solver = .init(
             options: settings.options,
-            articulatedContactResponse: settings.articulatedContactResponse == "propagation" ? .propagation : .immediate,
+            articulatedContactResponse: inferred ? nil : response,
             solveMode: settings.solveMode
         )
         d.worldCount = try worldCount()

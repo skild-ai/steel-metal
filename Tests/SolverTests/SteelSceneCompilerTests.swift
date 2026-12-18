@@ -460,21 +460,39 @@ final class SteelSceneCompilerTests: XCTestCase {
             func identity(_ shape: Int32) -> Int32? {
                 solver.externalPairIdentities[.init(world: 0, shapeA: shape, shapeB: -1)]
             }
-            let warm = solver.bWarmStore.contents().assumingMemoryBound(to: Float.self)
+            // Sparse warm storage lives in a private buffer. Synchronize its mappings
+            // and copy only the three reserved slots through shared storage.
             let stride = SteelWarmLayout.rowsPerPair
+            let bytes = 3 * stride * MemoryLayout<Float>.stride
+            let staging = try XCTUnwrap(device.makeBuffer(length: bytes, options: .storageModeShared))
+            let warm = staging.contents().assumingMemoryBound(to: Float.self)
+            func copyWarm(from source: MTLBuffer, to destination: MTLBuffer) throws {
+                let command = try XCTUnwrap(solver.queue.makeCommandBuffer())
+                solver.syncSparseMappings(to: command)
+                let blit = try XCTUnwrap(command.makeBlitCommandEncoder())
+                blit.copy(from: source, sourceOffset: 0, to: destination, destinationOffset: 0, size: bytes)
+                blit.endEncoding()
+                command.commit()
+                command.waitUntilCompleted()
+                XCTAssertEqual(command.status, .completed)
+            }
             try prepare([0, 1])
+            try copyWarm(from: solver.bWarmStore, to: staging)
             warm[0] = 3
             warm[stride] = 7
+            try copyWarm(from: staging, to: solver.bWarmStore)
             try prepare([2, 1])  // A new pair precedes a surviving pair.
             XCTAssertEqual(identity(2), 0)
             XCTAssertEqual(identity(1), 1)
             XCTAssertNil(identity(0))
+            try copyWarm(from: solver.bWarmStore, to: staging)
             XCTAssertEqual(warm[0], 0)
             XCTAssertEqual(warm[stride], 7)
             let identities = solver.externalPairIdentities
             let saved = Array(UnsafeBufferPointer(start: warm, count: 3 * stride))
             XCTAssertThrowsError(try prepare([0, 3, 0]))  // Invalid late duplicate.
             XCTAssertEqual(solver.externalPairIdentities, identities)
+            try copyWarm(from: solver.bWarmStore, to: staging)
             XCTAssertEqual(Array(UnsafeBufferPointer(start: warm, count: 3 * stride)), saved)
             try prepare([1])  // Retirement with no replacement must remove the old key.
             XCTAssertNil(identity(2))
@@ -483,6 +501,7 @@ final class SteelSceneCompilerTests: XCTestCase {
             XCTAssertTrue(solver.externalPairIdentities.isEmpty)
             try prepare([1])
             XCTAssertEqual(identity(1), 0)
+            try copyWarm(from: solver.bWarmStore, to: staging)
             XCTAssertEqual(warm[0], 0)
             solver.upload(compiled.initialState, resetSolverHistory: true)
             try prepare([3, 0])

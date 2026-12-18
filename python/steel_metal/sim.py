@@ -259,12 +259,14 @@ class Sim:
     ``target_pos``, ``target_vel``, ``joint_torque`` [worlds, dofs_per_world].
 
     ``solve_mode="serial"`` sweeps each world's rows in order.
-    ``solve_mode="colored"`` runs independent contacts together and batches compatible worlds. Both use the
+    ``solve_mode="colored"`` runs independent constraints together. With
+    ``contact_response="immediate"`` it shares serial's direct closure solve
+    and orders updates to the same articulation. Both schedules use the
     same synchronous control and pose buffers: ``step(n)`` holds inputs across
     all n substeps, and ``step(1)`` exposes the state for the next control update.
     See Documentation/PythonAPI.md for colored mode's feature limits.
 
-    Serial solver configuration (Newton's names, Documentation/Modes.md):
+    Solver configuration (Newton's names, Documentation/Modes.md):
     ``contact_response`` "immediate" or "propagation", ``preset`` "default"
     (Newton ``SolverSteel``'s defaults) or "scene" (an imported model's solver
     block). ``on_failure`` is what a step does
@@ -335,8 +337,6 @@ class Sim:
             solve_mode = getattr(model, "preferred_solve_mode", "serial") if preset == "scene" else "serial"
         if solve_mode not in native.SOLVE_MODE:
             raise InvalidArgumentError("solve_mode must be 'serial' or 'colored'")
-        if solve_mode == "colored" and not 1 <= substeps <= 32:
-            raise InvalidArgumentError("colored solver requires 1–32 substeps")
         if isinstance(substeps, bool) or int(substeps) < 1:
             raise InvalidArgumentError("substeps must be at least 1")
         if isinstance(worlds, bool) or worlds < 1:
@@ -448,6 +448,9 @@ class Sim:
         self.preset, self.on_failure = preset, on_failure
         info = self._info()
         self.contact_response = {0: "immediate", 1: "propagation"}[info.contact_response]
+        if self.solve_mode == "colored" and self.contact_response == "propagation" and substeps > 32:
+            self.close()
+            raise InvalidArgumentError("colored solver requires 1–32 substeps")
         self.worlds = int(info.worlds)
         if world_parameters is not None and world_parameters.gravity is not None:
             self.set_gravity(world_parameters.gravity)
@@ -894,7 +897,7 @@ class Sim:
         n = self.substeps if substeps is None else int(substeps)
         if n < 1:
             raise InvalidArgumentError("substeps must be at least 1")
-        if self.solve_mode == "colored":
+        if self.solve_mode == "colored" and self.contact_response == "propagation":
             if not wait:
                 raise UnsupportedModelError("asynchronous stepping is unavailable with the colored solver")
             if n > 32:
@@ -1114,7 +1117,7 @@ class Sim:
         subtree; drives, limits and joint torques act through the motion. A sleeping link keeps its
         last value. ``reset``, ``reset_history`` and ``set_state`` zero the affected worlds;
         ``branch`` and ``restore`` copy it with the rest of the state. Request it with
-        ``observables="body_parent_f"`` (serial solver).
+        ``observables="body_parent_f"`` (serial or colored immediate, without loop closures).
         """
         self._check_open()
         if "body_parent_f" not in self._buffers:

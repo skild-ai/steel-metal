@@ -33,12 +33,12 @@ public struct CompiledScene {
     public var model: SteelModel
     /// Solver options: the description's, with the contact margin and free-body damping written.
     public var options: SteelOptions
-    /// The authored schedule. A colored scene uses a packed colored step.
+    /// The authored schedule. Colored propagation uses a packed step.
     public let solveMode: SteelSolveMode
     public let articulatedContactResponse: SteelArticulatedContactResponse
-    /// Response configuration for the serial CPU or Metal solver.
+    /// Schedule and articulated contact response requested by the scene.
     public var configuration: SteelSolverConfiguration {
-        SteelSolverConfiguration(articulatedContactResponse: articulatedContactResponse)
+        SteelSolverConfiguration(solveMode: solveMode, articulatedContactResponse: articulatedContactResponse)
     }
     /// Initial state: the joints' positions and velocities and the drive targets.
     public let initialState: SteelState
@@ -185,7 +185,8 @@ extension CompiledScene {
         func makeSolver() throws -> any SteelSolving {
             try backend.makeSolver(
                 model: model, state: state, options: options, capacity: capacity,
-                contacts: contacts, articulatedContactResponse: articulatedContactResponse)
+                mode: solveMode, contacts: contacts, articulatedContactResponse: articulatedContactResponse,
+                frameDuration: Float(dt * Double(substeps)), substeps: substeps)
         }
         var solver = try makeSolver()
         for frame in 0..<frames {

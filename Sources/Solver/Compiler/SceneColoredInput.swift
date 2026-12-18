@@ -26,6 +26,10 @@ extension SceneCompiler {
         input.framesPerSecond = 1 / description.timing.frameDuration
         input.substeps = description.timing.substeps
         let solver = description.solver.options
+        if !topology.loops.isEmpty && (solver.closureDirectSolve || solver.closureEigenbasis) {
+            throw ColoredSceneError.unsupported(
+                "closureDirectSolve and closureEigenbasis require immediate response for scenes with loops")
+        }
         input.iterations = solver.iterations
 
         // Joints go over tree by tree, parents first, then the loop closures.

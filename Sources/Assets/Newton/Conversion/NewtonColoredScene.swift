@@ -12,6 +12,14 @@ import Solver
 /// hulls go over as exported, and the `solver` block's options by their Steel names.
 extension ColoredSceneInput {
     public init(newtonScene scene: SteelScene) throws {
+        try self.init(newtonScene: scene, responseOverride: nil)
+    }
+
+    package init(newtonScene scene: SteelScene, responseOverride: SteelArticulatedContactResponse?) throws {
+        guard !scene.requiresImmediateClosures else {
+            throw ColoredSceneError.unsupported(
+                "closureDirectSolve and closureEigenbasis require immediate response for scenes with loops")
+        }
         self.init(name: scene.folder.lastPathComponent)
         let document = scene.document, bodies = scene.bodies, joints = scene.joints
         localWorldCount = max(document.worlds?.count ?? 1, 1)
@@ -23,7 +31,12 @@ extension ColoredSceneInput {
             throw ColoredSceneError.unsupported("solver.iterations differs from the top-level iterations")
         }
         iterations = document.iterations
-        options = try Options(newtonSolver: scene.solver)
+        var solver = scene.solver
+        if let responseOverride {
+            solver.raw["solve_mode"] = .string("colored")
+            solver.raw["articulated_contact_response"] = .string(responseOverride.rawValue)
+        }
+        options = try Options(newtonSolver: solver)
         try scene.validateTorsionDevice(propagation: true)
         let augmentedDrives = !options.driveRows
         let jointFrictionEnabled = scene.solver.bool("enable_joint_friction") ?? false

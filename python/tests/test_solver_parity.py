@@ -289,13 +289,129 @@ def test_local_gravity_edit_wakes_only_changed_world(mode):
         np.testing.assert_allclose(sim.joint_qd.numpy()[:, 0], [0., .02], atol=2e-6)
 
 
-def test_colored_reports_its_propagation_response_and_rejects_explicit_immediate():
+@pytest.mark.parametrize("response", ["propagation", "immediate"])
+def test_colored_reports_explicit_response(response):
     model = sm.Model().add_articulation([sm.Link(joint="free", shape=sm.Sphere(.05))])
-    with sm.Sim(model, 1, solve_mode="colored", contact_response="propagation") as sim:
-        assert sim.contact_response == "propagation"
+    with sm.Sim(model, 1, solve_mode="colored", contact_response=response) as sim:
+        assert sim.contact_response == response
         sim.step(1)
-    with pytest.raises(sm.InvalidArgumentError, match="requires the propagation"):
-        sm.Sim(model, 1, solve_mode="colored", contact_response="immediate")
+
+
+@pytest.mark.parametrize("nesterov", [False, True])
+def test_colored_immediate_preserves_shared_contact_order(nesterov):
+    # Each stack couples two articulations through a frictional contact.
+    # Between stacks there are no dependencies. Use different slip velocities
+    # to exercise world-wide friction and momentum decisions.
+    model = sm.Model(ground=sm.Ground())
+    for x in range(4):
+        for z in (.099, .298):
+            model.add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1),
+                                            parent_anchor=sm.Pose((x, 0., z)))])
+    def run(mode):
+        with sm.Sim(model, 2, dt=1/720, iterations=4, nesterov=nesterov,
+                    solve_mode=mode, contact_response="immediate") as sim:
+            v = np.zeros_like(sim.joint_qd.numpy())
+            v[:, ::6] = np.arange(8) * .04
+            v[1] *= -1
+            sim.set_state(sim.joint_q.numpy().copy(), v)
+            history = []
+            for _ in range(6):
+                sim.step(3)
+                history.append(np.hstack([sim.joint_q.numpy(), sim.joint_qd.numpy()]))
+            return np.stack(history)
+    reference = run("serial")
+    assert np.isfinite(reference).all()
+    np.testing.assert_array_equal(run("colored"), reference)
+
+
+@pytest.mark.parametrize("bodies,worlds,settings", [
+    # One worker per articulation, separate velocity pass.
+    (3, 1, dict(velocity_iterations=2, nesterov=True)),
+    # Exercise coupled friction, wrench contacts, and persistent point history.
+    (16, 1, dict(friction_law="bisection", nesterov=True)),
+    (16, 1, dict(friction_law="material", nesterov=True)),
+    (16, 1, dict(contact_warmstart=True)),
+    # Packed lanes, wrapped color window and device-resident impulses, respectively.
+    (4, 32, dict(nesterov=True)),
+    (64, 1, dict(max_rows_per_world=2048, nesterov=True)),
+    (4, 1, dict(max_rows_per_world=9000, nesterov=True)),
+])
+def test_colored_immediate_layout_and_friction_parity(bodies, worlds, settings):
+    model = sm.Model(ground=sm.Ground())
+    for i in range(bodies):
+        pos = ((i % 8) * .4, (i // 16) * .4, .098 + ((i // 8) % 2) * .199)
+        model.add_articulation([sm.Link(joint="free", shape=sm.Box((.1, .1, .1)), mass=1.,
+                                        inertia=(.01, .01, .01), parent_anchor=sm.Pose(pos))])
+    slip = np.random.default_rng(142).normal(0, .1, (worlds, bodies))
+
+    def run(mode):
+        with sm.Sim(model, worlds, dt=1/720, iterations=4, solve_mode=mode,
+                    contact_response="immediate", **settings) as sim:
+            v = sim.joint_qd.numpy().copy()
+            v[:, ::6] = slip
+            sim.set_state(sim.joint_q.numpy().copy(), v)
+            history = []
+            for _ in range(5):
+                sim.step(3, wait=False)
+                sim.step(3, wait=False)
+                sim.synchronize()
+                history.append(np.hstack([sim.joint_q.numpy(), sim.joint_qd.numpy()]))
+            return np.stack(history)
+
+    reference = run("serial")
+    assert np.isfinite(reference).all()
+    np.testing.assert_array_equal(run("colored"), reference)
+
+
+def test_colored_immediate_factor_row_linkage_matches_serial():
+    # An iterative hinge and two mimics exercise the closure residual's
+    # scalar reduction inside a cooperative solve. Both schedules must use
+    # the same accumulation order even when the sparse row has padding.
+    source = Path(__file__).resolve().parents[2] / "Tests" / "AssetsTests" / "Fixtures" / "linkages"
+    model = sm.load(source)
+
+    def run(mode):
+        with sm.Sim(model, 1, preset="scene", solve_mode=mode, contact_response="immediate",
+                    max_rows_per_world=512, dt=1/720, iterations=4, nesterov=True) as sim:
+            history = []
+            for _ in range(70):
+                sim.step(12)
+                history.append(np.hstack([sim.joint_q.numpy(), sim.joint_qd.numpy()]))
+            return np.stack(history)
+
+    reference = run("serial")
+    assert np.isfinite(reference).all()
+    np.testing.assert_array_equal(run("colored"), reference)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_colored_immediate_direct_closure_scene(tmp_path, explicit):
+    source = Path(__file__).resolve().parents[2] / "Tests" / "AssetsTests" / "Fixtures" / "linkages"
+    shutil.copytree(source, tmp_path / "scene")
+    path = tmp_path / "scene" / "scene.json"
+    scene = json.loads(path.read_text())
+    scene.setdefault("solver", {}).update(solve_mode="colored")
+    if explicit:
+        scene["solver"]["articulated_contact_response"] = "immediate"
+    else:
+        scene["solver"].pop("articulated_contact_response", None)
+    scene.setdefault("steel_metal_solver", {}).update(closureDirectSolve=True)
+    path.write_text(json.dumps(scene))
+    model = sm.load(path)
+
+    def run(mode, response=None):
+        with sm.Sim(model, 1, preset="scene", solve_mode=mode, contact_response=response,
+                    dt=1/720, iterations=4, nesterov=True) as sim:
+            assert sim.solve_mode == (mode or "colored")
+            assert sim.contact_response == "immediate"
+            sim.step(12)
+            return np.hstack([sim.joint_q.numpy(), sim.joint_qd.numpy()])
+
+    reference = run("serial")
+    np.testing.assert_array_equal(run(None), reference)
+    np.testing.assert_array_equal(run("colored", "auto"), reference)
+    with pytest.raises(sm.UnsupportedModelError, match="closureDirectSolve"):
+        sm.Sim(model, 1, preset="scene", solve_mode="colored", contact_response="propagation")
 
 
 @pytest.mark.parametrize("mode,source", [("serial","built-in"), ("serial","pipeline"), ("colored","auto")])
@@ -585,6 +701,40 @@ def test_scene_overflow_warning_key_is_accepted_and_ignored(tmp_path, mode):
     with sm.Sim(sm.load(path), 1, preset="scene") as sim:
         sim.step()
         assert not sim.constraint_overflow.any()
+
+
+@pytest.mark.parametrize("option", ["closureDirectSolve", "closureEigenbasis"])
+@pytest.mark.parametrize("setting", [{"propagation_constraint_max": 32}, {"contact_compliance": True}])
+def test_colored_auto_ignores_unused_closure_options(tmp_path, option, setting):
+    source = Path(__file__).resolve().parents[2] / "Tests" / "AssetsTests" / "Fixtures" / "d6"
+    shutil.copytree(source, tmp_path / "scene")
+    path = tmp_path / "scene" / "scene.json"
+    scene = json.loads(path.read_text())
+    scene.setdefault("solver", {}).update(solve_mode="colored", **setting)
+    scene.setdefault("steel_metal_solver", {})[option] = True
+    path.write_text(json.dumps(scene))
+    model = sm.load(path)
+    for response in (None, "auto"):
+        with sm.Sim(model, 1, preset="scene", contact_response=response) as sim:
+            assert sim.contact_response == "propagation"
+            sim.step(3)
+            assert np.isfinite(sim.joint_q.numpy()).all()
+
+
+@pytest.mark.parametrize("key", ["contact_response", "articulated_contact_response"])
+def test_colored_immediate_folder_without_loops(tmp_path, key):
+    source = Path(__file__).resolve().parents[2] / "Tests" / "AssetsTests" / "Fixtures" / "d6"
+    shutil.copytree(source, tmp_path / "scene")
+    path = tmp_path / "scene" / "scene.json"
+    scene = json.loads(path.read_text())
+    scene.setdefault("solver", {}).update(solve_mode="colored", **{key: "immediate"})
+    path.write_text(json.dumps(scene))
+    with sm.Sim(sm.load(path), 1, preset="scene", substeps=33, observables="body_parent_f") as sim:
+        assert sim.solve_mode == "colored"
+        assert sim.contact_response == "immediate"
+        sim.step(wait=False)
+        sim.synchronize()
+        assert np.isfinite(sim.body_parent_f.numpy()).all()
 
 
 @pytest.mark.parametrize("response", [None, "propagation"])

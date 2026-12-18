@@ -265,7 +265,7 @@ extension ColoredSceneInput {
 
         if (solver.closureDirectSolve || solver.closureEigenbasis) && !model.closureBodyA.isEmpty {
             throw ColoredSceneError.unsupported(
-                "closureDirectSolve and closureEigenbasis are only supported in serial solve mode")
+                "closureDirectSolve and closureEigenbasis require contact_response='immediate'")
         }
         if model.hasContactTorsion {
             try SteelContactTorsion.requireFixedNormal(solver)

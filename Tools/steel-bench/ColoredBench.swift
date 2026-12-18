@@ -41,7 +41,9 @@ let coloredUsage = """
       --track <body> <file>   write that body's pose after every frame of the last scene
     """
 
-func runColoredBench(_ commandLine: [String]) -> Never {
+func runColoredBench(
+    _ commandLine: [String], firstScene: SteelScene?, responseOverride: SteelArticulatedContactResponse?
+) -> Never {
     func fail(_ message: String) -> Never {
         FileHandle.standardError.write(Data("steel-bench: \(message)\n".utf8))
         exit(2)
@@ -122,10 +124,10 @@ func runColoredBench(_ commandLine: [String]) -> Never {
                      Double(device.currentAllocatedSize) / 1048576,
                      Double(device.recommendedMaxWorkingSetSize) / 1048576))
     }
-    for folder in folders {
+    for (index, folder) in folders.enumerated() {
         do {
-            let source = try SteelScene.load(from: URL(fileURLWithPath: folder))
-            var input = try ColoredSceneInput(newtonScene: source)
+            let source = try (index == 0 ? firstScene : nil) ?? SteelScene.load(from: URL(fileURLWithPath: folder))
+            var input = try ColoredSceneInput(newtonScene: source, responseOverride: responseOverride)
             for issue in input.issues { FileHandle.standardError.write(Data("note: \(issue)\n".utf8)) }
             if let reduction { input.options.contactReductionPolicy = reduction }
             if let convergenceEpsilon { input.options.convergenceEpsilon = Double(convergenceEpsilon) }
