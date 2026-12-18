@@ -832,6 +832,11 @@ final class SteelMetalSolverTests: XCTestCase {
         model.groundEnabled = false
         model.contactBodyOfShape = [0, -1]
         var options = SteelOptions()
+        // Exercise the six patch slots we seed below. The Newton defaults
+        // use point contacts and skip reads from the warm store.
+        options.frictionModel = .steelMetal
+        options.patchWrenchContacts = true
+        options.contactWarmStart = true
         options.iterations = 0
         options.velocityIterations = 0
         options.contactRegularization = 0
@@ -861,6 +866,7 @@ final class SteelMetalSolverTests: XCTestCase {
             capacity: capacity)
         var cpuState = SteelState(model: model)
         try cpu.step(&cpuState, contacts: stream, dt: 1.0 / 60.0)
+        XCTAssertEqual(Array(cpu.rowIdentity[0].prefix(patch.count)), Array(patch))
         for row in patch { cpu.warmLambda[row] = Float(row - 23) * 0.1 }
         cpuState.q[2] = 0.12
         cpuState.qd = Array(repeating: 0, count: model.dofCount)
@@ -882,6 +888,8 @@ final class SteelMetalSolverTests: XCTestCase {
         var metalState = SteelState(model: model)
         metal.upload(metalState)
         try metal.run(steps: 1, dt: 1.0 / 60.0, contacts: stream)
+        let metadata = metal.bRowBlockMeta.contents().assumingMemoryBound(to: Int32.self)
+        XCTAssertEqual((0..<patch.count).map { Int(metadata[8 * $0 + 4]) }, Array(patch))
         let warm = metal.bWarmStore.contents()
             .assumingMemoryBound(to: Float.self)
         for row in patch { warm[row] = Float(row - 23) * 0.1 }
