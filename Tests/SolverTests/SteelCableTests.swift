@@ -1611,6 +1611,129 @@ final class SteelCableTests: XCTestCase {
                 "extensible cable body \(b) angularVelocity mismatch")
         }
     }
+
+    func testRodTreeAngularFrictionEligibilityAndLiveOverrides() throws {
+        // 1. Cable + independent free sphere in an otherwise RodTree-eligible propagation world,
+        //    with rolling friction set ONLY on the ground (bodyAngularFriction stays zero).
+        //    RodTree must not be selected; fallback must preserve rolling resistance and match CPU.
+        var desc = SceneDescription(name: "cable_plus_rolling_sphere")
+        desc.gravity = SIMD3(0, 0, -9.81)
+        desc.shapes.append(.ground(friction: 0.8))
+        desc.solver.articulatedContactResponse = .propagation
+        _ = desc.addCable(
+            name: "cable",
+            points: [SIMD3(0, 1.0, 0.5), SIMD3(0.2, 1.0, 0.5), SIMD3(0.4, 1.0, 0.5)],
+            pinStart: true, radius: 0.012, density: 1000,
+            material: .init(stretchRigidity: 1e4, bendRigidity: 1.0, twistRigidity: 1.0)
+        )
+        let radius = 0.1
+        let mass = 1.0
+        let inertia = 0.4 * mass * radius * radius
+        let sphereBody = desc.bodies.count
+        desc.bodies.append(.init(name: "sphere", mass: mass, inertia: [inertia, 0, 0, 0, inertia, 0, 0, 0, inertia]))
+        desc.joints.append(.init(
+            name: "sphere_free", kind: .free, parent: nil, child: sphereBody,
+            parentFrame: .init(position: SIMD3(0, 0, radius)), childFrame: .identity))
+        var sphereShape = SceneDescription.Shape(
+            name: "sphere_geom", body: sphereBody, geometry: .sphere(radius: radius))
+        sphereShape.material.friction = 0.8
+        sphereShape.material.restitution = 0
+        desc.shapes.append(sphereShape)
+
+        let compiled = try SceneCompiler.compile(desc)
+        var opts = compiled.options
+        opts.contactRegularization = 0
+        opts.angularDamping = 0
+        opts.iterations = 10
+        let dt: Float = 1.0 / 240.0
+
+        // Baseline without any angular friction uses RodTree.
+        let cleanGpu = try SteelMetalSolver(
+            model: compiled.model, options: opts, capacity: compiled.capacity,
+            articulatedContactResponse: .propagation)
+        XCTAssertNotNil(cleanGpu.rodTree, "Cable + free sphere without angular friction should use RodTree")
+
+        // Live option overrides for free-rigid angular friction must be rejected on an active RodTree.
+        cleanGpu.upload(compiled.initialState, resetSolverHistory: true)
+        cleanGpu.options.freeRigidRollingFriction = 0.2
+        XCTAssertThrowsError(try cleanGpu.run(steps: 1, dt: dt)) { error in
+            guard case SteelConfigurationError.unsupported = error else {
+                return XCTFail("Expected SteelConfigurationError.unsupported, got \(error)")
+            }
+        }
+        cleanGpu.options.freeRigidRollingFriction = nil
+        cleanGpu.options.freeRigidTorsionalFriction = 0.2
+        XCTAssertThrowsError(try cleanGpu.run(steps: 1, dt: dt)) { error in
+            guard case SteelConfigurationError.unsupported = error else {
+                return XCTFail("Expected SteelConfigurationError.unsupported, got \(error)")
+            }
+        }
+        cleanGpu.options.freeRigidTorsionalFriction = nil
+
+        // Option-level overrides at construction must also disqualify RodTree.
+        var rollingOpt = opts
+        rollingOpt.freeRigidRollingFriction = 0.2
+        XCTAssertFalse(
+            SteelMetalRodTree.isEligible(
+                model: compiled.model, options: rollingOpt, response: .propagation, observables: []))
+        var torsionalOpt = opts
+        torsionalOpt.freeRigidTorsionalFriction = 0.2
+        XCTAssertFalse(
+            SteelMetalRodTree.isEligible(
+                model: compiled.model, options: torsionalOpt, response: .propagation, observables: []))
+
+        // Ground-only rolling friction (bodyAngularFriction all zero) must fall back from RodTree
+        // and decelerate the rolling sphere identically to CPU.
+        var groundRollModel = compiled.model
+        XCTAssertTrue(groundRollModel.bodyAngularFriction.allSatisfy { $0 == .zero })
+        groundRollModel.groundAngularFriction = SIMD2<Float>(0, 0.25)
+
+        let gpuRoll = try SteelMetalSolver(
+            model: groundRollModel, options: opts, capacity: compiled.capacity,
+            articulatedContactResponse: .propagation)
+        XCTAssertNil(gpuRoll.rodTree, "Ground-only rolling friction must disqualify RodTree")
+        let cpuRoll = SteelCPUSolver(
+            model: groundRollModel, options: opts, capacity: compiled.capacity,
+            articulatedContactResponse: .propagation)
+
+        // Start sphere rolling along +X without slip (vx = omega_y * R).
+        let sphereDofStart = Int(groundRollModel.jointQdStart[sphereBody])
+        var initial = compiled.initialState
+        initial.qd[sphereDofStart + 0] = 1.0
+        initial.qd[sphereDofStart + 4] = 1.0 / Float(radius)
+
+        var sClean = initial
+        cleanGpu.upload(sClean, resetSolverHistory: true)
+        try cleanGpu.run(steps: 40, dt: dt)
+        cleanGpu.download(into: &sClean)
+
+        var sGpuRoll = initial
+        gpuRoll.upload(sGpuRoll, resetSolverHistory: true)
+        try gpuRoll.run(steps: 40, dt: dt)
+        gpuRoll.download(into: &sGpuRoll)
+
+        var sCpuRoll = initial
+        for _ in 0..<40 {
+            try cpuRoll.stepChecked(&sCpuRoll, dt: dt)
+        }
+
+        XCTAssertLessThan(
+            sGpuRoll.qd[sphereDofStart + 0], sClean.qd[sphereDofStart + 0] - 0.1,
+            "Ground-only rolling friction must visibly slow the free sphere on the fallback path")
+        XCTAssertEqual(
+            sGpuRoll.qd[sphereDofStart + 0], sCpuRoll.qd[sphereDofStart + 0], accuracy: 5e-3,
+            "Ground-only rolling friction fallback must match CPU")
+        XCTAssertEqual(
+            sGpuRoll.qd[sphereDofStart + 4], sCpuRoll.qd[sphereDofStart + 4], accuracy: 5e-2,
+            "Ground-only rolling angular velocity must match CPU")
+
+        // Static-shape angular friction must also disqualify RodTree.
+        var staticRollModel = compiled.model
+        staticRollModel.staticAngularFriction = [SIMD2<Float>(0, 0.2)]
+        XCTAssertFalse(
+            SteelMetalRodTree.isEligible(
+                model: staticRollModel, options: opts, response: .propagation, observables: []))
+    }
 }
 
 private extension SteelState {

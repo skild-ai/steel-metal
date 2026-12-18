@@ -56,6 +56,9 @@ final class SteelMetalRodTree {
         if options.contactFrictionGapMax.isFinite {
             return "RodTree fast path does not support finite contactFrictionGapMax"
         }
+        if options.freeRigidTorsionalFriction != nil || options.freeRigidRollingFriction != nil {
+            return "RodTree fast path does not support free-rigid angular friction overrides"
+        }
         return nil
     }
 
@@ -76,7 +79,7 @@ final class SteelMetalRodTree {
               model.groundRestitution == 0,
               !model.bodyRestitution.contains(where: { $0 > 0 }),
               !model.staticRestitution.contains(where: { $0 > 0 }),
-              !model.bodyAngularFriction.contains(where: { $0.x > 0 || $0.y > 0 }),
+              !SteelMetalSolver.hasFreeAngularMaterials(model: model, options: options),
               !model.jointFriction.contains(where: { $0 > 0 }),
               !model.jointFrictionLoadCoefficient.contains(where: { $0 > 0 }),
               !model.velocityLimit.contains(where: { $0 > 0 && $0.isFinite })
