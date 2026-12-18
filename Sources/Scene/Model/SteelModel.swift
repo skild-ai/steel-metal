@@ -20,15 +20,16 @@ public enum SteelJointType: Int32, Sendable {
     case free = 3
     case ball = 4
     case d6 = 5
+    case cable = 6
 
     package var hasScalarCoordinates: Bool { self == .revolute || self == .prismatic || self == .d6 }
 
-    /// Static coordinate count. For D6, use the joint or model instance.
+    /// Static coordinate count. For D6 and cable, use the joint or model instance.
     public var coordCount: Int {
         switch self {
         case .prismatic, .revolute: return 1
         case .fixed, .d6: return 0
-        case .free: return 7
+        case .free, .cable: return 7
         case .ball: return 4
         }
     }
@@ -37,7 +38,7 @@ public enum SteelJointType: Int32, Sendable {
         switch self {
         case .prismatic, .revolute: return 1
         case .fixed, .d6: return 0
-        case .free: return 6
+        case .free, .cable: return 6
         case .ball: return 3
         }
     }
@@ -60,8 +61,26 @@ public struct SteelJoint: Sendable {
     /// D6 axes in parent anchor coordinates, with translations first.
     public var d6Axes: [F3]
     public var d6LinearDofCount: Int
-    public var coordinateCount: Int { type == .d6 ? d6Axes.count : type.coordCount }
-    public var dofCount: Int { type == .d6 ? d6Axes.count : type.dofCount }
+    /// For `.cable`, `true` selects the 3-DOF inextensible (4q, 3qd) variant; `false` selects 6-DOF extensible (7q, 6qd).
+    public var cableInextensible: Bool = false
+    /// Structural rest rotation for `.cable` joints (child anchor relative to parent anchor).
+    public var restRotation: Quat = Quat(real: 1, imag: .zero)
+    /// Optional Dahl hysteresis parameters for `.cable` joints (0 disables hysteresis).
+    public var dahlEpsMax: Float = 0
+    public var dahlTau: Float = 0
+    /// Optional per-DOF stiffness/damping overrides for `.cable` joints (length 6 or 3).
+    public var cableStiffness: [Float]? = nil
+    public var cableDamping: [Float]? = nil
+    public var coordinateCount: Int {
+        if type == .d6 { return d6Axes.count }
+        if type == .cable { return cableInextensible ? 4 : 7 }
+        return type.coordCount
+    }
+    public var dofCount: Int {
+        if type == .d6 { return d6Axes.count }
+        if type == .cable { return cableInextensible ? 3 : 6 }
+        return type.dofCount
+    }
     /// Rest coordinate for a scalar spring.
     public var springReference: Float = 0
     /// Multiplier on the magnitude of the unconstrained transmitted joint wrench.
@@ -116,7 +135,7 @@ public struct SteelJoint: Sendable {
                 && passiveDamping.isFinite && passiveDamping >= 0)
         precondition(
             (passiveStiffness == 0 && passiveDamping == 0)
-                || type == .ball || type == .revolute || type == .prismatic || type == .d6)
+                || type == .ball || type == .revolute || type == .prismatic || type == .d6 || type == .cable)
         precondition(type != .ball || passiveStiffness == 0, "a ball joint takes passive damping but no passive stiffness")
         self.passiveStiffness = passiveStiffness
         self.passiveDamping = passiveDamping
@@ -365,6 +384,38 @@ package struct SteelContactFeatureSlots {
     }
 }
 
+/// Constitutive parameters for a 6-DOF loop-closing elastic cable joint.
+public struct SteelCableClosure: Sendable, Equatable {
+    public var parentAnchorRotation: Quat
+    public var childAnchorRotation: Quat
+    public var restRotation: Quat
+    /// 6-DOF stiffness [shearX, shearY, stretchZ, bendX, bendY, twistZ].
+    public var stiffness: [Float]
+    /// 6-DOF damping [shearX, shearY, stretchZ, bendX, bendY, twistZ].
+    public var damping: [Float]
+    public var dahlEpsMax: Float
+    public var dahlTau: Float
+
+    public init(
+        parentAnchorRotation: Quat = Quat(real: 1, imag: .zero),
+        childAnchorRotation: Quat = Quat(real: 1, imag: .zero),
+        restRotation: Quat = Quat(real: 1, imag: .zero),
+        stiffness: [Float],
+        damping: [Float],
+        dahlEpsMax: Float = 0,
+        dahlTau: Float = 0
+    ) {
+        precondition(stiffness.count == 6 && damping.count == 6)
+        self.parentAnchorRotation = parentAnchorRotation.normalized
+        self.childAnchorRotation = childAnchorRotation.normalized
+        self.restRotation = restRotation.normalized
+        self.stiffness = stiffness
+        self.damping = damping
+        self.dahlEpsMax = dahlEpsMax
+        self.dahlTau = dahlTau
+    }
+}
+
 /// A loop-closure constraint in single-replica Steel body indices
 /// (bodyA == -1 pins to the world). Compiled scenes with joint graphs keep
 /// a spanning forest as the Featherstone tree and express the remaining
@@ -378,6 +429,8 @@ public struct SteelLoopClosure: Sendable {
     public var enabled: Bool
     /// The hinge line in each body frame; the parent axis is world-space when bodyA is -1.
     public var hingeAxes: (parent: F3, child: F3)?
+    /// Optional 6-DOF elastic cable closure parameters (emits 6 compliant bilateral rows).
+    public var cable: SteelCableClosure?
     /// Isotropic inertia of relative angular motion: T = armature/2 * |ωB−ωA|².
     /// Ball closures retain this physical inertia across articulation boundaries.
     /// A weld has no relative angular DOF and must use zero armature.
@@ -400,6 +453,7 @@ public struct SteelLoopClosure: Sendable {
         fracture: Float = .infinity,
         fractureLinear: Bool = false,
         hingeAxes: (parent: F3, child: F3)? = nil,
+        cable: SteelCableClosure? = nil,
         enabled: Bool = true
     ) {
         self.bodyA = bodyA
@@ -408,6 +462,7 @@ public struct SteelLoopClosure: Sendable {
         self.rB = rB
         self.lockRotation = lockRotation
         self.enabled = enabled
+        self.cable = cable
         if let hingeAxes {
             precondition(!lockRotation && armature == 0 && passiveDamping == 0)
             precondition(simd_length_squared(hingeAxes.parent) > 0 && simd_length_squared(hingeAxes.child) > 0)
@@ -1032,6 +1087,11 @@ public struct SteelModel: Sendable {
     public var jointXc: [Transform]
     public var jointAxis: [F3]
     public var jointD6LinearDofCount: [Int32]
+    /// Structural rest rotation per joint (identity for non-cable joints).
+    public var jointRestQ: [Quat] = []
+    /// Optional Dahl hysteresis parameters per joint (0 disables hysteresis).
+    public var jointDahlEpsMax: [Float] = []
+    public var jointDahlTau: [Float] = []
     /// D6 axis (zero for other joint kinds).
     public var jointDofAxis: [F3]
     // Only Newton D6 joints with two angular axes need a converted angular basis. Keep
@@ -1223,6 +1283,64 @@ public struct SteelModel: Sendable {
     /// it; without this it would weld its placeholder body on the first step.
     public var closureStartsReleased: [Int32] = []
     public var closureWorldStart: [Int32] = [0]
+    // Cable loop-closure constitutive data (empty when no cable closures exist).
+    public var closureIsCable: [Int32] = []
+    public var closureCableParentRot: [Quat] = []
+    public var closureCableChildRot: [Quat] = []
+    public var closureCableRestQ: [Quat] = []
+    public var closureCableKe: [Float] = []
+    public var closureCableKd: [Float] = []
+    public var closureCableDahlEpsMax: [Float] = []
+    public var closureCableDahlTau: [Float] = []
+
+    /// True when the model contains any tree cable joint or cable loop closure.
+    public var hasCableJoints: Bool {
+        jointType.contains(SteelJointType.cable.rawValue) || closureIsCable.contains(1)
+    }
+
+    /// True when any cable joint or cable closure has Dahl hysteresis enabled.
+    public var hasDahlHysteresis: Bool {
+        jointDahlTau.contains(where: { $0 > 0 }) || closureCableDahlTau.contains(where: { $0 > 0 })
+    }
+
+    /// True when joint `j` is an inextensible 3-DOF cable joint (4q, 3qd).
+    @inline(__always)
+    public func jointIsInextensibleCable(_ j: Int) -> Bool {
+        jointType[j] == SteelJointType.cable.rawValue && (jointQdStart[j + 1] - jointQdStart[j]) == 3
+    }
+
+    /// True when joint `j` is an extensible 6-DOF cable joint (7q, 6qd).
+    @inline(__always)
+    public func jointIsExtensibleCable(_ j: Int) -> Bool {
+        jointType[j] == SteelJointType.cable.rawValue && (jointQdStart[j + 1] - jointQdStart[j]) == 6
+    }
+
+    /// Per-articulation flag: pure full-spatial cable tree (only FREE and 6-DOF CABLE joints, at least one CABLE).
+    public func articulationIsSpatialCable(_ art: Int) -> Bool {
+        let j0 = Int(articulationJointStart[art])
+        let j1 = Int(articulationJointStart[art + 1])
+        var hasCable = false
+        for j in j0..<j1 {
+            let t = jointType[j]
+            if t == SteelJointType.cable.rawValue {
+                if jointQdStart[j + 1] - jointQdStart[j] != 6 { return false }
+                hasCable = true
+            } else if t != SteelJointType.free.rawValue {
+                return false
+            }
+        }
+        return hasCable
+    }
+
+    /// Per-articulation flag: contains at least one inextensible 3-DOF cable joint (uses carried body momenta).
+    public func articulationIsInextensibleCable(_ art: Int) -> Bool {
+        let j0 = Int(articulationJointStart[art])
+        let j1 = Int(articulationJointStart[art + 1])
+        for j in j0..<j1 where jointIsInextensibleCable(j) {
+            return true
+        }
+        return false
+    }
 
     /// Initial generalized coordinates (assembled from joint anchors so a
     /// freshly-reset state reproduces the authored pose).
@@ -1336,7 +1454,10 @@ public struct SteelModel: Sendable {
                     jointXc.append(joint.childAnchor)
                     jointAxis.append(simd_normalize(joint.axis))
 
-                    jointD6LinearDofCount.append(Int32(joint.d6LinearDofCount))
+                    jointD6LinearDofCount.append(Int32(joint.type == .cable ? (joint.cableInextensible ? 0 : 3) : joint.d6LinearDofCount))
+                    jointRestQ.append(joint.restRotation.normalized)
+                    jointDahlEpsMax.append(joint.dahlEpsMax)
+                    jointDahlTau.append(joint.dahlTau)
                     let nq = joint.coordinateCount
                     let nqd = joint.dofCount
                     q += nq
@@ -1349,11 +1470,13 @@ public struct SteelModel: Sendable {
                         armature.append(joint.armature)
                         targetKe.append(joint.targetKe)
                         targetKd.append(joint.targetKd)
-                        passiveStiffness.append(joint.passiveStiffness)
-                        passiveDamping.append(joint.passiveDamping)
+                        let pk = joint.cableStiffness.map { $0[k] } ?? joint.passiveStiffness
+                        let pc = joint.cableDamping.map { $0[k] } ?? joint.passiveDamping
+                        passiveStiffness.append(pk)
+                        passiveDamping.append(pc)
                         springReference.append(joint.springReference)
                         jointFrictionLoadCoefficient.append(joint.frictionLoadCoefficient)
-                        jointFriction.append(joint.type == .free ? 0 : joint.friction)
+                        jointFriction.append(joint.type == .free || joint.type == .cable ? 0 : joint.friction)
                         initialTargetPos.append(joint.targetPosition)
                         initialTargetVel.append(joint.targetVelocity)
                         effortLimit.append(joint.effortLimit)
@@ -1369,6 +1492,12 @@ public struct SteelModel: Sendable {
                     case .fixed: break
                     case .ball: initialQ.append(contentsOf: [0, 0, 0, 1])
                     case .d6: initialQ.append(contentsOf: Array(repeating: 0, count: nq))
+                    case .cable:
+                        if joint.cableInextensible {
+                            initialQ.append(contentsOf: [0, 0, 0, 1])
+                        } else {
+                            initialQ.append(contentsOf: [0, 0, 0, 0, 0, 0, 1])
+                        }
                     case .free:
                         let t = joint.parentAnchor
                         initialQ.append(contentsOf: [
@@ -1428,6 +1557,25 @@ public struct SteelModel: Sendable {
                 closureFracture.append(c.fracture)
                 closureFractureLinear.append(c.fractureLinear ? 1 : 0)
                 closureStartsReleased.append(0)
+                if let cable = c.cable {
+                    closureIsCable.append(1)
+                    closureCableParentRot.append(cable.parentAnchorRotation)
+                    closureCableChildRot.append(cable.childAnchorRotation)
+                    closureCableRestQ.append(cable.restRotation)
+                    closureCableKe.append(contentsOf: cable.stiffness)
+                    closureCableKd.append(contentsOf: cable.damping)
+                    closureCableDahlEpsMax.append(cable.dahlEpsMax)
+                    closureCableDahlTau.append(cable.dahlTau)
+                } else {
+                    closureIsCable.append(0)
+                    closureCableParentRot.append(Quat(real: 1, imag: .zero))
+                    closureCableChildRot.append(Quat(real: 1, imag: .zero))
+                    closureCableRestQ.append(Quat(real: 1, imag: .zero))
+                    closureCableKe.append(contentsOf: [0, 0, 0, 0, 0, 0])
+                    closureCableKd.append(contentsOf: [0, 0, 0, 0, 0, 0])
+                    closureCableDahlEpsMax.append(0)
+                    closureCableDahlTau.append(0)
+                }
             }
             closureWorldStart.append(Int32(closureBodyA.count))
         }

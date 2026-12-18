@@ -20,10 +20,17 @@ extension CompileBuilder {
         var loops: [Int] = []
         for (j, joint) in d.joints.enumerated() {
             if joint.isLoopClosure {
-                guard joint.kind == .ball || joint.kind == .fixed || joint.kind == .revolute else {
+                let validLoop: Bool
+                switch joint.kind {
+                case .ball, .fixed, .revolute, .cable(linear: 3, angular: 3):
+                    validLoop = true
+                default:
+                    validLoop = false
+                }
+                guard validLoop else {
                     throw fail(
                         .loopJoint, "joints[\(j)] (\(joint.name))",
-                        "\(joint.kind.name) loop closure; the solver closes loops with ball, revolute or weld closures only")
+                        "\(joint.kind.name) loop closure; the solver closes loops with ball, revolute, weld or extensible cable closures only")
                 }
                 loops.append(j)
                 continue
@@ -126,16 +133,53 @@ extension CompileBuilder {
             let axis: F3 = scalar ? SIMD3<Float>(joint.dofs[0].axis) : F3(0, 0, 1)
             let passive = try passiveMaterial(j, type: type)
             let linear: Int
-            if case .d6(let count, _) = joint.kind { linear = count } else { linear = 0 }
-            fjoints.append(
-                SteelJoint(
-                    type: type, parent: parentLocal, child: Int32(k),
-                    parentAnchor: parentAnchor, childAnchor: childAnchor, axis: axis,
-                    armature: Float(joint.dofs.first?.armature ?? 0),
-                    passiveStiffness: passive.stiffness, passiveDamping: passive.damping,
-                    d6Axes: type == .d6 ? joint.dofs.map { SIMD3<Float>($0.axis) } : [],
-                    d6LinearDofCount: type == .d6 ? linear : 0))
-            signature += [type.rawValue, parentLocal, Int32(type == .d6 ? linear : 0), Int32(joint.dofs.count)]
+            let cableInextensible: Bool
+            if case .d6(let count, _) = joint.kind {
+                linear = count
+                cableInextensible = false
+            } else if case .cable(let l, _) = joint.kind {
+                linear = l
+                cableInextensible = (l == 0)
+            } else {
+                linear = 0
+                cableInextensible = false
+            }
+            var sj = SteelJoint(
+                type: type, parent: parentLocal, child: Int32(k),
+                parentAnchor: parentAnchor, childAnchor: childAnchor, axis: axis,
+                armature: Float(joint.dofs.first?.armature ?? 0),
+                passiveStiffness: passive.stiffness, passiveDamping: passive.damping,
+                d6Axes: type == .d6 ? joint.dofs.map { SIMD3<Float>($0.axis) } : [],
+                d6LinearDofCount: type == .d6 ? linear : 0)
+            if type == .cable {
+                sj.cableInextensible = cableInextensible
+                if let rest = joint.restPosition {
+                    guard rest.count == joint.kind.coordinateCount else {
+                        throw fail(
+                            .jointType, "joints[\(j)] (\(joint.name)).restPosition",
+                            "cable restPosition has \(rest.count) values; expected \(joint.kind.coordinateCount)")
+                    }
+                    if !cableInextensible {
+                        let linRest = SIMD3<Double>(rest[0], rest[1], rest[2])
+                        guard simd_length_squared(linRest) <= 1e-12 else {
+                            throw fail(
+                                .jointType, "joints[\(j)] (\(joint.name)).restPosition",
+                                "nonzero translational restPosition is not supported on extensible cable joints; encode rest offset in parentFrame/childFrame")
+                        }
+                    }
+                    let qi = cableInextensible ? 0 : 3
+                    sj.restRotation = Quat(
+                        ix: Float(rest[qi]), iy: Float(rest[qi + 1]),
+                        iz: Float(rest[qi + 2]), r: Float(rest[qi + 3])
+                    ).normalized
+                }
+                sj.dahlEpsMax = Float(joint.dahlEpsMax)
+                sj.dahlTau = Float(joint.dahlTau)
+                sj.cableStiffness = joint.dofs.map { Float($0.passiveStiffness) }
+                sj.cableDamping = joint.dofs.map { Float($0.passiveDamping) }
+            }
+            fjoints.append(sj)
+            signature += [type.rawValue, parentLocal, Int32(type == .d6 || type == .cable ? linear : 0), Int32(joint.dofs.count)]
 
             let b = joint.child
             let body = d.bodies[b]
@@ -188,8 +232,11 @@ extension CompileBuilder {
             case (0, 1): type = .revolute
             default: type = .d6
             }
-        case .cable:
-            throw fail(.jointType, loc, "cable joints have no solver equivalent")
+        case let .cable(linear, angular):
+            guard angular == 3 && (linear == 0 || linear == 3) else {
+                throw fail(.jointType, loc, "cable joints require (3, 3) extensible or (0, 3) inextensible dofs")
+            }
+            type = .cable
         }
         if type == .free && !isRoot {
             throw fail(
@@ -211,7 +258,7 @@ extension CompileBuilder {
         guard !dofs.isEmpty else { return (0, 0) }
         let k = dofs.map(\.passiveStiffness), c = dofs.map(\.passiveDamping)
         let loc = "joints[\(j)] (\(d.joints[j].name))"
-        if type == .d6 { return (0, 0) }
+        if type == .d6 || type == .cable { return (0, 0) }
         if type == .free || type == .fixed {
             if k.contains(where: { $0 != 0 }) {
                 try report(.passiveSpring, "\(loc).passiveStiffness", "passive spring on a \(type) joint")
@@ -248,12 +295,14 @@ extension CompileBuilder {
             }
             model.jointFriction[fd] = Float(max(dof.friction, 0))
             model.jointFrictionLoadCoefficient[fd] = Float(dof.frictionLoadCoefficient)
-            if scalar || type == .ball {
+            if scalar || type == .ball || type == .cable {
                 model.passiveDamping[fd] = Float(dof.passiveDamping)
             }
             if scalar {
                 model.passiveStiffness[fd] = Float(dof.passiveStiffness)
                 model.springReference[fd] = Float(dof.springReference)
+            } else if type == .cable {
+                model.passiveStiffness[fd] = Float(dof.passiveStiffness)
             }
             if !scalar {
                 if let drive = dof.drive, drive.stiffness > 0 || drive.damping > 0 {
@@ -337,10 +386,19 @@ extension CompileBuilder {
     mutating func addLoopJoint(_ j: Int, to world: inout World, frames: [BodyFrame]) throws {
         let joint = d.joints[j]
         let loc = "joints[\(j)] (\(joint.name))"
-        guard joint.kind == .ball || joint.kind == .fixed || joint.kind == .revolute else {
+        let isCableClosure: Bool
+        switch joint.kind {
+        case .ball, .fixed, .revolute:
+            isCableClosure = false
+        case .cable(let l, let a):
+            guard l == 3 && a == 3 else {
+                throw fail(.loopJoint, loc, "loop-closing inextensible cable joints are not supported")
+            }
+            isCableClosure = true
+        default:
             throw fail(
                 .loopJoint, loc,
-                "\(joint.kind.name) loop closure; the solver closes loops with ball, revolute or weld closures only")
+                "\(joint.kind.name) loop closure; the solver closes loops with ball, revolute, weld or extensible cable closures only")
         }
         for (k, dof) in joint.dofs.enumerated() {
             if let drive = dof.drive, drive.stiffness > 0 || drive.damping > 0 {
@@ -349,7 +407,7 @@ extension CompileBuilder {
             if dof.isLimited { try report(.loopJoint, "\(loc).dofs[\(k)]", "limit on a loop closure") }
         }
         let armature = joint.dofs.map(\.armature), damping = joint.dofs.map(\.passiveDamping)
-        if Set(armature).count > 1 || Set(damping).count > 1 {
+        if !isCableClosure && (Set(armature).count > 1 || Set(damping).count > 1) {
             try report(.loopJoint, loc, "anisotropic armature/damping on a ball loop closure")
         }
         guard let bLocal = world.sceneBody.firstIndex(of: joint.child) else {
@@ -365,6 +423,44 @@ extension CompileBuilder {
             xp = frames[parent].toPrincipal(joint.parentFrame)
         }
         let xc = frames[joint.child].toPrincipal(joint.childFrame)
+        if isCableClosure {
+            var qRest = Quat(real: 1, imag: .zero)
+            if let rest = joint.restPosition {
+                guard rest.count == 7 else {
+                    throw fail(
+                        .loopJoint, "\(loc).restPosition",
+                        "extensible cable closure restPosition has \(rest.count) values; expected 7")
+                }
+                let linRest = SIMD3<Double>(rest[0], rest[1], rest[2])
+                guard simd_length_squared(linRest) <= 1e-12 else {
+                    throw fail(
+                        .loopJoint, "\(loc).restPosition",
+                        "nonzero translational restPosition is not supported on extensible cable closures; encode rest offset in parentFrame/childFrame")
+                }
+                qRest = Quat(
+                    ix: Float(rest[3]), iy: Float(rest[4]),
+                    iz: Float(rest[5]), r: Float(rest[6])
+                ).normalized
+            }
+            let cablePayload = SteelCableClosure(
+                parentAnchorRotation: xp.rotation,
+                childAnchorRotation: xc.rotation,
+                restRotation: qRest,
+                stiffness: joint.dofs.map { Float($0.passiveStiffness) },
+                damping: joint.dofs.map { Float($0.passiveDamping) },
+                dahlEpsMax: Float(joint.dahlEpsMax),
+                dahlTau: Float(joint.dahlTau)
+            )
+            world.closures.append(
+                SteelLoopClosure(
+                    bodyA: aLocal, bodyB: Int32(bLocal), rA: xp.position, rB: xc.position,
+                    lockRotation: true,
+                    restRotation: (xp.rotation * xc.rotation.inverse).normalized,
+                    cable: cablePayload,
+                    enabled: joint.loopEnabled))
+            world.closureSignature.append([aLocal, Int32(bLocal), 3])
+            return
+        }
         let lock = joint.kind == .fixed
         let hinge = joint.kind == .revolute
         let rawHingeAxis = hinge ? SIMD3<Float>(joint.dofs[0].axis) : .zero

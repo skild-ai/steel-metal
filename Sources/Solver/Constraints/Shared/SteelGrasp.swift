@@ -59,10 +59,10 @@ extension SteelMetalSolver {
     private func closureWord(_ slot: Int, _ word: Int) -> Int {
         precondition(
             slot >= 0
-                && (slot + 1) * Self.closureWords
+                && (slot + 1) * closureRecordWords
                     <= bModel["closures"]!.length / 16,
             "grasp slot out of range")
-        return slot * Self.closureWords + word
+        return slot * closureRecordWords + word
     }
 
     /// Impulse history of one closure's six rows. Retargeting a slot must not

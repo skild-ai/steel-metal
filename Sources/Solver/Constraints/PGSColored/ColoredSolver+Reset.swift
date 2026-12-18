@@ -244,6 +244,10 @@ extension ColoredSolver: SteelMaskedResettableSolver {
             past[4 * bodies + b] = poses[2 * b]
         }
         if let cache = scene.constants["A_MASS_DT"] { memset(art + Int(cache), 0, 4 * articulations) }
+        if scene.constants["HAS_CABLE_DAHL"] == 1, let dahl = scene.constants["A_CABLE_DAHL"] {
+            let links = max(Int(scene.constants["NL"] ?? 0), 1)
+            memset(art + Int(dahl), 0, 4 * links * 8)
+        }
         // Rebuild contact geometry before reusing any pre-reset witnesses.
         let counters = worldContents(buffers[.counters]!, plane).assumingMemoryBound(to: UInt32.self)
         counters[3] = 1

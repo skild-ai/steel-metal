@@ -487,7 +487,7 @@ struct Prepare {
                 }
                 for (uint d = info.z; d < info.z + info.w; d++) {
                     const float4 drive = links.dof_drive(d);
-                    if (drive.y > 0 || drive.z > 0 || links.dof_spring(d).x != 0 || art[A_JF + d] != 0) {
+                    if (drive.y > 0 || drive.z > 0 || (links.dof_spring(d).x != 0 && links.link_type(uint(scene_f[SF_DOF + d * 5u + 1u].w)) != JT_CABLE) || art[A_JF + d] != 0) {
                         veto = true;
                     }
                 }
