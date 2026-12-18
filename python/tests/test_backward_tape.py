@@ -758,7 +758,7 @@ def test_narrow_support_reports_roundoff_acceptance():
     # about 2.4 times the rank cutoff. The strict check rejects this loss seed.
     with serial(narrow_support(.12), 1, dt=.02, iterations=8, nesterov=True, contact_warmstart=True,
                 max_rows_per_world=64, speculative_contact_gap_max=.004, friction_law="fixed_normal",
-                contact_regularization=0, contact_compliance=False) as sim:
+                contact_hertz=0, contact_compliance=False) as sim:
         q = np.array([[0, 0, .100057304, 0, 0, 0, 1, -.100779973]], dtype="f")
         v = np.array([[-.0849107355, -.0673083365, .0162897203, .136003211,
                        -.128887162, .0110652121, -.211445183]], dtype="f")

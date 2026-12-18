@@ -116,7 +116,7 @@ extension ColoredSceneInput.Options {
         freeTorsionalFriction = solver.freeRigidTorsionalFriction.map(Double.init) ?? -1
         freeRollingFriction = solver.freeRigidRollingFriction.map(Double.init) ?? -1
         restitutionSpeedThreshold = Double(solver.restitutionVelocityThreshold)
-        regularization = Double(solver.contactRegularization)
+        contactHertz = Double(solver.contactHertz)
         compliance = solver.contactCompliance
         warmStart = solver.contactWarmStart
         warmStartDecay = Double(solver.contactWarmStartDecay)

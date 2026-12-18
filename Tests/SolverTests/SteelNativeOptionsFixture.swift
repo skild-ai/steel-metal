@@ -18,7 +18,7 @@ extension SteelOptions {
         o.jointLimitActivationGap = .infinity
         o.jointLimitActivationSpeedScale = 0
         o.beta = 0.1
-        o.contactRegularization = 0.01
+        o.contactHertz = 60
         o.fuseJointVelocityLimits = false
         o.contactSpeculativeScale = 1.5
         o.velocityLimitActivationFraction = 0.9

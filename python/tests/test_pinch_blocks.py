@@ -22,7 +22,7 @@ def _two_art_model():
     return model
 
 
-@pytest.mark.parametrize("abi", [8, 9, 11, 12])
+@pytest.mark.parametrize("abi", [8, 9, 10, 12])
 def test_reject_mismatched_abi_before_binding_descriptors(monkeypatch, abi):
     old = Mock(spec=["steel_abi_version"])
     old.steel_abi_version.return_value = abi

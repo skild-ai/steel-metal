@@ -47,8 +47,8 @@ final class SteelMetalRodTree {
         if options.velocityIterations > 0 {
             return "RodTree fast path does not support velocityIterations > 0"
         }
-        if options.sanitizedContactRegularization > 0 {
-            return "RodTree fast path does not support contactRegularization > 0"
+        if options.sanitizedContactHertz > 0 {
+            return "RodTree fast path does not support contactHertz > 0"
         }
         if options.contactFrictionPositionIterations >= 0 {
             return "RodTree fast path does not support delayed contact friction"

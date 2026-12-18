@@ -323,7 +323,7 @@ class Sim:
                  update_mass_matrix_interval: Optional[int] = None,
                  mass_matrix_relative_load: Optional[float] = None,
                  pinch_blocks: Optional[bool] = None,
-                 contact_regularization: Optional[float] = None, observables=()):
+                 contact_hertz: Optional[float] = None, observables=()):
         if preset == "newton":
             raise InvalidArgumentError('preset="newton" was removed: the default preset is now Newton SolverSteel\'s '
                                        'defaults, so drop the argument or pass preset="default"')
@@ -403,7 +403,7 @@ class Sim:
             "sleep_linear_speed": sleep_linear_speed,
             "sleep_angular_speed": sleep_angular_speed,
             "sleep_quiet_time": sleep_quiet_time,
-            "contact_regularization": contact_regularization,
+            "contact_hertz": contact_hertz,
             "contact_warmstart_decay": contact_warmstart_decay,
             "friction_anchor_beta": friction_anchor_beta,
             "contact_friction_gap_max": contact_friction_gap_max,

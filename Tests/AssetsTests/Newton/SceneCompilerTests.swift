@@ -81,7 +81,7 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(o.iterations, 12)
         XCTAssertEqual(o.velocityIterations, 0)
         XCTAssertEqual(o.beta, 0.2)  // Steel 0.1
-        XCTAssertEqual(o.contactRegularization, 0)  // Steel 0.01
+        XCTAssertEqual(o.contactHertz, 0)
         XCTAssertEqual(o.contactSpeculativeScale, 1)  // Steel 1.5
         XCTAssertEqual(o.velocityLimitActivationFraction, 0)  // Steel 0.9
         XCTAssertEqual(o.cfm, 1e-6)
@@ -141,7 +141,7 @@ final class SceneCompilerTests: XCTestCase {
         let c = try compile("box_drop") { json in
             Self.edit(&json, "solver") { s in
                 s["baumgarte"] = 0.3
-                s["contact_regularization"] = 0.02
+                s["contact_hertz"] = 60.0
                 s["velocity_iterations"] = 2
                 s["enable_sleeping"] = true
                 s["sleep_quiet_time"] = 0.25
@@ -152,7 +152,7 @@ final class SceneCompilerTests: XCTestCase {
             }
         }
         XCTAssertEqual(c.options.beta, 0.3)
-        XCTAssertEqual(c.options.contactRegularization, 0.02)
+        XCTAssertEqual(c.options.contactHertz, 60.0)
         XCTAssertEqual(c.options.velocityIterations, 2)
         XCTAssertTrue(c.options.sleepEnabled)
         XCTAssertEqual(c.options.sleepSteps, 60)
@@ -161,6 +161,32 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(c.options.jointLimitActivationSpeedScale, 0)
         XCTAssertEqual(c.options.contactGapGate, 0.002)
         XCTAssertEqual(c.options.massMatrixInterval, 4)
+    }
+
+    func testLegacyContactRegularizationConvertsToContactHertz() throws {
+        let converted = try compile("box_drop") { json in
+            Self.edit(&json, "solver") { s in
+                s["baumgarte"] = 0.2
+                s["contact_regularization"] = 0.02
+            }
+        }
+        let expected = Float(SteelContactFrequency.hertzFromLegacyRegularization(0.02, dt: converted.dt, beta: 0.2))
+        XCTAssertEqual(converted.options.contactHertz, expected, accuracy: 1e-4)
+
+        let zeroLegacy = try compile("box_drop") { json in
+            Self.edit(&json, "solver") { s in
+                s["contact_regularization"] = 0.0
+            }
+        }
+        XCTAssertEqual(zeroLegacy.options.contactHertz, 0)
+
+        let conflict = try scene("box_drop") { json in
+            Self.edit(&json, "solver") { s in
+                s["contact_hertz"] = 60.0
+                s["contact_regularization"] = 0.02
+            }
+        }
+        XCTAssertThrowsError(try ColoredSceneInput(newtonScene: conflict))
     }
 
     /// Limits use Newton's MAXVAL sentinel (|bound| >= 1e10 is no limit) and only exist with

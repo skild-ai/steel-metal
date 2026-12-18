@@ -2549,7 +2549,7 @@ extension SteelCPUSolver {
                     // recovery law. Impacts, compliance and capped/mixed gaps
                     // keep their individual witness equations.
                     coplanar =
-                        options.contactRegularization == 0
+                        options.sanitizedContactHertz == 0
                         && maxGap < -SteelOptions.contactEndGapSlop
                         && options.beta * minGap > -dt * depenetrationSpeed(bodyA: contacts[gIdx].bodyA, bodyB: contacts[gIdx].bodyB)
                         && group.allSatisfy({ ct in
@@ -2884,6 +2884,13 @@ extension SteelCPUSolver {
 
     func computeRhs(dt: Float) {
         let steelBias = options.impactModel == .steelBias
+        let budget = options.iterationBudget
+        let contactBeta = SteelContactFrequency.weights(
+            hertz: Double(options.sanitizedContactHertz),
+            dt: Double(dt),
+            iterations: budget.positionIterations,
+            velocityIterations: budget.velocityIterations,
+            fallbackBeta: options.beta).contactBeta
         for w in 0..<model.worldCount {
             let r = rows[w]
             for i in 0..<r.count {
@@ -2902,7 +2909,7 @@ extension SteelCPUSolver {
                     if phi < 0 {
                         // Clamp the recovery bias: a late-detected deep
                         // penetration must not convert into a launch.
-                        let recovery = options.beta * phi / dt
+                        let recovery = (contact ? contactBeta : options.beta) * phi / dt
                         rhs += contact ? max(recovery, -r.depenetration[i]) : recovery
                     } else {
                         let scale = steelBias && contact ? options.contactSpeculativeScale : 1
@@ -3164,7 +3171,13 @@ extension SteelCPUSolver {
                 }
 
                 let singularDiag = options.cfm * 4
-                let contactRegularization = options.sanitizedContactRegularization
+                let budget = options.iterationBudget
+                let contactRegularization = SteelContactFrequency.weights(
+                    hertz: Double(options.sanitizedContactHertz),
+                    dt: Double(dt),
+                    iterations: budget.positionIterations,
+                    velocityIterations: budget.velocityIterations,
+                    fallbackBeta: options.beta).regularization
 
                 // The normal row remains Gauss-Seidel ordered. Once it has updated
                 // velocity, solve both tangents in the full response metric. This

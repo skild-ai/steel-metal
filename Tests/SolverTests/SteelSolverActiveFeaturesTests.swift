@@ -196,7 +196,7 @@ final class SteelSolverActiveFeaturesTests: XCTestCase {
         zeroReg.patchWrenchContacts = true
         zeroReg.frictionEnabled = true
         zeroReg.iterations = 8
-        zeroReg.contactRegularization = 0
+        zeroReg.contactHertz = 0
 
         let metalZero = try SteelMetalSolver(model: model, options: zeroReg)
         let cpuZero = SteelCPUSolver(model: model, options: zeroReg)
@@ -204,20 +204,20 @@ final class SteelSolverActiveFeaturesTests: XCTestCase {
             XCTAssertTrue(features.contactTrees.active)
             XCTAssertTrue(features.patchWrench.active)
             XCTAssertTrue(features.affinePatchWrench.active)
-            XCTAssertTrue(features.downgrades.isEmpty, "Expected no downgrades at contactRegularization=0, got \(features.downgrades)")
+            XCTAssertTrue(features.downgrades.isEmpty, "Expected no downgrades at contactHertz=0, got \(features.downgrades)")
         }
 
         var nonzeroReg = zeroReg
-        nonzeroReg.contactRegularization = 0.05
+        nonzeroReg.contactHertz = 60
         let metalReg = try SteelMetalSolver(model: model, options: nonzeroReg)
         let cpuReg = SteelCPUSolver(model: model, options: nonzeroReg)
         for features in [metalReg.activeFeatures, cpuReg.activeFeatures] {
             // Uniform-gap patch wrench remains active; contactTrees and tilted affinePatchWrench are downgraded.
             XCTAssertTrue(features.patchWrench.active)
             XCTAssertFalse(features.contactTrees.active)
-            XCTAssertTrue(features.contactTrees.disabledReason?.contains("contactRegularization") == true)
+            XCTAssertTrue(features.contactTrees.disabledReason?.contains("contactHertz") == true)
             XCTAssertFalse(features.affinePatchWrench.active)
-            XCTAssertTrue(features.affinePatchWrench.disabledReason?.contains("contactRegularization") == true)
+            XCTAssertTrue(features.affinePatchWrench.disabledReason?.contains("contactHertz") == true)
             XCTAssertTrue(features.downgrades.contains { $0.contains("contactTrees") })
             XCTAssertTrue(features.downgrades.contains { $0.contains("affinePatchWrench") })
         }

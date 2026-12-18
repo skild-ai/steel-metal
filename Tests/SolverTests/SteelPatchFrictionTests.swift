@@ -266,7 +266,7 @@ final class SteelPatchFrictionTests: XCTestCase {
         // steel-metal's patch wrench, friction law (not Newton's defaults)
         options.patchWrenchContacts = true
         options.frictionModel = .steelMetal
-        options.contactRegularization = 0
+        options.contactHertz = 0
         options.angularDamping = 0
         options.iterations = 12
         options.velocityIterations = 1

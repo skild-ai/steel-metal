@@ -145,7 +145,7 @@ public struct SimulationContent {
         options = SteelOptions()
         options.iterations = scene.iterations
         options.velocityIterations = Int(scene.options.velocityIterations)
-        options.contactRegularization = scene.options.compliance ? 0 : Float(scene.options.regularization)
+        options.contactHertz = scene.options.compliance ? 0 : Float(scene.options.contactHertz)
         capacity = SteelCapacity()
         frameDt = Float(1 / scene.framesPerSecond)
         substeps = scene.substeps

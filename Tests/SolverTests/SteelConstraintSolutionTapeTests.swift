@@ -1277,7 +1277,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         options.iterations = 8
         options.velocityIterations = 0
         options.nesterovMomentum = true
-        options.contactRegularization = 0
+        options.contactHertz = 0
         options.patchWrenchContacts = false
         options.angularDamping = 0
         // Static and dynamic coefficients differ only under Steel's friction law.

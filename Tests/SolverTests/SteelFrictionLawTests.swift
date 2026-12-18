@@ -107,7 +107,7 @@ final class SteelFrictionLawTests: XCTestCase {
         options.frictionModel = .steelMetal  // steel-metal's friction law (Newton's default is fixed_normal)
         options.iterations = 2
         options.velocityIterations = 1
-        options.contactRegularization = 0
+        options.contactHertz = 0
         options.angularDamping = 0
         for patch in [false, true] {
             options.patchWrenchContacts = patch
@@ -232,7 +232,7 @@ final class SteelFrictionLawTests: XCTestCase {
         options.frictionModel = .steelMetal  // steel-metal's friction law (Newton's default is fixed_normal)
         options.iterations = 2
         options.velocityIterations = 1
-        options.contactRegularization = 0
+        options.contactHertz = 0
         options.angularDamping = 0
         for backend in ["cpu", "serial"] {
             var state = SteelState(model: model)
@@ -278,7 +278,7 @@ final class SteelFrictionLawTests: XCTestCase {
             options.frictionModel = .steelMetal  // steel-metal's friction law (Newton's default is fixed_normal)
             options.iterations = 16
             options.velocityIterations = 1
-            options.contactRegularization = 0
+            options.contactHertz = 0
             options.angularDamping = 0
             for patch in [false, true] {
                 options.patchWrenchContacts = patch
@@ -331,7 +331,7 @@ final class SteelFrictionLawTests: XCTestCase {
         options.frictionModel = .steelMetal  // steel-metal's friction law (Newton's default is fixed_normal)
         options.iterations = 12
         options.velocityIterations = 1
-        options.contactRegularization = 0
+        options.contactHertz = 0
         options.angularDamping = 0
         for patch in [false, true] {
             options.patchWrenchContacts = patch
@@ -377,7 +377,7 @@ final class SteelFrictionLawTests: XCTestCase {
         var options = SteelOptions()
         options.frictionModel = .steelMetal  // steel-metal's friction law (Newton's default is fixed_normal)
         options.iterations = 1
-        options.contactRegularization = 0
+        options.contactHertz = 0
         var contacts = RigidContactStream(capacity: 1)
         contacts.append(
             RigidContactRecord(
@@ -442,7 +442,7 @@ final class SteelFrictionLawTests: XCTestCase {
             options.iterations = 2048
             options.velocityIterations = 1
             options.angularDamping = 0
-            options.contactRegularization = 0
+            options.contactHertz = 0
             options.closureCompliance = 0
             options.closureComplianceSoft = 0
             let h: Float = 1 / 240
@@ -527,7 +527,7 @@ final class SteelFrictionLawTests: XCTestCase {
         options.frictionModel = .steelMetal  // steel-metal's friction law (Newton's default is fixed_normal)
         options.iterations = 2
         options.velocityIterations = 1
-        options.contactRegularization = 0
+        options.contactHertz = 0
         options.angularDamping = 0
         let h: Float = 1 / 240
         let coordinate = spin ? 5 : 0
@@ -668,7 +668,7 @@ final class SteelFrictionLawTests: XCTestCase {
             options.iterations = 1
             options.velocityIterations = 0
             options.angularDamping = 0
-            options.contactRegularization = 0
+            options.contactHertz = 0
             for backend in ["cpu", "serial"] {
                 var state = SteelState(model: model)
                 state.qd[0] = 3
@@ -750,7 +750,7 @@ final class SteelFrictionLawTests: XCTestCase {
         options.patchWrenchContacts = true
         options.iterations = 12
         options.velocityIterations = 1
-        options.contactRegularization = 0
+        options.contactHertz = 0
         options.angularDamping = 0
         for backend in ["cpu", "serial"] {
             let cpu = SteelCPUSolver(model: compiled.model, options: options, capacity: capacity)

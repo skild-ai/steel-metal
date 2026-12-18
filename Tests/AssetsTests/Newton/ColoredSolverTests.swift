@@ -112,6 +112,47 @@ final class ColoredSolverTests: XCTestCase {
         }
     }
 
+    func testColoredSceneParsesContactHertzAndConvertsLegacyRegularization() throws {
+        let source = ColoredFixtures.scene("kinematic")
+        func loadEdited(_ edit: (inout [String: Any]) -> Void) throws -> ColoredSceneInput {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("hertz-\(UUID())")
+            try FileManager.default.copyItem(at: source, to: folder)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let file = folder.appendingPathComponent("scene.json")
+            var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+            var solver = json["solver"] as? [String: Any] ?? [:]
+            edit(&solver)
+            json["solver"] = solver
+            try JSONSerialization.data(withJSONObject: json).write(to: file)
+            return try ColoredSceneInput(newtonScene: SteelScene.load(from: folder))
+        }
+
+        let explicit = try loadEdited {
+            $0["contact_hertz"] = 60.0
+            $0["contact_damping_ratio"] = 1.0
+        }
+        XCTAssertEqual(explicit.options.contactHertz, 60.0, accuracy: 1e-9)
+
+        let converted = try loadEdited {
+            $0["baumgarte"] = 0.2
+            $0["contact_regularization"] = 0.02
+        }
+        let dt = 1.0 / (converted.framesPerSecond * Double(converted.substeps))
+        let expected = SteelContactFrequency.hertzFromLegacyRegularization(0.02, dt: dt, beta: 0.2)
+        XCTAssertEqual(converted.options.contactHertz, expected, accuracy: 1e-6)
+
+        let zeroLegacy = try loadEdited { $0["contact_regularization"] = 0.0 }
+        XCTAssertEqual(zeroLegacy.options.contactHertz, 0.0)
+
+        XCTAssertThrowsError(try loadEdited {
+            $0["contact_hertz"] = 60.0
+            $0["contact_regularization"] = 0.02
+        })
+        XCTAssertThrowsError(try loadEdited {
+            $0["contact_hertz"] = -10.0
+        })
+    }
+
     /// A scene stepped in one threadgroup and the same scene with prepare and the solve sequenced
     /// over many threadgroups, as large scenes are, give the same poses bit for bit on these
     /// scenes. The two forms do the same arithmetic, but their kernels are compiled with fast

@@ -32,6 +32,7 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
         "substeps": .integer, "iterations": .integer, "velocity_iterations": .integer,
         "enable_joint_limits": .bool, "enable_joint_friction": .bool, "enable_joint_velocity_limits": .bool,
         "fuse_joint_velocity_limits": .bool,
+        "contact_hertz": .number, "contact_damping_ratio": .number,
         "contact_regularization": .number, "contact_compliance": .bool, "enable_restitution": .bool,
         "restitution_velocity_threshold": .number, "friction_anchor_beta": .number,
         "contact_warmstart": .bool, "contact_warmstart_decay": .number,
@@ -63,7 +64,7 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
         public static let enableJointLimits = false
         public static let enableJointFriction = false
         public static let enableJointVelocityLimits = false
-        public static let contactRegularization = 0.0
+        public static let contactHertz = 0.0
         public static let frictionAnchorBeta = 0.2
         public static let contactWarmstart = false
         public static let enableRestitution = true
@@ -92,6 +93,7 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
     public var enableJointLimits: Bool? { bool("enable_joint_limits") }
     public var enableJointFriction: Bool? { bool("enable_joint_friction") }
     public var enableJointVelocityLimits: Bool? { bool("enable_joint_velocity_limits") }
+    public var contactHertz: Double? { number("contact_hertz") }
     public var contactRegularization: Double? { number("contact_regularization") }
     public var contactCompliance: Bool? { bool("contact_compliance") }
     public var enableRestitution: Bool? { bool("enable_restitution") }

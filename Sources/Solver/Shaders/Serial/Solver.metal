@@ -248,6 +248,7 @@ struct Params {
     uint contactWarmStart;
     float convergenceEpsilon;
     uint closureEigenbasis;
+    float contactBeta;
 };
 
 inline bool steel_sparse_aborted(constant Params& P) {
@@ -5936,7 +5937,7 @@ kernel void steel_pair_count(constant Params& P [[buffer(0)]],
     bool wrench = P.patchWrench != 0 && active >= 2
                   && (maxGap - minGap <= END_GAP_SLOP
                       || (P.contactRegularization == 0 && maxGap < -END_GAP_SLOP
-                          && P.beta * minGap > -P.dt * depenetration && !canRebound));
+                          && P.contactBeta * minGap > -P.dt * depenetration && !canRebound));
     bool affine = false;
     if (wrench) {
         c /= float(active);
@@ -5959,7 +5960,7 @@ kernel void steel_pair_count(constant Params& P [[buffer(0)]],
         wrench = false;
     if (wrench && maxGap - minGap > END_GAP_SLOP) {
         wrench = P.contactRegularization == 0 && maxGap < -END_GAP_SLOP
-                 && P.beta * minGap > -P.dt * depenetration && !canRebound;
+                 && P.contactBeta * minGap > -P.dt * depenetration && !canRebound;
         for (int k = 0; k < SLOTS_PER_PAIR && wrench; k++) {
             const device StagedContact& sc = staged[pair].contacts[k];
             if (sc.normal.w == 0)
@@ -7035,9 +7036,10 @@ inline SteelRowTargets steel_row_targets(constant Params& P, int t, float phi, f
         if (t == ROW_CONTACT && phi > END_GAP_SLOP)
             contactFlags |= CONTACT_INVALID_HISTORY;
         if (phi < 0) {
-            float recovery = P.beta * phi / P.dt;
+            float rowBeta = t == ROW_CONTACT ? P.contactBeta : P.beta;
+            float recovery = rowBeta * phi / P.dt;
             rhs += t == ROW_CONTACT ? max(recovery, -depenetration) : recovery;
-            dp.x = t != ROW_CONTACT || recovery > -depenetration ? P.beta / P.dt : 0;
+            dp.x = t != ROW_CONTACT || recovery > -depenetration ? rowBeta / P.dt : 0;
         } else {
             float scale = P.impactTargets == 0 && t == ROW_CONTACT ? P.contactSpecScale : 1.0f;
             rhs += scale * phi / P.dt;

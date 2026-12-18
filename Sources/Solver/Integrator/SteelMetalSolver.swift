@@ -646,6 +646,7 @@ public final class SteelMetalSolver {
         var contactWarmStart: UInt32 = 1
         var convergenceEpsilon: Float = 0
         var closureEigenbasis: UInt32 = 0
+        var contactBeta: Float = 0
     }
 
     struct XFormGPU {
@@ -2225,16 +2226,18 @@ public final class SteelMetalSolver {
 
     func params(
         dt: Float, velocityPass: Bool,
-        pairCount pairCountOverride: Int? = nil
+        pairCount pairCountOverride: Int? = nil,
+        sampleSubsteps: Int = 1
     ) -> Params {
         var p = Params()
         let budget = options.iterationBudget
         let common = SteelCommonStepParameters(
             dt: dt,
             iterations: budget.positionIterations,
-            regularization: options.sanitizedContactRegularization,
+            contactHertz: options.sanitizedContactHertz,
             gravity: gravity,
-            options: options)
+            options: options,
+            sampleSubsteps: sampleSubsteps)
         p.worldCount = UInt32(model.worldCount)
         p.articulationCount = UInt32(model.articulationCount)
         p.bodyCount = UInt32(model.bodyCount)
@@ -2252,6 +2255,7 @@ public final class SteelMetalSolver {
         p.prescalesJointVelocities = prescalesJointVelocities ? 1 : 0
         p.clampsDrivenVelocities = clampsDrivenVelocities ? 1 : 0
         p.beta = common.baumgarte
+        p.contactBeta = common.contactBeta
         p.cfm = options.cfm
         p.omega = common.relaxation
         p.angularDamping = max(options.angularDamping, 0)
@@ -3654,13 +3658,16 @@ public final class SteelMetalSolver {
         }
         let devicePairDispatch = contactStream?.indirectDispatch
         let useExternalContacts = contactStream != nil
+        let sampleSubsteps = max(contactInterval, 1)
         var p = params(
             dt: dt, velocityPass: false,
-            pairCount: activePairCount)
+            pairCount: activePairCount,
+            sampleSubsteps: sampleSubsteps)
         p.posesPublished = posesPublished ? 1 : 0
         var pVel = params(
             dt: dt, velocityPass: true,
-            pairCount: activePairCount)
+            pairCount: activePairCount,
+            sampleSubsteps: sampleSubsteps)
         let massFactor = groupedMassFactor
         let partialRefresh = !refreshMass && !pendingMassWorlds.isEmpty
         let runGroupFactor = (refreshMass || partialRefresh) && (massFactor?.count ?? 0) > 0

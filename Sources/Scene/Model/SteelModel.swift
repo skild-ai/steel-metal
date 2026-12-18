@@ -894,11 +894,12 @@ public struct SteelOptions: Sendable, Codable {
     /// moment being an explicit solver variable removes the
     /// moment-redistribution lag behind tall-stack rocking.
     public var patchWrenchContacts: Bool = false
-    /// Relative zero-centered normal-contact regularization. The position pass
-    /// adds `γ·raw·λ`, biasing the load distribution in redundant
-    /// contact networks; zero recovers hard PGS. The velocity pass stays hard.
-    /// Positive values change the converged load distribution.
-    public var contactRegularization: Float = 0
+    /// Target natural frequency [Hz] for critically-damped closed normal contacts.
+    /// Zero selects rigid contacts (using `beta` with zero diagonal regularization).
+    /// Positive values map `(contactHertz, dt, iterations, velocityIterations)` to a
+    /// mass-independent, timestep-invariant contact spring bounded by Nyquist and the
+    /// PGS slow-mode stability limit; speculative and rebounding contacts stay rigid.
+    public var contactHertz: Float = 0
     /// Early-exit threshold on the maximum velocity change (linear m/s or angular rad/s)
     /// across a full PGS sweep. When positive, a sweep whose maximum velocity update is
     /// at most `convergenceEpsilon` stops the remaining iterations of that pass. Zero
@@ -1591,9 +1592,9 @@ public struct SteelModel: Sendable {
 
 extension SteelOptions {
     /// One deterministic policy shared by CPU and Metal, including live UI
-    /// values. A non-finite or negative strength disables the term.
-    package var sanitizedContactRegularization: Float {
-        contactRegularization.isFinite ? max(contactRegularization, 0) : 0
+    /// values. A non-finite or non-positive frequency selects rigid contacts (0).
+    package var sanitizedContactHertz: Float {
+        contactHertz.isFinite ? max(contactHertz, 0) : 0
     }
 }
 

@@ -86,7 +86,10 @@
  * was added for device-encoded rollouts on both serial and colored solvers.
  *
  * Version 10 (from 9): steel_link_desc gained cable_rest_rotation, dahl_eps_max
- * and dahl_tau for native cable joints and Dahl hysteresis. Recompile C clients
+ * and dahl_tau for native cable joints and Dahl hysteresis.
+ *
+ * Version 11 (from 10): steel_sim_desc replaces dimensionless contact_regularization
+ * with critically-damped contact_hertz [Hz] at the same offset. Recompile C clients
  * and check steel_abi_version() before initializing any descriptors.
  */
 #ifndef STEEL_H
@@ -100,7 +103,7 @@ extern "C" {
 #endif
 
 /* See the version history above. */
-#define STEEL_ABI_VERSION 10u
+#define STEEL_ABI_VERSION 11u
 
 typedef int32_t steel_status;
 enum {
@@ -416,7 +419,7 @@ typedef struct steel_sim_desc {
     uint32_t sleep_steps; /* 0 inherits the preset. A positive count overrides its quiet time. */
     float sleep_linear_speed, sleep_angular_speed;
     float sleep_quiet_time;       /* seconds, NaN inherits. Mutually exclusive with positive sleep_steps. */
-    float contact_regularization; /* NaN inherits; otherwise finite, >= 0 */
+    float contact_hertz; /* NaN inherits; otherwise finite, >= 0 [Hz] (0 = rigid) */
     int32_t contact_warmstart;
     float contact_warmstart_decay, friction_anchor_beta; /* NaN inherits */
     int32_t contact_friction_position_iterations; /* -2 inherits, -1 uses every sweep */

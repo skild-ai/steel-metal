@@ -34,7 +34,7 @@ final class SteelContactPressureTests: XCTestCase {
                 material: RigidContactMaterial(restitution: 0))
         }
         var options = Self.patchHistoryOptions
-        options.contactRegularization = 0
+        options.contactHertz = 0
         options.frictionEnabled = false
         options.iterations = 1
         options.velocityIterations = 0

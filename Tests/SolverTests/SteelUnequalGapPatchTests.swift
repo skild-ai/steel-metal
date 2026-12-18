@@ -18,7 +18,7 @@ final class SteelUnequalGapPatchTests: XCTestCase {
         options.frictionModel = .steelMetal
         options.iterations = 32
         options.velocityIterations = 1
-        options.contactRegularization = 0
+        options.contactHertz = 0
         options.angularDamping = 0
         let cpu = SteelCPUSolver(model: model, options: options, contactStorage: .externalOnly)
         let gpu = try SteelMetalSolver(model: model, options: options, contactStorage: .externalOnly)

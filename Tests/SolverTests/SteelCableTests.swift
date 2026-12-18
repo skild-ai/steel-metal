@@ -342,7 +342,7 @@ final class SteelCableTests: XCTestCase {
         desc.gravity = SIMD3(0, 0, -9.81)
         desc.solver.articulatedContactResponse = .propagation
         desc.solver.options.iterations = 12
-        desc.solver.options.contactRegularization = 0
+        desc.solver.options.contactHertz = 0
         _ = desc.addCable(
             name: "ring", points: pts, closed: true, radius: 0.01, density: 1000,
             material: .init(stretchRigidity: 1e4, bendRigidity: 10.0, twistRigidity: 10.0,
@@ -370,7 +370,7 @@ final class SteelCableTests: XCTestCase {
         gDesc.solver.options.iterations = 12
         gDesc.solver.options.contactWarmStart = true
         gDesc.solver.options.contactWarmStartDecay = 0.85
-        gDesc.solver.options.contactRegularization = 0
+        gDesc.solver.options.contactHertz = 0
         gDesc.shapes.append(.ground(friction: 0.6))
         let gPts = (0...10).map { i in SIMD3<Double>(Double(i) * 0.05, 0, 0.05) }
         _ = gDesc.addCable(
@@ -396,7 +396,7 @@ final class SteelCableTests: XCTestCase {
         desc.gravity = SIMD3(0, 0, -9.81)
         desc.solver.articulatedContactResponse = .propagation
         desc.solver.options.iterations = 8
-        desc.solver.options.contactRegularization = 0
+        desc.solver.options.contactHertz = 0
         let pts = (0...8).map { i in SIMD3<Double>(Double(i) * 0.06, 0, 0.5) }
         _ = desc.addCable(
             name: "cantilever", points: pts, pinStart: true, radius: 0.012, density: 1000,
@@ -434,7 +434,7 @@ final class SteelCableTests: XCTestCase {
             desc.solver.options.iterations = 10
             desc.solver.options.contactWarmStart = true
             desc.solver.options.contactWarmStartDecay = 0.85
-            desc.solver.options.contactRegularization = 0
+            desc.solver.options.contactHertz = 0
             desc.shapes.append(.ground(friction: 0.6))
             let pts = (0...6).map { i in SIMD3<Double>(Double(i) * 0.05, 0, 0.05) }
             _ = desc.addCable(
@@ -508,7 +508,7 @@ final class SteelCableTests: XCTestCase {
             desc.gravity = SIMD3(0, 0, -9.81)
             desc.solver.articulatedContactResponse = .propagation
             desc.solver.options.iterations = 16
-            desc.solver.options.contactRegularization = 0
+            desc.solver.options.contactHertz = 0
             desc.solver.options.contactWarmStart = warmStart
             desc.solver.options.contactWarmStartDecay = 0.9
             desc.shapes.append(.ground(friction: 0.8))
@@ -585,7 +585,7 @@ final class SteelCableTests: XCTestCase {
             desc.gravity = SIMD3(0, 0, -9.81)
             desc.solver.articulatedContactResponse = .propagation
             desc.solver.options.iterations = 8
-            desc.solver.options.contactRegularization = 0
+            desc.solver.options.contactHertz = 0
             desc.solver.options.contactWarmStart = true
             desc.solver.options.contactWarmStartDecay = 0.85
             let pts = (0...3).map { i in SIMD3<Double>(Double(i) * 0.08, 0, 0.015) }
@@ -642,7 +642,7 @@ final class SteelCableTests: XCTestCase {
         desc.gravity = SIMD3(0, 0, -9.81)
         desc.solver.articulatedContactResponse = .propagation
         desc.solver.options.iterations = 8
-        desc.solver.options.contactRegularization = 0
+        desc.solver.options.contactHertz = 0
         desc.shapes.append(.ground(friction: 0.6))
         let pts = (0...8).map { i in SIMD3<Double>(Double(i) * 0.05, 0, 0.014) }
         _ = desc.addCable(
@@ -684,12 +684,12 @@ final class SteelCableTests: XCTestCase {
         )
         let compiled = try SceneCompiler.compile(desc)
 
-        // Construction with contactRegularization > 0 or velocityIterations > 0 falls back off RodTree.
+        // Construction with contactHertz > 0 or velocityIterations > 0 falls back off RodTree.
         var regOpts = compiled.options
-        regOpts.contactRegularization = 0.05
+        regOpts.contactHertz = 60
         let regSolver = try SteelMetalSolver(
             model: compiled.model, options: regOpts, articulatedContactResponse: .propagation)
-        XCTAssertNil(regSolver.rodTree, "contactRegularization > 0 should fall back to general solver")
+        XCTAssertNil(regSolver.rodTree, "contactHertz > 0 should fall back to general solver")
 
         var velOpts = compiled.options
         velOpts.velocityIterations = 2
@@ -701,7 +701,7 @@ final class SteelCableTests: XCTestCase {
         let rodSolver = try SteelMetalSolver(
             model: compiled.model, options: compiled.options, articulatedContactResponse: .propagation)
         XCTAssertNotNil(rodSolver.rodTree)
-        rodSolver.options.contactRegularization = 0.05
+        rodSolver.options.contactHertz = 60
         rodSolver.upload(compiled.initialState)
         XCTAssertThrowsError(try rodSolver.run(steps: 1, dt: 1.0 / 120.0))
     }
@@ -715,7 +715,7 @@ final class SteelCableTests: XCTestCase {
         desc.gravity = SIMD3(0, 0, -9.81)
         desc.solver.articulatedContactResponse = .propagation
         desc.solver.options.iterations = 12
-        desc.solver.options.contactRegularization = 0
+        desc.solver.options.contactHertz = 0
         desc.solver.options.contactWarmStart = true
         desc.shapes.append(.ground(friction: 0.6))
         let pts = (0...16).map { i in SIMD3<Double>(Double(i) * 0.05, 0, 0.015) }
@@ -758,7 +758,7 @@ final class SteelCableTests: XCTestCase {
             desc.gravity = SIMD3(0, 0, -9.81)
             desc.solver.articulatedContactResponse = .immediate
             desc.solver.options.iterations = 8
-            desc.solver.options.contactRegularization = 0
+            desc.solver.options.contactHertz = 0
             // 2-segment pinned cantilever (1 active cable joint: 3 DOFs inextensible or 6 DOFs extensible)
             let pts: [SIMD3<Double>] = [
                 SIMD3(0.0, 0.0, 0.5),
@@ -920,7 +920,7 @@ final class SteelCableTests: XCTestCase {
         let twoWorlds = try desc.replicated(worlds: 2)
         let compiled = try SceneCompiler.compile(twoWorlds)
         var opts = compiled.options
-        opts.contactRegularization = 0
+        opts.contactHertz = 0
         let resident = try SteelResidentSolver(
             model: compiled.model,
             initialState: compiled.initialState,
@@ -974,7 +974,7 @@ final class SteelCableTests: XCTestCase {
         // Step a fresh 1-world reference from initial state for 10 steps, compare against reset world 0.
         let singleCompiled = try SceneCompiler.compile(desc)
         var singleOpts = singleCompiled.options
-        singleOpts.contactRegularization = 0
+        singleOpts.contactHertz = 0
         let singleResident = try SteelResidentSolver(
             model: singleCompiled.model,
             initialState: singleCompiled.initialState,
@@ -1031,7 +1031,7 @@ final class SteelCableTests: XCTestCase {
             d.joints.append(j)
             let compiled = try SceneCompiler.compile(d)
             var opts = compiled.options
-            opts.contactRegularization = 0
+            opts.contactHertz = 0
             let gpu = try SteelMetalSolver(
                 model: compiled.model, options: opts, capacity: compiled.capacity,
                 articulatedContactResponse: .propagation)
@@ -1065,7 +1065,7 @@ final class SteelCableTests: XCTestCase {
             d.joints.append(j)
             let compiled = try SceneCompiler.compile(d)
             var opts = compiled.options
-            opts.contactRegularization = 0
+            opts.contactHertz = 0
             let gpu = try SteelMetalSolver(
                 model: compiled.model, options: opts, capacity: compiled.capacity,
                 articulatedContactResponse: .propagation)
@@ -1084,7 +1084,7 @@ final class SteelCableTests: XCTestCase {
             d.joints.append(j)
             let compiled = try SceneCompiler.compile(d)
             var opts = compiled.options
-            opts.contactRegularization = 0
+            opts.contactHertz = 0
             let gpu = try SteelMetalSolver(
                 model: compiled.model, options: opts, capacity: compiled.capacity,
                 articulatedContactResponse: .propagation)
@@ -1115,7 +1115,7 @@ final class SteelCableTests: XCTestCase {
             d.joints.append(contentsOf: [j0, j1, jClose])
             let compiled = try SceneCompiler.compile(d)
             var opts = compiled.options
-            opts.contactRegularization = 0
+            opts.contactHertz = 0
             XCTAssertFalse(
                 SteelMetalRodTree.isEligible(
                     model: compiled.model, options: opts, response: .propagation, observables: []),
@@ -1157,7 +1157,7 @@ final class SteelCableTests: XCTestCase {
             d.joints.append(j)
             let compiled = try SceneCompiler.compile(d)
             var opts = compiled.options
-            opts.contactRegularization = 0
+            opts.contactHertz = 0
             let gpu = try SteelMetalSolver(
                 model: compiled.model, options: opts, capacity: compiled.capacity,
                 articulatedContactResponse: .propagation)
@@ -1244,7 +1244,7 @@ final class SteelCableTests: XCTestCase {
         d.joints.append(rev)
         let compiled = try SceneCompiler.compile(d)
         var opts = compiled.options
-        opts.contactRegularization = 0
+        opts.contactHertz = 0
         let gpu = try SteelMetalSolver(
             model: compiled.model, options: opts, capacity: compiled.capacity,
             articulatedContactResponse: .propagation)
@@ -1282,7 +1282,7 @@ final class SteelCableTests: XCTestCase {
             ballLoop.joints.append(close)
             let ballCompiled = try SceneCompiler.compile(ballLoop)
             var ballOpts = ballCompiled.options
-            ballOpts.contactRegularization = 0
+            ballOpts.contactHertz = 0
             return (ballCompiled.model, ballOpts)
         }
         let (cleanModel, cleanOpts) = try makeBallClosureScene(damping: 0, armature: 0)
@@ -1318,7 +1318,7 @@ final class SteelCableTests: XCTestCase {
         )
         let compiled = try SceneCompiler.compile(desc)
         var opts = compiled.options
-        opts.contactRegularization = 0
+        opts.contactHertz = 0
         opts.sleepEnabled = true
         opts.sleepQuietTime = nil
         opts.sleepSteps = 10
@@ -1381,7 +1381,7 @@ final class SteelCableTests: XCTestCase {
             )
             let compiled = try SceneCompiler.compile(desc)
             var opts = compiled.options
-            opts.contactRegularization = 0
+            opts.contactHertz = 0
             opts.iterations = 12
             let dt: Float = 1.0 / 240.0
             let cpu = SteelCPUSolver(
@@ -1439,7 +1439,7 @@ final class SteelCableTests: XCTestCase {
         )
         let compiled = try SceneCompiler.compile(desc)
         var opts = compiled.options
-        opts.contactRegularization = 0
+        opts.contactHertz = 0
         opts.iterations = 12
         let dt: Float = 1.0 / 240.0
         let cpu = SteelCPUSolver(
@@ -1500,7 +1500,7 @@ final class SteelCableTests: XCTestCase {
         )
         let compiled = try SceneCompiler.compile(desc)
         var opts = compiled.options
-        opts.contactRegularization = 0
+        opts.contactHertz = 0
         opts.iterations = 8
         let dt: Float = 1.0 / 240.0
         let input = try ColoredSceneInput(
@@ -1567,7 +1567,7 @@ final class SteelCableTests: XCTestCase {
         )
         let compiled = try SceneCompiler.compile(desc)
         var opts = compiled.options
-        opts.contactRegularization = 0
+        opts.contactHertz = 0
         opts.iterations = 8
         let dt: Float = 1.0 / 240.0
         let cpu = SteelCPUSolver(
@@ -1642,7 +1642,7 @@ final class SteelCableTests: XCTestCase {
 
         let compiled = try SceneCompiler.compile(desc)
         var opts = compiled.options
-        opts.contactRegularization = 0
+        opts.contactHertz = 0
         opts.angularDamping = 0
         opts.iterations = 10
         let dt: Float = 1.0 / 240.0
