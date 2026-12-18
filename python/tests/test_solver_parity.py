@@ -1068,3 +1068,38 @@ def test_copied_state_carries_a_pending_factor_refresh(copy):
             sim.restore(sim.snapshot([0]), [1])
         sim.step(1, joint_torque=np.tile([2., -3., 1.], (3, 1)).astype(np.float32))
         np.testing.assert_array_equal(sim.joint_qd.numpy()[0], sim.joint_qd.numpy()[1])
+
+
+def test_warm_start_reduces_drift_in_a_swinging_chain():
+    # Six independent bodies connected by ball closures, released horizontally.
+    # Every interior block shares a responding body with its neighbors.
+    model = sm.Model()
+    for i in range(6):
+        model.add_articulation([sm.Link(
+            joint="free", mass=1., inertia=(.001, .005, .005),
+            parent_anchor=sm.Pose((.1 + .2 * i, 0., 2.)))])
+    for i in range(6):
+        parent = (.1, 0., 0.) if i else (0., 0., 2.)
+        model.add_constraint(sm.Closure("ball", i - 1, i, sm.Pose(parent), sm.Pose((-.1, 0., 0.))))
+
+    def trajectory(mode, iterations, warm):
+        with sm.Sim(model, 1, solve_mode=mode, contact_response="immediate", dt=1 / 720,
+                    iterations=iterations, nesterov=True, closure_warmstart=warm,
+                    contact_warmstart=False, max_rows_per_world=256) as sim:
+            samples = []
+            for _ in range(60):
+                sim.step(12)
+                samples.append(sim.body_position.numpy()[0, :, :3].copy())
+            return np.stack(samples)
+
+    reference = trajectory("colored", 32, False)
+    cold = trajectory("colored", 2, False)
+    warm = trajectory("colored", 2, True)
+    np.testing.assert_allclose(trajectory("serial", 2, True), warm, rtol=0, atol=1e-5)
+    assert np.ptp(reference[:, -1, 2]) > 1.
+
+    def rms_error(samples):
+        return np.sqrt(np.mean(np.sum((samples - reference) ** 2, axis=-1)))
+
+    assert rms_error(warm) < 1e-3
+    assert rms_error(warm) < rms_error(cold) / 3

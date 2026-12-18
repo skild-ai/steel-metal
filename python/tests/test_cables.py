@@ -94,3 +94,26 @@ def test_cable_chain_preserves_90_degree_bend(inextensible):
     for _ in range(30):
         sim.step()
     np.testing.assert_allclose(_end_of_seg1(), [1.0, 1.0, 0.0], atol=1e-3)
+
+
+def test_warm_start_on_elastic_span_with_two_end_closures():
+    model = sm.cable_chain([(i * .08, 0., .8) for i in range(11)], radius=.012,
+                           density=1000., youngs_modulus=2e6, bend_damping=1e-4,
+                           stretch_damping=.1)
+    for body, x, z in [(0, 0., -.04), (9, .8, .04)]:
+        model.add_constraint(sm.Closure("ball", -1, body, sm.Pose((x, 0., .8)), sm.Pose((0., 0., z))))
+
+    def span(mode, iterations, warm):
+        with sm.Sim(model, 1, solve_mode=mode, contact_response="immediate", dt=1 / 720,
+                    iterations=iterations, nesterov=True, closure_warmstart=warm,
+                    contact_warmstart=False, max_rows_per_world=256) as sim:
+            samples = []
+            for _ in range(60):
+                sim.step(12)
+                samples.append(sim.body_position.numpy()[0, :, :3].copy())
+            return np.stack(samples)
+
+    reference = span("colored", 32, False)
+    assert reference[:, 4, 2].min() < .76  # gravity loads the span
+    for mode in ("serial", "colored"):
+        np.testing.assert_allclose(span(mode, 2, True), reference, rtol=0, atol=5e-5)
