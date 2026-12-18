@@ -22,11 +22,12 @@ def _two_art_model():
     return model
 
 
-def test_reject_abi_8_before_binding_descriptors(monkeypatch):
+@pytest.mark.parametrize("stale_abi", [8, 9, 10, 11])
+def test_reject_mismatched_abi_before_binding_descriptors(monkeypatch, stale_abi):
     old = Mock(spec=["steel_abi_version"])
-    old.steel_abi_version.return_value = 8
+    old.steel_abi_version.return_value = stale_abi
     monkeypatch.setattr(ctypes, "CDLL", lambda path: old)
-    with pytest.raises(ImportError, match="C ABI version 8"):
+    with pytest.raises(ImportError, match=f"C ABI version {stale_abi}"):
         native._load()
 
 

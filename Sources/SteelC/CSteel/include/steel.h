@@ -85,7 +85,8 @@
  * Version 9 (from 8): steel_sim_desc gained pinch_blocks; steel_sim_step_encoded
  * was added for device-encoded rollouts on both serial and colored solvers.
  *
- * Version 10 (from 9): simplified contact friction settings. steel_friction_law
+ * Version 12 (from 9; coordinated with ABI 10 for native cables and ABI 11 for contact_hertz):
+ * simplified contact friction settings. steel_friction_law
  * replaces STEEL_FRICTION_MATERIAL / STEEL_FRICTION_FIXED_NORMAL with
  * STEEL_FRICTION_PATCH (1, default) and STEEL_FRICTION_POINT (2); removed
  * friction_anchor_beta, contact_friction_position_iterations,
@@ -104,7 +105,7 @@ extern "C" {
 #endif
 
 /* See the version history above. */
-#define STEEL_ABI_VERSION 10u
+#define STEEL_ABI_VERSION 12u
 
 typedef int32_t steel_status;
 enum {

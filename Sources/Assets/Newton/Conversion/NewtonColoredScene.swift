@@ -300,6 +300,7 @@ extension ColoredSceneInput.Options {
         }
         try requireDefault("velocity_drive_mode", .string("freeze"))
 
+        let rawFrictionMode = value("friction_mode")?.stringValue
         if let mode = value("friction_mode") {
             switch mode.stringValue {
             case "patch", "fixed_normal": frictionMode = .patch
@@ -318,18 +319,25 @@ extension ColoredSceneInput.Options {
             guard beta.isFinite && beta >= 0 else {
                 throw ColoredSceneError.unsupported("solver.friction_anchor_beta must be finite and non-negative")
             }
-            if !frictionMode.isFixedNormal && beta > 0 {
-                throw ColoredSceneError.unsupported("coupled friction requires friction_anchor_beta=0")
-            }
-            if frictionMode.isFixedNormal {
+            if rawFrictionMode == nil || rawFrictionMode == "fixed_normal" {
                 frictionMode = beta == 0 ? .point : .patch
+            } else if rawFrictionMode == "point" {
+                guard beta == 0 else {
+                    throw ColoredSceneError.unsupported("point friction conflicts with positive friction_anchor_beta")
+                }
+            } else if rawFrictionMode == "patch" {
+                guard beta > 0 else {
+                    throw ColoredSceneError.unsupported("patch friction conflicts with friction_anchor_beta=0")
+                }
+            } else if beta > 0 {
+                throw ColoredSceneError.unsupported("coupled friction requires friction_anchor_beta=0")
             }
         }
 
         restitution = value("enable_restitution") == nil || isOn("enable_restitution")
         restitutionSpeedThreshold = try number("restitution_velocity_threshold", or: 0.5)
         compliance = isOn("contact_compliance")
-        if compliance && value("friction_anchor_beta") == nil && value("friction_mode") == nil {
+        if compliance && value("friction_anchor_beta") == nil && (rawFrictionMode == nil || rawFrictionMode == "fixed_normal") {
             frictionMode = .point
         }
         regularization = try number("contact_regularization", or: 0)

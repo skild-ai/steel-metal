@@ -254,7 +254,8 @@ extension SceneCompiler {
             o.nesterovMomentum = false
         }
 
-        if let mode = string("friction_mode") {
+        let rawFrictionMode = string("friction_mode")
+        if let mode = rawFrictionMode {
             switch mode {
             case "patch", "fixed_normal": o.frictionModel = .patch
             case "point": o.frictionModel = .point
@@ -268,13 +269,20 @@ extension SceneCompiler {
         if o.contactCompliance && !colored {
             try reject("contact_compliance", "serial rigid contacts lack the per-contact hydroelastic material arrays required for compliance")
         }
-        let coupled = !o.frictionModel.isFixedNormal
         if let beta = raw["friction_anchor_beta"], !beta.isNull {
             if let value = beta.doubleValue, value.isFinite, value >= 0 {
-                if coupled && value > 0 {
-                    try reject("friction_anchor_beta", "coupled friction requires point friction with friction_anchor_beta=0")
-                } else if !coupled {
+                if rawFrictionMode == nil || rawFrictionMode == "fixed_normal" {
                     o.frictionModel = value == 0 ? .point : .patch
+                } else if rawFrictionMode == "point" {
+                    if value > 0 {
+                        try reject("friction_anchor_beta", "point friction conflicts with positive friction_anchor_beta=\(value)")
+                    }
+                } else if rawFrictionMode == "patch" {
+                    if value == 0 {
+                        try reject("friction_anchor_beta", "patch friction conflicts with friction_anchor_beta=0")
+                    }
+                } else if value > 0 {
+                    try reject("friction_anchor_beta", "coupled friction requires point friction with friction_anchor_beta=0")
                 }
             } else {
                 try reject("friction_anchor_beta", "friction_anchor_beta must be finite and non-negative, got \(beta)")

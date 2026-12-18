@@ -124,4 +124,45 @@ final class SceneFolderSolverTests: XCTestCase {
         try JSONEncoder().encode(doc).write(to: file)
         XCTAssertEqual(try snapshot(SceneCompiler.compile(SteelScene.load(from: url)).options), expected)
     }
+
+    func testExplicitFrictionModeRejectsConflictingLegacyAnchorBeta() throws {
+        let url = folder()
+        try SceneFolderWriter.write(scene(), to: url)
+        let file = url.appendingPathComponent("scene.json")
+        var base = try JSONDecoder().decode([String: JSONValue].self, from: Data(contentsOf: file))
+        base.removeValue(forKey: "steel_metal_solver")
+
+        func loadWithSolver(_ solver: [String: JSONValue]) throws -> SteelScene {
+            var doc = base
+            doc["solver"] = .object(solver)
+            try JSONEncoder().encode(doc).write(to: file)
+            return try SteelScene.load(from: url)
+        }
+
+        // Conflicting explicit friction_mode + friction_anchor_beta must be rejected on both importers.
+        for conflicting: [String: JSONValue] in [
+            ["friction_mode": .string("point"), "friction_anchor_beta": .number(0.2)],
+            ["friction_mode": .string("patch"), "friction_anchor_beta": .number(0)],
+            ["friction_mode": .string("bisection"), "friction_anchor_beta": .number(0.2)],
+        ] {
+            let loaded = try loadWithSolver(conflicting)
+            XCTAssertThrowsError(try SceneCompiler.compile(loaded))
+            XCTAssertThrowsError(try ColoredSceneInput(newtonScene: loaded))
+        }
+
+        // Matching explicit modes and legacy fixed_normal / omitted modes must resolve as expected.
+        let valid: [([String: JSONValue], SteelFrictionModel, ColoredSceneInput.FrictionMode)] = [
+            (["friction_mode": .string("point"), "friction_anchor_beta": .number(0)], .point, .point),
+            (["friction_mode": .string("patch"), "friction_anchor_beta": .number(0.2)], .patch, .patch),
+            (["friction_mode": .string("fixed_normal"), "friction_anchor_beta": .number(0)], .point, .point),
+            (["friction_mode": .string("fixed_normal"), "friction_anchor_beta": .number(0.2)], .patch, .patch),
+            (["friction_anchor_beta": .number(0)], .point, .point),
+            (["friction_anchor_beta": .number(0.2)], .patch, .patch),
+        ]
+        for (solver, expectedSerial, expectedColored) in valid {
+            let loaded = try loadWithSolver(solver)
+            XCTAssertEqual(try SceneCompiler.compile(loaded).options.frictionModel, expectedSerial)
+            XCTAssertEqual(try ColoredSceneInput(newtonScene: loaded).options.frictionMode, expectedColored)
+        }
+    }
 }

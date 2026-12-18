@@ -762,6 +762,73 @@ final class SceneCompilerTests: XCTestCase {
                 $0["friction_anchor_beta"] = 0.2
             }
         }
+        try assertRejects("box_drop", .solverOption) { json in
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "point"
+                $0["friction_anchor_beta"] = 0.2
+            }
+        }
+        try assertRejects("box_drop", .solverOption) { json in
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "patch"
+                $0["friction_anchor_beta"] = 0.0
+            }
+        }
+        let explicitPoint = try compile("box_drop") { json in
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "point"
+                $0["friction_anchor_beta"] = 0.0
+            }
+        }
+        XCTAssertEqual(explicitPoint.options.frictionModel, .point)
+        let explicitPatch = try compile("box_drop") { json in
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "patch"
+                $0["friction_anchor_beta"] = 0.2
+            }
+        }
+        XCTAssertEqual(explicitPatch.options.frictionModel, .patch)
+        let legacyPoint = try compile("box_drop") { json in
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "fixed_normal"
+                $0["friction_anchor_beta"] = 0.0
+            }
+        }
+        XCTAssertEqual(legacyPoint.options.frictionModel, .point)
+        // Colored importer must enforce the same explicit-mode conflict rules.
+        func coloredScene(_ mutate: (inout JSON) -> Void) throws -> ColoredSceneInput {
+            try ColoredSceneInput(newtonScene: try scene("box_drop", mutate))
+        }
+        XCTAssertThrowsError(try coloredScene { json in
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "point"
+                $0["friction_anchor_beta"] = 0.2
+            }
+        })
+        XCTAssertThrowsError(try coloredScene { json in
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "patch"
+                $0["friction_anchor_beta"] = 0.0
+            }
+        })
+        XCTAssertEqual(try coloredScene { json in
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "fixed_normal"
+                $0["friction_anchor_beta"] = 0.0
+            }
+        }.options.frictionMode, .point)
+        XCTAssertEqual(try coloredScene { json in
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "point"
+                $0["friction_anchor_beta"] = 0.0
+            }
+        }.options.frictionMode, .point)
+        XCTAssertEqual(try coloredScene { json in
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "patch"
+                $0["friction_anchor_beta"] = 0.2
+            }
+        }.options.frictionMode, .patch)
         try rejects("some_future_option", 1.0)
         // Defaults and non-physical options are accepted.
         let ignored = try compile("box_drop") { json in
