@@ -86,7 +86,7 @@ var hullVertexBudget = SceneCompiler.defaultMaxHullVertices
 var massMatrixInterval: Int?
 var capturePath: String?, captureStep = 60, everySubstep = false, iterationOverride: Int?, substepOverride: Int?
 var convergenceEpsilon: Float?
-var perSubstep = false, profile = false, json = false, noSleep = false
+var perSubstep = false, profile = false, json = false, noSleep = false, reuseStationary = false
 var response = SteelArticulatedContactResponse.immediate
 var runsTask = false
 var pairsPerBody = RigidContactBinding.defaultMaxPairsPerBody, touchingPairsPerBody = 12
@@ -119,6 +119,7 @@ while !arguments.isEmpty {
     }
     switch flag {
     case "--no-sleep": noSleep = true
+    case "--reuse-stationary-contacts": reuseStationary = true
     case "--task": runsTask = true
     case "--pairs-per-body": pairsPerBody = max(1, int())
     case "--touching-pairs-per-body": touchingPairsPerBody = max(1, int())
@@ -293,7 +294,8 @@ enum Stepper {
 func makeSolver() throws -> Stepper {
     if let contacts = workload.contacts {
         let producer = try contacts.makeGPUProducer(
-            maxPairsPerBody: pairsPerBody, maxContactPairsPerBody: touchingPairsPerBody)
+            maxPairsPerBody: pairsPerBody, maxContactPairsPerBody: touchingPairsPerBody,
+            reuseStationaryContacts: reuseStationary)
         if let count = producer.precomputedPairCount {
             print("broad phase precomputed \(count) topology-allowed collider pairs")
         }

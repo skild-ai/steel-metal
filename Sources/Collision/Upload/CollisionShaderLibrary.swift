@@ -44,6 +44,8 @@ final class CollisionShaderLibrary {
         "bp_finalize_hierarchy_pairs",
         "rigid_contact_export", "rigid_contact_export_header", "rigid_contact_flag_pairs",
         "rigid_contact_flag_extra_rows",
+        "np_mark_stationary", "np_reuse_stationary", "np_clear_stationary_hash",
+        "np_build_stationary_hash", "np_commit_stationary_cache",
     ]
     static let pairKernel = "np_collide_pairs"
     static let pairSoloKernel = "np_collide_pairs_solo"
@@ -179,6 +181,7 @@ final class CollisionShaderLibrary {
         "NarrowPhase/MeshContacts.metal",
         "NarrowPhase/NarrowPhase.metal",
         "Stream/ContactExport.metal",
+        "NarrowPhase/StationaryReuse.metal",
         "NarrowPhase/PairNarrowPhase.metal",
         "Stream/PortalGeometryRecord.metal",
         "NarrowPhase/PortalDifferential.metal",

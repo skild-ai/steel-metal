@@ -52,7 +52,7 @@ kernel void rigid_contact_flag_pairs(device const uint* manifoldOfPair [[buffer(
     if (pair >= candidateCapacity)
         return;
     uint pairCount = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
-    flags[pair] = pair < pairCount && manifoldOfPair[pair] != MANIFOLD_NONE ? 1u : 0u;
+    flags[pair] = pair < pairCount && manifoldOfPair[pair] <= MANIFOLD_OVERFLOW ? 1u : 0u;
 }
 
 // The order of the extra rows. The narrow phase takes a wide pair's extra rows from a shared
