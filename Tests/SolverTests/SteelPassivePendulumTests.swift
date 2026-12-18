@@ -127,7 +127,6 @@ final class SteelPassivePendulumTests: XCTestCase {
         var options = SteelOptions()
         options.iterations = 4
         options.velocityIterations = 1
-        options.patchWrenchContacts = false
         let cpu = SteelCPUSolver(
             model: compiled.model, options: options,
             capacity: SteelCapacity(maxRowsPerWorld: compiled.recommendedRowsPerWorld), contactStorage: .externalOnly)

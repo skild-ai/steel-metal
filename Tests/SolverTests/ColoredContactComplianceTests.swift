@@ -31,7 +31,7 @@ final class ColoredContactComplianceTests: XCTestCase {
         options.contactCompliance = true
         options.contactWarmStart = warmStart
         if let anchorBeta {
-            options.frictionAnchorBeta = Float(anchorBeta)
+            options.frictionModel = anchorBeta > 0 ? .patch : .point
         }
         let state = SteelState(model: model)
         var scene = try ColoredSceneInput(
@@ -42,20 +42,12 @@ final class ColoredContactComplianceTests: XCTestCase {
             scene.shapes[i].damping = damping
             scene.shapes[i].friction = friction
         }
-        scene.options.frictionAnchorBeta = anchorBeta
+        if let anchorBeta {
+            scene.options.frictionMode = anchorBeta > 0 ? .patch : .point
+        }
         scene.options.warmStart = warmStart
         scene.options.compliance = true
         return scene
-    }
-
-    func testDefaultFrictionAnchorBetaRemainsZeroWithContactComplianceUnlessExplicit() {
-        var options = SteelOptions()
-        options.contactCompliance = true
-        XCTAssertEqual(options.frictionAnchorBeta, 0)
-        options.frictionAnchorBeta = 0.2
-        XCTAssertEqual(options.frictionAnchorBeta, 0.2)
-        options.frictionModel = .newtonBisection
-        XCTAssertEqual(options.frictionAnchorBeta, 0.2)
     }
 
     func testCompliantContactsAllowFrictionAnchorsAndWarmStart() throws {
@@ -138,7 +130,7 @@ final class ColoredContactComplianceTests: XCTestCase {
             options.velocityIterations = 0
             options.contactCompliance = true
             options.contactWarmStart = warmStart
-            options.frictionAnchorBeta = Float(anchorBeta)
+            options.frictionModel = anchorBeta > 0 ? .patch : .point
             var scene = try ColoredSceneInput(
                 name: "compliant stack shear", model: model, state: SteelState(model: model),
                 options: options, frameDuration: dt, substeps: 1)
@@ -176,18 +168,6 @@ final class ColoredContactComplianceTests: XCTestCase {
 
         scene = try compliantBoxOnPlaneScene(anchorBeta: 0.2, warmStart: true)
         scene.options.regularization = 0.01
-        XCTAssertThrowsError(try ColoredScenePacker.pack(scene))
-
-        scene = try compliantBoxOnPlaneScene(anchorBeta: 0.2, warmStart: true)
-        scene.options.sharedAnchor = true
-        XCTAssertThrowsError(try ColoredScenePacker.pack(scene))
-
-        scene = try compliantBoxOnPlaneScene(anchorBeta: 0.2, warmStart: true)
-        scene.options.sharedFrictionAnchor = true
-        XCTAssertThrowsError(try ColoredScenePacker.pack(scene))
-
-        scene = try compliantBoxOnPlaneScene(anchorBeta: 0.2, warmStart: false)
-        scene.options.frictionPositionIterations = 0
         XCTAssertThrowsError(try ColoredScenePacker.pack(scene))
 
         scene = try compliantBoxOnPlaneScene(anchorBeta: 0, warmStart: true)

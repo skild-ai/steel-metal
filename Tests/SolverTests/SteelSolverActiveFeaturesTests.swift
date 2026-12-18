@@ -57,7 +57,7 @@ final class SteelSolverActiveFeaturesTests: XCTestCase {
         model.bodyTorsionRadius = [Float](repeating: torsionRadius, count: model.bodyCount)
 
         var opts = SteelOptions()
-        opts.frictionModel = .newtonFixedNormal
+        opts.frictionModel = .patch
         opts.iterations = 8
         opts.velocityIterations = 0
         opts.pinchBlocks = true
@@ -72,21 +72,24 @@ final class SteelSolverActiveFeaturesTests: XCTestCase {
             name: "colored_pinch_art_angular",
             model: model, state: SteelState(model: model), options: opts,
             frameDuration: 1.0 / 240.0, substeps: 1)
-        coloredInput.options.articulatedAngularFriction = true
+        for i in coloredInput.shapes.indices where coloredInput.shapes[i].body >= 0 {
+            coloredInput.shapes[i].contactDimension = 6
+            coloredInput.shapes[i].torsionalFriction = 0.005
+        }
         XCTAssertThrowsError(try ColoredScenePacker.pack(coloredInput))
     }
 
     func testColoredPinchBlocksRejectsFreeAngularFriction() throws {
         let boxHalf = F3(0.02, 0.03, 0.025)
-        let freeObj = SteelSystemTests.freeBox(half: boxHalf, mass: 0.05, at: F3(0, 0, boxHalf.z + 0.001))
+        var freeObj = SteelSystemTests.freeBox(half: boxHalf, mass: 0.05, at: F3(0, 0, boxHalf.z + 0.001))
+        freeObj.bodies[0].torsionalFriction = 0.005
         let gripper = heavyGripper(zStart: boxHalf.z + 0.002)
         var model = SteelModel(articulations: [gripper, freeObj], worlds: 1, gravity: F3(0, 0, -9.81))
         model.groundEnabled = true
         model.groundFriction = 0.8
 
         var opts = SteelOptions()
-        opts.frictionModel = .newtonFixedNormal
-        opts.freeRigidTorsionalFriction = 0.005
+        opts.frictionModel = .patch
         opts.iterations = 8
         opts.velocityIterations = 2
         opts.pinchBlocks = true
@@ -124,7 +127,7 @@ final class SteelSolverActiveFeaturesTests: XCTestCase {
         do {
             var opts = SteelOptions()
             opts.pinchBlocks = true
-            opts.frictionModel = .newtonBisection
+            opts.frictionModel = .bisection
             XCTAssertThrowsError(
                 try SteelMetalSolver(model: baseModel, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 128))
             ) { error in
@@ -145,7 +148,7 @@ final class SteelSolverActiveFeaturesTests: XCTestCase {
             adhesiveModel.groundAdhesion = 1.0
             var opts = SteelOptions()
             opts.pinchBlocks = true
-            opts.frictionModel = .newtonFixedNormal
+            opts.frictionModel = .patch
             XCTAssertThrowsError(
                 try SteelMetalSolver(model: adhesiveModel, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 128))
             ) { error in
@@ -182,44 +185,5 @@ final class SteelSolverActiveFeaturesTests: XCTestCase {
         XCTAssertFalse(singleSolver.activeFeatures.pinchBlocks.active)
         XCTAssertTrue(singleSolver.activeFeatures.pinchBlocks.disabledReason?.contains("at least 2 articulations") == true)
         XCTAssertTrue(singleSolver.activeFeatures.downgrades.contains { $0.contains("pinchBlocks") })
-    }
-
-    func testContactRegularizationDowngradesReportedOnMetalAndCPU() throws {
-        let parts = [
-            SteelSystemTests.freeBox(half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 0.1)),
-            SteelSystemTests.freeBox(half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 0.3)),
-        ]
-        let model = SteelModel(articulations: parts, worlds: 1)
-
-        var zeroReg = SteelOptions()
-        zeroReg.frictionModel = .steelMetal
-        zeroReg.patchWrenchContacts = true
-        zeroReg.frictionEnabled = true
-        zeroReg.iterations = 8
-        zeroReg.contactRegularization = 0
-
-        let metalZero = try SteelMetalSolver(model: model, options: zeroReg)
-        let cpuZero = SteelCPUSolver(model: model, options: zeroReg)
-        for features in [metalZero.activeFeatures, cpuZero.activeFeatures] {
-            XCTAssertTrue(features.contactTrees.active)
-            XCTAssertTrue(features.patchWrench.active)
-            XCTAssertTrue(features.affinePatchWrench.active)
-            XCTAssertTrue(features.downgrades.isEmpty, "Expected no downgrades at contactRegularization=0, got \(features.downgrades)")
-        }
-
-        var nonzeroReg = zeroReg
-        nonzeroReg.contactRegularization = 0.05
-        let metalReg = try SteelMetalSolver(model: model, options: nonzeroReg)
-        let cpuReg = SteelCPUSolver(model: model, options: nonzeroReg)
-        for features in [metalReg.activeFeatures, cpuReg.activeFeatures] {
-            // Uniform-gap patch wrench remains active; contactTrees and tilted affinePatchWrench are downgraded.
-            XCTAssertTrue(features.patchWrench.active)
-            XCTAssertFalse(features.contactTrees.active)
-            XCTAssertTrue(features.contactTrees.disabledReason?.contains("contactRegularization") == true)
-            XCTAssertFalse(features.affinePatchWrench.active)
-            XCTAssertTrue(features.affinePatchWrench.disabledReason?.contains("contactRegularization") == true)
-            XCTAssertTrue(features.downgrades.contains { $0.contains("contactTrees") })
-            XCTAssertTrue(features.downgrades.contains { $0.contains("affinePatchWrench") })
-        }
     }
 }

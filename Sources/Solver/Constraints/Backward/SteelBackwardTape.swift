@@ -67,9 +67,6 @@ public final class SteelBackwardTape {
     public init(resident: SteelResidentSolver) throws {
         let solver = resident.solver, m = solver.model, w = m.worldCount
         func fail(_ reason: String) -> SteelConfigurationError { .unsupported("serial backward tape: " + reason) }
-        guard !solver.options.patchWrenchContacts else {
-            throw fail("patchWrenchContacts are not supported")
-        }
         guard solver.articulatedTorsionK == nil else {
             throw fail("articulated contact torsion is not supported")
         }

@@ -78,12 +78,10 @@ public final class SteelCPUSolver {
     static let contactInvalidHistory: UInt8 = 1 << 1
     static let contactImpact: UInt8 = 1 << 2
     static let contactStartedSliding: UInt8 = 1 << 3
-    static let contactRetainedStiction: UInt8 = 1 << 4
     /// A Steel rebound target replaced the bias (SteelImpactModel.steelBias).
     static let contactRebound: UInt8 = 1 << 5
 
     public internal(set) var model: SteelModel
-    let contactTreeLayoutSupported: Bool
     private let supportsNesterovMomentum: Bool
     public let capacity: SteelCapacity
     public let contactStorage: SteelContactStorage
@@ -166,7 +164,7 @@ public final class SteelCPUSolver {
         let rhsUnbiased: UnsafeMutablePointer<Float>
         let lambda: UnsafeMutablePointer<Float>
         let type: UnsafeMutablePointer<RowType>
-        /// Friction/patch-moment rows store their normal-row index.
+        /// Friction rows store their normal-row index.
         let parent: UnsafeMutablePointer<Int>
         let mu: UnsafeMutablePointer<Float>
         let phi: UnsafeMutablePointer<Float>
@@ -177,10 +175,6 @@ public final class SteelCPUSolver {
         /// use zero-centered regularization; speculative and restitution rows
         /// must remain hard because their target velocity is physical.
         let contactFlags: UnsafeMutablePointer<UInt8>
-        /// Convex support polygon for a patch, stored on its normal row.
-        /// At most eight contact points survive the shared manifold seam.
-        let patchSupportCount: UnsafeMutablePointer<Int32>
-        let patchSupport: UnsafeMutablePointer<SIMD2<Float>>
         /// Body behind each response block (-1 none, -3 two bodies merged
         /// into one block). Read by the propagation response only.
         let slotBody: UnsafeMutablePointer<SIMD2<Int32>>
@@ -222,10 +216,6 @@ public final class SteelCPUSolver {
             targetVelocity = floats(maxRows)
             contactFlags = .allocate(capacity: maxRows)
             contactFlags.initialize(repeating: 0, count: maxRows)
-            patchSupportCount = .allocate(capacity: maxRows)
-            patchSupportCount.initialize(repeating: 0, count: maxRows)
-            patchSupport = .allocate(capacity: maxRows * 8)
-            patchSupport.initialize(repeating: .zero, count: maxRows * 8)
             slotBody = .allocate(capacity: maxRows)
             slotBody.initialize(repeating: SIMD2(-1, -1), count: maxRows)
             Ysplit = floats(maxRows * stride)
@@ -255,8 +245,6 @@ public final class SteelCPUSolver {
             depenetration.deallocate()
             targetVelocity.deallocate()
             contactFlags.deallocate()
-            patchSupportCount.deallocate()
-            patchSupport.deallocate()
             slotBody.deallocate()
             Ysplit.deallocate()
             diagSplit.deallocate()
@@ -286,11 +274,6 @@ public final class SteelCPUSolver {
         case velocityLimit = 4
         /// Loop-closure row: no impulse projection, both signs allowed.
         case bilateral = 5
-        /// Scalar patch moment: rectangular tipping or torsion. This keeps
-        /// the common support path identical to the original hot loop.
-        case patchMoment = 6
-        /// Coupled tipping pair for a non-rectangular support polygon.
-        case patchTipping = 7
         /// Implicit PD impulse with an authored finite effort bound.
         case drive = 8
         /// Physical relative-angular inertia within a closure block, not a spring.
@@ -369,21 +352,6 @@ public final class SteelCPUSolver {
         closureBroken.lazy.filter { $0 }.count
     }
 
-    struct PatchFrictionAnchor {
-        var localA = F3.zero
-        var localB = F3.zero
-        var normal = F3.zero
-        var tangent0 = F3.zero
-        var lastSeenStep = Int.min
-        var slipped = false
-        var featureMask: UInt8 = 0
-        var hasPositionAnchor = false
-        var pointManifold = false
-        var pointStickingMask: UInt8 = 0
-        var pointLoadedMask: UInt8 = 0
-        var relativeRotation = Quat(real: 1, imag: .zero)
-    }
-    var patchFrictionAnchors: [PatchFrictionAnchor]
     /// Newton friction patches: the carried anchors of every collider pair.
     var frictionPatchHistory: [SteelFrictionPair: SteelFrictionPatchHistory] = [:]
 
@@ -412,13 +380,6 @@ public final class SteelCPUSolver {
     var propagationBodies: [[Int]] = []
     let propagationDofJoint: [Int32]
     let propagationDofParent: [Int32]
-
-    /// Patch-wrench rows are a steel-metal extension of the immediate
-    /// response; propagation rows are Newton's point rows.
-    var usesPatchWrenches: Bool {
-        options.patchWrenchContacts && articulatedContactResponse == .immediate
-            && options.frictionModel == .steelMetal
-    }
 
     private let hasContactAdhesion: Bool
     private let hasContactTorsion: Bool
@@ -499,8 +460,6 @@ public final class SteelCPUSolver {
         self.model = model
         hasContactAdhesion = model.hasContactAdhesion
         hasContactTorsion = model.hasContactTorsion
-        contactTreeLayoutSupported = steelSupportsContactTreeLayout(model)
-            && !options.nesterovMomentum
         self.contactStorage = contactStorage
         self.options = options
         self.capacity = capacity
@@ -594,7 +553,7 @@ public final class SteelCPUSolver {
         // share the bounded pair region. Closure rows live after it.
         closureFactors = Array(repeating: 0, count: model.closureBodyA.count * 36)
         closureDirectPlan = options.closureDirectSolve ? SteelClosureDirectModelPlan.build(for: model) : nil
-        warmContactNormals = Array(repeating: .zero, count: options.contactWarmStart && options.frictionModel != .steelMetal ? contactPairWarmCapacity * SteelWarmLayout.contactsPerPair : 0)
+        warmContactNormals = Array(repeating: .zero, count: options.contactWarmStart ? contactPairWarmCapacity * SteelWarmLayout.contactsPerPair : 0)
         warmLambda = Array(
             repeating: 0,
             count: contactPairWarmCapacity
@@ -606,8 +565,6 @@ public final class SteelCPUSolver {
         closureRowScale = Array(
             repeating: 1,
             count: model.closureBodyA.count * 6)
-        patchFrictionAnchors = Array(
-            repeating: PatchFrictionAnchor(), count: contactPairWarmCapacity)
         externalPairIdentityLimit = externalCapacity
         externalPairKeyByIdentity = Array(
             repeating: nil, count: externalPairIdentityLimit)
@@ -650,8 +607,6 @@ public final class SteelCPUSolver {
                 positionLambdaSnapshot[world][i] = 0
             }
         }
-        patchFrictionAnchors = Array(
-            repeating: PatchFrictionAnchor(), count: contactPairWarmCapacity)
         frictionPatchHistory.removeAll(keepingCapacity: true)
         externalPairIdentity.removeAll(keepingCapacity: true)
         externalPairKeyByIdentity = Array(

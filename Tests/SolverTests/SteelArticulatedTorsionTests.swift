@@ -21,7 +21,7 @@ final class SteelArticulatedTorsionTests: XCTestCase {
         settings.iterations = 12
         settings.angularDamping = 0
         settings.velocityIterations = velocityIterations
-        settings.frictionAnchorBeta = patches ? 0.2 : 0
+        settings.frictionModel = patches ? .patch : .point
         settings.contactWarmStart = warmStart
         let solver = try SteelMetalSolver(model: model, options: settings, configuration: response, contactStorage: .externalOnly)
         var state = SteelState(model: model)
@@ -150,7 +150,7 @@ final class SteelArticulatedTorsionTests: XCTestCase {
             state.qd[5] = 3
             var options = SteelOptions()
             options.angularDamping = 0
-            options.frictionAnchorBeta = 0.2
+            options.frictionModel = .patch
             var input = try ColoredSceneInput(name: "mixed patch", model: model, state: state, options: options,
                                               frameDuration: 0.01, substeps: 1)
             input.shapes.removeAll { $0.body == 0 }

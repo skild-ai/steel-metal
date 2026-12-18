@@ -62,15 +62,10 @@ void steel_sim_desc_init(steel_sim_desc* desc) {
     desc->contact_regularization = NAN;
     desc->contact_warmstart = -1;
     desc->contact_warmstart_decay = NAN;
-    desc->friction_anchor_beta = NAN;
-    desc->contact_friction_position_iterations = -2;
-    desc->contact_friction_gap_max = NAN;
     desc->contact_compliance = -1;
     desc->contact_gap_gate = NAN;
     desc->joint_limit_activation_gap = NAN;
     desc->fuse_joint_velocity_limits = -1;
-    desc->free_rigid_torsional_friction = NAN;
-    desc->free_rigid_rolling_friction = NAN;
     desc->update_mass_matrix_interval = -1;
     desc->body_pair_reduction = -1;
     desc->body_pair_cell_size = NAN;

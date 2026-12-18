@@ -729,7 +729,7 @@ extension SteelMetalSolver {
         } else {
             memset(bWarmStore.contents() + id * warmBytes, 0, warmBytes)
         }
-        if options.frictionModel != .steelMetal {
+        do {
             let stride = Self.frictionPatchPairStride
             let slotIndex: Int
             if usesSparsePairSlots {

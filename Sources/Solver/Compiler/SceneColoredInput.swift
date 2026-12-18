@@ -194,7 +194,6 @@ extension SceneCompiler {
         var options = ColoredSceneInput.Options(solver, stepDuration: description.timing.stepDuration)
         // A description's limits, friction and velocity limits are what its dofs say.
         options.jointLimits = true
-        options.jointFriction = true
         options.jointVelocityLimits = true
         options.driveRows = bounded
         input.options = options

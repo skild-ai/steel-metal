@@ -764,10 +764,6 @@ public struct SteelOptions: Sendable, Codable {
     /// Angular body drag for a free articulation's root body [1/s]. Scene
     /// authored angular damping is compiled separately and covers every body.
     public var angularDamping: Float = 0.05
-    public var frictionEnabled: Bool = true
-    /// Static-anchor positional recovery cap [m/s]. Anchors persist only for
-    /// free rigid bodies against static geometry.
-    public var staticFrictionMaxRecoveryVelocity: Float = 0.02
     public var restitutionVelocityThreshold: Float = 0.5
     /// Cap on the Baumgarte depenetration speed [m/s]. Late-detected deep
     /// contacts recover at most this fast instead of exploding.
@@ -832,13 +828,6 @@ public struct SteelOptions: Sendable, Codable {
     /// After manual CPU pose edits call `invalidateMassMatrix()` or
     /// `resetHistory()`; Metal state uploads invalidate automatically.
     public var massMatrixInterval: Int = 1
-    /// A coplanar contact patch with >= 2 points becomes one
-    /// 6-row block — total normal F, whole-patch friction pair, two
-    /// coupled tipping-moment rows whose center of pressure is projected
-    /// onto the contacts' convex support polygon, and a torsion row. The patch
-    /// moment being an explicit solver variable removes the
-    /// moment-redistribution lag behind tall-stack rocking.
-    public var patchWrenchContacts: Bool = false
     /// Relative zero-centered normal-contact regularization. The position pass
     /// adds `γ·raw·λ`, biasing the load distribution in redundant
     /// contact networks; zero recovers hard PGS. The velocity pass stays hard.
@@ -881,10 +870,6 @@ public struct SteelOptions: Sendable, Codable {
     public var contactWarmStart: Bool = false
     /// Newton scales contact history by this factor and the timestep ratio.
     public var contactWarmStartDecay: Float = 1
-    /// Number of final position sweeps that include friction. -1 enables every sweep.
-    public var contactFrictionPositionIterations: Int = -1
-    /// Maximum signed witness separation for friction. Normal rows are retained above this gap.
-    public var contactFrictionGapMax: Float = .infinity
     public var contactReductionPolicy: SteelContactReductionPolicy = .allWitnesses
     /// Compatibility switch for compact compound-body support polygons.
     public var contactReduction: Bool {
@@ -898,35 +883,13 @@ public struct SteelOptions: Sendable, Codable {
     public var contactPreparationError: String? {
         contactReductionPolicy.cellSizeError(contactReductionCellSize)
     }
-    /// Contact friction law. `.newtonFixedNormal` is Newton's
-    /// `friction_mode="fixed_normal"`; see `SteelFrictionModel`.
-    public var frictionModel: SteelFrictionModel = .newtonFixedNormal
+    /// Contact friction law (`.patch` = fixed-normal with persistent patches, `.point`, or coupled cones).
+    public var frictionModel: SteelFrictionModel = .patch
     /// Last-substep force outputs to retain. Select before constructing a solver.
     public var observables: SteelObservables = []
-    /// Newton `friction_anchor_beta` under `.newtonFixedNormal`: position gain
-    /// of the persistent friction anchors (friction rows add
-    /// `frictionAnchorBeta * displacement / dt`); `0` selects point friction.
-    /// The default is 0.2 for fixed-normal friction and 0 for a coupled cone.
-    public var frictionAnchorBeta: Float {
-        get { authoredFrictionAnchorBeta ?? (frictionModel.coupledMode == 0 && !contactCompliance ? 0.2 : 0) }
-        set { authoredFrictionAnchorBeta = newValue }
-    }
-    private var authoredFrictionAnchorBeta: Float?
-    /// Newton `friction_combine` / `restitution_combine` for the built-in
-    /// collision (external contact streams arrive combined).
+    /// Pairwise material combine rule for built-in collision (external streams arrive combined).
     public var frictionCombine: SteelMaterialCombine = .average
     public var restitutionCombine: SteelMaterialCombine = .average
-    /// Newton `free_rigid_torsional_friction` / `free_rigid_rolling_friction`
-    /// [m]: replace every shape's coefficient on free-body contacts; nil keeps
-    /// the shape data.
-    /// Newton `contact_shared_anchor`: every contact row acts at the midpoint
-    /// of the two witness points (patch friction rows keep their anchors).
-    public var contactSharedAnchor = false
-    /// Newton `contact_friction_shared_anchor`: point friction rows act at the
-    /// witness midpoint.
-    public var contactFrictionSharedAnchor = false
-    public var freeRigidTorsionalFriction: Float? = nil
-    public var freeRigidRollingFriction: Float? = nil
 
     /// Single source of truth for every iterative solve loop.
     public var iterationBudget: SteelIterationBudget {

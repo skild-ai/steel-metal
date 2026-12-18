@@ -109,7 +109,7 @@ final class SteelMetalPropagation {
         let buffers: [MTLBuffer] = [
             gpu.bRowBlockMeta, gpu.bRowCount, gpu.bRowJ, gpu.bRowY, gpu.bRowDiag, rhs,
             gpu.bRowType, gpu.bRowParent, gpu.bRowMu, gpu.bRowLambda, gpu.bVOut,
-            gpu.bPatchSupport, gpu.bRowSolveAux, gpu.bRowRest, gpu.bPatchFrictionAnchor,
+            gpu.bRowSolveAux, gpu.bRowRest,
             slotBody, ySplit, diagSplit, flagsSplit, k01Split, lambdaStart, bodyVelocity,
             bodyList, worldBodyCount, rowsByArticulation, gpu.bModel["dofArticulation"]!,
         ]

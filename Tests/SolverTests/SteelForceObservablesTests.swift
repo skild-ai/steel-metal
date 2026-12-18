@@ -69,7 +69,7 @@ final class SteelForceObservablesTests: XCTestCase {
         initial.qd[6] = -1
         var options = SteelOptions()
         options.velocityIterations = 0
-        options.frictionAnchorBeta = 0
+        options.frictionModel = .point
         options.observables = [.contactForce]
         for contacts in try forceOutputs(model: model, initial: initial, options: options) {
             XCTAssertEqual(contacts.count, 1)
@@ -103,7 +103,7 @@ final class SteelForceObservablesTests: XCTestCase {
         state.qd[1] = -1 // first root approaches along world +X, its negative local Y
         var options = SteelOptions()
         options.velocityIterations = 0
-        options.frictionAnchorBeta = 0
+        options.frictionModel = .point
         options.observables = [.contactForce]
         for contacts in try forceOutputs(model: model, initial: state, options: options) {
             let contact = try XCTUnwrap(contacts.first)

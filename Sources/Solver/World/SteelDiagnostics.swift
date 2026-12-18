@@ -272,42 +272,25 @@ public struct SteelSolverActiveFeatures: Equatable, Sendable {
 
     /// GPU pinch-block APG solver for opposed grasps.
     public let pinchBlocks: FeatureStatus
-    /// Direct zero-compliance contact-tree solver for sticking rigid-body stacks.
-    public let contactTrees: FeatureStatus
-    /// Coplanar uniform-gap 3-DOF/6-DOF patch-wrench contact representation.
-    public let patchWrench: FeatureStatus
-    /// Deep-penetration tilted-gap affine patch-wrench extension (requires `contactRegularization == 0`).
-    public let affinePatchWrench: FeatureStatus
     /// Human-readable descriptions of features that were requested or eligible by default
     /// but disabled due to solver option or scene topology interactions.
     public let downgrades: [String]
 
     public init(
         pinchBlocks: FeatureStatus,
-        contactTrees: FeatureStatus,
-        patchWrench: FeatureStatus,
-        affinePatchWrench: FeatureStatus,
         downgrades: [String]
     ) {
         self.pinchBlocks = pinchBlocks
-        self.contactTrees = contactTrees
-        self.patchWrench = patchWrench
-        self.affinePatchWrench = affinePatchWrench
         self.downgrades = downgrades
     }
 }
 
 private func steelEvaluateSerialActiveFeatures(
     options: SteelOptions,
-    usesImmediateResponse: Bool,
-    hasContactTreeSupport: Bool,
-    hasPrescribedMotion: Bool,
     pinchBlocksActive: Bool,
     pinchBlocksInactiveReason: String?
 ) -> SteelSolverActiveFeatures {
     var downgrades: [String] = []
-    let reg = options.sanitizedContactRegularization
-
     let pinchStatus = SteelSolverActiveFeatures.FeatureStatus(
         active: pinchBlocksActive,
         disabledReason: pinchBlocksActive ? nil : pinchBlocksInactiveReason
@@ -315,73 +298,8 @@ private func steelEvaluateSerialActiveFeatures(
     if options.pinchBlocks && !pinchStatus.active, let reason = pinchStatus.disabledReason {
         downgrades.append("pinchBlocks: \(reason)")
     }
-
-    let patchWrenchActive = usesImmediateResponse && options.patchWrenchContacts && options.frictionModel == .steelMetal
-    let patchWrenchReason: String?
-    if patchWrenchActive {
-        patchWrenchReason = nil
-    } else if !usesImmediateResponse {
-        patchWrenchReason = "requires immediate articulated contact response (propagation uses point contacts)"
-    } else if !options.patchWrenchContacts {
-        patchWrenchReason = "disabled by SteelOptions.patchWrenchContacts = false"
-    } else {
-        patchWrenchReason = "requires SteelFrictionModel.steelMetal (using \(options.frictionModel))"
-    }
-    let patchStatus = SteelSolverActiveFeatures.FeatureStatus(
-        active: patchWrenchActive,
-        disabledReason: patchWrenchReason
-    )
-
-    let affineActive = patchWrenchActive && reg == 0
-    let affineReason: String?
-    if affineActive {
-        affineReason = nil
-    } else if !patchWrenchActive {
-        affineReason = patchWrenchReason
-    } else {
-        affineReason = "disabled by contactRegularization > 0 (\(reg)); tilted manifolds keep per-witness compliance"
-    }
-    let affineStatus = SteelSolverActiveFeatures.FeatureStatus(
-        active: affineActive,
-        disabledReason: affineReason
-    )
-    if patchWrenchActive && !affineActive, let reason = affineReason {
-        downgrades.append("affinePatchWrench: \(reason)")
-    }
-
-    let treeActive = hasContactTreeSupport && patchWrenchActive && options.frictionEnabled
-        && options.iterations > 0 && reg == 0 && !hasPrescribedMotion
-    let treeReason: String?
-    let treeEligibleByOptions = hasContactTreeSupport && patchWrenchActive && options.frictionEnabled
-        && options.iterations > 0
-    if treeActive {
-        treeReason = nil
-    } else if !hasContactTreeSupport {
-        treeReason = "scene layout is not eligible for contact trees"
-    } else if !patchWrenchActive {
-        treeReason = patchWrenchReason
-    } else if !options.frictionEnabled {
-        treeReason = "disabled by SteelOptions.frictionEnabled = false"
-    } else if options.iterations <= 0 {
-        treeReason = "disabled by SteelOptions.iterations == 0"
-    } else if reg > 0 {
-        treeReason = "disabled by contactRegularization > 0 (\(reg)); exact zero-compliance tree solve would ignore contact softness"
-    } else {
-        treeReason = "disabled by prescribed kinematic motion"
-    }
-    let treeStatus = SteelSolverActiveFeatures.FeatureStatus(
-        active: treeActive,
-        disabledReason: treeReason
-    )
-    if treeEligibleByOptions && !treeActive, let reason = treeReason {
-        downgrades.append("contactTrees: \(reason)")
-    }
-
     return SteelSolverActiveFeatures(
         pinchBlocks: pinchStatus,
-        contactTrees: treeStatus,
-        patchWrench: patchStatus,
-        affinePatchWrench: affineStatus,
         downgrades: downgrades
     )
 }
@@ -391,9 +309,6 @@ extension SteelMetalSolver {
     public var activeFeatures: SteelSolverActiveFeatures {
         steelEvaluateSerialActiveFeatures(
             options: options,
-            usesImmediateResponse: articulatedContactResponse == .immediate,
-            hasContactTreeSupport: contactTrees != nil,
-            hasPrescribedMotion: hasPrescribedMotion,
             pinchBlocksActive: pinchBlocks != nil,
             pinchBlocksInactiveReason: pinchBlocksInactiveReason
         )
@@ -405,9 +320,6 @@ extension SteelCPUSolver {
     public var activeFeatures: SteelSolverActiveFeatures {
         steelEvaluateSerialActiveFeatures(
             options: options,
-            usesImmediateResponse: articulatedContactResponse == .immediate,
-            hasContactTreeSupport: steelSupportsContactTreeLayout(model),
-            hasPrescribedMotion: model.bodyMotionParameters.contains { $0.w != 0 },
             pinchBlocksActive: false,
             pinchBlocksInactiveReason: options.pinchBlocks
                 ? "pinchBlocks is only implemented on the Metal backend"

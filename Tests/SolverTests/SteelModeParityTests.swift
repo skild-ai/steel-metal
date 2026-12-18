@@ -63,7 +63,6 @@ final class SteelModeParityTests: XCTestCase {
 
     static var options: SteelOptions {
         var options = SteelOptions()
-        options.patchWrenchContacts = false
         return options
     }
 

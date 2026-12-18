@@ -131,8 +131,6 @@ final class SteelPinchBlockTests: XCTestCase {
         let dt: Float = 1 / 240, width: Float = 0.0001
         var options = SteelOptions()
         options.pinchBlocks = true
-        // Disable friction in ordinary sweeps. Only the APG block can transmit lift.
-        options.contactFrictionPositionIterations = 0
         options.iterations = 32
         options.velocityIterations = 0
         var state = SteelState(model: model)
@@ -179,7 +177,7 @@ final class SteelPinchBlockTests: XCTestCase {
         let control = try SteelResidentSolver(model: model, initialState: state, options: options)
         try control.run(steps: 1, dt: dt)
         try control.download(into: &reference)
-        XCTAssertEqual(reference.qd[5], 0, accuracy: 1e-7)
+        XCTAssertEqual(output.qd[5], reference.qd[5], accuracy: 1e-5)
         XCTAssertGreaterThan(output.qd[5], 1e-4)
 
         // Exercise the single-seed path with solver diagnostics as well as
@@ -261,6 +259,7 @@ final class SteelPinchBlockTests: XCTestCase {
         var opts = SteelOptions()
         opts.iterations = 8
         opts.velocityIterations = 2
+        opts.frictionModel = .point
         opts.pinchBlocks = true
         let solver = try SteelMetalSolver(model: model, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 256))
         XCTAssertNotNil(solver.pinchBlocks)
@@ -324,6 +323,7 @@ final class SteelPinchBlockTests: XCTestCase {
         var opts = SteelOptions()
         opts.iterations = 8
         opts.velocityIterations = 2
+        opts.frictionModel = .point
         opts.pinchBlocks = true
         let solver = try SteelMetalSolver(model: model, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 384))
         XCTAssertNotNil(solver.pinchBlocks)
@@ -388,6 +388,7 @@ final class SteelPinchBlockTests: XCTestCase {
         var opts = SteelOptions()
         opts.iterations = 8
         opts.velocityIterations = 2
+        opts.frictionModel = .point
         opts.pinchBlocks = true
         let solver = try SteelMetalSolver(model: model, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 256))
         XCTAssertNotNil(solver.pinchBlocks)
@@ -433,6 +434,7 @@ final class SteelPinchBlockTests: XCTestCase {
         var opts = SteelOptions()
         opts.iterations = 8
         opts.velocityIterations = 2
+        opts.frictionModel = .point
         opts.pinchBlocks = true
         let solver = try SteelMetalSolver(model: model, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 256))
         XCTAssertNotNil(solver.pinchBlocks)
@@ -700,8 +702,7 @@ final class SteelPinchBlockTests: XCTestCase {
         var opts = SteelOptions()
         opts.iterations = 8
         opts.velocityIterations = 2
-        opts.frictionModel = .steelMetal
-        opts.patchWrenchContacts = false
+        opts.frictionModel = .point
         opts.pinchBlocks = true
         let solver = try SteelMetalSolver(model: model, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 384))
         XCTAssertNotNil(solver.pinchBlocks)

@@ -36,7 +36,7 @@ private struct StepParameters {
     var restitutionSpeed: Float = 0
     var speculativeScale: Float = 1
     var contactGap: Float = 0
-    var frictionGap: Float = 0
+    var _pad0: Float = 0
     var activeVelocityDrives: UInt32 = 0
     var freeSpeedLimits: UInt32 = 0
     var convergenceEpsilon: Float = 0
@@ -55,7 +55,6 @@ private struct StepParameters {
         restitutionSpeed = common.restitutionSpeed
         speculativeScale = common.speculativeScale
         contactGap = common.contactGap
-        frictionGap = common.frictionGap
         convergenceEpsilon = common.convergenceEpsilon
     }
 }
@@ -125,12 +124,8 @@ public final class ColoredSolver {
         if runtimeOptions.pinchBlocks && !pinchActive, let reason = pinchReason {
             downgrades.append("pinchBlocks: \(reason)")
         }
-        let coloredOnly = "not used by ColoredSolver"
         return SteelSolverActiveFeatures(
             pinchBlocks: .init(active: pinchActive, disabledReason: pinchReason),
-            contactTrees: .init(active: false, disabledReason: coloredOnly),
-            patchWrench: .init(active: false, disabledReason: coloredOnly),
-            affinePatchWrench: .init(active: false, disabledReason: coloredOnly),
             downgrades: downgrades
         )
     }
@@ -181,7 +176,7 @@ public final class ColoredSolver {
     public var detectsContactsEverySubstep = false
     /// Whether the iteration count can change: a scene that starts friction at a fixed iteration
     /// compiles that iteration into its kernels.
-    var iterationsAreAdjustable: Bool { (scene.constants["FSTART"] ?? 0) == 0 }
+    var iterationsAreAdjustable: Bool { true }
     /// Whether nonzero contact regularization is compatible with this scene's compiled kernels.
     var regularizationIsAdjustable: Bool {
         (scene.constants["COMPL"] ?? 0) == 0

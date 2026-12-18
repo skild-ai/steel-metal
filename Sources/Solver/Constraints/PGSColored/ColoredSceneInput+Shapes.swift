@@ -103,25 +103,24 @@ extension ColoredSceneInput.Options {
         velocityLimitActivationFraction = Double(solver.velocityLimitActivationFraction)
         jointLimitActivationGap = Double(solver.jointLimitActivationGap)
         jointLimitActivationSpeedScale = Double(solver.jointLimitActivationSpeedScale)
-        frictionMode = ColoredSceneInput.FrictionMode(rawValue: Int(solver.frictionModel.coupledMode)) ?? .fixedNormal
-        frictionAnchorBeta = Double(solver.frictionAnchorBeta)
+        frictionMode = switch solver.frictionModel {
+        case .patch: .patch
+        case .point: .point
+        case .bisection: .bisection
+        case .bisectionDeSaxce: .bisectionDeSaxce
+        case .coulombNewton: .coulombNewton
+        }
         contactReductionPolicy = solver.contactReductionPolicy
         bodyPairCellSize = Double(solver.contactReductionCellSize)
         speculativeContactGapMax = solver.speculativeContactGapMax
         frictionCombine = ColoredSceneInput.CombineRule(rawValue: Int(solver.frictionCombine.rawValue)) ?? .average
         restitutionCombine =
             ColoredSceneInput.CombineRule(rawValue: Int(solver.restitutionCombine.rawValue)) ?? .average
-        sharedAnchor = solver.contactSharedAnchor
-        sharedFrictionAnchor = solver.contactFrictionSharedAnchor
-        freeTorsionalFriction = solver.freeRigidTorsionalFriction.map(Double.init) ?? -1
-        freeRollingFriction = solver.freeRigidRollingFriction.map(Double.init) ?? -1
         restitutionSpeedThreshold = Double(solver.restitutionVelocityThreshold)
         regularization = Double(solver.contactRegularization)
         compliance = solver.contactCompliance
         warmStart = solver.contactWarmStart
         warmStartDecay = Double(solver.contactWarmStartDecay)
-        frictionPositionIterations = Double(solver.contactFrictionPositionIterations)
-        frictionGapMax = Double(solver.contactFrictionGapMax)
         convergenceEpsilon = Double(solver.convergenceEpsilon)
         baumgarte = Double(solver.beta)
         cfm = Double(solver.cfm)

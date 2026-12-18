@@ -398,7 +398,7 @@ extension SteelCPUSolver {
         let witnessA = contacts.indices.map { c in flipped[c] ? contacts[c].pointB : contacts[c].pointA }
         let witnessB = contacts.indices.map { c in flipped[c] ? contacts[c].pointA : contacts[c].pointB }
         let gaps = contacts.map { simd_dot(-$0.normal, $0.pointA - $0.pointB) }
-        let anchorGap = min(options.contactFrictionGapMax, max(gaps.min() ?? 0, 0) + 0.01 * r)
+        let anchorGap = max(gaps.min() ?? 0, 0) + 0.01 * r
         let regions = steelFrictionRegions(
             centers: centers, normals: normals,
             mu: contacts.map(\.friction), radius: r, eligible: gaps.map { $0 <= anchorGap }, gaps: gaps,
@@ -613,9 +613,7 @@ extension SteelCPUSolver {
             }
             return model.groundAngularFriction
         }
-        var angular = simd_max(side(contact.bodyA, contact.externalShapes?.x), side(contact.bodyB, contact.externalShapes?.y))
-        if let torsional = options.freeRigidTorsionalFriction { angular.x = torsional }
-        if let rolling = options.freeRigidRollingFriction { angular.y = rolling }
+        let angular = simd_max(side(contact.bodyA, contact.externalShapes?.x), side(contact.bodyB, contact.externalShapes?.y))
         return simd_max(angular, .zero)
     }
 

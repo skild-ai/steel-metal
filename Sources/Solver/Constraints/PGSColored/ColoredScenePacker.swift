@@ -276,7 +276,7 @@ public enum ColoredScenePacker {
         var loopJoints: [Int] = []
         var freeRoots: [ColoredPackedScene.FreeRoot] = []
         var independentFreeJoints: [Int] = []
-        let limitsEnabled = options.jointLimits, jointFrictionEnabled = options.jointFriction
+        let limitsEnabled = options.jointLimits
         let velocityLimitsEnabled = options.jointVelocityLimits
 
         for articulation in articulationOrder {
@@ -322,11 +322,11 @@ public enum ColoredScenePacker {
                                 && !(source.driveAsRow ?? options.driveRows),
                             link: link,
                             passiveDamping: source.passiveDamping,
-                            friction: jointFrictionEnabled && !isKinematic(body) ? source.friction : 0,
+                            friction: !isKinematic(body) ? source.friction : 0,
                             axis: array(source.axis), scalar: scalar,
                             springStiffness: scalar ? source.springStiffness : 0,
                             springReference: source.springReference,
-                            loadCoefficient: jointFrictionEnabled && !isKinematic(body) && (scalar || type == JointType.ball) ? source.frictionLoadCoefficient : 0,
+                            loadCoefficient: !isKinematic(body) && (scalar || type == JointType.ball) ? source.frictionLoadCoefficient : 0,
                             velocityLimit: scalar && velocityLimitsEnabled && source.velocityLimit > 0 && source.velocityLimit < 1e6
                                 ? source.velocityLimit : -1))
                     targetVelocities.append(source.targetVelocity)
@@ -473,9 +473,14 @@ public enum ColoredScenePacker {
             cursor += records
             return table[table.count - 1].1
         }
-        let coupled = options.frictionMode != .fixedNormal
-        let angularArticulated = options.articulatedAngularFriction, compliance = options.compliance
-        let anchorBeta = coupled || angularArticulated ? 0 : (options.frictionAnchorBeta ?? (compliance ? 0 : 0.2))
+        let coupled = !options.frictionMode.isFixedNormal
+        let compliance = options.compliance
+        let angularArticulated = shapes.contains {
+            $0.contactDimension >= 4 && $0.body >= 0 && bodyArticulation[$0.body] >= 0
+                && ($0.torsionalFriction > 0 || $0.rollingFriction > 0)
+        }
+        let anchorBeta: Double = options.frictionMode.usesPersistentPatches && !angularArticulated
+            ? Double(SteelFrictionModel.patchAnchorBeta) : 0
         let patchRadii = reserve("SF_PATCH_RADIUS", anchorBeta > 0 ? (shapeCount + bodyCount + 3) / 4 : 0, in: &floatOffsets)
         let fields = input.localWorldGravities
         guard fields.isEmpty || fields.count == input.localWorldCount && fields.allSatisfy({
@@ -723,7 +728,7 @@ public enum ColoredScenePacker {
             }
             guard !articulations.isEmpty else { throw ColoredSceneError.unsupported(SteelContactTorsion.needsArticulation) }
             if let reason = SteelContactTorsion.unsupportedReason(
-                fixedNormal: options.frictionMode == .fixedNormal, adhesive: adhesive,
+                fixedNormal: options.frictionMode.isFixedNormal, adhesive: adhesive,
                 compliant: options.compliance, propagation: true,
                 iterations: iterations, velocityIterations: options.velocityIterations) { throw ColoredSceneError.unsupported(reason) }
         }
@@ -977,38 +982,24 @@ public enum ColoredScenePacker {
             sceneFloats.set([control.travel, control.maxSpeed, 0, 0], at: controlTable * 4)
         }
 
-        let frictionMode = options.frictionMode.rawValue
+        let frictionMode = options.frictionMode.coupledCode
         let denseCone = options.frictionMode == .bisection || options.frictionMode == .bisectionDeSaxce
-        let freeTorsional = options.freeTorsionalFriction, freeRolling = options.freeRollingFriction
-        let angularShape = shapes.contains { $0.contactDimension >= 4 }
-        let freeAngular = freeTorsional >= 0 || freeRolling >= 0 || angularShape
-        let angular = angularArticulated || freeAngular
-        if compliance && (iterations <= 0 || options.velocityIterations != 0
-            || options.regularization != 0 || options.sharedAnchor || options.sharedFrictionAnchor
-            || options.frictionPositionIterations != -1) {
-            throw ColoredSceneError.unsupported("contact_compliance requires positive iterations, zero velocity iterations and regularization, and no shared anchors or delayed friction")
+        let angularShape = shapes.contains { $0.contactDimension >= 4 && ($0.torsionalFriction > 0 || $0.rollingFriction > 0) }
+        let angular = angularArticulated || angularShape
+        if compliance && (iterations <= 0 || options.velocityIterations != 0 || options.regularization != 0) {
+            throw ColoredSceneError.unsupported("contact_compliance requires positive iterations, zero velocity iterations and zero regularization")
         }
         if coupled {
             if compliance || options.regularization != 0 {
                 throw ColoredSceneError.unsupported("coupled friction requires rigid contacts with zero regularization")
             }
-            if angularArticulated || angularShape || freeTorsional >= 0 || freeRolling >= 0 || torsion {
-                throw ColoredSceneError.unsupported("torsional and rolling friction require the fixed-normal friction law")
+            if angular || torsion {
+                throw ColoredSceneError.unsupported("torsional and rolling friction require fixed-normal friction")
             }
         }
-        if (coupled || angularArticulated) && (options.frictionAnchorBeta ?? 0) > 0 {
+        if angularArticulated && options.frictionMode.usesPersistentPatches {
             throw ColoredSceneError.unsupported(
-                "persistent friction anchors require fixed-normal contacts without articulated angular friction")
-        }
-        let sharedFrictionAnchor = options.sharedFrictionAnchor
-        let frictionIterations = options.frictionPositionIterations
-        guard frictionIterations.isFinite, frictionIterations >= -1,
-              frictionIterations.rounded(.towardZero) == frictionIterations
-        else {
-            throw ColoredSceneError.unsupported("friction position iterations must be -1 or a nonnegative integer")
-        }
-        if frictionIterations >= 0 && options.warmStart {
-            throw ColoredSceneError.unsupported("delayed friction position iterations require contact warm starting to be disabled")
+                "persistent friction patches require fixed-normal contacts without articulated angular friction (use .point)")
         }
         let momentum = options.momentum
         // The row record, in float4: the base row, then the optional parts in this order.
@@ -1016,7 +1007,7 @@ public enum ColoredScenePacker {
         // (Prepare.metal, build_row); the option blocks follow.
         let patchOffset = angular ? 10 : 7
         let anchorWords = anchorBeta > 0 ? 26 : 14
-        let frictionModeOffset = patchOffset + (anchorBeta > 0 || sharedFrictionAnchor ? 4 : 0)
+        let frictionModeOffset = patchOffset + (anchorBeta > 0 ? 4 : 0)
         let torsionOffset = frictionModeOffset + (frictionMode > 0 ? 2 : 0)
         let ellipticOffset = torsionOffset + (torsion ? 6 : 0)
         // The elliptic block: its 5 x 5 response (4 records), then that response's spectrum (9).
@@ -1138,9 +1129,8 @@ public enum ColoredScenePacker {
             "ROWS": Double(rowSize), "RSP": angular ? 24 : 12, "PO": Double(patchOffset),
             "FMO": Double(frictionModeOffset), "FMODE": Double(frictionMode),
             "PATCH": anchorBeta > 0 ? 1 : 0, "F_ANCHOR_BETA": anchorBeta,
-            "EXTRA": anchorBeta > 0 || sharedFrictionAnchor ? 1 : 0,
-            "SHARED": options.sharedAnchor ? 1 : 0, "FSHARED": sharedFrictionAnchor ? 1 : 0,
-            "F_CFM": options.cfm, "F_FSCALE": options.frictionScale,
+            "EXTRA": anchorBeta > 0 ? 1 : 0,
+            "F_CFM": options.cfm,
             "REST": options.restitution && !compliance ? 1 : 0,
             // Threads of the prepare threadgroup, and keys per contact-sort block.
             "PWG": 1024, "CSB": 1024,
@@ -1151,20 +1141,18 @@ public enum ColoredScenePacker {
             "FUSE_VLIM": options.fusedVelocityLimits ? 1 : 0,
             "VLIM_ON": velocityLimitsEnabled ? 1 : 0,
             "TRACK_CONVERGENCE": options.convergenceEpsilon > 0 ? 1 : 0,
-            "FSTART": frictionIterations < 0 ? 0 : Double(iterations) - min(frictionIterations, Double(iterations)),
             "VELITERS": options.velocityIterations, "AH": Double(capacity.anchorHash), "AVN": Double(anchorWords), "AVCOUNT": Double(anchorRecords),
-            "ANG": angular ? 1 : 0, "ANG_ART": angularArticulated ? 1 : 0, "F_FR_MUT": freeTorsional,
-            "F_FR_MUR": freeRolling,
+            "ANG": angular ? 1 : 0, "ANG_ART": angularArticulated ? 1 : 0,
             "JFL": dofs.contains { $0.loadCoefficient > 0 } ? 1 : 0, "TORS": torsion ? 1 : 0,
             "TO": Double(torsionOffset), "EO": Double(ellipticOffset),
-            "PYRAMID": options.pyramidalAngularCone ? 1 : 0, "CO": Double(complianceOffset),
+            "CO": Double(complianceOffset),
             "COMPL": compliance ? 1 : 0,
             "CONTACT_REDUCTION": Double(options.contactReductionPolicy.rawValue),
             "HAS_PREDICT_CONTACTS": options.speculativeContactGapMax == nil ? 0 : 1,
             "F_PREDICT_CAP": Double(options.speculativeContactGapMax ?? 0),
             "REFRESH_SPHERE_PLANE": shapes.contains { $0.geometry == .sphere } && shapes.contains { $0.geometry == .plane } ? 1 : 0,
 
-            "F_CREEP": options.angularFrictionCreepSpeed, "F_BP_CELL": options.bodyPairCellSize,
+            "F_BP_CELL": options.bodyPairCellSize,
             "GRID_BUCKETS": Double(grid.buckets), "GRID_LEVELS": Double(BroadPhaseGrid.levels),
             "F_GRID_CELL": grid.cell,
             "F_GRID_X": grid.origin[0], "F_GRID_Y": grid.origin[1], "F_GRID_Z": grid.origin[2],
@@ -1397,7 +1385,6 @@ public enum ColoredScenePacker {
         packed.runtimeOptions.restitutionVelocityThreshold = Float(options.restitutionSpeedThreshold)
         packed.runtimeOptions.contactSpeculativeScale = Float(options.speculativeScale)
         packed.runtimeOptions.contactGapGate = Float(options.gapGate)
-        packed.runtimeOptions.contactFrictionGapMax = Float(options.frictionGapMax)
         packed.runtimeOptions.convergenceEpsilon = Float(options.convergenceEpsilon)
         packed.constants["VEL_DRIVE_ACTIVE"] = options.activeVelocityDrives ? 1 : 0
         return packed

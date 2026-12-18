@@ -26,7 +26,6 @@ let usage = """
                          check each world against the scene's `info` (the tracked body ends
                          at `placement_target` after rising 0.25 m)
       --dump-state <f>   write the final coordinates then velocities as float32 to <f>
-      --no-patch-wrenches  point contacts only (SteelOptions.patchWrenchContacts off)
       --reduction <all|support|spatial>  choose the witnesses used to build constraints
       --reduce-contacts  reduce contacts by body pair (SteelOptions.contactReduction, off by default)
       --rows             after the run, the first world's rows by type and their Jacobian nonzeros
@@ -102,7 +101,6 @@ func reductionPolicy(_ name: String) -> SteelContactReductionPolicy {
     }
 }
 var reduction: SteelContactReductionPolicy?
-var noPatchWrenches = false
 /// Where to write the final coordinates and velocities (float32, q then qd).
 var dumpPath: String?
 /// Where the tracked body should end, for scenes that name a tracked body and no placement target.
@@ -126,7 +124,6 @@ while !arguments.isEmpty {
     case "--rows": showsRows = true
     case "--reduce-contacts": reduction = .supportPolygon
     case "--reduction": reduction = reductionPolicy(value())
-    case "--no-patch-wrenches": noPatchWrenches = true
     case "--dump-state": dumpPath = value()
     case "--placement":
         let parts = value().split(separator: ",").compactMap { Float($0) }
@@ -282,7 +279,6 @@ if noSleep { options.sleepEnabled = false }
 if let iterationOverride { options.iterations = iterationOverride }
 if let convergenceEpsilon { options.convergenceEpsilon = convergenceEpsilon }
 if let reduction { options.contactReductionPolicy = reduction }
-if noPatchWrenches { options.patchWrenchContacts = false }
 let reportedIterations = "\(options.iterations)+\(options.velocityIterations)"
 
 enum Stepper {
@@ -577,7 +573,7 @@ if json {
         }
         if let snapshot {
             let names = [0: "contact", 2: "friction", 3: "joint limit", 4: "velocity limit", 5: "bilateral",
-                         6: "patch moment", 7: "patch tipping", 8: "drive", 9: "rotor", 10: "joint friction",
+                         8: "drive", 9: "rotor", 10: "joint friction",
                          11: "rolling", 12: "spin"]
             var byType: [Int32: (rows: Int, nonzeros: Int, width: Int)] = [:]
             for row in 0..<snapshot.rowCount {

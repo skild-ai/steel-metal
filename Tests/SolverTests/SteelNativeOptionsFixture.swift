@@ -22,10 +22,8 @@ extension SteelOptions {
         o.fuseJointVelocityLimits = false
         o.contactSpeculativeScale = 1.5
         o.velocityLimitActivationFraction = 0.9
-        o.patchWrenchContacts = true
         o.maxDepenetrationVelocity = 1.0
         o.contactWarmStart = true
-        o.frictionModel = .steelMetal
         return o
     }
 }

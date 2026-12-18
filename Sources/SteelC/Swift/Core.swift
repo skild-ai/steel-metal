@@ -844,7 +844,6 @@ final class SteelSimulation {
             guard collisionPairBudget == nil else { throw Self.unsupportedColored("collision pair budget") }
             guard desc.contacts == STEEL_CONTACTS_AUTO,
                 desc.failure_policy == STEEL_FAILURE_STRICT,
-                desc.friction_law != STEEL_FRICTION_MATERIAL,
                 desc.link_mass_scale == nil, desc.link_friction == nil, desc.drive_gain_scale == nil
             else { throw Self.unsupportedColored("the requested simulation configuration") }
             guard !options.observables.contains(.bodyParentForce) else {

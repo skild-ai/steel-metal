@@ -302,9 +302,7 @@ inline float steel_contact_row_differential(constant Params& P,
         SteelRowEndpointJet e = ends[side];
         float3 motion = e.dLinear;
         if (moving) {
-            bool shared =
-                P.newtonFriction > 0
-                && (P.contactSharedAnchor || (axis && (P.contactFrictionSharedAnchor || P.newtonFriction == 2)));
+            bool shared = axis && P.useFrictionPatches;
             float3 actual = shared ? .5f * (witness[0] + witness[1]) : witness[side];
             motion += cross(e.angular, actual - e.point);
         }
@@ -314,10 +312,11 @@ inline float steel_contact_row_differential(constant Params& P,
 }
 
 inline float steel_anchor_target_bar(constant Params& p, float4 target) {
+    const float beta = p.useFrictionPatches ? STEEL_PATCH_ANCHOR_BETA : 0.f;
 #if STEEL_HAS_KINEMATIC_ROTATION
-    return (p.frictionAnchorBeta / p.dt) * target.x;
+    return (beta / p.dt) * target.x;
 #else
-    return -(p.frictionAnchorBeta / p.dt) * target.w;
+    return -(beta / p.dt) * target.w;
 #endif
 }
 
@@ -683,7 +682,7 @@ kernel void steel_contact_geometry_pull(constant Params& P [[buffer(0)]],
                            + (anchor.selection.y ? -1.f : 1.f) * dot(stored[row].field[anchorNormal].xyz, dz));
             }
         }
-        total += steel_contact_row_differential(P, site, kind > 0 || isPortal || (axis && P.newtonFriction == 2), ends, witness, dn, targets[row].x);
+        total += steel_contact_row_differential(P, site, kind > 0 || isPortal || (axis && P.useFrictionPatches), ends, witness, dn, targets[row].x);
         if (isPortal && speedReach != 0) {
             float3 rangeNormal = portal->column[6].normal.xyz;
             float3 rangePoints[2] = {portal->column[6].witnessA.xyz - surface[0].w * rangeNormal,

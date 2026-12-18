@@ -37,7 +37,7 @@ final class SteelNewtonFrictionTests: XCTestCase {
 
     static func options(anchorBeta: Float) -> SteelOptions {
         var options = SteelOptions()
-        options.frictionAnchorBeta = anchorBeta
+        options.frictionModel = anchorBeta > 0 ? .patch : .point
         options.angularDamping = 0
         return options
     }

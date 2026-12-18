@@ -20,7 +20,7 @@ final class SteelSerialCompoundFrictionTests: XCTestCase {
         } + [.init(center: .zero, radius: 1e6, dynamicFriction: 0.6)]
         var options = SteelOptions()
         options.contactReductionPolicy = .allWitnesses
-        options.frictionAnchorBeta = 0.2
+        options.frictionModel = .patch
         options.contactWarmStart = true
         options.iterations = 12
         if !limited { options.observables = [.contactForce] }
@@ -147,7 +147,7 @@ final class SteelSerialCompoundFrictionTests: XCTestCase {
             XCTAssertEqual(model.contactBodyOfShape[disabled], Int32.min)
             var options = SteelOptions()
             options.contactReductionPolicy = .allWitnesses
-            options.frictionAnchorBeta = 0.2
+            options.frictionModel = .patch
             let gpu = try SteelMetalSolver(model: model, options: options, contactStorage: .externalOnly)
             let cpu = SteelCPUSolver(model: model, options: options, contactStorage: .externalOnly)
             var state = SteelState(model: model)

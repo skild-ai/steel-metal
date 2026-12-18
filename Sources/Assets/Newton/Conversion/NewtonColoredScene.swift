@@ -24,8 +24,10 @@ extension ColoredSceneInput {
         }
         iterations = document.iterations
         options = try Options(newtonSolver: scene.solver)
-        try scene.validateTorsionDevice(propagation: true)
+        try scene.validateTorsionRadii()
         let augmentedDrives = !options.driveRows
+        let jointFrictionEnabled = scene.solver.bool("enable_joint_friction") ?? false
+        let articulatedAngularEnabled = scene.solver.bool("enable_torsional_rolling_friction") ?? false
 
 
         func pose(_ transform: SceneTransform) -> Pose {
@@ -73,8 +75,8 @@ extension ColoredSceneInput {
                 (dof.stiffness, dof.damping, dof.effort) = (joints.ke[d], joints.kd[d], joints.effort[d])
                 dof.clampsExplicitDriveEffort = augmentedDrives
                 (dof.lower, dof.upper, dof.velocityLimit) = (joints.lower[d], joints.upper[d], joints.velLimit[d])
-                dof.friction = joints.friction[d]
-                dof.frictionLoadCoefficient = joints.frictionLoadCoefficient(dof: d)
+                dof.friction = jointFrictionEnabled ? joints.friction[d] : 0
+                dof.frictionLoadCoefficient = jointFrictionEnabled ? joints.frictionLoadCoefficient(dof: d) : 0
                 dof.passiveDamping = joints.passiveDamping(dof: d)
                 dof.springStiffness = joints.springStiffness(dof: d)
                 dof.springReference = joints.springRef(dof: d)
@@ -113,6 +115,17 @@ extension ColoredSceneInput {
         if let issue = scene.hullOnlyMeshIssue { issues.append(issue) }
         var meshSDFs = NewtonMeshSDFCache()
         var collisionIndex: [Int: Range<Int>] = [:]
+        var articulationJointCounts: [Int: Int] = [:]
+        for j in 0..<joints.count where joints.articulation[j] >= 0 {
+            articulationJointCounts[joints.articulation[j], default: 0] += 1
+        }
+        var articulatedBodies = Set<Int>()
+        for j in 0..<joints.count where joints.articulation[j] >= 0 {
+            let singleFreeRoot =
+                articulationJointCounts[joints.articulation[j]] == 1
+                && joints.kind(j) == .free && joints.parent[j] < 0
+            if !singleFreeRoot { articulatedBodies.insert(joints.child[j]) }
+        }
         for (i, source) in scene.shapes.enumerated() where source.isPlane || scene.shapeHull[i] != nil || scene.shapeMesh[i] != nil {
             let first = shapes.count
             var shape: Shape
@@ -146,7 +159,13 @@ extension ColoredSceneInput {
             shape.restitution = source.restitution ?? 0
             shape.torsionalFriction = source.muTorsional ?? 0
             shape.rollingFriction = source.muRolling ?? 0
-            shape.contactDimension = source.resolvedCondim
+            var contactDim = source.resolvedCondim
+            if articulatedAngularEnabled, source.body >= 0, articulatedBodies.contains(source.body),
+                shape.torsionalFriction > 0 || shape.rollingFriction > 0, contactDim < 4
+            {
+                contactDim = 6
+            }
+            shape.contactDimension = contactDim
             shape.stiffness = source.ke ?? 0
             shape.damping = source.kd ?? 0
             shape.torsionRadius = source.torsionRadius ?? 0
@@ -267,7 +286,6 @@ extension ColoredSceneInput.Options {
         massMatrixInterval = try capacity("update_mass_matrix_interval") ?? 1
         guard massMatrixInterval >= 1 else { throw ColoredSceneError.unsupported("update_mass_matrix_interval must be >= 1") }
         jointLimits = isOn("enable_joint_limits")
-        jointFriction = isOn("enable_joint_friction")
         jointVelocityLimits = isOn("enable_joint_velocity_limits")
         fusedVelocityLimits = value("fuse_joint_velocity_limits") == nil || isOn("fuse_joint_velocity_limits")
         velocityLimitActivationFraction = try number("velocity_limit_activation_fraction", or: 0)
@@ -282,41 +300,40 @@ extension ColoredSceneInput.Options {
         }
         try requireDefault("velocity_drive_mode", .string("freeze"))
 
-        frictionMode = try choice(
-            "friction_mode", ["fixed_normal", "bisection", "bisection_desaxce", "coulomb_newton"], default: .fixedNormal
-        )
+        if let mode = value("friction_mode") {
+            switch mode.stringValue {
+            case "patch", "fixed_normal": frictionMode = .patch
+            case "point": frictionMode = .point
+            case "bisection": frictionMode = .bisection
+            case "bisection_desaxce": frictionMode = .bisectionDeSaxce
+            case "coulomb_newton": frictionMode = .coulombNewton
+            default: throw ColoredSceneError.unsupported("solver.friction_mode = \(mode.stringValue ?? "\(mode)")")
+            }
+        }
         let combineRules = ["average", "min", "multiply", "max"]
         frictionCombine = try choice("friction_combine", combineRules, default: .average)
         restitutionCombine = try choice("restitution_combine", combineRules, default: .average)
-        frictionAnchorBeta = value("friction_anchor_beta") == nil ? nil : try number("friction_anchor_beta", or: 0)
-        sharedAnchor = isOn("contact_shared_anchor")
-        sharedFrictionAnchor = isOn("contact_friction_shared_anchor")
-        frictionScale = try number("contact_friction_scale", or: 1)
-        frictionPositionIterations = try number("contact_friction_position_iterations", or: -1)
-        frictionGapMax = try number("contact_friction_gap_max", or: .infinity)
-        articulatedAngularFriction = isOn("enable_torsional_rolling_friction")
-        if let cone = value("torsional_rolling_friction_cone") {
-            switch cone.stringValue {
-            case "elliptic", "elliptical": pyramidalAngularCone = false
-            case "pyramidal": pyramidalAngularCone = true
-            default: throw ColoredSceneError.unsupported("solver.torsional_rolling_friction_cone = \(cone)")
+        if value("friction_anchor_beta") != nil {
+            let beta = try number("friction_anchor_beta", or: 0)
+            guard beta.isFinite && beta >= 0 else {
+                throw ColoredSceneError.unsupported("solver.friction_anchor_beta must be finite and non-negative")
+            }
+            if !frictionMode.isFixedNormal && beta > 0 {
+                throw ColoredSceneError.unsupported("coupled friction requires friction_anchor_beta=0")
+            }
+            if frictionMode.isFixedNormal {
+                frictionMode = beta == 0 ? .point : .patch
             }
         }
-        angularFrictionCreepSpeed = try number("torsional_rolling_friction_creep_speed", or: 0)
-        guard angularFrictionCreepSpeed.isFinite && angularFrictionCreepSpeed >= 0 else {
-            throw ColoredSceneError.unsupported("solver.torsional_rolling_friction_creep_speed must be finite and non-negative")
-        }
-        freeTorsionalFriction = try number("free_rigid_torsional_friction", or: -1)
-        freeRollingFriction = try number("free_rigid_rolling_friction", or: -1)
 
         restitution = value("enable_restitution") == nil || isOn("enable_restitution")
         restitutionSpeedThreshold = try number("restitution_velocity_threshold", or: 0.5)
         compliance = isOn("contact_compliance")
+        if compliance && value("friction_anchor_beta") == nil && value("friction_mode") == nil {
+            frictionMode = .point
+        }
         regularization = try number("contact_regularization", or: 0)
         warmStart = isOn("contact_warmstart")
-        if frictionPositionIterations >= 0 && warmStart {
-            throw ColoredSceneError.unsupported("solver.contact_friction_position_iterations requires contact_warmstart=false")
-        }
         warmStartDecay = try number("contact_warmstart_decay", or: 1)
         baumgarte = try number("baumgarte", or: 0.2)
         cfm = try number("cfm", or: 1e-6)
@@ -366,11 +383,7 @@ extension ColoredSceneInput.Options {
             "fuse_joint_velocity_limits", "velocity_limit_activation_fraction", "joint_limit_activation_gap",
             "drive_mode", "velocity_drive_mode",
             "friction_mode", "friction_combine", "restitution_combine", "friction_anchor_beta",
-            "contact_shared_anchor", "contact_friction_shared_anchor", "contact_friction_scale",
-            "contact_friction_position_iterations", "contact_friction_gap_max",
-            "enable_torsional_rolling_friction", "torsional_rolling_friction_cone",
-            "torsional_rolling_friction_creep_speed", "free_rigid_torsional_friction",
-            "free_rigid_rolling_friction", "enable_restitution", "restitution_velocity_threshold",
+            "enable_torsional_rolling_friction", "enable_restitution", "restitution_velocity_threshold",
             "contact_compliance", "contact_regularization", "contact_warmstart", "contact_warmstart_decay",
             "baumgarte", "cfm", "relaxation", "contact_speculative_scale", "contact_gap_gate",
             "speculative_contact_gap_max", "contact_matching", "contact_matching_pos_threshold",
@@ -378,7 +391,7 @@ extension ColoredSceneInput.Options {
             "body_pair_reduction", "reduce_heightfield_contacts", "body_pair_cell_size",
             "nesterov_momentum", "row_schedule", "velocity_iterations",
             "enable_sleeping", "sleep_skip_constraints", "sleep_linear_threshold",
-            "sleep_angular_threshold", "sleep_quiet_time", "contact_torsion_device",
+            "sleep_angular_threshold", "sleep_quiet_time",
             "wide_solve", keys.pairs, keys.contacts, keys.units, keys.articulationRows,
         ]
         for key in solver.raw.keys.sorted() where !handled.contains(key) && !SteelDefaults.nonPhysical.contains(key) {

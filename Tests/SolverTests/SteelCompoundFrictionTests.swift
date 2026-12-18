@@ -23,7 +23,7 @@ final class SteelCompoundFrictionTests: XCTestCase {
         var options = SteelOptions()
         options.iterations = 12
         options.contactWarmStart = true
-        options.frictionAnchorBeta = 0.2
+        options.frictionModel = .patch
         var scene = try ColoredSceneInput(name: "compound feet", model: model, state: state, options: options,
                                           frameDuration: 1.0 / 240, substeps: 1)
         scene.options.sleeping = sleeping
@@ -83,7 +83,7 @@ final class SteelCompoundFrictionTests: XCTestCase {
         var options = SteelOptions()
         options.iterations = 8
         options.contactWarmStart = true
-        options.frictionAnchorBeta = 0.2
+        options.frictionModel = .patch
         let input = try ColoredSceneInput(name: "capsule and box", model: model, state: state, options: options,
                                           frameDuration: 1.0 / 240, substeps: 1)
         let packed = try ColoredScenePacker.pack(input)

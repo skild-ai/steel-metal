@@ -5,31 +5,33 @@ import simd
 
 /// Contact friction law of the solve (Documentation/Friction.md).
 public enum SteelFrictionModel: String, Sendable, Codable, CaseIterable, Hashable {
-    /// steel-metal's own law: coupled tangent disk with a static/kinetic band,
-    /// slip events, Steel's material anchors and (with `patchWrenchContacts`)
-    /// patch-wrench rows.
-    case steelMetal
-    /// Newton `SolverSteel` with `friction_mode="fixed_normal"`: every contact
-    /// keeps its normal row; friction is a coupled tangent pair on the Coulomb
-    /// disk of the current normal load (`friction.py`,
-    /// `friction_pair_candidate`), one coefficient (no static band). With a
-    /// positive `SteelOptions.frictionAnchorBeta` the pair acts at up to two
-    /// persistent anchors per contact region that share the region's normal
-    /// load (`friction_patches.py`); with zero it acts at every contact's own
-    /// witness points on that contact's own normal impulse (point friction).
-    case newtonFixedNormal
-    case newtonBisection
-    case newtonBisectionDeSaxce
-    case newtonCoulombNewton
+    /// Fixed-normal Coulomb friction with persistent friction patches (β = 0.2):
+    /// compatible contacts of a body pair form a region whose friction acts at up to
+    /// two persistent anchors sharing the region's normal load.
+    case patch
+    /// Fixed-normal Coulomb friction at each contact's own witness points without
+    /// persistent anchors (β = 0).
+    case point
+    /// Coupled point-cone friction solved by bisection.
+    case bisection
+    /// Coupled point-cone friction solved by bisection with De Saxcé shift.
+    case bisectionDeSaxce
+    /// Coupled point-cone friction solved by semi-smooth Newton.
+    case coulombNewton
 
     package var coupledMode: UInt32 {
         switch self {
-        case .steelMetal, .newtonFixedNormal: 0
-        case .newtonBisection: 1
-        case .newtonBisectionDeSaxce: 2
-        case .newtonCoulombNewton: 3
+        case .patch, .point: 0
+        case .bisection: 1
+        case .bisectionDeSaxce: 2
+        case .coulombNewton: 3
         }
     }
+
+    package var isFixedNormal: Bool { coupledMode == 0 }
+    package var usesPersistentPatches: Bool { self == .patch }
+    /// Fixed positional anchor gain for persistent friction patches (Newton default 0.2).
+    package static let patchAnchorBeta: Float = 0.2
 }
 
 package enum SteelContactTorsion {
@@ -40,8 +42,8 @@ package enum SteelContactTorsion {
     package static let invalidRadius = "torsional patch radius must be zero or a positive normal float32 [m]"
 
     package static func requireFixedNormal(_ options: SteelOptions) throws {
-        guard options.frictionEnabled && options.frictionModel == .newtonFixedNormal else {
-            throw SteelConfigurationError.unsupported("articulated contact torsion requires enabled fixed-normal Newton friction")
+        guard options.frictionModel.isFixedNormal else {
+            throw SteelConfigurationError.unsupported("articulated contact torsion requires fixed-normal friction")
         }
     }
 
@@ -50,7 +52,7 @@ package enum SteelContactTorsion {
     package static func unsupportedReason(fixedNormal: Bool, adhesive: Bool, compliant: Bool,
                                   propagation: Bool, iterations: Int, velocityIterations: Double) -> String? {
         if iterations <= 0 { return "articulated contact torsion requires positive solver iterations" }
-        if !fixedNormal { return "articulated contact torsion requires fixed-normal Newton friction" }
+        if !fixedNormal { return "articulated contact torsion requires fixed-normal friction" }
         if adhesive || compliant { return "articulated contact torsion requires rigid contacts without adhesion" }
         if propagation && velocityIterations != 0 { return "propagated articulated contact torsion requires velocity_iterations=0" }
         return nil
@@ -64,15 +66,11 @@ extension SteelOptions {
         if sleepEnabled && response == .propagation {
             return "sleeping with propagation requires the colored solver"
         }
-        if torsion && !frictionEnabled { return "articulated contact torsion requires frictionEnabled=true" }
         if torsion, let reason = SteelContactTorsion.unsupportedReason(
-            fixedNormal: frictionModel == .newtonFixedNormal, adhesive: adhesive,
+            fixedNormal: frictionModel.isFixedNormal, adhesive: adhesive,
             compliant: contactCompliance, propagation: response == .propagation,
             iterations: iterations, velocityIterations: Double(velocityIterations)) { return reason }
         if adhesive {
-            if frictionModel == .steelMetal {
-                return "adhesion requires a Newton friction law. The Steel Metal pressure patch uses compressive loads"
-            }
             if sleepEnabled {
                 return "adhesion requires sleeping to be disabled so contacts can apply tension"
             }
@@ -87,16 +85,12 @@ extension SteelOptions {
             if contactRegularization != 0 {
                 return "coupled friction requires zero contact regularization"
             }
-            if frictionAnchorBeta > 0 {
-                return "coupled friction requires point friction with frictionAnchorBeta set to zero"
-            }
-            if freeRigidTorsionalFriction != nil || freeRigidRollingFriction != nil
-                || model.groundAngularFriction != .zero
+            if model.groundAngularFriction != .zero
                 || model.bodyAngularFriction.contains(where: { $0 != .zero })
                 || model.staticAngularFriction.contains(where: { $0 != .zero })
                 || model.contactShapeAngularFriction.contains(where: { $0 != .zero })
             {
-                return "torsional and rolling friction require the fixed-normal friction law"
+                return "torsional and rolling friction require fixed-normal friction"
             }
         }
         return nil

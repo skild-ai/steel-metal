@@ -49,7 +49,7 @@ final class SteelImpactTests: XCTestCase {
                             gpu.download(into: &state)
                             rows = gpu.debugSnapshot().rowCount
                         }
-                        XCTAssertEqual(rows, 6, "uniform plastic targets retain the coupled patch: \(backend)")
+                        XCTAssertEqual(rows, 8, "uniform plastic targets retain the patch rows: \(backend)")
                         XCTAssertEqual(state.q[2], 0.1, accuracy: 2e-6, backend)
                         XCTAssertLessThan(state.qd.map(abs).max()!, 2e-5, backend)
                     }
@@ -107,8 +107,7 @@ final class SteelImpactTests: XCTestCase {
         options.angularDamping = 0
         options.contactRegularization = 0
         options.velocityIterations = 0
-        options.frictionEnabled = false
-        let gpu = try SteelMetalSolver(
+                let gpu = try SteelMetalSolver(
             model: model, options: options,
             capacity: SteelCapacity(maxRowsPerWorld: 64))
         XCTAssertGreaterThan(gpu.serialWorldDofs, 0)
@@ -157,8 +156,7 @@ final class SteelImpactTests: XCTestCase {
                     model.groundFriction = 0
                     var options = SteelOptions.steelNative
                     options.angularDamping = 0
-                    options.frictionEnabled = false
-                    options.contactRegularization = 0
+                                        options.contactRegularization = 0
                     options.velocityIterations = 0
                     let inertia = box.bodies[0].inertia.x
                     let totalMass = mass * (articulated ? 1.25 : 1)

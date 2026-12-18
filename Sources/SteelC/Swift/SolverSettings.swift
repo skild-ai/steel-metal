@@ -62,11 +62,11 @@ extension steel_sim_desc {
         options.observables = requested
         switch friction_law {
         case steel_friction_law(STEEL_FRICTION_PRESET): break
-        case steel_friction_law(STEEL_FRICTION_MATERIAL): options.frictionModel = .steelMetal
-        case steel_friction_law(STEEL_FRICTION_FIXED_NORMAL): options.frictionModel = .newtonFixedNormal
-        case steel_friction_law(STEEL_FRICTION_BISECTION): options.frictionModel = .newtonBisection
-        case steel_friction_law(STEEL_FRICTION_BISECTION_DE_SAXCE): options.frictionModel = .newtonBisectionDeSaxce
-        case steel_friction_law(STEEL_FRICTION_COULOMB_NEWTON): options.frictionModel = .newtonCoulombNewton
+        case steel_friction_law(STEEL_FRICTION_PATCH): options.frictionModel = .patch
+        case steel_friction_law(STEEL_FRICTION_POINT): options.frictionModel = .point
+        case steel_friction_law(STEEL_FRICTION_BISECTION): options.frictionModel = .bisection
+        case steel_friction_law(STEEL_FRICTION_BISECTION_DE_SAXCE): options.frictionModel = .bisectionDeSaxce
+        case steel_friction_law(STEEL_FRICTION_COULOMB_NEWTON): options.frictionModel = .coulombNewton
         default: throw SteelCError.invalid("unknown friction law")
         }
 
@@ -106,12 +106,7 @@ extension steel_sim_desc {
         if let v = try nonNegativeFinite(speculative_contact_gap_max, name: "speculative_contact_gap_max") {
             options.speculativeContactGapMax = v > 0 ? v : nil
         } else if options.speculativeContactGapMax == nil && mode == .serial {
-            // Default normal-range velocity-gated speculative gap (1.5 cm) with normal-only
-            // gating beyond 2 mm under Newton friction so non-touching speculative pairs do not spam friction rows.
             options.speculativeContactGapMax = 0.015
-            if options.frictionModel != .steelMetal && contact_friction_gap_max.isNaN && options.contactFrictionGapMax == .infinity {
-                options.contactFrictionGapMax = 0.002
-            }
         }
         if let v = try nonNegativeFinite(mass_matrix_relative_load, name: "mass_matrix_relative_load") {
             options.massMatrixRelativeLoad = v
@@ -142,32 +137,10 @@ extension steel_sim_desc {
         if let v = try nonNegativeFinite(contact_gap_gate, name: "contact_gap_gate") {
             options.contactGapGate = v
         }
-        if let v = try nonNegativeFinite(free_rigid_torsional_friction, name: "free_rigid_torsional_friction") {
-            options.freeRigidTorsionalFriction = v
-        }
-        if let v = try nonNegativeFinite(free_rigid_rolling_friction, name: "free_rigid_rolling_friction") {
-            options.freeRigidRollingFriction = v
-        }
         options.contactCompliance = try flag(contact_compliance, preset: options.contactCompliance, name: "contact_compliance")
         options.contactWarmStart = try flag(contact_warmstart, preset: options.contactWarmStart, name: "contact_warmstart")
         if let v = try nonNegativeFinite(contact_warmstart_decay, name: "contact_warmstart_decay") {
             options.contactWarmStartDecay = v
-        }
-        if let v = try nonNegativeFinite(friction_anchor_beta, name: "friction_anchor_beta") {
-            options.frictionAnchorBeta = v
-        }
-        if contact_friction_position_iterations != -2 {
-            guard contact_friction_position_iterations >= -1 else {
-                throw SteelCError.invalid("invalid contact_friction_position_iterations")
-            }
-            options.contactFrictionPositionIterations = Int(contact_friction_position_iterations)
-        }
-        if !contact_friction_gap_max.isNaN { options.contactFrictionGapMax = contact_friction_gap_max }
-        if options.contactCompliance && options.contactFrictionPositionIterations >= 0 {
-            throw SteelCError.invalid("contact_compliance requires contact_friction_position_iterations=-1")
-        }
-        if options.contactWarmStart && options.contactFrictionPositionIterations >= 0 {
-            throw SteelCError.invalid("delayed friction requires contact_warmstart=false")
         }
         return (response, options)
     }

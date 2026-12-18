@@ -231,7 +231,6 @@ final class SteelResidentWorldOps {
         let arts = model.articulationCount / worlds
         let closures = model.closureBodyA.count / worlds
         let warmRows = SteelWarmLayout.rowsPerPair
-        let anchorWords = SteelMetalSolver.patchFrictionAnchorStride / 4
         let closureWords = SteelMetalSolver.closureWords * 4
         // Pair slots of one world: the built-in pairs are replicated per world
         // in world order; an external producer gets bounded world-local slots.
@@ -271,13 +270,6 @@ final class SteelResidentWorldOps {
         let warmClosures = S(
             name: "warm closures", buffer: solver.bWarmStore,
             base: solver.warmPairCapacity * warmRows, stride: closures * 6, width: closures * 6)
-        let steelAnchors: [S] = solver.options.frictionModel == .steelMetal ? [
-            S(
-                name: "friction anchors", buffer: solver.bPatchFrictionAnchor, base: 0,
-                stride: sparseWarm ? anchorWords : pairs * anchorWords, width: pairs * anchorWords,
-                kind: .anchor, record: anchorWords, field: 16,
-                slotStride: sparseWarm ? worlds * anchorWords : 0, linkFrameHistory: true)
-        ] : []
         let rowLambda = S(
             name: "row impulses", buffer: solver.bRowLambda, base: 0, stride: rows, width: rows,
             linkFrameHistory: true)
@@ -301,7 +293,7 @@ final class SteelResidentWorldOps {
         ]
         var newtonHistory: [S] = []
         let sparseSlots = solver.usesSparsePairSlots
-        if solver.options.frictionModel != .steelMetal && solver.options.frictionAnchorBeta > 0 {
+        if solver.options.frictionModel.usesPersistentPatches {
             let record = SteelMetalSolver.frictionPatchPairStride / 4
             newtonHistory.append(S(name: "Newton friction patches", buffer: solver.bFrictionPatches, base: 0,
                                    stride: sparseSlots ? record : pairs * record, width: pairs * record,
@@ -327,7 +319,7 @@ final class SteelResidentWorldOps {
                                    slotStride: sparseSlots ? worlds * record : 0,
                                    linkFrameHistory: true))
         }
-        var clearList = newtonHistory + [warmPairs, warmClosures] + steelAnchors + [rowLambda, positionLambda, rearm] + sleeping
+        var clearList = newtonHistory + [warmPairs, warmClosures, rowLambda, positionLambda, rearm] + sleeping
         if let preparation {
             clearList.append(
                 S(
@@ -369,14 +361,8 @@ final class SteelResidentWorldOps {
             ]
         } else {
             extra += [staged]
-            if solver.options.frictionModel == .steelMetal {
-                extra.append(S(
-                    name: "patch support", buffer: solver.bPatchSupport, base: 0,
-                    stride: pairs * SteelMetalSolver.slotsPerPair * 2,
-                    width: pairs * SteelMetalSolver.slotsPerPair * 2))
-            }
         }
-        carried = (newtonHistory + [warmPairs, warmClosures] + steelAnchors + [rowLambda, positionLambda] + sleeping + extra
+        carried = (newtonHistory + [warmPairs, warmClosures, rowLambda, positionLambda] + sleeping + extra
             + outputs)
             .filter { $0.width > 0 }
 

@@ -138,7 +138,6 @@ final class SteelMetalSolverTests: XCTestCase {
         options.iterations = 4
         options.velocityIterations = 2
         options.contactRegularization = 0.5
-        options.patchWrenchContacts = false
         let capacity = SteelCapacity(maxRowsPerWorld: 64)
 
         let cpu = SteelCPUSolver(
@@ -203,7 +202,6 @@ final class SteelMetalSolverTests: XCTestCase {
             options.iterations = 1
             options.velocityIterations = 0
             options.contactRegularization = regularization
-            options.patchWrenchContacts = false
             var state = initial
             if metal {
                 let solver = try SteelMetalSolver(
@@ -404,181 +402,17 @@ final class SteelMetalSolverTests: XCTestCase {
         XCTAssertEqual(sticking.metal, 0, accuracy: 6e-3)
     }
 
-    func testCoupledPatchFrictionKeepsDiagonalSlidingIsotropic() throws {
-        let mu: Float = 0.2
-        let tangentGravity: Float = 4
-        let normalGravity: Float = 9.81
-        let dt: Float = 0.002
-        let steps = 300
-        var model = SteelModel(
-            articulations: [
-                SteelSystemTests.freeBox(
-                    half: F3(0.1, 0.1, 0.02), mass: 1,
-                    friction: mu, at: F3(0, 0, 0.02))
-            ],
-            worlds: 1,
-            gravity: F3(tangentGravity, tangentGravity, -normalGravity))
-        model.groundFriction = mu
-        var options = SteelOptions()
-        // steel-metal's patch wrench, friction law (not Newton's defaults)
-        options.patchWrenchContacts = true
-        options.frictionModel = .steelMetal
-        options.iterations = 1
-        options.velocityIterations = 0
-
-        let cpu = SteelCPUSolver(model: model, options: options)
-        var cpuState = SteelState(model: model)
-        for _ in 0..<steps { cpu.step(&cpuState, dt: dt) }
-
-        let metal = try SteelMetalSolver(model: model, options: options)
-        var metalState = SteelState(model: model)
-        metal.upload(metalState)
-        try metal.run(steps: steps, dt: dt)
-        metal.download(into: &metalState)
-
-        let duration = dt * Float(steps)
-        let componentAcceleration =
-            tangentGravity
-            - mu * normalGravity / sqrt(2)
-        let expected = 0.5 * componentAcceleration * duration * duration
-        XCTAssertEqual(cpuState.q[0], cpuState.q[1], accuracy: 2e-3)
-        XCTAssertEqual(metalState.q[0], metalState.q[1], accuracy: 2e-3)
-        XCTAssertEqual(cpuState.q[0], expected, accuracy: 0.04)
-        XCTAssertEqual(metalState.q[0], expected, accuracy: 0.04)
-        XCTAssertEqual(metalState.q[0], cpuState.q[0], accuracy: 2e-3)
-        XCTAssertEqual(metalState.q[1], cpuState.q[1], accuracy: 2e-3)
-    }
-
-    func testCoupledPatchFrictionSolvesAsymmetricTangentMetric() throws {
-        let mu: Float = 0.2
-        let tangentGravity = F3(5, 2, 0)
-        let normalGravity: Float = 9.81
-        let dt: Float = 0.002
-        let steps = 300
-        let half = F3(0.16, 0.07, 0.02)
-        let rotation =
-            (Quat(angle: 0.43, axis: F3(0, 0, 1))
-            * Quat(angle: 0.12, axis: F3(0, 1, 0))
-            * Quat(angle: 0.18, axis: F3(1, 0, 0))).normalized
-        let matrix = simd_float3x3(rotation)
-        let supportHeight =
-            abs(matrix.columns.0.z) * half.x
-            + abs(matrix.columns.1.z) * half.y
-            + abs(matrix.columns.2.z) * half.z
-        var free = SteelSystemTests.freeBox(
-            half: half, mass: 1, friction: mu,
-            at: F3(0, 0, supportHeight))
-        free.joints[0].parentAnchor = Transform(
-            position: F3(0, 0, supportHeight), rotation: rotation)
-        var model = SteelModel(
-            articulations: [free], worlds: 1,
-            gravity: tangentGravity + F3(0, 0, -normalGravity))
-        model.groundFriction = mu
-        var options = SteelOptions()
-        // steel-metal's patch wrench, friction law (not Newton's defaults)
-        options.patchWrenchContacts = true
-        options.frictionModel = .steelMetal
-        options.iterations = 1
-        options.velocityIterations = 0
-
-        // Prove this scene exercises the off-diagonal effective mass that the
-        // old pair of independent scalar divisions ignored.
-        let probe = SteelCPUSolver(model: model, options: options)
-        var probeState = SteelState(model: model)
-        probe.step(&probeState, dt: dt)
-        let rows = probe.rows[0]
-        let first = (0..<rows.count).first {
-            rows.type[$0] == .friction
-                && $0 + 1 < rows.count
-                && rows.type[$0 + 1] == .friction
-        }
-        XCTAssertNotNil(first)
-        if let first {
-            func coupling(test: Int, response: Int) -> Float {
-                var value: Float = 0
-                for testSlot in 0..<2 {
-                    let testWidth = Int(rows.blockWidth[test][testSlot])
-                    let testStart = Int(rows.blockStart[test][testSlot])
-                    for responseSlot in 0..<2 {
-                        let responseWidth = Int(
-                            rows.blockWidth[response][responseSlot])
-                        guard testWidth > 0, responseWidth > 0,
-                            Int(rows.blockStart[response][responseSlot])
-                                == testStart
-                        else { continue }
-                        let jBase =
-                            test * probe.rowStride
-                            + testSlot * probe.blockDofs
-                        let yBase =
-                            response * probe.rowStride
-                            + responseSlot * probe.blockDofs
-                        for k in 0..<min(testWidth, responseWidth) {
-                            value += rows.J[jBase + k] * rows.Y[yBase + k]
-                        }
-                    }
-                }
-                return value
-            }
-            let cross =
-                0.5
-                * (coupling(test: first, response: first + 1)
-                    + coupling(test: first + 1, response: first))
-            XCTAssertGreaterThan(abs(cross), 0.01)
-        }
-        let metalProbe = try SteelMetalSolver(model: model, options: options)
-        metalProbe.upload(SteelState(model: model))
-        try metalProbe.run(steps: 1, dt: dt)
-        let cpuProbe = probe.debugSnapshot(state: probeState)
-        let gpuProbe = metalProbe.debugSnapshot()
-        XCTAssertEqual(
-            cpuProbe.positionImpulses.count,
-            gpuProbe.positionImpulses.count)
-        for row
-            in 0..<min(
-                cpuProbe.positionImpulses.count,
-                gpuProbe.positionImpulses.count)
-        {
-            XCTAssertEqual(
-                cpuProbe.positionImpulses[row],
-                gpuProbe.positionImpulses[row], accuracy: 5e-4,
-                "one-sweep impulse[\(row)]")
-        }
-
-        let cpu = SteelCPUSolver(model: model, options: options)
-        var cpuState = SteelState(model: model)
-        for _ in 0..<steps { cpu.step(&cpuState, dt: dt) }
-
-        let metal = try SteelMetalSolver(model: model, options: options)
-        var metalState = SteelState(model: model)
-        metal.upload(metalState)
-        try metal.run(steps: steps, dt: dt)
-        metal.download(into: &metalState)
-
-        let tangentMagnitude = simd_length(tangentGravity)
-        let expectedAcceleration =
-            tangentGravity
-            * (1 - mu * normalGravity / tangentMagnitude)
-        let duration = Float(steps) * dt
-        let expected = 0.5 * expectedAcceleration * duration * duration
-        XCTAssertEqual(cpuState.q[0], expected.x, accuracy: 0.04)
-        XCTAssertEqual(cpuState.q[1], expected.y, accuracy: 0.04)
-        // Contact-feature churn can diverge slightly over 300 tilted steps;
-        // the one-sweep impulses above are the strict backend parity gate.
-        XCTAssertEqual(metalState.q[0], cpuState.q[0], accuracy: 5e-3)
-        XCTAssertEqual(metalState.q[1], cpuState.q[1], accuracy: 5e-3)
-    }
-
     func testMetalCapacityReportsOverflowAtCompleteContactBoundary() throws {
         let model = SteelModel(
             articulations: [
-                SteelSystemTests.freeBox(
-                    half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 0.1))
+                SteelSystemTests.freeSphere(
+                    radius: 0.1, mass: 1, at: F3(0, 0, 0.1)),
+                SteelSystemTests.freeSphere(
+                    radius: 0.1, mass: 1, at: F3(2, 0, 0.1)),
             ],
             worlds: 1)
         var options = SteelOptions()
-        // steel-metal's friction law (not Newton's defaults)
-        options.frictionModel = .steelMetal
-        options.patchWrenchContacts = false
+        options.frictionModel = .point
         let gpu = try SteelMetalSolver(
             model: model, options: options,
             capacity: SteelCapacity(maxRowsPerWorld: 4))
@@ -821,88 +655,6 @@ final class SteelMetalSolverTests: XCTestCase {
         XCTAssertEqual(warm[0], 0)
     }
 
-    func testSeparatedPatchDropsEntireWarmWrenchOnCPUAndMetal() throws {
-        var model = SteelModel(
-            articulations: [
-                SteelSystemTests.freeBox(
-                    half: F3(repeating: 0.1), mass: 1, friction: 0.5,
-                    at: F3(0, 0, 0.1))
-            ],
-            worlds: 1, gravity: .zero)
-        model.groundEnabled = false
-        model.contactBodyOfShape = [0, -1]
-        var options = SteelOptions()
-        options.iterations = 0
-        options.velocityIterations = 0
-        options.contactRegularization = 0
-        let capacity = SteelCapacity(
-            maxRowsPerWorld: 64,
-            maxContactPairsPerWorld: 1)
-        func contacts() -> RigidContactStream {
-            var stream = RigidContactStream(capacity: 2)
-            for (feature, x) in [Float(-0.05), 0.05].enumerated() {
-                stream.append(
-                    RigidContactRecord(
-                        shapeA: 0, shapeB: 1, worldIndex: 0,
-                        feature: Int32(feature),
-                        pointA: F3(x, 0, -0.1), thicknessA: 0,
-                        pointB: F3(x, 0, 0), thicknessB: 0,
-                        normal: F3(0, 0, -1), friction: 0.5),
-                    material: RigidContactMaterial(
-                        restitution: 0, staticFriction: 0.8))
-            }
-            return stream
-        }
-        let stream = contacts()
-        let patch = SteelWarmLayout.pointRowsPerPair..<SteelWarmLayout.rowsPerPair
-
-        let cpu = SteelCPUSolver(
-            model: model, options: options,
-            capacity: capacity)
-        var cpuState = SteelState(model: model)
-        try cpu.step(&cpuState, contacts: stream, dt: 1.0 / 60.0)
-        for row in patch { cpu.warmLambda[row] = Float(row - 23) * 0.1 }
-        cpuState.q[2] = 0.12
-        cpuState.qd = Array(repeating: 0, count: model.dofCount)
-        try cpu.step(&cpuState, contacts: stream, dt: 1.0 / 60.0)
-        XCTAssertTrue(patch.allSatisfy { cpu.warmLambda[$0] == 0 })
-        XCTAssertLessThan(
-            simd_length(
-                F3(
-                    cpuState.qd[0], cpuState.qd[1],
-                    cpuState.qd[2])), 1e-7)
-        XCTAssertLessThan(
-            simd_length(
-                F3(
-                    cpuState.qd[3], cpuState.qd[4],
-                    cpuState.qd[5])), 1e-7)
-
-        let metal = try SteelMetalSolver(
-            model: model, options: options, capacity: capacity)
-        var metalState = SteelState(model: model)
-        metal.upload(metalState)
-        try metal.run(steps: 1, dt: 1.0 / 60.0, contacts: stream)
-        let warm = metal.bWarmStore.contents()
-            .assumingMemoryBound(to: Float.self)
-        for row in patch { warm[row] = Float(row - 23) * 0.1 }
-        metalState.q[2] = 0.12
-        metalState.qd = Array(repeating: 0, count: model.dofCount)
-        metal.upload(metalState)
-        try metal.run(steps: 1, dt: 1.0 / 60.0, contacts: stream)
-        metal.download(into: &metalState)
-        XCTAssertTrue(patch.allSatisfy { warm[$0] == 0 })
-        XCTAssertLessThan(
-            simd_length(
-                F3(
-                    metalState.qd[0], metalState.qd[1],
-                    metalState.qd[2])), 1e-7)
-        XCTAssertLessThan(
-            simd_length(
-                F3(
-                    metalState.qd[3], metalState.qd[4],
-                    metalState.qd[5])), 1e-7)
-    }
-
     func testSeparatedContactDoesNotClearAdjacentClosureHistory() throws {
         let closure = SteelLoopClosure(
             bodyA: -1, bodyB: 0, rA: F3(0, 0, 1), rB: .zero,
@@ -921,7 +673,6 @@ final class SteelMetalSolverTests: XCTestCase {
         options.contactWarmStart = true
         options.iterations = 0
         options.velocityIterations = 0
-        options.frictionEnabled = false
         let capacity = SteelCapacity(
             maxRowsPerWorld: 32,
             maxContactPairsPerWorld: 1)

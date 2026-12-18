@@ -68,7 +68,6 @@ final class SteelClosureTests: XCTestCase {
         var options = SteelOptions()
         options.iterations = 1
         options.velocityIterations = 0
-        options.frictionEnabled = false
         options.closureCompliance = 0
         options.closureComplianceSoft = 0
         let solver = SteelCPUSolver(model: model, options: options)
@@ -88,7 +87,7 @@ final class SteelClosureTests: XCTestCase {
 
         let rows = solver.rows[0]
         XCTAssertEqual(rows.closureEnd - rows.limitEnd, 3)
-        XCTAssertEqual(rows.contactEnd - rows.closureEnd, 1)
+        XCTAssertEqual(rows.contactEnd - rows.closureEnd, 3)
         for i in 0..<rows.count {
             rows.rhs[i] = 0
             rows.lambda[i] = 0

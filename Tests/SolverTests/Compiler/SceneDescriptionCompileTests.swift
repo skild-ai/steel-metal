@@ -90,16 +90,15 @@ final class SceneDescriptionCompileTests: XCTestCase {
         let mesh = SurfaceMesh(vertices: vertices, normals: [],
                                triangles: [(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)])
         let field = try MeshSDF(mesh: mesh, resolution: 24)
-        let shape = SceneDescription.Shape(body: 0, geometry: .meshSDF(field))
+        let shape = SceneDescription.Shape(body: 0, geometry: .meshSDF(field), material: .init(friction: 0))
         var description = droppedBox([shape], height: 0.032)
+        description.shapes[0].material.friction = 0
         description.gravity = .zero
         description.joints[0].velocity = [0.2, 0, -2, 0, 0, 0]
         description.solver.options = SteelOptions()
         // The face starts 12 mm clear and would descend 20 mm this step.
-        // Request the normal constraint over that travel. Surface friction
-        // starts in the authored contact band, after the initial free flight.
+        // Request the normal constraint over that travel.
         description.solver.options.speculativeContactGapMax = 0.020
-        description.solver.options.contactFrictionGapMax = Float(description.shapes[0].gap + shape.gap)
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
 
         for excluded in [false, true] {
@@ -288,7 +287,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
             }
             scene.solver.options = SteelOptions()
             scene.solver.options.iterations = 8
-            scene.solver.options.frictionAnchorBeta = 0
+            scene.solver.options.frictionModel = .point
             scene.solver.options.contactWarmStart = true
             let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
             let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
@@ -349,7 +348,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
             d.solver.options.iterations = iterations
             d.solver.options.nesterovMomentum = true
             d.solver.options.contactWarmStart = true
-            d.solver.options.frictionAnchorBeta = 0
+            d.solver.options.frictionModel = .point
             let scene = try ColoredScenePacker.pack(SceneCompiler.coloredInput(d))
             let solver = try ColoredSolver(scene: scene, device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
             var minFloor = Float.greatestFiniteMagnitude, maxOverlap: Float = 0
@@ -485,7 +484,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
             scene.solver.options.iterations = iterations
             scene.solver.options.nesterovMomentum = true
             scene.solver.options.contactWarmStart = true
-            scene.solver.options.frictionAnchorBeta = 0
+            scene.solver.options.frictionModel = .point
             let solver = try ColoredSolver(scene: ColoredScenePacker.pack(SceneCompiler.coloredInput(scene)),
                                            device: XCTUnwrap(MTLCreateSystemDefaultDevice()), keepsGPUWarm: false)
             try solver.advance(frames: 150, substeps: 1, dt: 0.01)
@@ -543,7 +542,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
             scene.shapes = [.init(body: nil, geometry: .meshSDF(sleeve)), .init(body: 0, geometry: .meshSDF(pin))]
         }
         scene.solver.options = SteelOptions()
-        scene.solver.options.frictionAnchorBeta = 0
+        scene.solver.options.frictionModel = .point
         scene.solver.options.contactWarmStart = true
         scene.solver.options.iterations = 4
         scene.solver.options.observables = [.contactForce]
@@ -607,8 +606,7 @@ final class SceneDescriptionCompileTests: XCTestCase {
         description.shapes = [.init(body: nil, geometry: .meshSDF(sleeve), material: material),
                               .init(body: 0, geometry: .meshSDF(pin), material: material)]
         description.solver.options = SteelOptions()
-        description.solver.options.frictionAnchorBeta = 0
-        description.solver.options.frictionModel = .steelMetal
+        description.solver.options.frictionModel = .point
         description.solver.options.contactWarmStart = true
         description.solver.options.iterations = 8
         description.solver.options.observables = [.contactForce]

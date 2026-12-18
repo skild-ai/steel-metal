@@ -228,12 +228,24 @@ public struct ColoredSceneInput: Sendable {
     }
 
     public enum CombineRule: Int, Sendable { case average = 0, minimum, multiply, maximum }
-    public enum FrictionMode: Int, Sendable { case fixedNormal = 0, bisection, bisectionDeSaxce, coulombNewton }
+    public enum FrictionMode: Int, Sendable {
+        /// Fixed-normal Coulomb friction with persistent friction patches (β = 0.2).
+        case patch = 0
+        /// Fixed-normal Coulomb friction at contact witness points without persistent anchors (β = 0).
+        case point = 4
+        case bisection = 1
+        case bisectionDeSaxce = 2
+        case coulombNewton = 3
+
+        var coupledCode: Int { self == .patch || self == .point ? 0 : rawValue }
+        public var isFixedNormal: Bool { coupledCode == 0 }
+        public var usesPersistentPatches: Bool { self == .patch }
+    }
 
     /// Solver settings, with the values an unset one takes.
     public struct Options: Sendable {
         public var massMatrixInterval = 1
-        public var jointLimits = false, jointFriction = false, jointVelocityLimits = false
+        public var jointLimits = false, jointVelocityLimits = false
         /// Whether a velocity limit joins the dof's other rows or is a row of its own.
         public var fusedVelocityLimits = true
         public var velocityLimitActivationFraction = 0.0
@@ -242,23 +254,11 @@ public struct ColoredSceneInput: Sendable {
         public var jointLimitActivationSpeedScale: Double?
         public var driveRows = false, activeVelocityDrives = false
 
-        public var frictionMode = FrictionMode.fixedNormal
+        public var frictionMode = FrictionMode.patch
         /// Last-substep force outputs to retain.
         public var observables: SteelObservables = []
         public var frictionCombine = CombineRule.average, restitutionCombine = CombineRule.average
-        /// The strength of friction anchors; nil: 0.2.
-        public var frictionAnchorBeta: Double?
-        public var sharedAnchor = false, sharedFrictionAnchor = false
-        public var frictionScale = 1.0
-        /// Position iterations with friction, counted from the last; negative: all of them.
-        public var frictionPositionIterations = -1.0
-        public var frictionGapMax = Double.infinity
         public var convergenceEpsilon = 0.0
-        /// Torsional and rolling friction on articulated contacts, its cone and creep speed.
-        public var articulatedAngularFriction = false, pyramidalAngularCone = false
-        public var angularFrictionCreepSpeed = 0.0
-        /// Torsional and rolling coefficients of free bodies' contacts; negative: off.
-        public var freeTorsionalFriction = -1.0, freeRollingFriction = -1.0
 
         public var restitution = true
         public var restitutionSpeedThreshold = 0.5

@@ -36,7 +36,7 @@ final class SceneFolderSolverTests: XCTestCase {
         custom.solver.options.velocityLimitActivationFraction = 0.57
         custom.solver.options.contactWarmStart = false
         custom.solver.options.impactModel = .steelBias
-        custom.solver.options.frictionModel = .newtonFixedNormal
+        custom.solver.options.frictionModel = .patch
         custom.solver.options.massMatrixRelativeLoad = 0.003
         custom.solver.options.impactCompletionIterations = 5
         custom.solver.options.contactGapGate = 0.25
@@ -69,7 +69,7 @@ final class SceneFolderSolverTests: XCTestCase {
     func testPortableFieldsRemainEditableAndLegacyFoldersKeepNewtonDefaults() throws {
         let url = folder()
         var authored = scene()
-        authored.solver.options.frictionModel = .steelMetal  // not Newton's default
+        authored.solver.options.frictionModel = .point  // not the default (.patch)
         try SceneFolderWriter.write(authored, to: url)
         let file = url.appendingPathComponent("scene.json")
         var doc = try JSONDecoder().decode([String: JSONValue].self, from: Data(contentsOf: file))
@@ -81,7 +81,7 @@ final class SceneFolderSolverTests: XCTestCase {
         let edited = try SceneCompiler.compile(SteelScene.load(from: url)).options
         XCTAssertEqual(edited.beta, 0.375)
         XCTAssertFalse(edited.contactWarmStart)
-        XCTAssertEqual(edited.frictionModel, .steelMetal)
+        XCTAssertEqual(edited.frictionModel, .point)
 
         doc.removeValue(forKey: "steel_metal_solver")
         doc.removeValue(forKey: "solver")
@@ -91,7 +91,7 @@ final class SceneFolderSolverTests: XCTestCase {
         XCTAssertEqual(legacy.contactSpeculativeScale, 1)
         XCTAssertEqual(legacy.velocityLimitActivationFraction, 0)
         XCTAssertFalse(legacy.contactWarmStart)
-        XCTAssertEqual(legacy.frictionModel, .newtonFixedNormal)
+        XCTAssertEqual(legacy.frictionModel, .patch)
         XCTAssertEqual(legacy.massMatrixRelativeLoad, 0)
     }
 

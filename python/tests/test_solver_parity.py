@@ -77,24 +77,6 @@ def test_programmatic_d6_names_and_axis_order(mode):
         assert linear > 0 and angular < 0
 
 
-@pytest.mark.parametrize("mode", ["serial", "colored"])
-@pytest.mark.parametrize("budget,gap,expected", [(0, 0., .02), (1, 0., 0.), (1, -float("inf"), .02)])
-def test_contact_friction_position_budget_and_gap(mode, budget, gap, expected):
-    model = sm.Model(gravity=(2, 0, -10), ground=sm.Ground(friction=.5))
-    model.add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1), friction=.5,
-                                    parent_anchor=sm.Pose(position=(0., 0., .1)),
-                                    inertia=(1., 1., 1.), armature=0.)])
-    with sm.Sim(model, 1, dt=.01, solve_mode=mode, iterations=2,
-                contact_warmstart=False, friction_anchor_beta=0., contact_friction_position_iterations=budget,
-                contact_friction_gap_max=gap) as sim:
-        sim.step(1)
-        velocity = sim.joint_qd.numpy()[0]
-        # Friction constrains the bottom witness; rolling may move the center.
-        assert velocity[0] - .1 * velocity[4] == pytest.approx(expected, abs=2e-5)
-        assert velocity[2] == pytest.approx(0., abs=2e-5)
-
-
-
 def test_d6_bad_axis_rejected_before_stepping():
     model = sm.Model().add_articulation([sm.Link(joint="d6", linear_axes=[sm.JointAxis((0, 0, 0))])])
     with pytest.raises(sm.InvalidArgumentError, match="direction"):
@@ -102,7 +84,7 @@ def test_d6_bad_axis_rejected_before_stepping():
 
 
 
-@pytest.mark.parametrize("law", ["fixed_normal", "bisection", "bisection_desaxce", "coulomb_newton"])
+@pytest.mark.parametrize("law", ["patch", "point", "bisection", "bisection_desaxce", "coulomb_newton"])
 def test_python_contact_law_and_tensile_force(law):
     model = sm.Model(gravity=(0, 0, .5), ground=sm.Ground(adhesion=2.0))
     model.add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1), inertia=(.1, .1, .1),
@@ -142,7 +124,7 @@ def test_live_shape_friction_stays_world_local_and_survives_reset(mode, contacts
     model.add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1), friction=0., inertia=(1., 1., 1.),
                                     parent_anchor=sm.Pose(position=(0., 0., .1)))])
     with sm.Sim(model, 2, dt=.01, solve_mode=mode, contacts=contacts,
-                iterations=4, friction_anchor_beta=0.) as sim:
+                iterations=4, friction_law="point") as sim:
         sim.step(1)
         q = sim.joint_q.numpy()
         before = q.copy(), sim.time
@@ -515,7 +497,7 @@ def test_torsion_in_a_warm_started_mixed_patch(mode):
                 sm.Collider(sm.Sphere(.1), sm.Pose(position=(.02, 0., .1)), friction=.5),
                 sm.Collider(sm.Sphere(.1), sm.Pose(position=(-.02, 0., .1)), friction=.5)])])
         with sm.Sim(model, 1, solve_mode=mode, dt=.01,
-                    friction_anchor_beta=.2, contact_warmstart=True) as sim:
+                    friction_law="patch", contact_warmstart=True) as sim:
             sim.set_state([[0., 0., -.00001, 0., 0., 0., 1.]], [[0., 0., 0., 0., 0., 3.]])
             for _ in range(4):
                 sim.step()
@@ -524,25 +506,26 @@ def test_torsion_in_a_warm_started_mixed_patch(mode):
     assert spin(.2) < spin(0) - 1e-4
 
 
-@pytest.mark.parametrize("anchors", [0., .2])
-def test_colored_torsion_spends_each_contact_planes_own_load(anchors):
-    # Each corner contact passes through the moving body's COM. Normal and tangential
-    # impulses cannot change its spin, so the measured contact forces predict both spin rates.
+@pytest.mark.parametrize("law", ["point", "patch"])
+def test_colored_torsion_spends_each_contact_planes_own_load(law):
+    # Each contact passes through the articulation's COM. Independent body wrenches
+    # press link 0 into the X wall and the Z-sliding child into the Z floor so both
+    # orthogonal planes carry load with unused Coulomb budget for spin.
     def spin(x_radius, z_radius):
-        model = sm.Model(gravity=(-10, 0, -10)).add_articulation([
+        model = sm.Model(gravity=(0, 0, 0)).add_articulation([
             sm.Link(joint="fixed", colliders=[
                 sm.Collider(sm.Box((.02, 1., 1.)), sm.Pose(position=(-.02, 0, 0)), group=1, friction=.5,
                             min_torsional_patch_radius=x_radius),
                 sm.Collider(sm.Box((1., 1., .02)), sm.Pose(position=(0, 0, -.02)), group=2, friction=.5,
                             min_torsional_patch_radius=z_radius)])]).add_articulation([
-            sm.Link(joint="free", angular_damping=0),
-            sm.Link(joint="fixed", parent=0, angular_damping=0, colliders=[
-                sm.Collider(sm.Sphere(.1), sm.Pose(position=(.1, 0, 0)), group=1, friction=.5),
+            sm.Link(joint="free", angular_damping=0, colliders=[
+                sm.Collider(sm.Sphere(.1), sm.Pose(position=(.1, 0, 0)), group=1, friction=.5)]),
+            sm.Link(joint="prismatic", parent=0, axis=(0., 0., 1.), angular_damping=0, colliders=[
                 sm.Collider(sm.Sphere(.1), sm.Pose(position=(0, 0, .1)), group=2, friction=.5)])])
-        with sm.Sim(model, 1, solve_mode="colored", friction_anchor_beta=anchors,
-                    dt=.01, iterations=32, contact_friction_position_iterations=1, observables="contact_f") as sim:
-            sim.set_state([[0., 0., 0., 0., 0., 0., 1.]], [[0., 0., 0., 1., 0., 1.]])
-            sim.step()
+        with sm.Sim(model, 1, solve_mode="colored", friction_law=law,
+                    dt=.01, iterations=32, observables="contact_f") as sim:
+            sim.set_state([[0., 0., 0., 0., 0., 0., 1., 0.]], [[0., 0., 0., 1., 0., 1., 0.]])
+            sim.step(body_wrench=[[[0., 0., 0., 0., 0., 0.], [-25., 0., 0., 0., 0., 0.], [0., 0., -40., 0., 0., 0.]]])
             forces = {int(c["shape_a"]): c["force"] for c in sim.contact_forces}
             assert set(forces) == {0, 1}
             for shape, axis, radius in [(0, 0, x_radius), (1, 2, z_radius)]:
@@ -557,17 +540,14 @@ def test_colored_torsion_spends_each_contact_planes_own_load(anchors):
         spin(*radii)
 
 
-@pytest.mark.parametrize("mode,contacts,override", [("serial", "built-in", None), ("serial", "pipeline", .1),
-                                                    ("colored", "auto", None)])
-def test_free_spin_uses_shape_material_or_explicit_override(mode, contacts, override):
+@pytest.mark.parametrize("mode,contacts", [("serial", "built-in"), ("serial", "pipeline"), ("colored", "auto")])
+def test_free_spin_uses_shape_material(mode, contacts):
     model = sm.Model(ground=sm.Ground(torsional_friction=.2), gravity=(0, 0, -10)).add_articulation([
         sm.Link(joint="free", shape=sm.Sphere(.1), angular_damping=0, torsional_friction=.05)])
-    with sm.Sim(model, 1, solve_mode=mode, dt=.01, contacts=contacts,
-                free_rigid_torsional_friction=override) as sim:
+    with sm.Sim(model, 1, solve_mode=mode, dt=.01, contacts=contacts) as sim:
         sim.set_state([[0, 0, .1, 0, 0, 0, 1]], [[0, 0, 0, 0, 0, 3]])
         sim.step(1)
-        radius = .2 if override is None else override
-        assert sim.joint_qd.numpy()[0, 5] == pytest.approx(3 - radius * .1, abs=.0003)
+        assert sim.joint_qd.numpy()[0, 5] == pytest.approx(3 - .2 * .1, abs=.0003)
 
 
 def test_compliance_requires_per_contact_material_arrays_in_serial():
@@ -577,9 +557,6 @@ def test_compliance_requires_per_contact_material_arrays_in_serial():
     with sm.Sim(model, 1, solve_mode="colored", contact_compliance=True) as sim:
         sim.step(1)
         assert np.isfinite(sim.joint_qd.numpy()).all()
-    with pytest.raises(sm.InvalidArgumentError, match="contact_friction_position_iterations"):
-        sm.Sim(model, 1, solve_mode="colored", contact_compliance=True,
-               contact_friction_position_iterations=0)
 
 
 def test_colored_rejects_invalid_reset_template_atomically():
@@ -717,7 +694,7 @@ def test_ordered_articulated_contact_repeats_across_anchored_steps():
 
     def replay():
         with sm.Sim(model, 1, solve_mode="colored", contact_response="propagation",
-                    friction_anchor_beta=.2, contact_warmstart=True,
+                    friction_law="patch", contact_warmstart=True,
                     observables=["contact_f"]) as sim:
             velocities = sim.joint_qd.numpy().copy()
             velocities[0, :3] = [.7, .15, -.3]
@@ -749,7 +726,7 @@ def test_capacity_keeps_first_contact_run_to_run(mode, response, family):
 
     def step_at_capacity():
         with sm.Sim(model, 1, solve_mode=mode, contact_response=response,
-                    friction_anchor_beta=0., **{f"{family}_constraint_max": 3}) as sim:
+                    friction_law="point", **{f"{family}_constraint_max": 3}) as sim:
             sim.set_state(sim.joint_q.numpy().copy(), velocity)
             sim.step()
             return sim.joint_qd.numpy().copy()
@@ -766,7 +743,7 @@ def test_capacity_keeps_first_contact_run_to_run(mode, response, family):
 def test_family_capacity_and_reset(mode, response, family):
     model = sm.free_box(height=.099)
     with sm.Sim(model, 2, solve_mode=mode, contact_response=response,
-                friction_anchor_beta=0., **{f"{family}_constraint_max": 3}) as sim:
+                friction_law="point", **{f"{family}_constraint_max": 3}) as sim:
         q = sim.joint_q.numpy().copy()
         q[1, 2] += 2
         sim.set_state(q)
@@ -815,7 +792,7 @@ def test_live_joint_friction(mode):
 
 
 @pytest.mark.parametrize("option", [
-    "contact_regularization", "sleep_quiet_time", "contact_warmstart_decay", "friction_anchor_beta",
+    "contact_regularization", "sleep_quiet_time", "contact_warmstart_decay",
     "mass_matrix_relative_load",
 ])
 def test_negative_one_float_override_is_rejected(option):
