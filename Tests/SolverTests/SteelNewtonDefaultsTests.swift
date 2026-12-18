@@ -35,7 +35,7 @@ final class SteelNewtonDefaultsTests: XCTestCase {
         XCTAssertEqual(options.jointLimitActivationGap, 0.05)
         XCTAssertEqual(options.jointLimitActivationSpeedScale, 2)
         XCTAssertEqual(options.beta, 0.2)
-        XCTAssertEqual(options.contactRegularization, 0)
+        XCTAssertEqual(options.contactHertz, 0)
         XCTAssertEqual(options.contactSpeculativeScale, 1)
         XCTAssertEqual(options.velocityLimitActivationFraction, 0)
         XCTAssertEqual(options.maxDepenetrationVelocity, 1e6)

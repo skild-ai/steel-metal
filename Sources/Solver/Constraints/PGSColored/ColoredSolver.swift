@@ -40,6 +40,7 @@ private struct StepParameters {
     var activeVelocityDrives: UInt32 = 0
     var freeSpeedLimits: UInt32 = 0
     var convergenceEpsilon: Float = 0
+    var contactBeta: Float = 0
 
     init() {}
 
@@ -47,6 +48,7 @@ private struct StepParameters {
         dt = common.dt
         iterations = common.iterations
         baumgarte = common.baumgarte
+        contactBeta = common.contactBeta
         maxDepenetration = common.maxDepenetration
         gravity = SIMD4(common.gravity, gravityMode)
         warmStartScale = common.warmStartScale
@@ -105,9 +107,9 @@ public final class ColoredSolver {
         try setRuntimeIterations(count)
     }
 
-    /// Change the contact regularization of a scene whose kernels allow nonzero regularization.
-    public func setRegularization(_ value: Float) throws {
-        try setRuntimeRegularization(value)
+    /// Change the contact frequency [Hz] of a scene whose kernels allow nonzero contact frequency.
+    public func setContactHertz(_ value: Float) throws {
+        try setRuntimeContactHertz(value)
     }
 
     /// Current active status of optional solver features and any option/topology downgrades.
@@ -149,8 +151,8 @@ public final class ColoredSolver {
     }
     /// Solver iterations per substep. Starts at the scene's.
     var iterations: Int
-    /// Contact regularization. Starts at the scene's.
-    var regularization: Float
+    /// Contact natural frequency [Hz]; 0 selects rigid contacts. Starts at the scene's.
+    var contactHertz: Float
     /// Gravity. Starts at the scene's.
     var gravity: SIMD3<Float> {
         get { gravityState.uniform }
@@ -182,8 +184,8 @@ public final class ColoredSolver {
     /// Whether the iteration count can change: a scene that starts friction at a fixed iteration
     /// compiles that iteration into its kernels.
     var iterationsAreAdjustable: Bool { (scene.constants["FSTART"] ?? 0) == 0 }
-    /// Whether nonzero contact regularization is compatible with this scene's compiled kernels.
-    var regularizationIsAdjustable: Bool {
+    /// Whether nonzero contact frequency is compatible with this scene's compiled kernels.
+    var contactHertzIsAdjustable: Bool {
         (scene.constants["COMPL"] ?? 0) == 0
             && (scene.constants["ADHESION"] ?? 0) == 0
             && (scene.constants["FMODE"] ?? 0) == 0
@@ -293,7 +295,7 @@ public final class ColoredSolver {
         substeps = scene.substeps
         frameDuration = 1 / scene.framesPerSecond
         iterations = scene.iterations
-        regularization = scene.settings.regularization
+        contactHertz = scene.settings.contactHertz
         gravityState = SteelGravityState(
             uniform: scene.gravity,
             usesAuthored: scene.constants["HAS_LOCAL_GRAVITY"] == 1)
@@ -1314,13 +1316,16 @@ public final class ColoredSolver {
     }
 
     func writeParameters(slot: Int, substep: Int, into buffer: MTLBuffer? = nil) {
+        let sampleSubsteps = (globalContactWorlds > 0 || detectsContactsEverySubstep) ? 1 : substeps
         let common = SteelCommonStepParameters(
             dt: Float(frameDuration / Double(substeps)),
             iterations: iterations,
-            regularization: regularization,
+            contactHertz: contactHertz,
             gravity: gravity,
             options: runtimeOptions,
-            maxDepenetration: scene.settings.maxDepenetration)
+            maxDepenetration: scene.settings.maxDepenetration,
+            velocityIterations: sweepSchedule.velocityIterations,
+            sampleSubsteps: sampleSubsteps)
         var block = StepParameters(common: common, gravityMode: gravityState.modeWord)
         block.substep = UInt32(substep)
         block.substeps = UInt32(substeps)
@@ -1353,9 +1358,9 @@ extension ColoredSolver: SteelRuntimeConfigurableSolver {
         get { iterations }
         set { iterations = newValue }
     }
-    var runtimeRegularization: Float {
-        get { regularization }
-        set { regularization = newValue }
+    var runtimeContactHertz: Float {
+        get { contactHertz }
+        set { contactHertz = newValue }
     }
     func prepareForRuntimeChange() throws {
         waitUntilIdle()

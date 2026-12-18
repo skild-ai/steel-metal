@@ -1083,7 +1083,7 @@ final class SteelSceneCompilerTests: XCTestCase {
         options.iterations = 32
         options.velocityIterations = 0
         options.frictionEnabled = false
-        options.contactRegularization = 0
+        options.contactHertz = 0
         let metal = try SteelMetalSolver(
             model: compiled.model, options: options, device: device)
         metal.upload(compiled.initialState)

@@ -106,10 +106,10 @@ private struct SteelContactTree {
         let model = cpu.model, r = cpu.rows[world], n = model.articulationCount / model.worldCount, boundary = n
         let artBase = world * n
         // Contact trees solve the exact zero-compliance kinematic tree equality J*v + rhs = 0.
-        // Nonzero contactRegularization adds normal compliance alpha * lambda_n, so regularized
+        // Nonzero contactHertz adds normal compliance alpha * lambda_n, so frequency-softened
         // contacts fall back to PGS to preserve authored softness (reported via activeFeatures).
         guard cpu.options.frictionEnabled,
-            cpu.options.contactRegularization == 0, r.count > 0
+            cpu.options.sanitizedContactHertz == 0, r.count > 0
         else { return [] }
         let rhs = unbiased ? r.rhsUnbiased : r.rhs
         let owners = Dictionary(
@@ -340,7 +340,7 @@ extension SteelCPUSolver {
     func solveContactTrees(world: Int, unbiased: Bool, dt: Float) -> Set<Int> {
         guard contactTreeLayoutSupported,
             options.iterationBudget.positionIterations > 0,
-            options.sanitizedContactRegularization == 0,
+            options.sanitizedContactHertz == 0,
             usesPatchWrenches, options.frictionEnabled
         else { return [] }
         return SteelContactTree(cpu: self, world: world, dt: dt).solve(unbiased: unbiased)

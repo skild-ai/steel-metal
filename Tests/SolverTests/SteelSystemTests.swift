@@ -384,7 +384,7 @@ final class SteelSystemTests: XCTestCase {
         // Two identical active rows reduce to λ₁ + λ₂ = 1. Ordered hard PGS
         // accepts the first extreme [1, 0]. A small zero-centered diagonal
         // term selects the balanced solution with a predictable load bias.
-        func solve(strength: Float, hardTarget: Bool = false) -> SIMD2<Float> {
+        func solve(hertz: Float, hardTarget: Bool = false) -> SIMD2<Float> {
             let model = SteelModel(
                 articulations: [
                     Self.freeSphere(
@@ -393,7 +393,8 @@ final class SteelSystemTests: XCTestCase {
                 ],
                 worlds: 1, gravity: .zero)
             var options = SteelOptions()
-            options.contactRegularization = strength
+            options.iterations = 128
+            options.contactHertz = hertz
             options.closureExtraIterations = 0
             let solver = SteelCPUSolver(model: model, options: options)
             let rows = solver.rows[0]
@@ -418,12 +419,13 @@ final class SteelSystemTests: XCTestCase {
             return SIMD2(rows.lambda[0], rows.lambda[1])
         }
 
-        let hard = solve(strength: 0)
+        let hard = solve(hertz: 0)
         XCTAssertEqual(hard.x + hard.y, 1, accuracy: 1e-6)
         XCTAssertGreaterThan(abs(hard.x - hard.y), 0.99)
 
-        let gamma: Float = 0.2
-        let compliant = solve(strength: gamma)
+        let hertz: Float = 15
+        let gamma = SteelContactFrequency.weights(hertz: Double(hertz), dt: 1.0 / 60, iterations: 128).regularization
+        let compliant = solve(hertz: hertz)
         let regularizedEach = 1 / (2 + gamma)
         XCTAssertEqual(compliant.x, regularizedEach, accuracy: 1e-5)
         XCTAssertEqual(compliant.y, regularizedEach, accuracy: 1e-5)
@@ -433,8 +435,8 @@ final class SteelSystemTests: XCTestCase {
         XCTAssertLessThan(abs(compliant.x - compliant.y), 1e-5)
 
         // Speculative and restitution rows carry an exact velocity target;
-        // even an exaggerated proximal strength must leave those rows hard.
-        let exactTarget = solve(strength: gamma, hardTarget: true)
+        // even a soft contact frequency must leave those rows hard.
+        let exactTarget = solve(hertz: hertz, hardTarget: true)
         XCTAssertEqual(exactTarget.x + exactTarget.y, 1, accuracy: 1e-6)
         XCTAssertGreaterThan(abs(exactTarget.x - exactTarget.y), 0.99)
     }
@@ -495,16 +497,16 @@ final class SteelSystemTests: XCTestCase {
                 | SteelCPUSolver.contactInvalidHistory | SteelCPUSolver.contactImpact)
     }
 
-    func testContactRegularizationIsBounded() {
+    func testContactHertzIsBounded() {
         var options = SteelOptions()
-        options.contactRegularization = -.infinity
-        XCTAssertEqual(options.sanitizedContactRegularization, 0)
+        options.contactHertz = -.infinity
+        XCTAssertEqual(options.sanitizedContactHertz, 0)
 
-        options.contactRegularization = .nan
-        XCTAssertEqual(options.sanitizedContactRegularization, 0)
+        options.contactHertz = .nan
+        XCTAssertEqual(options.sanitizedContactHertz, 0)
 
-        options.contactRegularization = 0.25
-        XCTAssertEqual(options.sanitizedContactRegularization, 0.25)
+        options.contactHertz = 60
+        XCTAssertEqual(options.sanitizedContactHertz, 60)
     }
 
     func testMovingPairKeepsAuthoredStaticConeWithoutAnchor() {
@@ -567,7 +569,7 @@ final class SteelSystemTests: XCTestCase {
         options.iterations = 32
         options.velocityIterations = 0
         options.frictionEnabled = false
-        options.contactRegularization = 0
+        options.contactHertz = 0
         let solver = SteelCPUSolver(model: model, options: options)
         var state = SteelState(model: model)
         let contacts = supports.enumerated().map { feature, support in

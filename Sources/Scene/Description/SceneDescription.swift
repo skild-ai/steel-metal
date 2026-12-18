@@ -85,14 +85,12 @@ public struct SceneDescription: Sendable {
         }
 
         /// Steel's own defaults with 8 position iterations, an unbounded depenetration speed and
-        /// hard contacts: zero contact regularization, as Newton's `SolverSteel` defaults to. The
-        /// regularization softens every loaded contact, so a pressed body sinks in proportion to the
-        /// load (2.8 mm under 100 N at 0.01, against 0.4 mm at 0).
+        /// rigid contacts (`contactHertz = 0`), as Newton's `SolverSteel` defaults to.
         public static var defaultOptions: SteelOptions {
             var options = SteelOptions()
             options.iterations = 8
             options.maxDepenetrationVelocity = 1.0e6
-            options.contactRegularization = 0
+            options.contactHertz = 0
             return options
         }
     }

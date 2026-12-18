@@ -86,8 +86,8 @@ extension steel_sim_desc {
             return value
         }
 
-        if let v = try nonNegativeFinite(contact_regularization, name: "contact_regularization") {
-            options.contactRegularization = v
+        if let v = try nonNegativeFinite(contact_hertz, name: "contact_hertz") {
+            options.contactHertz = v
         }
         options.sleepEnabled = try flag(sleeping, preset: options.sleepEnabled, name: "sleeping")
         if let v = try nonNegativeFinite(sleep_quiet_time, name: "sleep_quiet_time") {

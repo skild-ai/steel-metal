@@ -65,7 +65,7 @@ final class SteelWrenchHistoryTests: XCTestCase {
                         options.frictionModel = .steelMetal
                         options.iterations = 0
                         options.velocityIterations = 0
-                        options.contactRegularization = 0
+                        options.contactHertz = 0
                         options.angularDamping = 0
                         options.patchWrenchContacts = fromPatch
                         options.frictionEnabled = friction

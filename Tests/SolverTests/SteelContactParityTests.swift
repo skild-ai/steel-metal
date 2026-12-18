@@ -223,11 +223,11 @@ final class SteelContactParityTests: XCTestCase {
             options: SteelOptions(), frameDuration: Double(dt), substeps: 1)
         colored.options.frictionMode = .bisection
         colored.options.frictionAnchorBeta = nil
-        colored.options.regularization = 0.02
+        colored.options.contactHertz = 60
         XCTAssertThrowsError(try ColoredScenePacker.pack(colored)) {
-            XCTAssertTrue(String(describing: $0).contains("zero regularization"))
+            XCTAssertTrue(String(describing: $0).contains("zero contact_hertz"))
         }
-        colored.options.regularization = 0
+        colored.options.contactHertz = 0
         colored.options.freeRollingFriction = 0
         XCTAssertThrowsError(try ColoredScenePacker.pack(colored)) {
             XCTAssertTrue(String(describing: $0).contains("rolling friction"))

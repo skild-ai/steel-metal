@@ -276,7 +276,7 @@ public struct SteelSolverActiveFeatures: Equatable, Sendable {
     public let contactTrees: FeatureStatus
     /// Coplanar uniform-gap 3-DOF/6-DOF patch-wrench contact representation.
     public let patchWrench: FeatureStatus
-    /// Deep-penetration tilted-gap affine patch-wrench extension (requires `contactRegularization == 0`).
+    /// Deep-penetration tilted-gap affine patch-wrench extension (requires `contactHertz == 0`).
     public let affinePatchWrench: FeatureStatus
     /// Human-readable descriptions of features that were requested or eligible by default
     /// but disabled due to solver option or scene topology interactions.
@@ -306,7 +306,7 @@ private func steelEvaluateSerialActiveFeatures(
     pinchBlocksInactiveReason: String?
 ) -> SteelSolverActiveFeatures {
     var downgrades: [String] = []
-    let reg = options.sanitizedContactRegularization
+    let hertz = options.sanitizedContactHertz
 
     let pinchStatus = SteelSolverActiveFeatures.FeatureStatus(
         active: pinchBlocksActive,
@@ -332,14 +332,14 @@ private func steelEvaluateSerialActiveFeatures(
         disabledReason: patchWrenchReason
     )
 
-    let affineActive = patchWrenchActive && reg == 0
+    let affineActive = patchWrenchActive && hertz == 0
     let affineReason: String?
     if affineActive {
         affineReason = nil
     } else if !patchWrenchActive {
         affineReason = patchWrenchReason
     } else {
-        affineReason = "disabled by contactRegularization > 0 (\(reg)); tilted manifolds keep per-witness compliance"
+        affineReason = "disabled by contactHertz > 0 (\(hertz) Hz); tilted manifolds keep per-witness compliance"
     }
     let affineStatus = SteelSolverActiveFeatures.FeatureStatus(
         active: affineActive,
@@ -350,7 +350,7 @@ private func steelEvaluateSerialActiveFeatures(
     }
 
     let treeActive = hasContactTreeSupport && patchWrenchActive && options.frictionEnabled
-        && options.iterations > 0 && reg == 0 && !hasPrescribedMotion
+        && options.iterations > 0 && hertz == 0 && !hasPrescribedMotion
     let treeReason: String?
     let treeEligibleByOptions = hasContactTreeSupport && patchWrenchActive && options.frictionEnabled
         && options.iterations > 0
@@ -364,8 +364,8 @@ private func steelEvaluateSerialActiveFeatures(
         treeReason = "disabled by SteelOptions.frictionEnabled = false"
     } else if options.iterations <= 0 {
         treeReason = "disabled by SteelOptions.iterations == 0"
-    } else if reg > 0 {
-        treeReason = "disabled by contactRegularization > 0 (\(reg)); exact zero-compliance tree solve would ignore contact softness"
+    } else if hertz > 0 {
+        treeReason = "disabled by contactHertz > 0 (\(hertz) Hz); exact zero-compliance tree solve would ignore contact softness"
     } else {
         treeReason = "disabled by prescribed kinematic motion"
     }

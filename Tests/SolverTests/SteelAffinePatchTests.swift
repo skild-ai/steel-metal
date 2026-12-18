@@ -31,7 +31,7 @@ final class SteelAffinePatchTests: XCTestCase {
         options.patchWrenchContacts = true
         options.frictionModel = .steelMetal
         options.frictionEnabled = false
-        options.contactRegularization = 0
+        options.contactHertz = 0
         options.angularDamping = 0
         options.iterations = 1
         let gpu = try SteelMetalSolver(model: model, options: options)
@@ -72,7 +72,7 @@ final class SteelAffinePatchTests: XCTestCase {
             var options = SteelOptions()
             options.frictionModel = .steelMetal  // steel-metal's friction law (not Newton's default)
             options.frictionEnabled = false
-            options.contactRegularization = 0
+            options.contactHertz = 0
             options.angularDamping = 0
             options.patchWrenchContacts = patch
             options.iterations = patch ? 1 : 256
@@ -128,7 +128,7 @@ final class SteelAffinePatchTests: XCTestCase {
         for kind in ["warped", "compliant", "restitution", "capped", "mixed"] {
             var options = SteelOptions()
             options.frictionEnabled = false
-            options.contactRegularization = kind == "compliant" ? 0.1 : 0
+            options.contactHertz = kind == "compliant" ? 30 : 0
             if kind == "capped" { options.maxDepenetrationVelocity = 0.001 }
             let contacts: [SteelCPUSolver.ContactPoint] = points.enumerated().map { i, p in
                 var gap: Float = -0.001 + 0.002 * p.x - 0.003 * p.y

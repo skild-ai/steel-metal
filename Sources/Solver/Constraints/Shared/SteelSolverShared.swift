@@ -13,6 +13,7 @@ struct SteelCommonStepParameters {
     var dt: Float
     var iterations: UInt32
     var baumgarte: Float
+    var contactBeta: Float
     var maxDepenetration: Float
     var gravity: SIMD3<Float>
     var warmStartScale: Float
@@ -27,18 +28,28 @@ struct SteelCommonStepParameters {
     init(
         dt: Float,
         iterations: Int,
-        regularization: Float,
+        contactHertz: Float,
         gravity: SIMD3<Float>,
         options: SteelOptions,
-        maxDepenetration: Float? = nil
+        maxDepenetration: Float? = nil,
+        velocityIterations: Int? = nil,
+        sampleSubsteps: Int = 1
     ) {
         self.dt = dt
         self.iterations = UInt32(iterations)
         self.baumgarte = options.beta
+        let frequency = SteelContactFrequency.weights(
+            hertz: Double(contactHertz.isFinite ? max(contactHertz, 0) : 0),
+            dt: Double(dt),
+            iterations: iterations,
+            velocityIterations: velocityIterations ?? options.velocityIterations,
+            sampleSubsteps: sampleSubsteps,
+            fallbackBeta: options.beta)
+        self.contactBeta = frequency.contactBeta
         self.maxDepenetration = maxDepenetration ?? options.maxDepenetrationVelocity
         self.gravity = gravity
         self.warmStartScale = options.contactWarmStart ? options.contactWarmStartDecay : 0
-        self.regularization = regularization
+        self.regularization = frequency.regularization
         self.relaxation = options.omega
         self.restitutionSpeed = options.restitutionVelocityThreshold
         self.speculativeScale = options.contactSpeculativeScale
@@ -89,7 +100,7 @@ struct SteelGravityState {
     }
 }
 
-/// Shared runtime tuning (iterations, contact regularization, and gravity) across solver backends.
+/// Shared runtime tuning (iterations, contact frequency, and gravity) across solver backends.
 ///
 /// Each solver backend provides only its synchronization and device-buffer write hooks; validation,
 /// no-op short-circuits, and changed-world detection live here once.
@@ -97,8 +108,8 @@ protocol SteelRuntimeConfigurableSolver: AnyObject {
     var runtimeWorldCount: Int { get }
     var runtimeIterations: Int { get set }
     var iterationsAreAdjustable: Bool { get }
-    var runtimeRegularization: Float { get set }
-    var regularizationIsAdjustable: Bool { get }
+    var runtimeContactHertz: Float { get set }
+    var contactHertzIsAdjustable: Bool { get }
     var gravityState: SteelGravityState { get set }
 
     func prepareForRuntimeChange() throws
@@ -109,7 +120,7 @@ protocol SteelRuntimeConfigurableSolver: AnyObject {
 
 extension SteelRuntimeConfigurableSolver {
     var iterationsAreAdjustable: Bool { true }
-    var regularizationIsAdjustable: Bool { true }
+    var contactHertzIsAdjustable: Bool { true }
     func prepareForUniformGravityChange() {}
     func makeLockedOptionError(_ message: String) -> Error {
         SteelConfigurationError.unsupported(message)
@@ -127,16 +138,16 @@ extension SteelRuntimeConfigurableSolver {
         runtimeIterations = count
     }
 
-    func setRuntimeRegularization(_ value: Float) throws {
+    func setRuntimeContactHertz(_ value: Float) throws {
         guard value.isFinite, value >= 0 else {
-            throw SteelConfigurationError.unsupported("contact regularization must be finite and nonnegative")
+            throw SteelConfigurationError.unsupported("contact frequency must be finite and nonnegative")
         }
-        guard value != runtimeRegularization else { return }
-        guard value == 0 || regularizationIsAdjustable else {
-            throw makeLockedOptionError("contact regularization requires compliance, adhesion, and coupled friction to be off")
+        guard value != runtimeContactHertz else { return }
+        guard value == 0 || contactHertzIsAdjustable else {
+            throw makeLockedOptionError("contact_hertz requires compliance, adhesion, and coupled friction to be off")
         }
         try prepareForRuntimeChange()
-        runtimeRegularization = value
+        runtimeContactHertz = value
     }
 
     func setRuntimeWorldGravity(_ vectors: [SIMD3<Float>]) throws {
@@ -159,9 +170,9 @@ extension SteelCPUSolver: SteelRuntimeConfigurableSolver {
         get { options.iterations }
         set { options.iterations = newValue }
     }
-    var runtimeRegularization: Float {
-        get { options.contactRegularization }
-        set { options.contactRegularization = newValue }
+    var runtimeContactHertz: Float {
+        get { options.contactHertz }
+        set { options.contactHertz = newValue }
     }
     func prepareForRuntimeChange() throws {}
     func applyGravityChange(changedWorlds: [Int]) {
@@ -176,9 +187,9 @@ extension SteelMetalSolver: SteelRuntimeConfigurableSolver {
         get { options.iterations }
         set { options.iterations = newValue }
     }
-    var runtimeRegularization: Float {
-        get { options.contactRegularization }
-        set { options.contactRegularization = newValue }
+    var runtimeContactHertz: Float {
+        get { options.contactHertz }
+        set { options.contactHertz = newValue }
     }
     func prepareForRuntimeChange() throws {}
     func applyGravityChange(changedWorlds: [Int]) {
@@ -211,11 +222,11 @@ extension SteelResidentSolver: SteelRuntimeConfigurableSolver {
             solver.options.iterations = newValue
         }
     }
-    var runtimeRegularization: Float {
-        get { options.contactRegularization }
+    var runtimeContactHertz: Float {
+        get { options.contactHertz }
         set {
-            options.contactRegularization = newValue
-            solver.options.contactRegularization = newValue
+            options.contactHertz = newValue
+            solver.options.contactHertz = newValue
         }
     }
     var gravityState: SteelGravityState {

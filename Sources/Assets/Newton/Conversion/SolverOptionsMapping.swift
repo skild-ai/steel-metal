@@ -73,6 +73,8 @@ enum SteelDefaults {
         "enable_bilateral_preelimination": .bool(false),
         "bilateral_preelimination_include_mimics": .bool(true),
         "friction_anchor_beta": .number(0.2),
+        "contact_hertz": .number(0.0),
+        "contact_damping_ratio": .number(1.0),
         "contact_regularization": .number(0.0),
         "velocity_iterations": .number(0),
         "velocity_drive_mode": .string("freeze"),
@@ -208,9 +210,23 @@ extension SceneCompiler {
         }
         o.fuseJointVelocityLimits = bool("fuse_joint_velocity_limits") ?? true
         o.velocityIterations = solver.integer("velocity_iterations") ?? 0
-        // Defaults that differ between Newton Steel and Steel: always written.
-        o.contactRegularization = Float(number("contact_regularization") ?? 0)  // Steel 0.01
         o.beta = Float(number("baumgarte") ?? 0.2)  // Steel 0.1
+        let explicitHertz = number("contact_hertz") ?? 0
+        let legacyRegularization = number("contact_regularization") ?? 0
+        if !explicitHertz.isFinite || explicitHertz < 0 {
+            try reject("contact_hertz", "must be finite and nonnegative")
+        } else if !legacyRegularization.isFinite || legacyRegularization < 0 {
+            try reject("contact_regularization", "must be finite and nonnegative")
+        } else if explicitHertz > 0 && legacyRegularization > 0 {
+            try reject("contact_hertz", "cannot be combined with legacy contact_regularization > 0")
+        } else if explicitHertz > 0 {
+            o.contactHertz = Float(explicitHertz)
+        } else if legacyRegularization > 0 {
+            o.contactHertz = Float(SteelContactFrequency.hertzFromLegacyRegularization(
+                legacyRegularization, dt: dt, beta: Double(o.beta)))
+        } else {
+            o.contactHertz = 0
+        }
         o.cfm = Float(number("cfm") ?? 1e-6)
         o.omega = Float(number("relaxation") ?? 1)
         o.restitutionVelocityThreshold = Float(number("restitution_velocity_threshold") ?? 0.5)
@@ -383,7 +399,7 @@ extension SceneCompiler {
             "speculative_contact_gap_max",
             "body_pair_reduction", "body_pair_cell_size",
             "fuse_joint_velocity_limits", "joint_limit_activation_gap", "contact_gap_gate",
-            "iterations", "velocity_iterations", "contact_regularization", "baumgarte", "cfm",
+            "iterations", "velocity_iterations", "contact_hertz", "contact_regularization", "baumgarte", "cfm",
             "relaxation", "restitution_velocity_threshold", "contact_speculative_scale",
             "velocity_limit_activation_fraction", "deterministic", "propagation_color_order",
             "update_mass_matrix_interval", "enable_sleeping",

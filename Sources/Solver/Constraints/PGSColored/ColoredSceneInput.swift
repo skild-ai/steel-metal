@@ -263,7 +263,7 @@ public struct ColoredSceneInput: Sendable {
         public var restitution = true
         public var restitutionSpeedThreshold = 0.5
         public var compliance = false
-        public var regularization = 0.0
+        public var contactHertz = 0.0
         public var warmStart = false
         public var warmStartDecay = 1.0
         public var baumgarte = 0.2, cfm = 1e-6, relaxation = 1.0

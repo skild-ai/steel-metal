@@ -639,6 +639,7 @@ public final class SteelMetalSolver {
         var contactWarmStart: UInt32 = 1
         var convergenceEpsilon: Float = 0
         var closureEigenbasis: UInt32 = 0
+        var contactBeta: Float = 0
     }
 
     struct XFormGPU {
@@ -2071,7 +2072,7 @@ public final class SteelMetalSolver {
         let common = SteelCommonStepParameters(
             dt: dt,
             iterations: budget.positionIterations,
-            regularization: options.sanitizedContactRegularization,
+            contactHertz: options.sanitizedContactHertz,
             gravity: gravity,
             options: options)
         p.worldCount = UInt32(model.worldCount)
@@ -2091,6 +2092,7 @@ public final class SteelMetalSolver {
         p.prescalesJointVelocities = prescalesJointVelocities ? 1 : 0
         p.clampsDrivenVelocities = clampsDrivenVelocities ? 1 : 0
         p.beta = common.baumgarte
+        p.contactBeta = common.contactBeta
         p.cfm = options.cfm
         p.omega = common.relaxation
         p.angularDamping = max(options.angularDamping, 0)

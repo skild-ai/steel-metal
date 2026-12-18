@@ -101,24 +101,19 @@ struct SettingsPanel: View {
                 Text(String(format: "%.2fx", model.settings.gravityScale)).monospacedDigit().frame(
                     width: 44, alignment: .trailing)
             }
-            let maxReg = max(Double(SimulationSettings.regularizationRange.upperBound),
-                             Double(model.content.options.contactRegularization))
+            let maxHertz = max(Double(SimulationSettings.contactHertzRange.upperBound),
+                               Double(model.content.options.contactHertz))
             HStack {
-                Text("Regularization")
+                Text("Contact Hz")
                 Slider(
                     value: Binding(
-                        get: {
-                            let clamped = min(max(Double(model.settings.contactRegularization), 0), maxReg)
-                            return (clamped / maxReg).squareRoot()
-                        },
-                        set: { t in
-                            let raw = t * t * maxReg
-                            let quantized = (raw * 1000).rounded() / 1000
-                            model.change { $0.contactRegularization = Float(quantized) }
+                        get: { min(max(Double(model.settings.contactHertz), 0), maxHertz) },
+                        set: { raw in
+                            model.change { $0.contactHertz = Float(raw.rounded()) }
                         }),
-                    in: 0...1)
-                Text(String(format: "%.3f", model.settings.contactRegularization)).monospacedDigit().frame(
-                    width: 44, alignment: .trailing)
+                    in: 0...maxHertz)
+                Text(model.settings.contactHertz == 0 ? "rigid" : String(format: "%.0f Hz", model.settings.contactHertz))
+                    .monospacedDigit().frame(width: 48, alignment: .trailing)
             }
             if let error = model.settingsError {
                 Text("Couldn’t apply settings: \(error)").font(.caption).foregroundStyle(.red)

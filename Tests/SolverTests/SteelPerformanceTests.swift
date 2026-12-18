@@ -50,7 +50,8 @@ final class SteelPerformanceTests: XCTestCase {
                     var options = SteelOptions()
                     options.iterations = budget.position
                     options.velocityIterations = budget.velocity
-                    options.contactRegularization = budget.gamma
+                    options.contactHertz = Float(SteelContactFrequency.hertzFromLegacyRegularization(
+                        Double(budget.gamma), dt: Double(dt), beta: Double(budget.beta)))
                     options.beta = budget.beta
                     let solver = SteelCPUSolver(
                         model: model, options: options,
@@ -243,7 +244,7 @@ final class SteelPerformanceTests: XCTestCase {
         try skipUnlessPerformanceReady()
         let worlds = Int(env["STEEL_CONTACT_LOAD_WORLDS"] ?? "1")!
         var o = SteelOptions()
-        o.contactRegularization = 0
+        o.contactHertz = 0
         o.angularDamping = 0
         o.iterations = Int(env["STEEL_CONTACT_LOAD_ITERATIONS"] ?? "12")!
         o.velocityIterations = 1

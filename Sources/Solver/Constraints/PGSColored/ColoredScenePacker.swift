@@ -731,9 +731,9 @@ public enum ColoredScenePacker {
         guard shapes.allSatisfy({ $0.adhesion >= 0 && $0.adhesion <= maxAdhesion }) else {
             throw ColoredSceneError.unsupported("shape adhesion must be finite and non-negative [N]")
         }
-        if adhesive && (options.sleeping || options.compliance || options.regularization > 0
+        if adhesive && (options.sleeping || options.compliance || options.contactHertz > 0
                         || torsion) {
-            throw ColoredSceneError.unsupported("adhesion requires sleeping, contact compliance, regularization and torsion patches to be disabled")
+            throw ColoredSceneError.unsupported("adhesion requires sleeping, contact compliance, contact_hertz and torsion patches to be disabled")
         }
         let materialKeys = shapes.map { shape in
             var key = shape.authoredMaterial ?? ColoredMaterialKey(
@@ -984,13 +984,13 @@ public enum ColoredScenePacker {
         let freeAngular = freeTorsional >= 0 || freeRolling >= 0 || angularShape
         let angular = angularArticulated || freeAngular
         if compliance && (iterations <= 0 || options.velocityIterations != 0
-            || options.regularization != 0 || options.sharedAnchor || options.sharedFrictionAnchor
+            || options.contactHertz != 0 || options.sharedAnchor || options.sharedFrictionAnchor
             || options.frictionPositionIterations != -1) {
-            throw ColoredSceneError.unsupported("contact_compliance requires positive iterations, zero velocity iterations and regularization, and no shared anchors or delayed friction")
+            throw ColoredSceneError.unsupported("contact_compliance requires positive iterations, zero velocity iterations and contact_hertz, and no shared anchors or delayed friction")
         }
         if coupled {
-            if compliance || options.regularization != 0 {
-                throw ColoredSceneError.unsupported("coupled friction requires rigid contacts with zero regularization")
+            if compliance || options.contactHertz != 0 {
+                throw ColoredSceneError.unsupported("coupled friction requires rigid contacts with zero contact_hertz")
             }
             if angularArticulated || angularShape || freeTorsional >= 0 || freeRolling >= 0 || torsion {
                 throw ColoredSceneError.unsupported("torsional and rolling friction require the fixed-normal friction law")
@@ -1326,7 +1326,7 @@ public enum ColoredScenePacker {
             warmStartScale: Float(warmStart * options.warmStartDecay),
             targetFrames: UInt32(targetFrames), drivenDofs: UInt32(drivenDofs),
             integralCount: UInt32(input.bakedTargets?.integralCount ?? 0),
-            regularization: compliance ? 0 : Float(options.regularization))
+            contactHertz: compliance ? 0 : Float(options.contactHertz))
         var packed = ColoredPackedScene(
             name: input.name, constants: constants, buffers: buffers, framesPerSecond: input.framesPerSecond,
             gravity: SIMD3<Float>(input.gravity), substeps: substeps, iterations: iterations, settings: settings,

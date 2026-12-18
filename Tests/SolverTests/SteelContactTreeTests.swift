@@ -26,7 +26,7 @@ final class SteelContactTreeTests: XCTestCase {
         // steel-metal's patch wrench, friction law (not Newton's defaults)
         o.patchWrenchContacts = true
         o.frictionModel = .steelMetal
-        o.contactRegularization = 0
+        o.contactHertz = 0
         o.angularDamping = 0
         o.iterations = 12
         o.velocityIterations = 1
@@ -114,7 +114,7 @@ final class SteelContactTreeTests: XCTestCase {
             ]
             let model = SteelModel(articulations: parts, worlds: 1)
             var o = options
-            if behavior == "soft" { o.contactRegularization = 0.0125 }
+            if behavior == "soft" { o.contactHertz = 60 }
             var state = SteelState(model: model)
             if behavior == "release" { state.qd[2] = 1 }
             // The center opens, but one edge is still approaching the plane.
@@ -331,7 +331,7 @@ final class SteelContactTreeTests: XCTestCase {
             // steel-metal's patch wrench, friction law (not Newton's defaults)
             options.patchWrenchContacts = true
             options.frictionModel = .steelMetal
-            options.contactRegularization = 0
+            options.contactHertz = 0
             options.angularDamping = 0
             let cpu = SteelCPUSolver(model: model, options: options)
             let state = SteelState(model: model), dt: Float = 1 / 240
@@ -385,7 +385,7 @@ final class SteelContactTreeTests: XCTestCase {
         // steel-metal's patch wrench, friction law (not Newton's defaults)
         options.patchWrenchContacts = true
         options.frictionModel = .steelMetal
-        options.contactRegularization = 0
+        options.contactHertz = 0
         options.angularDamping = 0
         let cpu = SteelCPUSolver(model: model, options: options)
         var state = SteelState(model: model)
@@ -423,7 +423,7 @@ final class SteelContactTreeTests: XCTestCase {
                     // steel-metal's patch wrench, friction law (not Newton's defaults)
                     options.patchWrenchContacts = true
                     options.frictionModel = .steelMetal
-                    options.contactRegularization = 0
+                    options.contactHertz = 0
                     options.angularDamping = 0
                     let cpu = SteelCPUSolver(
                         model: model, options: options, capacity: SteelCapacity(maxRowsPerWorld: count * 32))

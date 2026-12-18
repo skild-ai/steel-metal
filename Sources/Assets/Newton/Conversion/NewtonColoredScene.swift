@@ -23,7 +23,7 @@ extension ColoredSceneInput {
             throw ColoredSceneError.unsupported("solver.iterations differs from the top-level iterations")
         }
         iterations = document.iterations
-        options = try Options(newtonSolver: scene.solver)
+        options = try Options(newtonSolver: scene.solver, substepDuration: 1.0 / (document.fps * Double(max(document.substeps, 1))))
         try scene.validateTorsionDevice(propagation: true)
         let augmentedDrives = !options.driveRows
 
@@ -190,7 +190,7 @@ extension ColoredSceneInput {
 extension ColoredSceneInput.Options {
     /// The options of a scene folder's `solver` block, by their Steel names. A name with a value
     /// the colored step does not implement is an error.
-    init(newtonSolver solver: SceneSolverOptions) throws {
+    init(newtonSolver solver: SceneSolverOptions, substepDuration: Double = 1.0 / 240.0) throws {
         self.init()
         func value(_ key: String) -> JSONValue? {
             guard let value = solver.raw[key], !value.isNull else { return nil }
@@ -312,13 +312,32 @@ extension ColoredSceneInput.Options {
         restitution = value("enable_restitution") == nil || isOn("enable_restitution")
         restitutionSpeedThreshold = try number("restitution_velocity_threshold", or: 0.5)
         compliance = isOn("contact_compliance")
-        regularization = try number("contact_regularization", or: 0)
+        baumgarte = try number("baumgarte", or: 0.2)
+        let explicitHertz = try number("contact_hertz", or: 0)
+        guard explicitHertz.isFinite && explicitHertz >= 0 else {
+            throw ColoredSceneError.unsupported("solver.contact_hertz must be finite and nonnegative")
+        }
+        try requireDefault("contact_damping_ratio", .number(1.0))
+        let legacyRegularization = try number("contact_regularization", or: 0)
+        guard legacyRegularization.isFinite && legacyRegularization >= 0 else {
+            throw ColoredSceneError.unsupported("solver.contact_regularization must be finite and nonnegative")
+        }
+        if explicitHertz > 0 && legacyRegularization > 0 {
+            throw ColoredSceneError.unsupported("solver.contact_hertz and legacy solver.contact_regularization cannot both be positive")
+        }
+        if explicitHertz > 0 {
+            contactHertz = explicitHertz
+        } else if legacyRegularization > 0 {
+            contactHertz = SteelContactFrequency.hertzFromLegacyRegularization(
+                legacyRegularization, dt: substepDuration, beta: baumgarte)
+        } else {
+            contactHertz = 0
+        }
         warmStart = isOn("contact_warmstart")
         if frictionPositionIterations >= 0 && warmStart {
             throw ColoredSceneError.unsupported("solver.contact_friction_position_iterations requires contact_warmstart=false")
         }
         warmStartDecay = try number("contact_warmstart_decay", or: 1)
-        baumgarte = try number("baumgarte", or: 0.2)
         cfm = try number("cfm", or: 1e-6)
         relaxation = try number("relaxation", or: 1)
         speculativeScale = try number("contact_speculative_scale", or: 1)
@@ -371,7 +390,8 @@ extension ColoredSceneInput.Options {
             "enable_torsional_rolling_friction", "torsional_rolling_friction_cone",
             "torsional_rolling_friction_creep_speed", "free_rigid_torsional_friction",
             "free_rigid_rolling_friction", "enable_restitution", "restitution_velocity_threshold",
-            "contact_compliance", "contact_regularization", "contact_warmstart", "contact_warmstart_decay",
+            "contact_compliance", "contact_hertz", "contact_damping_ratio", "contact_regularization",
+            "contact_warmstart", "contact_warmstart_decay",
             "baumgarte", "cfm", "relaxation", "contact_speculative_scale", "contact_gap_gate",
             "speculative_contact_gap_max", "contact_matching", "contact_matching_pos_threshold",
             "contact_matching_normal_dot_threshold", "contact_matching_body_frame",

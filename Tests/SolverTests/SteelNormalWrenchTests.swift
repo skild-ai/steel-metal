@@ -181,7 +181,7 @@ final class SteelNormalWrenchTests: XCTestCase {
             options.velocityIterations = 0
             options.angularDamping = 0
             options.beta = 0
-            options.contactRegularization = 0
+            options.contactHertz = 0
             let cpu = SteelCPUSolver(model: model, options: options)
             var state = SteelState(model: model)
             state.qd.replaceSubrange(
@@ -232,7 +232,7 @@ final class SteelNormalWrenchTests: XCTestCase {
             var options = SteelOptions()
             options.frictionEnabled = false
             options.angularDamping = 0
-            options.contactRegularization = 0
+            options.contactHertz = 0
             options.iterations = 2
             var state = SteelState(model: model)
             state.qd[5] = 5
@@ -263,7 +263,7 @@ final class SteelNormalWrenchTests: XCTestCase {
                 options.velocityIterations = 0
                 options.angularDamping = 0
                 options.beta = 0
-                options.contactRegularization = 0
+                options.contactHertz = 0
                 options.frictionEnabled = false
                 let cpu = SteelCPUSolver(model: model, options: options)
                 var state = SteelState(model: model)

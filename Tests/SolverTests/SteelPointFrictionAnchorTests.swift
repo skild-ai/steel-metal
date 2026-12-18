@@ -19,7 +19,7 @@ final class SteelPointFrictionAnchorTests: XCTestCase {
             ], worlds: 1)
         var options = SteelOptions()
         options.patchWrenchContacts = false
-        options.contactRegularization = 0
+        options.contactHertz = 0
         options.angularDamping = 0
         options.iterations = 12
         let cpu = SteelCPUSolver(model: model, options: options)

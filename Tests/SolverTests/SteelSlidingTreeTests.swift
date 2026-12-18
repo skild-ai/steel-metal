@@ -43,7 +43,7 @@ final class SteelSlidingTreeTests: XCTestCase {
                     options.frictionModel = .steelMetal
                     options.angularDamping = 0
                     // This audit exercises the hard-contact tree solve explicitly.
-                    options.contactRegularization = 0
+                    options.contactHertz = 0
                     options.iterations = 12
                     options.velocityIterations = 1
                     options.contactMargin = 0.0001 * scale
