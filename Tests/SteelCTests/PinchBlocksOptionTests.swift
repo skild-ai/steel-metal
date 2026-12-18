@@ -47,4 +47,25 @@ final class PinchBlocksOptionTests: XCTestCase {
             }
         }
     }
+
+    func testContactHertzABIVersionAndDescriptorParsing() throws {
+        XCTAssertEqual(steel_abi_version(), UInt32(STEEL_ABI_VERSION))
+        XCTAssertEqual(steel_abi_version(), 11)
+
+        var desc = steel_sim_desc()
+        steel_sim_desc_init(&desc)
+        XCTAssertTrue(desc.contact_hertz.isNaN)
+
+        let (_, inherited) = try desc.solverSettings(scene: nil, mode: .serial)
+        XCTAssertEqual(inherited.contactHertz, 0)
+
+        desc.contact_hertz = 60
+        let (_, explicit) = try desc.solverSettings(scene: nil, mode: .colored)
+        XCTAssertEqual(explicit.contactHertz, 60)
+
+        for invalid: Float in [-1, .infinity] {
+            desc.contact_hertz = invalid
+            XCTAssertThrowsError(try desc.solverSettings(scene: nil, mode: .serial))
+        }
+    }
 }

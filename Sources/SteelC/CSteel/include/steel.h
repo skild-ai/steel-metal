@@ -84,7 +84,11 @@
  *
  * Version 9 (from 8): steel_sim_desc gained pinch_blocks; steel_sim_step_encoded
  * was added for device-encoded rollouts on both serial and colored solvers.
- * Recompile C clients and check steel_abi_version() before initializing any descriptors.
+ *
+ * Version 11 (from 9; version 10 is claimed by parallel descriptor PRs #94/#118):
+ * steel_sim_desc replaces dimensionless contact_regularization with critically-damped
+ * contact_hertz [Hz] at the same offset. Recompile C clients and check
+ * steel_abi_version() before initializing any descriptors.
  */
 #ifndef STEEL_H
 #define STEEL_H
@@ -97,7 +101,7 @@ extern "C" {
 #endif
 
 /* See the version history above. */
-#define STEEL_ABI_VERSION 9u
+#define STEEL_ABI_VERSION 11u
 
 typedef int32_t steel_status;
 enum {

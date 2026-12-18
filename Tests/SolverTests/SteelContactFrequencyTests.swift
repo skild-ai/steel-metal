@@ -179,4 +179,65 @@ final class SteelContactFrequencyTests: XCTestCase {
         try solver.advance(frames: 30, substeps: 4, dt: 1.0 / 240.0)
         XCTAssertLessThan(radius - solver.bodyFrame(0).position.z, 5e-5)
     }
+
+    func testSerialMetalAppliesSharedSampleCapForContactIntervalGreaterThanFour() throws {
+        let dt: Float = 1.0 / 480.0
+        let radius: Float = 0.1
+        let model = SteelModel(
+            articulations: [
+                SteelSystemTests.freeSphere(radius: radius, mass: 1, friction: 0, at: F3(0, 0, radius - 0.005))
+            ],
+            worlds: 1, gravity: F3(0, 0, -9.81))
+
+        func makeSolver(hertz: Float, cadence: SteelContactCadence) throws -> SteelMetalSolver {
+            var options = SteelOptions()
+            options.iterations = 32
+            options.velocityIterations = 0
+            options.contactHertz = hertz
+            options.cfm = 0
+            let solver = try SteelMetalSolver(model: model, options: options)
+            solver.contactCadence = cadence
+            return solver
+        }
+
+        // Verify both position and velocity pass parameters respect sampleSubsteps = 8:
+        // at dt = 1/480, 32 iters, 240 Hz is uncapped at sampleSubsteps = 1 (beta ~= 0.611),
+        // and capped to 120 Hz at sampleSubsteps = 8 (beta ~= 0.440).
+        let cappedSolver = try makeSolver(hertz: 240, cadence: .perRun(maxSubsteps: 8))
+        let uncappedExpected = SteelContactFrequency.weights(
+            hertz: 240, dt: Double(dt), iterations: 32, velocityIterations: 0, sampleSubsteps: 1)
+        let cappedExpected = SteelContactFrequency.weights(
+            hertz: 240, dt: Double(dt), iterations: 32, velocityIterations: 0, sampleSubsteps: 8)
+        XCTAssertEqual(uncappedExpected.contactBeta, 0.611, accuracy: 0.002)
+        XCTAssertEqual(cappedExpected.contactBeta, 0.440, accuracy: 0.002)
+
+        for velocityPass in [false, true] {
+            let p1 = cappedSolver.params(dt: dt, velocityPass: velocityPass, sampleSubsteps: 1)
+            let p8 = cappedSolver.params(dt: dt, velocityPass: velocityPass, sampleSubsteps: 8)
+            XCTAssertEqual(p1.contactBeta, uncappedExpected.contactBeta, accuracy: 1e-6)
+            XCTAssertEqual(p1.contactRegularization, uncappedExpected.regularization, accuracy: 1e-6)
+            XCTAssertEqual(p8.contactBeta, cappedExpected.contactBeta, accuracy: 1e-6)
+            XCTAssertEqual(p8.contactRegularization, cappedExpected.regularization, accuracy: 1e-6)
+        }
+
+        // End-to-end GPU run with interval 8: 240 Hz must match 120 Hz (shared-sample cap active)
+        // and recover less penetration than an uncapped everySubstep 240 Hz run.
+        func runEightSteps(hertz: Float, cadence: SteelContactCadence) throws -> SteelState {
+            let solver = try makeSolver(hertz: hertz, cadence: cadence)
+            var state = SteelState(model: model)
+            solver.upload(state)
+            try solver.run(steps: 8, dt: dt)
+            solver.download(into: &state)
+            return state
+        }
+
+        let reused240 = try runEightSteps(hertz: 240, cadence: .perRun(maxSubsteps: 8))
+        let reused120 = try runEightSteps(hertz: 120, cadence: .perRun(maxSubsteps: 8))
+        let everySubstep240 = try runEightSteps(hertz: 240, cadence: .everySubstep)
+
+        XCTAssertEqual(reused240.q[2], reused120.q[2], accuracy: 1e-6)
+        XCTAssertEqual(reused240.qd[2], reused120.qd[2], accuracy: 1e-5)
+        XCTAssertLessThan(reused240.q[2], everySubstep240.q[2] - 1e-4,
+                          "expected interval-8 shared-sample cap to limit 240 Hz below uncapped everySubstep recovery")
+    }
 }
