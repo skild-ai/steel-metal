@@ -6,7 +6,7 @@ import simd
 import Scene
 @testable import Solver
 
-/// Newton's fixed_normal contact friction (SteelFrictionModel.newtonFixedNormal) with and without
+/// Newton's fixed_normal contact friction (`SteelFrictionModel.patch` / `.point`) with and without
 /// persistent friction patches: the region and anchor geometry, the Coulomb threshold of a pushed
 /// box, the patches' hold under a static load, and agreement of the CPU oracle with every Metal
 /// configuration (Documentation/Friction.md).

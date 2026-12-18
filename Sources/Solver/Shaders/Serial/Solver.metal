@@ -4633,7 +4633,7 @@ inline void steel_contact_row(constant Params& P,
 }
 
 // ════════════════════════════════════════════════════════════════════════
-// Newton friction patches (SteelFrictionModel.newtonFixedNormal): Newton's
+// Newton friction patches (`SteelFrictionModel.patch`): Newton's
 // friction_patches.py, mirrored line by line from SteelFrictionPatches.swift
 // (see there for the description). One thread per collider pair builds the
 // pair's regions, anchors and carried displacements and emits its rows;
@@ -5084,7 +5084,7 @@ inline float3 steel_friction_anchor(thread const FrictionPairContacts& p,
 // steel_pair_fill): every contact's normal row; friction rows only at the
 // region anchors, at the anchor location, with the coefficient divided by
 // the anchor count, the region's normal rows as load and the bias
-// frictionAnchorBeta * displacement / dt. Regions are contiguous.
+// SteelFrictionModel.patchAnchorBeta * displacement / dt. Regions are contiguous.
 inline float steel_pair_depenetration(constant Params& P, const device float4* bodyMotion, int a, int b) {
     if (!P.usesBodyCorrectionLimits) return P.maxDepenetrationVelocity;
     float cap = INFINITY;

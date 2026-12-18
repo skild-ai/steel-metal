@@ -24,7 +24,7 @@ extension ColoredSceneInput {
         }
         iterations = document.iterations
         options = try Options(newtonSolver: scene.solver)
-        try scene.validateTorsionRadii()
+        try scene.validateTorsionDevice(propagation: true)
         let augmentedDrives = !options.driveRows
         let jointFrictionEnabled = scene.solver.bool("enable_joint_friction") ?? false
         let articulatedAngularEnabled = scene.solver.bool("enable_torsional_rolling_friction") ?? false
@@ -414,7 +414,7 @@ extension ColoredSceneInput.Options {
             "body_pair_reduction", "reduce_heightfield_contacts", "body_pair_cell_size",
             "nesterov_momentum", "row_schedule", "velocity_iterations",
             "enable_sleeping", "sleep_skip_constraints", "sleep_linear_threshold",
-            "sleep_angular_threshold", "sleep_quiet_time",
+            "sleep_angular_threshold", "sleep_quiet_time", "contact_torsion_device",
             "wide_solve", keys.pairs, keys.contacts, keys.units, keys.articulationRows,
         ]
         for key in solver.raw.keys.sorted() where !handled.contains(key) && !SteelDefaults.nonPhysical.contains(key) {

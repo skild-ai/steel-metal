@@ -5,15 +5,14 @@ import simd
 import Scene
 
 // Newton SolverSteel's persistent friction patches (`friction_patches.py`,
-// commit a7a32688), used by `SteelFrictionModel.newtonFixedNormal` with a
-// positive `SteelOptions.frictionAnchorBeta`.
+// commit a7a32688), used by `SteelFrictionModel.patch`.
 //
 // Normal contacts are never reduced. The contacts of one body pair whose
 // normals, contact planes and friction coefficients agree form a region; its
 // friction acts at up to two anchors along the footprint's principal extent,
 // which share the region's total normal impulse. An anchor carries its
 // tangential displacement across steps (following the pose increments of both
-// bodies) and its friction rows add `frictionAnchorBeta * displacement / dt`.
+// bodies) and its friction rows add `SteelFrictionModel.patchAnchorBeta * displacement / dt`.
 // Anchors are released when their region is unloaded, or when it slides at the
 // Coulomb limit against the friction it carries.
 //

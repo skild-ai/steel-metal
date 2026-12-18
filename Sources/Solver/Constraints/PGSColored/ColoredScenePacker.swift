@@ -1010,10 +1010,6 @@ public enum ColoredScenePacker {
                 throw ColoredSceneError.unsupported("torsional and rolling friction require fixed-normal friction")
             }
         }
-        if angularArticulated && options.frictionMode.usesPersistentPatches {
-            throw ColoredSceneError.unsupported(
-                "persistent friction patches require fixed-normal contacts without articulated angular friction (use .point)")
-        }
         let momentum = options.momentum
         // The row record, in float4: the base row, then the optional parts in this order.
         // The fixed part of a row record is seven records, ten with angular friction

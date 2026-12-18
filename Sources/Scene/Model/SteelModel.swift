@@ -173,7 +173,7 @@ public struct SteelBody: Sendable {
     public var restitution: Float
     /// Free-rigid torsional and rolling friction coefficients [m] of the body's
     /// shape (Newton `shape_material_mu_torsional` / `_rolling`, gated by
-    /// `steel:condim` 4 / 6). Used by `SteelFrictionModel.newtonFixedNormal` on
+    /// `steel:condim` 4 / 6). Used by fixed-normal friction (`.patch` / `.point`) on
     /// contacts between free bodies or a free body and static geometry.
     public var torsionalFriction: Float = 0
     public var rollingFriction: Float = 0
@@ -894,7 +894,19 @@ public struct SteelOptions: Sendable, Codable {
     /// disables early exit and runs every configured iteration.
     public var convergenceEpsilon: Float = 0
     /// Enables per-contact compliance in backends that supply compliant material data.
-    public var contactCompliance: Bool = false
+    /// When enabled without an explicit `frictionModel`, defaults `frictionModel` to `.point`
+    /// (matching Newton's `friction_anchor_beta=None` under compliant contacts).
+    public var contactCompliance: Bool = false {
+        didSet {
+            if contactCompliance && frictionModelAuthored != true && frictionModel == .patch {
+                frictionModel = .point
+                frictionModelAuthored = nil
+            } else if !contactCompliance && frictionModelAuthored != true && frictionModel == .point {
+                frictionModel = .patch
+                frictionModelAuthored = nil
+            }
+        }
+    }
     /// Velocity-limit rows activate when the predictor reaches frac·limit.
     /// Active finite-effort drives always emit their authored limit rows:
     /// they accelerate in the constraint solve, after the predictor. Other
@@ -939,7 +951,10 @@ public struct SteelOptions: Sendable, Codable {
         contactReductionPolicy.cellSizeError(contactReductionCellSize)
     }
     /// Contact friction law (`.patch` = fixed-normal with persistent patches, `.point`, or coupled cones).
-    public var frictionModel: SteelFrictionModel = .patch
+    public var frictionModel: SteelFrictionModel = .patch {
+        didSet { frictionModelAuthored = true }
+    }
+    private var frictionModelAuthored: Bool?
     /// Last-substep force outputs to retain. Select before constructing a solver.
     public var observables: SteelObservables = []
     /// Pairwise material combine rule for built-in collision (external streams arrive combined).

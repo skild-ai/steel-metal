@@ -165,4 +165,52 @@ final class SceneFolderSolverTests: XCTestCase {
             XCTAssertEqual(try ColoredSceneInput(newtonScene: loaded).options.frictionMode, expectedColored)
         }
     }
+
+    func testContactTorsionDeviceAndRetiredNewtonFrictionDefaults() throws {
+        let url = folder()
+        try SceneFolderWriter.write(scene(), to: url)
+        let file = url.appendingPathComponent("scene.json")
+        var base = try JSONDecoder().decode([String: JSONValue].self, from: Data(contentsOf: file))
+        base.removeValue(forKey: "steel_metal_solver")
+        if case .array(var shapes) = base["shapes"], !shapes.isEmpty, case .object(var shape0) = shapes[0] {
+            shape0["torsion_radius"] = .number(0.01)
+            shapes[0] = .object(shape0)
+            base["shapes"] = .array(shapes)
+        }
+
+        func load(_ solver: [String: JSONValue]) throws -> SteelScene {
+            var doc = base
+            doc["solver"] = .object(solver)
+            try JSONEncoder().encode(doc).write(to: file)
+            return try SteelScene.load(from: url)
+        }
+
+        // Retired Newton friction defaults still import cleanly on both paths.
+        let withDefaults = try load([
+            "contact_torsion_device": .bool(true),
+            "contact_friction_scale": .number(1.0),
+            "contact_friction_position_iterations": .number(-1),
+            "contact_friction_gap_max": .null,
+            "contact_shared_anchor": .bool(false),
+            "contact_friction_shared_anchor": .bool(false),
+            "free_rigid_torsional_friction": .null,
+            "free_rigid_rolling_friction": .null,
+        ])
+        XCTAssertNoThrow(try SceneCompiler.compile(withDefaults))
+        XCTAssertNoThrow(try ColoredSceneInput(newtonScene: withDefaults))
+
+        // contact_torsion_device=false and unset under Newton propagation selector fail closed.
+        for bad: [String: JSONValue] in [
+            ["solve_mode": .string("colored"), "articulated_contact_response": .string("propagation"), "contact_torsion_device": .bool(false)],
+            ["solve_mode": .string("colored"), "articulated_contact_response": .string("propagation")],
+        ] {
+            let loaded = try load(bad)
+            XCTAssertThrowsError(try NewtonSceneConversion.description(of: loaded, acceptsColoredSolveMode: true)) {
+                XCTAssertTrue(String(describing: $0).contains("contact_torsion_device"), "\($0)")
+            }
+            XCTAssertThrowsError(try ColoredSceneInput(newtonScene: loaded)) {
+                XCTAssertTrue(String(describing: $0).contains("contact_torsion_device"), "\($0)")
+            }
+        }
+    }
 }

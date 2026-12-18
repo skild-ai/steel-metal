@@ -258,7 +258,10 @@ public struct ColoredSceneInput: Sendable {
         public var jointLimitActivationSpeedScale: Double?
         public var driveRows = false, activeVelocityDrives = false
 
-        public var frictionMode = FrictionMode.patch
+        public var frictionMode: FrictionMode = .patch {
+            didSet { frictionModeAuthored = true }
+        }
+        private var frictionModeAuthored = false
         /// Last-substep force outputs to retain.
         public var observables: SteelObservables = []
         public var frictionCombine = CombineRule.average, restitutionCombine = CombineRule.average
@@ -266,7 +269,17 @@ public struct ColoredSceneInput: Sendable {
 
         public var restitution = true
         public var restitutionSpeedThreshold = 0.5
-        public var compliance = false
+        public var compliance = false {
+            didSet {
+                if compliance && !frictionModeAuthored && frictionMode == .patch {
+                    frictionMode = .point
+                    frictionModeAuthored = false
+                } else if !compliance && !frictionModeAuthored && frictionMode == .point {
+                    frictionMode = .patch
+                    frictionModeAuthored = false
+                }
+            }
+        }
         public var regularization = 0.0
         public var warmStart = false
         public var warmStartDecay = 1.0

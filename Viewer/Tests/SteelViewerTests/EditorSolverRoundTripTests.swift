@@ -19,7 +19,7 @@ final class EditorSolverRoundTripTests: XCTestCase {
         var firstModel = SceneDescription.editorBox(half: SIMD3(repeating: 0.01))
         var secondModel = firstModel
         firstModel.solver.options.impactCompletionIterations = 3
-        firstModel.solver.options.frictionAnchorBeta = 0.33
+        firstModel.solver.options.frictionModel = .point
         firstModel.solver.options.sleepSteps = 13
         firstModel.solver.options.sleepQuietTime = 0.2
         secondModel.solver = .init(options: SteelOptions(), articulatedContactResponse: .propagation)
@@ -42,7 +42,7 @@ final class EditorSolverRoundTripTests: XCTestCase {
         }
         let primary = opened.description.solver.options
         XCTAssertEqual(primary.impactCompletionIterations, 3)
-        XCTAssertEqual(primary.frictionAnchorBeta, 0.33)
+        XCTAssertEqual(primary.frictionModel, .point)
         XCTAssertEqual(primary.sleepSteps, 13)
         XCTAssertEqual(primary.sleepQuietTime, 0.2)
         XCTAssertEqual(primary.contactGapGate, .infinity)

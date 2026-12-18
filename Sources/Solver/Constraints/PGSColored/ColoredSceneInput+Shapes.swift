@@ -103,6 +103,7 @@ extension ColoredSceneInput.Options {
         velocityLimitActivationFraction = Double(solver.velocityLimitActivationFraction)
         jointLimitActivationGap = Double(solver.jointLimitActivationGap)
         jointLimitActivationSpeedScale = Double(solver.jointLimitActivationSpeedScale)
+        compliance = solver.contactCompliance
         frictionMode = switch solver.frictionModel {
         case .patch: .patch
         case .point: .point
@@ -118,7 +119,6 @@ extension ColoredSceneInput.Options {
             ColoredSceneInput.CombineRule(rawValue: Int(solver.restitutionCombine.rawValue)) ?? .average
         restitutionSpeedThreshold = Double(solver.restitutionVelocityThreshold)
         regularization = Double(solver.contactRegularization)
-        compliance = solver.contactCompliance
         warmStart = solver.contactWarmStart
         warmStartDecay = Double(solver.contactWarmStartDecay)
         convergenceEpsilon = Double(solver.convergenceEpsilon)

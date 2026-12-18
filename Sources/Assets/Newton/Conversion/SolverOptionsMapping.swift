@@ -16,7 +16,12 @@ extension SceneSolverOptions {
 }
 
 extension SteelScene {
-    func validateTorsionRadii() throws {
+    func validateTorsionDevice(propagation: Bool) throws {
+        let key = "contact_torsion_device"
+        if let value = solver.raw[key], value.boolValue == nil {
+            throw SceneCompileError.unsupported(.init(.solverOption, "solver." + key, "expected a boolean"))
+        }
+        var active = false
         for (i, shape) in shapes.enumerated() where (shape.torsionRadius ?? 0) != 0 {
             guard SteelContactTorsion.validRadius(shape.torsionRadius!) else {
                 throw SceneCompileError.unsupported(.init(.contactMaterial, "shapes[\(i)].torsion_radius", SteelContactTorsion.invalidRadius))
@@ -25,6 +30,19 @@ extension SteelScene {
                 throw SceneCompileError.unsupported(.init(.contactMaterial, "shapes[\(i)].torsion_radius",
                     "torsional patch radius requires supported collision geometry"))
             }
+            active = true
+        }
+        guard active else { return }
+        if solver.bool(key) == false {
+            throw SceneCompileError.unsupported(.init(.solverOption, "solver." + key,
+                "contact_torsion_device=false requests host torsion grouping; Metal implements device grouping only"))
+        }
+        guard propagation else { return }
+        // Native scene folders without Newton solver selectors use Metal device grouping intrinsically.
+        let newtonSelector = solver.raw["articulated_contact_response"] != nil || solver.raw["solve_mode"] != nil
+        if newtonSelector && solver.bool(key) != true {
+            throw SceneCompileError.unsupported(.init(.solverOption, "solver." + key,
+                "articulated propagation torsion requires contact_torsion_device=true"))
         }
     }
 }
@@ -66,6 +84,11 @@ enum SteelDefaults {
         "restitution_velocity_threshold": .number(0.5),
         "contact_speculative_scale": .number(1.0),
         "contact_gap_gate": .null,
+        "contact_friction_scale": .number(1.0),
+        "contact_friction_position_iterations": .number(-1),
+        "contact_friction_gap_max": .null,
+        "contact_shared_anchor": .bool(false),
+        "contact_friction_shared_anchor": .bool(false),
         "contact_compliance": .bool(false),
         "enable_sleeping": .bool(false),
         "sleep_linear_threshold": .number(0.05),
@@ -76,6 +99,8 @@ enum SteelDefaults {
         "propagation_same_articulation_rows": .bool(false),
         "friction_combine": .string("average"),
         "restitution_combine": .string("average"),
+        "free_rigid_torsional_friction": .null,
+        "free_rigid_rolling_friction": .null,
         "nesterov_momentum": .bool(false),
         // Geometric contact matching is not provided; history uses the producer's contact identities.
         "contact_matching": .string("disabled"),
@@ -87,6 +112,8 @@ enum SteelDefaults {
         // sim.js spellings of the same switches.
         "contact_response": .string("immediate"),
         "enable_torsional_rolling_friction": .bool(false),
+        "torsional_rolling_friction_cone": .string("elliptic"),
+        "torsional_rolling_friction_creep_speed": .number(0.0),
         "contact_warmstart_scale": .number(1.0),
     ]
 
@@ -138,7 +165,7 @@ extension SceneCompiler {
         var settings = try solverSettings(
             scene.solver, iterations: scene.document.iterations, dt: dt,
             acceptsColoredSolveMode: acceptsColoredSolveMode, report: report)
-        try scene.validateTorsionRadii()
+        try scene.validateTorsionDevice(propagation: settings.articulatedContactResponse == "propagation")
         if let overrides = scene.document.metalSolver {
             settings.options = try SceneFolderSolver.applying(overrides, to: settings.options)
         }
@@ -257,7 +284,8 @@ extension SceneCompiler {
         let rawFrictionMode = string("friction_mode")
         if let mode = rawFrictionMode {
             switch mode {
-            case "patch", "fixed_normal": o.frictionModel = .patch
+            case "fixed_normal": break  // inherits compliance-aware default unless overridden below
+            case "patch": o.frictionModel = .patch
             case "point": o.frictionModel = .point
             case "bisection": o.frictionModel = .bisection
             case "bisection_desaxce": o.frictionModel = .bisectionDeSaxce
@@ -339,7 +367,7 @@ extension SceneCompiler {
             "articulated_contact_response", "contact_response", "drive_mode", "enable_joint_limits",
             "enable_joint_velocity_limits", "enable_restitution", "friction_mode", "friction_anchor_beta",
             "friction_combine", "restitution_combine", "contact_warmstart", "contact_warmstart_decay",
-            "contact_compliance", "enable_joint_friction", "nesterov_momentum",
+            "contact_torsion_device", "contact_compliance", "enable_joint_friction", "nesterov_momentum",
         ]
         for key in raw.keys.sorted() where !mapped.contains(key) && !SteelDefaults.nonPhysical.contains(key) {
             guard let def = SteelDefaults.values[key] else {
