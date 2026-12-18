@@ -395,7 +395,7 @@ extension SceneCompiler {
             "relaxation", "restitution_velocity_threshold", "contact_speculative_scale",
             "velocity_limit_activation_fraction", "deterministic", "propagation_color_order",
             "update_mass_matrix_interval", "enable_sleeping",
-            "sleep_linear_threshold", "sleep_angular_threshold", "sleep_quiet_time", "solve_mode",
+            "sleep_linear_threshold", "sleep_angular_threshold", "sleep_motion_threshold", "sleep_quiet_time", "solve_mode",
             "articulated_contact_response", "contact_response", "drive_mode", "enable_joint_limits",
             "enable_joint_velocity_limits", "enable_restitution", "friction_mode", "friction_anchor_beta",
             "friction_combine", "restitution_combine", "contact_friction_scale",
