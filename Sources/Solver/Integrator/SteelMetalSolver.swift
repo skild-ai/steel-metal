@@ -263,6 +263,7 @@ public final class SteelMetalSolver {
     let warmSeed: MTLComputePipelineState
     let warmClearActiveHistory: MTLComputePipelineState
     let warmStoreK: MTLComputePipelineState
+    let storeClosureLoads: MTLComputePipelineState?
     let fractureK: MTLComputePipelineState?
     let fillZero: MTLComputePipelineState
 
@@ -1067,6 +1068,7 @@ public final class SteelMetalSolver {
             && options.frictionEnabled && options.frictionAnchorBeta > 0
         var compileObservations: (() throws -> MTLLibrary)?
         var compileConstraintPullback: ((Bool) throws -> MTLLibrary)?
+        let warmClosures = options.closureWarmStart && !model.closureBodyA.isEmpty
         let library = try Self.makeLibrary(
             device: dev, maxRows: capacity.maxRowsPerWorld,
             blockDofs: dynamicsBlockDofs, serialWorldDofs: dynamicsWorldDofs,
@@ -1075,7 +1077,7 @@ public final class SteelMetalSolver {
             sparseGroupMass: sparseMassPlan,
             hasGeneralJoints: hasGeneralJoints, hasJointFrictionLoad: hasJointFrictionLoad,
             hasKinematicBodies: supportsPrescription, constraintFamilies: capacity.constraintFamilies,
-            hasBreakableClosures: hasBreakableClosures,
+            hasBreakableClosures: hasBreakableClosures, warmClosures: warmClosures,
             hasScaledGravity: model.bodyGravityScale.contains { $0 != 1 },
             hasClosureRotors: hasClosureRotors, hasMimics: !model.mimicConstraints.isEmpty,
             hasCables: hasCables, hasCableClosures: hasCableClosures, hasRodTree: useRodTree,
@@ -1221,6 +1223,7 @@ public final class SteelMetalSolver {
         warmClearActiveHistory = try pipeline(
             "steel_warm_clear_active_history")
         warmStoreK = try pipeline("steel_warm_store")
+        storeClosureLoads = warmClosures ? try pipeline("steel_store_closure_loads") : nil
         fractureK =
             hasBreakableClosures
             ? try pipeline("steel_fracture_closures") : nil
@@ -1833,7 +1836,17 @@ public final class SteelMetalSolver {
                 scale0: SIMD4(1, 1, 1, 1),
                 scale1: SIMD4(1, 1, 0, 0)))
         }
-        bClosureRowStart = makeBuf(closureRowInfos)
+        if warmClosures {
+            // Matches the six optional float3 basis rows in ClosureRowInfo.
+            struct WarmClosureRowInfoGPU {
+                var info: ClosureRowInfoGPU
+                var linear = matrix_identity_float3x3
+                var angular = matrix_identity_float3x3
+            }
+            bClosureRowStart = makeBuf(closureRowInfos.map { WarmClosureRowInfoGPU(info: $0) })
+        } else {
+            bClosureRowStart = makeBuf(closureRowInfos)
+        }
         bClosureFactors = makeZeros(count: model.closureBodyA.count * 36, stride: 4)
         if options.nesterovMomentum {
             bMomentumHistory = makeZeros(count: model.worldCount * maxRows * 2, stride: 4)
@@ -2018,6 +2031,7 @@ public final class SteelMetalSolver {
         hasKinematicBodies: Bool = false,
         constraintFamilies: SteelConstraintFamilyLimits? = nil,
         hasBreakableClosures: Bool = false,
+        warmClosures: Bool = false,
         hasScaledGravity: Bool = false,
         hasClosureRotors: Bool = false,
         hasMimics: Bool = false,
@@ -2072,6 +2086,7 @@ public final class SteelMetalSolver {
             + "#define STEEL_HAS_KINEMATIC_BODIES \(hasKinematicBodies ? 1 : 0)\n"
             + "#define STEEL_SERIAL_WORLD_DOFS \(serialWorldDofs)\n"
             + "#define STEEL_DEVICE_SOLVE_LAMBDAS \(deviceSolveLambdas ? 1 : 0)\n"
+            + "#define STEEL_WARM_CLOSURES \(warmClosures ? 1 : 0)\n"
             + "#define STEEL_HAS_BREAKABLE_CLOSURES "
             + (hasBreakableClosures ? "1\n" : "0\n")
             + "#define STEEL_HAS_SCALED_GRAVITY "
@@ -3179,6 +3194,9 @@ public final class SteelMetalSolver {
     /// propagation sweep keeps them in device memory, so the threadgroup
     /// budget does not apply to it.
     func validateSolveSchedule() throws {
+        if !model.closureBodyA.isEmpty && options.closureWarmStart != (storeClosureLoads != nil) {
+            throw SteelConfigurationError.unsupported("closure warm starting is selected at solver construction")
+        }
         if options.observables != observables {
             throw SteelConfigurationError.unsupported("force observables are selected at solver construction")
         }
@@ -4190,11 +4208,15 @@ public final class SteelMetalSolver {
             enc.setBuffer(bRowParent, offset: 0, index: 9)
             enc.setBuffer(bClosureRowStart, offset: 0, index: 17)
             enc.setBuffer(bClosureFactors, offset: 0, index: 18)
+            if storeClosureLoads != nil {
+                enc.setBuffer(bWarmStore, offset: 0, index: 19)
+                enc.setBuffer(bRowLambda, offset: 0, index: 20)
+            }
             enc.dispatchThreadgroups(
                 MTLSize(width: model.closureBodyA.count, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         }
-        if closureDirect == nil {
+        if closureDirect == nil && storeClosureLoads == nil {
             encodePrepareClosures()
         }
         propagation?.encodePrepare(self, enc, bind: bindPositionParameters)
@@ -4439,6 +4461,9 @@ public final class SteelMetalSolver {
             if closureDirect.hasUnfactoredClosures {
                 encodePrepareClosures()
             }
+        } else if storeClosureLoads != nil {
+            // Seed only after steel_warm_seed has initialized rowLambda.
+            encodePrepareClosures()
         }
         if let pinchBlocks {
             pinchBlocks.encodeDetectAndBuild(self, enc, params: &p)
@@ -4491,6 +4516,7 @@ public final class SteelMetalSolver {
                 enc.setBuffer(bWarmStore, offset: 0, index: 0)
                 var warmN = UInt32(bWarmStore.length / 4)
                 enc.setBytes(&warmN, length: 4, index: 1)
+                enc.setBuffer(bRowCount, offset: model.worldCount * 4 * 4, index: 2)
                 dispatch(enc, fillZero, threads: Int(warmN))
             }
         }
@@ -4509,6 +4535,17 @@ public final class SteelMetalSolver {
             enc.setBuffer(bWarmStore, offset: 0, index: 2)
             enc.setBuffer(bClosureRowStart, offset: 0, index: 3)
             dispatch(enc, fractureK, threads: model.closureBodyA.count)
+        }
+        // Convert only after fracture has consumed the raw position impulses.
+        if let storeClosureLoads {
+            enc.setComputePipelineState(storeClosureLoads)
+            bindPositionParameters()
+            enc.setBuffer(M("closures"), offset: 0, index: 1)
+            enc.setBuffer(bWarmStore, offset: 0, index: 2)
+            enc.setBuffer(bClosureRowStart, offset: 0, index: 3)
+            enc.setBuffer(bRowParent, offset: 0, index: 4)
+            enc.setBuffer(bClosureFactors, offset: 0, index: 5)
+            dispatch(enc, storeClosureLoads, threads: model.closureBodyA.count)
         }
         try splitStage("Steel velocity solve")
 

@@ -726,7 +726,7 @@ def test_scene_overflow_warning_key_is_accepted_and_ignored(tmp_path, mode):
         assert not sim.constraint_overflow.any()
 
 
-@pytest.mark.parametrize("option", ["closureDirectSolve", "closureEigenbasis"])
+@pytest.mark.parametrize("option", ["closureDirectSolve", "closureEigenbasis", "closureWarmStart"])
 @pytest.mark.parametrize("setting", [{"propagation_constraint_max": 32}, {"contact_compliance": True}])
 def test_colored_auto_ignores_unused_closure_options(tmp_path, option, setting):
     source = Path(__file__).resolve().parents[2] / "Tests" / "AssetsTests" / "Fixtures" / "d6"
@@ -742,6 +742,51 @@ def test_colored_auto_ignores_unused_closure_options(tmp_path, option, setting):
             assert sim.contact_response == "propagation"
             sim.step(3)
             assert np.isfinite(sim.joint_q.numpy()).all()
+
+
+@pytest.mark.parametrize("mode", ["serial", "colored"])
+def test_closure_warmstart_without_contact_history(mode):
+    # Two closures share the middle slider. One sweep leaves the result
+    # sensitive to the starting impulses even without any contact rows.
+    model = sm.Model(gravity=(0, 0, 0))
+    for _ in range(3):
+        model.add_articulation([sm.Link(joint="prismatic", axis=(1, 0, 0), mass=1)])
+    model.add_constraint(sm.Closure("ball", 0, 1))
+    model.add_constraint(sm.Closure("ball", 1, 2))
+    with sm.Sim(model, 2, dt=.01, iterations=1, solve_mode=mode,
+                closure_warmstart=True, contact_warmstart=False) as sim:
+        assert sim.contact_response == "immediate"
+        sim.joint_torque.numpy()[:, 0] = 1
+        sim.step()
+        np.testing.assert_array_equal(sim.joint_qd.numpy()[0], sim.joint_qd.numpy()[1])
+        sim.reset_history([True, False])
+        sim.step()
+        velocities = sim.joint_qd.numpy().copy()
+        assert np.isfinite(velocities).all()
+        assert np.max(np.abs(velocities[0] - velocities[1])) > 1e-6
+        if mode == "serial":
+            with pytest.raises(sm.UnsupportedModelError, match="closureWarmStart"):
+                sim.backward_tape()
+    with pytest.raises(sm.UnsupportedModelError, match="closure_warmstart"):
+        sm.Sim(model, 1, solve_mode=mode, contact_response="propagation", closure_warmstart=True)
+    with pytest.raises(sm.InvalidArgumentError, match="closure_warmstart"):
+        sm.Sim(model, 1, closure_warmstart=2)
+
+
+def test_closure_warmstart_inherits_and_overrides_scene(tmp_path):
+    source = Path(__file__).resolve().parents[2] / "Tests" / "AssetsTests" / "Fixtures" / "linkages"
+    shutil.copytree(source, tmp_path / "scene")
+    path = tmp_path / "scene" / "scene.json"
+    scene = json.loads(path.read_text())
+    scene.setdefault("solver", {}).update(solve_mode="colored", closure_warmstart=True)
+    scene["solver"].pop("articulated_contact_response", None)
+    path.write_text(json.dumps(scene))
+    model = sm.load(path)
+    for override, expected in [(None, "immediate"), (True, "immediate"), (False, "propagation")]:
+        with sm.Sim(model, 1, preset="scene", closure_warmstart=override) as sim:
+            assert sim.contact_response == expected
+            sim.step(2)
+            assert np.isfinite(sim.joint_qd.numpy()).all()
 
 
 @pytest.mark.parametrize("key", ["contact_response", "articulated_contact_response"])

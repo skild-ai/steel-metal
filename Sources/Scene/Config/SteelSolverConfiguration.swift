@@ -15,10 +15,16 @@ public enum SteelSolveMode: String, Codable, Sendable, CaseIterable, Hashable {
     /// Preserve the existing scene default unless the authored closure solver
     /// requires generalized-coordinate rows. An explicit response wins.
     package func defaultResponse(for options: SteelOptions?, hasClosures: Bool) -> SteelArticulatedContactResponse {
-        if self == .serial || (hasClosures && (options?.closureDirectSolve == true || options?.closureEigenbasis == true)) {
+        if self == .serial || (hasClosures && options?.requiresImmediateClosures == true) {
             return .immediate
         }
         return .propagation
+    }
+}
+
+extension SteelOptions {
+    package var requiresImmediateClosures: Bool {
+        closureDirectSolve || closureEigenbasis || closureWarmStart
     }
 }
 
@@ -134,6 +140,9 @@ extension SteelModel {
     public func serialOptionsUnsupportedReason(
         _ options: SteelOptions, response: SteelArticulatedContactResponse
     ) -> String? {
+        if options.closureWarmStart && !closureBodyA.isEmpty && response != .immediate {
+            return "closureWarmStart requires immediate response for models with closures"
+        }
         if let cap = options.speculativeContactGapMax, !cap.isFinite || cap < 0 { return "speculative_contact_gap_max must be finite and nonnegative" }
         if let reason = options.contactPreparationError { return reason }
         if options.massMatrixInterval < 1 { return "update_mass_matrix_interval must be >= 1" }

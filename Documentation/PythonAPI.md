@@ -6,6 +6,15 @@ Build `SteelC` and install `./python` from the repository root. To enable MLX, i
 
 Use `sm.Sim(model, 1, solve_mode="colored", contact_response="immediate", preset="scene")` to retain an imported scene’s direct loop closures while scheduling independent articulations together. For Python-built models omit `preset="scene"`. Colored immediate uses the compiled solver's collision pipeline, capacities and failure policies. See [solver modes](Modes.md) for response selection and batch behavior.
 
+To reuse the previous substep’s loads for iterative loops and cable closures while leaving contact history off, use
+
+```python
+sim = sm.Sim(model, 1, solve_mode="colored", contact_response="immediate",
+             closure_warmstart=True, contact_warmstart=False)
+```
+
+`closure_warmstart=None` inherits the preset. `False` preserves legacy behavior, including raw closure impulses when contact warm starting is enabled. `True` transports loads across basis and timestep changes. It works with serial and colored immediate, including mixed direct and iterative models. See [which rows are seeded](Modes.md#warm-starting-loops-and-cable-attachments). Older native libraries support the inherited setting only.
+
 ## Models and stepping
 
 Build a model with `sm.Model` and `sm.Link`, use a helper such as `sm.free_box()`, or load a robot with `sm.load(path)`. A `Sim` owns a batch of independent copies of the model. `dt` is the substep duration in seconds. `sim.step(n)` holds controls across `n` substeps. With no argument it uses the configured `substeps`. [Asset import](Assets.md) · [Model types](../python/steel_metal/model.py)

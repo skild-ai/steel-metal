@@ -13,13 +13,23 @@ Choose `solve_mode="serial"` or `"colored"` when constructing a Python `Sim`. Th
 
 ## Colored immediate
 
-Select `solve_mode="colored", contact_response="immediate"` in Python or pass `--mode colored --response immediate` to `steel-bench`. For Newton scene folders, use `solve_mode="colored"` with `articulated_contact_response="immediate"`. Keep the existing `closureDirectSolve` option enabled on models that use direct closures. Explicit propagation still selects the packed colored solver. C and Python auto selection normally use propagation with colored scheduling. Auto selects immediate when the model has loops and its preset requests direct closures or the closure eigenbasis. These options leave the default unchanged on loop-free models. A response authored in the scene is used with `contact_response="scene"` when its schedule matches.
+Select `solve_mode="colored", contact_response="immediate"` in Python or pass `--mode colored --response immediate` to `steel-bench`. For Newton scene folders, use `solve_mode="colored"` with `articulated_contact_response="immediate"`. Keep the existing `closureDirectSolve` option enabled on models that use direct closures. Explicit propagation still selects the packed colored solver. C and Python auto selection normally use propagation with colored scheduling. Auto selects immediate when the model has loops and the options request direct closures, the closure eigenbasis or closure warm starting. These options leave the default unchanged on loop-free models. A response authored in the scene is used with `contact_response="scene"` when its schedule matches.
 
-For a single Newton folder, `steel-bench --mode colored <folder>` and the native viewer use the folder's colored response. Explicitly requesting packed propagation for direct or eigenbasis loops raises an error. Use a separate invocation for each immediate benchmark. The multi-folder driver is for packed propagation.
+For a single Newton folder, `steel-bench --mode colored <folder>` and the native viewer use the folder's colored response. Explicitly requesting packed propagation for direct, eigenbasis or warm-started loops raises an error. Use a separate invocation for each immediate benchmark. The multi-folder driver is for packed propagation.
 
 An immediate impulse can change every generalized velocity in either responding articulation. The GPU assigns a whole solve unit, including coupled normals and tangents, to a color after the last color that touched either articulation. Hash collisions and a bounded scheduling window may serialize extra work. This preserves serial order on shared coordinates. Up to four SIMD groups share one world's velocity, synchronize between colors and make the same world-wide friction, convergence and Nesterov decisions. Each sweep finishes with the iterative closure blocks in a separate range of colors. Blocks handled by the direct solve never enter that range.
 
 The useful parallelism is between independent articulations. Single-articulation worlds, lane-packed batches and worlds packed into a fraction of a SIMD group retain the original ordered sweep. Profile both schedules on the same workload, especially for heavily coupled scenes.
+
+## Warm starting loops and cable attachments
+
+Enable `SteelOptions.closureWarmStart` at construction for the CPU or either Metal immediate schedule. A scene folder can set `steel_metal_solver.closureWarmStart` or `solver.closure_warmstart`. The default is off. With the option off, `contactWarmStart` retains its existing behavior, including raw row reuse for closures. With the option on, contact warm starting controls contacts independently. Models with loops require immediate response and cannot use the backward tape in this mode.
+
+The cache holds the preceding position solve’s load in the constraint’s original axes. For normalized rows `J′ = diag(s) E J`, the solver stores `f = Eᵀ diag(s) λ / dt` and seeds each supported row with `dt_new (E_new f)ᵢ / s_newᵢ`. This accounts for changes in axis order, sign, normalization and substep duration. Hinge and cable components follow the parent frame. Cable bending components are conjugate to the angular strain coordinates. A tree cable joint already contributes its impedance to the dynamics. Only iterative closures, including end attachments and cable cuts, receive a seed.
+
+When direct solves and iterative closures coexist, the solver factors the remaining blocks against the corrected response before applying the seed. Direct blocks, dropped pivots, disabled axes, sleeping and broken closures contribute no history. Fracture checks use the raw position impulses before conversion. Reset history when replacing a trajectory. Masked resets, resident snapshots and branches carry the six existing closure slots per world.
+
+Warm starting can reduce low-iteration drift under sustained loads. Compare your target iteration count against a converged solve, particularly around impacts and reversals. Metal uses six extra temporary basis vectors per closure and one additional dispatch per substep with the option enabled on a model with loops.
 
 ## Swift
 

@@ -339,7 +339,7 @@ steel_status steel_model_get_import_report(const steel_model* model, const char*
 
 /* Articulated response. Explicit IMMEDIATE supports either schedule and direct closures.
    AUTO normally uses propagation for colored, except when a scene has loop closures
-   and its preset requests a direct solve or the closure eigenbasis. */
+   and the options request a direct solve, the closure eigenbasis or closure warm starting. */
 typedef int32_t steel_contact_response;
 enum { STEEL_RESPONSE_IMMEDIATE = 0, STEEL_RESPONSE_PROPAGATION = 1, STEEL_RESPONSE_SCENE = 2, STEEL_RESPONSE_AUTO = 3 };
 
@@ -452,6 +452,14 @@ void steel_sim_desc_init(steel_sim_desc* desc);
    capacities and strict failures. Colored immediate uses the same contacts,
    capacities and failure policies as serial immediate. */
 steel_status steel_sim_create(const steel_model* model, const steel_sim_desc* desc, steel_sim** out);
+/* As steel_sim_create, with an independent override for iterative loop and cable
+   closure warm starting. -1 inherits the preset (the default is off), 0 keeps
+   legacy behavior (contact_warmstart can reuse raw closure rows), 1 transports
+   physical loads with or without contact warm starts. Models with closures
+   require immediate response when enabled. Direct solves have no iterative seed.
+   The original entry point inherits the preset and keeps its ABI 10 descriptor. */
+steel_status steel_sim_create_with_closure_warmstart(const steel_model* model, const steel_sim_desc* desc,
+                                                   int32_t closure_warmstart, steel_sim** out);
 /* Fails with STEEL_ERROR_CAPACITY if any world or the global entry has lost contacts or rows since
    it was last reset. Call after the steps have completed (it synchronizes). */
 steel_status steel_sim_check_constraint_capacity(steel_sim* sim);

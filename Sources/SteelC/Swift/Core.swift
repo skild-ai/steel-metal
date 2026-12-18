@@ -806,7 +806,7 @@ final class SteelSimulation {
     private(set) var time: Double = 0
     private(set) var substepCount: UInt64 = 0
 
-    init(builder: SteelModelBuilder, desc: steel_sim_desc) throws {
+    init(builder: SteelModelBuilder, desc: steel_sim_desc, closureWarmStart: Int32 = -1) throws {
         guard desc.struct_size == UInt32(MemoryLayout<steel_sim_desc>.size) else {
             throw SteelCError.invalid(
                 "steel_sim_desc.struct_size is \(desc.struct_size), expected \(MemoryLayout<steel_sim_desc>.size)")
@@ -817,7 +817,9 @@ final class SteelSimulation {
         }
         guard desc.iterations >= 1 else { throw SteelCError.invalid("iterations must be at least 1") }
         let mode = try desc.resolvedSolveMode()
-        let (response, requestedOptions) = try desc.solverSettings(scene: builder.imported?.description, mode: mode)
+        let (response, requestedOptions) = try desc.solverSettings(
+            scene: builder.imported?.description, mode: mode, closureWarmStart: closureWarmStart,
+            builderHasClosures: !builder.closures.isEmpty)
         let familyLimits = try desc.constraintFamilyLimits() ?? requestedOptions.constraintFamilies
         if familyLimits?.propagation != nil && response != .propagation {
             throw SteelCError.invalid("propagation_constraint_max requires the propagation response")

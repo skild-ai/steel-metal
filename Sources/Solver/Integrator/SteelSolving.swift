@@ -226,6 +226,8 @@ private final class CPUStepper: SteelSolving {
     /// Gravity is part of the model.
     func setGravity(_ gravity: SIMD3<Float>) -> Bool { false }
     func setOptions(_ options: SteelOptions) -> Bool {
+        if options.closureWarmStart && solver.articulatedContactResponse != .immediate
+            && !solver.model.closureBodyA.isEmpty { return false }
         solver.options = options
         return true
     }
@@ -291,6 +293,8 @@ private final class MetalStepper: SteelSolving {
     /// Gravity is part of the model.
     func setGravity(_ gravity: SIMD3<Float>) -> Bool { false }
     func setOptions(_ options: SteelOptions) -> Bool {
+        if options.closureWarmStart != solver.options.closureWarmStart
+            && !solver.model.closureBodyA.isEmpty { return false }
         solver.options = options
         return true
     }
