@@ -10405,8 +10405,15 @@ kernel void steel_store_closure_loads(constant Params& P [[buffer(0)]],
 
 kernel void steel_fill_zero(device float* buf [[buffer(0)]],
                             constant uint& count [[buffer(1)]],
-                            const device int* sparseGrowFlag [[buffer(2)]],
                             uint tid [[thread_position_in_grid]]) {
+    if (tid < count)
+        buf[tid] = 0;
+}
+
+kernel void steel_fill_zero_unless_grown(device float* buf [[buffer(0)]],
+                                         constant uint& count [[buffer(1)]],
+                                         const device int* sparseGrowFlag [[buffer(2)]],
+                                         uint tid [[thread_position_in_grid]]) {
     if (tid < count && *sparseGrowFlag == 0)
         buf[tid] = 0;
 }

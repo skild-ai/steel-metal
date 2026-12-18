@@ -266,6 +266,7 @@ public final class SteelMetalSolver {
     let storeClosureLoads: MTLComputePipelineState?
     let fractureK: MTLComputePipelineState?
     let fillZero: MTLComputePipelineState
+    let fillZeroUnlessGrown: MTLComputePipelineState
 
     // Larger trees keep their dynamics workspace in model-sized device buffers.
     // Small trees retain the private-array specialization.
@@ -1228,6 +1229,7 @@ public final class SteelMetalSolver {
             hasBreakableClosures
             ? try pipeline("steel_fracture_closures") : nil
         fillZero = try pipeline("steel_fill_zero")
+        fillZeroUnlessGrown = try pipeline("steel_fill_zero_unless_grown")
 
         func makeBuf<T>(_ data: [T], line: Int = #line) -> MTLBuffer {
             let byteCount = data.count * MemoryLayout<T>.stride
@@ -4512,12 +4514,12 @@ public final class SteelMetalSolver {
                         threads: clearThreads)
                 }
             } else {
-                enc.setComputePipelineState(fillZero)
+                enc.setComputePipelineState(fillZeroUnlessGrown)
                 enc.setBuffer(bWarmStore, offset: 0, index: 0)
                 var warmN = UInt32(bWarmStore.length / 4)
                 enc.setBytes(&warmN, length: 4, index: 1)
                 enc.setBuffer(bRowCount, offset: model.worldCount * 4 * 4, index: 2)
-                dispatch(enc, fillZero, threads: Int(warmN))
+                dispatch(enc, fillZeroUnlessGrown, threads: Int(warmN))
             }
         }
         enc.setComputePipelineState(warmStoreK)
