@@ -86,6 +86,8 @@ var hullVertexBudget = SceneCompiler.defaultMaxHullVertices
 var massMatrixInterval: Int?
 var capturePath: String?, captureStep = 60, everySubstep = false, iterationOverride: Int?, substepOverride: Int?
 var convergenceEpsilon: Float?
+var sleepMotionThreshold: Float?
+var sleepQuietTime: Float?
 var perSubstep = false, profile = false, json = false, noSleep = false, reuseStationary = false
 var response = SteelArticulatedContactResponse.immediate
 var runsTask = false
@@ -120,6 +122,12 @@ while !arguments.isEmpty {
     switch flag {
     case "--no-sleep": noSleep = true
     case "--reuse-stationary-contacts": reuseStationary = true
+    case "--sleep-motion-threshold":
+        guard let m = Float(value()), m.isFinite, m >= 0 else { fail("--sleep-motion-threshold needs a nonnegative number") }
+        sleepMotionThreshold = m
+    case "--sleep-quiet-time":
+        guard let t = Float(value()), t.isFinite, t >= 0 else { fail("--sleep-quiet-time needs a nonnegative number") }
+        sleepQuietTime = t
     case "--task": runsTask = true
     case "--pairs-per-body": pairsPerBody = max(1, int())
     case "--touching-pairs-per-body": touchingPairsPerBody = max(1, int())
@@ -280,6 +288,11 @@ var hostState = workload.state
 var options = workload.options
 if let massMatrixInterval { options.massMatrixInterval = massMatrixInterval }
 if noSleep { options.sleepEnabled = false }
+if let sleepMotionThreshold {
+    options.sleepEnabled = true
+    options.sleepMotionThreshold = sleepMotionThreshold
+}
+if let sleepQuietTime { options.sleepQuietTime = sleepQuietTime }
 if let iterationOverride { options.iterations = iterationOverride }
 if let convergenceEpsilon { options.convergenceEpsilon = convergenceEpsilon }
 if let reduction { options.contactReductionPolicy = reduction }

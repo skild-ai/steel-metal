@@ -93,6 +93,7 @@ enum SteelDefaults {
         "enable_sleeping": .bool(false),
         "sleep_linear_threshold": .number(0.05),
         "sleep_angular_threshold": .number(0.15),
+        "sleep_motion_threshold": .null,
         "sleep_quiet_time": .number(0.5),
         "sleep_skip_constraints": .bool(true),
         "articulated_contact_response": .string("immediate"),
@@ -226,6 +227,13 @@ extension SceneCompiler {
         o.sleepEnabled = bool("enable_sleeping") ?? false
         o.sleepLinearSpeed = Float(number("sleep_linear_threshold") ?? 0.05)  // Steel 0.004
         o.sleepAngularSpeed = Float(number("sleep_angular_threshold") ?? 0.15)  // Steel 0.04
+        if let motion = number("sleep_motion_threshold") {
+            if !motion.isFinite || motion < 0 {
+                try reject("sleep_motion_threshold", "must be finite and non-negative")
+            } else {
+                o.sleepMotionThreshold = Float(motion)
+            }
+        }
         let sleepQuiet = number("sleep_quiet_time") ?? 0.5
         if !sleepQuiet.isFinite || sleepQuiet < 0 || !dt.isFinite || dt <= 0 || !(sleepQuiet / dt).isFinite {
             try reject("sleep_quiet_time", "must be finite and non-negative")

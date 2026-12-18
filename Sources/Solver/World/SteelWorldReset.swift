@@ -215,9 +215,13 @@ extension SteelMetalSolver: SteelMaskedResettableSolver {
         let arts = (0..<model.articulationCount).filter { worlds.contains(Int(model.articulationWorld[$0])) }
         let sleep = bSleepState.contents().assumingMemoryBound(to: SIMD4<UInt32>.self)
         let asleep = bArtAsleep.contents().assumingMemoryBound(to: UInt32.self)
+        let quietPoses = bSleepQuietPose.contents().assumingMemoryBound(to: SIMD4<Float>.self)
         for art in arts {
             sleep[art] = .zero
             asleep[art] = 0
+            for j in Int(model.articulationJointStart[art])..<Int(model.articulationJointStart[art + 1]) {
+                quietPoses[2 * Int(model.jointChild[j])] = .zero
+            }
         }
     }
 

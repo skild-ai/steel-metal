@@ -232,6 +232,9 @@ extension ColoredSolver: SteelMaskedResettableSolver {
         let lastPose = Int(scene.constants["P_PREV"]!), sleep = Int(scene.constants["A_SLP"]!)
         let bodies = scene.bodyCount, articulations = Int(scene.constants["NA"] ?? 0)
         memset(art + sleep, 0, 16 * (bodies + articulations))
+        if let sleepPose = scene.constants["A_SLP_POSE"] {
+            memset(art + Int(sleepPose), 0, 32 * max(bodies, 1))
+        }
         for b in 0..<bodies {
             for axis in 0..<2 {
                 poses[lastPose + 2 * b + axis] = poses[2 * b + axis]

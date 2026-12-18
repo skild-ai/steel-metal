@@ -662,7 +662,7 @@ public final class SteelMetalSolver {
     var constraintAccounting: MTLBuffer?
     var bRunDiagnostics: MTLBuffer
     /// The integrator skips articulations marked asleep.
-    let bArtAsleep, bSleepState: MTLBuffer
+    let bArtAsleep, bSleepState, bSleepQuietPose: MTLBuffer
     let updateSleep: MTLComputePipelineState
     private var hadSleepEnabled = false
     var bClosureRowStart, bClosureFactors: MTLBuffer
@@ -1540,6 +1540,7 @@ public final class SteelMetalSolver {
         bRunDiagnostics = makeZeros(count: model.worldCount * 4, stride: 4)
         bArtAsleep = makeZeros(count: max(model.articulationCount, 1), stride: 4)
         bSleepState = makeZeros(count: max(model.articulationCount, 1), stride: 16)
+        bSleepQuietPose = makeZeros(count: max(model.bodyCount, 1), stride: 32)
         bModel["sleepNodes"] = makeBuf(model.sleepNodes)
         let pairWorkCapacity = max(warmPairCapacity, 1)
         let pairRowEntries = pairWorkCapacity * (capacity.constraintFamilies == nil ? 1 : 2)
@@ -2228,7 +2229,7 @@ public final class SteelMetalSolver {
         invalidateMassMatrix()
         for buffer in [
             bPositionLambda, bRowLambda,
-            bSleepState, bArtAsleep,
+            bSleepState, bArtAsleep, bSleepQuietPose,
         ] {
             memset(buffer.contents(), 0, buffer.length)
         }
@@ -3656,7 +3657,10 @@ public final class SteelMetalSolver {
             dispatchPairs: dispatchPairs)
         if options.sleepEnabled || hadSleepEnabled {
             bindPositionParameters()
-            var thresholds = SIMD4(options.sleepLinearSpeed, options.sleepAngularSpeed, options.sleepRequiresPhysicalSupport ? 1 : 0, 0)
+            let motionThreshSq: Float = options.sleepMotionThreshold > 0
+                ? options.sleepMotionThreshold * options.sleepMotionThreshold : 0
+            var thresholds = SIMD4(options.sleepLinearSpeed, options.sleepAngularSpeed,
+                                   options.sleepRequiresPhysicalSupport ? 1 : 0, motionThreshSq)
             let interval: Float = options.sleepQuietTime == nil ? 1 : p.dt
             var timing = SIMD2(options.sleepEnabled ? interval : 0,
                                options.sleepQuietTime ?? Float(max(1, options.sleepSteps)))
@@ -3668,6 +3672,7 @@ public final class SteelMetalSolver {
             let kinematics = [M("artJointStart"), M("jointChild"), M("jointAncestor"), M("jointQdStart"),
                               bJointS, bBodyComWorld, bArtOrigin]
             for (index, buffer) in kinematics.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 14) }
+            enc.setBuffer(bSleepQuietPose, offset: 0, index: 21)
             enc.setBuffer(M("worldGravity"), offset: 0, index: 22)
             enc.setBuffer(bFrictionPatches, offset: 0, index: 23)
             enc.setBuffer(pairIdentity, offset: 0, index: 24)
@@ -3675,6 +3680,8 @@ public final class SteelMetalSolver {
             enc.setBuffer(M("closureWorldStart"), offset: 0, index: 26)
             enc.setBuffer(bClosureRowStart, offset: 0, index: 27)
             enc.setBuffer(bBodyQ, offset: 0, index: 28)
+            enc.setBuffer(M("bodyInertia"), offset: 0, index: 29)
+            enc.setBuffer(M("bodyMass"), offset: 0, index: 30)
             dispatch(enc, updateSleep, threads: model.worldCount)
             hadSleepEnabled = options.sleepEnabled
         }

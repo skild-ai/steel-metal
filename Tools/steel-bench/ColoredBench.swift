@@ -52,6 +52,9 @@ func runColoredBench(_ commandLine: [String]) -> Never {
     var reduction: SteelContactReductionPolicy?
     var detectionSlack: Float?
     var convergenceEpsilon: Float?
+    var sleepMotionThreshold: Double?
+    var sleepQuietTime: Double?
+    var forceSleep = false
     var detectsContactsEverySubstep = false
     var worlds = 1, spacing: Double?, runsTask = false, instances = 0
     var tracked: (body: Int, path: String)?
@@ -95,6 +98,14 @@ func runColoredBench(_ commandLine: [String]) -> Never {
         case "--convergence-epsilon":
             guard let eps = Float(value()), eps.isFinite, eps >= 0 else { fail("--convergence-epsilon needs a nonnegative number") }
             convergenceEpsilon = eps
+        case "--sleep":
+            forceSleep = true
+        case "--sleep-motion-threshold":
+            guard let m = Double(value()), m.isFinite, m >= 0 else { fail("--sleep-motion-threshold needs a nonnegative number") }
+            sleepMotionThreshold = m
+        case "--sleep-quiet-time":
+            guard let t = Double(value()), t.isFinite, t >= 0 else { fail("--sleep-quiet-time needs a nonnegative number") }
+            sleepQuietTime = t
         case "--profile-parts":
             guard let count = Int(value()), count > 0 else { fail("--profile-parts must be positive") }
             profiledParts = count
@@ -129,6 +140,12 @@ func runColoredBench(_ commandLine: [String]) -> Never {
             for issue in input.issues { FileHandle.standardError.write(Data("note: \(issue)\n".utf8)) }
             if let reduction { input.options.contactReductionPolicy = reduction }
             if let convergenceEpsilon { input.options.convergenceEpsilon = Double(convergenceEpsilon) }
+            if forceSleep { input.options.sleeping = true }
+            if let sleepMotionThreshold {
+                input.options.sleeping = true
+                input.options.sleepMotionThreshold = sleepMotionThreshold
+            }
+            if let sleepQuietTime { input.options.sleepQuietTime = sleepQuietTime }
             let (scene, batch) = try ColoredScenePacker.packReplicas(
                 input, worlds: worlds, spacing: spacing,
                 sharedLayout: instances > 0)

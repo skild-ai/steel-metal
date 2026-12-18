@@ -407,8 +407,32 @@ struct Prepare {
                     continue;
                 }
                 if (art[A_SLP + n * 4u + 1u] < 0.5f) {
-                    moving = !sleep_motion_quiet(
-                        twists[n * 2u].xyz, twists[n * 2u + 1u].xyz, F_SLEEP_LIN, F_SLEEP_ANG);
+                    const float3 lin = twists[n * 2u].xyz;
+                    const float3 ang = twists[n * 2u + 1u].xyz;
+#if SLEEP_MOTION
+                    const float invMass = table.inverse_mass(int(n));
+                    if (invMass > 0.0f) {
+                        const uint po = A_SLP_POSE + n * 8u;
+                        const float4 bodyPos = poses[P_BODY + n * 2u];
+                        const float4 bodyRot = poses[P_BODY + n * 2u + 1u];
+                        const float3 comWorld = bodyPos.xyz + rotate(bodyRot, table.centre_local(int(n)));
+                        const float3x3 I = table.inertia(int(n));
+                        float dispSq;
+                        if (art[po + 3u] > 0.5f) {
+                            const float3 refCom = float3(art[po], art[po + 1u], art[po + 2u]);
+                            const float4 refRot = float4(art[po + 4u], art[po + 5u], art[po + 6u], art[po + 7u]);
+                            dispSq = sleep_material_displacement_sq(refCom, refRot, comWorld, bodyRot, I, invMass);
+                        } else {
+                            dispSq = sleep_first_order_displacement_sq(lin, rotate_inverse(bodyRot, ang), params.dt, I, invMass);
+                        }
+                        moving = !isfinite(dot(lin, lin)) || !isfinite(dot(ang, ang))
+                                 || !sleep_displacement_quiet(dispSq, F_SLEEP_MOTION_SQ);
+                    } else {
+                        moving = !sleep_motion_quiet(lin, ang, F_SLEEP_LIN, F_SLEEP_ANG);
+                    }
+#else
+                    moving = !sleep_motion_quiet(lin, ang, F_SLEEP_LIN, F_SLEEP_ANG);
+#endif
                 }
                 veto = (table.flags(int(n)) & 1u) != 0u
                        || (params.pick_target.w > 0.5f && uint(params.pick_local.w) == n)
@@ -422,11 +446,38 @@ struct Prepare {
                 for (uint k = 0; k < info.y; k++) {
                     const uint link = info.x + k;
                     const Spatial v = links.load_spatial(links.block(link) + link_velocity);
-                    if (art[A_SLP + n * 4u + 1u] < 0.5f
-                        && !sleep_motion_quiet(v.linear, v.angular, F_SLEEP_LIN, F_SLEEP_ANG)) {
-                        moving = true;
-                    }
                     const uint b = uint(links.link_body(link));
+                    if (art[A_SLP + n * 4u + 1u] < 0.5f) {
+#if SLEEP_MOTION
+                        const float invMass = table.inverse_mass(int(b));
+                        if (invMass > 0.0f) {
+                            const uint po = A_SLP_POSE + b * 8u;
+                            const float4 bodyPos = poses[P_BODY + b * 2u];
+                            const float4 bodyRot = poses[P_BODY + b * 2u + 1u];
+                            const float3 comWorld = bodyPos.xyz + rotate(bodyRot, table.centre_local(int(b)));
+                            const float3x3 I = table.inertia(int(b));
+                            float dispSq;
+                            if (art[po + 3u] > 0.5f) {
+                                const float3 refCom = float3(art[po], art[po + 1u], art[po + 2u]);
+                                const float4 refRot = float4(art[po + 4u], art[po + 5u], art[po + 6u], art[po + 7u]);
+                                dispSq = sleep_material_displacement_sq(refCom, refRot, comWorld, bodyRot, I, invMass);
+                            } else {
+                                dispSq = sleep_first_order_displacement_sq(
+                                    v.linear, rotate_inverse(bodyRot, v.angular), params.dt, I, invMass);
+                            }
+                            if (!isfinite(dot(v.linear, v.linear)) || !isfinite(dot(v.angular, v.angular))
+                                || !sleep_displacement_quiet(dispSq, F_SLEEP_MOTION_SQ)) {
+                                moving = true;
+                            }
+                        } else if (!sleep_motion_quiet(v.linear, v.angular, F_SLEEP_LIN, F_SLEEP_ANG)) {
+                            moving = true;
+                        }
+#else
+                        if (!sleep_motion_quiet(v.linear, v.angular, F_SLEEP_LIN, F_SLEEP_ANG)) {
+                            moving = true;
+                        }
+#endif
+                    }
                     if ((table.flags(int(b)) & 1u) != 0u
                         || (params.pick_target.w > 0.5f && uint(params.pick_local.w) == b)
                         || any(links.load3(A_BF + b * 8u) != 0.0f)
@@ -463,6 +514,43 @@ struct Prepare {
             const float oldAge = sleep_initial_age(art[A_SLP + n * 4u], art[A_SLP + n * 4u + 1u] > 0.5f, flags);
             const float age = sleep_advance_age(oldAge, params.dt, F_SLEEP_TIME, flags);
             art[A_SLP + n * 4u] = age;
+#if SLEEP_MOTION
+            if (n < NB) {
+                const uint po = A_SLP_POSE + n * 8u;
+                if (age == 0.0f || art[po + 3u] < 0.5f) {
+                    const float4 bodyPos = poses[P_BODY + n * 2u];
+                    const float4 bodyRot = poses[P_BODY + n * 2u + 1u];
+                    const float3 comWorld = bodyPos.xyz + rotate(bodyRot, table.centre_local(int(n)));
+                    art[po] = comWorld.x;
+                    art[po + 1u] = comWorld.y;
+                    art[po + 2u] = comWorld.z;
+                    art[po + 3u] = 1.0f;
+                    art[po + 4u] = bodyRot.x;
+                    art[po + 5u] = bodyRot.y;
+                    art[po + 6u] = bodyRot.z;
+                    art[po + 7u] = bodyRot.w;
+                }
+            } else {
+                const uint4 info = links.articulation(n - NB);
+                for (uint k = 0; k < info.y; k++) {
+                    const uint b = uint(links.link_body(info.x + k));
+                    const uint po = A_SLP_POSE + b * 8u;
+                    if (age == 0.0f || art[po + 3u] < 0.5f) {
+                        const float4 bodyPos = poses[P_BODY + b * 2u];
+                        const float4 bodyRot = poses[P_BODY + b * 2u + 1u];
+                        const float3 comWorld = bodyPos.xyz + rotate(bodyRot, table.centre_local(int(b)));
+                        art[po] = comWorld.x;
+                        art[po + 1u] = comWorld.y;
+                        art[po + 2u] = comWorld.z;
+                        art[po + 3u] = 1.0f;
+                        art[po + 4u] = bodyRot.x;
+                        art[po + 5u] = bodyRot.y;
+                        art[po + 6u] = bodyRot.z;
+                        art[po + 7u] = bodyRot.w;
+                    }
+                }
+            }
+#endif
             if (age < F_SLEEP_TIME) {
                 atomic_fetch_or_explicit(&schedule[S_UFF + root], sleep_pending, memory_order_relaxed);
             }
