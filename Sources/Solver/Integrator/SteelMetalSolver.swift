@@ -751,6 +751,14 @@ public final class SteelMetalSolver {
     var collectContactPreparationTimings = false
     var externalPreparationSeconds: Double = 0
 
+    static func hasFreeAngularMaterials(model: SteelModel, options: SteelOptions) -> Bool {
+        options.freeRigidTorsionalFriction != nil || options.freeRigidRollingFriction != nil
+            || model.builtinAngularMaterial.values.contains { $0.resolvedDimension >= 4 }
+            || model.externalAngularMaterial.values.contains { $0.resolvedDimension >= 4 }
+            || model.groundAngularFriction != .zero || model.bodyAngularFriction.contains { $0 != .zero }
+            || model.staticAngularFriction.contains { $0 != .zero } || model.contactShapeAngularFriction.contains { $0 != .zero }
+    }
+
     public convenience init(
         model: SteelModel, options: SteelOptions = SteelOptions(),
         capacity: SteelCapacity = SteelCapacity(),
@@ -805,11 +813,7 @@ public final class SteelMetalSolver {
         builtinAdhesiveCount = (model.groundAdhesion > 0 ? 1 : 0) + model.bodyAdhesion.filter { $0 > 0 }.count
             + model.staticAdhesion.filter { $0 > 0 }.count
         externalAdhesiveCount = model.contactShapeAdhesion.filter { $0.x > 0 }.count * model.worldCount
-        supportsFreeAngularMaterials = options.freeRigidTorsionalFriction != nil || options.freeRigidRollingFriction != nil
-            || model.builtinAngularMaterial.values.contains { $0.resolvedDimension >= 4 }
-            || model.externalAngularMaterial.values.contains { $0.resolvedDimension >= 4 }
-            || model.groundAngularFriction != .zero || model.bodyAngularFriction.contains { $0 != .zero }
-            || model.staticAngularFriction.contains { $0 != .zero } || model.contactShapeAngularFriction.contains { $0 != .zero }
+        supportsFreeAngularMaterials = Self.hasFreeAngularMaterials(model: model, options: options)
         let shapeAngular = supportsFreeAngularMaterials && !model.contactBodyOfShape.isEmpty
         let maxAdhesion = Float.greatestFiniteMagnitude / 2
         func validAdhesion(_ force: Float) -> Bool { force >= 0 && force <= maxAdhesion }
