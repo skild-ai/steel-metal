@@ -116,6 +116,9 @@ public struct SimulationContent {
         self.name = name
         source = .model(model)
         self.mode = mode
+        if mode == .colored && (model.closureBodyA.isEmpty || !(options.closureDirectSolve || options.closureEigenbasis)) {
+            articulatedContactResponse = .propagation
+        }
         self.initialState = initialState
         self.options = options
         self.capacity = capacity
@@ -137,6 +140,7 @@ public struct SimulationContent {
         self.name = name
         source = .scene(scene)
         mode = .colored
+        articulatedContactResponse = .propagation
         initialState = scene.initialState
         options = SteelOptions()
         options.iterations = scene.iterations
@@ -216,6 +220,9 @@ public struct SimulationContent {
                     articulatedContactResponse: settings.articulatedContactResponse, frameDuration: frameDt,
                     substeps: settings.substeps, name: name)
             case .scene(let scene):
+                guard settings.articulatedContactResponse == .propagation else {
+                    throw ViewerError.invalidArgument("a packed scene requires propagation response")
+                }
                 guard settings.backend == .metal, let device = MTLCreateSystemDefaultDevice() else {
                     throw ViewerError.invalidArgument("the colored step runs on Metal, not on \(settings.backend)")
                 }

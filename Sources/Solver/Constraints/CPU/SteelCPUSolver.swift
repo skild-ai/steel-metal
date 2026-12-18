@@ -468,6 +468,9 @@ public final class SteelCPUSolver {
         capacity: SteelCapacity = SteelCapacity(),
         contactStorage: SteelContactStorage = .compatible
     ) throws {
+        guard configuration.solveMode == .serial else {
+            throw SteelConfigurationError.unsupported("colored scheduling requires a Metal solver")
+        }
         if model.hasContactTorsion { throw SteelConfigurationError.unsupported("articulated contact torsion requires a Metal solver") }
         if let reason = Self.contactUnsupportedReason(options, adhesive: model.hasContactAdhesion) {
             throw SteelConfigurationError.unsupported(reason)

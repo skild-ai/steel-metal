@@ -203,7 +203,7 @@ public final class SimulationSession {
     /// preset when not the loaded ones, and where contacts come from.
     public var solverPath: String {
         var parts = [settings.solverName]
-        if settings.mode == .serial { parts.append("\(settings.articulatedContactResponse.rawValue) response") }
+        parts.append("\(settings.articulatedContactResponse.rawValue) response")
         if settings.preset == .defaults { parts.append("default options") }
         if settings.gravityScale != 1 { parts.append(String(format: "gravity %.2fx", settings.gravityScale)) }
         parts.append(solver.contactPath)

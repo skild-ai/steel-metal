@@ -46,7 +46,7 @@
  * Version 2 (from 1): steel_sim_desc gained contact_response, options_preset
  * and failure_policy; steel_link_desc gained a collision shape, friction and
  * restitution; BODY_POSITION and BODY_ROTATION were added; steel_sim_reset applies immediately;
- * the colored solve mode requires the propagation contact response.
+ * the colored solve mode initially required propagation.
  *
  * Version 3 (from 2): steel_link_desc gained name and joint_name;
  * steel_sim_desc gained contacts (the contact pipeline); steel_sim_info gained
@@ -340,7 +340,9 @@ steel_status steel_model_get_import_report(const steel_model* model, const char*
 
 /* ------------------------------------------------------------------ sim --- */
 
-/* Articulated response. AUTO selects immediate for serial and propagation for colored. */
+/* Articulated response. Explicit IMMEDIATE supports either schedule and direct closures.
+   AUTO normally uses propagation for colored, except when a scene has loop closures
+   and its preset requests a direct solve or the closure eigenbasis. */
 typedef int32_t steel_contact_response;
 enum { STEEL_RESPONSE_IMMEDIATE = 0, STEEL_RESPONSE_PROPAGATION = 1, STEEL_RESPONSE_SCENE = 2, STEEL_RESPONSE_AUTO = 3 };
 
@@ -376,7 +378,7 @@ enum { STEEL_FAILURE_STRICT = 0, STEEL_FAILURE_ISOLATE = 1, STEEL_FAILURE_AUTO_R
              (STEEL_WORLD_LAST_CONTACTS), under the failure policy. */
 typedef int32_t steel_contacts;
 enum { STEEL_CONTACTS_AUTO = 0, STEEL_CONTACTS_BUILT_IN = 1, STEEL_CONTACTS_PIPELINE = 2,
-       STEEL_CONTACTS_COLORED = 3 /* reported by get_info for a colored sim */ };
+       STEEL_CONTACTS_COLORED = 3 /* packed colored propagation only */ };
 
 typedef int32_t steel_friction_law;
 enum { STEEL_FRICTION_PRESET = 0, STEEL_FRICTION_MATERIAL = 1, STEEL_FRICTION_FIXED_NORMAL = 2,
@@ -411,8 +413,7 @@ typedef struct steel_sim_desc {
     steel_friction_law friction_law;
     /* Booleans accept -1 to inherit the preset, 0 or 1 to override it.
        Float overrides use NaN to inherit the preset.
-       Nesterov momentum is supported in serial+immediate and colored+propagation
-       (or colored+auto), and rejected in serial+propagation. */
+       Nesterov momentum supports both immediate schedules and colored propagation. */
     int32_t nesterov;
     int32_t sleeping;
     uint32_t sleep_steps; /* 0 inherits the preset. A positive count overrides its quiet time. */
@@ -450,9 +451,9 @@ void steel_sim_desc_init(steel_sim_desc* desc);
    Metal shaders (cached per process), so the first sim takes a moment.
    Contacts come from the pipeline desc->contacts selects (the ground plane
    and the link shapes). link_friction replaces the friction of every shape
-   of a link. When desc->solve_mode is STEEL_SOLVE_COLORED, use automatic
-   contacts, default serial capacities, automatic or propagation response,
-   and strict failures. */
+   of a link. Colored propagation requires automatic contacts, default serial
+   capacities and strict failures. Colored immediate uses the same contacts,
+   capacities and failure policies as serial immediate. */
 steel_status steel_sim_create(const steel_model* model, const steel_sim_desc* desc, steel_sim** out);
 /* Fails with STEEL_ERROR_CAPACITY if any world or the global entry has lost contacts or rows since
    it was last reset. Call after the steps have completed (it synchronizes). */
@@ -749,8 +750,8 @@ enum {
 /* out receives one status byte per world; count must equal worlds. */
 enum {
     STEEL_OBSERVE_CONTACT_FORCE = 1u,
-    /* Publishes STEEL_BUFFER_BODY_PARENT_F. Requires the serial solve mode and a
-       model without loop closures; steel_sim_create fails with
+    /* Publishes STEEL_BUFFER_BODY_PARENT_F. Requires serial or colored immediate
+       and a model without loop closures. steel_sim_create fails with
        STEEL_ERROR_UNSUPPORTED otherwise. */
     STEEL_OBSERVE_BODY_PARENT_F = 2u
 };
