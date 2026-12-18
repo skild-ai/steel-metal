@@ -218,6 +218,12 @@ public struct SceneJoints: Codable, Sendable {
     /// Initial joint velocities per dof (Newton `joint_qd`; conformance exporter only). Absent: the
     /// browser exporter writes none, and free roots take their body's `twist`.
     public var qd: [Double]?
+    /// Per-coordinate structural rest positions for cable joints (same layout as `q`). Absent: neutral.
+    public var restQ: [Double]?
+    /// Per-joint Dahl hysteresis max elastic strain (rad). Absent: 0 (disabled).
+    public var dahlEpsMax: [Double]?
+    /// Per-joint Dahl hysteresis decay rate. Absent: 0 (disabled).
+    public var dahlTau: [Double]?
 
     enum CodingKeys: String, CodingKey {
         case count, type, parent, child
@@ -242,6 +248,9 @@ public struct SceneJoints: Codable, Sendable {
         case damping
         case articulationStart = "articulation_start"
         case label, qd
+        case restQ = "rest_q"
+        case dahlEpsMax = "dahl_eps_max"
+        case dahlTau = "dahl_tau"
     }
 
     /// Bounds beyond this magnitude mean "unlimited" (sim.js's threshold).

@@ -9,7 +9,7 @@ import Solver
 /// Writes the authored bodies, joints, initial state and geometry to a new Newton scene folder.
 /// Meshes are already in local coordinates in SceneDescription and are embedded in scene.bin.
 public enum SceneFolderWriter {
-    public static func write(_ scene: SceneDescription, to folder: URL) throws {
+    public static func write(_ scene: SceneDescription, to folder: URL, control: JSONValue? = nil) throws {
         try scene.validate()
         guard scene.worldCount == 1, scene.worldGravities.isEmpty,
             scene.bodies.allSatisfy({ $0.world == 0 && $0.passthrough == nil }),
@@ -45,6 +45,8 @@ public enum SceneFolderWriter {
         let authored = scene.solver.options
         var options: [String: JSONValue] = [
             "baumgarte": .number(Double(authored.beta)),
+            "contact_regularization": .number(Double(authored.contactRegularization)),
+            "relaxation": .number(Double(authored.omega)),
             "contact_speculative_scale": .number(Double(authored.contactSpeculativeScale)),
             "velocity_limit_activation_fraction": .number(Double(authored.velocityLimitActivationFraction)),
             "contact_warmstart": .bool(authored.contactWarmStart),
@@ -77,7 +79,7 @@ public enum SceneFolderWriter {
             metalActuators: scene.actuators.isEmpty ? nil : scene.actuators,
             metalSolver: try SceneFolderSolver.overrides(for: authored, relativeTo: baseline.options),
             targets: BinRange(off: 0, n: 0), targetFrames: 0, driven: 0, integralCount: 0, demo: scene.name,
-            solver: portable)
+            control: control, solver: portable)
         let camera = scene.camera.map { SceneCamera(eye: vector($0.eye), target: vector($0.target)) }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -138,7 +140,8 @@ public enum SceneFolderWriter {
         for (steel, index) in compiled.sceneJointOfSteelJoint.enumerated() {
             articulations[index] = joints[index].sourceArticulation ?? Int(compiled.model.jointArticulation[steel])
         }
-        var q = [Double](), qd = [Double](), targets = [Double]()
+        var q = [Double](), qd = [Double](), targets = [Double](), restQ = [Double]()
+        var hasCables = false
         for joint in joints {
             let type: SceneJointType
             let linear: Int
@@ -150,12 +153,15 @@ public enum SceneFolderWriter {
             case .free: (type, linear) = (.free, 3)
             case .distance: (type, linear) = (.distance, 3)
             case .d6(let l, _): (type, linear) = (.d6, l)
-            case .cable: throw SteelSceneError.invalid("joints", "cable export is unsupported")
+            case .cable(let l, _):
+                (type, linear) = (.cable, l)
+                hasCables = true
             }
             types.append(type.rawValue)
             dimensions.append(.init(linear: linear, angular: joint.dofs.count - linear))
             let positions = joint.position ?? joint.kind.neutralCoordinates
             q += positions
+            restQ += joint.restPosition ?? joint.kind.neutralCoordinates
             qd += joint.velocity ?? Array(repeating: 0, count: joint.dofs.count)
             var target = positions
             for (k, dof) in joint.dofs.enumerated() {
@@ -181,7 +187,10 @@ public enum SceneFolderWriter {
             friction: dofs.map(\.friction),
             frictionLoadCoefficient: dofs.map(\.frictionLoadCoefficient), springStiffness: dofs.map(\.passiveStiffness),
             springRef: dofs.map(\.springReference), passiveDamping: dofs.map(\.passiveDamping),
-            targetQ: targets, targetQd: dofs.map { $0.drive?.targetVelocity ?? 0 }, label: joints.map(\.name), qd: qd)
+            targetQ: targets, targetQd: dofs.map { $0.drive?.targetVelocity ?? 0 }, label: joints.map(\.name), qd: qd,
+            restQ: hasCables ? restQ : nil,
+            dahlEpsMax: hasCables ? joints.map(\.dahlEpsMax) : nil,
+            dahlTau: hasCables ? joints.map(\.dahlTau) : nil)
     }
 
     fileprivate static func vector(_ v: SIMD3<Double>) -> SceneVec3 { SceneVec3(v.x, v.y, v.z) }

@@ -79,6 +79,21 @@ constant constexpr int JOINT_FIXED = 2;
 constant constexpr int JOINT_FREE = 3;
 constant constexpr int JOINT_BALL = 4;
 constant constexpr int JOINT_D6 = 5;
+constant constexpr int JOINT_CABLE = 6;
+
+#ifndef STEEL_HAS_CABLES
+#define STEEL_HAS_CABLES 0
+#endif
+#ifndef STEEL_HAS_CABLE_CLOSURES
+#define STEEL_HAS_CABLE_CLOSURES 0
+#endif
+
+#if STEEL_HAS_CABLES
+struct CableJointGPU {
+    float4 restQ;      // structural rest quaternion (xyzw)
+    float4 dahlParams; // x = epsMax, y = tau, z = 0, w = 0
+};
+#endif
 
 inline bool steel_scalar_dofs(int type) {
 #if STEEL_HAS_GENERAL_JOINTS
@@ -436,7 +451,11 @@ inline float3 steel_child_com_offset(int j,
                                      const device XForm* poses,
                                      const device float4* worldCom) {
     int parent = T_JP(j), child = T_JC(j), type = T_JT(j);
-    if (type == JOINT_FREE && parent >= 0)
+    if ((type == JOINT_FREE
+#if STEEL_HAS_CABLES
+         || (type == JOINT_CABLE && (T_JQD(j + 1) - T_JQD(j)) == 6)
+#endif
+        ) && parent >= 0)
         return worldCom[child].xyz - worldCom[parent].xyz;
     float3 arm = parent >= 0 ? qrot(poses[parent].q, xp[j].p.xyz - com[parent].xyz) : xp[j].p.xyz;
     float3 childArm = qrot(poses[child].q, com[child].xyz - xc[j].p.xyz);
@@ -477,6 +496,16 @@ inline XForm steel_joint_pose(constant Params& P,
         xj.p = float4(S_Q(qs), S_Q(qs + 1), S_Q(qs + 2), 0);
         xj.q = float4(S_Q(qs + 3), S_Q(qs + 4), S_Q(qs + 5), S_Q(qs + 6));
     }
+#if STEEL_HAS_CABLES
+    else if (t == JOINT_CABLE) {
+        if (T_JQD(j + 1) - T_JQD(j) == 3) {
+            xj.q = float4(S_Q(qs), S_Q(qs + 1), S_Q(qs + 2), S_Q(qs + 3));
+        } else {
+            xj.p = float4(S_Q(qs), S_Q(qs + 1), S_Q(qs + 2), 0);
+            xj.q = float4(S_Q(qs + 3), S_Q(qs + 4), S_Q(qs + 5), S_Q(qs + 6));
+        }
+    }
+#endif
 #if STEEL_HAS_GENERAL_JOINTS
     else if (t == JOINT_D6) {
         int ds = T_JQD(j);
@@ -715,6 +744,10 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
 #if STEEL_PARENT_WRENCH
                            device float4* parentWrenchBodies [[buffer(29)]],
 #endif
+#if STEEL_HAS_CABLES
+                           const device CableJointGPU* cableJoints [[buffer(23)]],
+                           device float4* cableState [[buffer(30)]],
+#endif
                            uint orderIndex [[thread_position_in_grid]]) {
     if (orderIndex >= P.articulationCount)
         return;
@@ -874,6 +907,55 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
             vj[4] = wl.y;
             vj[5] = wl.z;
         }
+#if STEEL_HAS_CABLES
+        float3 cableRelV = float3(0.0f);
+        bool isExtCable = (t == JOINT_CABLE && (T_JQD(j + 1) - ds) == 6);
+        bool isInextCable = (t == JOINT_CABLE && (T_JQD(j + 1) - ds) == 3);
+        if (isInextCable) {
+            for (int a = 0; a < 3; a++) {
+                float3 e = float3(a == 0, a == 1, a == 2);
+                float3 axis = qrot(rot, e);
+                float3 lin = cross(axis, -anchorLocal);
+                device float* S = jointS + (ds + a) * 6;
+                S[0] = lin.x;
+                S[1] = lin.y;
+                S[2] = lin.z;
+                S[3] = axis.x;
+                S[4] = axis.y;
+                S[5] = axis.z;
+                for (int k = 0; k < 3; k++) {
+                    vj[k] += lin[k] * qdWork[ds + a];
+                    vj[3 + k] += axis[k] * qdWork[ds + a];
+                }
+            }
+        } else if (isExtCable) {
+            float3 pivot = bodyComWorld[child].xyz - origin;
+            for (int a = 0; a < 3; a++) {
+                float3 e = float3(a == 0, a == 1, a == 2);
+                float3 axis = qrot(rot, e);
+                device float* SL = jointS + (ds + a) * 6;
+                SL[0] = axis.x;
+                SL[1] = axis.y;
+                SL[2] = axis.z;
+                SL[3] = 0;
+                SL[4] = 0;
+                SL[5] = 0;
+                float3 lin = cross(axis, -pivot);
+                device float* SA = jointS + (ds + 3 + a) * 6;
+                SA[0] = lin.x;
+                SA[1] = lin.y;
+                SA[2] = lin.z;
+                SA[3] = axis.x;
+                SA[4] = axis.y;
+                SA[5] = axis.z;
+                for (int k = 0; k < 3; k++) {
+                    vj[k] += SL[k] * qdWork[ds + a] + SA[k] * qdWork[ds + 3 + a];
+                    vj[3 + k] += SA[3 + k] * qdWork[ds + 3 + a];
+                }
+            }
+            cableRelV = qrot(rot, float3(qdWork[ds], qdWork[ds + 1], qdWork[ds + 2]));
+        }
+#endif
 
 #if STEEL_HAS_GENERAL_JOINTS
         float3 slideVelocity = 0, angularBias = 0;
@@ -904,17 +986,27 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
         float3 jl = float3(vj[0], vj[1], vj[2]), ja = float3(vj[3], vj[4], vj[5]);
         float3 wp = float3(vp[3], vp[4], vp[5]), alphaP = float3(ap[3], ap[4], ap[5]);
         float3 linear, angular;
-        if (t == JOINT_FREE) {
-            if (parent < 0) {
+        if (t == JOINT_FREE
+#if STEEL_HAS_CABLES
+            || isExtCable
+#endif
+        ) {
+            if (parent < 0 && t == JOINT_FREE) {
                 linear = 0;
                 angular = 0;
             } else {
-                float3 pc = bodyComWorld[parent].xyz - origin, cc = bodyComWorld[child].xyz - origin;
-                float3 parentVelocity = float3(vp[0], vp[1], vp[2]) + cross(wp, pc);
-                float3 parentSpatial = float3(ap[0], ap[1], ap[2]) - cross(alphaP, pc) - cross(wp, parentVelocity);
+                float3 pc = parent >= 0 ? (bodyComWorld[parent].xyz - origin) : float3(0);
+                float3 cc = bodyComWorld[child].xyz - origin;
+                float3 parentVelocity = parent >= 0 ? (float3(vp[0], vp[1], vp[2]) + cross(wp, pc)) : float3(0);
+                float3 parentSpatial = parent >= 0 ? (float3(ap[0], ap[1], ap[2]) - cross(alphaP, pc) - cross(wp, parentVelocity)) : float3(0);
+                float3 cAppLin = float3(0);
+#if STEEL_HAS_CABLES
+                if (isExtCable)
+                    cAppLin = cross(cableRelV, ja);
+#endif
                 angular = alphaP + cross(va, ja);
                 linear =
-                    parentSpatial + cross(va, jl) + cross(vl, ja) + cross(angular, cc) + cross(va, vl + cross(va, cc));
+                    parentSpatial + cross(va, jl) + cross(vl, ja) + cAppLin + cross(angular, cc) + cross(va, vl + cross(va, cc));
             }
         } else {
             float3 r = steel_child_com_offset(j, P, topo, jointXp, jointXc, jointAxis, bodyCom, q, bodyQ, bodyComWorld);
@@ -949,6 +1041,13 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
 #endif
         float3 aAngular = float3(a[3], a[4], a[5]);
         float3 aCom = float3(a[0], a[1], a[2]);
+#if STEEL_HAS_CABLES
+        if ((T_ARF(art) & 64) != 0) {
+            // Pure 6-DOF spatial cable trees use world-COM inertial bias (gravity + gyroscopic only).
+            aCom = float3(0.0f);
+            aAngular = float3(0.0f);
+        }
+#endif
         float3 momentum = qrot(rotation, principal * qrot(qconj(rotation), va));
         float angularRate = max(P.jointAngularDamping, 0.0f);
         float angularScale = 1 + dampingTime * angularRate;
@@ -962,6 +1061,36 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
         float3 force = m * (aCom - gravity * bodyInertia[child].w) + drag * vCom;
 #else
         float3 force = m * (aCom - gravity) + drag * vCom;
+#endif
+#if STEEL_HAS_CABLES
+        if ((T_ARF(art) & 128) != 0 && dt > 0.0f) {
+            // Carried body momenta for inextensible 3-DOF cable chains:
+            // cableState layout: [2*jointCount Dahl][2*bodyCount carried][articulationCount valid][coordCount+dofCount expected]
+            const uint carriedBase = 2u * P.jointCount;
+            const uint validBase = carriedBase + 4u * P.bodyCount;
+            bool carriedOk = cableState[validBase + art].x != 0.0f;
+            if (carriedOk && j == jStart) {
+                const device float* expected = (const device float*)(cableState + validBase + P.articulationCount);
+                for (int jj = jStart; jj < jEnd && carriedOk; ++jj) {
+                    for (int cc = T_JQS(jj); cc < T_JQS(jj + 1); ++cc) {
+                        if (q[cc] != expected[cc]) { carriedOk = false; break; }
+                    }
+                    const int totalCoords = T_JQS(P.jointCount);
+                    for (int dd = T_JQD(jj); dd < T_JQD(jj + 1) && carriedOk; ++dd) {
+                        if (qd[dd] != expected[totalCoords + dd]) { carriedOk = false; break; }
+                    }
+                }
+                if (!carriedOk)
+                    cableState[validBase + art].x = 0.0f;
+            }
+            if (carriedOk) {
+                float3 cLin = cableState[carriedBase + 2u * uint(child)].xyz;
+                float3 cAng = cableState[carriedBase + 2u * uint(child) + 1u].xyz;
+                float invDt = 1.0f / dt;
+                force -= (m * invDt) * (cLin - vCom);
+                torque -= invDt * qrot(rotation, principal * qrot(qconj(rotation), cAng - va));
+            }
+        }
 #endif
 #if STEEL_PARENT_WRENCH
         float3 parentForceBias = force, parentTorqueBias = torque;
@@ -1056,9 +1185,17 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
             for (int d = ds; d < de; ++d) {
                 const device float* S = jointS + d * 6;
                 float3 angular = float3(S[3], S[4], S[5]);
-                float3 linear = (type == JOINT_REVOLUTE || type == JOINT_BALL) ? cross(angular, childArm)
-                                : type == JOINT_FREE ? float3(S[0], S[1], S[2]) + cross(angular, comLocal)
-                                                     : float3(S[0], S[1], S[2]);
+                float3 linear = (type == JOINT_REVOLUTE || type == JOINT_BALL
+#if STEEL_HAS_CABLES
+                                 || (type == JOINT_CABLE && (de - ds) == 3)
+#endif
+                                ) ? cross(angular, childArm)
+                                : (type == JOINT_FREE
+#if STEEL_HAS_CABLES
+                                   || (type == JOINT_CABLE && (de - ds) == 6)
+#endif
+                                  ) ? float3(S[0], S[1], S[2]) + cross(angular, comLocal)
+                                    : float3(S[0], S[1], S[2]);
 #if STEEL_HAS_GENERAL_JOINTS
                 if (type == JOINT_D6)
                     linear += cross(angular, comLocal);
@@ -1104,6 +1241,83 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
         }
         for (int j = jStart; j < jEnd; j++) {
             int t = T_JT(j);
+#if STEEL_HAS_CABLES
+            if (t == JOINT_CABLE) {
+                int ds = T_JQD(j), de = T_JQD(j + 1), cs = T_JQS(j);
+                for (int d = ds; d < de; ++d) {
+                    float c = max(D_PC(d), 0.0f);
+                    driveK[d - dofBase] = 0.0f;
+                    tauLocal[d - dofBase] += c * incomingRate[d];
+                }
+                float4 qRest = cableJoints[j].restQ;
+                float dahlLimit = cableJoints[j].dahlParams.x;
+                float dahlDecay = cableJoints[j].dahlParams.y;
+                bool hasDahl = (dahlLimit > 0.0f && dahlDecay > 0.0f);
+                if (de - ds == 3) {
+                    float4 qj = float4(S_Q(cs), S_Q(cs + 1), S_Q(cs + 2), S_Q(cs + 3));
+                    RodAngularMeasure ang = rod_angular_measure(qj);
+                    RodAngularMeasure ref = rod_angular_measure(qRest);
+                    float3 a0 = rod_angle_delta(ang.alpha, ref.alpha);
+                    if (hasDahl && cableState[2 * j].w == 0.0f) {
+                        cableState[2 * j] = float4(a0, 1.0f);
+                        cableState[2 * j + 1] = float4(0.0f);
+                    }
+                    float3 delta0 = hasDahl ? rod_angle_delta(a0, cableState[2 * j].xyz) : float3(0.0f);
+                    float3 prevStress = hasDahl ? cableState[2 * j + 1].xyz : float3(0.0f);
+                    float3 w = float3(incomingRate[ds], incomingRate[ds + 1], incomingRate[ds + 2]);
+                    float3 rate0 = float3(dot(ang.JwRow0, w), dot(ang.JwRow1, w), dot(ang.JwRow2, w));
+                    float3 force0 = float3(0.0f);
+                    for (int i = 0; i < 3; ++i) {
+                        float k = D_PK(ds + i);
+                        float2 dahl = hasDahl ? rod_dahl_terms(prevStress[i], delta0[i], dahlLimit, dahlDecay, k, rate0[i]) : float2(0.0f);
+                        float dEff = D_PC(ds + i) + dt * (k + dahl.y);
+                        force0[i] = -(k * a0[i] + dahl.x + dEff * rate0[i]);
+                    }
+                    float3 load0 = ang.JwRow0 * force0.x + ang.JwRow1 * force0.y + ang.JwRow2 * force0.z;
+                    tauLocal[ds - dofBase + 0] += load0.x;
+                    tauLocal[ds - dofBase + 1] += load0.y;
+                    tauLocal[ds - dofBase + 2] += load0.z;
+                } else {
+                    float3 p = float3(S_Q(cs), S_Q(cs + 1), S_Q(cs + 2));
+                    float4 qj = float4(S_Q(cs + 3), S_Q(cs + 4), S_Q(cs + 5), S_Q(cs + 6));
+                    RodAngularMeasure ang = rod_angular_measure(qj);
+                    RodAngularMeasure ref = rod_angular_measure(qRest);
+                    float3 a0 = rod_angle_delta(ang.alpha, ref.alpha);
+                    if (hasDahl && cableState[2 * j].w == 0.0f) {
+                        cableState[2 * j] = float4(a0, 1.0f);
+                        cableState[2 * j + 1] = float4(0.0f);
+                    }
+                    float3 delta0 = hasDahl ? rod_angle_delta(a0, cableState[2 * j].xyz) : float3(0.0f);
+                    float3 prevStress = hasDahl ? cableState[2 * j + 1].xyz : float3(0.0f);
+                    int child = T_JC(j);
+                    float3 lever = qrot(qj, xpoint(xinv(jointXc[j]), bodyCom[child].xyz));
+                    float3 vCom = float3(incomingRate[ds], incomingRate[ds + 1], incomingRate[ds + 2]);
+                    float3 w = float3(incomingRate[ds + 3], incomingRate[ds + 4], incomingRate[ds + 5]);
+                    float3 rateLin = vCom + cross(lever, w);
+                    float3 rateAng = float3(dot(ang.JwRow0, w), dot(ang.JwRow1, w), dot(ang.JwRow2, w));
+                    float3 forceLin = float3(0.0f), forceAng = float3(0.0f);
+                    for (int i = 0; i < 3; ++i) {
+                        float k = D_PK(ds + i);
+                        float dEff = D_PC(ds + i) + dt * k;
+                        forceLin[i] = -(k * p[i] + dEff * rateLin[i]);
+                    }
+                    for (int i = 0; i < 3; ++i) {
+                        float k = D_PK(ds + 3 + i);
+                        float2 dahl = hasDahl ? rod_dahl_terms(prevStress[i], delta0[i], dahlLimit, dahlDecay, k, rateAng[i]) : float2(0.0f);
+                        float dEff = D_PC(ds + 3 + i) + dt * (k + dahl.y);
+                        forceAng[i] = -(k * a0[i] + dahl.x + dEff * rateAng[i]);
+                    }
+                    float3 loadAng = cross(forceLin, lever) + ang.JwRow0 * forceAng.x + ang.JwRow1 * forceAng.y + ang.JwRow2 * forceAng.z;
+                    tauLocal[ds - dofBase + 0] += forceLin.x;
+                    tauLocal[ds - dofBase + 1] += forceLin.y;
+                    tauLocal[ds - dofBase + 2] += forceLin.z;
+                    tauLocal[ds - dofBase + 3] += loadAng.x;
+                    tauLocal[ds - dofBase + 4] += loadAng.y;
+                    tauLocal[ds - dofBase + 5] += loadAng.z;
+                }
+                continue;
+            }
+#endif
             if (!steel_scalar_dofs(t))
                 continue;
             int ds = T_JQD(j), cs = T_JQS(j);
@@ -1149,6 +1363,73 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
                 L[d * n + d] = D_ARM(dofBase + d) + driveK[d];
                 vHat[dofBase + d] = tauLocal[d];
             }
+#if STEEL_HAS_CABLES
+            for (int j = jStart; j < jEnd; ++j) {
+                if (T_JT(j) != JOINT_CABLE) continue;
+                int ds = T_JQD(j), de = T_JQD(j + 1), cs = T_JQS(j);
+                int ld = ds - dofBase, dc = de - ds;
+                for (int r = 0; r < dc; ++r)
+                    for (int c = 0; c < r; ++c)
+                        L[(ld + r) * n + (ld + c)] = 0.0f;
+                float4 qRest = cableJoints[j].restQ;
+                float dahlLimit = cableJoints[j].dahlParams.x;
+                float dahlDecay = cableJoints[j].dahlParams.y;
+                bool hasDahl = (dahlLimit > 0.0f && dahlDecay > 0.0f);
+                if (dc == 3) {
+                    float4 qj = float4(S_Q(cs), S_Q(cs + 1), S_Q(cs + 2), S_Q(cs + 3));
+                    RodAngularMeasure ang = rod_angular_measure(qj);
+                    RodAngularMeasure ref = rod_angular_measure(qRest);
+                    float3 a0 = rod_angle_delta(ang.alpha, ref.alpha);
+                    float3 delta0 = hasDahl ? rod_angle_delta(a0, cableState[2 * j].xyz) : float3(0.0f);
+                    float3 prevStress = hasDahl ? cableState[2 * j + 1].xyz : float3(0.0f);
+                    float3 w = float3(qdWork[ds], qdWork[ds + 1], qdWork[ds + 2]);
+                    float3 rate0 = float3(dot(ang.JwRow0, w), dot(ang.JwRow1, w), dot(ang.JwRow2, w));
+                    float3 jwRows[3] = {ang.JwRow0, ang.JwRow1, ang.JwRow2};
+                    for (int i = 0; i < 3; ++i) {
+                        float k = D_PK(ds + i);
+                        float2 dahl = hasDahl ? rod_dahl_terms(prevStress[i], delta0[i], dahlLimit, dahlDecay, k, rate0[i]) : float2(0.0f);
+                        float hd = dt * (D_PC(ds + i) + dt * (k + dahl.y));
+                        float3 jr = jwRows[i];
+                        for (int r = 0; r < 3; ++r)
+                            for (int c = 0; c <= r; ++c)
+                                L[(ld + r) * n + (ld + c)] += hd * jr[r] * jr[c];
+                    }
+                } else {
+                    float4 qj = float4(S_Q(cs + 3), S_Q(cs + 4), S_Q(cs + 5), S_Q(cs + 6));
+                    RodAngularMeasure ang = rod_angular_measure(qj);
+                    RodAngularMeasure ref = rod_angular_measure(qRest);
+                    float3 a0 = rod_angle_delta(ang.alpha, ref.alpha);
+                    float3 delta0 = hasDahl ? rod_angle_delta(a0, cableState[2 * j].xyz) : float3(0.0f);
+                    float3 prevStress = hasDahl ? cableState[2 * j + 1].xyz : float3(0.0f);
+                    int child = T_JC(j);
+                    float3 lever = qrot(qj, xpoint(xinv(jointXc[j]), bodyCom[child].xyz));
+                    float3 w = float3(qdWork[ds + 3], qdWork[ds + 4], qdWork[ds + 5]);
+                    float3 rateAng = float3(dot(ang.JwRow0, w), dot(ang.JwRow1, w), dot(ang.JwRow2, w));
+                    float3 skewRows[3] = {float3(0.0f, -lever.z, lever.y), float3(lever.z, 0.0f, -lever.x), float3(-lever.y, lever.x, 0.0f)};
+                    for (int i = 0; i < 3; ++i) {
+                        float k = D_PK(ds + i);
+                        float hd = dt * (D_PC(ds + i) + dt * k);
+                        float3 sr = skewRows[i];
+                        L[(ld + i) * n + (ld + i)] += hd;
+                        for (int r = 0; r < 3; ++r) {
+                            L[(ld + 3 + r) * n + (ld + i)] += hd * sr[r];
+                            for (int c = 0; c <= r; ++c)
+                                L[(ld + 3 + r) * n + (ld + 3 + c)] += hd * sr[r] * sr[c];
+                        }
+                    }
+                    float3 jwRows[3] = {ang.JwRow0, ang.JwRow1, ang.JwRow2};
+                    for (int i = 0; i < 3; ++i) {
+                        float k = D_PK(ds + 3 + i);
+                        float2 dahl = hasDahl ? rod_dahl_terms(prevStress[i], delta0[i], dahlLimit, dahlDecay, k, rateAng[i]) : float2(0.0f);
+                        float hd = dt * (D_PC(ds + 3 + i) + dt * (k + dahl.y));
+                        float3 jr = jwRows[i];
+                        for (int r = 0; r < 3; ++r)
+                            for (int c = 0; c <= r; ++c)
+                                L[(ld + 3 + r) * n + (ld + 3 + c)] += hd * jr[r] * jr[c];
+                    }
+                }
+            }
+#endif
             return;
         }
 #endif
@@ -1164,6 +1445,70 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
             steel_assemble_joint_mass(P, topo, jointS, bodyIsBuf, j, dofBase, n, H);
         for (int d = 0; d < n; d++)
             H[d * n + d] += D_ARM(dofBase + d) + driveK[d];
+#if STEEL_HAS_CABLES
+        for (int j = jStart; j < jEnd; ++j) {
+            if (T_JT(j) != JOINT_CABLE) continue;
+            int ds = T_JQD(j), de = T_JQD(j + 1), cs = T_JQS(j);
+            int ld = ds - dofBase, dc = de - ds;
+            float4 qRest = cableJoints[j].restQ;
+            float dahlLimit = cableJoints[j].dahlParams.x;
+            float dahlDecay = cableJoints[j].dahlParams.y;
+            bool hasDahl = (dahlLimit > 0.0f && dahlDecay > 0.0f);
+            if (dc == 3) {
+                float4 qj = float4(S_Q(cs), S_Q(cs + 1), S_Q(cs + 2), S_Q(cs + 3));
+                RodAngularMeasure ang = rod_angular_measure(qj);
+                RodAngularMeasure ref = rod_angular_measure(qRest);
+                float3 a0 = rod_angle_delta(ang.alpha, ref.alpha);
+                float3 delta0 = hasDahl ? rod_angle_delta(a0, cableState[2 * j].xyz) : float3(0.0f);
+                float3 prevStress = hasDahl ? cableState[2 * j + 1].xyz : float3(0.0f);
+                float3 w = float3(qdWork[ds], qdWork[ds + 1], qdWork[ds + 2]);
+                float3 rate0 = float3(dot(ang.JwRow0, w), dot(ang.JwRow1, w), dot(ang.JwRow2, w));
+                float3 jwRows[3] = {ang.JwRow0, ang.JwRow1, ang.JwRow2};
+                for (int i = 0; i < 3; ++i) {
+                    float k = D_PK(ds + i);
+                    float2 dahl = hasDahl ? rod_dahl_terms(prevStress[i], delta0[i], dahlLimit, dahlDecay, k, rate0[i]) : float2(0.0f);
+                    float hd = dt * (D_PC(ds + i) + dt * (k + dahl.y));
+                    float3 jr = jwRows[i];
+                    for (int r = 0; r < 3; ++r)
+                        for (int c = 0; c <= r; ++c)
+                            H[(ld + r) * n + (ld + c)] += hd * jr[r] * jr[c];
+                }
+            } else {
+                float4 qj = float4(S_Q(cs + 3), S_Q(cs + 4), S_Q(cs + 5), S_Q(cs + 6));
+                RodAngularMeasure ang = rod_angular_measure(qj);
+                RodAngularMeasure ref = rod_angular_measure(qRest);
+                float3 a0 = rod_angle_delta(ang.alpha, ref.alpha);
+                float3 delta0 = hasDahl ? rod_angle_delta(a0, cableState[2 * j].xyz) : float3(0.0f);
+                float3 prevStress = hasDahl ? cableState[2 * j + 1].xyz : float3(0.0f);
+                int child = T_JC(j);
+                float3 lever = qrot(qj, xpoint(xinv(jointXc[j]), bodyCom[child].xyz));
+                float3 w = float3(qdWork[ds + 3], qdWork[ds + 4], qdWork[ds + 5]);
+                float3 rateAng = float3(dot(ang.JwRow0, w), dot(ang.JwRow1, w), dot(ang.JwRow2, w));
+                float3 skewRows[3] = {float3(0.0f, -lever.z, lever.y), float3(lever.z, 0.0f, -lever.x), float3(-lever.y, lever.x, 0.0f)};
+                for (int i = 0; i < 3; ++i) {
+                    float k = D_PK(ds + i);
+                    float hd = dt * (D_PC(ds + i) + dt * k);
+                    float3 sr = skewRows[i];
+                    H[(ld + i) * n + (ld + i)] += hd;
+                    for (int r = 0; r < 3; ++r) {
+                        H[(ld + 3 + r) * n + (ld + i)] += hd * sr[r];
+                        for (int c = 0; c <= r; ++c)
+                            H[(ld + 3 + r) * n + (ld + 3 + c)] += hd * sr[r] * sr[c];
+                    }
+                }
+                float3 jwRows[3] = {ang.JwRow0, ang.JwRow1, ang.JwRow2};
+                for (int i = 0; i < 3; ++i) {
+                    float k = D_PK(ds + 3 + i);
+                    float2 dahl = hasDahl ? rod_dahl_terms(prevStress[i], delta0[i], dahlLimit, dahlDecay, k, rateAng[i]) : float2(0.0f);
+                    float hd = dt * (D_PC(ds + 3 + i) + dt * (k + dahl.y));
+                    float3 jr = jwRows[i];
+                    for (int r = 0; r < 3; ++r)
+                        for (int c = 0; c <= r; ++c)
+                            H[(ld + 3 + r) * n + (ld + 3 + c)] += hd * jr[r] * jr[c];
+                }
+            }
+        }
+#endif
 #if STEEL_DYNAMICS_DOFS > 64
         // The cooperative factor consumes the RHS here, then replaces it with
         // the predicted velocity before contact or response dispatches read it.
@@ -1348,6 +1693,15 @@ kernel void steel_group_mass_factor(constant Params& P [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int d = int(lane); d < n; d += int(threads))
         H[d * n + d] += L[d * n + d];
+#if STEEL_HAS_CABLES
+    for (int j = T_AJS(art) + int(lane); j < T_AJS(art + 1); j += int(threads)) {
+        if (T_JT(j) != JOINT_CABLE) continue;
+        int ld = T_JQD(j) - base, dc = T_JQD(j + 1) - T_JQD(j);
+        for (int r = 0; r < dc; ++r)
+            for (int c = 0; c < r; ++c)
+                H[(ld + r) * n + (ld + c)] += L[(ld + r) * n + (ld + c)];
+    }
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
     constexpr mem_flags matrix_memory = mem_flags::mem_threadgroup;
 #else
@@ -1558,8 +1912,12 @@ kernel void steel_sparse_mass_factor(constant Params& P [[buffer(0)]],
                 + motions[c * 6 + 3] * forces[r * 6 + 3]
                 + motions[c * 6 + 4] * forces[r * 6 + 4]
                 + motions[c * 6 + 5] * forces[r * 6 + 5];
-        if (r == c)
-            s += L[r * n + r];
+        if (r == c
+#if STEEL_HAS_CABLES
+            || (dofJoint[r] == dofJoint[c] && T_JT(jStart + dofJoint[r]) == JOINT_CABLE)
+#endif
+        )
+            s += L[r * n + c];
         factor[e] = s;
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -1965,10 +2323,10 @@ inline bool steel_sleep_observe_pair(const device StagedPair& pair, thread bool&
 }
 
 struct ClosureGPU {
-    int4 meta; // bodyA, bodyB, 0 pin / 1 weld / 2 hinge, identityBase
+    int4 meta; // bodyA, bodyB, 0 pin / 1 weld / 2 hinge / 3 cable, identityBase
     float4 rA; // xyz anchor, w passive angular damping
     float4 rB;
-    float4 restRotation; // qA^-1 qB for a weld, child-local hinge axis for a hinge
+    float4 restRotation; // qA^-1 qB for a weld, child-local hinge axis for a hinge, cable qRest for cable
     float4 fracture;     // threshold, include-linear, broken, armature
     // Velocity of B relative to A that the rest pose is moving at, in world
     // axes. An authored closure holds still and leaves these zero; a runtime
@@ -1977,6 +2335,16 @@ struct ClosureGPU {
     float4 targetLinear;
     float4 targetAngular;
     float4 hingeAxisA; // xyz parent-local hinge axis; w when explicitly disabled
+#if STEEL_HAS_CABLE_CLOSURES
+    float4 cableParentRot;
+    float4 cableChildRot;
+    float4 cableKeLin; // xyz = ke[0..2], w = dahlEpsMax
+    float4 cableKdLin; // xyz = kd[0..2], w = dahlTau
+    float4 cableKeAng; // xyz = ke[3..5], w = dahlInitialized
+    float4 cableKdAng; // xyz = kd[3..5], w = 0
+    float4 cableDahlStrain;
+    float4 cableDahlStress;
+#endif
 };
 
 struct ClosureRowInfo {
@@ -3231,7 +3599,7 @@ kernel void steel_contacts(constant Params& P [[buffer(0)]],
 // ════════════════════════════════════════════════════════════════════════
 
 inline int steel_closure_row_count(int rotationKind, float impedance) {
-    return rotationKind == 2 ? 5 : (rotationKind == 1 || impedance > 0 ? 6 : 3);
+    return rotationKind == 2 ? 5 : (rotationKind == 1 || rotationKind == 3 || impedance > 0 ? 6 : 3);
 }
 
 // Row init helper: zero J row + defaults on append.
@@ -3278,7 +3646,11 @@ inline void steel_write_closure_rows(int c,
                                      const device int* jointArticulation,
                                      const device int* artDofStart,
                                      const device int* artDofCount,
+#if STEEL_HAS_CABLE_CLOSURES
+                                     device ClosureGPU* closures,
+#else
                                      const device ClosureGPU* closures,
+#endif
 #if STEEL_HAS_CLOSURE_ROTORS
                                      const device float4* closureMotion,
 #endif
@@ -3307,6 +3679,146 @@ inline void steel_write_closure_rows(int c,
     int closureStart = count;
     int closureRows = steel_closure_row_count(rotationKind, impedance);
     int closureEnd = closureStart + closureRows;
+#if STEEL_HAS_CABLE_CLOSURES
+    if (rotationKind == 3) {
+        float3 pA = bodyA >= 0 ? xpoint(bodyQ[bodyA], closures[c].rA.xyz) : closures[c].rA.xyz;
+        float3 pB = xpoint(bodyQ[bodyB], closures[c].rB.xyz);
+        float4 qA = bodyA >= 0 ? bodyQ[bodyA].q : float4(0, 0, 0, 1);
+        float4 Rp = normalize(qmul(qA, closures[c].cableParentRot));
+        float4 Rc = normalize(qmul(bodyQ[bodyB].q, closures[c].cableChildRot));
+        float4 qRel = normalize(qmul(qconj(Rp), Rc));
+        float3 eLin = qrot(qconj(Rp), pB - pA);
+        RodAngularMeasure ang = rod_angular_measure(qRel);
+        RodAngularMeasure ref = rod_angular_measure(closures[c].restRotation);
+        float3 eAng = rod_angle_delta(ang.alpha, ref.alpha);
+        float dahlLimit = closures[c].cableKeLin.w;
+        float dahlDecay = closures[c].cableKdLin.w;
+        bool hasDahl = (dahlLimit > 0.0f && dahlDecay > 0.0f);
+        if (hasDahl) {
+            if (closures[c].cableKeAng.w == 0.0f) {
+                closures[c].cableDahlStrain = float4(eAng, 0.0f);
+                closures[c].cableDahlStress = float4(0.0f);
+                closures[c].cableKeAng.w = 1.0f;
+            } else {
+                // Lazy commit of previous step's strain increment at the newly integrated pose.
+                float3 prevStrain = closures[c].cableDahlStrain.xyz;
+                float3 prevStress = closures[c].cableDahlStress.xyz;
+                float3 dCommit = rod_angle_delta(eAng, prevStrain);
+                float3 newStress = float3(0.0f);
+                for (int i = 0; i < 3; ++i) {
+                    float bound = dahlLimit * closures[c].cableKeAng[i];
+                    if (bound > 0.0f) {
+                        float s = rod_advance_dahl_stress(prevStress[i], dCommit[i], bound, dahlDecay);
+                        newStress[i] = clamp(s, -bound, bound);
+                    }
+                }
+                closures[c].cableDahlStrain = float4(eAng, 0.0f);
+                closures[c].cableDahlStress = float4(newStress, 0.0f);
+            }
+        }
+        float3 omegaA = float3(0.0f), omegaB = float3(0.0f);
+#if STEEL_HAS_CLOSURE_ROTORS
+        omegaA = bodyA >= 0 ? closureMotion[bodyA * 2].xyz : float3(0.0f);
+        omegaB = closureMotion[bodyB * 2].xyz;
+#endif
+        float3 relOmega = omegaB - omegaA;
+        int artA = bodyA >= 0 ? jointArticulation[bodyJoint[bodyA]] : -1;
+        for (int axis = 0; axis < 3; axis++) {
+            BEGIN_ROW();
+            int gi = w * MAX_ROWS + count;
+            device float* Jr = J + uint(count) * rowStep;
+            float ke = closures[c].cableKeLin[axis];
+            float kd = closures[c].cableKdLin[axis];
+            float dEff = kd + P.dt * ke;
+            if (dEff > 0.0f) {
+                float3 dir = qrot(Rp, float3(axis == 0, axis == 1, axis == 2));
+                int bodies2[2] = {bodyA, bodyB};
+                float signs2[2] = {-1.0f, 1.0f};
+                for (int sd = 0; sd < 2; sd++) {
+                    int body = bodies2[sd];
+                    if (body < 0) continue;
+                    int joint = bodyJoint[body];
+                    int art = jointArticulation[joint];
+                    int slot = (sd == 1 && bodyA >= 0 && art != artA) ? 1 : 0;
+                    int artBase = artDofStart[art];
+                    rowBlockMeta[gi * 8 + slot * 2 + 0] = artBase;
+                    rowBlockMeta[gi * 8 + slot * 2 + 1] = artDofCount[art];
+                    device float* Jb = Jr + slot * BLOCK_DOFS;
+                    float3 rel = pB - artOrigin[art].xyz;
+                    int jj = joint;
+                    while (jj >= 0) {
+                        int ds = jointQdStart[jj], de = jointQdStart[jj + 1];
+                        for (int d = ds; d < de; d++) {
+                            const device float* S = jointS + d * 6;
+                            float3 v = float3(S[0], S[1], S[2]) + cross(float3(S[3], S[4], S[5]), rel);
+                            Jb[d - artBase] += signs2[sd] * dot(dir, v);
+                        }
+                        jj = jointAncestor[jj];
+                    }
+                }
+                rowMu[gi] = 1.0f / (P.dt * dEff);
+                rowTargetVel[gi] = -(ke * eLin[axis]) / dEff;
+            } else {
+                rowMu[gi] = 1.0f;
+                rowTargetVel[gi] = 0.0f;
+            }
+            rowBlockMeta[gi * 8 + 5] = c;
+            rowType[gi] = ROW_ROTOR;
+            rowParent[gi] = closureEnd;
+            rowPhi[gi] = 0.0f;
+            rowBlockMeta[gi * 8 + 4] = idBase + axis;
+            count++;
+        }
+        float3 jwRows[3] = {ang.JwRow0, ang.JwRow1, ang.JwRow2};
+        for (int axis = 0; axis < 3; axis++) {
+            BEGIN_ROW();
+            int gi = w * MAX_ROWS + count;
+            device float* Jr = J + uint(count) * rowStep;
+            float ke = closures[c].cableKeAng[axis];
+            float kd = closures[c].cableKdAng[axis];
+            float3 dir = qrot(Rp, jwRows[axis]);
+            float rate = dot(dir, relOmega);
+            float2 dahl = hasDahl ? rod_dahl_terms(closures[c].cableDahlStress[axis], 0.0f, dahlLimit, dahlDecay, ke, rate) : float2(0.0f);
+            float dEff = kd + P.dt * (ke + dahl.y);
+            if (dEff > 0.0f) {
+                int bodies2[2] = {bodyA, bodyB};
+                float signs2[2] = {-1.0f, 1.0f};
+                for (int sd = 0; sd < 2; sd++) {
+                    int body = bodies2[sd];
+                    if (body < 0) continue;
+                    int joint = bodyJoint[body];
+                    int art = jointArticulation[joint];
+                    int slot = (sd == 1 && bodyA >= 0 && art != artA) ? 1 : 0;
+                    int artBase = artDofStart[art];
+                    rowBlockMeta[gi * 8 + slot * 2 + 0] = artBase;
+                    rowBlockMeta[gi * 8 + slot * 2 + 1] = artDofCount[art];
+                    device float* Jb = Jr + slot * BLOCK_DOFS;
+                    int jj = joint;
+                    while (jj >= 0) {
+                        int ds = jointQdStart[jj], de = jointQdStart[jj + 1];
+                        for (int d = ds; d < de; d++) {
+                            const device float* S = jointS + d * 6;
+                            Jb[d - artBase] += signs2[sd] * dot(dir, float3(S[3], S[4], S[5]));
+                        }
+                        jj = jointAncestor[jj];
+                    }
+                }
+                rowMu[gi] = 1.0f / (P.dt * dEff);
+                rowTargetVel[gi] = -(ke * eAng[axis] + dahl.x) / dEff;
+            } else {
+                rowMu[gi] = 1.0f;
+                rowTargetVel[gi] = 0.0f;
+            }
+            rowBlockMeta[gi * 8 + 5] = c;
+            rowType[gi] = ROW_ROTOR;
+            rowParent[gi] = closureEnd;
+            rowPhi[gi] = 0.0f;
+            rowBlockMeta[gi * 8 + 4] = idBase + 3 + axis;
+            count++;
+        }
+        return;
+    }
+#endif
     // Same-articulation closures merge into one block (see SteelSolve).
     int artA = bodyA >= 0 ? jointArticulation[bodyJoint[bodyA]] : -1;
     int artB = jointArticulation[bodyJoint[bodyB]];
@@ -3691,7 +4203,11 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
                              const device int* artDofStart [[buffer(29)]],
                              const device int* artDofCount [[buffer(30)]],
                              const device float* dofParams [[buffer(9)]], // packed (see K1)
+#if STEEL_HAS_CABLE_CLOSURES
+                             device ClosureGPU* closures [[buffer(10)]],
+#else
                              const device ClosureGPU* closures [[buffer(10)]],
+#endif
                              const device int* closureWorldStart [[buffer(11)]],
                              const device float* q [[buffer(12)]],
                              const device float* vHat [[buffer(13)]], // predictor gates vel-limit rows
@@ -3925,7 +4441,7 @@ kernel void steel_fill_closure_rows(constant Params& P [[buffer(0)]],
                              const device int* jointArticulation [[buffer(7)]],
                              const device int* artDofStart [[buffer(29)]],
                              const device int* artDofCount [[buffer(30)]],
-                             const device ClosureGPU* closures [[buffer(10)]],
+                             device ClosureGPU* closures [[buffer(10)]],
                              device ClosureRowInfo* closureRowStart [[buffer(15)]],
 #if STEEL_HAS_CLOSURE_ROTORS
                              const device float4* closureMotion [[buffer(16)]],
@@ -9667,7 +10183,16 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
                             device atomic_uint* runDiagnostics [[buffer(17)]],
                             const device float4* bodyInertia [[buffer(18)]],
                             const device float* dofParams [[buffer(19)]],
-
+#if STEEL_HAS_CABLES
+                            const device XForm* jointXp [[buffer(20)]],
+                            const device XForm* bodyQ [[buffer(21)]],
+                            const device float4* bodyComWorld [[buffer(22)]],
+                            const device float4* artOrigin [[buffer(23)]],
+                            const device float* jointS [[buffer(24)]],
+                            const device int* jointAncestor [[buffer(25)]],
+                            const device CableJointGPU* cableJoints [[buffer(26)]],
+                            device float4* cableState [[buffer(27)]],
+#endif
                             const device uint* artAsleep [[buffer(30)]],
                             uint art [[thread_position_in_grid]]) {
     if (art >= P.articulationCount)
@@ -9708,6 +10233,52 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
     const float dt = P.dt;
     const int jStart = artJointStart[art];
     const int jEnd = artJointStart[art + 1];
+
+#if STEEL_HAS_CABLES
+    const bool isSpatialCable = (artRootIsFree[art] & 64) != 0;
+    const bool isInextCableArt = (artRootIsFree[art] & 128) != 0;
+    const uint carriedBase = 2u * P.jointCount;
+    const uint posScratchBase = carriedBase + 2u * P.bodyCount;
+    const uint validBase = posScratchBase + 2u * P.bodyCount;
+    if (isSpatialCable || isInextCableArt) {
+        // Compute pre-integration spatial twists & world-COM twists in topological order.
+        // Store finalComTwists in cableState[carriedBase + 2*child] and posComTwists in cableState[posScratchBase + 2*child].
+        float3 origin = artOrigin[art].xyz;
+        for (int j = jStart; j < jEnd; ++j) {
+            int anc = jointAncestor[j];
+            int child = jointChild[j];
+            float3 vpLin = float3(0.0f), vpAng = float3(0.0f);
+            float3 vfLin = float3(0.0f), vfAng = float3(0.0f);
+            if (anc >= 0) {
+                int pBody = jointChild[anc];
+                float3 pCom = bodyComWorld[pBody].xyz - origin;
+                float3 pPosLin = cableState[posScratchBase + 2u * uint(pBody)].xyz;
+                float3 pPosAng = cableState[posScratchBase + 2u * uint(pBody) + 1u].xyz;
+                vpLin = pPosLin - cross(pPosAng, pCom);
+                vpAng = pPosAng;
+                float3 pFinLin = cableState[carriedBase + 2u * uint(pBody)].xyz;
+                float3 pFinAng = cableState[carriedBase + 2u * uint(pBody) + 1u].xyz;
+                vfLin = pFinLin - cross(pFinAng, pCom);
+                vfAng = pFinAng;
+            }
+            for (int d = jointQdStart[j]; d < jointQdStart[j + 1]; ++d) {
+                const device float* S = jointS + d * 6;
+                float3 sl = float3(S[0], S[1], S[2]);
+                float3 sa = float3(S[3], S[4], S[5]);
+                float pv = positionVelocity[d], fv = finalVelocity[d];
+                vpLin += pv * sl;
+                vpAng += pv * sa;
+                vfLin += fv * sl;
+                vfAng += fv * sa;
+            }
+            float3 cCom = bodyComWorld[child].xyz - origin;
+            cableState[posScratchBase + 2u * uint(child)] = float4(vpLin + cross(vpAng, cCom), 0.0f);
+            cableState[posScratchBase + 2u * uint(child) + 1u] = float4(vpAng, 0.0f);
+            cableState[carriedBase + 2u * uint(child)] = float4(vfLin + cross(vfAng, cCom), 0.0f);
+            cableState[carriedBase + 2u * uint(child) + 1u] = float4(vfAng, 0.0f);
+        }
+    }
+#endif
 
     for (int j = jStart; j < jEnd; j++) {
         int t = jointType[j];
@@ -9780,8 +10351,134 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
             qd[ds + 3] = wStore.x;
             qd[ds + 4] = wStore.y;
             qd[ds + 5] = wStore.z;
+#if STEEL_HAS_CABLES
+        } else if (t == JOINT_CABLE) {
+            int dc = jointQdStart[j + 1] - ds;
+            if (dc == 3) {
+                float3 w = float3(positionVelocity[ds], positionVelocity[ds + 1], positionVelocity[ds + 2]);
+                float4 r = steel_rotation_step(float4(q[cs], q[cs + 1], q[cs + 2], q[cs + 3]), w, dt);
+                q[cs] = r.x;
+                q[cs + 1] = r.y;
+                q[cs + 2] = r.z;
+                q[cs + 3] = r.w;
+                qd[ds] = finalVelocity[ds];
+                qd[ds + 1] = finalVelocity[ds + 1];
+                qd[ds + 2] = finalVelocity[ds + 2];
+            } else {
+                int parent = jointParent[j];
+                int child = jointChild[j];
+                if (isSpatialCable) {
+                    float4 frame = jointXp[j].q;
+                    float3 vp = float3(0.0f), wp = float3(0.0f), parentArm = float3(0.0f);
+                    float4 dp = float4(0.0f, 0.0f, 0.0f, 1.0f);
+                    float3 parentShift = float3(0.0f);
+                    if (parent >= 0) {
+                        frame = normalize(qmul(bodyQ[parent].q, frame));
+                        float3 pLin = cableState[posScratchBase + 2u * uint(parent)].xyz;
+                        float3 pAng = cableState[posScratchBase + 2u * uint(parent) + 1u].xyz;
+                        vp = qrot(qconj(frame), pLin);
+                        wp = qrot(qconj(frame), pAng);
+                        parentArm = xpoint(xinv(jointXp[j]), bodyCom[parent].xyz);
+                        if (bodyCom[parent].w == 0.0f) {
+                            dp = rod_rotation_increment(wp, dt);
+                            parentShift = dt * vp - rod_rotation_displacement(dp, parentArm);
+                        }
+                    }
+                    float3 cLin = cableState[posScratchBase + 2u * uint(child)].xyz;
+                    float3 cAng = cableState[posScratchBase + 2u * uint(child) + 1u].xyz;
+                    float3 vc = qrot(qconj(frame), cLin);
+                    float3 wc = qrot(qconj(frame), cAng);
+                    float4 dcRot = rod_rotation_increment(wc, dt);
+                    float3 x = float3(q[cs], q[cs + 1], q[cs + 2]);
+                    float4 r = float4(q[cs + 3], q[cs + 4], q[cs + 5], q[cs + 6]);
+                    float3 childArm = xpoint(xinv(jointXc[j]), bodyCom[child].xyz);
+                    float3 childShift = dt * vc - rod_rotation_displacement(dcRot, qrot(r, childArm));
+                    float3 x1 = qrot(qconj(dp), x + (childShift - parentShift));
+                    float4 r1 = normalize(qmul(qmul(qconj(dp), dcRot), r));
+                    float3 vpF = parent >= 0 ? qrot(qconj(frame), cableState[carriedBase + 2u * uint(parent)].xyz) : float3(0.0f);
+                    float3 wpF = parent >= 0 ? qrot(qconj(frame), cableState[carriedBase + 2u * uint(parent) + 1u].xyz) : float3(0.0f);
+                    float3 vcF = qrot(qconj(frame), cableState[carriedBase + 2u * uint(child)].xyz);
+                    float3 wcF = qrot(qconj(frame), cableState[carriedBase + 2u * uint(child) + 1u].xyz);
+                    float3 separation = x1 + qrot(r1, childArm) - parentArm;
+                    float3 linear = qrot(qconj(dp), vcF - vpF) - cross(qrot(qconj(dp), wpF), separation);
+                    float3 angular = qrot(qconj(dp), wcF - wpF);
+                    q[cs] = x1.x;
+                    q[cs + 1] = x1.y;
+                    q[cs + 2] = x1.z;
+                    q[cs + 3] = r1.x;
+                    q[cs + 4] = r1.y;
+                    q[cs + 5] = r1.z;
+                    q[cs + 6] = r1.w;
+                    qd[ds] = linear.x;
+                    qd[ds + 1] = linear.y;
+                    qd[ds + 2] = linear.z;
+                    qd[ds + 3] = angular.x;
+                    qd[ds + 4] = angular.y;
+                    qd[ds + 5] = angular.z;
+                } else {
+                    float3 v = float3(positionVelocity[ds], positionVelocity[ds + 1], positionVelocity[ds + 2]);
+                    float3 w = float3(positionVelocity[ds + 3], positionVelocity[ds + 4], positionVelocity[ds + 5]);
+                    float3 p = float3(q[cs], q[cs + 1], q[cs + 2]);
+                    float4 r = float4(q[cs + 3], q[cs + 4], q[cs + 5], q[cs + 6]);
+                    float3 rAc = xpoint(xinv(jointXc[j]), bodyCom[child].xyz);
+                    float4 rNew = steel_rotation_step(r, w, dt);
+                    p += (v - cross(w, qrot(r, rAc))) * dt;
+                    q[cs] = p.x;
+                    q[cs + 1] = p.y;
+                    q[cs + 2] = p.z;
+                    q[cs + 3] = rNew.x;
+                    q[cs + 4] = rNew.y;
+                    q[cs + 5] = rNew.z;
+                    q[cs + 6] = rNew.w;
+                    for (int k = 0; k < 6; ++k)
+                        qd[ds + k] = finalVelocity[ds + k];
+                }
+            }
+#endif
         }
     }
+#if STEEL_HAS_CABLES
+    // Commit Dahl hysteresis history for tree cable joints at the newly integrated pose.
+    for (int j = jStart; j < jEnd; ++j) {
+        if (jointType[j] != JOINT_CABLE) continue;
+        float limit = cableJoints[j].dahlParams.x;
+        float decay = cableJoints[j].dahlParams.y;
+        if (!(limit > 0.0f && decay > 0.0f)) continue;
+        int cs = jointQStart[j], ds = jointQdStart[j];
+        int dc = jointQdStart[j + 1] - ds;
+        int qi = (dc == 3) ? cs : (cs + 3);
+        float4 qj = float4(q[qi], q[qi + 1], q[qi + 2], q[qi + 3]);
+        RodAngularMeasure ang = rod_angular_measure(qj);
+        RodAngularMeasure ref = rod_angular_measure(cableJoints[j].restQ);
+        float3 strain = rod_angle_delta(ang.alpha, ref.alpha);
+        float3 delta = rod_angle_delta(strain, cableState[2 * j].xyz);
+        float3 stress = float3(0.0f);
+        if (cableState[2 * j].w != 0.0f) {
+            int angBase = (dc == 3) ? ds : (ds + 3);
+            for (int i = 0; i < 3; ++i) {
+                float k = dofParams[7u * P.dofCount + uint(angBase + i)];
+                float bound = limit * k;
+                if (bound > 0.0f) {
+                    float s = rod_advance_dahl_stress(cableState[2 * j + 1][i], delta[i], bound, decay);
+                    stress[i] = clamp(s, -bound, bound);
+                }
+            }
+        }
+        cableState[2 * j] = float4(strain, 1.0f);
+        cableState[2 * j + 1] = float4(stress, 0.0f);
+    }
+    if (isInextCableArt) {
+        device float* expected = (device float*)(cableState + validBase + P.articulationCount);
+        const int totalCoords = jointQStart[P.jointCount];
+        for (int j = jStart; j < jEnd; ++j) {
+            for (int cc = jointQStart[j]; cc < jointQStart[j + 1]; ++cc)
+                expected[cc] = q[cc];
+            for (int dd = jointQdStart[j]; dd < jointQdStart[j + 1]; ++dd)
+                expected[totalCoords + dd] = qd[dd];
+        }
+        cableState[validBase + art] = float4(1.0f, 0.0f, 0.0f, 0.0f);
+    }
+#endif
     bool invalid = false;
     for (int j = jStart; j < jEnd; j++) {
         for (int c = jointQStart[j]; c < jointQStart[j + 1]; c++)

@@ -33,6 +33,7 @@ extension SteelImportedModel {
         case steel_joint_type(STEEL_JOINT_FREE): kind = .free
         case steel_joint_type(STEEL_JOINT_BALL): kind = .ball
         case steel_joint_type(STEEL_JOINT_D6): kind = .d6(linear: Int(link.d6_linear), angular: Int(link.d6_angular))
+        case steel_joint_type(STEEL_JOINT_CABLE): kind = .cable(linear: Int(link.d6_linear), angular: Int(link.d6_angular))
         default: throw SteelCError.invalid("link \(index): unknown joint type \(link.joint_type)")
         }
         let name = link.name.map { String(cString: $0) } ?? ""

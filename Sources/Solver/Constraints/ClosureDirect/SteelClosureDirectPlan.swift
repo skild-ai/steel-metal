@@ -539,7 +539,7 @@ public struct SteelClosureDirectModelPlan: Sendable {
     public let isFactoredClosure: [Bool]
 
     /// Build direct closure plans for every articulation that has at least one same-articulation
-    /// or world-anchored non-rotor closure. Returns `nil` if no such articulation exists.
+    /// or world-anchored rigid closure without rotor impedance. Returns `nil` if no such articulation exists.
     public static func build(for model: SteelModel) -> SteelClosureDirectModelPlan? {
         guard !model.closureBodyA.isEmpty else { return nil }
 
@@ -564,8 +564,10 @@ public struct SteelClosureDirectModelPlan: Sendable {
             if bodyA >= 0 && prescribedArt[Int(model.jointArticulation[bodyA])] { continue }
             let sameOrWorld = bodyA < 0 || Int(model.jointArticulation[bodyA]) == artB
             let hasRotor = model.closureArmature[c] > 0 || model.closureDamping[c] > 0
-            // Rotor closures carry explicit physical inertia impedance; keep them on the PGS block path.
-            guard sameOrWorld && !hasRotor else { continue }
+            // Direct factors use a rigid penalty. Preserve the physical row impedance of
+            // rotors and cables (including per-axis compliance) in the iterative block.
+            let isCable = c < model.closureIsCable.count && model.closureIsCable[c] != 0
+            guard sameOrWorld && !hasRotor && !isCable else { continue }
             closuresByArt[artB].append(c)
             isFactored[c] = true
         }

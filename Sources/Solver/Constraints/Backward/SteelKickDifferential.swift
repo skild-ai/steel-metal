@@ -32,7 +32,8 @@ final class SteelKickDifferential {
         options.preprocessorMacros = [
             "BACKWARD_DOFS": NSNumber(value: width), "BACKWARD_JOINTS": NSNumber(value: joints.count),
         ]
-        let source = try SteelShaderResources.source("Serial/FreeMotionBackward")
+        let rodSource = try SteelShaderResources.source("Shared/RodMaterial")
+        let source = rodSource + "\n" + (try SteelShaderResources.source("Serial/FreeMotionBackward"))
         let lib = try SteelShaderResources.library(device: solver.device, source: source, options: options)
         differential = try SteelShaderResources.backwardPipeline("free_inverse_differential", in: lib)
         prepare = try SteelShaderResources.backwardPipeline("steel_kick_acceleration", in: library)
@@ -54,7 +55,7 @@ final class SteelKickDifferential {
         }
         solver.dispatch(encoder, prepare, threads: n)
         var c = SIMD2(p.worldCount, p.bodyCount / p.worldCount)
-        var properties = SteelBackwardTape.FreeParameters(p)
+        var properties = SteelBackwardTape.FreeParameters(p, hasCables: solver.hasCables)
         SteelBackwardTape.encodeInverseDynamics(
             solver, encoder: encoder, config: &c, properties: &properties, tree: tree,
             acceleration: acceleration, columns: columns, pipeline: differential)
