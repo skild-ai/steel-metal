@@ -103,24 +103,26 @@ public enum SteelBackend: String, Hashable, Sendable, CaseIterable, CustomString
     ///
     /// - Parameters:
     ///   - contacts: when given, the scene collides by SteelCollision's colliders
-    ///     in the binding: the serial solvers take their contacts from its producer
-    ///     instead of the built-in narrow phase, and the colored step collides those colliders
-    ///     itself.
-    ///   - articulatedContactResponse: Newton's `articulated_contact_response` for the serial
-    ///     solvers (default `.immediate`); `.propagation` throws `SteelConfigurationError` for
-    ///     models it does not support.
+    ///     in the binding. Immediate response and serial propagation read the contact producer,
+    ///     while packed colored propagation collides the colliders itself.
+    ///   - articulatedContactResponse: omitted for the mode default. Colored defaults to propagation
+    ///     unless direct or eigenbasis closures require immediate response.
     ///   - frameDuration, substeps: the frame the colored step is packed for; every `advance` may
     ///     ask for another.
     public func makeSolver(
         model: SteelModel, state: SteelState, options: SteelOptions, capacity: SteelCapacity,
         mode: SteelSolveMode = .serial, contacts: RigidContactBinding? = nil,
-        articulatedContactResponse: SteelArticulatedContactResponse = .immediate,
+        articulatedContactResponse: SteelArticulatedContactResponse? = nil,
         frameDuration: Float = 1.0 / 60, substeps: Int = 4, name: String = "scene"
     ) throws -> any SteelSolving {
-        switch mode {
-        case .colored:
-            guard self == .metal, let device = MTLCreateSystemDefaultDevice() else {
-                throw SteelConfigurationError.unsupported("the colored step runs on Metal, not on the \(self) backend")
+        let response = articulatedContactResponse
+            ?? mode.defaultResponse(for: options, hasClosures: !model.closureBodyA.isEmpty)
+        if mode == .colored && self != .metal {
+            throw SteelConfigurationError.unsupported("the colored step requires the Metal backend")
+        }
+        if mode == .colored && response == .propagation {
+            guard let device = MTLCreateSystemDefaultDevice() else {
+                throw SteelConfigurationError.unsupported("the colored step requires a Metal device")
             }
             let input = try ColoredSceneInput(
                 name: name, model: model, state: state, options: options, frameDuration: Double(frameDuration),
@@ -129,25 +131,25 @@ public enum SteelBackend: String, Hashable, Sendable, CaseIterable, CustomString
             colored.time = state.time
             try colored.uploadControls(state)
             return colored
-        case .serial:
-            if self == .metal, let contacts {
+        }
+        switch self {
+        case .cpu:
+            let feed = try contacts.map {
+                try CPUContactFeed($0, model: model, options: options, capacity: capacity)
+            }
+            return try CPUStepper(
+                model: model, state: state, options: options, capacity: capacity, contacts: feed,
+                response: response)
+        case .metal:
+            let configuration = SteelSolverConfiguration(solveMode: mode, articulatedContactResponse: response)
+            if let contacts {
                 return try ResidentStepper(
                     model: model, state: state, options: options, capacity: capacity, contacts: contacts,
-                    response: articulatedContactResponse)
+                    configuration: configuration)
             }
-            switch self {
-            case .cpu:
-                let feed = try contacts.map {
-                    try CPUContactFeed($0, model: model, options: options, capacity: capacity)
-                }
-                return try CPUStepper(
-                    model: model, state: state, options: options, capacity: capacity, contacts: feed,
-                    response: articulatedContactResponse)
-            case .metal:
-                return try MetalStepper(
-                    model: model, state: state, options: options, capacity: capacity,
-                    response: articulatedContactResponse)
-            }
+            return try MetalStepper(
+                model: model, state: state, options: options, capacity: capacity,
+                configuration: configuration)
         }
     }
 }
@@ -235,7 +237,7 @@ private final class CPUStepper: SteelSolving {
     }
 }
 
-/// Adapts the serial Metal solver and its shared pose buffers.
+/// Adapts the Metal solver and its shared pose buffers.
 private final class MetalStepper: SteelSolving {
     private let solver: SteelMetalSolver
     private let model: SteelModel
@@ -245,10 +247,10 @@ private final class MetalStepper: SteelSolving {
 
     init(
         model: SteelModel, state: SteelState, options: SteelOptions, capacity: SteelCapacity,
-        response: SteelArticulatedContactResponse
+        configuration: SteelSolverConfiguration
     ) throws {
         solver = try SteelMetalSolver(
-            model: model, options: options, capacity: capacity, articulatedContactResponse: response)
+            model: model, options: options, configuration: configuration, capacity: capacity)
         try solver.uploadChecked(state, resetSolverHistory: true)
         self.model = model
     }
@@ -309,17 +311,17 @@ private final class ResidentStepper: SteelSolving {
 
     init(
         model: SteelModel, state: SteelState, options: SteelOptions, capacity: SteelCapacity, contacts: RigidContactBinding?,
-        response: SteelArticulatedContactResponse
+        configuration: SteelSolverConfiguration
     ) throws {
         if let contacts {
             solver = try SteelResidentSolver(
                 model: model, initialState: state, producer: try contacts.makeGPUProducer(),
                 bodyTargets: contacts.bodyTargets, worldOrigins: contacts.worldOrigins, options: options,
-                capacity: capacity, articulatedContactResponse: response)
+                capacity: capacity, configuration: configuration)
         } else {
             solver = try SteelResidentSolver(
                 model: model, initialState: state, options: options, capacity: capacity,
-                configuration: SteelSolverConfiguration(articulatedContactResponse: response))
+                configuration: configuration)
         }
         self.model = model
         time = state.time

@@ -44,7 +44,7 @@ final class SteelColoredSimulation {
                            targetVel: copies(initial.targetVel))
         resetState = state
         status = Array(repeating: 0, count: worlds)
-        var colliders = try Self.makeColliders(builder, gap: Double(options.contactMargin) / 2)
+        var colliders = try Self.makeColliders(builder, options: options)
         colliders.options.constraintFamilies = familyLimits
         colliders.options.constraintFamilyResponse = response
         self.colliders = colliders
@@ -74,10 +74,13 @@ final class SteelColoredSimulation {
         publish()
     }
 
-    private static func makeColliders(_ builder: SteelModelBuilder, gap: Double) throws -> ColoredSceneInput {
+    private static func makeColliders(_ builder: SteelModelBuilder, options: SteelOptions) throws -> ColoredSceneInput {
+        let gap = Double(options.contactMargin) / 2
         if let imported = builder.imported {
             // The compile already rejected (strict) or reported (lenient) unconverted equalities.
             var description = imported.description
+            // Use the options chosen for this simulation, including a preset override.
+            description.solver = .init(options: options, articulatedContactResponse: .propagation, solveMode: .colored)
             for i in description.importedEqualities.indices where !description.importedEqualities[i].hasProjection {
                 description.importedEqualities[i].enabled = false
             }

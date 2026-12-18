@@ -6,9 +6,16 @@ import Solver
 import Scene
 
 extension SceneSolverOptions {
+    var hasExplicitResponse: Bool {
+        string("articulated_contact_response") != nil
+            || string("contact_response") == "propagation_colored"
+            || string("contact_response") == "immediate"
+    }
+
     // Scene folders can use sim.js's contact_response.
     var newtonSelectors: (mode: String, response: String) {
         let response = string("articulated_contact_response")
+            ?? (string("contact_response") == "immediate" ? "immediate" : nil)
         if response == "propagation_colored" { return ("colored", "propagation") }
         let mode = string("solve_mode") ?? (string("contact_response") == "propagation_colored" ? "colored" : "serial")
         return (mode, response ?? (mode == "colored" ? "propagation" : "immediate"))
@@ -16,6 +23,23 @@ extension SceneSolverOptions {
 }
 
 extension SteelScene {
+    var requiresImmediateClosures: Bool {
+        guard let metal = document.metalSolver,
+            metal["closureDirectSolve"]?.boolValue == true || metal["closureEigenbasis"]?.boolValue == true
+        else { return false }
+        return joints.articulation.contains { $0 < 0 }
+    }
+
+    /// Response when a tool opens this folder in colored mode. A colored scene's
+    /// own selector takes precedence over the mode default.
+    public var coloredResponse: SteelArticulatedContactResponse {
+        let selectors = solver.newtonSelectors
+        if selectors.mode == "colored" && solver.hasExplicitResponse {
+            return selectors.response == "immediate" ? .immediate : .propagation
+        }
+        return requiresImmediateClosures ? .immediate : .propagation
+    }
+
     func validateTorsionDevice(propagation: Bool) throws {
         let key = "contact_torsion_device"
         if let value = solver.raw[key], value.boolValue == nil {
@@ -164,8 +188,12 @@ extension SceneCompiler {
         _ scene: SteelScene, dt: Double, acceptsColoredSolveMode: Bool = false,
         report: (SceneCompileIssue) throws -> Void
     ) throws -> CompiledSolverSettings {
+        var solver = scene.solver
+        if solver.newtonSelectors.mode == "colored", scene.coloredResponse == .immediate {
+            solver.raw["articulated_contact_response"] = .string("immediate")
+        }
         var settings = try solverSettings(
-            scene.solver, iterations: scene.document.iterations, dt: dt,
+            solver, iterations: scene.document.iterations, dt: dt,
             acceptsColoredSolveMode: acceptsColoredSolveMode, report: report)
         try scene.validateTorsionDevice(
             propagation: settings.articulatedContactResponse == "propagation"
@@ -238,21 +266,17 @@ extension SceneCompiler {
         o.maxDepenetrationVelocity = SceneCompiler.unboundedDepenetrationVelocity
 
         let legacyColored = string("contact_response") == "propagation_colored"
-        let solveMode = solver.newtonSelectors.mode
+        let (solveMode, response) = solver.newtonSelectors
+        let canColor = acceptsColoredSolveMode || response == "immediate"
         switch solveMode {
         case "serial": break
-        case "colored" where acceptsColoredSolveMode: break
+        case "colored" where canColor: break
         case "colored": try reject("solve_mode", SceneCompiler.coloredUnsupported)
         case let other: try reject("solve_mode", "unknown solve mode \"\(other)\"")
         }
-        let colored = solveMode == "colored" && acceptsColoredSolveMode
+        let colored = solveMode == "colored" && canColor
         if legacyColored && !colored {
             try reject("contact_response", SceneCompiler.coloredUnsupported)
-        }
-        var response = solver.newtonSelectors.response
-        if colored && response != "propagation" {
-            try reject("articulated_contact_response", "colored solve mode requires propagation")
-            response = "propagation"
         }
         // warn_constraint_overflow is accepted and ignored: the overflow flags report overflow.
         let capacityKeys = ["articulation_constraint_max", "free_body_constraint_max", "propagation_constraint_max"]
@@ -295,8 +319,8 @@ extension SceneCompiler {
             }
         }
         o.contactCompliance = bool("contact_compliance") ?? false
-        if o.contactCompliance && !colored {
-            try reject("contact_compliance", "serial rigid contacts lack the per-contact hydroelastic material arrays required for compliance")
+        if o.contactCompliance && (!colored || response == "immediate") {
+            try reject("contact_compliance", "immediate rigid contacts lack the per-contact hydroelastic material arrays required for compliance")
         }
         let coupled = o.frictionModel != .newtonFixedNormal
         if let beta = raw["friction_anchor_beta"], !beta.isNull {
@@ -415,13 +439,11 @@ extension SceneCompiler {
             jointFriction: bool("enable_joint_friction") ?? false)
     }
 
-    /// Newton's `solve_mode="colored"` (and sim.js's `contact_response="propagation_colored"`):
-    /// a scene compiled to a model runs the serial sweep; the colored step runs the scene folder
-    /// itself (`ColoredSolver`).
+    /// The compiled solver accepts colored immediate. Propagation requires the packed solver.
     static let coloredUnsupported =
-        "solve_mode \"colored\" is not supported for a scene compiled to a model: the colored step packs the scene itself (steel-viewer scene <folder> --mode colored)"
+        "colored propagation requires ColoredSolver (steel-viewer scene <folder> --mode colored)"
 
-    /// Newton's `articulated_contact_response`: "immediate" or "propagation" (with the serial sweep).
+    /// Newton's articulated contact response.
     static func applyArticulatedContactResponse(
         _ response: String, to options: inout SteelOptions,
         report: (SceneCompileIssue) throws -> Void

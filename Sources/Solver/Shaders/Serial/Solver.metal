@@ -3723,9 +3723,17 @@ inline void steel_write_closure_rows(int c,
 #endif
         float3 relOmega = omegaB - omegaA;
         int artA = bodyA >= 0 ? jointArticulation[bodyJoint[bodyA]] : -1;
+        // Every row in this block owns the same endpoint slots, even for
+        // inactive material axes. Coloring and dense block scatter both use
+        // the first row's support. BEGIN_ROW keeps disabled Jacobians zero.
+        int artB = jointArticulation[bodyJoint[bodyB]];
+        int firstArt = bodyA >= 0 ? artA : artB;
+        int4 support = int4(artDofStart[firstArt], artDofCount[firstArt], -1, 0);
+        if (artB != firstArt) support.zw = int2(artDofStart[artB], artDofCount[artB]);
         for (int axis = 0; axis < 3; axis++) {
             BEGIN_ROW();
             int gi = w * MAX_ROWS + count;
+            for (int k = 0; k < 4; ++k) rowBlockMeta[gi * 8 + k] = support[k];
             device float* Jr = J + uint(count) * rowStep;
             float ke = closures[c].cableKeLin[axis];
             float kd = closures[c].cableKdLin[axis];
@@ -3741,8 +3749,6 @@ inline void steel_write_closure_rows(int c,
                     int art = jointArticulation[joint];
                     int slot = (sd == 1 && bodyA >= 0 && art != artA) ? 1 : 0;
                     int artBase = artDofStart[art];
-                    rowBlockMeta[gi * 8 + slot * 2 + 0] = artBase;
-                    rowBlockMeta[gi * 8 + slot * 2 + 1] = artDofCount[art];
                     device float* Jb = Jr + slot * BLOCK_DOFS;
                     float3 rel = pB - artOrigin[art].xyz;
                     int jj = joint;
@@ -3773,6 +3779,7 @@ inline void steel_write_closure_rows(int c,
         for (int axis = 0; axis < 3; axis++) {
             BEGIN_ROW();
             int gi = w * MAX_ROWS + count;
+            for (int k = 0; k < 4; ++k) rowBlockMeta[gi * 8 + k] = support[k];
             device float* Jr = J + uint(count) * rowStep;
             float ke = closures[c].cableKeAng[axis];
             float kd = closures[c].cableKdAng[axis];
@@ -3790,8 +3797,6 @@ inline void steel_write_closure_rows(int c,
                     int art = jointArticulation[joint];
                     int slot = (sd == 1 && bodyA >= 0 && art != artA) ? 1 : 0;
                     int artBase = artDofStart[art];
-                    rowBlockMeta[gi * 8 + slot * 2 + 0] = artBase;
-                    rowBlockMeta[gi * 8 + slot * 2 + 1] = artDofCount[art];
                     device float* Jb = Jr + slot * BLOCK_DOFS;
                     int jj = joint;
                     while (jj >= 0) {
@@ -7646,6 +7651,9 @@ kernel void steel_prepare_closures(constant Params& P [[buffer(0)]],
 #ifndef STEEL_WORLD_LANES
 #define STEEL_WORLD_LANES 32
 #endif
+#ifndef STEEL_COLOR_GROUPS
+#define STEEL_COLOR_GROUPS 1
+#endif
 // Factor rows are zero-padded to ROW_BATCH entries; one world a lane, the
 // solve loads that many straight-line, in the scope that uses them.
 constant constexpr int ROW_BATCH = BLOCK_DOFS < 16 ? BLOCK_DOFS : 16;
@@ -7800,12 +7808,17 @@ template <int Lanes> inline uint steel_lane_first(uint x, uint lane) {
 // the nonzero entries of Z = J L^-1, (value, world dof) pairs packed into the
 // row's rowY slice, their count in meta word 7; Z serves as both J and Y.
 // Otherwise two dense blocks of J and Y, as rowBlockMeta places them.
+// A single lane computes each closure residual even in a cooperative solve.
+// Use only live entries in both cooperative schedules for identical reduction
+// order and to avoid racing on padding's dummy velocity index zero. Retain the
+// straight-line padded loads only for worlds owned entirely by a single lane.
 template <int Lanes, typename Velocity, typename RM, typename RJ>
 inline float steel_row_dot(int gi, RM meta, RJ J, int dofBase, uint lane, Velocity v) {
     float partial = 0;
 #if STEEL_FACTOR_ROWS
-    int n = Lanes == 1 && !STEEL_ROW_TAIL ? 0 : meta[gi * 8 + 7];
-    if (Lanes == 1) {
+    constexpr bool padded = Lanes == 1 && STEEL_SERIAL_WORLD_DOFS > 0;
+    int n = padded && !STEEL_ROW_TAIL ? 0 : meta[gi * 8 + 7];
+    if (padded) {
         // One lane a world. A row's entries load straight-line into registers
         // in this scope (zero past its count): kept in a struct or behind a
         // loop of unknown length they went to per-thread memory, and long rows
@@ -7850,8 +7863,9 @@ template <int Lanes, typename Velocity, typename RM, typename RY>
 inline void steel_row_add(int gi, float impulse, RM meta, RY Y, int dofBase, uint lane,
                           Velocity v) {
 #if STEEL_FACTOR_ROWS
-    int n = Lanes == 1 && !STEEL_ROW_TAIL ? 0 : meta[gi * 8 + 7];
-    if (Lanes == 1) {
+    constexpr bool padded = Lanes == 1 && STEEL_SERIAL_WORLD_DOFS > 0;
+    int n = padded && !STEEL_ROW_TAIL ? 0 : meta[gi * 8 + 7];
+    if (padded) {
         float2 e[ROW_BATCH];
 #pragma unroll
         for (int j = 0; j < ROW_BATCH; j++)
@@ -9284,6 +9298,41 @@ inline bool steel_tangent_pair(int row, int worldBase, int count, const device i
     return true;
 }
 
+#if STEEL_COLOR_GROUPS > 1
+static_assert(STEEL_COLOR_GROUPS <= 4, "48 floats of closure scratch support at most four workers");
+// Ordered greedy coloring of complete solve units. A factor-space row may
+// touch only part of a tree, but its immediate response can affect the whole
+// articulation. Hash collisions only add dependencies. A bounded window
+// limits the search even for long chains of mutually conflicting units.
+struct SteelColorPlan {
+    int after[32];
+    int fill[32];
+    int first;
+};
+
+inline void steel_plan_unit(thread SteelColorPlan& plan, thread int& count,
+                            device int2* colors, const device int* meta,
+                            const device int* dofArticulation, int2 unit) {
+    int a = meta[1] > 0 ? (dofArticulation[meta[0]] & 31) : -1;
+    int b = meta[3] > 0 ? (dofArticulation[meta[2]] & 31) : -1;
+    int color = max(plan.first, count - 32);
+    if (a >= 0) color = max(color, plan.after[a]);
+    if (b >= 0) color = max(color, plan.after[b]);
+    while (color < count && plan.fill[color & 31] == STEEL_COLOR_GROUPS) ++color;
+    device int2* slots = colors + color * STEEL_COLOR_GROUPS;
+    if (color == count) {
+        ++count;
+        plan.fill[color & 31] = 0;
+        for (int j = 1; j < STEEL_COLOR_GROUPS; ++j) slots[j] = int2(-1, 0);
+    }
+    slots[plan.fill[color & 31]++] = unit;
+    if (a >= 0) plan.after[a] = color + 1;
+    if (b >= 0) plan.after[b] = color + 1;
+    plan.first = max(plan.first, count - 32);
+    if (plan.fill[plan.first & 31] == STEEL_COLOR_GROUPS) ++plan.first;
+}
+#endif
+
 kernel void steel_solve_plan(constant Params& P [[buffer(0)]],
                              const device int* rowCount [[buffer(1)]],
                              const device int* rowType [[buffer(2)]],
@@ -9293,8 +9342,13 @@ kernel void steel_solve_plan(constant Params& P [[buffer(0)]],
                              const device uint* treeRows [[buffer(6)]],
                              device int2* units [[buffer(7)]],
                              device int* unitCount [[buffer(8)]],
+#if STEEL_COLOR_GROUPS > 1
+                             const device int* dofArticulation [[buffer(9)]],
+                             const device ClosureRowInfo* closureInfo [[buffer(10)]],
+#endif
                              uint w [[thread_position_in_grid]]) {
-    if (w >= P.worldCount)
+    // An aborted sparse pass may not have materialized all row metadata.
+    if (w >= P.worldCount || steel_sparse_aborted(P))
         return;
     const int m = rowCount[w];
     int bilEnd = 0;
@@ -9307,10 +9361,15 @@ kernel void steel_solve_plan(constant Params& P [[buffer(0)]],
         }
     }
     int count = 0;
-#if STEEL_MINOR_ROWS
-#define STEEL_UNIT_OUT(u) units[uint(u) * P.worldCount + w]
+#if STEEL_COLOR_GROUPS > 1
+    int bilStart = bilEnd;
+    SteelColorPlan plan = {};
+    device int2* colors = units + w * MAX_ROWS * STEEL_COLOR_GROUPS;
+#define STEEL_EMIT_UNIT(value) steel_plan_unit(plan, count, colors, rowBlockMeta + gi * 8, dofArticulation, value)
+#elif STEEL_MINOR_ROWS
+#define STEEL_EMIT_UNIT(value) units[uint(count++) * P.worldCount + w] = value
 #else
-#define STEEL_UNIT_OUT(u) units[w * MAX_ROWS + uint(u)]
+#define STEEL_EMIT_UNIT(value) units[w * MAX_ROWS + uint(count++)] = value
 #endif
     for (int i = 0; i < m;) {
         uint gi = w * MAX_ROWS + i;
@@ -9324,13 +9383,18 @@ kernel void steel_solve_plan(constant Params& P [[buffer(0)]],
 #endif
         int t = rowType[gi];
         if (steel_closure_row(t)) {
+#if STEEL_COLOR_GROUPS > 1
+            bilStart = i;
+            i = bilEnd;
+#else
             i = clamp(rowParent[gi], i + 1, bilEnd);
+#endif
             continue;
         }
         // steel_solve_row's dispatch, row for row.
 #if STEEL_COUPLED_MODE
         if (steel_coupled_point(i, m, gi, rowType, rowBlockMeta) && rowDiag[gi] > P.cfm * 4) {
-            STEEL_UNIT_OUT(count++) = int2(UNIT_CONTACT_CONE | (i << 3), i);
+            STEEL_EMIT_UNIT(int2(UNIT_CONTACT_CONE | (i << 3), i));
             i += 3;
             continue;
         }
@@ -9342,7 +9406,7 @@ kernel void steel_solve_plan(constant Params& P [[buffer(0)]],
         if (t == ROW_PATCH_MOMENT || t == ROW_PATCH_TIPPING) {
             int parent = rowParent[gi], moment = parent + (P.frictionEnabled ? 3 : 1);
             if (i == moment) {
-                STEEL_UNIT_OUT(count++) = int2((P.frictionEnabled ? UNIT_NORMALS_FRICTION : UNIT_NORMALS) | (i << 3), parent);
+                STEEL_EMIT_UNIT(int2((P.frictionEnabled ? UNIT_NORMALS_FRICTION : UNIT_NORMALS) | (i << 3), parent));
                 i += P.frictionEnabled ? 3 : 2;
                 continue;
             }
@@ -9353,22 +9417,36 @@ kernel void steel_solve_plan(constant Params& P [[buffer(0)]],
             uint patchMoment = w * MAX_ROWS + parent + 3;
             if (offset == 1 && parent + 5 < m && rowParent[w * MAX_ROWS + parent + 5] == parent
                 && (rowType[patchMoment] == ROW_PATCH_MOMENT || rowType[patchMoment] == ROW_PATCH_TIPPING)) {
-                STEEL_UNIT_OUT(count++) = int2(UNIT_PATCH_FRICTION | (i << 3), parent);
+                STEEL_EMIT_UNIT(int2(UNIT_PATCH_FRICTION | (i << 3), parent));
                 i += 2;
                 continue;
             }
             if (steel_tangent_pair(gi, w * MAX_ROWS, m, rowType, rowParent, rowDiag, rowBlockMeta)) {
-                STEEL_UNIT_OUT(count++) = int2(UNIT_TANGENTS | (i << 3), parent);
+                STEEL_EMIT_UNIT(int2(UNIT_TANGENTS | (i << 3), parent));
                 i += 2;
                 continue;
             }
         }
         if (rowDiag[gi] > P.cfm * 4)
-            STEEL_UNIT_OUT(count++) = int2(UNIT_SCALAR | (i << 3), 0);
+            STEEL_EMIT_UNIT(int2(UNIT_SCALAR | (i << 3), 0));
         i++;
     }
     unitCount[w] = count;
-#undef STEEL_UNIT_OUT
+#if STEEL_COLOR_GROUPS > 1
+    // Closure priority is a separate range. Never schedule a block already
+    // factored by the direct solver, even on a mixed direct/iterative model.
+    plan.first = count;
+    for (int i = bilStart; i < bilEnd;) {
+        uint gi = w * MAX_ROWS + i;
+        int end = clamp(rowParent[gi], i + 1, bilEnd);
+        int closure = rowBlockMeta[8 * gi + 5];
+        if (!closureInfo[closure].meta.z)
+            STEEL_EMIT_UNIT(int2(i, end));
+        i = end;
+    }
+    unitCount[P.worldCount + 2 + w] = count;
+#endif
+#undef STEEL_EMIT_UNIT
 }
 
 #if STEEL_DRIVE_VELOCITY_LIMITS
@@ -9394,6 +9472,12 @@ inline void steel_clamp_driven_speeds(int m, uint w, int dofBase, uint lane,
     }
 }
 #endif
+
+// A worker sees rows in color order, which need not be their original
+// order. Break ties by row both locally and across SIMD groups.
+inline bool steel_friction_peak(float squared, int pair, float peakSquared, int peakPair) {
+    return squared > peakSquared || (squared == peakSquared && pair < peakPair);
+}
 
 template <int Lanes = 32, typename Velocity, typename Scratch, typename Lambdas, typename RM, typename RJ, typename RY, typename RF, typename RI, typename Units>
 inline void steel_gs_iterations(int m,
@@ -9424,7 +9508,12 @@ inline void steel_gs_iterations(int m,
 #if STEEL_HAS_NESTEROV
                                 , device float* history
 #endif
+#if STEEL_COLOR_GROUPS > 1
+                                , uint worker, int closureEnd
+#endif
                                 ) {
+#if STEEL_COLOR_GROUPS <= 1
+    constexpr uint worker = 0;
     // Bilateral rows are contiguous (built between limits and contacts);
     // locate the range once for the priority sweeps.
     int bilStart = m, bilEnd = 0;
@@ -9437,8 +9526,9 @@ inline void steel_gs_iterations(int m,
         }
     }
 
-    // Rows remain ordered within each world. The SIMD-group variant spreads
-    // DOFs across lanes; the packed variant owns all coordinates on one lane.
+#endif
+    // Within each dependent stream the SIMD group spreads DOFs across
+    // lanes. The packed variant owns all coordinates on one lane.
     // Closure priority remains the explicit closure-only budget.
     // Point-frame masks are consumed at the next substep, unlike patch slip
     // state used within this solve. Only the final sweep needs to publish them.
@@ -9454,7 +9544,7 @@ inline void steel_gs_iterations(int m,
 #endif
     device float* extrapolation = previous + MAX_ROWS * historyStride;
     int momentumStep = 0;
-    if (P.nesterovMomentum != 0) {
+    if (worker == 0 && P.nesterovMomentum != 0) {
         for (int i = int(lane); i < m; i += Lanes) {
             previous[i * historyStride] = rowLambda[w * MAX_ROWS + i];
             extrapolation[i * historyStride] = 0.0f;
@@ -9471,7 +9561,7 @@ inline void steel_gs_iterations(int m,
     for (uint iter = 0; iter < iterations; iter++) {
         float sweepMaxDv = 0.0f;
 #if STEEL_HAS_NESTEROV
-        if (P.nesterovMomentum != 0 && iter > 0) {
+        if (worker == 0 && P.nesterovMomentum != 0 && iter > 0) {
             float alignment = 0;
             for (int i = int(lane); i < m; i += Lanes) {
                 float impulse = rowLambda[w * MAX_ROWS + i];
@@ -9514,11 +9604,21 @@ inline void steel_gs_iterations(int m,
         float peakSquared = 0;
         bool reversed = false;
         bool lastSweep = iter + 1 == iterations || P.convergenceEpsilon > 0.0f;
+#if STEEL_COLOR_GROUPS > 1
+        for (int u = 0; u < unitCount; ++u) {
+            // All workers visit every barrier, including empty slots. Publish
+            // the preceding color's velocity, impulse and friction state.
+            threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+            int2 unit = units[(w * MAX_ROWS + u) * STEEL_COLOR_GROUPS + worker];
+            if (unit.x < 0) continue;
+            int kind = unit.x & 7, i = unit.x >> 3, parent = unit.y;
+#else
         int2 nextUnit = unitCount > 0 ? units[w * MAX_ROWS] : int2(0);
         for (int u = 0; u < unitCount; u++) {
             int2 unit = nextUnit;
             int kind = unit.x & 7, i = unit.x >> 3, parent = unit.y;
             nextUnit = units[w * MAX_ROWS + min(u + 1, unitCount - 1)];
+#endif
 #if STEEL_LATE_FRICTION
             if (!P.velocityPass && iter < P.frictionStart) {
                 int type = rowType[w * MAX_ROWS + i];
@@ -9543,7 +9643,7 @@ inline void steel_gs_iterations(int m,
                         float2 twoSweeps = delta + previousDelta;
                         reversed = dot(twoSweeps, twoSweeps) < 0.25f * min(squared, dot(previousDelta, previousDelta));
                     }
-                    if (squared > peakSquared) {
+                    if (steel_friction_peak(squared, i, peakSquared, peakPair)) {
                         peakSquared = squared;
                         peakPair = i;
                         peakDelta = delta;
@@ -9571,14 +9671,57 @@ inline void steel_gs_iterations(int m,
                                                       rowLambda, patchAnchors, patchSupport, v, sweepMaxDv);
             }
         }
+#if STEEL_COLOR_GROUPS > 1
+        // One world-wide two-cycle detector. Reuse closure scratch between
+        // phases. At most four workers need 20 floats for this reduction.
+#if !STEEL_COUPLED_MODE
+        if (P.newtonFriction && !P.velocityPass && !relaxFriction) {
+            if (lane == 0) {
+                threadgroup float* p = closureScratch + 12 + 5 * worker;
+                p[0] = peakSquared;
+                p[1] = as_type<float>(peakPair);
+                p[2] = peakDelta.x;
+                p[3] = peakDelta.y;
+                p[4] = float(reversed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int k = 0; k < STEEL_COLOR_GROUPS; ++k) {
+                threadgroup float* p = closureScratch + 12 + 5 * k;
+                int pair = as_type<int>(p[1]);
+                // The first maximum in row order wins, as in the serial sweep.
+                if (steel_friction_peak(p[0], pair, peakSquared, peakPair)) {
+                    peakSquared = p[0];
+                    peakPair = pair;
+                    peakDelta = float2(p[2], p[3]);
+                }
+                reversed |= p[4] != 0;
+            }
+        }
+#endif
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+#endif
         relaxFriction |= reversed;
         previousPair = peakPair;
         previousDelta = peakDelta;
         // One normal closure block pass finishes the full iteration, after
         // contacts, so contact impulses cannot be its final writer. Further
         // passes remain exactly the public closureExtraIters budget.
-        if (bilStart < bilEnd
-        ) {
+#if STEEL_COLOR_GROUPS > 1
+        if (unitCount < closureEnd) {
+            for (uint e = 0; e <= P.closureExtraIters; ++e) {
+                for (int u = unitCount; u < closureEnd; ++u) {
+                    int2 block = units[(w * MAX_ROWS + u) * STEEL_COLOR_GROUPS + worker];
+                    if (block.x >= 0) {
+                        steel_solve_closure_block<Lanes>(block.x, block.y, w, dofBase, lane, P, rowBlockMeta,
+                            rowJ, rowY, rowDiag, rowRhs, rowMu, rowLambda, closureFactors, v,
+                            closureScratch + 12 * worker, sweepMaxDv);
+                    }
+                    threadgroup_barrier(STEEL_SOLVE_FENCE);
+                }
+            }
+        }
+#else
+        if (bilStart < bilEnd) {
             for (uint e = 0; e <= P.closureExtraIters; e++) {
                 for (int i = bilStart; i < bilEnd;) {
                     uint gi = w * MAX_ROWS + i;
@@ -9594,11 +9737,20 @@ inline void steel_gs_iterations(int m,
                 }
             }
         }
+#endif
 #if STEEL_DRIVE_VELOCITY_LIMITS
-        steel_clamp_driven_speeds<Lanes>(m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowType, v, sweepMaxDv);
+        if (worker == 0)
+            steel_clamp_driven_speeds<Lanes>(m, w, dofBase, lane, P, rowBlockMeta, rowJ, rowY, rowType, v, sweepMaxDv);
 #endif
         if (P.convergenceEpsilon > 0.0f && (P.velocityPass != 0 || iter >= P.frictionStart)) {
-            if (steel_lane_max<Lanes>(sweepMaxDv) <= P.convergenceEpsilon)
+            float maxDv = steel_lane_max<Lanes>(sweepMaxDv);
+#if STEEL_COLOR_GROUPS > 1
+            if (lane == 0) closureScratch[32 + worker] = maxDv;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int k = 0; k < STEEL_COLOR_GROUPS; ++k)
+                maxDv = max(maxDv, closureScratch[32 + k]);
+#endif
+            if (maxDv <= P.convergenceEpsilon)
                 break;
         }
     }
@@ -9711,7 +9863,11 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
                            uint lane [[thread_index_in_simdgroup]],
                            uint simdInTg [[simdgroup_index_in_threadgroup]],
                            uint simdsPerTg [[simdgroups_per_threadgroup]]) {
-#if STEEL_SERIAL_WORLD_DOFS > 0
+#if STEEL_COLOR_GROUPS > 1
+    uint w = tgid;
+    constexpr int lanes = 32;
+    constexpr uint worldInTg = 0;
+#elif STEEL_SERIAL_WORLD_DOFS > 0
     uint w = threadIndex;
     const uint hardwareLane = lane;
     lane = 0;
@@ -9758,13 +9914,22 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
     threadgroup float* v = sV + int(worldInTg) * nD;
     threadgroup float* closureScratch = sClosure + int(worldInTg) * 48;
 #endif
-    for (int d = int(lane); d < nD; d += lanes)
-        v[d] = vOut[dofBase + d];
-    if (lanes > 1)
-        simdgroup_barrier(STEEL_SOLVE_FENCE);
+#if STEEL_COLOR_GROUPS > 1
+    const bool leader = simdInTg == 0;
+#else
+    constexpr bool leader = true;
+#endif
+    if (leader) {
+        for (int d = int(lane); d < nD; d += lanes)
+            v[d] = vOut[dofBase + d];
+        if (lanes > 1)
+            simdgroup_barrier(STEEL_SOLVE_FENCE);
 #if STEEL_FACTOR_ROWS
-    steel_factor_velocity<lanes>(true, v, dofBase, nD, lane, dofArticulation, artDofStart, artDofCount, artLStart,
-                                 Lbuf);
+        steel_factor_velocity<lanes>(true, v, dofBase, nD, lane, dofArticulation, artDofStart, artDofCount, artLStart,
+                                     Lbuf);
+#endif
+    }
+#if STEEL_FACTOR_ROWS
     // Rows in factor coordinates are their own response: J is Z.
     const device float* rowJ = rowY;
 #else
@@ -9800,15 +9965,17 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
     device float* lambdas = rowLambda;
 #else
     threadgroup float* worldLambdas = sLambda + int(worldInTg) * MAX_ROWS;
-    for (int i = int(lane); i < m; i += lanes)
-        worldLambdas[i] = rowLambda[w * MAX_ROWS + i];
-    simdgroup_barrier(STEEL_SOLVE_FENCE);
+    if (leader) {
+        for (int i = int(lane); i < m; i += lanes)
+            worldLambdas[i] = rowLambda[w * MAX_ROWS + i];
+        simdgroup_barrier(STEEL_SOLVE_FENCE);
+    }
     SteelWorldLambdas lambdas = {worldLambdas, w * MAX_ROWS};
 #endif
     // Consume seeded impulses directly in the on-chip world velocity. A
     // separate warm-apply kernel would write these values to device memory
     // only for this kernel to gather them again.
-    if (P.velocityPass == 0 && P.positionPhase == 0) {
+    if (leader && P.velocityPass == 0 && P.positionPhase == 0) {
         for (int i = 0; i < m; i++) {
             uint gi = w * MAX_ROWS + i;
 #if STEEL_HAS_CONTACT_TREE
@@ -9839,6 +10006,9 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
 #if STEEL_HAS_NESTEROV
                                , momentumHistory
 #endif
+#if STEEL_COLOR_GROUPS > 1
+                               , simdInTg, unitCount[P.worldCount + 2 + w]
+#endif
                                );
 #else
     steel_gs_iterations<lanes>(m, w, dofBase, lane, iterations, P, rowBlockMeta, solveJ, solveRows, rowDiag, rowRhs,
@@ -9847,7 +10017,20 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
 #if STEEL_HAS_NESTEROV
                                , momentumHistory
 #endif
+#if STEEL_COLOR_GROUPS > 1
+                               , simdInTg, unitCount[P.worldCount + 2 + w]
+#endif
                                );
+#endif
+#if STEEL_COLOR_GROUPS > 1
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    if (!leader) {
+#if STEEL_COUNT_RESIDENT
+        if (simd_is_first())
+            atomic_fetch_sub_explicit(resident, 1u, memory_order_relaxed);
+#endif
+        return;
+    }
 #endif
     // Scatter the solved velocity and impulses back.
     if (lanes > 1)

@@ -11,19 +11,20 @@ import Solver
 enum NewtonSceneFolderLoader {
     /// Decode the folder and its geometry before choosing the solver's state and body layout.
     static func load(_ request: ContentLoadRequest, mode: SteelSolveMode = .serial) throws -> SimulationContent {
-        if mode == .colored && request.worlds != 1 {
-            throw ViewerError.invalidArgument("the colored step runs one world; \(request.worlds) were asked for")
-        }
         do {
             let scene = try SteelScene.load(from: request.url)
             let (description, issues) = try NewtonSceneConversion.description(of: scene, lenient: true)
             let images = try textures(of: scene, folder: scene.folder)
             var content: SimulationContent
-            switch mode {
-            case .serial:
-                content = try serial(scene, description, request, images, notes: issues.map(\.description))
-            case .colored:
+            if mode == .colored && scene.coloredResponse == .propagation {
+                guard request.worlds == 1 else {
+                    throw ViewerError.invalidArgument("colored propagation requires one world")
+                }
                 content = try colored(scene, description, request, images)
+            } else {
+                content = try compiled(scene, description, request, images, notes: issues.map(\.description))
+                content.mode = mode
+                if mode == .colored { content.articulatedContactResponse = .immediate }
             }
             try requireEvery(images, drawnIn: content.visuals)
             content.visuals.camera = camera(authored: content.visuals.camera)
@@ -36,7 +37,7 @@ enum NewtonSceneFolderLoader {
         }
     }
 
-    private static func serial(
+    private static func compiled(
         _ scene: SteelScene, _ description: SceneDescription, _ request: ContentLoadRequest,
         _ images: [String: VisualTexture], notes: [String]
     ) throws -> SimulationContent {
