@@ -75,13 +75,15 @@ struct SettingsPanel: View {
                     Text(Self.backendLabel($0)).tag($0)
                 }
             }
-            Picker(
-                "Contact response",
-                selection: Binding(
-                    get: { model.settings.articulatedContactResponse },
-                    set: { response in model.change { $0.articulatedContactResponse = response } })
-            ) {
-                ForEach(SteelArticulatedContactResponse.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            if case .model = model.content.source {
+                Picker(
+                    "Contact response",
+                    selection: Binding(
+                        get: { model.settings.articulatedContactResponse },
+                        set: { response in model.change { $0.articulatedContactResponse = response } })
+                ) {
+                    ForEach(SteelArticulatedContactResponse.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
             }
             Picker(
                 "Options",

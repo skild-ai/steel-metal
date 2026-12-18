@@ -31,21 +31,20 @@ extension steel_sim_desc {
         return limits
     }
 
-    func solverSettings(scene: SceneDescription.Solver?, mode: SteelSolveMode) throws -> (SteelArticulatedContactResponse, SteelOptions) {
+    func solverSettings(scene description: SceneDescription?, mode: SteelSolveMode) throws -> (SteelArticulatedContactResponse, SteelOptions) {
         let response: SteelArticulatedContactResponse
-        let automatic: SteelArticulatedContactResponse = mode == .colored ? .propagation : .immediate
+        let scene = description?.solver
+        let hasClosures = description?.joints.contains(where: \.isLoopClosure) == true
+        let automatic = mode.defaultResponse(
+            for: options_preset == STEEL_PRESET_SCENE ? scene?.options : nil, hasClosures: hasClosures)
         switch contact_response {
         case steel_contact_response(STEEL_RESPONSE_AUTO): response = automatic
         case steel_contact_response(STEEL_RESPONSE_SCENE):
             guard let scene else { throw SteelCError.invalid("scene response requires an imported model") }
-            response = scene.solveMode == mode ? scene.articulatedContactResponse : automatic
+            response = scene.solveMode == mode ? scene.response(hasClosures: hasClosures) : automatic
         case steel_contact_response(STEEL_RESPONSE_IMMEDIATE): response = .immediate
         case steel_contact_response(STEEL_RESPONSE_PROPAGATION): response = .propagation
         default: throw SteelCError.invalid("unknown contact response \(contact_response)")
-        }
-        if mode == .colored && response != .propagation {
-            throw SteelCError.invalid(
-                "colored solve mode requires the propagation contact response ('propagation' or 'auto'); 'immediate' is only available with solve_mode='serial'")
         }
         var options: SteelOptions
         switch options_preset {
@@ -105,7 +104,7 @@ extension steel_sim_desc {
 
         if let v = try nonNegativeFinite(speculative_contact_gap_max, name: "speculative_contact_gap_max") {
             options.speculativeContactGapMax = v > 0 ? v : nil
-        } else if options.speculativeContactGapMax == nil && mode == .serial {
+        } else if options.speculativeContactGapMax == nil && (mode == .serial || response == .immediate) {
             // Default normal-range velocity-gated speculative gap (1.5 cm) with normal-only
             // gating beyond 2 mm under Newton friction so non-touching speculative pairs do not spam friction rows.
             options.speculativeContactGapMax = 0.015

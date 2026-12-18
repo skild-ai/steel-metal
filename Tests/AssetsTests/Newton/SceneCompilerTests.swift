@@ -491,6 +491,59 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(compiled.model.dofCount, 6)
     }
 
+    func testColoredImmediateFolderAndSolverFactory() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal required") }
+        let url = ColoredFixtures.scene("linkages")
+        var json = try JSONSerialization.jsonObject(with: Data(contentsOf: url.appendingPathComponent("scene.json"))) as! JSON
+        var solver = json["solver"] as? JSON ?? [:]
+        solver["solve_mode"] = "colored"
+        json["solver"] = solver
+        json["steel_metal_solver"] = ["closureDirectSolve": true]
+        let scene = try SteelScene.load(
+            json: JSONSerialization.data(withJSONObject: json),
+            bin: Data(contentsOf: url.appendingPathComponent("scene.bin")), folder: url)
+        XCTAssertEqual(scene.coloredResponse, .immediate)
+        XCTAssertThrowsError(try ColoredSceneInput(newtonScene: scene))
+        let description = try NewtonSceneConversion.description(of: scene).description
+        XCTAssertThrowsError(try SceneCompiler.coloredInput(description))
+        // Selecting a loop-free local world restores the packed default. An
+        // inferred response on the whole folder must not become an override.
+        var mixed = try description.replicated(worlds: 2)
+        let bodies = mixed.bodies
+        mixed.joints.removeAll { $0.isLoopClosure && bodies[$0.child].world == 1 }
+        XCTAssertEqual(try SceneCompiler.compile(mixed.localWorld(0)).articulatedContactResponse, .immediate)
+        XCTAssertEqual(try SceneCompiler.compile(mixed.localWorld(1)).articulatedContactResponse, .propagation)
+        for source in [SceneContactSource.builtIn, .producer] {
+            var mechanism = description
+            if source == .builtIn {
+                // The fixture uses offset colliders. Isolate the linkage for the
+                // built-in contact path, and exercise the full scene on the producer.
+                mechanism.shapes = []
+                mechanism.excludedShapePairs = []
+            }
+            let compiled = try SceneCompiler.compile(mechanism, options: .init(contacts: source))
+            XCTAssertEqual(compiled.contactSource, source)
+            XCTAssertTrue(compiled.options.closureDirectSolve)
+            XCTAssertEqual(compiled.solveMode, .colored)
+            XCTAssertEqual(compiled.articulatedContactResponse, .immediate)
+            let outcome = try compiled.run(frames: 2, on: .metal)
+            XCTAssertTrue(outcome.finite)
+            XCTAssertThrowsError(try compiled.run(frames: 1, on: .cpu))
+            for response in [nil, .immediate] as [SteelArticulatedContactResponse?] {
+                let stepper = try SteelBackend.metal.makeSolver(
+                    model: compiled.model, state: compiled.initialState, options: compiled.options,
+                    capacity: compiled.capacity, mode: .colored, contacts: compiled.contacts,
+                    articulatedContactResponse: response)
+                XCTAssertFalse(stepper is ColoredSolver)
+                try stepper.advance(frames: 2, substeps: compiled.substeps, dt: Float(compiled.dt))
+                var result = compiled.initialState
+                stepper.download(into: &result)
+                XCTAssertEqual(result.q, outcome.state.q)
+                XCTAssertEqual(result.qd, outcome.state.qd)
+            }
+        }
+    }
+
     func testNewtonInitiallyDisabledLoopIsRetainedForRuntimeEditing() throws {
         let url = ColoredFixtures.scene("linkages")
         var json = try JSONSerialization.jsonObject(with: Data(contentsOf: url.appendingPathComponent("scene.json"))) as! JSON

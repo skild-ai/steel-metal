@@ -817,8 +817,7 @@ final class SteelSimulation {
         }
         guard desc.iterations >= 1 else { throw SteelCError.invalid("iterations must be at least 1") }
         let mode = try desc.resolvedSolveMode()
-        let useColored = mode == .colored
-        let (response, requestedOptions) = try desc.solverSettings(scene: builder.imported?.description.solver, mode: mode)
+        let (response, requestedOptions) = try desc.solverSettings(scene: builder.imported?.description, mode: mode)
         let familyLimits = try desc.constraintFamilyLimits() ?? requestedOptions.constraintFamilies
         if familyLimits?.propagation != nil && response != .propagation {
             throw SteelCError.invalid("propagation_constraint_max requires the propagation response")
@@ -840,7 +839,7 @@ final class SteelSimulation {
         case steel_failure_policy(STEEL_FAILURE_AUTO_RESET): policy = .autoReset
         default: throw SteelCError.invalid("unknown failure policy \(desc.failure_policy)")
         }
-        let configuration = SteelSolverConfiguration(articulatedContactResponse: response)
+        let configuration = SteelSolverConfiguration(solveMode: mode, articulatedContactResponse: response)
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw SteelCError(Int32(STEEL_ERROR_METAL), "no Metal device")
         }
@@ -854,7 +853,7 @@ final class SteelSimulation {
                     ? auto.maxContactPairsPerWorld : Int(desc.max_contact_pairs_per_world),
                 constraintFamilies: familyLimits)
         }
-        if useColored {
+        if mode == .colored && response == .propagation {
             guard collisionPairBudget == nil else { throw Self.unsupportedColored("collision pair budget") }
             guard desc.contacts == STEEL_CONTACTS_AUTO,
                 desc.failure_policy == STEEL_FAILURE_STRICT,
@@ -968,7 +967,7 @@ final class SteelSimulation {
         var model = try builder.makeModel(worlds: worlds, builtInShapes: !usePipeline)
         let resolvedConfiguration: SteelSolverConfiguration
         if desc.contact_response == steel_contact_response(STEEL_RESPONSE_AUTO),
-           hasCableLinks,
+           mode == .serial, hasCableLinks,
            model.closureBodyA.isEmpty
         {
             resolvedConfiguration = SteelSolverConfiguration(articulatedContactResponse: .propagation)
