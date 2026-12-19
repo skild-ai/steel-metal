@@ -377,6 +377,9 @@ def _load() -> ctypes.CDLL:
         "steel_sim_check_constraint_capacity": ([vp], st),
         "steel_sim_constraint_overflow": ([vp, P(ctypes.c_uint32), ctypes.c_uint32], st),
     })
+    # Optional ABI 10 extension. Older libraries can still use the original constructor.
+    if hasattr(lib, "steel_sim_create_with_closure_warmstart"):
+        sigs["steel_sim_create_with_closure_warmstart"] = ([vp, P(SimDesc), ctypes.c_int32, P(vp)], st)
     for name, (argtypes, restype) in sigs.items():
         fn = getattr(lib, name)
         fn.argtypes = argtypes

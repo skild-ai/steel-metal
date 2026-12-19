@@ -24,10 +24,11 @@ extension SceneSolverOptions {
 
 extension SteelScene {
     var requiresImmediateClosures: Bool {
-        guard let metal = document.metalSolver,
-            metal["closureDirectSolve"]?.boolValue == true || metal["closureEigenbasis"]?.boolValue == true
-        else { return false }
-        return joints.articulation.contains { $0 < 0 }
+        let metal = document.metalSolver
+        let warmStart = metal?["closureWarmStart"]?.boolValue ?? solver.bool("closure_warmstart") ?? false
+        let requiresImmediate = warmStart || metal?["closureDirectSolve"]?.boolValue == true
+            || metal?["closureEigenbasis"]?.boolValue == true
+        return requiresImmediate && joints.articulation.contains { $0 < 0 }
     }
 
     /// Response when a tool opens this folder in colored mode. A colored scene's
@@ -367,6 +368,7 @@ extension SceneCompiler {
         }
         o.contactFrictionGapMax = Float(number("contact_friction_gap_max") ?? .infinity)
         o.contactWarmStart = bool("contact_warmstart") ?? false
+        o.closureWarmStart = bool("closure_warmstart") ?? false
         o.contactWarmStartDecay = Float(number("contact_warmstart_decay") ?? 1)
         if !o.contactWarmStartDecay.isFinite || o.contactWarmStartDecay < 0 {
             try reject("contact_warmstart_decay", "expected a finite nonnegative scale")
@@ -416,6 +418,7 @@ extension SceneCompiler {
             "enable_joint_velocity_limits", "enable_restitution", "friction_mode", "friction_anchor_beta",
             "friction_combine", "restitution_combine", "contact_friction_scale",
             "contact_friction_position_iterations", "contact_friction_gap_max", "contact_warmstart", "contact_warmstart_decay",
+            "closure_warmstart",
             "free_rigid_torsional_friction", "free_rigid_rolling_friction",
             "contact_shared_anchor", "contact_friction_shared_anchor", "contact_torsion_device",
             "contact_compliance", "enable_joint_friction", "nesterov_momentum",

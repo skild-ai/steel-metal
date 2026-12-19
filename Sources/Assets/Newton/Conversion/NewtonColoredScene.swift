@@ -18,7 +18,7 @@ extension ColoredSceneInput {
     package init(newtonScene scene: SteelScene, responseOverride: SteelArticulatedContactResponse?) throws {
         guard !scene.requiresImmediateClosures else {
             throw ColoredSceneError.unsupported(
-                "closureDirectSolve and closureEigenbasis require immediate response for scenes with loops")
+                "closureWarmStart, closureDirectSolve and closureEigenbasis require immediate response for scenes with loops")
         }
         self.init(name: scene.folder.lastPathComponent)
         let document = scene.document, bodies = scene.bodies, joints = scene.joints
@@ -400,6 +400,7 @@ extension ColoredSceneInput.Options {
             "torsional_rolling_friction_creep_speed", "free_rigid_torsional_friction",
             "free_rigid_rolling_friction", "enable_restitution", "restitution_velocity_threshold",
             "contact_compliance", "contact_regularization", "contact_warmstart", "contact_warmstart_decay",
+            "closure_warmstart", // checked against the topology before packing
             "baumgarte", "cfm", "relaxation", "contact_speculative_scale", "contact_gap_gate",
             "speculative_contact_gap_max", "contact_matching", "contact_matching_pos_threshold",
             "contact_matching_normal_dot_threshold", "contact_matching_body_frame",

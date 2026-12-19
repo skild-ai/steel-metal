@@ -96,11 +96,19 @@ public func steelSimCreate(
     _ model: OpaquePointer?, _ desc: UnsafePointer<steel_sim_desc>?,
     _ out: UnsafeMutablePointer<OpaquePointer?>?
 ) -> steel_status {
+    steelSimCreateWithClosureWarmStart(model, desc, -1, out)
+}
+
+@_cdecl("steel_sim_create_with_closure_warmstart")
+public func steelSimCreateWithClosureWarmStart(
+    _ model: OpaquePointer?, _ desc: UnsafePointer<steel_sim_desc>?,
+    _ closureWarmStart: Int32, _ out: UnsafeMutablePointer<OpaquePointer?>?
+) -> steel_status {
     steelCall {
         let builder = try unbox(model, SteelModelBuilder.self)
         guard let desc, let out else { throw SteelCError.invalid("desc or out is null") }
         out.pointee = nil
-        out.pointee = box(try SteelSimulation(builder: builder, desc: desc.pointee))
+        out.pointee = box(try SteelSimulation(builder: builder, desc: desc.pointee, closureWarmStart: closureWarmStart))
     }
 }
 

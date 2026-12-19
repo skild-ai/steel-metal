@@ -2351,7 +2351,16 @@ struct ClosureRowInfo {
     int4 meta;     // x: world, y: firstRow (-1 if inactive), z: directFactored (0/1), w: sleepingSkip (0/1)
     float4 scale0; // row normalization scales 0..3 (inverse row norm when eigenbasis active, else 1)
     float4 scale1; // row normalization scales 4..5 in xy, pad in zw
+#if STEEL_WARM_CLOSURES
+    float3 basis[6]; // rows of E, including the final Jacobi refinement
+#endif
 };
+
+#if STEEL_WARM_CLOSURES
+inline float steel_closure_scale(const device ClosureRowInfo& info, int a) {
+    return a < 4 ? info.scale0[a] : info.scale1[a - 4];
+}
+#endif
 
 inline bool steel_sleep_endpoint_at_rest(
     int art,
@@ -3679,6 +3688,13 @@ inline void steel_write_closure_rows(int c,
     int closureStart = count;
     int closureRows = steel_closure_row_count(rotationKind, impedance);
     int closureEnd = closureStart + closureRows;
+#if STEEL_WARM_CLOSURES
+    for (int a = 0; a < closureRows; ++a) {
+        float3 axis = 0;
+        axis[a % 3] = 1;
+        rowInfo.basis[a] = axis;
+    }
+#endif
 #if STEEL_HAS_CABLE_CLOSURES
     if (rotationKind == 3) {
         float3 pA = bodyA >= 0 ? xpoint(bodyQ[bodyA], closures[c].rA.xyz) : closures[c].rA.xyz;
@@ -3765,6 +3781,9 @@ inline void steel_write_closure_rows(int c,
                 rowMu[gi] = 1.0f / (P.dt * dEff);
                 rowTargetVel[gi] = -(ke * eLin[axis]) / dEff;
             } else {
+#if STEEL_WARM_CLOSURES
+                rowInfo.basis[axis] = 0;
+#endif
                 rowMu[gi] = 1.0f;
                 rowTargetVel[gi] = 0.0f;
             }
@@ -3811,6 +3830,9 @@ inline void steel_write_closure_rows(int c,
                 rowMu[gi] = 1.0f / (P.dt * dEff);
                 rowTargetVel[gi] = -(ke * eAng[axis] + dahl.x) / dEff;
             } else {
+#if STEEL_WARM_CLOSURES
+                rowInfo.basis[3 + axis] = 0;
+#endif
                 rowMu[gi] = 1.0f;
                 rowTargetVel[gi] = 0.0f;
             }
@@ -4041,6 +4063,10 @@ inline void steel_write_closure_rows(int c,
                 E[1][q] = c2 * u + s2 * v;
                 E[2][q] = -s2 * u + c2 * v;
             }
+#if STEEL_WARM_CLOSURES
+            for (int r = 0; r < 3; ++r)
+                rowInfo.basis[grp * 3 + r] = float3(E[r][0], E[r][1], E[r][2]);
+#endif
             float n0 = 0.f, n1 = 0.f, n2 = 0.f;
             for (int slot = 0; slot < 2; slot++) {
                 const int width = slot == 0 ? w0 : w1;
@@ -4096,6 +4122,10 @@ inline void steel_write_closure_rows(int c,
                 if (h01 != 0.f || h00 != h11) th += 0.5f * atan2(2.f * h01, h00 - h11);
             }
             float cs = cos(th), sn = sin(th);
+#if STEEL_WARM_CLOSURES
+            rowInfo.basis[3] = float3(cs, sn, 0);
+            rowInfo.basis[4] = float3(-sn, cs, 0);
+#endif
             float n3 = 0.f, n4 = 0.f;
             for (int slot = 0; slot < 2; slot++) {
                 const int width = slot == 0 ? w0 : w1;
@@ -7563,8 +7593,13 @@ kernel void steel_prepare_closures(constant Params& P [[buffer(0)]],
                                    const device int* rowParent [[buffer(9)]],
                                    const device ClosureRowInfo* closureRowStart [[buffer(17)]],
                                    device float* closureFactors [[buffer(18)]],
+#if STEEL_WARM_CLOSURES
+                                   const device float* warmStore [[buffer(19)]],
+                                   device float* rowLambda [[buffer(20)]],
+#endif
                                    uint c [[threadgroup_position_in_grid]],
                                    uint lane [[thread_index_in_simdgroup]]) {
+    if (steel_sparse_aborted(P)) return;
     int4 location = closureRowStart[c].meta;
     uint w = uint(location.x);
     int first = location.y;
@@ -7646,6 +7681,19 @@ kernel void steel_prepare_closures(constant Params& P [[buffer(0)]],
     for (int k = int(lane); k < n * n; k += 32) {
         closureFactors[c * 36 + k] = A[k];
     }
+#if STEEL_WARM_CLOSURES
+    // J' = diag(scale) E J. Project the stored canonical load into the
+    // final local factor, never seeding a dropped pivot. K6 realizes it once.
+    int a = int(lane);
+    if (a < n && A[a * n + a] > 0) {
+        const device ClosureRowInfo& info = closureRowStart[c];
+        float scale = steel_closure_scale(info, a);
+        int gi = w * MAX_ROWS + first + a;
+        int j = rowBlockMeta[gi * 8 + 4] - a % 3;
+        float3 load = float3(warmStore[j], warmStore[j + 1], warmStore[j + 2]);
+        rowLambda[gi] = scale > 0 ? dot(info.basis[a], load) * P.dt / scale : 0;
+    }
+#endif
 }
 
 #ifndef STEEL_WORLD_LANES
@@ -10157,6 +10205,10 @@ kernel void steel_warm_seed(constant Params& P [[buffer(0)]],
     int id = rowBlockMeta[gi * 8 + 4];
     float lambda = (P.contactWarmStart != 0 && id >= 0) ? warmStore[id] : 0.0f;
     int type = rowType[gi];
+#if STEEL_WARM_CLOSURES
+    // The closure tail now holds forces. The final block factor seeds them.
+    if (steel_closure_row(type)) lambda = 0;
+#endif
     // Limits and drives have a stable prefix. Both full and per-world resets
     // clear this position-pass snapshot along with contact history.
     if (type == ROW_DRIVE)
@@ -10222,7 +10274,7 @@ kernel void steel_warm_store(constant Params& P [[buffer(0)]],
                              device float* warmStore [[buffer(4)]],
                              device float* positionLambda [[buffer(5)]],
                              uint tid [[thread_position_in_grid]]) {
-    if ((P.mappedMaxRows < MAX_ROWS || P.pairSlotStride > 0 || P.mappedTotalPairs > 0) && rowCount[4 * P.worldCount] != 0)
+    if (steel_sparse_aborted(P))
         return;
     uint i = tid / P.worldCount;
     uint w = tid - i * P.worldCount;
@@ -10242,7 +10294,7 @@ kernel void steel_newton_warm_store(constant Params& P [[buffer(0)]],
                                      const device int* meta [[buffer(1)]], const device int* count [[buffer(2)]],
                                      const device int* type [[buffer(3)]], const device float* lambda [[buffer(4)]],
                                      device float* store [[buffer(5)]], uint tid [[thread_position_in_grid]]) {
-    if ((P.mappedMaxRows < MAX_ROWS || P.pairSlotStride > 0 || P.mappedTotalPairs > 0) && count[4 * P.worldCount] != 0)
+    if (steel_sparse_aborted(P))
         return;
     uint i = tid / P.worldCount;
     uint w = tid - i * P.worldCount;
@@ -10292,6 +10344,8 @@ kernel void steel_fracture_closures(constant Params& P [[buffer(0)]],
                                     device float* warmStore [[buffer(2)]],
                                     const device ClosureRowInfo* closureRowStart [[buffer(3)]],
                                     uint c [[thread_position_in_grid]]) {
+    // An aborted row build leaves the previous step's history untouched.
+    if (steel_sparse_aborted(P)) return;
     float threshold = closures[c].fracture.x;
     if (threshold < 0 || closures[c].fracture.z != 0)
         return;
@@ -10320,10 +10374,47 @@ kernel void steel_fracture_closures(constant Params& P [[buffer(0)]],
 }
 #endif
 
+#if STEEL_WARM_CLOSURES
+// Keep Eᵀ diag(scale) λ / dt in the existing six world-local history slots.
+// Linear and angular cable loads remain conjugate to their material strains.
+// One thread owns a closure so a basis change cannot race another axis.
+kernel void steel_store_closure_loads(constant Params& P [[buffer(0)]],
+                                      const device ClosureGPU* closures [[buffer(1)]],
+                                      device float* warmStore [[buffer(2)]],
+                                      const device ClosureRowInfo* infos [[buffer(3)]],
+                                      const device int* rowParent [[buffer(4)]],
+                                      const device float* factors [[buffer(5)]],
+                                      uint c [[thread_position_in_grid]]) {
+    if (steel_sparse_aborted(P)) return;
+    const device ClosureRowInfo& info = infos[c];
+    int id = closures[c].meta.w;
+    int first = info.meta.y;
+    int n = 0;
+    if (first >= 0 && info.meta.z == 0 && closures[c].fracture.z == 0)
+        n = rowParent[info.meta.x * MAX_ROWS + first] - first;
+    for (int offset = 0; offset < 6; offset += 3) {
+        float3 load = 0;
+        for (int a = offset; a < min(n, offset + 3); ++a) {
+            if (factors[c * 36 + a * n + a] > 0)
+                load += info.basis[a] * (warmStore[id + a] * steel_closure_scale(info, a) / P.dt);
+        }
+        for (int k = 0; k < 3; ++k) warmStore[id + offset + k] = load[k];
+    }
+}
+#endif
+
 kernel void steel_fill_zero(device float* buf [[buffer(0)]],
                             constant uint& count [[buffer(1)]],
                             uint tid [[thread_position_in_grid]]) {
     if (tid < count)
+        buf[tid] = 0;
+}
+
+kernel void steel_fill_zero_unless_grown(device float* buf [[buffer(0)]],
+                                         constant uint& count [[buffer(1)]],
+                                         const device int* sparseGrowFlag [[buffer(2)]],
+                                         uint tid [[thread_position_in_grid]]) {
+    if (tid < count && *sparseGrowFlag == 0)
         buf[tid] = 0;
 }
 
@@ -10382,7 +10473,7 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
         return;
     // If sparse mapped row capacity overflowed below the virtual MAX_ROWS cap,
     // abort integration before mutating state so the host can map pages and replay.
-    if ((P.mappedMaxRows < MAX_ROWS || P.pairSlotStride > 0 || P.mappedTotalPairs > 0) && rowCount[4 * P.worldCount] != 0)
+    if (steel_sparse_aborted(P))
         return;
     const uint world = uint(artWorld[art]);
     // The first articulation records this world's first overflow. This

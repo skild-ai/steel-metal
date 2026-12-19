@@ -35,6 +35,7 @@ final class SceneFolderSolverTests: XCTestCase {
         custom.solver.options.contactSpeculativeScale = 0.75
         custom.solver.options.velocityLimitActivationFraction = 0.57
         custom.solver.options.contactWarmStart = false
+        custom.solver.options.closureWarmStart = true
         custom.solver.options.impactModel = .steelBias
         custom.solver.options.frictionModel = .newtonFixedNormal
         custom.solver.options.massMatrixRelativeLoad = 0.003
@@ -63,6 +64,7 @@ final class SceneFolderSolverTests: XCTestCase {
             XCTAssertNotNil(native["massMatrixRelativeLoad"])
             XCTAssertNil(native["beta"])
             XCTAssertNil(native["contactWarmStart"])
+            XCTAssertEqual(native["closureWarmStart"], before.closureWarmStart ? .bool(true) : nil)
         }
     }
 
@@ -91,6 +93,7 @@ final class SceneFolderSolverTests: XCTestCase {
         XCTAssertEqual(legacy.contactSpeculativeScale, 1)
         XCTAssertEqual(legacy.velocityLimitActivationFraction, 0)
         XCTAssertFalse(legacy.contactWarmStart)
+        XCTAssertFalse(legacy.closureWarmStart)
         XCTAssertEqual(legacy.frictionModel, .newtonFixedNormal)
         XCTAssertEqual(legacy.massMatrixRelativeLoad, 0)
     }

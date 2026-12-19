@@ -13,7 +13,7 @@ from typing import Any, Mapping, Optional, Sequence, Union
 import numpy as np
 
 from . import _dlpack, _native as native
-from .errors import InvalidArgumentError, UnsupportedModelError
+from .errors import InvalidArgumentError, NotAvailableError, UnsupportedModelError
 from .model import Model
 from .randomization import WorldParameters, model_dofs
 
@@ -266,6 +266,13 @@ class Sim:
     all n substeps, and ``step(1)`` exposes the state for the next control update.
     See Documentation/PythonAPI.md for colored mode's feature limits.
 
+    ``closure_warmstart=True`` transports the previous substep's physical loads
+    to the current iterative loop and cable closure rows, with or without
+    contact warm starts. It requires immediate response on models with loops.
+    Directly factored closures do not use a seed. ``False`` keeps legacy behavior,
+    where ``contact_warmstart=True`` can reuse raw closure rows. ``None`` inherits
+    the preset (off by default).
+
     Solver configuration (Newton's names, Documentation/Modes.md):
     ``contact_response`` "immediate" or "propagation", ``preset`` "default"
     (Newton ``SolverSteel``'s defaults) or "scene" (an imported model's solver
@@ -314,6 +321,7 @@ class Sim:
                  free_rigid_torsional_friction: Optional[float] = None, free_rigid_rolling_friction: Optional[float] = None,
                  contact_compliance: Optional[bool] = None,
                  contact_warmstart: Optional[bool] = None, contact_warmstart_decay: Optional[float] = None,
+                 closure_warmstart: Optional[bool] = None,
                  friction_anchor_beta: Optional[float] = None, contact_friction_position_iterations: Optional[int] = None,
                  contact_friction_gap_max: Optional[float] = None, contact_gap_gate: Optional[float] = None,
                  joint_limit_activation_gap: Optional[float] = None,
@@ -339,6 +347,8 @@ class Sim:
             solve_mode = getattr(model, "preferred_solve_mode", "serial") if preset == "scene" else "serial"
         if solve_mode not in native.SOLVE_MODE:
             raise InvalidArgumentError("solve_mode must be 'serial' or 'colored'")
+        if closure_warmstart is not None and not isinstance(closure_warmstart, (bool, np.bool_)):
+            raise InvalidArgumentError("closure_warmstart must be True, False, or None")
         if isinstance(substeps, bool) or int(substeps) < 1:
             raise InvalidArgumentError("substeps must be at least 1")
         if isinstance(worlds, bool) or worlds < 1:
@@ -445,7 +455,13 @@ class Sim:
         model_handle = model._build()
         try:
             handle = ctypes.c_void_p()
-            native.check(native.lib.steel_sim_create(model_handle, ctypes.byref(desc), ctypes.byref(handle)))
+            if closure_warmstart is None:
+                native.check(native.lib.steel_sim_create(model_handle, ctypes.byref(desc), ctypes.byref(handle)))
+            else:
+                create = getattr(native.lib, "steel_sim_create_with_closure_warmstart", None)
+                if create is None:
+                    raise NotAvailableError("closure_warmstart requires a newer build of SteelC")
+                native.check(create(model_handle, ctypes.byref(desc), int(closure_warmstart), ctypes.byref(handle)))
         finally:
             model._release(model_handle)
         self._handle = handle

@@ -34,7 +34,7 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
         "fuse_joint_velocity_limits": .bool,
         "contact_regularization": .number, "contact_compliance": .bool, "enable_restitution": .bool,
         "restitution_velocity_threshold": .number, "friction_anchor_beta": .number,
-        "contact_warmstart": .bool, "contact_warmstart_decay": .number,
+        "contact_warmstart": .bool, "contact_warmstart_decay": .number, "closure_warmstart": .bool,
         "friction_mode": .string, "drive_mode": .string, "velocity_drive_mode": .string,
         "contact_response": .string, "row_schedule": .string, "propagation_color_order": .string,
         "friction_combine": .string, "restitution_combine": .string,

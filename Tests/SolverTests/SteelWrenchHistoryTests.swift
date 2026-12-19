@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
 
+import Metal
 import XCTest
 import simd
 import Scene
@@ -78,11 +79,31 @@ final class SteelWrenchHistoryTests: XCTestCase {
                         } else {
                             try cpu.step(&state, contacts: contacts, dt: 0.004)
                         }
-                        let jacobian = gpu?.bRowJ.contents().assumingMemoryBound(to: Float.self) ?? cpu.rows[0].J
+                        let rowCount = fromPatch ? (friction ? 6 : 4) : (friction ? 12 : 4)
                         let stride = gpu?.rowStride ?? cpu.rowStride
+                        // Sparse Jacobians are device-private. Read the emitted GPU rows
+                        // explicitly so a nil contents pointer cannot select the idle CPU.
+                        let snapshot: MTLBuffer?
+                        if let gpu {
+                            let bytes = rowCount * stride * MemoryLayout<Float>.stride
+                            let copy = try XCTUnwrap(gpu.device.makeBuffer(length: bytes, options: .storageModeShared))
+                            let command = try XCTUnwrap(gpu.queue.makeCommandBuffer())
+                            gpu.syncSparseMappings(to: command)
+                            let blit = try XCTUnwrap(command.makeBlitCommandEncoder())
+                            blit.copy(from: gpu.bRowJ, sourceOffset: 0, to: copy, destinationOffset: 0, size: bytes)
+                            blit.endEncoding()
+                            command.commit()
+                            command.waitUntilCompleted()
+                            XCTAssertEqual(command.status, .completed)
+                            snapshot = copy
+                        } else {
+                            snapshot = nil
+                        }
+                        defer { withExtendedLifetime(snapshot) {} }
+                        let jacobian = snapshot?.contents().assumingMemoryBound(to: Float.self) ?? cpu.rows[0].J
                         let metadata = gpu?.bRowBlockMeta.contents().assumingMemoryBound(to: Int32.self)
                         let warm = gpu?.bWarmStore.contents().assumingMemoryBound(to: Float.self)
-                        for row in 0..<(fromPatch ? (friction ? 6 : 4) : (friction ? 12 : 4)) {
+                        for row in 0..<rowCount {
                             let j = jacobian + row * stride
                             let value: Float
                             if fromPatch {
