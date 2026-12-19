@@ -58,7 +58,7 @@ kernel void steel_articulated_torsion(constant Params& P [[buffer(0)]],
     const int m = rowCount[w];
     if (m != rowCount[P.worldCount + w]) return; // incomplete contact groups
     const int base = w * MAX_ROWS;
-    const bool patched = P.newtonFriction == 2;
+    const bool patched = P.useFrictionPatches != 0;
     const uint worlds = P.worldCount;
     for (int n = 0; n < m; ++n) {
         const int row = base + n;

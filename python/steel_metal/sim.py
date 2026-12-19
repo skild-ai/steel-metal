@@ -318,12 +318,10 @@ class Sim:
                  sleeping: Optional[bool] = None, sleep_steps: Optional[int] = None,
                  sleep_linear_speed: Optional[float] = None, sleep_angular_speed: Optional[float] = None,
                  sleep_quiet_time: Optional[float] = None,
-                 free_rigid_torsional_friction: Optional[float] = None, free_rigid_rolling_friction: Optional[float] = None,
                  contact_compliance: Optional[bool] = None,
                  contact_warmstart: Optional[bool] = None, contact_warmstart_decay: Optional[float] = None,
                  closure_warmstart: Optional[bool] = None,
-                 friction_anchor_beta: Optional[float] = None, contact_friction_position_iterations: Optional[int] = None,
-                 contact_friction_gap_max: Optional[float] = None, contact_gap_gate: Optional[float] = None,
+                 contact_gap_gate: Optional[float] = None,
                  joint_limit_activation_gap: Optional[float] = None,
                  fuse_joint_velocity_limits: Optional[bool] = None,
                  speculative_contact_gap_max: Optional[float] = None,
@@ -404,23 +402,14 @@ class Sim:
                 or not isinstance(update_mass_matrix_interval, (int, np.integer))
                 or not 1 <= update_mass_matrix_interval < 2**31):
             raise InvalidArgumentError("update_mass_matrix_interval requires a positive 32-bit integer")
-        if contact_friction_position_iterations is not None and (
-                isinstance(contact_friction_position_iterations, bool)
-                or not isinstance(contact_friction_position_iterations, (int, np.integer))
-                or not -1 <= contact_friction_position_iterations <= 2147483647):
-            raise InvalidArgumentError("contact_friction_position_iterations must be -1 or a nonnegative 32-bit integer")
         float_overrides = {
             "sleep_linear_speed": sleep_linear_speed,
             "sleep_angular_speed": sleep_angular_speed,
             "sleep_quiet_time": sleep_quiet_time,
             "contact_regularization": contact_regularization,
             "contact_warmstart_decay": contact_warmstart_decay,
-            "friction_anchor_beta": friction_anchor_beta,
-            "contact_friction_gap_max": contact_friction_gap_max,
             "contact_gap_gate": contact_gap_gate,
             "joint_limit_activation_gap": joint_limit_activation_gap,
-            "free_rigid_torsional_friction": free_rigid_torsional_friction,
-            "free_rigid_rolling_friction": free_rigid_rolling_friction,
             "body_pair_cell_size": body_pair_cell_size,
             "speculative_contact_gap_max": speculative_contact_gap_max,
             "mass_matrix_relative_load": mass_matrix_relative_load,
@@ -434,7 +423,6 @@ class Sim:
             "nesterov": nesterov,
             "sleeping": sleeping,
             "contact_warmstart": contact_warmstart,
-            "contact_friction_position_iterations": contact_friction_position_iterations,
             "contact_compliance": contact_compliance,
             "fuse_joint_velocity_limits": fuse_joint_velocity_limits,
             "update_mass_matrix_interval": update_mass_matrix_interval,

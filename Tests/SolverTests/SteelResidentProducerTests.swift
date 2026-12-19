@@ -565,8 +565,7 @@ extension SteelResidentProducerTests {
         model.contactShapeSources = model.contactBodyOfShape.indices.map { 24 + $0 }
         func resident(beta: Float) throws -> SteelResidentSolver {
             var options = SteelOptions()
-            options.frictionModel = .newtonFixedNormal
-            options.frictionAnchorBeta = beta
+            options.frictionModel = beta > 0 ? .patch : .point
             return try SteelResidentSolver(model: model, initialState: setup.compiled.initialState,
                 producer: setup.producer(), bodyTargets: setup.bodyTargets, worldOrigins: [.zero, .zero], options: options)
         }

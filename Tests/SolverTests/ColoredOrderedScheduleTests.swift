@@ -13,8 +13,7 @@ final class ColoredOrderedScheduleTests: XCTestCase {
     private let dt = 1.0 / 120
 
     /// Thirty boxes dropped in a loose pile beside a three-link arm with joint limits that lies on
-    /// the ground. Touching contacts take three rows and speculative ones one
-    /// (`contactFrictionGapMax` 0), so the budgets see blocks of both widths.
+    /// the ground. Under point friction every contact takes three rows.
     private func pile(_ configure: (inout SteelOptions) -> Void) throws -> ColoredSceneInput {
         func at(_ x: Float, _ y: Float, _ z: Float) -> Transform {
             Transform(position: F3(x, y, z), rotation: Quat(angle: 0.3 * x + 0.2 * y, axis: simd_normalize(F3(1, 1, 0))))
@@ -40,8 +39,7 @@ final class ColoredOrderedScheduleTests: XCTestCase {
         var model = SteelModel(articulations: articulations, worlds: 1, gravity: F3(0, 0, -10))
         model.groundEnabled = true
         var options = SteelOptions()
-        options.frictionAnchorBeta = 0
-        options.contactFrictionGapMax = 0
+        options.frictionModel = .point
         configure(&options)
         return try ColoredSceneInput(name: "budgeted pile", model: model, state: SteelState(model: model),
                                      options: options, frameDuration: dt, substeps: 2)
@@ -85,7 +83,7 @@ final class ColoredOrderedScheduleTests: XCTestCase {
             }
             runs.append(observed)
         }
-        XCTAssertEqual(runs[0].first, "20-21,23-291 / 5,0")
+        XCTAssertEqual(runs[0].first, "20-291 / 5,0")
         XCTAssertEqual(runs[0], runs[1])
         let expected = runs[0]
         // Contacts were dropped, and both the joint rows (1) and the contacts (4) overflowed.

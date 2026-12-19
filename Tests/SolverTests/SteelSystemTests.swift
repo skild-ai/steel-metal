@@ -507,104 +507,10 @@ final class SteelSystemTests: XCTestCase {
         XCTAssertEqual(options.sanitizedContactRegularization, 0.25)
     }
 
-    func testMovingPairKeepsAuthoredStaticConeWithoutAnchor() {
-        let model = SteelModel(
-            articulations: [
-                Self.freeBox(
-                    half: F3(repeating: 0.1), mass: 1,
-                    at: F3(0, 0, 0.2)),
-                Self.freeBox(
-                    half: F3(repeating: 0.1), mass: 1,
-                    at: .zero),
-            ], worlds: 1)
-        var options = SteelOptions()
-        // steel-metal's friction law (not Newton's defaults)
-        options.frictionModel = .steelMetal
-        options.iterations = 0
-        options.velocityIterations = 0
-        let solver = SteelCPUSolver(model: model, options: options)
-        var state = SteelState(model: model)
-        let contacts = [Float(-0.05), 0.05].enumerated().map { slot, x in
-            SteelCPUSolver.ContactPoint(
-                world: 0, bodyA: 0, bodyB: 1,
-                pointA: F3(x, 0, 0.1), pointB: F3(x, 0, 0.1),
-                normal: F3(0, 0, -1), friction: 0.1,
-                staticFriction: 0.8, restitution: 0,
-                identity: slot)
-        }
-
-        solver.prepareStep(state, dt: 1.0 / 240.0)
-        solver.solveConstraints(
-            &state, contacts: contacts, dt: 1.0 / 240.0)
-
-        XCTAssertEqual(solver.rows[0].type[1], .friction)
-        XCTAssertEqual(solver.rows[0].restitution[1], 0.8, accuracy: 1e-6)
-        XCTAssertEqual(solver.rows[0].restitution[2], 0.8, accuracy: 1e-6)
-        XCTAssertFalse(
-            solver.patchFrictionAnchors[0].hasPositionAnchor,
-            "moving pairs must not acquire a positional anchor")
-        XCTAssertEqual(solver.rows[0].targetVelocity[1], 0)
-        XCTAssertEqual(solver.rows[0].targetVelocity[2], 0)
-    }
-
-    func testPatchWrenchCenterOfPressureStaysInsideTriangularSupport() throws {
-        // The COM lies over the missing corner of the contacts' bounding box.
-        // Independent |Mx|/|My| clamps can hold this impossible equilibrium;
-        // a coupled support-polygon projection must move the resultant onto
-        // the triangle's diagonal edge (x + y == 0).
-        let supports = [F3(-1, -1, 0), F3(1, -1, 0), F3(-1, 1, 0)]
-        let bodyPosition = F3(0.5, 0.5, 0.1)
-        let model = SteelModel(
-            articulations: [
-                Self.freeBox(
-                    half: F3(1, 1, 0.1), mass: 1, friction: 0,
-                    at: bodyPosition)
-            ], worlds: 1)
-        var options = SteelOptions()
-        // steel-metal's patch wrench, friction law (not Newton's defaults)
-        options.patchWrenchContacts = true
-        options.frictionModel = .steelMetal
-        options.iterations = 32
-        options.velocityIterations = 0
-        options.frictionEnabled = false
-        options.contactRegularization = 0
-        let solver = SteelCPUSolver(model: model, options: options)
-        var state = SteelState(model: model)
-        let contacts = supports.enumerated().map { feature, support in
-            SteelCPUSolver.ContactPoint(
-                world: 0, bodyA: 0, bodyB: -1,
-                pointA: support, pointB: support,
-                normal: F3(0, 0, -1), friction: 0, restitution: 0,
-                identity: feature)
-        }
-        let dt: Float = 1.0 / 60.0
-        solver.prepareStep(state, dt: dt)
-        solver.solveConstraints(&state, contacts: contacts, dt: dt)
-
-        let rows = solver.rows[0]
-        XCTAssertEqual(rows.count, 4)
-        XCTAssertEqual(rows.type[1], .patchTipping)
-        XCTAssertEqual(rows.type[2], .patchTipping)
-        let normalImpulse = rows.lambda[0]
-        XCTAssertGreaterThan(normalImpulse, 0)
-        // For n=+Z the deterministic patch basis is t0=-Y, t1=+X.
-        // M = F (y*t0 - x*t1), hence x=-M1/F and y=M0/F.
-        let patchCenter = supports.reduce(F3.zero, +) / Float(supports.count)
-        let t0 = F3(0, -1, 0)
-        let t1 = F3(1, 0, 0)
-        let copX = -rows.lambda[2] / normalImpulse
-        let copY = rows.lambda[1] / normalImpulse
-        let cop = patchCenter + copX * t0 + copY * t1
-        XCTAssertLessThanOrEqual(
-            cop.x + cop.y, 0.02,
-            "patch wrench invented support at the triangle's empty corner: \(cop)")
-    }
-
     func testCPUConstraintFamilyDropsWholeContactsAndKeepsStickyStatus() throws {
         let model = SteelModel(articulations: [Self.freeBox(half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 0.099))], worlds: 1)
         var options = SteelOptions()
-        options.frictionModel = .newtonFixedNormal
-        options.frictionAnchorBeta = 0
+        options.frictionModel = .point
         options.constraintFamilies = SteelConstraintFamilyLimits(freeBody: 3)
         let solver = SteelCPUSolver(model: model, options: options)
         var state = SteelState(model: model)
@@ -623,10 +529,7 @@ final class SteelSystemTests: XCTestCase {
                     at: F3(0, 0, 0.1))
             ], worlds: 1)
         var options = SteelOptions()
-        options.patchWrenchContacts = false
-        // steel-metal's point friction, whose contact block is one normal and two friction rows
-        // (Newton's fixed_normal patch rows do not fit four rows at all).
-        options.frictionModel = .steelMetal
+        options.frictionModel = .point
         let capacity = SteelCapacity(maxRowsPerWorld: 4)
         let solver = SteelCPUSolver(
             model: model, options: options,

@@ -23,7 +23,6 @@ final class SteelNativeManifoldTests: XCTestCase {
             options.iterations = 0
             options.velocityIterations = 0
             options.angularDamping = 0
-            options.frictionEnabled = false
             var state = SteelState(model: model)
             for w in 0..<worlds {
                 let axis = normalize(F3(1 + Float(w % 3), Float(w % 5), Float(w % 7)))
@@ -119,7 +118,6 @@ final class SteelNativeManifoldTests: XCTestCase {
         model.gravity = .zero
         var options = SteelOptions()
         options.angularDamping = 0
-        options.patchWrenchContacts = false
         let cpu = SteelCPUSolver(model: model, options: options)
         let gpu = try SteelMetalSolver(
             model: model, options: options,
@@ -186,7 +184,6 @@ final class SteelNativeManifoldTests: XCTestCase {
                 model.gravity = .zero
                 var options = SteelOptions()
                 options.angularDamping = 0
-                options.patchWrenchContacts = false
                 var initial = SteelState(model: model)
                 // The same geometric support must survive a speculative
                 // gap that the incoming box can close during this step.

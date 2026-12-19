@@ -273,7 +273,6 @@ extension ColoredSceneInput {
         self.options = Options(solver, stepDuration: frameDuration / Double(substeps))
         // A model's limits, joint friction and velocity limits are what its dofs say.
         self.options.jointLimits = true
-        self.options.jointFriction = true
         self.options.jointVelocityLimits = true
         self.options.driveRows = bounded
         self.options.closureCompliance = Double(solver.closureCompliance)

@@ -8,102 +8,6 @@ import Scene
 import Collision
 
 final class SteelReleaseReadinessTests: XCTestCase {
-    func testUnanchoredPatchWarmStartPreservesWorldWrench() throws {
-        var model = SteelModel(
-            articulations: [
-                SteelSystemTests.freeBox(
-                    half: F3(0.3, 0.3, 0.1), mass: 1, at: F3(0, 0, 1)),
-                SteelSystemTests.freeBox(
-                    half: F3(repeating: 0.1), mass: 1,
-                    at: F3(3, 0, 1)),
-            ],
-            worlds: 1, gravity: .zero)
-        model.groundEnabled = false
-        model.contactBodyOfShape = [0, -1]
-        var options = SteelOptions()
-        // steel-metal's patch wrench, friction law, warm start (not Newton's defaults)
-        options.patchWrenchContacts = true
-        options.frictionModel = .steelMetal
-        options.contactWarmStart = true
-        options.iterations = 0
-        options.velocityIterations = 0
-        options.angularDamping = 0
-        func contacts(angle: Float) -> RigidContactStream {
-            var stream = RigidContactStream(capacity: 4)
-            for (feature, xy) in [
-                SIMD2<Float>(-0.2, -0.05), SIMD2(0.2, -0.05),
-                SIMD2(0.2, 0.05), SIMD2(-0.2, 0.05),
-            ].enumerated() {
-                let point = F3(
-                    cos(angle) * xy.x - sin(angle) * xy.y,
-                    sin(angle) * xy.x + cos(angle) * xy.y, -0.1)
-                stream.append(
-                    RigidContactRecord(
-                        shapeA: 0, shapeB: 1, worldIndex: 0, feature: Int32(feature),
-                        pointA: point, thicknessA: 0,
-                        pointB: point + F3(0, 0, 1), thicknessB: 0,
-                        normal: F3(0, 0, -1), friction: 1),
-                    material: RigidContactMaterial(restitution: 0, staticFriction: 1))
-            }
-            return stream
-        }
-        let initial = SteelState(model: model)
-        let cpu = SteelCPUSolver(model: model, options: options)
-        var state = initial
-        try cpu.step(&state, contacts: contacts(angle: 0), dt: 0.004)
-        XCTAssertEqual(cpu.rows[0].count, 6)
-        let worldFriction = F3(0.3, 0.1, 0)
-        let worldMoment = F3(0.004, 0.006, 0)
-        let base = SteelWarmLayout.pointRowsPerPair
-        cpu.warmLambda[base] = 1
-        for axis in 1...2 {
-            let j = cpu.rows[0].J + axis * cpu.rowStride
-            let impulse = simd_dot(F3(j[0], j[1], j[2]), worldFriction)
-            cpu.warmLambda[base + axis] = impulse
-        }
-        for axis in 3...4 {
-            let j = cpu.rows[0].J + axis * cpu.rowStride
-            let impulse = simd_dot(F3(j[3], j[4], j[5]), worldMoment)
-            cpu.warmLambda[base + axis] = impulse
-        }
-        let expectedAngular =
-            (simd_cross(F3(0, 0, -0.1), worldFriction)
-                + worldMoment) / model.bodyInertia[0]
-        // Only the patch's coordinates change, so warm friction must retain
-        // its world direction. Zero iterations isolates the cached impulse.
-        try cpu.step(&state, contacts: contacts(angle: .pi / 3), dt: 0.004)
-        XCTAssertEqual(state.qd[0], worldFriction.x, accuracy: 2e-5)
-        XCTAssertEqual(state.qd[1], worldFriction.y, accuracy: 2e-5)
-        for axis in 0..<3 {
-            XCTAssertEqual(state.qd[3 + axis], expectedAngular[axis], accuracy: 2e-5)
-        }
-        let gpu = try SteelMetalSolver(model: model, options: options)
-        gpu.upload(initial)
-        try gpu.run(steps: 1, dt: 0.004, contacts: contacts(angle: 0))
-        let warm = gpu.bWarmStore.contents().assumingMemoryBound(to: Float.self)
-        warm[base] = 1
-        // Eigenvector sign can differ between compilers. Seed the same
-        // physical wrench using this backend's actual initial basis.
-        let jacobians = gpu.bRowJ.contents().assumingMemoryBound(to: Float.self)
-        for axis in 1...4 {
-            let j = jacobians + axis * gpu.rowStride
-            warm[base + axis] =
-                axis < 3
-                ? simd_dot(F3(j[0], j[1], j[2]), worldFriction)
-                : simd_dot(F3(j[3], j[4], j[5]), worldMoment)
-        }
-        try gpu.run(steps: 1, dt: 0.004, contacts: contacts(angle: .pi / 3))
-        var actual = initial
-        gpu.download(into: &actual)
-        XCTAssertEqual(actual.qd[0], worldFriction.x, accuracy: 2e-5)
-        XCTAssertEqual(actual.qd[1], worldFriction.y, accuracy: 2e-5)
-        for axis in 0..<3 {
-            XCTAssertEqual(
-                actual.qd[3 + axis], expectedAngular[axis],
-                accuracy: 2e-5)
-        }
-    }
-
     func testCompositeMassMatchesIndependentBodyEnergy() {
         var art = SteelChainTests.freeBaseBiped()
         for j in art.joints.indices {
@@ -290,8 +194,7 @@ final class SteelReleaseReadinessTests: XCTestCase {
                 SteelSystemTests.freeBox(
                     half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 0.1))
             ], worlds: 1)
-        var options = SteelOptions()
-        options.patchWrenchContacts = false
+        let options = SteelOptions()
         let cpu = SteelCPUSolver(
             model: model, options: options,
             capacity: SteelCapacity(maxRowsPerWorld: 4))
@@ -313,8 +216,7 @@ final class SteelReleaseReadinessTests: XCTestCase {
                     half: F3(repeating: 0.1), mass: 1, at: F3(0, 0, 0.1))
             ],
             worlds: 2, gravity: .zero)
-        var options = SteelOptions()
-        options.patchWrenchContacts = false
+        let options = SteelOptions()
         let metal = try SteelMetalSolver(
             model: model, options: options,
             capacity: SteelCapacity(maxRowsPerWorld: 4))

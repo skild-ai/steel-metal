@@ -234,9 +234,9 @@ kernel void steel_compound_build(constant Params& p [[buffer(0)]],
     CompoundWitnesses data = {order, staged, shapes + 2 * w * stride, end};
     float nearest = INFINITY;
     for (uint i = first; i < end; ++i) if (data.available(i)) nearest = min(nearest, data.gap(i));
-    const float threshold = min(p.contactFrictionGapMax, max(nearest, 0.0f) + friction_anchor::touch_tolerance * r);
+    const float threshold = max(nearest, 0.0f) + friction_anchor::touch_tolerance * r;
     for (uint i = first; i < end; ++i)
-        if (data.available(i) && data.gap(i) <= threshold && p.frictionEnabled && data.contact(i).material.x > 0)
+        if (data.available(i) && data.gap(i) <= threshold && data.contact(i).material.x > 0)
             data.member(i).flags |= patchEligible;
     for (uint seed = first; seed < end; ++seed) {
         if (!data.available(seed)) continue;

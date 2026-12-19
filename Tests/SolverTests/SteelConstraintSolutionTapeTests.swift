@@ -587,10 +587,10 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
                     normal: -n, friction: 0.8), material: .init(restitution: 0, staticFriction: 0.8))
             return contacts
         }
-        for beta: Float in [0, 0.2] {
+        for mode in [SteelFrictionModel.point, .patch] {
             func sample(_ change: Float, turn: Float = 0) throws -> (Float, Float, Float) {
                 var options = SteelOptions()
-                options.frictionAnchorBeta = beta
+                options.frictionModel = mode
                 options.iterations = 4
                 options.contactWarmStart = true
                 options.observables = [.contactForce]
@@ -634,71 +634,8 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
             let forward = try sample(0, turn: h), backward = try sample(0, turn: -h)
             let spinFD = (forward.0 - backward.0) / (2 * h)
             XCTAssertEqual(nominal.2, spinFD, accuracy: 2e-5)
-            if beta > 0 { XCTAssertGreaterThan(abs(spinFD), 1e-5) }
+            if mode == .patch { XCTAssertGreaterThan(abs(spinFD), 1e-5) }
         }
-    }
-
-    func testMaterialHistoryThroughAnUnsolvedFrictionPair() throws {
-        let ball = SteelBody(mass: 1, inertia: F3(repeating: 0.01), shape: .sphere(radius: 0.1), friction: 0.8)
-        let tree = SteelArticulation(bodies: [ball], joints: [.init(type: .free, parent: -1, child: 0)])
-        var model = SteelModel(articulations: [tree], worlds: 3, gravity: F3(0, 0, -9.81))
-        model.groundEnabled = true
-        var options = SteelOptions()
-        options.iterations = 8
-        options.velocityIterations = 8
-        let solver = try SteelMetalSolver(model: model, options: options)
-        let h: Float = 0.00005, dt: Float = 0.005
-        var state = SteelState(model: model)
-        for w in 0..<3 { state.q[7 * w + 2] = 0.099 }
-        var initial = state
-        initial.q[7] = h
-        initial.q[14] = -h
-        // Reset visible state at the two command boundaries, retaining the true
-        // warm state. Only material history can convey the starting X perturbation.
-        var steps: [SteelConstraintSolutionTape] = []
-        func run(record: Bool) throws -> Float {
-            for k in 0..<3 {
-                solver.upload(k == 0 ? initial : state, resetSolverHistory: k == 0)
-                solver.options.contactFrictionGapMax = k == 1 ? -0.01 : .greatestFiniteMagnitude
-                if record {
-                    steps.append(try solver.recordConstraintSolution(recordingEndpoint: true) {
-                        try solver.run(steps: 1, dt: dt)
-                    })
-                } else {
-                    try solver.run(steps: 1, dt: dt)
-                }
-                XCTAssertEqual(solver.bRowCount.contents().load(as: Int32.self), k == 1 ? 1 : 3)
-            }
-            let bias = solver.bRowTargetVel.contents().assumingMemoryBound(to: Float.self)
-            return (bias[solver.maxRows + 2] - bias[2 * solver.maxRows + 2]) / (2 * h)
-        }
-        let fd = try run(record: false)
-        XCTAssertEqual(abs(fd), options.frictionAnchorBeta / dt, accuracy: 0.001)
-        XCTAssertEqual(try run(record: true), fd, accuracy: 0.0001)
-        let rows = solver.maxRows * 3
-        func zeros(_ words: Int) throws -> MTLBuffer {
-            let b = try XCTUnwrap(solver.device.makeBuffer(length: 4 * words, options: .storageModeShared))
-            memset(b.contents(), 0, b.length)
-            return b
-        }
-        let target = try zeros(4 * rows), zero = try zeros(4 * rows), j = try zeros(rows * solver.rowStride)
-        let q = try zeros(model.dofCount), v = try zeros(model.dofCount)
-        target.contents().assumingMemoryBound(to: SIMD4<Float>.self)[2].w = 1
-        let cmd = try XCTUnwrap(solver.queue.makeCommandBuffer()), enc = try XCTUnwrap(cmd.makeComputeCommandEncoder())
-        var history: MTLBuffer?
-        for k in [2, 1] {
-            history = try XCTUnwrap(steps[k].mass).transferAnchorHistory(
-                solver, encoder: enc, pass: try XCTUnwrap(steps[k].passes.first), old: try XCTUnwrap(steps[k - 1].passes.first),
-                earlier: steps[k - 1].mass, targets: k == 2 ? target : zero, future: history)
-        }
-        try XCTUnwrap(steps[0].mass).pullContacts(
-            solver, encoder: enc, pass: try XCTUnwrap(steps[0].passes.first), jacobian: j,
-            targets: zero, pose: q, speed: v, seeds: 1, stored: try XCTUnwrap(history))
-        enc.endEncoding()
-        cmd.commit()
-        cmd.waitUntilCompleted()
-        XCTAssertNil(cmd.error)
-        XCTAssertEqual(q.contents().load(as: Float.self), fd, accuracy: 0.001)
     }
 
     func testSupportEdgeAnchorFollowsBothWitnessesDuringYaw() throws {
@@ -811,7 +748,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         XCTAssertNil(cb.error)
         let bias = solver.bRowTargetVel.contents().assumingMemoryBound(to: Float.self)
         let fd = (bias[rows + row] - bias[2 * rows + row]) / (2 * h)
-        XCTAssertEqual(abs(fd), options.frictionAnchorBeta / dt, accuracy: 0.001)
+        XCTAssertEqual(abs(fd), SteelFrictionModel.patchAnchorBeta / dt, accuracy: 0.001)
         XCTAssertEqual(q.contents().load(as: Float.self), fd, accuracy: 0.001)
     }
 
@@ -1262,69 +1199,6 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
                     XCTAssertEqual(analytic[input], fd, accuracy: 0.0005)
                     if w < 10 && out == 1 && input == 0 { XCTAssertGreaterThan(abs(fd), 0.5) }
                 }
-            }
-        }
-    }
-
-    func testTangentialStopAndRestartWithinTheStep() throws {
-        let art = SteelArticulation(
-            bodies: [SteelBody(mass: 1, inertia: F3(repeating: 1))],
-            joints: [SteelJoint(type: .free, parent: -1, child: 0)])
-        var model = SteelModel(articulations: [art], worlds: 1, gravity: F3(0, 0, -10))
-        model.groundEnabled = false
-        model.contactBodyOfShape = [0, -1]
-        var options = SteelOptions()
-        options.iterations = 8
-        options.velocityIterations = 0
-        options.nesterovMomentum = true
-        options.contactRegularization = 0
-        options.patchWrenchContacts = false
-        options.angularDamping = 0
-        // Static and dynamic coefficients differ only under Steel's friction law.
-        options.frictionModel = .steelMetal
-        let solver = try SteelMetalSolver(model: model, options: options)
-        var contacts = RigidContactStream(capacity: 1)
-        contacts.append(
-            RigidContactRecord(
-                shapeA: 0, shapeB: 1, worldIndex: 0, feature: 0,
-                pointA: .zero, thicknessA: 0, pointB: .zero, thicknessB: 0,
-                normal: F3(0, 0, -1), friction: 0.25), material: .init(restitution: 0, staticFriction: 0.75))
-        let dt: Float = 1 / 240, width: Float = 0.01
-        var state = SteelState(model: model)
-        for force: Float in [5, 9] {
-            state.qd[0] = -force * dt
-            state.appliedTau[0] = force
-            solver.upload(state)
-            let tape = try solver.recordConstraintSolution { try solver.run(steps: 1, dt: dt, contacts: contacts) }
-            let pass = try XCTUnwrap(tape.passes.first)
-            let derivative = try velocityPullback(pass, solver: solver, output: 0)
-            var nominal = state
-            solver.download(into: &nominal)
-            XCTAssertEqual(nominal.qd[0], force < 7.5 ? 0 : (force - 2.5) * dt * 2.5 / (force + 2.5), accuracy: 1e-5)
-            let incoming = try velocityPullback(pass, solver: solver, output: 0, includeIncoming: true)
-            func fromVelocity(_ amount: Float) throws -> Float {
-                var variation = state
-                variation.qd[0] += amount
-                solver.upload(variation)
-                try solver.run(steps: 1, dt: dt, contacts: contacts)
-                solver.download(into: &variation)
-                return variation.qd[0]
-            }
-            let dv: Float = 0.0001
-            let incidentFD = try (fromVelocity(dv) - fromVelocity(-dv)) / (2 * dv)
-            XCTAssertEqual(incoming[0], incidentFD, accuracy: 0.001)
-            for axis in [0, 2] {
-                func velocity(_ sign: Float) throws -> Float {
-                    var variation = state
-                    variation.appliedTau[axis] += sign * width
-                    solver.upload(variation)
-                    try solver.run(steps: 1, dt: dt, contacts: contacts)
-                    solver.download(into: &variation)
-                    return variation.qd[0]
-                }
-                let difference = try (velocity(1) - velocity(-1)) / (2 * width)
-                XCTAssertEqual(derivative[axis] * dt, difference, accuracy: 5e-6)
-                if force == 9 { XCTAssertGreaterThan(abs(difference), 1e-5) }
             }
         }
     }

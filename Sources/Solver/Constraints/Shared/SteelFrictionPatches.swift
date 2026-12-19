@@ -5,15 +5,14 @@ import simd
 import Scene
 
 // Newton SolverSteel's persistent friction patches (`friction_patches.py`,
-// commit a7a32688), used by `SteelFrictionModel.newtonFixedNormal` with a
-// positive `SteelOptions.frictionAnchorBeta`.
+// commit a7a32688), used by `SteelFrictionModel.patch`.
 //
 // Normal contacts are never reduced. The contacts of one body pair whose
 // normals, contact planes and friction coefficients agree form a region; its
 // friction acts at up to two anchors along the footprint's principal extent,
 // which share the region's total normal impulse. An anchor carries its
 // tangential displacement across steps (following the pose increments of both
-// bodies) and its friction rows add `frictionAnchorBeta * displacement / dt`.
+// bodies) and its friction rows add `SteelFrictionModel.patchAnchorBeta * displacement / dt`.
 // Anchors are released when their region is unloaded, or when it slides at the
 // Coulomb limit against the friction it carries.
 //
@@ -398,7 +397,7 @@ extension SteelCPUSolver {
         let witnessA = contacts.indices.map { c in flipped[c] ? contacts[c].pointB : contacts[c].pointA }
         let witnessB = contacts.indices.map { c in flipped[c] ? contacts[c].pointA : contacts[c].pointB }
         let gaps = contacts.map { simd_dot(-$0.normal, $0.pointA - $0.pointB) }
-        let anchorGap = min(options.contactFrictionGapMax, max(gaps.min() ?? 0, 0) + 0.01 * r)
+        let anchorGap = max(gaps.min() ?? 0, 0) + 0.01 * r
         let regions = steelFrictionRegions(
             centers: centers, normals: normals,
             mu: contacts.map(\.friction), radius: r, eligible: gaps.map { $0 <= anchorGap }, gaps: gaps,
@@ -613,9 +612,7 @@ extension SteelCPUSolver {
             }
             return model.groundAngularFriction
         }
-        var angular = simd_max(side(contact.bodyA, contact.externalShapes?.x), side(contact.bodyB, contact.externalShapes?.y))
-        if let torsional = options.freeRigidTorsionalFriction { angular.x = torsional }
-        if let rolling = options.freeRigidRollingFriction { angular.y = rolling }
+        let angular = simd_max(side(contact.bodyA, contact.externalShapes?.x), side(contact.bodyB, contact.externalShapes?.y))
         return simd_max(angular, .zero)
     }
 

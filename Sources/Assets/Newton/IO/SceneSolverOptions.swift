@@ -25,8 +25,8 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
     public enum ValueType: Sendable { case bool, number, integer, string }
 
     /// Every option name sim.js reads, with its expected JSON type. A present key of another type
-    /// is a load error. (`contact_gap_gate`, `contact_friction_gap_max` and
-    /// `joint_limit_activation_gap` may also be null, meaning "off".)
+    /// is a load error. (`contact_gap_gate` and `joint_limit_activation_gap` may also be null,
+    /// meaning "off".)
     public static let knownOptions: [String: ValueType] = [
         "solve_mode": .string, "articulated_contact_response": .string,
         "substeps": .integer, "iterations": .integer, "velocity_iterations": .integer,
@@ -40,16 +40,12 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
         "friction_combine": .string, "restitution_combine": .string,
         "nesterov_momentum": .bool, "enable_sleeping": .bool,
         "sleep_linear_threshold": .number, "sleep_angular_threshold": .number, "sleep_motion_threshold": .number, "sleep_quiet_time": .number,
-        "enable_torsional_rolling_friction": .bool, "torsional_rolling_friction_cone": .string,
-        "torsional_rolling_friction_creep_speed": .number,
-        "free_rigid_torsional_friction": .number, "free_rigid_rolling_friction": .number,
+        "enable_torsional_rolling_friction": .bool,
         "speculative_contact_gap_max": .number, "contact_matching": .string, "contact_matching_pos_threshold": .number, "contact_matching_normal_dot_threshold": .number,
         "contact_matching_body_frame": .bool,
         "body_pair_reduction": .bool, "reduce_heightfield_contacts": .bool, "body_pair_cell_size": .number, "cfm": .number, "relaxation": .number, "baumgarte": .number,
         "contact_speculative_scale": .number, "contact_gap_gate": .number,
-        "velocity_limit_activation_fraction": .number, "contact_friction_gap_max": .number,
-        "contact_friction_scale": .number, "contact_shared_anchor": .bool,
-        "contact_friction_shared_anchor": .bool, "contact_friction_position_iterations": .integer,
+        "velocity_limit_activation_fraction": .number,
         "joint_limit_activation_gap": .number,
         "enable_bilateral_preelimination": .bool, "bilateral_preelimination_include_mimics": .bool,
         "propagation_same_articulation_rows": .bool,
@@ -130,8 +126,7 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
     }
 
     private static let nullable: Set<String> = [
-        "contact_gap_gate", "contact_friction_gap_max", "joint_limit_activation_gap",
-        "free_rigid_torsional_friction", "free_rigid_rolling_friction",
+        "contact_gap_gate", "joint_limit_activation_gap",
         "speculative_contact_gap_max", "body_pair_cell_size", "friction_anchor_beta",
         "articulation_constraint_max", "free_body_constraint_max", "propagation_constraint_max",
         "propagation_color_order", "sleep_motion_threshold",

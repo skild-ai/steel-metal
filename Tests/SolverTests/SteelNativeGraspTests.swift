@@ -46,7 +46,7 @@ final class SteelNativeGraspTests: XCTestCase {
             options.angularDamping = 0
             options.iterations = Int(ProcessInfo.processInfo.environment["STEEL_NATIVE_ITERS"] ?? "4")!
             options.velocityIterations = 1
-            options.patchWrenchContacts = ProcessInfo.processInfo.environment["STEEL_NATIVE_POINTS"] != "1"
+            options.frictionModel = ProcessInfo.processInfo.environment["STEEL_NATIVE_POINTS"] == "1" ? .point : .patch
             let gpu = try SteelMetalSolver(
                 model: model, options: options,
                 capacity: SteelCapacity(maxRowsPerWorld: 128))

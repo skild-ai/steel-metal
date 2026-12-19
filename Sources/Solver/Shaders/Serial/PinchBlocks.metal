@@ -427,8 +427,8 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
                     }
                 }
                 const int n = rowCursor - rowStart;
-                // Populate pooled patch-load bitmasks when newtonFriction == 2 (matching steel_friction_load).
-                if (P.newtonFriction == 2) {
+                // Populate pooled patch-load bitmasks when friction patches are active (matching steel_friction_load).
+                if (P.useFrictionPatches != 0) {
                     for (int a = 0; a < n; ++a) {
                         if (wMu[rowStart + a] >= 0.0f && a + 2 < n && wMu[rowStart + a + 1] < 0.0f) {
                             const uint gt1 = rowBase + uint(wRowId[rowStart + a + 1]);
@@ -611,7 +611,7 @@ kernel void steel_pinch_solve(constant Params& P [[buffer(0)]],
     const device float* wG = blkG + w * PINCH_GCAP;
     const device ulong* wPatchMask = blkPatchMask + w * (3 * PINCH_KMAX);
 
-    const bool friction = (P.frictionEnabled != 0);
+    const bool friction = true;
 
     threadgroup float sU[PINCH_NB];
     threadgroup float sL0[PINCH_NB];

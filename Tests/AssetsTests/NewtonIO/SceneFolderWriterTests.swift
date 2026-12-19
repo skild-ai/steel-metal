@@ -226,7 +226,7 @@ final class SceneFolderWriterTests: XCTestCase {
             scene.solver.options.iterations = 8
             scene.solver.options.velocityIterations = 0
             scene.solver.options.contactWarmStart = false
-            scene.solver.options.frictionAnchorBeta = 0
+            scene.solver.options.frictionModel = .point
             scene.bodies = [.box(name: "cube", mass: 1.0, halfExtents: SIMD3(repeating: 0.1))]
             scene.joints = [.free("root", child: 0, pose: .init(position: SIMD3(0, 0, 0.1)))]
             var ground = SceneDescription.Shape.ground(friction: 0.5)

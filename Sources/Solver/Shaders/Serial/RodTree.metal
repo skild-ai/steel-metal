@@ -1530,7 +1530,7 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
 
                 float mu = u.rB.w;
                 float lamT1 = u.solve.z, lamT2 = u.solve.w;
-                if (P.frictionEnabled != 0 && ((mu > 0.0f && lamN > 0.0f) || lamT1 != 0.0f || lamT2 != 0.0f)) {
+                if ((mu > 0.0f && lamN > 0.0f) || lamT1 != 0.0f || lamT2 != 0.0f) {
                     float cand1 = 0.0f, cand2 = 0.0f;
                     if (mu > 0.0f && lamN > 0.0f) {
                         float3 vP2 = float3(bt[0], bt[1], bt[2]) + cross(float3(bt[3], bt[4], bt[5]), arm);
@@ -1602,7 +1602,7 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
 
                     float mu = u.rB.w;
                     float lamT1 = u.solve.z, lamT2 = u.solve.w;
-                    if (P.frictionEnabled != 0 && ((mu > 0.0f && lamN > 0.0f) || lamT1 != 0.0f || lamT2 != 0.0f)) {
+                    if ((mu > 0.0f && lamN > 0.0f) || lamT1 != 0.0f || lamT2 != 0.0f) {
                         float cand1 = 0.0f, cand2 = 0.0f;
                         if (mu > 0.0f && lamN > 0.0f) {
                             float3 vA2 = float3(bodyTwists[bA * 6 + 0], bodyTwists[bA * 6 + 1], bodyTwists[bA * 6 + 2]) + cross(float3(bodyTwists[bA * 6 + 3], bodyTwists[bA * 6 + 4], bodyTwists[bA * 6 + 5]), u.rA.xyz);

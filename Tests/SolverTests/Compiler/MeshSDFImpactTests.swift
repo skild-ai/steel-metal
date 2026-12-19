@@ -343,7 +343,7 @@ final class MeshSDFImpactTests: XCTestCase {
             for i in scene.shapes.indices { scene.shapes[i].gap = 0.005 }
             scene.solver.options = SteelOptions()
             scene.solver.options.iterations = 8
-            scene.solver.options.frictionAnchorBeta = 0
+            scene.solver.options.frictionModel = .point
             scene.solver.options.observables = [.contactForce]
             let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
             let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
@@ -393,7 +393,7 @@ final class MeshSDFImpactTests: XCTestCase {
             for i in scene.shapes.indices { scene.shapes[i].gap = 0.005 }
             scene.solver.options = SteelOptions()
             scene.solver.options.iterations = iterations
-            scene.solver.options.frictionAnchorBeta = 0
+            scene.solver.options.frictionModel = .point
             scene.solver.options.contactWarmStart = true
             let packed = try ColoredScenePacker.pack(SceneCompiler.coloredInput(scene))
             let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)

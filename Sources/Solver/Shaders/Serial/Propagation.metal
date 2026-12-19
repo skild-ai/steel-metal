@@ -318,21 +318,19 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
                              const device float* rowMu [[buffer(9)]],
                              device float* rowLambda [[buffer(10)]],
                              device float* vOut [[buffer(11)]],
-                             const device float2* patchSupport [[buffer(12)]],
-                             const device float* rowContactFlags [[buffer(13)]],
-                             const device float* rowStaticMu [[buffer(14)]],
-                             device PatchFrictionAnchor* patchAnchors [[buffer(15)]],
-                             const device int2* slotBody [[buffer(16)]],
-                             const device float* rowYSplit [[buffer(17)]],
-                             const device float* rowDiagSplit [[buffer(18)]],
-                             device float* flagsSplit [[buffer(19)]],
-                             const device float* rowK01Split [[buffer(20)]],
-                             device float* lambdaStart [[buffer(21)]],
-                             device float* bodyVelocity [[buffer(22)]],
-                             const device int4* bodyList [[buffer(23)]],
-                             const device int* worldBodyCount [[buffer(24)]],
-                             const device int* rowsByArticulation [[buffer(25)]],
-                             const device int* dofArticulation [[buffer(26)]],
+                             const device float* rowContactFlags [[buffer(12)]],
+                             const device float* rowStaticMu [[buffer(13)]],
+                             const device int2* slotBody [[buffer(14)]],
+                             const device float* rowYSplit [[buffer(15)]],
+                             const device float* rowDiagSplit [[buffer(16)]],
+                             device float* flagsSplit [[buffer(17)]],
+                             const device float* rowK01Split [[buffer(18)]],
+                             device float* lambdaStart [[buffer(19)]],
+                             device float* bodyVelocity [[buffer(20)]],
+                             const device int4* bodyList [[buffer(21)]],
+                             const device int* worldBodyCount [[buffer(22)]],
+                             const device int* rowsByArticulation [[buffer(23)]],
+                             const device int* dofArticulation [[buffer(24)]],
                              uint w [[threadgroup_position_in_grid]],
                              uint tid [[thread_position_in_threadgroup]],
                              uint threads [[threads_per_threadgroup]],
@@ -377,25 +375,17 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
     for (uint iter = 0; iter < iterations; iter++) {
         float sweepMaxDv = 0.0f;
         const bool record = iter + 1 == iterations || P.convergenceEpsilon > 0.0f;
-#if STEEL_LATE_FRICTION
-        const bool delayFriction = !P.velocityPass && iter < P.frictionStart;
-#endif
         // Dense rows: limits, drives and same-articulation contacts.
         for (int i = 0; i < m;) {
             uint gi = base + i;
-            if (slotBody[gi].x != PROP_DENSE
-                || rowType[gi] == ROW_VELOCITY_LIMIT
-#if STEEL_LATE_FRICTION
-                || (delayFriction && (rowType[gi] == ROW_FRICTION || rowType[gi] == ROW_ROLLING || rowType[gi] == ROW_SPIN))
-#endif
-            ) {
+            if (slotBody[gi].x != PROP_DENSE || rowType[gi] == ROW_VELOCITY_LIMIT) {
                 i++;
                 continue;
             }
             const SteelRowMajor solveJ = {rowJ, P.worldCount};
             const SteelRowMajor solveY = {rowY, P.worldCount};
             i = steel_solve_row<32>(i, m, w, dofBase, lane, P, rowBlockMeta, solveJ, solveY, rowDiag, rowRhs, (const device float*)flagsSplit,
-                                    rowType, rowParent, rowMu, rowLambda, patchSupport, rowStaticMu, patchAnchors, v,
+                                    rowType, rowParent, rowMu, rowLambda, rowStaticMu, v,
                                     sweepMaxDv, record);
         }
         threadgroup_barrier(mem_flags::mem_device);
@@ -419,15 +409,11 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
             int end = steel_unit_end(i, m, w, rowType, rowParent);
             SteelPropVelocity view = steel_prop_view(gi, dofBase, rowBlockMeta, slotBody, bodyVelocity);
             while (i < end) {
-#if STEEL_LATE_FRICTION
-                const int type = rowType[base + i];
-                if (delayFriction && (type == ROW_FRICTION || type == ROW_ROLLING || type == ROW_SPIN)) { i++; continue; }
-#endif
                 const SteelRowMajor solveJ = {rowJ, P.worldCount};
                 const SteelRowMajor solveYSplit = {rowYSplit, P.worldCount};
                 i = steel_solve_row<32>(i, end, w, dofBase, lane, P, rowBlockMeta, solveJ, solveYSplit, rowDiagSplit,
-                                        rowRhs, (const device float*)flagsSplit, rowType, rowParent, rowMu, rowLambda, patchSupport,
-                                        rowStaticMu, patchAnchors, view, sweepMaxDv, record);
+                                        rowRhs, (const device float*)flagsSplit, rowType, rowParent, rowMu, rowLambda,
+                                        rowStaticMu, view, sweepMaxDv, record);
             }
         }
         threadgroup_barrier(mem_flags::mem_device);
@@ -442,14 +428,14 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
             const SteelRowMajor solveJ = {rowJ, P.worldCount};
             const SteelRowMajor solveY = {rowY, P.worldCount};
             steel_solve_row<32>(i, m, w, dofBase, lane, P, rowBlockMeta, solveJ, solveY, rowDiag, rowRhs, (const device float*)flagsSplit,
-                                rowType, rowParent, rowMu, rowLambda, patchSupport, rowStaticMu, patchAnchors, v,
+                                rowType, rowParent, rowMu, rowLambda, rowStaticMu, v,
                                 sweepMaxDv, record);
         }
 #if STEEL_DRIVE_VELOCITY_LIMITS
         steel_clamp_driven_speeds<32>(m, w, dofBase, lane, P, rowBlockMeta, SteelRowMajor{rowJ, P.worldCount}, SteelRowMajor{rowY, P.worldCount}, rowType, v, sweepMaxDv);
 #endif
         threadgroup_barrier(mem_flags::mem_device);
-        if (P.convergenceEpsilon > 0.0f && (P.velocityPass != 0 || iter >= P.frictionStart)) {
+        if (P.convergenceEpsilon > 0.0f) {
             if (simd_max(sweepMaxDv) <= P.convergenceEpsilon)
                 break;
         }

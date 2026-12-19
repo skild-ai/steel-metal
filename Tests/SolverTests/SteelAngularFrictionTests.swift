@@ -34,6 +34,8 @@ final class SteelAngularFrictionTests: XCTestCase {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         var body = SteelBody(mass: 1, inertia: F3(repeating: 1), shape: .sphere(radius: 0.1), friction: 0)
         body.angularDamping = 0
+        body.torsionalFriction = 100
+        body.rollingFriction = 100
         let tree = SteelArticulation(bodies: [body], joints: [SteelJoint(type: .free, parent: -1, child: 0)])
         var model = SteelModel(articulations: [tree], worlds: 1, gravity: .zero)
         model.groundFriction = 0
@@ -46,9 +48,7 @@ final class SteelAngularFrictionTests: XCTestCase {
             options.velocityIterations = 0
             options.cfm = cfm
             options.angularDamping = 0
-            options.frictionAnchorBeta = 0
-            options.freeRigidTorsionalFriction = 100
-            options.freeRigidRollingFriction = 100
+            options.frictionModel = .point
             let input = try ColoredSceneInput(name: "spin and roll", model: model, state: initial, options: options,
                                              frameDuration: Double(Self.dt), substeps: 1)
             let solver = try ColoredSolver(scene: ColoredScenePacker.pack(input), device: device, keepsGPUWarm: false)

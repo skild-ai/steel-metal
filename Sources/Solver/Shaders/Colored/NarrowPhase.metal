@@ -159,12 +159,6 @@ struct ColoredPackedScene {
         } else {
             torsional = max(ma.w >= 4.0f ? ma.y : 0.0f, mb.w >= 4.0f ? mb.y : 0.0f);
             rolling = max(ma.w >= 6.0f ? ma.z : 0.0f, mb.w >= 6.0f ? mb.z : 0.0f);
-            if (F_FR_MUT >= 0.0f) {
-                torsional = F_FR_MUT;
-            }
-            if (F_FR_MUR >= 0.0f) {
-                rolling = F_FR_MUR;
-            }
         }
         // Contact torsion radius (articulated contacts only): the larger of the two shapes'.
         const float torsion_radius = articulated ? max(shape_field(sa, 3u).w, shape_field(sb, 3u).w) : 0.0f;

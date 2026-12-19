@@ -660,7 +660,7 @@ def test_sliding_pad_retains_lateral_response(lateral):
     # releases in the adjoint, the recorded step still applied sliding friction.
     model = foot_with_pads((.09, .105))
     with serial(model, 5, dt=.01, iterations=4, nesterov=True, contact_warmstart=True,
-                max_rows_per_world=96, max_contact_pairs_per_world=4, friction_anchor_beta=0,
+                max_rows_per_world=96, max_contact_pairs_per_world=4, friction_law="point",
                 speculative_contact_gap_max=.004) as sim:
         q, v = rolling_foot_state(sim)
         widths = np.array([.001, .0005])
@@ -757,7 +757,7 @@ def test_narrow_support_reports_roundoff_acceptance():
     # With the transverse spacing reduced, the smallest retained QR pivot is
     # about 2.4 times the rank cutoff. The strict check rejects this loss seed.
     with serial(narrow_support(.12), 1, dt=.02, iterations=8, nesterov=True, contact_warmstart=True,
-                max_rows_per_world=64, speculative_contact_gap_max=.004, friction_law="fixed_normal",
+                max_rows_per_world=64, speculative_contact_gap_max=.004, friction_law="patch",
                 contact_regularization=0, contact_compliance=False) as sim:
         q = np.array([[0, 0, .100057304, 0, 0, 0, 1, -.100779973]], dtype="f")
         v = np.array([[-.0849107355, -.0673083365, .0162897203, .136003211,
@@ -988,7 +988,7 @@ def test_linked_contact_tape_uses_the_recorded_solver_rows(steps):
         ground=sm.Ground(friction=.55),
     )
     with serial(model, 5, contacts="pipeline", dt=.005, iterations=8,
-                nesterov=True, friction_law="fixed_normal") as sim:
+                nesterov=True, friction_law="patch") as sim:
         q, v = state(sim)
         q[:] = [.39, -.08]
         v[:] = [.8, -.3]
@@ -1026,7 +1026,7 @@ def test_warm_contact_sequence_transfers_load_to_an_articulated_joint(
         gravity=(0, 0, -9.81), ground=sm.Ground(friction=friction),
     )
     with serial(model, 5, contacts="pipeline", dt=.005, iterations=12,
-                nesterov=True, friction_law="fixed_normal", contact_warmstart=True) as sim:
+                nesterov=True, friction_law="patch", contact_warmstart=True) as sim:
         q, v = state(sim)
         q[:, 2] = .0495
         q[:, [4, 6]] = [np.sin(.025), np.cos(.025)]
@@ -1134,7 +1134,7 @@ def test_translating_an_entire_contact_trajectory_preserves_final_slip(steps):
         ground=sm.Ground(friction=.8), gravity=(0, 0, -9.81),
     )
     with serial(model, 3, contacts="pipeline", dt=.005, iterations=4, nesterov=True,
-                friction_anchor_beta=.3, friction_law="fixed_normal", contact_warmstart=True) as sim:
+                friction_law="patch", contact_warmstart=True) as sim:
         q, v = state(sim)
         shift = .0002
         q[:, 0] = [0, shift, -shift]
@@ -1166,7 +1166,7 @@ def test_opt_in_solver_residuals_match_the_taped_world_and_seed(substeps):
         gravity=(0, 0, -9.81), ground=sm.Ground(friction=.35),
     )
     with serial(model, 2, contacts="pipeline", iterations=2, nesterov=True,
-                friction_law="fixed_normal") as sim:
+                friction_law="patch") as sim:
         q, v = state(sim)
         q[:, 2] = [.046, 1]
         v[:, :3] = [.1, .03, -.1]

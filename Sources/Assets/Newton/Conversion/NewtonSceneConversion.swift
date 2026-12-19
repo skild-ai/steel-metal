@@ -343,14 +343,12 @@ struct NewtonSceneConverter {
                 .worlds, "\(loc).world",
                 "shape world \(s.resolvedWorld) differs from its body's world \(worlds.body[s.body])")
         }
-        // Steel scales every coefficient by contact_friction_scale and clamps each restitution to
-        // [0, 1] (non-finite as 0) before combining.
         let authored = s.restitution ?? 0
         let restitution = settings.restitution && authored.isFinite ? min(max(authored, 0), 1) : 0
         var shape = SceneDescription.Shape(
             name: s.label ?? "shape\(i)", body: s.body >= 0 ? s.body : nil, pose: pose(s.xf),
             geometry: try geometry(i),
-            material: .init(friction: s.mu * settings.frictionScale, restitution: restitution))
+            material: .init(friction: s.mu, restitution: restitution))
         shape.material.contactDimension = condim
         shape.material.torsionalFriction = s.muTorsional ?? 0
         shape.material.rollingFriction = s.muRolling ?? 0

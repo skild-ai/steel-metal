@@ -791,23 +791,14 @@ final class SceneCompilerTests: XCTestCase {
         try rejects("contact_gap_gate", -0.1)
         try rejects("joint_limit_activation_gap", -0.1)
         try rejects("contact_warmstart_decay", -0.5)
-        try rejects("contact_friction_position_iterations", -2)
-        try assertRejects("box_drop", .solverOption) { json in
-            Self.edit(&json, "solver") {
-                $0["contact_warmstart"] = true
-                $0["contact_friction_position_iterations"] = 0
-            }
-        }
         let warm = try compile("box_drop") { json in
             Self.edit(&json, "solver") {
                 $0["contact_warmstart"] = true
                 $0["contact_warmstart_decay"] = 0.25
-                $0["contact_friction_gap_max"] = -0.002
             }
         }
         XCTAssertTrue(warm.options.contactWarmStart)
         XCTAssertEqual(warm.options.contactWarmStartDecay, 0.25)
-        XCTAssertEqual(warm.options.contactFrictionGapMax, -0.002)
         try assertRejects("box_drop", .solverOption) { json in
             Self.edit(&json, "solver") {
                 $0["articulated_contact_response"] = "propagation"
@@ -826,7 +817,73 @@ final class SceneCompilerTests: XCTestCase {
                 $0["friction_anchor_beta"] = 0.2
             }
         }
-        try rejects("contact_friction_scale", -0.5)
+        try assertRejects("box_drop", .solverOption) { json in
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "point"
+                $0["friction_anchor_beta"] = 0.2
+            }
+        }
+        try assertRejects("box_drop", .solverOption) { json in
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "patch"
+                $0["friction_anchor_beta"] = 0.0
+            }
+        }
+        let explicitPoint = try compile("box_drop") { json in
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "point"
+                $0["friction_anchor_beta"] = 0.0
+            }
+        }
+        XCTAssertEqual(explicitPoint.options.frictionModel, .point)
+        let explicitPatch = try compile("box_drop") { json in
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "patch"
+                $0["friction_anchor_beta"] = 0.2
+            }
+        }
+        XCTAssertEqual(explicitPatch.options.frictionModel, .patch)
+        let legacyPoint = try compile("box_drop") { json in
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "fixed_normal"
+                $0["friction_anchor_beta"] = 0.0
+            }
+        }
+        XCTAssertEqual(legacyPoint.options.frictionModel, .point)
+        // Colored importer must enforce the same explicit-mode conflict rules.
+        func coloredScene(_ mutate: (inout JSON) -> Void) throws -> ColoredSceneInput {
+            try ColoredSceneInput(newtonScene: try scene("box_drop", mutate))
+        }
+        XCTAssertThrowsError(try coloredScene { json in
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "point"
+                $0["friction_anchor_beta"] = 0.2
+            }
+        })
+        XCTAssertThrowsError(try coloredScene { json in
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "patch"
+                $0["friction_anchor_beta"] = 0.0
+            }
+        })
+        XCTAssertEqual(try coloredScene { json in
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "fixed_normal"
+                $0["friction_anchor_beta"] = 0.0
+            }
+        }.options.frictionMode, .point)
+        XCTAssertEqual(try coloredScene { json in
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "point"
+                $0["friction_anchor_beta"] = 0.0
+            }
+        }.options.frictionMode, .point)
+        XCTAssertEqual(try coloredScene { json in
+            Self.edit(&json, "solver") {
+                $0["friction_mode"] = "patch"
+                $0["friction_anchor_beta"] = 0.2
+            }
+        }.options.frictionMode, .patch)
         try rejects("some_future_option", 1.0)
         // Defaults and non-physical options are accepted.
         let ignored = try compile("box_drop") { json in
@@ -843,8 +900,8 @@ final class SceneCompilerTests: XCTestCase {
 
     func testImportsCoupledModesAndAdhesiveShapeMaterials() throws {
         let modes: [(String, SteelFrictionModel)] = [
-            ("bisection", .newtonBisection), ("bisection_desaxce", .newtonBisectionDeSaxce),
-            ("coulomb_newton", .newtonCoulombNewton),
+            ("bisection", .bisection), ("bisection_desaxce", .bisectionDeSaxce),
+            ("coulomb_newton", .coulombNewton),
         ]
         for (name, mode) in modes {
             let compiled = try compile("box_drop") { json in
@@ -853,7 +910,7 @@ final class SceneCompilerTests: XCTestCase {
                 Self.editShape(&json, 1) { $0["adhesion"] = 3.0 }
             }
             XCTAssertEqual(compiled.options.frictionModel, mode)
-            XCTAssertEqual(compiled.options.frictionAnchorBeta, 0)
+            XCTAssertFalse(compiled.options.frictionModel.usesPersistentPatches)
             XCTAssertEqual(compiled.model.groundAdhesion, 12.5)
             XCTAssertEqual(compiled.model.bodyAdhesion, [3])
         }
@@ -862,23 +919,18 @@ final class SceneCompilerTests: XCTestCase {
     /// Steel's friction options map onto SteelOptions (Documentation/Friction.md).
     func testMapsFrictionOptions() throws {
         let defaults = try compile("box_drop") { _ in }
-        XCTAssertEqual(defaults.options.frictionModel, .newtonFixedNormal)
-        XCTAssertEqual(defaults.options.frictionAnchorBeta, 0.2)
+        XCTAssertEqual(defaults.options.frictionModel, .patch)
         XCTAssertEqual(defaults.options.frictionCombine, .average)
         let c = try compile("box_drop") { json in
             Self.edit(&json, "solver") {
                 $0["friction_anchor_beta"] = 0.0
                 $0["friction_combine"] = "max"
                 $0["restitution_combine"] = "multiply"
-                $0["contact_friction_scale"] = 0.5
             }
         }
-        XCTAssertEqual(c.options.frictionAnchorBeta, 0)
+        XCTAssertEqual(c.options.frictionModel, .point)
         XCTAssertEqual(c.options.frictionCombine, .max)
         XCTAssertEqual(c.options.restitutionCombine, .multiply)
-        // box_drop's shapes have mu 0.5; the scale halves both.
-        XCTAssertEqual(c.model.bodyFriction[0], 0.25, accuracy: 1e-7)
-        XCTAssertEqual(c.model.groundFriction, 0.25, accuracy: 1e-7)
         // enable_joint_friction compiles each dof's dry friction and its load-dependent coefficient.
         let chain = try compile("chain") { json in
             Self.edit(&json, "solver") { $0["enable_joint_friction"] = true }
@@ -913,12 +965,9 @@ final class SceneCompilerTests: XCTestCase {
                 $0["mu_torsional"] = 0.02
                 $0["mu_rolling"] = 0.5
             }
-            Self.edit(&json, "solver") { $0["free_rigid_rolling_friction"] = 0.003 }
         }
         XCTAssertEqual(angular.model.bodyAngularFriction[0], SIMD2(0.01, 0.002))
         XCTAssertEqual(angular.model.groundAngularFriction, SIMD2(0.02, 0))
-        XCTAssertEqual(angular.options.freeRigidRollingFriction, 0.003)
-        XCTAssertNil(angular.options.freeRigidTorsionalFriction)
         let restituting = try compile("box_drop") { json in
             Self.editShape(&json, 1) { $0["restitution"] = 1.5 }
         }

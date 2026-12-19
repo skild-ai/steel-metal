@@ -47,4 +47,18 @@ final class PinchBlocksOptionTests: XCTestCase {
             }
         }
     }
+
+    func testContactComplianceDefaultsToPointFrictionUnlessExplicit() throws {
+        var desc = steel_sim_desc()
+        steel_sim_desc_init(&desc)
+        desc.contact_compliance = 1
+        let (_, implicitPoint) = try desc.solverSettings(scene: nil, mode: .colored)
+        XCTAssertTrue(implicitPoint.contactCompliance)
+        XCTAssertEqual(implicitPoint.frictionModel, .point)
+
+        desc.friction_law = steel_friction_law(STEEL_FRICTION_PATCH)
+        let (_, explicitPatch) = try desc.solverSettings(scene: nil, mode: .colored)
+        XCTAssertTrue(explicitPatch.contactCompliance)
+        XCTAssertEqual(explicitPatch.frictionModel, .patch)
+    }
 }
