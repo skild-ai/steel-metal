@@ -66,6 +66,15 @@ inline ReductionKey contact_reduction_key(ManifoldWitness witness, float3 origin
     return ReductionKey{uint3(min(ga, gb), max(ga, gb), bin | (cx << 5) | (cy << 11) | approaching), position, point.w,
                         (quantized.x << 16) | (quantized.y << 1) | 1u};
 }
+constant float2 reduction_dirs[6] = {
+    float2(1.0f, 0.0f),
+    float2(0.5f, 0.8660254037844386f),
+    float2(-0.5f, 0.8660254037844386f),
+    float2(-1.0f, 0.0f),
+    float2(-0.5f, -0.8660254037844386f),
+    float2(0.5f, -0.8660254037844386f),
+};
+
 // The packed (score, identity) of slot q for a contact: slots 0-5 are the extremes along six
 // directions 60 degrees apart, 6 the deepest, 7-12 the extremes over touching contacts
 // (gap <= 0). Zero when the contact does not enter the slot.
@@ -76,8 +85,7 @@ inline uint2 reduction_score(ReductionKey key, uint q) {
     if (q > 6u && key.gap > 0) {
         return uint2(0u);
     }
-    const float angle = float(q > 6u ? q - 7u : q) * 1.0471975511965976f;
-    return uint2(sortable(dot(key.position, float2(cos(angle), sin(angle)))), key.identity);
+    return uint2(sortable(dot(key.position, reduction_dirs[q > 6u ? q - 7u : q])), key.identity);
 }
 
 template <typename Group>

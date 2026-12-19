@@ -59,8 +59,9 @@ kernel void certify_contact_runs(device atomic_uint* counters [[buffer(4)]],
             continue;
         }
         const ReductionKey own = keys[c];
+        const uint qmax = own.gap > 0.0f ? 7u : 13u;
         bool keep = false;
-        for (uint slot = 0u; slot < 13u; ++slot) {
+        for (uint slot = 0u; slot < qmax; ++slot) {
             const uint2 score = reduction_score(own, slot);
             if (score.y == 0u)
                 continue;

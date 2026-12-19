@@ -2170,6 +2170,13 @@ struct Prepare {
                 }
                 store(&schedule[S_CORDER + unit_start(unit) + load(&schedule[S_CLOCAL + c])], c);
             }
+#if CONTACT_REDUCTION == 2
+            for (uint unit = first; unit < units; unit += stride) {
+                if (unit_size(unit) > 32u) {
+                    store(&schedule[S_RHT_FLAG], 1u);
+                }
+            }
+#endif
         } else if (pass == 1u) {
 #if CONTACT_REDUCTION == 2
             for (uint p = first; p < listed; p += stride) {
@@ -2177,6 +2184,13 @@ struct Prepare {
                 store(&schedule[S_RK0 + p], key.group.x);
                 store(&schedule[S_RK1 + p], key.group.y);
                 store(&schedule[S_RK2 + p], key.group.z);
+                rows[p] = float4(key.position.x, key.position.y, key.gap, as_type<float>(key.identity));
+            }
+            if (load(&schedule[S_RHT_FLAG]) != 0u && listed > 0u) {
+                const uint rh = min(uint(RH), 1u << (32u - clz(max(listed * 2u, 255u))));
+                for (uint i = first; i < rh; i += stride) {
+                    store(&schedule[S_RHT + i], 0u);
+                }
             }
 #else
             for (uint p = first; p < listed; p += stride)
@@ -2187,29 +2201,63 @@ struct Prepare {
             }
 #if CONTACT_REDUCTION == 2
         } else if (pass == 2u) {
+            const bool use_rht = load(&schedule[S_RHT_FLAG]) != 0u && listed > 0u;
+            const uint rh = use_rht ? min(uint(RH), 1u << (32u - clz(max(listed * 2u, 255u)))) : 0u;
             for (uint p = first; p < listed; p += stride) {
-                const uint start = unit_start(unit_containing(p, units));
+                const uint unit = unit_containing(p, units);
+                const uint start = unit_start(unit);
                 const uint k0 = load(&schedule[S_RK0 + p]), k1 = load(&schedule[S_RK1 + p]),
                            k2 = load(&schedule[S_RK2 + p]);
                 uint leader = p;
-                for (uint m = start; m < p; m++) {
-                    if (load(&schedule[S_RK2 + m]) == k2 && load(&schedule[S_RK0 + m]) == k0
-                        && load(&schedule[S_RK1 + m]) == k1) {
-                        leader = m;
-                        break;
+                bool found = false;
+                if (use_rht) {
+                    uint h = ((unit * 2654435761u) ^ (k0 * 2246822519u) ^ (k1 * 3266489917u) ^ (k2 * 668265263u))
+                             & (rh - 1u);
+                    for (uint probe = 0u; probe < 64u; probe++) {
+                        uint expected = 0u;
+                        if (atomic_compare_exchange_weak_explicit(&schedule[S_RHT + h], &expected, p + 1u,
+                                                                  memory_order_relaxed, memory_order_relaxed)) {
+                            leader = p;
+                            found = true;
+                            break;
+                        }
+                        if (expected == 0u) {
+                            continue;
+                        }
+                        const uint m = expected - 1u;
+                        if (unit_containing(m, units) == unit && load(&schedule[S_RK2 + m]) == k2
+                            && load(&schedule[S_RK0 + m]) == k0 && load(&schedule[S_RK1 + m]) == k1) {
+                            leader = m;
+                            found = true;
+                            break;
+                        }
+                        h = (h + 1u) & (rh - 1u);
+                    }
+                }
+                if (!found) {
+                    for (uint m = start; m < p; m++) {
+                        if (load(&schedule[S_RK2 + m]) == k2 && load(&schedule[S_RK0 + m]) == k0
+                            && load(&schedule[S_RK1 + m]) == k1) {
+                            leader = m;
+                            break;
+                        }
                     }
                 }
                 store(&schedule[S_LEAD + p], leader);
-                for (uint q = 0; q < 26u; q++) {
-                    store(&schedule[S_SLOT + p * 26u + q], 0u);
+                if (leader == p) {
+                    for (uint q = 0; q < 26u; q++) {
+                        store(&schedule[S_SLOT + p * 26u + q], 0u);
+                    }
                 }
             }
         } else if (pass <= 5u) {
             for (uint p = first; p < listed; p += stride) {
-                const ReductionKey key = reduction_key(load(&schedule[S_CORDER + p]));
+                const float4 rp = rows[p];
+                const ReductionKey key = {uint3(0u), rp.xy, rp.z, as_type<uint>(rp.w)};
                 const uint slots = S_SLOT + load(&schedule[S_LEAD + p]) * 26u;
+                const uint qmax = rp.z > 0.0f ? 7u : 13u;
                 bool wins = false;
-                for (uint q = 0; q < 13u; q++) {
+                for (uint q = 0; q < qmax; q++) {
                     const uint2 v = reduction_score(key, q);
                     if (v.y == 0u) {
                         continue;
@@ -2225,7 +2273,10 @@ struct Prepare {
                         atomic_fetch_max_explicit(&schedule[slots + q * 2u + 1u], v.y, memory_order_relaxed);
                         continue;
                     }
-                    wins = wins || v.y == load(&schedule[slots + q * 2u + 1u]);
+                    if (v.y == load(&schedule[slots + q * 2u + 1u])) {
+                        wins = true;
+                        break;
+                    }
                 }
                 if (pass == 5u) {
                     store(&schedule[S_LEAD + p], (wins || COMPL == 1u) ? 1u : 0u);
@@ -3125,6 +3176,7 @@ struct Prepare {
         if (worker == 0u) {
             store(&schedule[S_META], units);
             store(&schedule[S_META + 2u], contact_count);
+            store(&schedule[S_RHT_FLAG], 0u);
         }
         unit_starts_from_sizes(worker, units);
     }
