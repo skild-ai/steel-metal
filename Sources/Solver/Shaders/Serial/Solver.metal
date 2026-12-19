@@ -7843,7 +7843,7 @@ inline void steel_gs_iterations(int m,
         // One world-wide two-cycle detector. Reuse closure scratch between
         // phases. At most four workers need 20 floats for this reduction.
 #if !STEEL_COUPLED_MODE
-        if (P.newtonFriction && !P.velocityPass && !relaxFriction) {
+        if (!P.velocityPass && !relaxFriction) {
             if (lane == 0) {
                 threadgroup float* p = closureScratch + 12 + 5 * worker;
                 p[0] = peakSquared;
