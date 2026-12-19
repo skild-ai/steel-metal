@@ -50,15 +50,6 @@ final class SteelMetalRodTree {
         if options.sanitizedContactRegularization > 0 {
             return "RodTree fast path does not support contactRegularization > 0"
         }
-        if options.contactFrictionPositionIterations >= 0 {
-            return "RodTree fast path does not support delayed contact friction"
-        }
-        if options.contactFrictionGapMax.isFinite {
-            return "RodTree fast path does not support finite contactFrictionGapMax"
-        }
-        if options.freeRigidTorsionalFriction != nil || options.freeRigidRollingFriction != nil {
-            return "RodTree fast path does not support free-rigid angular friction overrides"
-        }
         return nil
     }
 

@@ -31,7 +31,7 @@ final class ColoredContactComplianceTests: XCTestCase {
         options.contactCompliance = true
         options.contactWarmStart = warmStart
         if let anchorBeta {
-            options.frictionAnchorBeta = Float(anchorBeta)
+            options.frictionModel = anchorBeta > 0 ? .patch : .point
         }
         let state = SteelState(model: model)
         var scene = try ColoredSceneInput(
@@ -42,20 +42,12 @@ final class ColoredContactComplianceTests: XCTestCase {
             scene.shapes[i].damping = damping
             scene.shapes[i].friction = friction
         }
-        scene.options.frictionAnchorBeta = anchorBeta
+        if let anchorBeta {
+            scene.options.frictionMode = anchorBeta > 0 ? .patch : .point
+        }
         scene.options.warmStart = warmStart
         scene.options.compliance = true
         return scene
-    }
-
-    func testDefaultFrictionAnchorBetaRemainsZeroWithContactComplianceUnlessExplicit() {
-        var options = SteelOptions()
-        options.contactCompliance = true
-        XCTAssertEqual(options.frictionAnchorBeta, 0)
-        options.frictionAnchorBeta = 0.2
-        XCTAssertEqual(options.frictionAnchorBeta, 0.2)
-        options.frictionModel = .newtonBisection
-        XCTAssertEqual(options.frictionAnchorBeta, 0.2)
     }
 
     func testCompliantContactsAllowFrictionAnchorsAndWarmStart() throws {
@@ -120,6 +112,48 @@ final class ColoredContactComplianceTests: XCTestCase {
         XCTAssertLessThan(abs(noAnchorWarm.finalVz), 0.05)
     }
 
+    func testDefaultFrictionModelRemainsPointWithContactComplianceUnlessExplicit() throws {
+        let implicitScene = try compliantBoxOnPlaneScene(anchorBeta: nil, warmStart: false)
+        XCTAssertEqual(implicitScene.options.frictionMode, .point)
+        let implicitPacked = try ColoredScenePacker.pack(implicitScene)
+        XCTAssertEqual(implicitPacked.constants["COMPL"], 1)
+        XCTAssertEqual(implicitPacked.constants["PATCH"], 0)
+
+        let explicitScene = try compliantBoxOnPlaneScene(anchorBeta: 0.2, warmStart: false)
+        XCTAssertEqual(explicitScene.options.frictionMode, .patch)
+        let explicitPacked = try ColoredScenePacker.pack(explicitScene)
+        XCTAssertEqual(explicitPacked.constants["COMPL"], 1)
+        XCTAssertEqual(explicitPacked.constants["PATCH"], 1)
+    }
+
+    func testArticulatedCondim6PacksWithDefaultPatchFrictionFallingBackToPoint() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let body = SteelBody(mass: 1, inertia: F3(0.01, 0.01, 0.01), shape: .box(F3(0.05, 0.05, 0.05)), friction: 0.6)
+        let joint = SteelJoint(
+            type: .revolute, parent: -1, child: 0,
+            parentAnchor: Transform(position: F3(0, 0, 0.05), rotation: Transform.identity.rotation), childAnchor: .identity,
+            axis: F3(0, 1, 0))
+        var model = SteelModel(articulations: [SteelArticulation(bodies: [body], joints: [joint])], worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        model.groundFriction = 0.6
+        let options = SteelOptions()
+        XCTAssertEqual(options.frictionModel, .patch)
+        var scene = try ColoredSceneInput(
+            name: "articulated condim 6", model: model, state: SteelState(model: model),
+            options: options, frameDuration: dt, substeps: 2)
+        for i in scene.shapes.indices where scene.shapes[i].body >= 0 {
+            scene.shapes[i].contactDimension = 6
+            scene.shapes[i].torsionalFriction = 0.05
+            scene.shapes[i].rollingFriction = 0.02
+        }
+        let packed = try ColoredScenePacker.pack(scene)
+        XCTAssertEqual(packed.constants["PATCH"], 0)
+        let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+        try solver.step().waitUntilCompleted()
+        let p = solver.bodyFrame(0).position
+        XCTAssertTrue(p.x.isFinite && p.y.isFinite && p.z.isFinite)
+    }
+
     func testCompliantStackFrictionAnchorsReduceTangentialCreep() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let half = F3(0.2, 0.2, 0.05)
@@ -138,7 +172,7 @@ final class ColoredContactComplianceTests: XCTestCase {
             options.velocityIterations = 0
             options.contactCompliance = true
             options.contactWarmStart = warmStart
-            options.frictionAnchorBeta = Float(anchorBeta)
+            options.frictionModel = anchorBeta > 0 ? .patch : .point
             var scene = try ColoredSceneInput(
                 name: "compliant stack shear", model: model, state: SteelState(model: model),
                 options: options, frameDuration: dt, substeps: 1)
@@ -176,18 +210,6 @@ final class ColoredContactComplianceTests: XCTestCase {
 
         scene = try compliantBoxOnPlaneScene(anchorBeta: 0.2, warmStart: true)
         scene.options.regularization = 0.01
-        XCTAssertThrowsError(try ColoredScenePacker.pack(scene))
-
-        scene = try compliantBoxOnPlaneScene(anchorBeta: 0.2, warmStart: true)
-        scene.options.sharedAnchor = true
-        XCTAssertThrowsError(try ColoredScenePacker.pack(scene))
-
-        scene = try compliantBoxOnPlaneScene(anchorBeta: 0.2, warmStart: true)
-        scene.options.sharedFrictionAnchor = true
-        XCTAssertThrowsError(try ColoredScenePacker.pack(scene))
-
-        scene = try compliantBoxOnPlaneScene(anchorBeta: 0.2, warmStart: false)
-        scene.options.frictionPositionIterations = 0
         XCTAssertThrowsError(try ColoredScenePacker.pack(scene))
 
         scene = try compliantBoxOnPlaneScene(anchorBeta: 0, warmStart: true)

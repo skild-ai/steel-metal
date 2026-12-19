@@ -169,8 +169,8 @@ extension SteelMetalSolver {
 
     func prepareExternalPatchLeafSupport() throws {
         let n = externalPatchLeafStride
-        guard externalPatchLeafSupport == nil, n > 0, options.frictionEnabled,
-              options.frictionModel == .newtonFixedNormal, options.frictionAnchorBeta > 0 else { return }
+        guard externalPatchLeafSupport == nil, n > 0,
+              options.frictionModel.usesPersistentPatches else { return }
         let width = 2 * MemoryLayout<SIMD4<Float>>.stride
         guard n <= device.maxBufferLength / width / model.worldCount else {
             throw SteelConfigurationError.unsupported("external friction patch support exceeds Metal's maximum buffer size")

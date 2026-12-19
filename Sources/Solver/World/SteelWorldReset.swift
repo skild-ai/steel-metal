@@ -113,7 +113,6 @@ extension SteelCPUSolver: SteelMaskedResettableSolver {
         let contactsPerPair = SteelWarmLayout.contactsPerPair
         func clearPair(_ identity: Int) {
             for i in identity * rowsPerPair..<(identity + 1) * rowsPerPair { warmLambda[i] = 0 }
-            patchFrictionAnchors[identity] = PatchFrictionAnchor()
             if !warmContactNormals.isEmpty {
                 for i in identity * contactsPerPair..<(identity + 1) * contactsPerPair { warmContactNormals[i] = .zero }
             }
@@ -262,18 +261,12 @@ extension SteelMetalSolver: SteelMaskedResettableSolver {
         }
     }
 
-    /// Clear one contact pair's warm impulses, friction anchor and patches, warm normals and, for a
+    /// Clear one contact pair's warm impulses, friction patches, warm normals and, for a
     /// built-in pair, its staged contacts.
     func clearPairHistory(_ identity: Int, staged: Bool = true) {
         let rowsPerPair = SteelWarmLayout.rowsPerPair
         let warm = bWarmStore.contents().assumingMemoryBound(to: Float.self)
         for i in identity * rowsPerPair..<(identity + 1) * rowsPerPair { warm[i] = 0 }
-        // A cleared anchor must look like one at the start of a run: there the
-        // shaders see `meta.x + 1 == stepIndex` with meta.x = 0, stepIndex = 1.
-        let anchorBytes = Self.patchFrictionAnchorStride
-        let anchor = bPatchFrictionAnchor.contents().advanced(by: identity * anchorBytes)
-        memset(anchor, 0, anchorBytes)
-        anchor.advanced(by: 64).assumingMemoryBound(to: UInt32.self).pointee = UInt32(truncatingIfNeeded: stepCounter)
         clearFrictionPatches(pair: identity)
         if let normals = bNewtonWarmNormals {
             let stride = Self.slotsPerPair * 16

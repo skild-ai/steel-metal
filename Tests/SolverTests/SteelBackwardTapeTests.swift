@@ -20,21 +20,6 @@ final class SteelBackwardTapeTests: XCTestCase {
         XCTAssertNoThrow(try tape.recordedBuffer(.executedResponse))
     }
 
-    func testTapeRejectsPatchWrenchContacts() throws {
-        let slider = SteelArticulation(
-            bodies: [SteelBody(mass: 1, inertia: F3(repeating: 0.1))],
-            joints: [SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(1, 0, 0))])
-        let model = SteelModel(articulations: [slider], worlds: 1, gravity: .zero)
-        var options = SteelOptions()
-        options.patchWrenchContacts = true
-        let resident = try SteelResidentSolver(model: model, initialState: SteelState(model: model), options: options)
-        XCTAssertThrowsError(try SteelBackwardTape(resident: resident)) { error in
-            XCTAssertEqual(
-                error as? SteelConfigurationError,
-                .unsupported("serial backward tape: patchWrenchContacts are not supported"))
-        }
-    }
-
     func testTapeRejectsArticulatedContactTorsion() throws {
         let body = SteelBody(mass: 1, inertia: F3(repeating: 0.1), shape: .sphere(radius: 0.1), friction: 0.5)
         let slider = SteelArticulation(

@@ -687,7 +687,7 @@ struct Prepare {
                 radius = max(radius, rows[o + TO + 3u].w);
                 if (lead == end && rows[o + 6u].w <= 1.0e-5f) lead = m;
                 if ((!PATCH || rows[o + PO].w != 0) && rows[o + 2u].w > 0) {
-                    mu = contacts[contact_of_row(m, unit) * 5u + 1u].w * F_FSCALE;
+                    mu = contacts[contact_of_row(m, unit) * 5u + 1u].w;
                 }
             }
             if (radius > 0 && mu > 0 && lead < end) {
@@ -1034,7 +1034,7 @@ struct Prepare {
                     }
                 }
             }
-            const float anchor_gap = min(max(pair_gap, 0.0f) + friction_anchor::touch_tolerance * r, params.friction_gap);
+            const float anchor_gap = max(pair_gap, 0.0f) + friction_anchor::touch_tolerance * r;
             PatchContacts data{*this, kept, a, b, anchor_gap, free_angular};
             uint members;
             if (parallel_compound(n)) {
@@ -1436,7 +1436,7 @@ struct Prepare {
                 pair_gap = as_type<float>(scan_values[0]);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            const float anchor_gap = min(max(pair_gap, 0.0f) + friction_anchor::touch_tolerance * r, params.friction_gap);
+            const float anchor_gap = max(pair_gap, 0.0f) + friction_anchor::touch_tolerance * r;
             PatchContacts data{*this, kept, a, b, anchor_gap, free_angular};
             const float3 seed_n = data.normal(seed);
             const float3 seed_origin = data.center(seed);
@@ -1923,7 +1923,7 @@ struct Prepare {
     bool dense_torsion(uint c) const {
         if (TORS != 1u) return false;
         const float phi = contacts[c * 5u].w;
-        const float mu = phi <= params.friction_gap ? contacts[c * 5u + 1u].w * F_FSCALE : 0.0f;
+        const float mu = contacts[c * 5u + 1u].w;
         return phi <= 1.0e-5f && mu > 0 && contacts[c * 5u + 3u].w > 0;
     }
 
@@ -2341,7 +2341,7 @@ struct Prepare {
         const uint key = ids.words.w;
         const float3 p = c0.xyz, n = c1.xyz;
         const float phi = c0.w;
-        const float mu = phi <= params.friction_gap ? c1.w * F_FSCALE : 0.0f;
+        const float mu = c1.w;
         float3 t1 = cross(n, float3(1, 0, 0));
         if (dot(t1, t1) < 0.1f) {
             t1 = cross(n, float3(0, 1, 0));
@@ -2355,15 +2355,9 @@ struct Prepare {
         if (b >= 0) {
             cb = poses[P_BODY + uint(b) * 2u].xyz;
         }
-        // Lever arms: the witness point on each surface, or their midpoint when the scene shares
-        // the anchor (FSHARED moves only the friction rows to the midpoint).
-        const float half_gap = SHARED == 1u ? 0.0f : 0.5f * phi;
+        const float half_gap = 0.5f * phi;
         const float3 ra = p - n * half_gap - ca, rb = p + n * half_gap - cb;
-        float3 fa = ra, fb = rb;
-        if (FSHARED == 1u) {
-            fa = p - ca;
-            fb = p - cb;
-        }
+        const float3 fa = ra, fb = rb;
         const uint o = row * ROWS;
         if (!within_gap(c) || pair_asleep(a, b)) {
             // A candidate that is not in contact now, or a pair that is asleep: a row that does
@@ -2654,7 +2648,7 @@ struct Prepare {
     uint block_length(uint row, uint c) const {
         const uint o = row * ROWS;
         uint n = 1u;
-        const bool friction = contacts[c * 5u].w <= params.friction_gap && (PATCH == 0u || rows[o + PO].w == 2.0f || rows[o + PO].w == 1.0f);
+        const bool friction = (PATCH == 0u || rows[o + PO].w == 2.0f || rows[o + PO].w == 1.0f);
         if (friction) {
             n += 2u;
             if (ANG && (PATCH == 0u || rows[o + PO].w == 1.0f || (as_type<uint>(rows[o + PO + 1u].w) & 1u) == 0u)) {
@@ -2883,7 +2877,7 @@ struct Prepare {
         const uint key = ids.words.w;
         const float3 p = c0.xyz, n = c1.xyz;
         const float phi = c0.w;
-        const float mu = phi <= params.friction_gap ? c1.w * F_FSCALE : 0.0f;
+        const float mu = c1.w;
         const float torsion_radius = TORS == 1u ? contacts[c * 5u + 3u].w : 0.0f;
         float3 t1 = cross(n, float3(1, 0, 0));
         if (dot(t1, t1) < 0.1f) {
@@ -3699,7 +3693,7 @@ struct Prepare {
                     const bool linked = (!table.is_fixed(a) && table.kind(a) == body_link)
                                      || (!table.is_fixed(b) && table.kind(b) == body_link);
                     const uint family = dense ? 0u : (FAMILY_PROP ? 2u : (linked ? 0u : 1u));
-                    const uint width = dense ? (contacts[c * 5u].w <= params.friction_gap ? 3u : 1u)
+                    const uint width = dense ? 3u
                                              : block_length(row, c);
                     cached = (family_owner(a, b) << 8) | request(family, width);
                 }

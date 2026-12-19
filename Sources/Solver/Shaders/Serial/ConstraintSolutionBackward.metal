@@ -62,7 +62,7 @@ template <typename Impulses, typename Cotangents> inline void steel_constraint_l
                             Impulses impulses,
                             Cotangents bar) {
     uint base = w * MAX_ROWS;
-    if (P.newtonFriction != 2 || load == 0) {
+    if (!P.useFrictionPatches || load == 0) {
         uint row = base + parent;
         if (impulses[row] + steel_contact_pull(row, meta) > 0)
             bar[row] += seed;
@@ -282,7 +282,7 @@ struct SteelConstraintAdjoint {
 
     float loadDirection(int i, const device float* source) const {
         const int g = base + i, load = loadKey(i);
-        if (p.newtonFriction != 2 || load == 0) {
+        if (!p.useFrictionPatches || load == 0) {
             int row = base + parent[g];
             return solution[row] + steel_contact_pull(row, meta) > 0 ? source[row - base] * scale[row - base] : 0;
         }
@@ -818,7 +818,7 @@ inline bool steel_classify_normal_bounds(thread const SteelConstraintAdjoint& a,
 inline float steel_adjoint_load_coefficient(thread const SteelConstraintAdjoint& a, int i, int row) {
     int g = a.base + i, load = a.loadKey(i);
     bool compressive = a.solution[a.base + row] + steel_contact_pull(a.base + row, a.meta) > 0;
-    if (a.p.newtonFriction != 2 || load == 0)
+    if (!a.p.useFrictionPatches || load == 0)
         return float(compressive && a.parent[g] == row);
 #if STEEL_COMPOUND_PATCH
     if (load < 0) {
@@ -1393,7 +1393,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                         continue;
                     }
                     float load = steel_friction_load(p, world, parent[g], A.loadKey(i), solution, meta);
-                    float friction = p.frictionEnabled ? max(mu[g], 0.f) : 0.f;
+                    float friction = max(mu[g], 0.f);
                     float radius = friction * load;
                     float h = 2.f / max(diag[g] + diag[g + 1], FLT_MIN);
                     float2 x(solution[g], solution[g + 1]);
@@ -1430,10 +1430,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                     int axis = i - start, block = meta[8 * (base + start) + 5];
                     independent = closure[36 * block + (end - start + 1) * axis] > 0;
                 }
-                bool frictionActive = p.velocityPass || uint(iterations) > p.frictionStart;
                 bool enabled = independent && !(p.velocityPass && t == ROW_DRIVE);
-                if (t == ROW_FRICTION || t == ROW_ROLLING || t == ROW_SPIN)
-                    enabled &= frictionActive;
                 float reg = closureRow || t == ROW_DRIVE ? mu[g] : 0;
                 if (t == ROW_CONTACT && !p.velocityPass && !(as_type<uint>(flags[g]) & CONTACT_HARD_TARGET))
                     reg = p.contactRegularization * max(0.f, diag[g] - p.cfm);
@@ -1482,7 +1479,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                     const int parentRow = parent[g], loadKey = meta[8 * g + 5];
                     float load = steel_friction_load(p, world, parentRow, loadKey, solution, meta);
                     float friction = mu[g], radius = friction * load;
-                    bool paired = frictionActive && steel_tangent_pair(g, base, m, type, parent, diag, meta);
+                    bool paired = steel_tangent_pair(g, base, m, type, parent, diag, meta);
                     if (paired) {
                         h = 2.f / (diag[g] + diag[g + 1]);
                         float2 x(solution[g], solution[g + 1]);

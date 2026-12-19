@@ -103,7 +103,6 @@ public final class SteelMetalSolver {
     var prescalesJointVelocities: Bool
     var clampsDrivenVelocities: Bool
 
-    private let compiledLateFriction: Bool
     private let compiledCoupledFrictionMode: UInt32
     public let observables: SteelObservables
     var bObservationTime: MTLBuffer?
@@ -138,12 +137,6 @@ public final class SteelMetalSolver {
     public let configuration: SteelSolverConfiguration
     let colorGroups: Int
     var propagation: SteelMetalPropagation?
-    /// Patch-wrench rows are a steel-metal extension of the immediate
-    /// response; propagation rows are Newton's point rows.
-    var usesPatchWrenches: Bool {
-        options.patchWrenchContacts && articulatedContactResponse == .immediate
-            && options.frictionModel == .steelMetal
-    }
     /// Power-of-two row block storage specialized to the model.
     public let rowBlockDofs: Int
     /// Positive for private one-lane worlds, zero for cooperative worlds.
@@ -219,9 +212,7 @@ public final class SteelMetalSolver {
     let pairCountK: MTLComputePipelineState
     let pairScanK: MTLComputePipelineState
     var articulatedTorsionK: MTLComputePipelineState?
-    var pairFillK: MTLComputePipelineState
-    /// Newton's fixed_normal friction rows and anchor release
-    /// (SteelFrictionModel.newtonFixedNormal).
+    /// Fixed-normal friction rows and persistent patch anchor release.
     struct CompoundPatches {
         static let savedStride = 48 + SteelMetalSolver.frictionPatchPairStride
         let order, build, link, save: MTLComputePipelineState
@@ -239,8 +230,6 @@ public final class SteelMetalSolver {
     let bRowDispatchArgs: MTLBuffer
     let prepareClosures: MTLComputePipelineState
     let velocityRhs: MTLComputePipelineState
-    let contactTrees: MTLComputePipelineState?
-    let bTreeValues, bTreeGraph, bTreeRows: MTLBuffer
     /// Each world's solve units and their count (`steel_solve_plan`).
     let bSolveUnits, bSolveUnitCount: MTLBuffer
     let gsSolve, solvePlan: MTLComputePipelineState
@@ -286,8 +275,6 @@ public final class SteelMetalSolver {
     var bCableJoints: MTLBuffer?
     var bCableState: MTLBuffer?
     var rodTree: SteelMetalRodTree?
-    /// Five 16-byte vectors in the matching Metal structure.
-    static let patchFrictionAnchorStride = 80
     /// Two transforms, two header vectors and eight 112-byte anchor records.
     static let frictionPatchPairStride = 32 + 32 + 16 + 16 + 8 * 112
     /// Optional Metal 4 placement sparse context and buffers (macOS 26+).
@@ -327,7 +314,7 @@ public final class SteelMetalSolver {
     public var usesSparseRowBuffers: Bool { !sparseRowEntries.isEmpty }
     /// Whether `bFrictionPatches` / `compoundPatches.history` / `bNewtonWarmNormals` use slot-major sparse buffers.
     public var usesSparsePairSlots: Bool { !sparsePairSlotEntries.isEmpty }
-    /// Whether `bWarmStore` (and `bPatchFrictionAnchor` when `.steelMetal`) use slot-major sparse buffers.
+    /// Whether `bWarmStore` uses slot-major sparse buffers.
     public private(set) var usesSparseWarmStore: Bool = false
     /// Whether `bStaged` / `bStagedLocal` / `bExternalContactSlot` use flat prefix sparse buffers.
     public var usesSparseTotalPairs: Bool { !sparseTotalPairEntries.isEmpty }
@@ -588,8 +575,6 @@ public final class SteelMetalSolver {
         var sleepSkipConstraints: UInt32 = 1
         var iterations: UInt32 = 0
         var velocityIterations: UInt32 = 0
-        var frictionEnabled: UInt32 = 0
-        var staticFrictionMaxRecovery: Float = 0.02
         var stepIndex: UInt32 = 0
         var velocityPass: UInt32 = 0
         var maxDepenetrationVelocity: Float = 1
@@ -600,7 +585,6 @@ public final class SteelMetalSolver {
         var closureExtraIters: UInt32 = 0
         var contactSpecScale: Float = 1.5
         var refreshMass: UInt32 = 1
-        var patchWrench: UInt32 = 1
         var contactRegularization: Float = 0
         var groundContactGap: Float = -1
         var groundFriction: Float = 0.8
@@ -611,21 +595,14 @@ public final class SteelMetalSolver {
         var impactTargets: UInt32 = 1
         var limitGap: Float = .infinity
         var limitSpeedScale: Float = 0
-        var newtonFriction: UInt32 = 0
+        var useFrictionPatches: UInt32 = 0
         var compoundPatchCapacity: UInt32 = 0
-        var contactFrictionGapMax: Float = .greatestFiniteMagnitude
-        var frictionStart: UInt32 = 0
         var warmDecay: Float = 1
-        var frictionAnchorBeta: Float = 0
         var frictionCombine: UInt32 = 0
         var restitutionCombine: UInt32 = 0
         var groundTorsional: Float = 0
         var groundAdhesion: Float = 0
         var groundRolling: Float = 0
-        var freeRigidTorsional: Float = -1
-        var freeRigidRolling: Float = -1
-        var contactSharedAnchor: UInt32 = 0
-        var contactFrictionSharedAnchor: UInt32 = 0
         var nesterovMomentum: UInt32 = 0
         var hasBodyWrenches: UInt32 = 0
         var hasWorldGravity: UInt32 = 0
@@ -677,10 +654,7 @@ public final class SteelMetalSolver {
     var bClosureRowStart, bClosureFactors: MTLBuffer
     var bMomentumHistory: MTLBuffer?
     var bPairRowCount, bPairRowOffset: MTLBuffer
-    var bPairWrench: MTLBuffer
-    var bPatchSupport: MTLBuffer
-    var bPatchFrictionAnchor: MTLBuffer
-    /// Newton friction patches: the carried anchors of every pair
+    /// Persistent friction patches: the carried anchors of every pair
     /// (`FrictionPatchPair` in Shaders/steel.metal).
     var bNewtonWarmNormals: MTLBuffer?
     var bFrictionPatches: MTLBuffer
@@ -754,8 +728,8 @@ public final class SteelMetalSolver {
     var externalPreparationSeconds: Double = 0
 
     static func hasFreeAngularMaterials(model: SteelModel, options: SteelOptions) -> Bool {
-        options.freeRigidTorsionalFriction != nil || options.freeRigidRollingFriction != nil
-            || model.builtinAngularMaterial.values.contains { $0.resolvedDimension >= 4 }
+        _ = options
+        return model.builtinAngularMaterial.values.contains { $0.resolvedDimension >= 4 }
             || model.externalAngularMaterial.values.contains { $0.resolvedDimension >= 4 }
             || model.groundAngularFriction != .zero || model.bodyAngularFriction.contains { $0 != .zero }
             || model.staticAngularFriction.contains { $0 != .zero } || model.contactShapeAngularFriction.contains { $0 != .zero }
@@ -837,7 +811,6 @@ public final class SteelMetalSolver {
         {
             throw SteelConfigurationError.unsupported(reason)
         }
-        compiledLateFriction = options.contactFrictionPositionIterations >= 0
         compiledCoupledFrictionMode = options.frictionModel.coupledMode
         observables = options.observables
         if articulatedContactResponse == .propagation,
@@ -869,12 +842,9 @@ public final class SteelMetalSolver {
         mappedTotalPairs = max(capacity.maxContactPairsPerWorld * model.worldCount, 1)
         let packedDofs = model.dofCount / max(model.worldCount, 1)
         let widest = Int(model.articulationDofCount.max() ?? 0)
-        // Newton point friction cannot use the direct wrench-tree accelerator.
-        let useContactTrees = steelSupportsContactTreeLayout(model) && options.frictionModel == .steelMetal
-            && !options.nesterovMomentum
         let closureDirectPlan = options.closureDirectSolve ? SteelClosureDirectModelPlan.build(for: model) : nil
         factorRows =
-            articulatedContactResponse != .propagation && !useContactTrees && !hasKinematicBodies
+            articulatedContactResponse != .propagation && !hasKinematicBodies
             && closureDirectPlan == nil
             && ProcessInfo.processInfo.environment["STEEL_ROWS"] != "dense"
         // Independent narrow worlds can fill SIMD lanes with useful work.
@@ -893,7 +863,7 @@ public final class SteelMetalSolver {
                 || model.worldCount >= Self.packedWorldsFrom && packedDofs <= Self.packedDofsLimit)
         // Larger Newton batches benefit from coalesced factor rows even with a
         // wider articulation. Keep small batches and closure systems cooperative.
-        let packWideFactorWorlds = factorRows && options.frictionModel == .newtonFixedNormal
+        let packWideFactorWorlds = factorRows && options.frictionModel.isFixedNormal
             && model.worldCount >= 1024 && packedDofs <= 64 && model.closureBodyA.isEmpty
         // Measurement override (Documentation/Modes.md): STEEL_LAYOUT=lane packs any world that fits.
         let laneLayout = ProcessInfo.processInfo.environment["STEEL_LAYOUT"] == "lane"
@@ -1069,8 +1039,7 @@ public final class SteelMetalSolver {
         var compoundOwners = Set<Int32>()
         hasExternalCompoundShapes = externalPairCapacity > 0
             && model.contactBodyOfShape.contains { $0 >= 0 && !compoundOwners.insert($0).inserted }
-        let compounds = hasExternalCompoundShapes && options.frictionModel == .newtonFixedNormal
-            && options.frictionEnabled && options.frictionAnchorBeta > 0
+        let compounds = hasExternalCompoundShapes && options.frictionModel.usesPersistentPatches
         var compileObservations: (() throws -> MTLLibrary)?
         var compileConstraintPullback: ((Bool) throws -> MTLLibrary)?
         let warmClosures = options.closureWarmStart && !model.closureBodyA.isEmpty
@@ -1086,9 +1055,8 @@ public final class SteelMetalSolver {
             hasScaledGravity: model.bodyGravityScale.contains { $0 != 1 },
             hasClosureRotors: hasClosureRotors, hasMimics: !model.mimicConstraints.isEmpty,
             hasCables: hasCables, hasCableClosures: hasCableClosures, hasRodTree: useRodTree,
-            hasNesterov: options.nesterovMomentum, lateFriction: options.contactFrictionPositionIterations >= 0,
+            hasNesterov: options.nesterovMomentum,
             hasKinematicRotation: !model.kinematicRotations.isEmpty,
-            hasContactTree: useContactTrees,
             hasPassiveMaterial: hasCompiledPassiveMaterial,
             hasPropagation: articulatedContactResponse == .propagation, hasAdhesion: adhesive, hasArticulatedTorsion: torsion,
             hasClosureDirect: closureDirectPlan != nil,
@@ -1102,7 +1070,6 @@ public final class SteelMetalSolver {
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try dev.makeLabeledPipeline(library.makeFunction(name: name)!)
         }
-        contactTrees = useContactTrees ? try pipeline("steel_contact_trees") : nil
         deviceContactParams = try pipeline("steel_device_contact_params")
         publishMotion = try pipeline("steel_publish_motion")
         updateSleep = try pipeline("steel_update_sleep")
@@ -1129,7 +1096,6 @@ public final class SteelMetalSolver {
         pairCountK = try pipeline("steel_pair_count")
         pairScanK = try pipeline("steel_pair_scan")
         articulatedTorsionK = torsion ? try pipeline("steel_articulated_torsion") : nil
-        pairFillK = try pipeline("steel_pair_fill")
         var localSparseContext: AnyObject? = nil
         var localSparseEntries: [(buffer: AnyObject, bytesPerRow: Int)] = []
         var localSparsePairSlotEntries: [(buffer: AnyObject, bytesPerSlot: Int)] = []
@@ -1200,8 +1166,8 @@ public final class SteelMetalSolver {
             compoundPatches = nil
         }
         frictionPatchFillK = try pipeline("steel_friction_patch_fill")
-        newtonWarmStore = options.contactWarmStart && options.frictionModel != .steelMetal ? try pipeline("steel_newton_warm_store") : nil
-        newtonWarmSeed = options.contactWarmStart && options.frictionModel != .steelMetal ? try pipeline("steel_newton_warm_seed") : nil
+        newtonWarmStore = options.contactWarmStart ? try pipeline("steel_newton_warm_store") : nil
+        newtonWarmSeed = options.contactWarmStart ? try pipeline("steel_newton_warm_seed") : nil
         frictionPatchFinishK = try pipeline("steel_friction_patch_finish")
         response = try pipeline("steel_response")
         rowDispatchArgs = try pipeline("steel_row_dispatch_args")
@@ -1685,26 +1651,13 @@ public final class SteelMetalSolver {
         let pairRowEntries = pairWorkCapacity * (capacity.constraintFamilies == nil ? 1 : 2)
         bPairRowCount = makeZeros(count: pairRowEntries, stride: 4)
         bPairRowOffset = makeZeros(count: pairRowEntries, stride: 4)
-        bPairWrench = makeZeros(count: pairWorkCapacity, stride: 1)
         let sparseWarmStore = enableSparsePairs && model.closureBodyA.isEmpty
-        bPatchSupport = options.frictionModel == .steelMetal
-            ? try makeSparseOrDenseTotalPairBuffer(
-                count: pairWorkCapacity, bytesPerPair: Self.slotsPerPair * 8, label: "solver patch support")
-            : makeZeros(count: 1, stride: Self.slotsPerPair * 8)
-        bPatchFrictionAnchor = options.frictionModel == .steelMetal
-            ? (sparseWarmStore
-                ? try makeSparseOrDensePairSlotBuffer(
-                    count: pairWorkCapacity, bytesPerSlot: Self.patchFrictionAnchorStride, label: "solver patch friction anchors")
-                : makeZeros(count: pairWorkCapacity, stride: Self.patchFrictionAnchorStride))
-            : makeZeros(count: 1, stride: Self.patchFrictionAnchorStride)
         if newtonWarmSeed != nil {
             bNewtonWarmNormals = try makeSparseOrDensePairSlotBuffer(
                 count: pairWorkCapacity, bytesPerSlot: Self.slotsPerPair * 16, label: "solver Newton warm normals")
         }
-        bFrictionPatches = options.frictionModel != .steelMetal
-            ? try makeSparseOrDensePairSlotBuffer(
-                count: pairWorkCapacity, bytesPerSlot: Self.frictionPatchPairStride, label: "solver friction patches")
-            : makeZeros(count: 1, stride: Self.frictionPatchPairStride)
+        bFrictionPatches = try makeSparseOrDensePairSlotBuffer(
+            count: pairWorkCapacity, bytesPerSlot: Self.frictionPatchPairStride, label: "solver friction patches")
         bQdWork = makeZeros(count: model.dofCount, stride: 4)
         bVHat = makeZeros(count: model.dofCount * (hasJointFrictionLoad ? 2 : 1), stride: 4)
         bVOut = makeZeros(count: model.dofCount, stride: 4)
@@ -1767,13 +1720,6 @@ public final class SteelMetalSolver {
             bModel["torsionWitnesses"] = try makeSparseOrDenseRowBuffer(
                 bytesPerRow: 64, label: "solver torsion witnesses")
         }
-        let treeNodes = model.articulationCount / model.worldCount + 1
-        bTreeValues = makeZeros(
-            count: useContactTrees ? model.worldCount * (12 * treeNodes + capacity.maxRowsPerWorld) : 1, stride: 4)
-        bTreeGraph = makeZeros(
-            count: useContactTrees ? model.worldCount * (5 * treeNodes + 5 * (capacity.maxRowsPerWorld / 3)) : 1,
-            stride: 4)
-        bTreeRows = makeZeros(count: useContactTrees ? rowsTotal : 1, stride: 4)
         // Every color contains at least one row, so even a completely
         // serialized sweep fits. The plan overwrites every slot it reads.
         let planBytes = max(16, rowsTotal * colorGroups * MemoryLayout<SIMD2<Int32>>.stride)
@@ -2045,9 +1991,8 @@ public final class SteelMetalSolver {
         hasCables: Bool = false,
         hasCableClosures: Bool = false,
         hasRodTree: Bool = false,
-        hasNesterov: Bool = false, lateFriction: Bool = false,
+        hasNesterov: Bool = false,
         hasKinematicRotation: Bool = false,
-        hasContactTree: Bool = false,
         hasPassiveMaterial: Bool = false,
         hasPropagation: Bool = false,
         hasAdhesion: Bool = false, hasArticulatedTorsion: Bool = false, hasClosureDirect: Bool = false, hasShapeAngularFriction: Bool = false, hasCompoundPatches: Bool = false, predictsContacts: Bool = false,
@@ -2106,9 +2051,7 @@ public final class SteelMetalSolver {
             + "#define STEEL_HAS_CABLES \(hasCables ? 1 : 0)\n"
             + "#define STEEL_HAS_CABLE_CLOSURES \(hasCableClosures ? 1 : 0)\n"
             + "#define STEEL_HAS_ROD_TREE \(hasRodTree ? 1 : 0)\n"
-            + "#define STEEL_LATE_FRICTION \(lateFriction ? 1 : 0)\n"
             + "#define STEEL_HAS_NESTEROV " + (hasNesterov ? "1\n" : "0\n")
-            + "#define STEEL_HAS_CONTACT_TREE " + (hasContactTree ? "1\n" : "0\n")
             + "#define STEEL_COLOR_GROUPS \(colorGroups)\n"
             + "#define STEEL_WORLD_LANES \(worldLanes)\n"
             // Rows longer than the solve's straight-line batch need a tail (steel_row_dot).
@@ -2155,8 +2098,8 @@ public final class SteelMetalSolver {
         guard pinchBlocks == nil || recordingEndpoint else {
             throw SteelConfigurationError.unsupported("pinch blocks require physical endpoint rows")
         }
-        guard !options.patchWrenchContacts, articulatedTorsionK == nil else {
-            throw SteelConfigurationError.unsupported("unsupported patch wrench or articulated torsion rows")
+        guard articulatedTorsionK == nil else {
+            throw SteelConfigurationError.unsupported("unsupported articulated torsion rows")
         }
         guard propagation == nil else {
             throw SteelConfigurationError.unsupported("constraint solution recording requires the immediate solver")
@@ -2223,7 +2166,7 @@ public final class SteelMetalSolver {
             let meta = device.makeBuffer(length: bRowBlockMeta.length + tapeRowBytes, options: .storageModeShared)
         else { throw SteelConfigurationError.unsupported("cannot allocate tape row observations") }
         let observed = try [
-            "steel_contacts", "steel_external_contacts", "steel_pair_fill", "steel_friction_patch_fill",
+            "steel_contacts", "steel_external_contacts", "steel_friction_patch_fill",
         ].map(pipeline)
         let torsion = try articulatedTorsionK.map { _ in try pipeline("steel_articulated_torsion") }
         let compounds = try compoundPatches.map { old in
@@ -2233,8 +2176,8 @@ public final class SteelMetalSolver {
         }
         memcpy(meta.contents(), bRowBlockMeta.contents(), bRowBlockMeta.length)
         bRowBlockMeta = meta
-        (contacts, externalContacts, pairFillK, frictionPatchFillK) = (
-            observed[0], observed[1], observed[2], observed[3]
+        (contacts, externalContacts, frictionPatchFillK) = (
+            observed[0], observed[1], observed[2]
         )
         articulatedTorsionK = torsion
         compoundPatches = compounds
@@ -2286,34 +2229,21 @@ public final class SteelMetalSolver {
         p.closureExtraIters = UInt32(
             budget.closureIterationsPerIteration)
         p.closureEigenbasis = (options.closureEigenbasis || options.closureDirectSolve) ? 1 : 0
-        p.patchWrench = usesPatchWrenches ? 1 : 0
         p.propagation = articulatedContactResponse == .propagation ? 1 : 0
         p.nesterovMomentum = p.propagation == 0 && options.nesterovMomentum ? 1 : 0
         p.massLoad = max(options.massMatrixRelativeLoad, 0)
         p.impactTargets = options.impactModel == .analyticTargets ? 1 : 0
         p.limitGap = options.jointLimitActivationGap
         p.limitSpeedScale = options.jointLimitActivationSpeedScale
-        p.newtonFriction =
-            options.frictionModel == .steelMetal
-            ? 0
-            : (options.frictionModel == .newtonFixedNormal && options.frictionAnchorBeta > 0 && options.frictionEnabled ? 2 : 1)
-        p.contactFrictionGapMax = common.frictionGap
+        p.useFrictionPatches = options.frictionModel.usesPersistentPatches ? 1 : 0
         p.convergenceEpsilon = common.convergenceEpsilon
-        if options.contactFrictionPositionIterations >= 0 {
-            p.frictionStart = UInt32(max(0, budget.positionIterations - options.contactFrictionPositionIterations))
-        }
         p.warmDecay = options.contactWarmStartDecay
-        p.frictionAnchorBeta = options.frictionAnchorBeta
         p.frictionCombine = UInt32(options.frictionCombine.rawValue)
         p.restitutionCombine = UInt32(options.restitutionCombine.rawValue)
         p.hasBodyWrenches = readsBodyWrenches ? 1 : 0
         p.groundTorsional = model.groundAngularFriction.x
         p.groundAdhesion = model.groundAdhesion
         p.groundRolling = model.groundAngularFriction.y
-        p.freeRigidTorsional = options.freeRigidTorsionalFriction ?? -1
-        p.freeRigidRolling = options.freeRigidRollingFriction ?? -1
-        p.contactSharedAnchor = options.contactSharedAnchor ? 1 : 0
-        p.contactFrictionSharedAnchor = options.contactFrictionSharedAnchor ? 1 : 0
         p.contactRegularization = common.regularization
         p.contactMargin = options.contactMargin
         p.contactGapGate = options.contactGapGate
@@ -2323,8 +2253,6 @@ public final class SteelMetalSolver {
         p.contactSpecScale = common.speculativeScale
         p.iterations = common.iterations
         p.velocityIterations = UInt32(budget.velocityIterations)
-        p.frictionEnabled = options.frictionEnabled ? 1 : 0
-        p.staticFrictionMaxRecovery = options.staticFrictionMaxRecoveryVelocity
         p.stepIndex = UInt32(truncatingIfNeeded: stepCounter + 1)
         p.velocityPass = velocityPass ? 1 : 0
         p.maxDepenetrationVelocity = common.maxDepenetration
@@ -2412,7 +2340,6 @@ public final class SteelMetalSolver {
             memset(buffer.contents(), 0, buffer.length)
         }
         zeroBuffer(bWarmStore, mappedByteLimit: usesSparseWarmStore ? model.worldCount * mappedPairSlots * SteelWarmLayout.rowsPerPair * 4 : nil)
-        zeroBuffer(bPatchFrictionAnchor, mappedByteLimit: (usesSparseWarmStore && options.frictionModel == .steelMetal) ? model.worldCount * mappedPairSlots * Self.patchFrictionAnchorStride : nil)
         zeroBuffer(bFrictionPatches, mappedByteLimit: model.worldCount * mappedPairSlots * Self.frictionPatchPairStride)
         if let saved = compoundPatches?.history {
             zeroBuffer(saved, mappedByteLimit: model.worldCount * mappedPairSlots * CompoundPatches.savedStride)
@@ -2565,10 +2492,6 @@ public final class SteelMetalSolver {
             let start = (warmSlot * SteelWarmLayout.rowsPerPair + SteelWarmLayout.pointRowsPerPair) * 4
             let end = (warmSlot + 1) * SteelWarmLayout.rowsPerPair * 4
             zeroBufferRange(bWarmStore, range: start..<end)
-            if options.frictionModel == .steelMetal {
-                let stride = Self.patchFrictionAnchorStride
-                zeroBufferRange(bPatchFrictionAnchor, range: (warmSlot * stride)..<((warmSlot + 1) * stride))
-            }
         }
         clearFrictionPatches(pair: pair)
     }
@@ -2677,7 +2600,6 @@ public final class SteelMetalSolver {
         if contactBytes > 0 {
             zeroBuffer(bWarmStore, mappedByteLimit: usesSparseWarmStore ? model.worldCount * mappedPairSlots * SteelWarmLayout.rowsPerPair * 4 : contactBytes)
         }
-        zeroBuffer(bPatchFrictionAnchor, mappedByteLimit: (usesSparseWarmStore && options.frictionModel == .steelMetal) ? model.worldCount * mappedPairSlots * Self.patchFrictionAnchorStride : nil)
         zeroBuffer(bFrictionPatches, mappedByteLimit: model.worldCount * mappedPairSlots * Self.frictionPatchPairStride)
         if let saved = compoundPatches?.history {
             zeroBuffer(saved, mappedByteLimit: model.worldCount * mappedPairSlots * CompoundPatches.savedStride)
@@ -3213,11 +3135,8 @@ public final class SteelMetalSolver {
         {
             throw SteelConfigurationError.unsupported(reason)
         }
-        if options.contactFrictionPositionIterations >= 0 && !compiledLateFriction {
-            throw SteelConfigurationError.unsupported("delayed friction must be enabled at solver construction")
-        }
-        if options.contactWarmStart && options.frictionModel != .steelMetal && newtonWarmSeed == nil {
-            throw SteelConfigurationError.unsupported("Newton contact warm starting must be enabled at solver construction")
+        if options.contactWarmStart && newtonWarmSeed == nil {
+            throw SteelConfigurationError.unsupported("contact warm starting must be enabled at solver construction")
         }
         if options.frictionModel.coupledMode != compiledCoupledFrictionMode {
             throw SteelConfigurationError.unsupported("the coupled friction mode is selected at solver construction")
@@ -3654,8 +3573,7 @@ public final class SteelMetalSolver {
         }
         let contactStream = contactSource.stream
         if contactStream != nil {
-            if hasExternalCompoundShapes && compoundPatches == nil && options.frictionModel == .newtonFixedNormal
-                && options.frictionEnabled && options.frictionAnchorBeta > 0 {
+            if hasExternalCompoundShapes && compoundPatches == nil && options.frictionModel.usesPersistentPatches {
                 throw SteelConfigurationError.unsupported("enable compound friction anchors when constructing the external solver")
             }
             try prepareExternalPatchLeafSupport()
@@ -3687,10 +3605,10 @@ public final class SteelMetalSolver {
         let runGroupFactor = (refreshMass || partialRefresh) && (massFactor?.count ?? 0) > 0
         p.refreshMass = runGroupFactor ? 2 : (refreshMass || partialRefresh ? 1 : 0)
         pVel.refreshMass = p.refreshMass
-        let compound = useExternalContacts && p.newtonFriction == 2 ? compoundPatches : nil
+        let compound = useExternalContacts && p.useFrictionPatches != 0 ? compoundPatches : nil
         let constraintSolutionTape = self.constraintSolutionTape ?? recordingTape?.constraintSolution
         let anchorInputs =
-            p.newtonFriction == 2 && constraintSolutionTape?.recordsEndpoint == true
+            p.useFrictionPatches != 0 && constraintSolutionTape?.recordsEndpoint == true
             ? try constraintSolutionTape?.recordAnchors(self, encoder: enc, pairs: activePairCount) : nil
         if compound != nil {
             p.compoundPatchCapacity = UInt32(capacity.maxContactPairsPerWorld)
@@ -4001,7 +3919,6 @@ public final class SteelMetalSolver {
         bindPositionParameters()
         enc.setBuffer(bStaged, offset: 0, index: 1)
         enc.setBuffer(bPairRowCount, offset: 0, index: 2)
-        enc.setBuffer(bPairWrench, offset: 0, index: 3)
         enc.setBuffer(pairBodyA, offset: 0, index: 4)
         enc.setBuffer(pairBodyB, offset: 0, index: 5)
         enc.setBuffer(M("bodyJoint"), offset: 0, index: 6)
@@ -4012,7 +3929,7 @@ public final class SteelMetalSolver {
         enc.setBuffer(bJointS, offset: 0, index: 11)
         enc.setBuffer(bQdWork, offset: 0, index: 12)
         enc.setBuffer(bVHat, offset: 0, index: 13)
-        let frictionBodyRadius = p.newtonFriction == 2
+        let frictionBodyRadius = p.useFrictionPatches != 0
             ? ((useExternalContacts ? externalPatchBodyRadius : nil) ?? bModel["frictionBodyRadius"] ?? M("bodyRadius"))
             : M("bodyRadius")
         enc.setBuffer(frictionBodyRadius, offset: 0, index: 14)
@@ -4042,7 +3959,6 @@ public final class SteelMetalSolver {
         enc.setBuffer(bRowTargetVel, offset: 0, index: 18)
         enc.setBuffer(bRowType, offset: 0, index: 19)
         enc.setBuffer(bRowParent, offset: 0, index: 20)
-        enc.setBuffer(bPairWrench, offset: 0, index: 21)
         if let constraintAccounting {
             let accountingInputs = [pairBodyA, pairBodyB, M("bodyJoint"), M("bodyAngularFriction"),
                                     M("jointChild"), bStaged, constraintAccounting]
@@ -4051,83 +3967,48 @@ public final class SteelMetalSolver {
         enc.setBuffer(pairIdentity, offset: 0, index: 29)
         dispatch(enc, pairScanK, threads: model.worldCount)
 
-        if options.frictionModel != .steelMetal {
-            // Newton contact rows (steel_friction_patch_fill).
-            bindPositionParameters()
-            for (index, buffer) in [
-                bStaged, pairBodyA, pairBodyB, bPairRowOffset, M("bodyJoint"),
-                M("jointArticulation"), M("jointQdStart"), M("jointAncestor"),
-                M("topo"), anchorInputs ?? M("topo"), bArtOrigin, bJointS,
-                bRowBlockMeta, bRowJ, bRowPhi, bRowMu, bRowRest,
-                bRowTargetVel, bRowType, bRowParent, pairWorld, pairIdentity,
-                pairContactSlot, bBodyQ, bRowBodies, frictionBodyRadius,
-                bFrictionPatches, M("bodyAngularFriction"),
-                M("staticAngularFriction"),
-            ].enumerated() {
-                enc.setBuffer(buffer, offset: 0, index: index + 1)
-            }
-            enc.setBuffer(bModel["bodyMotionParams"], offset: 0, index: 30)
-            if anchorInputs != nil, let constraintPullbackLibrary {
-                dispatchPairs(try SteelShaderResources.backwardPipeline("steel_friction_patch_fill", in: constraintPullbackLibrary))
-            } else {
-                dispatchPairs(frictionPatchFillK)
-            }
-            if let compound {
-                for (i, b) in [bStaged, compound.indices, pairWorld, worldPairStart, pairIdentity, bFrictionPatches,
-                               bRowBlockMeta, bRowType, bRowParent, bRowMu, bRowRest].enumerated() {
-                    enc.setBuffer(b, offset: 0, index: i + 1)
-                }
-                dispatchPairs(compound.link)
-            }
-            if let articulatedTorsionK {
-                bindPositionParameters()
-                let inputs = [bStaged, pairBodyA, pairBodyB, bExternalSourcePair,
-                              contactStream?.manifolds.records.points ?? bExternalRecords,
-                              M("torsionRadii"), M("externalTorsionRadii")]
-                for (index, buffer) in inputs.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 1) }
-                var layout = SIMD2(Int32(contactStream == nil ? -1 : model.contactBodyOfShape.count), Int32(0))
-                enc.setBytes(&layout, length: MemoryLayout<SIMD2<Int32>>.stride, index: 8)
-                let rows = [M("bodyAngularFriction"), M("torsionWitnesses"), bRowCount, bRowType, bRowParent,
-                            bRowBlockMeta, bRowJ, bRowPhi, bRowMu, bRowRest, bRowTargetVel, bRowBodies,
-                            M("bodyJoint"), M("jointArticulation"), M("jointQdStart"), M("jointAncestor"),
-                            M("artDofStart"), M("artDofCount"), bArtOrigin, bJointS]
-                for (index, buffer) in rows.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 9) }
-                if let constraintAccounting { enc.setBuffer(constraintAccounting, offset: 0, index: 29) }
-                dispatch(enc, articulatedTorsionK, threads: model.worldCount)
-            }
+        // Contact rows (steel_friction_patch_fill).
+        bindPositionParameters()
+        for (index, buffer) in [
+            bStaged, pairBodyA, pairBodyB, bPairRowOffset, M("bodyJoint"),
+            M("jointArticulation"), M("jointQdStart"), M("jointAncestor"),
+            M("topo"), anchorInputs ?? M("topo"), bArtOrigin, bJointS,
+            bRowBlockMeta, bRowJ, bRowPhi, bRowMu, bRowRest,
+            bRowTargetVel, bRowType, bRowParent, pairWorld, pairIdentity,
+            pairContactSlot, bBodyQ, bRowBodies, frictionBodyRadius,
+            bFrictionPatches, M("bodyAngularFriction"),
+            M("staticAngularFriction"),
+        ].enumerated() {
+            enc.setBuffer(buffer, offset: 0, index: index + 1)
+        }
+        enc.setBuffer(bModel["bodyMotionParams"], offset: 0, index: 30)
+        if anchorInputs != nil, let constraintPullbackLibrary {
+            dispatchPairs(try SteelShaderResources.backwardPipeline("steel_friction_patch_fill", in: constraintPullbackLibrary))
         } else {
+            dispatchPairs(frictionPatchFillK)
+        }
+        if let compound {
+            for (i, b) in [bStaged, compound.indices, pairWorld, worldPairStart, pairIdentity, bFrictionPatches,
+                           bRowBlockMeta, bRowType, bRowParent, bRowMu, bRowRest].enumerated() {
+                enc.setBuffer(b, offset: 0, index: i + 1)
+            }
+            dispatchPairs(compound.link)
+        }
+        if let articulatedTorsionK {
             bindPositionParameters()
-            enc.setBuffer(bStaged, offset: 0, index: 1)
-            enc.setBuffer(pairBodyA, offset: 0, index: 2)
-            enc.setBuffer(pairBodyB, offset: 0, index: 3)
-            enc.setBuffer(bPairRowOffset, offset: 0, index: 4)
-            enc.setBuffer(M("bodyJoint"), offset: 0, index: 5)
-            enc.setBuffer(M("jointArticulation"), offset: 0, index: 6)
-            enc.setBuffer(M("jointQdStart"), offset: 0, index: 7)
-            enc.setBuffer(M("jointAncestor"), offset: 0, index: 8)
-            enc.setBuffer(M("artDofStart"), offset: 0, index: 9)
-            enc.setBuffer(M("artDofCount"), offset: 0, index: 10)
-            enc.setBuffer(bArtOrigin, offset: 0, index: 11)
-            enc.setBuffer(bJointS, offset: 0, index: 12)
-            enc.setBuffer(bRowBlockMeta, offset: 0, index: 14)
-            enc.setBuffer(bRowJ, offset: 0, index: 15)
-            enc.setBuffer(bRowPhi, offset: 0, index: 16)
-            enc.setBuffer(bRowMu, offset: 0, index: 17)
-            enc.setBuffer(bRowRest, offset: 0, index: 18)
-            enc.setBuffer(bRowTargetVel, offset: 0, index: 19)
-            enc.setBuffer(bRowType, offset: 0, index: 20)
-            enc.setBuffer(bRowParent, offset: 0, index: 21)
-            enc.setBuffer(pairWorld, offset: 0, index: 22)
-            enc.setBuffer(bPairWrench, offset: 0, index: 23)
-            enc.setBuffer(pairIdentity, offset: 0, index: 24)
-            enc.setBuffer(pairContactSlot, offset: 0, index: 25)
-            enc.setBuffer(bPatchSupport, offset: 0, index: 26)
-            enc.setBuffer(bBodyQ, offset: 0, index: 27)
-            enc.setBuffer(bPatchFrictionAnchor, offset: 0, index: 28)
-            enc.setBuffer(bWarmStore, offset: 0, index: 29)
-            enc.setBuffer(bRowBodies, offset: 0, index: 30)
-            enc.setBuffer(bModel["bodyMotionParams"], offset: 0, index: 13)
-            dispatchPairs(pairFillK)
+            let inputs = [bStaged, pairBodyA, pairBodyB, bExternalSourcePair,
+                          contactStream?.manifolds.records.points ?? bExternalRecords,
+                          M("torsionRadii"), M("externalTorsionRadii")]
+            for (index, buffer) in inputs.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 1) }
+            var layout = SIMD2(Int32(contactStream == nil ? -1 : model.contactBodyOfShape.count), Int32(0))
+            enc.setBytes(&layout, length: MemoryLayout<SIMD2<Int32>>.stride, index: 8)
+            let rows = [M("bodyAngularFriction"), M("torsionWitnesses"), bRowCount, bRowType, bRowParent,
+                        bRowBlockMeta, bRowJ, bRowPhi, bRowMu, bRowRest, bRowTargetVel, bRowBodies,
+                        M("bodyJoint"), M("jointArticulation"), M("jointQdStart"), M("jointAncestor"),
+                        M("artDofStart"), M("artDofCount"), bArtOrigin, bJointS]
+            for (index, buffer) in rows.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 9) }
+            if let constraintAccounting { enc.setBuffer(constraintAccounting, offset: 0, index: 29) }
+            dispatch(enc, articulatedTorsionK, threads: model.worldCount)
         }
         func dispatchActiveRows(_ pipeline: MTLComputePipelineState) {
             enc.setComputePipelineState(pipeline)
@@ -4244,30 +4125,6 @@ public final class SteelMetalSolver {
             enc.setBytes(&n, length: 4, index: 2)
             dispatch(enc, copyDofs, threads: model.dofCount)
         }
-        func encodeContactTrees(_ pp: inout Params, rhs: MTLBuffer) {
-            // Contact trees solve the exact zero-compliance kinematic tree equality J*v + rhs = 0.
-            // Nonzero contactRegularization introduces normal compliance (alpha * lambda_n), so
-            // regularized contacts return to PGS to preserve authored softness (reported via activeFeatures).
-            // Similarly, a live prescription makes a six-DOF owner immovable, so its rows return to PGS.
-            guard let contactTrees, pp.contactRegularization == 0, pp.frictionEnabled != 0,
-                pp.patchWrench != 0, pp.iterations > 0, pp.hasPrescribedMotion == 0
-            else { return }
-            enc.setComputePipelineState(contactTrees)
-            enc.setBytes(&pp, length: MemoryLayout<Params>.stride, index: 0)
-            let buffers = [
-                M("artDofStart"), M("artDofCount"), M("artRootIsFree"), M("artLStart"),
-                bRowBlockMeta, bRowType, bRowParent, bRowJ, bRowY, bL, bVHat, rhs, bRowMu, bPatchSupport,
-                bTreeValues, bTreeGraph, M("dofArticulation"), bRowCount, bRowLambda, bVOut, bTreeRows, bRowPhi,
-                bRowSolveAux, bRowRest, bPatchFrictionAnchor,
-            ]
-            for (i, b) in buffers.enumerated() { enc.setBuffer(b, offset: 0, index: i + 1) }
-            let width = min(
-                256, contactTrees.maxTotalThreadsPerThreadgroup,
-                max(32, ((capacity.maxRowsPerWorld + 31) / 32) * 32))
-            enc.dispatchThreadgroups(
-                MTLSize(width: model.worldCount, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
-        }
         var recordedRows: SteelConstraintSolutionTape.RowSystem?
         func encodeGS(_ pp: inout Params, rhs: MTLBuffer) throws {
             if let propagation {
@@ -4297,13 +4154,13 @@ public final class SteelMetalSolver {
             enc.setBytes(&pp, length: MemoryLayout<Params>.stride, index: 0)
             // The pass's units, with the pass's own parameters.
             enc.setComputePipelineState(solvePlan)
-            for (index, buffer) in [bRowCount, bRowType, bRowParent, bRowDiag, bRowBlockMeta, bTreeRows,
+            for (index, buffer) in [bRowCount, bRowType, bRowParent, bRowDiag, bRowBlockMeta,
                                     bSolveUnits, bSolveUnitCount].enumerated() {
                 enc.setBuffer(buffer, offset: 0, index: index + 1)
             }
             if colorGroups > 1 {
-                enc.setBuffer(M("dofArticulation"), offset: 0, index: 9)
-                enc.setBuffer(bClosureRowStart, offset: 0, index: 10)
+                enc.setBuffer(M("dofArticulation"), offset: 0, index: 8)
+                enc.setBuffer(bClosureRowStart, offset: 0, index: 9)
             }
             dispatch(enc, solvePlan, threads: model.worldCount)
             try pass?.captureRHS(rhs, solver: self, encoder: enc)
@@ -4330,12 +4187,9 @@ public final class SteelMetalSolver {
             enc.setBuffer(bRowMu, offset: 0, index: 10)
             enc.setBuffer(bRowLambda, offset: 0, index: 11)
             enc.setBuffer(bVOut, offset: 0, index: 12)
-            enc.setBuffer(bPatchSupport, offset: 0, index: 13)
             enc.setBuffer(bRowSolveAux, offset: 0, index: 14)
             enc.setBuffer(bRowRest, offset: 0, index: 15)
-            enc.setBuffer(bPatchFrictionAnchor, offset: 0, index: 16)
             enc.setBuffer(bClosureFactors, offset: 0, index: 18)
-            enc.setBuffer(bTreeRows, offset: 0, index: 19)
             enc.setBuffer(M("dofArticulation"), offset: 0, index: 20)
             enc.setBuffer(M("artDofStart"), offset: 0, index: 21)
             enc.setBuffer(M("artDofCount"), offset: 0, index: 22)
@@ -4426,7 +4280,6 @@ public final class SteelMetalSolver {
         enc.setBuffer(bPositionLambda, offset: 0, index: 5)
         enc.setBuffer(bRowType, offset: 0, index: 6)
         enc.setBuffer(bRowParent, offset: 0, index: 7)
-        enc.setBuffer(bPatchFrictionAnchor, offset: 0, index: 8)
         enc.setBuffer(bRowSolveAux, offset: 0, index: 9)
         enc.setBuffer(bRowRest, offset: 0, index: 10)
         let warmTransfer =
@@ -4441,7 +4294,7 @@ public final class SteelMetalSolver {
         } else {
             dispatchActiveRows(warmSeed)
         }
-        if options.contactWarmStart, options.frictionModel != .steelMetal, let newtonWarmSeed, let bNewtonWarmNormals {
+        if options.contactWarmStart, let newtonWarmSeed, let bNewtonWarmNormals {
             bindPositionParameters()
             let buffers = [bStaged, pairWorld, pairIdentity, pairContactSlot, bPairRowOffset, bPairRowCount,
                            bRowBlockMeta, bRowType, bRowMu, bRowLambda, bFrictionPatches, bNewtonWarmNormals]
@@ -4463,11 +4316,6 @@ public final class SteelMetalSolver {
                 enc.setBytes(&stage, length: 4, index: 13)
                 dispatchPairs(seedPipeline)
             }
-        }
-        if contactTrees != nil && p.contactRegularization == 0 && p.frictionEnabled != 0 && p.patchWrench != 0
-            && p.iterations > 0
-        {
-            encodeContactTrees(&p, rhs: bRowRhs)
         }
         if let closureDirect {
             closureDirect.encodeSolve(self, enc, params: &p, rhs: bRowRhs)
@@ -4600,9 +4448,9 @@ public final class SteelMetalSolver {
             dispatch(enc, integrate, threads: model.articulationCount)
         }
 
-        // Newton's finish_patch_impulses on the final velocity.
+        // Persistent patch finish on the final velocity.
         func encodeFrictionPatchFinish() {
-            guard p.newtonFriction == 2 else { return }
+            guard p.useFrictionPatches != 0 else { return }
             bindPositionParameters()
             for (index, buffer) in [
                 bFrictionPatches, pairIdentity, bRowBlockMeta, bRowJ, bRowMu,
@@ -4643,7 +4491,6 @@ public final class SteelMetalSolver {
             if let targetSlopes { enc.setBuffer(targetSlopes, offset: 0, index: 24) }
             dispatchActiveRows(targetSlopes == nil ? velocityRhs : linearizedVelocityRhs!)
 
-            encodeContactTrees(&pVel, rhs: bRowRhsU)
             if let closureDirect {
                 closureDirect.encodeSolve(self, enc, params: &pVel, rhs: bRowRhsU, skipSweep: true)
             }
@@ -4652,7 +4499,7 @@ public final class SteelMetalSolver {
             if let closureDirect {
                 closureDirect.encodeReaction(self, enc, params: &pVel)
             }
-            if options.contactWarmStart, options.frictionModel != .steelMetal, let newtonWarmStore {
+            if options.contactWarmStart, let newtonWarmStore {
                 bindPositionParameters()
                 let buffers = [bRowBlockMeta, bRowCount, bRowType, bRowLambda, bWarmStore]
                 for (i, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: i + 1) }

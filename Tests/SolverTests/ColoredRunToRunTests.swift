@@ -51,7 +51,7 @@ final class ColoredRunToRunTests: XCTestCase {
         var options = SteelOptions()
         options.contactWarmStart = true
         options.nesterovMomentum = true
-        options.frictionAnchorBeta = 0.2
+        options.frictionModel = .patch
         options.iterations = 6
         return try ColoredSceneInput(name: "tray pile", model: model, state: SteelState(model: model),
                                      options: options, frameDuration: 1.0 / 120, substeps: 2)

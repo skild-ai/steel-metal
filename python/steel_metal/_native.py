@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .errors import raise_for_status
 
-ABI_VERSION = 10
+ABI_VERSION = 12
 
 
 class BackwardRecordFlag(IntFlag):
@@ -24,7 +24,7 @@ class BackwardBuffer(IntEnum):
     EXECUTED_RESPONSE = 1
 
 
-FRICTION_LAW = {"preset": 0, "material": 1, "fixed_normal": 2, "bisection": 3,
+FRICTION_LAW = {"preset": 0, "patch": 1, "point": 2, "bisection": 3,
                 "bisection_desaxce": 4, "bisection_de_saxce": 4, "coulomb_newton": 5}
 
 c_float3 = ctypes.c_float * 3
@@ -179,15 +179,10 @@ class SimDesc(ctypes.Structure):
         ("contact_regularization", ctypes.c_float),
         ("contact_warmstart", ctypes.c_int32),
         ("contact_warmstart_decay", ctypes.c_float),
-        ("friction_anchor_beta", ctypes.c_float),
-        ("contact_friction_position_iterations", ctypes.c_int32),
-        ("contact_friction_gap_max", ctypes.c_float),
         ("contact_compliance", ctypes.c_int32),
         ("contact_gap_gate", ctypes.c_float),
         ("joint_limit_activation_gap", ctypes.c_float),
         ("fuse_joint_velocity_limits", ctypes.c_int32),
-        ("free_rigid_torsional_friction", ctypes.c_float),
-        ("free_rigid_rolling_friction", ctypes.c_float),
         ("update_mass_matrix_interval", ctypes.c_int32),
         ("body_pair_reduction", ctypes.c_int32),
         ("body_pair_cell_size", ctypes.c_float),

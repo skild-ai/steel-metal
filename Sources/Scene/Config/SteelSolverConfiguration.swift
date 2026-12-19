@@ -163,17 +163,8 @@ extension SteelModel {
         if options.contactGapGate.isNaN || options.contactGapGate < 0 {
             return "contact_gap_gate must be nonnegative"
         }
-        if options.contactFrictionPositionIterations < -1 || options.contactFrictionPositionIterations > Int(Int32.max) {
-            return "contact_friction_position_iterations must be -1 or a nonnegative 32-bit integer"
-        }
-        if options.contactFrictionPositionIterations >= 0 && options.contactWarmStart {
-            return "delayed friction requires contact_warmstart=false"
-        }
-        if options.contactFrictionGapMax.isNaN || !options.contactWarmStartDecay.isFinite || options.contactWarmStartDecay < 0 {
-            return "contact_friction_gap_max must be a number and contact_warmstart_decay must be finite and nonnegative"
-        }
-        if options.frictionModel == .steelMetal && (options.contactFrictionPositionIterations >= 0 || options.contactFrictionGapMax != .infinity) {
-            return "Newton friction scheduling and gap filtering require a Newton friction law"
+        if !options.contactWarmStartDecay.isFinite || options.contactWarmStartDecay < 0 {
+            return "contact_warmstart_decay must be finite and nonnegative"
         }
         if options.nesterovMomentum && response != .immediate {
             return "nesterov_momentum requires articulated_contact_response='immediate' in serial solve mode (use solve_mode='colored' with contact_response='propagation' or 'auto' for colored Nesterov)"

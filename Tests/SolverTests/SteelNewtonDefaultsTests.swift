@@ -39,12 +39,10 @@ final class SteelNewtonDefaultsTests: XCTestCase {
         XCTAssertEqual(options.contactSpeculativeScale, 1)
         XCTAssertEqual(options.velocityLimitActivationFraction, 0)
         XCTAssertEqual(options.maxDepenetrationVelocity, 1e6)
-        XCTAssertEqual(options.frictionModel, .newtonFixedNormal)
-        XCTAssertEqual(options.frictionAnchorBeta, 0.2)
+        XCTAssertEqual(options.frictionModel, .patch)
         XCTAssertEqual(options.sleepQuietTime, 0.5)
         XCTAssertTrue(options.fuseJointVelocityLimits)
         XCTAssertTrue(options.sleepRequiresPhysicalSupport)
-        XCTAssertFalse(options.patchWrenchContacts)
         XCTAssertFalse(options.contactWarmStart)
     }
 

@@ -1653,35 +1653,6 @@ final class SteelCableTests: XCTestCase {
             articulatedContactResponse: .propagation)
         XCTAssertNotNil(cleanGpu.rodTree, "Cable + free sphere without angular friction should use RodTree")
 
-        // Live option overrides for free-rigid angular friction must be rejected on an active RodTree.
-        cleanGpu.upload(compiled.initialState, resetSolverHistory: true)
-        cleanGpu.options.freeRigidRollingFriction = 0.2
-        XCTAssertThrowsError(try cleanGpu.run(steps: 1, dt: dt)) { error in
-            guard case SteelConfigurationError.unsupported = error else {
-                return XCTFail("Expected SteelConfigurationError.unsupported, got \(error)")
-            }
-        }
-        cleanGpu.options.freeRigidRollingFriction = nil
-        cleanGpu.options.freeRigidTorsionalFriction = 0.2
-        XCTAssertThrowsError(try cleanGpu.run(steps: 1, dt: dt)) { error in
-            guard case SteelConfigurationError.unsupported = error else {
-                return XCTFail("Expected SteelConfigurationError.unsupported, got \(error)")
-            }
-        }
-        cleanGpu.options.freeRigidTorsionalFriction = nil
-
-        // Option-level overrides at construction must also disqualify RodTree.
-        var rollingOpt = opts
-        rollingOpt.freeRigidRollingFriction = 0.2
-        XCTAssertFalse(
-            SteelMetalRodTree.isEligible(
-                model: compiled.model, options: rollingOpt, response: .propagation, observables: []))
-        var torsionalOpt = opts
-        torsionalOpt.freeRigidTorsionalFriction = 0.2
-        XCTAssertFalse(
-            SteelMetalRodTree.isEligible(
-                model: compiled.model, options: torsionalOpt, response: .propagation, observables: []))
-
         // Ground-only rolling friction (bodyAngularFriction all zero) must fall back from RodTree
         // and decelerate the rolling sphere identically to CPU.
         var groundRollModel = compiled.model

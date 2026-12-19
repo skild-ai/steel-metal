@@ -48,61 +48,14 @@ static inline float euclidean_norm(const thread Vector5& y) {
     return sqrt(s);
 }
 static inline float cone_norm(const thread Vector5& y) {
-    if (PYRAMID == 1u) {
-        return length(float2(y.v[0], y.v[1])) + abs(y.v[2]) + length(float2(y.v[3], y.v[4]));
-    }
     return euclidean_norm(y);
 }
-// Projection onto the cone. For the pyramid: sum over the groups (t1, t2), (spin), (roll 1, roll 2)
-// of w_g |y_g| <= load.
-static inline void project_to_cone(thread Vector5& y, float3 w, float load) {
-    if (PYRAMID == 0u) {
-        const float n = cone_norm(y);
-        if (n > load) {
-            for (uint k = 0; k < 5u; k++) {
-                y.v[k] *= load / n;
-            }
-        }
-        return;
-    }
-    const float3 norms = float3(length(float2(y.v[0], y.v[1])), abs(y.v[2]), length(float2(y.v[3], y.v[4])));
-    if (dot(w, norms) <= load) {
-        return;
-    }
-    uint3 order = uint3(0u, 1u, 2u);
-    for (uint a = 0; a < 2u; a++) {
-        for (uint b = a + 1u; b < 3u; b++) {
-            if (norms[order[b]] * w[order[a]] > norms[order[a]] * w[order[b]]) {
-                const uint t = order[a];
-                order[a] = order[b];
-                order[b] = t;
-            }
-        }
-    }
-    float theta = 0, linear = 0, quadratic = 0;
-    for (uint a = 0; a < 3u; a++) {
-        const uint g = order[a];
-        linear += w[g] * norms[g];
-        quadratic += w[g] * w[g];
-        theta = max(theta, (linear - load) / quadratic);
-    }
-    float total = 0;
-    for (uint g = 0; g < 3u; g++) {
-        const float scale = norms[g] > 0 ? max(norms[g] - theta * w[g], 0.0f) / norms[g] : 0.0f;
-        if (g == 0u) {
-            y.v[0] *= scale;
-            y.v[1] *= scale;
-        } else if (g == 1u) {
-            y.v[2] *= scale;
-        } else {
-            y.v[3] *= scale;
-            y.v[4] *= scale;
-        }
-        total += w[g] * norms[g] * scale;
-    }
-    if (total > load) {
+// Projection onto the elliptic friction cone.
+static inline void project_to_cone(thread Vector5& y, float3, float load) {
+    const float n = cone_norm(y);
+    if (n > load) {
         for (uint k = 0; k < 5u; k++) {
-            y.v[k] *= load / total;
+            y.v[k] *= load / n;
         }
     }
 }
@@ -355,7 +308,7 @@ solve_in_ball(const thread Spectrum5& spectrum, const thread Vector5& c, float l
 
 // Whether the block is solved from its spectrum: the elliptic cone without creep compliance, whose
 // matrix does not change between visits.
-constant bool spectral_block = PYRAMID == 0u && F_CREEP == 0.0f;
+constant bool spectral_block = true;
 
 // Minimize 0.5 y'Hy + c'y over |y| <= load. When dependent rows defeat the factorization, add a
 // proximal term 0.5 rho (y - centre / scale)' diag(H) (y - centre / scale), with rho raised tenfold
@@ -505,9 +458,7 @@ static inline Vector5 solve_angular_block(const thread Matrix5& H0,
     Vector5 compliance = {};
     for (uint k = 0; k < 5u; k++) {
         active.v[k] = mu.v[k] > 0 && H.m[k * 5u + k] > 1e-12f * largest;
-        compliance.v[k] = (k >= 2u && active.v[k] && load > 0) ? F_CREEP / (mu.v[k] * mu.v[k] * load) : 0.0f;
-        H.m[k * 5u + k] += compliance.v[k];
-        gradient.v[k] += compliance.v[k] * lambda.v[k];
+        compliance.v[k] = 0.0f;
     }
     Vector5 y0 = {}, c = {}, y = {};
     BallSolve region;
@@ -542,33 +493,6 @@ static inline Vector5 solve_angular_block(const thread Matrix5& H0,
     multiplier = region.alpha;
     const bool sticks = region.interior && cone_norm(y) <= load;
     if (!sticks) {
-        if (PYRAMID == 1u) {
-            // On the face, sum |y_g| <= load is sum |y_g|^2 / t_g <= load^2 at t_g = |y_g| / sum |y|;
-            // alternating the weighted trust region with that t converges to the optimum.
-            y = descend_on_pyramid(H, c, active, load, y0);
-            for (uint it = 0; it < 8u; it++) {
-                const float3 norms =
-                    float3(length(float2(y.v[0], y.v[1])), abs(y.v[2]), length(float2(y.v[3], y.v[4])));
-                const float total = norms.x + norms.y + norms.z;
-                if (!(total > 0)) {
-                    break;
-                }
-                const float3 rg = sqrt(norms / total);
-                const Vector5 r = {{rg.x, rg.x, rg.y, rg.z, rg.z}};
-                Vector5 cr = {};
-                Matrix5 Hu = {};
-                for (uint k = 0; k < 5u; k++) {
-                    cr.v[k] = r.v[k] * c.v[k];
-                    for (uint l = 0; l < 5u; l++) {
-                        Hu.m[k * 5u + l] = r.v[k] * r.v[l] * H.m[k * 5u + l];
-                    }
-                }
-                y = trust_region(Hu, cr, active, load, y, r, 0.0f).y;
-                for (uint k = 0; k < 5u; k++) {
-                    y.v[k] *= r.v[k];
-                }
-            }
-        }
         project_to_cone(y, float3(1.0f), load);
     }
     // Relax by omega, then line-search from the current impulses moved into the cone.
@@ -1226,15 +1150,9 @@ struct Solve {
                     bias = velocity_pass ? float2(0) : F_ANCHOR_BETA * float2(dot(t1, e), dot(t2, e)) / params.dt;
                 }
             }
-            // Friction starts at iteration FSTART.
-            const bool friction_on = iteration >= FSTART;
-            if (!friction_on) {
-                lambda.y = 0;
-                lambda.z = 0;
-            }
             const bool elliptic = ANG_ART == 1u && ANG == 1u && is_articulated(a, b)
                                   && (rows[o + row_angular].x > 0 || rows[o + row_angular].y > 0);
-            if (FMODE > 0u && friction_on) {
+            if (FMODE > 0u) {
                 // Coupled (normal, t1, t2) re-solve, which overwrites all three impulses.
                 const float3 vn = point_velocity(ta, ra, tb, rb), vt = point_velocity(ta, fra, tb, frb);
                 float3 solved = contact_block(FMODE, dot(n, vn), float2(dot(t1, vt), dot(t2, vt)), rows[o + FMO],
@@ -1252,7 +1170,7 @@ struct Solve {
                 add_link_impulse(link_a, share_a, -fn - ft, -cross(ra, fn) - cross(fra, ft));
                 add_link_impulse(link_b, share_b, fn + ft, cross(rb, fn) + cross(frb, ft));
                 lambda = float4(solved, lambda.w);
-            } else if (role != 0.0f && friction_on) {
+            } else if (role != 0.0f) {
                 const float3 slip = point_velocity(ta, fra, tb, frb);
                 const float4 ki = rows[o + 5u];
                 const float v1 = dot(t1, slip) + bias.x, v2 = dot(t2, slip) + bias.y;
@@ -1268,7 +1186,7 @@ struct Solve {
                 add_link_impulse(link_a, share_a, -f, -cross(fra, f));
                 add_link_impulse(link_b, share_b, f, cross(frb, f));
             }
-            if (elliptic && friction_on) {
+            if (elliptic) {
                 // Articulated torsional and rolling friction: after the sliding pair, Steel's
                 // block over sliding, spin and rolling together.
                 // The block's response: the upper triangle, row by row, in four records.
@@ -1335,7 +1253,7 @@ struct Solve {
                 const float4 g = rows[o + row_angular];
                 // Delayed friction holds spin and rolling back with the tangents, as the serial
                 // and CPU solves do; articulated torsion is not delayed.
-                const bool angular_on = friction_on &&
+                const bool angular_on =
                     !elliptic && (PATCH == 0u || role == 1.0f || (role == 2.0f && (as_type<uint>(rows[o + PO + 1u].w) & 1u) == 0u));
                 if (angular_on && (g.x > 0 || g.y > 0)) {
                     const float4 la = rows[o + row_angular + 2u];
@@ -1559,7 +1477,7 @@ struct Solve {
                 continue;
             }
             if (torsion) {
-                if (mode == apply_warm_start || iteration < FSTART) {
+                if (mode == apply_warm_start) {
                     continue;
                 }
                 float part = 0.0f;
@@ -1639,21 +1557,17 @@ struct Solve {
             float solved_normal = normal;
             float2 lt;
 #if DENSE_CONE
-            if (iteration >= FSTART) {
-                // Dense articulated contacts use ordinary bisection for both bisection modes.
-                const float4 g0 = float4(links.load3(o + DCONE), 0.0f);
-                const float4 g1 = float4(links.load3(o + DCONE + 3u), 0.0f);
-                const float3 solved = contact_block(
-                    contact_cone_dense_bisection, jv + g0.x * dn, float2(v1, v2), g0, g1,
-                    -art[o + 4u], art[o + 3u],
-                    float3(normal + pull, lambda.yz));
-                solved_normal = solved.x - pull;
-                lt = solved.yz;
-            } else {
-                lt = float2(0.0f);
-            }
+            // Dense articulated contacts use ordinary bisection for both bisection modes.
+            const float4 g0 = float4(links.load3(o + DCONE), 0.0f);
+            const float4 g1 = float4(links.load3(o + DCONE + 3u), 0.0f);
+            const float3 solved = contact_block(
+                contact_cone_dense_bisection, jv + g0.x * dn, float2(v1, v2), g0, g1,
+                -art[o + 4u], art[o + 3u],
+                float3(normal + pull, lambda.yz));
+            solved_normal = solved.x - pull;
+            lt = solved.yz;
 #else
-            const float limit = iteration < FSTART ? 0.0f : art[o + 3u] * (normal + pull);
+            const float limit = art[o + 3u] * (normal + pull);
             const float kd = art[o + 6u] * art[o + 8u] - art[o + 7u] * art[o + 7u];
             lt = friction_pair_solve(art[o + 8u] / kd, -art[o + 7u] / kd, art[o + 6u] / kd, v1, v2,
                                      lambda.y, lambda.z, limit, params.relaxation);
@@ -1920,7 +1834,7 @@ struct Solve {
                 for (uint i = 0; i < solve_threads; i++) {
                     total += reduction[i];
                 }
-                const float k = (total < 0 || iteration == FSTART) ? 0.0f : momentum[0].x + 1.0f;
+                const float k = (total < 0 || iteration == 0u) ? 0.0f : momentum[0].x + 1.0f;
                 momentum[0] = float2(k, k > 1.0f ? (k - 1.0f) / (k + 2.0f) : 0.0f);
             }
         } else if (worker == 0u) {
@@ -2750,9 +2664,8 @@ struct Solve {
             const float4 qa = a >= 0 ? poses[P_PREV + uint(a) * 2u + 1u] : identity;
             const float4 qb = b >= 0 ? poses[P_PREV + uint(b) * 2u + 1u] : identity;
             const float3 local = rotate_inverse(qa, fra);
-            const float half_gap = SHARED == 1u ? 0.5f * lambda.w : 0.0f;
-            const float3 surface_a = rotate_inverse(qa, rows[o + 3u].xyz - half_gap * n);
-            const float3 surface_b = rotate_inverse(qb, rows[o + 4u].xyz + half_gap * n);
+            const float3 surface_a = rotate_inverse(qa, rows[o + 3u].xyz);
+            const float3 surface_b = rotate_inverse(qb, rows[o + 4u].xyz);
             float3 stored_impulse = rotate_inverse(qa, friction);
             if ((carry_only || skipped) && origin.z != MAXC) {
                 const uint previous = patch_record(params.parity, origin.z);
@@ -2868,7 +2781,7 @@ struct Solve {
                     momentum_step(worker, colors, it);
                 }
                 sweep(worker, solve_rows, colors, it, phase_contacts);
-                if (it >= FSTART && sweep_converged(worker)) {
+                if (sweep_converged(worker)) {
                     break;
                 }
             }
@@ -2888,7 +2801,7 @@ struct Solve {
                     momentum_step(worker, colors, it);
                 }
                 sweep(worker, mode, colors, it, phase_all);
-                if (step_it > 0u && it >= FSTART && sweep_converged(worker)) {
+                if (step_it > 0u && sweep_converged(worker)) {
                     break;
                 }
             }

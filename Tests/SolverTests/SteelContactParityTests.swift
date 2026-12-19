@@ -31,44 +31,6 @@ final class SteelContactParityTests: XCTestCase {
         return stream
     }
 
-    func testFrictionGapAndPositionScheduleKeepTheNormalConstraint() throws {
-        var model = freeBody()
-        model.contactBodyOfShape = [0, -1]
-        let stream = pointContact(bodyPoint: .zero, worldPoint: .zero)
-        func check(_ k: Int, _ velocities: Int, _ gap: Float, _ expectedX: Float, _ rowCount: Int) throws {
-            var options = SteelOptions()
-            options.iterations = 2
-            options.velocityIterations = velocities
-            options.angularDamping = 0
-            options.frictionAnchorBeta = 0
-            options.contactFrictionPositionIterations = k
-            options.contactFrictionGapMax = gap
-            let cpu = SteelCPUSolver(model: model, options: options)
-            var initial = SteelState(model: model)
-            initial.qd.replaceSubrange(0..<3, with: [1, 0, -1])
-            var reference = initial
-            try cpu.step(&reference, contacts: stream, dt: dt)
-            XCTAssertEqual(reference.qd[0], expectedX, accuracy: 2e-5)
-            XCTAssertEqual(reference.qd[2], 0, accuracy: 2e-5)
-            XCTAssertEqual(cpu.rowCapacityUsage[0].emitted, rowCount)
-            for response in [SteelArticulatedContactResponse.immediate, .propagation] {
-                let gpu = try SteelMetalSolver(model: model, options: options, contactStorage: .externalOnly,
-                                               articulatedContactResponse: response)
-                gpu.upload(initial)
-                try gpu.run(steps: 1, dt: dt, contacts: stream)
-                var observed = initial
-                gpu.download(into: &observed)
-                XCTAssertEqual(observed.qd[0], expectedX, accuracy: 2e-5)
-                XCTAssertEqual(observed.qd[2], 0, accuracy: 2e-5)
-                XCTAssertEqual(gpu.rowCapacityUsage[0].emitted, rowCount)
-            }
-        }
-        try check(0, 0, 0, 1, 3)
-        try check(0, 1, 0, 0.5, 3)
-        try check(1, 0, 0, 0.5, 3)
-        try check(-1, 1, -.infinity, 1, 1)
-    }
-
     func testPatchWarmStartTransportsLocalImpulseAndScalesByStepDuration() throws {
         var model = freeBody(gravity: F3(2, 0, -10))
         model.contactBodyOfShape = [0, -1]
@@ -79,7 +41,7 @@ final class SteelContactParityTests: XCTestCase {
         options.contactWarmStart = true
         options.contactWarmStartDecay = 0.5
         options.angularDamping = 0
-        options.frictionAnchorBeta = 0.2
+        options.frictionModel = .patch
         let cpu = SteelCPUSolver(model: model, options: options)
         let gpu = try SteelMetalSolver(model: model, options: options, contactStorage: .externalOnly)
         var state = SteelState(model: model)
@@ -121,7 +83,7 @@ final class SteelContactParityTests: XCTestCase {
         let normalResponse = normal + simd_cross(simd_cross(arm, normal) / F3(1, 2, 3), arm)
         let afterNormal = incoming - (incoming.z / normalResponse.z) * normalResponse
         var impulses: [F3] = []
-        for mode in [SteelFrictionModel.newtonBisection, .newtonBisectionDeSaxce, .newtonCoulombNewton] {
+        for mode in [SteelFrictionModel.bisection, .bisectionDeSaxce, .coulombNewton] {
             var settings = SteelOptions()
             settings.iterations = 1
             settings.velocityIterations = 0
@@ -140,11 +102,11 @@ final class SteelContactParityTests: XCTestCase {
             let witness = linear + simd_cross(angular, arm)
             let impulse = linear - incoming
             let tangent = SIMD2(impulse.x, impulse.y)
-            let expectedNormalSpeed = mode == .newtonBisectionDeSaxce ? simd_length(SIMD2(afterNormal.x, afterNormal.y)) / 2 : 0
+            let expectedNormalSpeed = mode == .bisectionDeSaxce ? simd_length(SIMD2(afterNormal.x, afterNormal.y)) / 2 : 0
             XCTAssertEqual(witness.z, expectedNormalSpeed, accuracy: 5e-5, mode.rawValue)
             XCTAssertGreaterThan(impulse.z, 0, mode.rawValue)
             XCTAssertEqual(simd_length(tangent), 0.5 * impulse.z, accuracy: 5e-5, mode.rawValue)
-            if mode == .newtonCoulombNewton {
+            if mode == .coulombNewton {
                 // Sliding impulse opposes the solved tangential velocity on the disk.
                 let slip = SIMD2(witness.x, witness.y)
                 XCTAssertLessThan(simd_dot(tangent, slip), 0)
@@ -168,7 +130,6 @@ final class SteelContactParityTests: XCTestCase {
             var options = SteelOptions()
             options.iterations = 1
             options.frictionModel = mode
-            options.frictionAnchorBeta = 0
             options.angularDamping = 0
             let solver = try SteelMetalSolver(model: model, options: options, contactStorage: .externalOnly)
             var state = SteelState(model: model)
@@ -178,16 +139,16 @@ final class SteelContactParityTests: XCTestCase {
             solver.download(into: &state)
             return state.qd
         }
-        let fixed = try velocity(.newtonFixedNormal)
+        let fixed = try velocity(.point)
         XCTAssertGreaterThan(fixed[2], -0.6)
         // Newton's Coulomb-Newton mode uses fixed-normal friction on dense articulations.
-        for (a, b) in zip(try velocity(.newtonCoulombNewton), fixed) { XCTAssertEqual(a, b, accuracy: 1e-5) }
+        for (a, b) in zip(try velocity(.coulombNewton), fixed) { XCTAssertEqual(a, b, accuracy: 1e-5) }
     }
 
     func testCPUReportsMetalContactLawsBeforeStepping() throws {
         let model = freeBody()
         var options = SteelOptions()
-        options.frictionModel = .newtonBisection
+        options.frictionModel = .bisection
         XCTAssertThrowsError(try SteelCPUSolver(model: model, options: options, configuration: .immediate))
         let solver = SteelCPUSolver(model: model)
         solver.options = options
@@ -208,35 +169,15 @@ final class SteelContactParityTests: XCTestCase {
         ) {
             XCTAssertTrue(String(describing: $0).contains("sleeping with propagation"))
         }
-        serial.sleepEnabled = false
-        serial.frictionModel = .newtonBisection
-        XCTAssertEqual(serial.frictionAnchorBeta, 0)
-        serial.frictionAnchorBeta = 0.2
-        XCTAssertThrowsError(try SteelMetalSolver(model: freeBody(), options: serial)) {
-            XCTAssertTrue(String(describing: $0).contains("point friction"))
-        }
-
         let model = freeBody(sphere: true)
         let state = SteelState(model: model)
         var colored = try ColoredSceneInput(
             name: "incompatible contact laws", model: model, state: state,
             options: SteelOptions(), frameDuration: Double(dt), substeps: 1)
         colored.options.frictionMode = .bisection
-        colored.options.frictionAnchorBeta = nil
         colored.options.regularization = 0.02
         XCTAssertThrowsError(try ColoredScenePacker.pack(colored)) {
             XCTAssertTrue(String(describing: $0).contains("zero regularization"))
-        }
-        colored.options.regularization = 0
-        colored.options.freeRollingFriction = 0
-        XCTAssertThrowsError(try ColoredScenePacker.pack(colored)) {
-            XCTAssertTrue(String(describing: $0).contains("rolling friction"))
-        }
-        colored.options.freeRollingFriction = -1
-        colored.options.warmStart = true
-        colored.options.frictionPositionIterations = 0
-        XCTAssertThrowsError(try ColoredScenePacker.pack(colored)) {
-            XCTAssertTrue(String(describing: $0).contains("warm starting"))
         }
     }
 
@@ -246,7 +187,6 @@ final class SteelContactParityTests: XCTestCase {
         scene.framesPerSecond = 1 / Double(dt)
         scene.gravity = .zero
         scene.iterations = 1
-        scene.options.frictionAnchorBeta = 0
         scene.options.observables = [.contactForce]
         let inertia = [1.0, 0, 0, 0, 2, 0, 0, 0, 3]
         let childOrigin = SIMD3(-0.6, -0.35, 0.55)
@@ -273,7 +213,7 @@ final class SteelContactParityTests: XCTestCase {
         scene.shapes = [lower, upper]
 
         var forces: [F3] = []
-        for mode in [ColoredSceneInput.FrictionMode.fixedNormal, .bisection, .bisectionDeSaxce] {
+        for mode in [ColoredSceneInput.FrictionMode.point, .bisection, .bisectionDeSaxce] {
             scene.options.frictionMode = mode
             let solver = try ColoredSolver(scene: ColoredScenePacker.pack(scene), device: device, keepsGPUWarm: false)
             let command = try solver.step()
@@ -297,7 +237,7 @@ final class SteelContactParityTests: XCTestCase {
         settings.iterations = 4
         settings.velocityIterations = 0
         settings.contactWarmStart = true
-        settings.frictionAnchorBeta = 0
+        settings.frictionModel = .point
         settings.observables = [.contactForce]
         func check(x: Float, gap: Float, expectedX: Float, expectedZ: Float) throws {
             var model = freeBody(position: F3(0, 0, gap), gravity: F3(x, 0, 10))
@@ -340,7 +280,7 @@ final class SteelContactParityTests: XCTestCase {
             options.iterations = 8
             options.velocityIterations = 0
             options.contactWarmStart = true
-            options.frictionAnchorBeta = 0
+            options.frictionModel = .point
             var state = SteelState(model: model)
 
             let coloredInput = try ColoredSceneInput(

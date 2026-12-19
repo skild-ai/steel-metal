@@ -33,7 +33,7 @@ final class SteelColoredMassIntervalTests: XCTestCase {
         state.qd[1] = radialRate
         var options = SteelOptions()
         options.massMatrixInterval = interval
-        options.frictionAnchorBeta = 0
+        options.frictionModel = .point
         options.velocityIterations = 0
         let input = try ColoredSceneInput(name: "Radial slider", model: model, state: state,
             options: options, frameDuration: Double(dt), substeps: 1)

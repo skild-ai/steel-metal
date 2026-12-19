@@ -86,8 +86,16 @@
  * was added for device-encoded rollouts on both serial and colored solvers.
  *
  * Version 10 (from 9): steel_link_desc gained cable_rest_rotation, dahl_eps_max
- * and dahl_tau for native cable joints and Dahl hysteresis. Recompile C clients
- * and check steel_abi_version() before initializing any descriptors.
+ * and dahl_tau for native cable joints and Dahl hysteresis.
+ *
+ * Version 12 (from 10; coordinated with ABI 11 for contact_hertz):
+ * simplified contact friction settings. steel_friction_law
+ * replaces STEEL_FRICTION_MATERIAL / STEEL_FRICTION_FIXED_NORMAL with
+ * STEEL_FRICTION_PATCH (1, default) and STEEL_FRICTION_POINT (2); removed
+ * friction_anchor_beta, contact_friction_position_iterations,
+ * contact_friction_gap_max, free_rigid_torsional_friction and
+ * free_rigid_rolling_friction from steel_sim_desc.
+ * Recompile C clients and check steel_abi_version() before initializing any descriptors.
  */
 #ifndef STEEL_H
 #define STEEL_H
@@ -100,7 +108,7 @@ extern "C" {
 #endif
 
 /* See the version history above. */
-#define STEEL_ABI_VERSION 10u
+#define STEEL_ABI_VERSION 12u
 
 typedef int32_t steel_status;
 enum {
@@ -378,7 +386,7 @@ enum { STEEL_CONTACTS_AUTO = 0, STEEL_CONTACTS_BUILT_IN = 1, STEEL_CONTACTS_PIPE
        STEEL_CONTACTS_COLORED = 3 /* packed colored propagation only */ };
 
 typedef int32_t steel_friction_law;
-enum { STEEL_FRICTION_PRESET = 0, STEEL_FRICTION_MATERIAL = 1, STEEL_FRICTION_FIXED_NORMAL = 2,
+enum { STEEL_FRICTION_PRESET = 0, STEEL_FRICTION_PATCH = 1, STEEL_FRICTION_POINT = 2,
        STEEL_FRICTION_BISECTION = 3, STEEL_FRICTION_BISECTION_DE_SAXCE = 4, STEEL_FRICTION_COULOMB_NEWTON = 5 };
 
 typedef int32_t steel_solve_mode;
@@ -418,13 +426,10 @@ typedef struct steel_sim_desc {
     float sleep_quiet_time;       /* seconds, NaN inherits. Mutually exclusive with positive sleep_steps. */
     float contact_regularization; /* NaN inherits; otherwise finite, >= 0 */
     int32_t contact_warmstart;
-    float contact_warmstart_decay, friction_anchor_beta; /* NaN inherits */
-    int32_t contact_friction_position_iterations; /* -2 inherits, -1 uses every sweep */
-    float contact_friction_gap_max; /* NaN inherits; positive infinity disables the gate */
+    float contact_warmstart_decay; /* NaN inherits */
     int32_t contact_compliance;
     float contact_gap_gate, joint_limit_activation_gap; /* NaN inherits */
     int32_t fuse_joint_velocity_limits;                 /* -1 inherits */
-    float free_rigid_torsional_friction, free_rigid_rolling_friction; /* NaN inherits */
     int32_t update_mass_matrix_interval; /* -1 inherits, otherwise at least 1 */
     int32_t body_pair_reduction;         /* -1 inherits, 0 disables, 1 enables */
     float body_pair_cell_size;           /* NaN inherits; positive cell width in metres */

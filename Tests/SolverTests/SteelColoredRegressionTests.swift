@@ -39,7 +39,7 @@ final class SteelColoredRegressionTests: XCTestCase {
 
     func testFrictionAnchorsCarryBetweenShapesOfUnequalFriction() throws {
         var options = SteelOptions()
-        options.frictionAnchorBeta = 0.2
+        options.frictionModel = .patch
         options.contactWarmStart = true
         options.iterations = 12
         options.velocityIterations = 0
@@ -158,7 +158,7 @@ final class SteelColoredRegressionTests: XCTestCase {
     func testConvergenceEpsilonEarlyExitMatchesFullSweeps() throws {
         let model = restingBox(friction: 0.7, ground: 0.7, gravity: F3(1.5, 0, -9.81))
         var fullOptions = SteelOptions()
-        fullOptions.frictionAnchorBeta = 0.2
+        fullOptions.frictionModel = .patch
         fullOptions.contactWarmStart = true
         fullOptions.iterations = 16
         fullOptions.velocityIterations = 0
@@ -245,7 +245,7 @@ final class SteelColoredRegressionTests: XCTestCase {
         var model = SteelModel(articulations: articulations, worlds: 1, gravity: F3(0, 0, -9.81))
         model.groundEnabled = true
         var options = SteelOptions()
-        options.frictionAnchorBeta = 0
+        options.frictionModel = .point
         options.iterations = 10
         let input = try ColoredSceneInput(name: "heavy over clutter", model: model, state: SteelState(model: model),
                                           options: options, frameDuration: Double(dt), substeps: 2)
@@ -298,7 +298,7 @@ final class SteelColoredRegressionTests: XCTestCase {
             ]),
         ], worlds: 1, gravity: .zero)
         var options = SteelOptions()
-        options.frictionAnchorBeta = 0
+        options.frictionModel = .point
         options.contactReduction = false
         var input = try ColoredSceneInput(name: "opposed multi-shape grip", model: model, state: SteelState(model: model),
                                           options: options, frameDuration: Double(dt), substeps: 1)

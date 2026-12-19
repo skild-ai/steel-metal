@@ -177,8 +177,6 @@ public struct CompiledSolverSettings: Sendable {
     public var restitution: Bool
     /// `drive_mode`: "augmented" (implicit PD, explicit part clamped) or "rows".
     public var driveMode: String
-    /// `contact_friction_scale`: factor on every shape's friction coefficient.
-    public var frictionScale: Double = 1
     /// Dry joint friction is compiled (`enable_joint_friction`).
     public var jointFriction: Bool = false
 }
@@ -197,9 +195,7 @@ extension SceneCompiler {
         var settings = try solverSettings(
             solver, iterations: scene.document.iterations, dt: dt,
             acceptsColoredSolveMode: acceptsColoredSolveMode, report: report)
-        try scene.validateTorsionDevice(
-            propagation: settings.articulatedContactResponse == "propagation"
-                || scene.solver.string("contact_response") == "propagation_colored")
+        try scene.validateTorsionDevice(propagation: settings.articulatedContactResponse == "propagation")
         if let overrides = scene.document.metalSolver {
             settings.options = try SceneFolderSolver.applying(overrides, to: settings.options)
         }
@@ -318,12 +314,15 @@ extension SceneCompiler {
             o.nesterovMomentum = false
         }
 
-        if let mode = string("friction_mode") {
+        let rawFrictionMode = string("friction_mode")
+        if let mode = rawFrictionMode {
             switch mode {
-            case "fixed_normal": o.frictionModel = .newtonFixedNormal
-            case "bisection": o.frictionModel = .newtonBisection
-            case "bisection_desaxce": o.frictionModel = .newtonBisectionDeSaxce
-            case "coulomb_newton": o.frictionModel = .newtonCoulombNewton
+            case "fixed_normal": break  // inherits compliance-aware default unless overridden below
+            case "patch": o.frictionModel = .patch
+            case "point": o.frictionModel = .point
+            case "bisection": o.frictionModel = .bisection
+            case "bisection_desaxce": o.frictionModel = .bisectionDeSaxce
+            case "coulomb_newton": o.frictionModel = .coulombNewton
             default: try reject("friction_mode", "unknown friction mode \(mode)")
             }
         }
@@ -331,13 +330,20 @@ extension SceneCompiler {
         if o.contactCompliance && (!colored || response == "immediate") {
             try reject("contact_compliance", "immediate rigid contacts lack the per-contact hydroelastic material arrays required for compliance")
         }
-        let coupled = o.frictionModel != .newtonFixedNormal
         if let beta = raw["friction_anchor_beta"], !beta.isNull {
             if let value = beta.doubleValue, value.isFinite, value >= 0 {
-                if coupled && value > 0 {
+                if rawFrictionMode == nil || rawFrictionMode == "fixed_normal" {
+                    o.frictionModel = value == 0 ? .point : .patch
+                } else if rawFrictionMode == "point" {
+                    if value > 0 {
+                        try reject("friction_anchor_beta", "point friction conflicts with positive friction_anchor_beta=\(value)")
+                    }
+                } else if rawFrictionMode == "patch" {
+                    if value == 0 {
+                        try reject("friction_anchor_beta", "patch friction conflicts with friction_anchor_beta=0")
+                    }
+                } else if value > 0 {
                     try reject("friction_anchor_beta", "coupled friction requires point friction with friction_anchor_beta=0")
-                } else {
-                    o.frictionAnchorBeta = Float(value)
                 }
             } else {
                 try reject("friction_anchor_beta", "friction_anchor_beta must be finite and non-negative, got \(beta)")
@@ -356,41 +362,11 @@ extension SceneCompiler {
         }
         o.frictionCombine = try combine("friction_combine")
         o.restitutionCombine = try combine("restitution_combine")
-        for (key, apply) in [
-            (
-                "free_rigid_torsional_friction",
-                { (o: inout SteelOptions, v: Float) in o.freeRigidTorsionalFriction = v }
-            ),
-            ("free_rigid_rolling_friction", { (o: inout SteelOptions, v: Float) in o.freeRigidRollingFriction = v }),
-        ] {
-            guard let value = raw[key], !value.isNull else { continue }
-            if let x = value.doubleValue, x.isFinite, x >= 0 {
-                apply(&o, Float(x))
-            } else {
-                try reject(key, "\(key) must be finite and non-negative [m], or null")
-            }
-        }
-        if let value = number("contact_friction_position_iterations") {
-            if let n = Int32(exactly: value), n >= -1 { o.contactFrictionPositionIterations = Int(n) }
-            else { try reject("contact_friction_position_iterations", "expected -1 or a nonnegative 32-bit integer") }
-        }
-        o.contactFrictionGapMax = Float(number("contact_friction_gap_max") ?? .infinity)
         o.contactWarmStart = bool("contact_warmstart") ?? false
         o.closureWarmStart = bool("closure_warmstart") ?? false
         o.contactWarmStartDecay = Float(number("contact_warmstart_decay") ?? 1)
         if !o.contactWarmStartDecay.isFinite || o.contactWarmStartDecay < 0 {
             try reject("contact_warmstart_decay", "expected a finite nonnegative scale")
-        }
-        if o.contactFrictionPositionIterations >= 0 && o.contactWarmStart {
-            try reject("contact_friction_position_iterations", "requires contact_warmstart=false")
-        }
-        o.contactSharedAnchor = bool("contact_shared_anchor") ?? false
-        o.contactFrictionSharedAnchor = bool("contact_friction_shared_anchor") ?? false
-        let frictionScale = number("contact_friction_scale") ?? 1
-        if !(frictionScale.isFinite && frictionScale >= 0) {
-            try reject(
-                "contact_friction_scale", "contact_friction_scale must be finite and non-negative, got \(frictionScale)"
-            )
         }
 
         let driveMode = string("drive_mode") ?? "augmented"
@@ -424,12 +400,8 @@ extension SceneCompiler {
             "sleep_linear_threshold", "sleep_angular_threshold", "sleep_motion_threshold", "sleep_quiet_time", "solve_mode",
             "articulated_contact_response", "contact_response", "drive_mode", "enable_joint_limits",
             "enable_joint_velocity_limits", "enable_restitution", "friction_mode", "friction_anchor_beta",
-            "friction_combine", "restitution_combine", "contact_friction_scale",
-            "contact_friction_position_iterations", "contact_friction_gap_max", "contact_warmstart", "contact_warmstart_decay",
-            "closure_warmstart",
-            "free_rigid_torsional_friction", "free_rigid_rolling_friction",
-            "contact_shared_anchor", "contact_friction_shared_anchor", "contact_torsion_device",
-            "contact_compliance", "enable_joint_friction", "nesterov_momentum",
+            "friction_combine", "restitution_combine", "contact_warmstart", "contact_warmstart_decay",
+            "closure_warmstart", "contact_torsion_device", "contact_compliance", "enable_joint_friction", "nesterov_momentum",
         ]
         for key in raw.keys.sorted() where !mapped.contains(key) && !SteelDefaults.nonPhysical.contains(key) {
             guard let def = SteelDefaults.values[key] else {
@@ -446,7 +418,7 @@ extension SceneCompiler {
             jointLimits: bool("enable_joint_limits") ?? false,
             jointVelocityLimits: bool("enable_joint_velocity_limits") ?? false,
             restitution: bool("enable_restitution") ?? true,
-            driveMode: driveMode, frictionScale: frictionScale,
+            driveMode: driveMode,
             jointFriction: bool("enable_joint_friction") ?? false)
     }
 

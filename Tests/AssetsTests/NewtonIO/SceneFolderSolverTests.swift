@@ -37,7 +37,7 @@ final class SceneFolderSolverTests: XCTestCase {
         custom.solver.options.contactWarmStart = false
         custom.solver.options.closureWarmStart = true
         custom.solver.options.impactModel = .steelBias
-        custom.solver.options.frictionModel = .newtonFixedNormal
+        custom.solver.options.frictionModel = .patch
         custom.solver.options.massMatrixRelativeLoad = 0.003
         custom.solver.options.impactCompletionIterations = 5
         custom.solver.options.contactGapGate = 0.25
@@ -71,7 +71,7 @@ final class SceneFolderSolverTests: XCTestCase {
     func testPortableFieldsRemainEditableAndLegacyFoldersKeepNewtonDefaults() throws {
         let url = folder()
         var authored = scene()
-        authored.solver.options.frictionModel = .steelMetal  // not Newton's default
+        authored.solver.options.frictionModel = .point  // not the default (.patch)
         try SceneFolderWriter.write(authored, to: url)
         let file = url.appendingPathComponent("scene.json")
         var doc = try JSONDecoder().decode([String: JSONValue].self, from: Data(contentsOf: file))
@@ -83,7 +83,7 @@ final class SceneFolderSolverTests: XCTestCase {
         let edited = try SceneCompiler.compile(SteelScene.load(from: url)).options
         XCTAssertEqual(edited.beta, 0.375)
         XCTAssertFalse(edited.contactWarmStart)
-        XCTAssertEqual(edited.frictionModel, .steelMetal)
+        XCTAssertEqual(edited.frictionModel, .point)
 
         doc.removeValue(forKey: "steel_metal_solver")
         doc.removeValue(forKey: "solver")
@@ -94,7 +94,7 @@ final class SceneFolderSolverTests: XCTestCase {
         XCTAssertEqual(legacy.velocityLimitActivationFraction, 0)
         XCTAssertFalse(legacy.contactWarmStart)
         XCTAssertFalse(legacy.closureWarmStart)
-        XCTAssertEqual(legacy.frictionModel, .newtonFixedNormal)
+        XCTAssertEqual(legacy.frictionModel, .patch)
         XCTAssertEqual(legacy.massMatrixRelativeLoad, 0)
     }
 
@@ -126,6 +126,95 @@ final class SceneFolderSolverTests: XCTestCase {
         doc["steel_metal_solver"] = .object(native)
         try JSONEncoder().encode(doc).write(to: file)
         XCTAssertEqual(try snapshot(SceneCompiler.compile(SteelScene.load(from: url)).options), expected)
+    }
+
+    func testExplicitFrictionModeRejectsConflictingLegacyAnchorBeta() throws {
+        let url = folder()
+        try SceneFolderWriter.write(scene(), to: url)
+        let file = url.appendingPathComponent("scene.json")
+        var base = try JSONDecoder().decode([String: JSONValue].self, from: Data(contentsOf: file))
+        base.removeValue(forKey: "steel_metal_solver")
+
+        func loadWithSolver(_ solver: [String: JSONValue]) throws -> SteelScene {
+            var doc = base
+            doc["solver"] = .object(solver)
+            try JSONEncoder().encode(doc).write(to: file)
+            return try SteelScene.load(from: url)
+        }
+
+        // Conflicting explicit friction_mode + friction_anchor_beta must be rejected on both importers.
+        for conflicting: [String: JSONValue] in [
+            ["friction_mode": .string("point"), "friction_anchor_beta": .number(0.2)],
+            ["friction_mode": .string("patch"), "friction_anchor_beta": .number(0)],
+            ["friction_mode": .string("bisection"), "friction_anchor_beta": .number(0.2)],
+        ] {
+            let loaded = try loadWithSolver(conflicting)
+            XCTAssertThrowsError(try SceneCompiler.compile(loaded))
+            XCTAssertThrowsError(try ColoredSceneInput(newtonScene: loaded))
+        }
+
+        // Matching explicit modes and legacy fixed_normal / omitted modes must resolve as expected.
+        let valid: [([String: JSONValue], SteelFrictionModel, ColoredSceneInput.FrictionMode)] = [
+            (["friction_mode": .string("point"), "friction_anchor_beta": .number(0)], .point, .point),
+            (["friction_mode": .string("patch"), "friction_anchor_beta": .number(0.2)], .patch, .patch),
+            (["friction_mode": .string("fixed_normal"), "friction_anchor_beta": .number(0)], .point, .point),
+            (["friction_mode": .string("fixed_normal"), "friction_anchor_beta": .number(0.2)], .patch, .patch),
+            (["friction_anchor_beta": .number(0)], .point, .point),
+            (["friction_anchor_beta": .number(0.2)], .patch, .patch),
+        ]
+        for (solver, expectedSerial, expectedColored) in valid {
+            let loaded = try loadWithSolver(solver)
+            XCTAssertEqual(try SceneCompiler.compile(loaded).options.frictionModel, expectedSerial)
+            XCTAssertEqual(try ColoredSceneInput(newtonScene: loaded).options.frictionMode, expectedColored)
+        }
+    }
+
+    func testContactTorsionDeviceAndRetiredNewtonFrictionDefaults() throws {
+        let url = folder()
+        try SceneFolderWriter.write(scene(), to: url)
+        let file = url.appendingPathComponent("scene.json")
+        var base = try JSONDecoder().decode([String: JSONValue].self, from: Data(contentsOf: file))
+        base.removeValue(forKey: "steel_metal_solver")
+        if case .array(var shapes) = base["shapes"], !shapes.isEmpty, case .object(var shape0) = shapes[0] {
+            shape0["torsion_radius"] = .number(0.01)
+            shapes[0] = .object(shape0)
+            base["shapes"] = .array(shapes)
+        }
+
+        func load(_ solver: [String: JSONValue]) throws -> SteelScene {
+            var doc = base
+            doc["solver"] = .object(solver)
+            try JSONEncoder().encode(doc).write(to: file)
+            return try SteelScene.load(from: url)
+        }
+
+        // Retired Newton friction defaults still import cleanly on both paths.
+        let withDefaults = try load([
+            "contact_torsion_device": .bool(true),
+            "contact_friction_scale": .number(1.0),
+            "contact_friction_position_iterations": .number(-1),
+            "contact_friction_gap_max": .null,
+            "contact_shared_anchor": .bool(false),
+            "contact_friction_shared_anchor": .bool(false),
+            "free_rigid_torsional_friction": .null,
+            "free_rigid_rolling_friction": .null,
+        ])
+        XCTAssertNoThrow(try SceneCompiler.compile(withDefaults))
+        XCTAssertNoThrow(try ColoredSceneInput(newtonScene: withDefaults))
+
+        // contact_torsion_device=false and unset under Newton propagation selector fail closed.
+        for bad: [String: JSONValue] in [
+            ["solve_mode": .string("colored"), "articulated_contact_response": .string("propagation"), "contact_torsion_device": .bool(false)],
+            ["solve_mode": .string("colored"), "articulated_contact_response": .string("propagation")],
+        ] {
+            let loaded = try load(bad)
+            XCTAssertThrowsError(try NewtonSceneConversion.description(of: loaded, acceptsColoredSolveMode: true)) {
+                XCTAssertTrue(String(describing: $0).contains("contact_torsion_device"), "\($0)")
+            }
+            XCTAssertThrowsError(try ColoredSceneInput(newtonScene: loaded)) {
+                XCTAssertTrue(String(describing: $0).contains("contact_torsion_device"), "\($0)")
+            }
+        }
     }
 
     func testStrictSerialImportAcceptsSleepMotionThreshold() throws {

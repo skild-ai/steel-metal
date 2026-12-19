@@ -89,7 +89,7 @@ final class SteelFrictionAnchorHistoryTests: XCTestCase {
 
     private var settings: SteelOptions {
         var o = SteelOptions()
-        o.frictionAnchorBeta = 0.2
+        o.frictionModel = .patch
         o.contactWarmStart = true
         o.iterations = 12
         o.velocityIterations = 0
@@ -199,7 +199,7 @@ final class SteelFrictionAnchorHistoryTests: XCTestCase {
     kernel void set_anchor_case(device Params& p [[buffer(0)]], device FrictionPatchPair& h [[buffer(1)]],
         device int* meta [[buffer(3)]], device float* jacobian [[buffer(4)]], device float* mu [[buffer(5)]],
         device float* impulse [[buffer(7)]], device float* speed [[buffer(8)]], constant float4& test [[buffer(21)]]) {
-        p.pairCount = 1; p.dt = 0.005f; p.newtonFriction = 2;
+        p.worldCount = 1; p.pairCount = 1; p.dt = 0.005f; p.useFrictionPatches = 1;
         h.poseA.q.w = 1; h.extra.x = 0.5f;
         h.records[0].normal.z = 1; h.records[0].meta = int4(1, 0, 1, 0);
         meta[8 + 1] = 1; meta[8 + 5] = 9;  // normal rows 0 and 3

@@ -59,10 +59,7 @@ final class SteelKinematicRotationTests: XCTestCase {
         o.iterations = 8
         o.velocityIterations = 2
         o.contactRegularization = 0
-        // The surface's contact response, not Newton's free-root drag after integration, under
-        // steel-metal's static/dynamic friction law (Newton's default is fixed_normal).
         o.angularDamping = 0
-        o.frictionModel = .steelMetal
         var state = initial ?? SteelState(model: model)
         if backend == "cpu" {
             try SteelCPUSolver(model: model, options: o).step(&state, contacts: contacts, dt: dt)
@@ -92,7 +89,7 @@ final class SteelKinematicRotationTests: XCTestCase {
                     comoving.appliedTau[1] = 5
                     let stuck = try run(
                         m, state: comoving,
-                        contacts: contacts(reversed: reversed), dt: 0.1, backend: backend)
+                        contacts: contacts(reversed: reversed, friction: 0.6), dt: 0.1, backend: backend)
                     XCTAssertEqual(
                         stuck.qd[1], speed, accuracy: 1e-4,
                         "\(backend) reverse=\(reversed) comoving=\(speed)")
@@ -207,30 +204,6 @@ final class SteelKinematicRotationTests: XCTestCase {
         XCTAssertEqual(state.time, 0)
         XCTAssertThrowsError(try gpu.run(steps: 1, dt: 0.01))
         XCTAssertThrowsError(try reader.stepChecked(&state, dt: 0.01))
-    }
-
-    func testPatchAnchorAdvancesWithRotatingMaterial() throws {
-
-        let m = fixture(omega: F3(0, 0, 2))
-        let h: Float = 0.01
-        let expected = F3(cos(2 * h), sin(2 * h), 0)
-        var options = SteelOptions()
-        // steel-metal's patch wrench, friction law (not Newton's defaults)
-        options.patchWrenchContacts = true
-        options.frictionModel = .steelMetal
-        options.contactRegularization = 0
-        let c = contacts(patch: true, friction: 50, staticFriction: 100)
-        let cpu = SteelCPUSolver(model: m, options: options)
-        var state = SteelState(model: m)
-        try cpu.step(&state, contacts: c, dt: h)
-        XCTAssertTrue(cpu.patchFrictionAnchors[0].hasPositionAnchor)
-        XCTAssertLessThan(length(cpu.patchFrictionAnchors[0].localB - expected), 1e-6)
-        let gpu = try SteelMetalSolver(model: m, options: options)
-
-        gpu.upload(SteelState(model: m))
-        try gpu.run(steps: 1, dt: h, contacts: c)
-        let anchor = gpu.bPatchFrictionAnchor.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-        XCTAssertLessThan(length(F3(anchor[1].x, anchor[1].y, anchor[1].z) - expected), 1e-6)
     }
 
     func testCompilerPreservesPrescribedMotionAndRejectsMovingJointAnchor() throws {
