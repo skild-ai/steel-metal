@@ -1091,6 +1091,10 @@ public enum ColoredScenePacker {
             _ = reserve("A_MASS_ARM", linkCount * 3, in: &articulationOffsets)
             _ = reserve("A_MASS_DIAG", dofCount, in: &articulationOffsets)
         }
+        let sleepMotionEnabled = options.sleeping && options.sleepMotionThreshold > 0
+        if sleepMotionEnabled {
+            _ = reserve("A_SLP_POSE", max(bodyCount, 1) * 8, in: &articulationOffsets)
+        }
         let articulationFloats = cursor
         func offset(_ name: String, in table: [(String, Int)]) -> Int { table.first { $0.0 == name }!.1 }
 
@@ -1149,6 +1153,8 @@ public enum ColoredScenePacker {
             "CTI": options.contactsThenJoints ? 1 : 0,
             "SLEEP": options.sleeping ? 1 : 0, "REQUIRE_SLEEP_SUPPORT": options.sleepRequiresPhysicalSupport ? 1 : 0, "F_SLEEP_LIN": options.sleepLinearThreshold,
             "F_SLEEP_ANG": options.sleepAngularThreshold, "F_SLEEP_TIME": options.sleepQuietTime,
+            "SLEEP_MOTION": sleepMotionEnabled ? 1 : 0,
+            "F_SLEEP_MOTION_SQ": sleepMotionEnabled ? options.sleepMotionThreshold * options.sleepMotionThreshold : 0,
             "DRIVE_ROWS": options.driveRows ? 1 : 0,
             "FUSE_VLIM": options.fusedVelocityLimits ? 1 : 0,
             "VLIM_ON": velocityLimitsEnabled ? 1 : 0,

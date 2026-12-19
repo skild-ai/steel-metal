@@ -192,6 +192,9 @@ kernel void np_collide_pairs_solo(
     if (!soloPair) {
         return;
     }
+    if (P.stationaryReuse != 0u && manifoldOfPair[gid] != MANIFOLD_NONE) {
+        return;
+    }
     const NPPair p = npLoadPair(pair, stA, stB, posLin, posAng, velLin, velAng, colliderOwner, shape,
                                 colliderLocalPosition, colliderLocalRotation);
     const NPPairMargins margins = npPairMargins(p, P, colliderLocalPosition, colliderFriction, velAng);
@@ -274,6 +277,9 @@ kernel void np_collide_pairs(
         const uint stA = shapeType[pair.x] & SHAPE_KIND_MASK, stB = shapeType[pair.y] & SHAPE_KIND_MASK;
         const bool soloPair = (stA != SHAPE_HULL && stB != SHAPE_HULL) || stA == SHAPE_PLANE || stB == SHAPE_PLANE;
         if (stA == SHAPE_MESH_SDF || stB == SHAPE_MESH_SDF || soloPair) {
+            continue;
+        }
+        if (P.stationaryReuse != 0u && manifoldOfPair[gid] != MANIFOLD_NONE) {
             continue;
         }
         const NPPair p = npLoadPair(pair, stA, stB, posLin, posAng, velLin, velAng, colliderOwner, shape,

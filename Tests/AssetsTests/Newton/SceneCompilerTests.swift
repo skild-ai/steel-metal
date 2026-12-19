@@ -144,6 +144,7 @@ final class SceneCompilerTests: XCTestCase {
                 s["contact_regularization"] = 0.02
                 s["velocity_iterations"] = 2
                 s["enable_sleeping"] = true
+                s["sleep_motion_threshold"] = 0.001
                 s["sleep_quiet_time"] = 0.25
                 s["joint_limit_activation_gap"] = 0.125
                 s["contact_gap_gate"] = 0.002
@@ -155,6 +156,7 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(c.options.contactRegularization, 0.02)
         XCTAssertEqual(c.options.velocityIterations, 2)
         XCTAssertTrue(c.options.sleepEnabled)
+        XCTAssertEqual(c.options.sleepMotionThreshold, 0.001, accuracy: 1e-7)
         XCTAssertEqual(c.options.sleepSteps, 60)
         XCTAssertFalse(c.options.fuseJointVelocityLimits)
         XCTAssertEqual(c.options.jointLimitActivationGap, 0.125)

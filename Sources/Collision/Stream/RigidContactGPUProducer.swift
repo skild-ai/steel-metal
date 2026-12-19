@@ -144,13 +144,32 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     private var scanBlockSums: MTLBuffer
     private let scanTotal, scanMetadata: MTLBuffer
     // Narrow phase and export.
-    private let counters, dispatchArgs, manifolds, manifoldOfPair: MTLBuffer
+    private let counters, dispatchArgs, manifoldOfPair: MTLBuffer
+    private var manifolds: MTLBuffer
     private let manifoldOverflow, pairExtraStarts: MTLBuffer
     /// The extra contact rows' place in the stream: each candidate's rows and their scan in
     /// candidate order, so the order is a function of the state (nil without extra rows).
     private let orderedExtraRows: (count: MTLBuffer, start: MTLBuffer, total: MTLBuffer)?
     private let records, materials, pairContactCounts, pairShapes, pairFeatures, pairWorlds, header: MTLBuffer
     private var shapeIdentities, worldOrigins, worldPairDemand, worldFailures: MTLBuffer
+
+    private struct StationaryCache {
+        var prevManifolds: MTLBuffer
+        var prevPosLin: MTLBuffer
+        var prevPosAng: MTLBuffer
+        var bodyStationary: MTLBuffer
+        var state: MTLBuffer
+        var hashKeyX: MTLBuffer
+        var hashKeyY: MTLBuffer
+        var hashSlots: MTLBuffer
+        var hashSize: Int
+        var lastGravity: SIMD3<Float>
+        var needsReset: Bool
+    }
+    private var stationaryCache: StationaryCache?
+    /// Whether primitive and convex pairs between stationary bodies reuse cached manifolds
+    /// from the previous detection (meshes always run fresh).
+    public private(set) var reuseStationaryContacts: Bool = false
 
     private var encodedCommand: MTLCommandBuffer?
     private var params = CollisionParamsGPU()
@@ -169,14 +188,17 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     ///     own body exclusions.
     public convenience init(
         scene: PhysicsScene, device: MTLDevice? = nil, maxPairsPerBody: Int = 16,
-        maxContactPairsPerBody: Int = 12, contactPairBudget: Int? = nil, filter: RigidCollisionFilter = RigidCollisionFilter()
+        maxContactPairsPerBody: Int = 12, contactPairBudget: Int? = nil, filter: RigidCollisionFilter = RigidCollisionFilter(),
+        reuseStationaryContacts: Bool = false
     ) throws {
         try self.init(scene: scene, device: device, maxPairsPerBody: maxPairsPerBody,
-                      maxContactPairsPerBody: maxContactPairsPerBody, contactPairBudget: contactPairBudget, filter: filter, exportLayout: nil)
+                      maxContactPairsPerBody: maxContactPairsPerBody, contactPairBudget: contactPairBudget, filter: filter,
+                      exportLayout: nil, reuseStationaryContacts: reuseStationaryContacts)
     }
 
     init(scene: PhysicsScene, device: MTLDevice?, maxPairsPerBody: Int,
-         maxContactPairsPerBody: Int, contactPairBudget: Int? = nil, filter: RigidCollisionFilter, exportLayout: ContactExportLayout?) throws {
+         maxContactPairsPerBody: Int, contactPairBudget: Int? = nil, filter: RigidCollisionFilter,
+         exportLayout: ContactExportLayout?, reuseStationaryContacts: Bool = false) throws {
         precondition(maxPairsPerBody > 0, "maxPairsPerBody must be positive")
         precondition(maxContactPairsPerBody > 0, "maxContactPairsPerBody must be positive")
         if let contactPairBudget, contactPairBudget <= 0 {
@@ -454,6 +476,75 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             try ensureMappedContactCapacity(pairs: initialPairs, overflowRows: initialOverflow)
         }
         uploadBroadphase()
+        if reuseStationaryContacts {
+            try setReuseStationaryContacts(true)
+        }
+    }
+
+    private func makeSharedBuffer(_ length: Int, _ label: String) throws -> MTLBuffer {
+        let bytes = max(length, 16)
+        BufferLedger.record("producer \(label)", bytes: bytes)
+        guard let buffer = device.makeBuffer(length: bytes, options: .storageModeShared) else {
+            throw ProducerError.allocationFailed(label)
+        }
+        buffer.label = label
+        memset(buffer.contents(), 0, buffer.length)
+        return buffer
+    }
+
+    /// Enable or disable stationary contact reuse for primitive and convex pairs.
+    /// Waits for pending GPU work and resets stationary history.
+    public func setReuseStationaryContacts(_ enabled: Bool) throws {
+        try synchronize()
+        if !enabled {
+            reuseStationaryContacts = false
+            stationaryCache?.needsReset = true
+            return
+        }
+        if stationaryCache == nil {
+            let manifoldStride = collisionManifoldStride(contactSlots: collisionConvexMaxContacts)
+            let prevManifolds: MTLBuffer
+            if #available(macOS 26.0, iOS 26.0, *),
+               let ctx = sparseContextStorage as? MetalSparseContext
+            {
+                let totalBytes = max(contactPairCapacity * manifoldStride, 16)
+                let sparse = try ctx.makeBuffer(capacity: totalBytes, label: "producer prevManifolds")
+                sparseContactEntries.append((sparse, manifoldStride))
+                prevManifolds = sparse.mtlBuffer
+                try ensureMappedContactCapacity(pairs: mappedContactPairCapacity, overflowRows: mappedOverflowRowCapacity)
+            } else {
+                prevManifolds = try makeSharedBuffer(contactPairCapacity * manifoldStride, "prevManifolds")
+            }
+            let hashSize = Self.nextPowerOfTwo(max(64, 2 * mappedContactPairCapacity))
+            let cache = StationaryCache(
+                prevManifolds: prevManifolds,
+                prevPosLin: try makeSharedBuffer(max(1, bodyCount) * 16, "stationaryPrevPosLin"),
+                prevPosAng: try makeSharedBuffer(max(1, bodyCount) * 16, "stationaryPrevPosAng"),
+                bodyStationary: try makeSharedBuffer(max(1, bodyCount) * 4, "stationaryBodyState"),
+                state: try makeSharedBuffer(6 * 4, "stationaryState"),
+                hashKeyX: try makeSharedBuffer(hashSize * 4, "stationaryHashKeyX"),
+                hashKeyY: try makeSharedBuffer(hashSize * 4, "stationaryHashKeyY"),
+                hashSlots: try makeSharedBuffer(hashSize * 4, "stationaryHashSlots"),
+                hashSize: hashSize,
+                lastGravity: SIMD3(params.gravityX, params.gravityY, params.gravityZ),
+                needsReset: true)
+            stationaryCache = cache
+        } else {
+            stationaryCache?.needsReset = true
+        }
+        reuseStationaryContacts = true
+    }
+
+    /// Invalidate cached stationary manifolds and body pose history before the next detection.
+    public func resetStationaryContactHistory() {
+        stationaryCache?.needsReset = true
+    }
+
+    /// Pairs resolved from cache and stationary pairs proven empty in the last completed detection.
+    public var lastStationaryReuseStats: (reusedPairs: Int, skippedEmptyPairs: Int) {
+        guard reuseStationaryContacts, let state = stationaryCache?.state else { return (0, 0) }
+        let words = state.contents().assumingMemoryBound(to: UInt32.self)
+        return (Int(words[2]), Int(words[3]))
     }
 
     private func ensureMappedContactCapacity(pairs: Int, overflowRows: Int) throws {
@@ -571,6 +662,17 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         }
         guard nextPairs != mappedContactPairCapacity || nextOverflow != mappedOverflowRowCapacity else { return }
         try ensureMappedContactCapacity(pairs: nextPairs, overflowRows: nextOverflow)
+        if var cache = stationaryCache {
+            let neededHashSize = Self.nextPowerOfTwo(max(64, 2 * mappedContactPairCapacity))
+            if neededHashSize > cache.hashSize {
+                cache.hashKeyX = try makeSharedBuffer(neededHashSize * 4, "stationaryHashKeyX")
+                cache.hashKeyY = try makeSharedBuffer(neededHashSize * 4, "stationaryHashKeyY")
+                cache.hashSlots = try makeSharedBuffer(neededHashSize * 4, "stationaryHashSlots")
+                cache.hashSize = neededHashSize
+            }
+            cache.needsReset = true
+            stationaryCache = cache
+        }
     }
 
     private static func potentialHullPair(in scene: PhysicsScene, convex: ConvexGPUUpload, enabled: [Int],
@@ -690,6 +792,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         self.layout = layout
         policy.worlds = layout.identities.map(\.world)
         uploadBroadphase()
+        resetStationaryContactHistory()
         fixedPairHeader = nil
         planeSchedule = nil
         if broadPhase == .automatic && origins.count < 1024,
@@ -1011,6 +1114,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             if let friction { mu[i].x = friction; mu[i].y = friction }
             if let restitution { bounce[i] = restitution }
         }
+        resetStationaryContactHistory()
     }
 
     /// Detect and copy the contacts to the host, sorted by (world, shapeA,
@@ -1179,6 +1283,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             throw ProducerError.invalidEncoding("only the owning unsubmitted command can cancel its reservation")
         }
         encodedCommand = nil
+        resetStationaryContactHistory()
     }
 
     /// The speculative look-ahead follows the consumer's substep.
@@ -1190,6 +1295,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
                                                     meshSDF: !meshSDFBuffers.isEmpty)
         params.predictiveMax = cap
         uploadBroadphase()
+        resetStationaryContactHistory()
     }
 
     public func setRigidContactTimeStep(_ dt: Float) {
@@ -1238,6 +1344,17 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         P.worldPairCapacity = UInt32(worldPairCapacity ?? 0)
         P.worldFailureMode = isolatesWorldFailures ? 1 : 0
         P.contactOverflowRows = UInt32(mappedOverflowRowCapacity)
+        let activeStationary = reuseStationaryContacts && stationaryCache != nil
+        P.stationaryReuse = activeStationary ? 1 : 0
+        if activeStationary, var cache = stationaryCache {
+            swap(&manifolds, &cache.prevManifolds)
+            let gravity = SIMD3(P.gravityX, P.gravityY, P.gravityZ)
+            if gravity != cache.lastGravity {
+                cache.lastGravity = gravity
+                cache.needsReset = true
+            }
+            stationaryCache = cache
+        }
 
         guard let clear = command.makeBlitCommandEncoder() else { throw ProducerError.commandEncoderUnavailable }
         clear.label = "collision clear"
@@ -1245,6 +1362,12 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         if fixedPairHeader == nil && planeSchedule == nil { clear.fill(buffer: cellCount, range: 0..<(gridHashSize * 4), value: 0) }
         clear.fill(buffer: worldPairDemand, range: 0..<worldPairDemand.length, value: 0)
         clear.fill(buffer: worldFailures, range: 0..<worldFailures.length, value: 0)
+        if activeStationary, var cache = stationaryCache, cache.needsReset {
+            clear.fill(buffer: cache.state, range: 0..<cache.state.length, value: 0)
+            clear.fill(buffer: cache.bodyStationary, range: 0..<cache.bodyStationary.length, value: 0xff)
+            cache.needsReset = false
+            stationaryCache = cache
+        }
         if let fixedPairHeader {
             clear.copy(from: fixedPairHeader, sourceOffset: 0, to: counters, destinationOffset: 0, size: 8)
             clear.copy(from: fixedPairHeader, sourceOffset: 8, to: dispatchArgs, destinationOffset: 0, size: 36)
@@ -1255,6 +1378,18 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         // and always before an indirect dispatch whose arguments the previous
         // stage wrote.
         var encoder = try makeEncoder(command, "broad phase")
+        if activeStationary, let cache = stationaryCache {
+            var count = UInt32(bodyCount)
+            dispatch(encoder, "np_mark_stationary", max(bodyCount, 1)) { e in
+                e.setBuffers(
+                    [
+                        self.posLin, self.posAng, self.velLin, self.velAng,
+                        cache.prevPosLin, cache.prevPosAng, cache.bodyStationary, cache.state,
+                    ],
+                    offsets: Array(repeating: 0, count: 8), range: 0..<8)
+                e.setBytes(&count, length: 4, index: 8)
+            }
+        }
         func stage(_ label: String) throws {
             encoder.endEncoding()
             encoder = try makeEncoder(command, label)
@@ -1383,6 +1518,21 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         }
         try stage("narrow phase")
         var candidateCapacity = UInt32(pairCapacity), contactCapacity = UInt32(mappedContactPairCapacity)
+        if activeStationary, let cache = stationaryCache {
+            var hashMask = UInt32(cache.hashSize - 1)
+            dispatchIndirect(encoder, "np_reuse_stationary") { e in
+                e.setBuffers(
+                    [
+                        self.pairs, self.counters, self.colliderOwner, self.shapeType,
+                        cache.bodyStationary, cache.state, cache.hashKeyX, cache.hashKeyY, cache.hashSlots,
+                        cache.prevManifolds, self.manifolds, self.manifoldOfPair,
+                    ],
+                    offsets: Array(repeating: 0, count: 12), range: 0..<12)
+                e.setBytes(&P, length: MemoryLayout<CollisionParamsGPU>.stride, index: 12)
+                e.setBytes(&contactCapacity, length: 4, index: 13)
+                e.setBytes(&hashMask, length: 4, index: 14)
+            }
+        }
         func bindNarrowPhase(_ e: MTLComputeCommandEncoder) {
             e.setBuffers(
                 [
@@ -1500,6 +1650,29 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             e.setBuffer(self.pairExtraStarts, offset: 0, index: 21)
             // Read only when the producer has extra rows (then the scan above exists).
             e.setBuffer(self.orderedExtraRows?.start ?? self.pairExtraStarts, offset: 0, index: 22)
+        }
+        if activeStationary, let cache = stationaryCache {
+            var hashSize = UInt32(cache.hashSize)
+            var hashMask = UInt32(cache.hashSize - 1)
+            dispatch(encoder, "np_clear_stationary_hash", cache.hashSize) { e in
+                e.setBuffer(cache.hashKeyX, offset: 0, index: 0)
+                e.setBytes(&hashSize, length: 4, index: 1)
+            }
+            dispatch(encoder, "np_build_stationary_hash", mappedContactPairCapacity) { e in
+                e.setBuffers(
+                    [
+                        self.manifolds, self.counters, self.shapeType,
+                        cache.hashKeyX, cache.hashKeyY, cache.hashSlots, cache.state,
+                    ],
+                    offsets: Array(repeating: 0, count: 7), range: 0..<7)
+                e.setBytes(&contactCapacity, length: 4, index: 7)
+                e.setBytes(&hashMask, length: 4, index: 8)
+            }
+            dispatch(encoder, "np_commit_stationary_cache", 1) { e in
+                e.setBuffers([self.counters, self.header, cache.state], offsets: [0, 0, 0], range: 0..<3)
+                e.setBytes(&contactCapacity, length: 4, index: 3)
+                e.setBytes(&extraCapacity, length: 4, index: 4)
+            }
         }
         encoder.endEncoding()
     }

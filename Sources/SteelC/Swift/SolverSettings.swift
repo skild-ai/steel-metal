@@ -31,12 +31,26 @@ extension steel_sim_desc {
         return limits
     }
 
-    func solverSettings(scene description: SceneDescription?, mode: SteelSolveMode) throws -> (SteelArticulatedContactResponse, SteelOptions) {
+    func solverSettings(
+        scene description: SceneDescription?, mode: SteelSolveMode,
+        closureWarmStart: Int32 = -1, builderHasClosures: Bool = false
+    ) throws -> (SteelArticulatedContactResponse, SteelOptions) {
+        var scene = description?.solver
+        var options: SteelOptions
+        switch options_preset {
+        case steel_options_preset(STEEL_PRESET_SCENE):
+            guard let scene else { throw SteelCError.invalid("scene preset requires an imported model") }
+            options = scene.options
+        case steel_options_preset(STEEL_PRESET_DEFAULT): options = SteelOptions()
+        default: throw SteelCError.invalid("unknown options preset \(options_preset)")
+        }
+        options.closureWarmStart = try flag(closureWarmStart, preset: options.closureWarmStart, name: "closure_warmstart")
+        // An override also changes a scene's topology-dependent default, while
+        // an explicitly authored response still takes precedence.
+        if closureWarmStart != -1 { scene?.options.closureWarmStart = options.closureWarmStart }
         let response: SteelArticulatedContactResponse
-        let scene = description?.solver
-        let hasClosures = description?.joints.contains(where: \.isLoopClosure) == true
-        let automatic = mode.defaultResponse(
-            for: options_preset == STEEL_PRESET_SCENE ? scene?.options : nil, hasClosures: hasClosures)
+        let hasClosures = builderHasClosures || description?.joints.contains(where: \.isLoopClosure) == true
+        let automatic = mode.defaultResponse(for: options, hasClosures: hasClosures)
         switch contact_response {
         case steel_contact_response(STEEL_RESPONSE_AUTO): response = automatic
         case steel_contact_response(STEEL_RESPONSE_SCENE):
@@ -46,13 +60,8 @@ extension steel_sim_desc {
         case steel_contact_response(STEEL_RESPONSE_PROPAGATION): response = .propagation
         default: throw SteelCError.invalid("unknown contact response \(contact_response)")
         }
-        var options: SteelOptions
-        switch options_preset {
-        case steel_options_preset(STEEL_PRESET_SCENE):
-            guard let scene else { throw SteelCError.invalid("scene preset requires an imported model") }
-            options = scene.options
-        case steel_options_preset(STEEL_PRESET_DEFAULT): options = SteelOptions()
-        default: throw SteelCError.invalid("unknown options preset \(options_preset)")
+        if hasClosures && options.closureWarmStart && response != .immediate {
+            throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED), "closure_warmstart requires immediate response for models with closures")
         }
         let requested = SteelObservables(rawValue: observables)
         guard requested.isSubset(of: [.contactForce, .bodyParentForce]) else {

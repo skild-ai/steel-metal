@@ -67,6 +67,8 @@ struct CollisionParamsGPU {
     var contactOverflowRows: UInt32 = 0
     /// Scene gravity: the pair narrow phase rests a hull on a fixed support face it presses on.
     var gravityX: Float = 0, gravityY: Float = 0, gravityZ: Float = 0
+    /// 1: replay cached manifolds for stationary non-mesh pairs.
+    var stationaryReuse: UInt32 = 0
 }
 
 /// `BroadphaseItem` in BroadPhaseGrid.metal: a collider, or a

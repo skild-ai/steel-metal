@@ -185,10 +185,14 @@ extension SteelMetalSolver: SteelRuntimeConfigurableSolver {
             let changedSet = Set(changedWorlds)
             let states = bSleepState.contents().assumingMemoryBound(to: SIMD4<UInt32>.self)
             let asleep = bArtAsleep.contents().assumingMemoryBound(to: UInt32.self)
+            let quietPoses = bSleepQuietPose.contents().assumingMemoryBound(to: SIMD4<Float>.self)
             for art in model.articulationWorld.indices where changedSet.contains(Int(model.articulationWorld[art])) {
                 states[art].x = 0
                 states[art].y = max(states[art].y, 1)
                 asleep[art] = 0
+                for j in Int(model.articulationJointStart[art])..<Int(model.articulationJointStart[art + 1]) {
+                    quietPoses[2 * Int(model.jointChild[j])] = .zero
+                }
             }
         }
         let overrides = gravityState.worldOverrides

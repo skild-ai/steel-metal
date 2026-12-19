@@ -1075,6 +1075,11 @@ extension SteelCPUSolver {
                     E[1][q] = c2 * u + s2 * v
                     E[2][q] = -s2 * u + c2 * v
                 }
+                if options.closureWarmStart {
+                    for r in 0..<3 {
+                        closureBasis[c * 6 + grp * 3 + r] = F3(E[r][0], E[r][1], E[r][2])
+                    }
+                }
                 for (slot, width) in [(0, w0), (1, w1)] where width > 0 {
                     let off = slot * blockDofs
                     let j0 = b0 * rowStride + off
@@ -1112,6 +1117,10 @@ extension SteelCPUSolver {
                         }
                     }
                     th += 0.5 * atan2(2 * h01, h00 - h11)
+                }
+                if options.closureWarmStart {
+                    closureBasis[c * 6 + 3] = F3(cos(th), sin(th), 0)
+                    closureBasis[c * 6 + 4] = F3(-sin(th), cos(th), 0)
                 }
                 let c = cos(th), s = sin(th)
                 for (slot, width) in [(0, w0), (1, w1)] where width > 0 {
@@ -1255,7 +1264,9 @@ extension SteelCPUSolver {
             dot($0.pointB - $0.pointA, $0.normal) <= options.contactGapGate
         } : detected
         if !options.contactWarmStart {
-            for i in warmLambda.indices { warmLambda[i] = 0 }
+            let end = options.closureWarmStart
+                ? contactPairWarmCapacity * SteelWarmLayout.rowsPerPair : warmLambda.count
+            for i in 0..<end { warmLambda[i] = 0 }
         } else if warmContactNormals.isEmpty {
             warmContactNormals = Array(repeating: .zero, count: contactPairWarmCapacity * SteelWarmLayout.contactsPerPair)
         }
@@ -1396,6 +1407,9 @@ extension SteelCPUSolver {
         let closurePairBase =
             contactPairWarmCapacity
             * SteelWarmLayout.rowsPerPair
+        if options.closureWarmStart && closureBasis.count != model.closureBodyA.count * 6 {
+            closureBasis = Array(repeating: .zero, count: model.closureBodyA.count * 6)
+        }
         for w in 0..<model.worldCount {
             let cs = Int(model.closureWorldStart[w])
             let ce = Int(model.closureWorldStart[w + 1])
@@ -1403,6 +1417,13 @@ extension SteelCPUSolver {
                 guard !closureBroken[c], model.closureIsInitiallyEnabled(c) else { continue }
                 let bodyA = Int(model.closureBodyA[c])
                 let bodyB = Int(model.closureBodyB[c])
+                if options.closureWarmStart {
+                    for a in 0..<6 {
+                        var direction = F3.zero
+                        direction[a % 3] = 1
+                        closureBasis[c * 6 + a] = direction
+                    }
+                }
                 let isCable = !model.closureIsCable.isEmpty && model.closureIsCable[c] != 0
                 if isCable {
                     guard reserveRows(world: w, count: 6) else { continue }
@@ -1435,6 +1456,7 @@ extension SteelCPUSolver {
                         let ke = model.closureCableKe[base6 + axis]
                         let kd = model.closureCableKd[base6 + axis]
                         let d = kd + dt * ke
+                        if options.closureWarmStart { closureRowScale[base6 + axis] = d > 0 ? 1 : 0 }
                         var eVec = F3.zero
                         eVec[axis] = 1
                         let dir = Rp.act(eVec)
@@ -1458,7 +1480,7 @@ extension SteelCPUSolver {
                             r.phi[i] = 0
                             let id = closurePairBase + c * 6 + axis
                             self.rowIdentity[w][i] = id
-                            r.lambda[i] = self.warmLambda[id]
+                            r.lambda[i] = self.options.closureWarmStart ? 0 : self.warmLambda[id]
                         }
                     }
                     for axis in 0..<3 {
@@ -1476,6 +1498,7 @@ extension SteelCPUSolver {
                                 k: ke, rate: rate)
                             : (Float(0), Float(0))
                         let d = kd + dt * (ke + kDahl)
+                        if options.closureWarmStart { closureRowScale[base6 + 3 + axis] = d > 0 ? 1 : 0 }
                         appendRow(world: w, reserved: true) { r, i in
                             if d > 0 {
                                 if bodyA >= 0 {
@@ -1496,7 +1519,7 @@ extension SteelCPUSolver {
                             r.phi[i] = 0
                             let id = closurePairBase + c * 6 + 3 + axis
                             self.rowIdentity[w][i] = id
-                            r.lambda[i] = self.warmLambda[id]
+                            r.lambda[i] = self.options.closureWarmStart ? 0 : self.warmLambda[id]
                         }
                     }
                     continue
@@ -1568,7 +1591,7 @@ extension SteelCPUSolver {
                         r.phi[i] = gap[axis]
                         let id = closurePairBase + c * 6 + axis
                         self.rowIdentity[w][i] = id
-                        r.lambda[i] = self.warmLambda[id]
+                        r.lambda[i] = self.options.closureWarmStart ? 0 : self.warmLambda[id]
                     }
                 }
                 if closureRows > 3 {
@@ -1635,7 +1658,7 @@ extension SteelCPUSolver {
                             }
                             let id = closurePairBase + c * 6 + 3 + axis
                             self.rowIdentity[w][i] = id
-                            r.lambda[i] = self.warmLambda[id]
+                            r.lambda[i] = self.options.closureWarmStart ? 0 : self.warmLambda[id]
                         }
                     }
                 }
@@ -2845,6 +2868,46 @@ extension SteelCPUSolver {
     // → integrate.
     // ════════════════════════════════════════════════════════════════════
 
+    // A normalized closure block has J' = diag(scale) E J. Retain the
+    // canonical load Eᵀ diag(scale) λ / dt, then project it into the next
+    // block after its final (possibly direct-corrected) factorization.
+    // Cable and hinge axes live in their authored material coordinates.
+    private func transferClosureLoads(dt: Float, storing: Bool) {
+        let base = contactPairWarmCapacity * SteelWarmLayout.rowsPerPair
+        for w in rows.indices {
+            var first = rows[w].limitEnd
+            while first < rows[w].closureEnd {
+                let n = rows[w].parent[first] - first
+                let id = rowIdentity[w][first]
+                let c = (id - base) / 6
+                defer { first += n }
+                if closureDirectPlan?.isFactoredClosure[c] == true || closureBroken[c] {
+                    if storing {
+                        for a in 0..<6 { warmLambda[id + a] = 0 }
+                    }
+                    continue
+                }
+                for offset in stride(from: 0, to: n, by: 3) {
+                    let j = id + offset
+                    var force = storing ? F3.zero : F3(warmLambda[j], warmLambda[j + 1], warmLambda[j + 2])
+                    for a in offset..<min(offset + 3, n) {
+                        let scale = closureRowScale[c * 6 + a]
+                        guard scale > 0, closureFactors[c * 36 + a * n + a] > 0 else { continue }
+                        let axis = closureBasis[c * 6 + a]
+                        if storing {
+                            force += axis * (rows[w].lambda[first + a] * scale / dt)
+                        } else {
+                            rows[w].lambda[first + a] = dot(axis, force) * dt / scale
+                        }
+                    }
+                    if storing {
+                        for k in 0..<3 { warmLambda[j + k] = force[k] }
+                    }
+                }
+            }
+        }
+    }
+
     func solveConstraints(_ state: inout SteelState, dt: Float) {
         let start = DispatchTime.now().uptimeNanoseconds
         let contacts = collide(state, dt: dt)
@@ -2885,6 +2948,7 @@ extension SteelCPUSolver {
         if !directClosureStates.isEmpty {
             prepareClosureFactors()
         }
+        if options.closureWarmStart { transferClosureLoads(dt: dt, storing: false) }
         // Realize warm-started impulses in the velocity state so the first
         // GS residuals see them (PGS accumulates against the live v).
         start = DispatchTime.now().uptimeNanoseconds
@@ -2946,6 +3010,7 @@ extension SteelCPUSolver {
                     }
                 }
                 if model.closureLockRotation[c] != 0 || model.closureHingeAxisA[c] != .zero
+                    || (model.closureIsCable.indices.contains(c) && model.closureIsCable[c] != 0)
                     || model.closureArmature[c] > 0 || model.closureDamping[c] > 0
                 {
                     for axis in 3..<6 {
@@ -2959,6 +3024,9 @@ extension SteelCPUSolver {
                 }
             }
         }
+
+        // Fracture and position observables must see raw position impulses.
+        if options.closureWarmStart { transferClosureLoads(dt: dt, storing: true) }
 
         let mayNeedImpactCompletion = rows.contains { r in
             (0..<r.count).contains {

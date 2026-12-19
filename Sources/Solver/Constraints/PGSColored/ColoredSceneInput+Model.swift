@@ -263,9 +263,9 @@ extension ColoredSceneInput {
             addBuiltInShapes(of: model, gap: gap)
         }
 
-        if (solver.closureDirectSolve || solver.closureEigenbasis) && !model.closureBodyA.isEmpty {
+        if solver.requiresImmediateClosures && !model.closureBodyA.isEmpty {
             throw ColoredSceneError.unsupported(
-                "closureDirectSolve and closureEigenbasis require contact_response='immediate'")
+                "closureWarmStart, closureDirectSolve and closureEigenbasis require contact_response='immediate'")
         }
         if model.hasContactTorsion {
             try SteelContactTorsion.requireFixedNormal(solver)

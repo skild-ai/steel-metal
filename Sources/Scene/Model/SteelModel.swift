@@ -774,6 +774,9 @@ public enum SteelImpactModel: String, Sendable, Codable, CaseIterable, Hashable 
 /// forced terminal pass, the speed-aware limit gate, `fixed_normal` friction with persistent
 /// friction patches (`friction_anchor_beta=0.2`) and `contact_warmstart=False` (see
 /// Documentation/Modes.md and Documentation/Friction.md).
+/// Scene folders merge omitted fields with these defaults. Standalone Codable
+/// archives must supply every nonoptional field, including `closureWarmStart`
+/// (use false to preserve the behavior of older archives).
 public struct SteelOptions: Sendable, Codable {
     public var constraintFamilies: SteelConstraintFamilyLimits?
     /// Reuse the response of limited motor rows for the end-of-iteration speed clamp.
@@ -806,6 +809,9 @@ public struct SteelOptions: Sendable, Codable {
     /// Speeds a body must stay below to be considered at rest (Newton's thresholds).
     public var sleepLinearSpeed: Float = 0.05  // m/s
     public var sleepAngularSpeed: Float = 0.15  // rad/s
+    /// When positive, replaces the speed check with a mass-weighted RMS material displacement
+    /// limit [m] from each body's pose at the start of its quiet interval (Newton `sleep_motion_threshold`).
+    public var sleepMotionThreshold: Float = 0  // m (0 = use velocity thresholds)
     /// Consecutive quiet steps before a body sleeps. Ignored while
     /// `sleepQuietTime` is set; assigning it clears `sleepQuietTime`.
     public var sleepSteps: Int = 60 {
@@ -838,6 +844,12 @@ public struct SteelOptions: Sendable, Codable {
     /// `(iterations + velocityIterations) * closureExtraIterations`.
     /// `iterationBudget` also reports the maximum conditional Metal work.
     public var closureExtraIterations: Int = 0
+    /// Transport the previous substep's physical loads into the current
+    /// iterative loop and cable closure rows. This takes precedence over
+    /// legacy raw-row reuse and works with contact warm starting disabled.
+    /// When false, contactWarmStart retains its legacy behavior. Directly
+    /// factored closures do not use a seed. Requires immediate response for loops.
+    public var closureWarmStart: Bool = false
     /// Base recovery-speed margin for loop-closure Baumgarte [m/s]. The
     /// actual per-row clamp is base + |J·v̂|: a load-bearing joint may always
     /// close faster than it is currently separating (a flat 1 m/s cap loses
@@ -933,7 +945,8 @@ public struct SteelOptions: Sendable, Codable {
     public var jointLimitActivationGap: Float = 0.05
     public var jointLimitActivationSpeedScale: Float = 2
     /// Seed contact and closure rows with the previous step's impulses
-    /// (Newton `contact_warmstart`, default off).
+    /// (Newton `contact_warmstart`, default off). Also retains legacy raw-row
+    /// reuse for closures unless `closureWarmStart` selects physical load transport.
     public var contactWarmStart: Bool = false
     /// Newton scales contact history by this factor and the timestep ratio.
     public var contactWarmStartDecay: Float = 1

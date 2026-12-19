@@ -88,6 +88,11 @@ public final class SteelCPUSolver {
     public var options: SteelOptions {
         didSet {
             if options.angularDamping != oldValue.angularDamping { invalidateMassMatrix() }
+            if options.closureWarmStart != oldValue.closureWarmStart {
+                // The legacy tail contains raw row impulses, not canonical loads.
+                let base = contactPairWarmCapacity * SteelWarmLayout.rowsPerPair
+                for i in base..<warmLambda.count { warmLambda[i] = 0 }
+            }
         }
     }
     /// Runtime gravity is backend state, not immutable compiled topology.
@@ -367,6 +372,8 @@ public final class SteelCPUSolver {
     /// is active (1.0 otherwise, 0.0 for zeroed redundant rows), used to convert normalized
     /// multipliers back to physical forces/torques before fracture evaluation.
     var closureRowScale: [Float]
+    // Scratch only. Carried forces use the existing world-local warm slots.
+    var closureBasis: [F3] = []
     public var brokenClosureCount: Int {
         closureBroken.lazy.filter { $0 }.count
     }

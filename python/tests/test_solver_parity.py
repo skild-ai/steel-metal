@@ -703,7 +703,7 @@ def test_scene_overflow_warning_key_is_accepted_and_ignored(tmp_path, mode):
         assert not sim.constraint_overflow.any()
 
 
-@pytest.mark.parametrize("option", ["closureDirectSolve", "closureEigenbasis"])
+@pytest.mark.parametrize("option", ["closureDirectSolve", "closureEigenbasis", "closureWarmStart"])
 @pytest.mark.parametrize("setting", [{"propagation_constraint_max": 32}, {"contact_compliance": True}])
 def test_colored_auto_ignores_unused_closure_options(tmp_path, option, setting):
     source = Path(__file__).resolve().parents[2] / "Tests" / "AssetsTests" / "Fixtures" / "d6"
@@ -719,6 +719,51 @@ def test_colored_auto_ignores_unused_closure_options(tmp_path, option, setting):
             assert sim.contact_response == "propagation"
             sim.step(3)
             assert np.isfinite(sim.joint_q.numpy()).all()
+
+
+@pytest.mark.parametrize("mode", ["serial", "colored"])
+def test_closure_warmstart_without_contact_history(mode):
+    # Two closures share the middle slider. One sweep leaves the result
+    # sensitive to the starting impulses even without any contact rows.
+    model = sm.Model(gravity=(0, 0, 0))
+    for _ in range(3):
+        model.add_articulation([sm.Link(joint="prismatic", axis=(1, 0, 0), mass=1)])
+    model.add_constraint(sm.Closure("ball", 0, 1))
+    model.add_constraint(sm.Closure("ball", 1, 2))
+    with sm.Sim(model, 2, dt=.01, iterations=1, solve_mode=mode,
+                closure_warmstart=True, contact_warmstart=False) as sim:
+        assert sim.contact_response == "immediate"
+        sim.joint_torque.numpy()[:, 0] = 1
+        sim.step()
+        np.testing.assert_array_equal(sim.joint_qd.numpy()[0], sim.joint_qd.numpy()[1])
+        sim.reset_history([True, False])
+        sim.step()
+        velocities = sim.joint_qd.numpy().copy()
+        assert np.isfinite(velocities).all()
+        assert np.max(np.abs(velocities[0] - velocities[1])) > 1e-6
+        if mode == "serial":
+            with pytest.raises(sm.UnsupportedModelError, match="closureWarmStart"):
+                sim.backward_tape()
+    with pytest.raises(sm.UnsupportedModelError, match="closure_warmstart"):
+        sm.Sim(model, 1, solve_mode=mode, contact_response="propagation", closure_warmstart=True)
+    with pytest.raises(sm.InvalidArgumentError, match="closure_warmstart"):
+        sm.Sim(model, 1, closure_warmstart=2)
+
+
+def test_closure_warmstart_inherits_and_overrides_scene(tmp_path):
+    source = Path(__file__).resolve().parents[2] / "Tests" / "AssetsTests" / "Fixtures" / "linkages"
+    shutil.copytree(source, tmp_path / "scene")
+    path = tmp_path / "scene" / "scene.json"
+    scene = json.loads(path.read_text())
+    scene.setdefault("solver", {}).update(solve_mode="colored", closure_warmstart=True)
+    scene["solver"].pop("articulated_contact_response", None)
+    path.write_text(json.dumps(scene))
+    model = sm.load(path)
+    for override, expected in [(None, "immediate"), (True, "immediate"), (False, "propagation")]:
+        with sm.Sim(model, 1, preset="scene", closure_warmstart=override) as sim:
+            assert sim.contact_response == expected
+            sim.step(2)
+            assert np.isfinite(sim.joint_qd.numpy()).all()
 
 
 @pytest.mark.parametrize("key", ["contact_response", "articulated_contact_response"])
@@ -1000,3 +1045,38 @@ def test_copied_state_carries_a_pending_factor_refresh(copy):
             sim.restore(sim.snapshot([0]), [1])
         sim.step(1, joint_torque=np.tile([2., -3., 1.], (3, 1)).astype(np.float32))
         np.testing.assert_array_equal(sim.joint_qd.numpy()[0], sim.joint_qd.numpy()[1])
+
+
+def test_warm_start_reduces_drift_in_a_swinging_chain():
+    # Six independent bodies connected by ball closures, released horizontally.
+    # Every interior block shares a responding body with its neighbors.
+    model = sm.Model()
+    for i in range(6):
+        model.add_articulation([sm.Link(
+            joint="free", mass=1., inertia=(.001, .005, .005),
+            parent_anchor=sm.Pose((.1 + .2 * i, 0., 2.)))])
+    for i in range(6):
+        parent = (.1, 0., 0.) if i else (0., 0., 2.)
+        model.add_constraint(sm.Closure("ball", i - 1, i, sm.Pose(parent), sm.Pose((-.1, 0., 0.))))
+
+    def trajectory(mode, iterations, warm):
+        with sm.Sim(model, 1, solve_mode=mode, contact_response="immediate", dt=1 / 720,
+                    iterations=iterations, nesterov=True, closure_warmstart=warm,
+                    contact_warmstart=False, max_rows_per_world=256) as sim:
+            samples = []
+            for _ in range(60):
+                sim.step(12)
+                samples.append(sim.body_position.numpy()[0, :, :3].copy())
+            return np.stack(samples)
+
+    reference = trajectory("colored", 32, False)
+    cold = trajectory("colored", 2, False)
+    warm = trajectory("colored", 2, True)
+    np.testing.assert_allclose(trajectory("serial", 2, True), warm, rtol=0, atol=1e-5)
+    assert np.ptp(reference[:, -1, 2]) > 1.
+
+    def rms_error(samples):
+        return np.sqrt(np.mean(np.sum((samples - reference) ** 2, axis=-1)))
+
+    assert rms_error(warm) < 1e-3
+    assert rms_error(warm) < rms_error(cold) / 3

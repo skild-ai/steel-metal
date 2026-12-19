@@ -9,6 +9,7 @@ extension SteelMetalSolver {
         guard options.sleepEnabled else { return }
         let state = bSleepState.contents().assumingMemoryBound(to: SIMD4<UInt32>.self)
         let asleep = bArtAsleep.contents().assumingMemoryBound(to: UInt32.self)
+        let quietPoses = bSleepQuietPose.contents().assumingMemoryBound(to: SIMD4<Float>.self)
         let requested = Set(bodies)
         let owners = Set(model.jointChild.indices.compactMap { joint in
             requested.contains(Int(model.jointChild[joint])) ? Int(model.jointArticulation[joint]) : nil
@@ -18,6 +19,9 @@ extension SteelMetalSolver {
             state[art].x = 0
             state[art].y = max(state[art].y, UInt32(clamping: holdSteps))
             asleep[art] = 0
+            for j in Int(model.articulationJointStart[art])..<Int(model.articulationJointStart[art + 1]) {
+                quietPoses[2 * Int(model.jointChild[j])] = .zero
+            }
         }
     }
 

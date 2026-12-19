@@ -132,6 +132,7 @@ extension ColoredSceneInput.Options {
         sleepRequiresPhysicalSupport = solver.sleepRequiresPhysicalSupport
         sleepLinearThreshold = Double(solver.sleepLinearSpeed)
         sleepAngularThreshold = Double(solver.sleepAngularSpeed)
+        sleepMotionThreshold = Double(solver.sleepMotionThreshold)
         sleepQuietTime = solver.sleepQuietTime.map(Double.init) ?? Double(solver.sleepSteps) * stepDuration
     }
 }

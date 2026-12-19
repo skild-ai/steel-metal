@@ -18,7 +18,7 @@ extension ColoredSceneInput {
     package init(newtonScene scene: SteelScene, responseOverride: SteelArticulatedContactResponse?) throws {
         guard !scene.requiresImmediateClosures else {
             throw ColoredSceneError.unsupported(
-                "closureDirectSolve and closureEigenbasis require immediate response for scenes with loops")
+                "closureWarmStart, closureDirectSolve and closureEigenbasis require immediate response for scenes with loops")
         }
         self.init(name: scene.folder.lastPathComponent)
         let document = scene.document, bodies = scene.bodies, joints = scene.joints
@@ -401,6 +401,13 @@ extension ColoredSceneInput.Options {
         sleepRequiresPhysicalSupport = true
         sleepLinearThreshold = try number("sleep_linear_threshold", or: 0.05)
         sleepAngularThreshold = try number("sleep_angular_threshold", or: 0.15)
+        if let motion = solver.raw["sleep_motion_threshold"], !motion.isNull {
+            let value = try number("sleep_motion_threshold", or: 0.0)
+            guard value.isFinite && value >= 0 else {
+                throw ColoredSceneError.unsupported("sleep_motion_threshold must be finite and non-negative")
+            }
+            sleepMotionThreshold = value
+        }
         sleepQuietTime = try number("sleep_quiet_time", or: 0.5)
 
         let keys = ColoredScenePacker.Capacities.sceneKeys
@@ -421,13 +428,14 @@ extension ColoredSceneInput.Options {
             "friction_mode", "friction_combine", "restitution_combine", "friction_anchor_beta",
             "enable_torsional_rolling_friction", "enable_restitution", "restitution_velocity_threshold",
             "contact_compliance", "contact_regularization", "contact_warmstart", "contact_warmstart_decay",
+            "closure_warmstart", // checked against the topology before packing
             "baumgarte", "cfm", "relaxation", "contact_speculative_scale", "contact_gap_gate",
             "speculative_contact_gap_max", "contact_matching", "contact_matching_pos_threshold",
             "contact_matching_normal_dot_threshold", "contact_matching_body_frame",
             "body_pair_reduction", "reduce_heightfield_contacts", "body_pair_cell_size",
             "nesterov_momentum", "row_schedule", "velocity_iterations",
             "enable_sleeping", "sleep_skip_constraints", "sleep_linear_threshold",
-            "sleep_angular_threshold", "sleep_quiet_time", "contact_torsion_device",
+            "sleep_angular_threshold", "sleep_motion_threshold", "sleep_quiet_time", "contact_torsion_device",
             "wide_solve", keys.pairs, keys.contacts, keys.units, keys.articulationRows,
         ]
         for key in solver.raw.keys.sorted() where !handled.contains(key) && !SteelDefaults.nonPhysical.contains(key) {

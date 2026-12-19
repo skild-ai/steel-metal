@@ -35,6 +35,7 @@ final class SceneFolderSolverTests: XCTestCase {
         custom.solver.options.contactSpeculativeScale = 0.75
         custom.solver.options.velocityLimitActivationFraction = 0.57
         custom.solver.options.contactWarmStart = false
+        custom.solver.options.closureWarmStart = true
         custom.solver.options.impactModel = .steelBias
         custom.solver.options.frictionModel = .patch
         custom.solver.options.massMatrixRelativeLoad = 0.003
@@ -63,6 +64,7 @@ final class SceneFolderSolverTests: XCTestCase {
             XCTAssertNotNil(native["massMatrixRelativeLoad"])
             XCTAssertNil(native["beta"])
             XCTAssertNil(native["contactWarmStart"])
+            XCTAssertEqual(native["closureWarmStart"], before.closureWarmStart ? .bool(true) : nil)
         }
     }
 
@@ -91,6 +93,7 @@ final class SceneFolderSolverTests: XCTestCase {
         XCTAssertEqual(legacy.contactSpeculativeScale, 1)
         XCTAssertEqual(legacy.velocityLimitActivationFraction, 0)
         XCTAssertFalse(legacy.contactWarmStart)
+        XCTAssertFalse(legacy.closureWarmStart)
         XCTAssertEqual(legacy.frictionModel, .patch)
         XCTAssertEqual(legacy.massMatrixRelativeLoad, 0)
     }
@@ -212,5 +215,27 @@ final class SceneFolderSolverTests: XCTestCase {
                 XCTAssertTrue(String(describing: $0).contains("contact_torsion_device"), "\($0)")
             }
         }
+    }
+
+    func testStrictSerialImportAcceptsSleepMotionThreshold() throws {
+        let url = folder()
+        try SceneFolderWriter.write(scene(), to: url)
+        let file = url.appendingPathComponent("scene.json")
+        var doc = try JSONDecoder().decode([String: JSONValue].self, from: Data(contentsOf: file))
+        doc.removeValue(forKey: "steel_metal_solver")
+        var solver = doc["solver"]?.objectValue ?? [:]
+        solver["enable_sleeping"] = .bool(true)
+        solver["sleep_motion_threshold"] = .number(0.001)
+        doc["solver"] = .object(solver)
+        try JSONEncoder().encode(doc).write(to: file)
+
+        let compiled = try SceneCompiler.compile(SteelScene.load(from: url))
+        XCTAssertTrue(compiled.options.sleepEnabled)
+        XCTAssertEqual(compiled.options.sleepMotionThreshold, 0.001, accuracy: 1e-7)
+
+        solver["sleep_motion_threshold"] = .number(-0.001)
+        doc["solver"] = .object(solver)
+        try JSONEncoder().encode(doc).write(to: file)
+        XCTAssertThrowsError(try SceneCompiler.compile(SteelScene.load(from: url)))
     }
 }
