@@ -127,4 +127,26 @@ final class SceneFolderSolverTests: XCTestCase {
         try JSONEncoder().encode(doc).write(to: file)
         XCTAssertEqual(try snapshot(SceneCompiler.compile(SteelScene.load(from: url)).options), expected)
     }
+
+    func testStrictSerialImportAcceptsSleepMotionThreshold() throws {
+        let url = folder()
+        try SceneFolderWriter.write(scene(), to: url)
+        let file = url.appendingPathComponent("scene.json")
+        var doc = try JSONDecoder().decode([String: JSONValue].self, from: Data(contentsOf: file))
+        doc.removeValue(forKey: "steel_metal_solver")
+        var solver = doc["solver"]?.objectValue ?? [:]
+        solver["enable_sleeping"] = .bool(true)
+        solver["sleep_motion_threshold"] = .number(0.001)
+        doc["solver"] = .object(solver)
+        try JSONEncoder().encode(doc).write(to: file)
+
+        let compiled = try SceneCompiler.compile(SteelScene.load(from: url))
+        XCTAssertTrue(compiled.options.sleepEnabled)
+        XCTAssertEqual(compiled.options.sleepMotionThreshold, 0.001, accuracy: 1e-7)
+
+        solver["sleep_motion_threshold"] = .number(-0.001)
+        doc["solver"] = .object(solver)
+        try JSONEncoder().encode(doc).write(to: file)
+        XCTAssertThrowsError(try SceneCompiler.compile(SteelScene.load(from: url)))
+    }
 }

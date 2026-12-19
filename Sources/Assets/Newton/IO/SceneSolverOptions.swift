@@ -39,7 +39,7 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
         "contact_response": .string, "row_schedule": .string, "propagation_color_order": .string,
         "friction_combine": .string, "restitution_combine": .string,
         "nesterov_momentum": .bool, "enable_sleeping": .bool,
-        "sleep_linear_threshold": .number, "sleep_angular_threshold": .number, "sleep_quiet_time": .number,
+        "sleep_linear_threshold": .number, "sleep_angular_threshold": .number, "sleep_motion_threshold": .number, "sleep_quiet_time": .number,
         "enable_torsional_rolling_friction": .bool, "torsional_rolling_friction_cone": .string,
         "torsional_rolling_friction_creep_speed": .number,
         "free_rigid_torsional_friction": .number, "free_rigid_rolling_friction": .number,
@@ -78,6 +78,7 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
         public static let enableSleeping = false
         public static let sleepLinearThreshold = 0.05
         public static let sleepAngularThreshold = 0.15
+        public static let sleepMotionThreshold = 0.0
         public static let sleepQuietTime = 0.5
     }
 
@@ -133,6 +134,6 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
         "free_rigid_torsional_friction", "free_rigid_rolling_friction",
         "speculative_contact_gap_max", "body_pair_cell_size", "friction_anchor_beta",
         "articulation_constraint_max", "free_body_constraint_max", "propagation_constraint_max",
-        "propagation_color_order",
+        "propagation_color_order", "sleep_motion_threshold",
     ]
 }

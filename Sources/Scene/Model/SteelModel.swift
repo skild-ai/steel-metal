@@ -809,6 +809,9 @@ public struct SteelOptions: Sendable, Codable {
     /// Speeds a body must stay below to be considered at rest (Newton's thresholds).
     public var sleepLinearSpeed: Float = 0.05  // m/s
     public var sleepAngularSpeed: Float = 0.15  // rad/s
+    /// When positive, replaces the speed check with a mass-weighted RMS material displacement
+    /// limit [m] from each body's pose at the start of its quiet interval (Newton `sleep_motion_threshold`).
+    public var sleepMotionThreshold: Float = 0  // m (0 = use velocity thresholds)
     /// Consecutive quiet steps before a body sleeps. Ignored while
     /// `sleepQuietTime` is set; assigning it clears `sleepQuietTime`.
     public var sleepSteps: Int = 60 {

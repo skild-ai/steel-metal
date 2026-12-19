@@ -295,9 +295,12 @@ final class SteelResidentWorldOps {
             name: "closure fracture", buffer: closureRecords, base: 0,
             stride: closures * closureWords, width: closures * closureWords,
             kind: .rearm, record: closureWords, field: 18, aux: 23)
+        let bodiesPerWorld = solver.model.bodyCount / max(worlds, 1)
         let sleeping = [
             S(name: "sleep state", buffer: solver.bSleepState, base: 0, stride: arts * 4, width: arts * 4),
             S(name: "asleep", buffer: solver.bArtAsleep, base: 0, stride: arts, width: arts),
+            S(name: "sleep quiet poses", buffer: solver.bSleepQuietPose, base: 0,
+              stride: bodiesPerWorld * 8, width: bodiesPerWorld * 8),
         ]
         var newtonHistory: [S] = []
         let sparseSlots = solver.usesSparsePairSlots

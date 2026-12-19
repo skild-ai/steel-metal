@@ -27,6 +27,56 @@ inline bool sleep_motion_quiet(float3 linear, float3 angular, float linearLimit,
     return length(linear) <= linearLimit && length(angular) <= angularLimit;
 }
 
+// Mass-weighted mean squared displacement of a rigid body's material points
+// between two poses. `startCom` and `endCom` are world-space centers of mass;
+// `startRot` and `endRot` are body-to-world quaternions (x, y, z, w);
+// `inertia` is the body's inertia tensor about COM in the body frame.
+inline float sleep_material_displacement_sq(
+    float3 startCom, float4 startRot,
+    float3 endCom, float4 endRot,
+    float3x3 inertia, float invMass) {
+    const float3 delta = endCom - startCom;
+    // q = startRot^{-1} * endRot; chord = 2 * q.xyz (magnitude 2 sin(angle/2)),
+    // sign-invariant under q <-> -q because (-c)^T I (-c) == c^T I c.
+    const float4 qa = float4(-startRot.xyz, startRot.w);
+    const float4 qb = endRot;
+    const float3 qv = qa.w * qb.xyz + qb.w * qa.xyz + cross(qa.xyz, qb.xyz);
+    const float3 chord = 2.0f * qv;
+    return dot(delta, delta) + invMass * dot(chord, inertia * chord);
+}
+
+inline float sleep_material_displacement_sq_diag(
+    float3 startCom, float4 startRot,
+    float3 endCom, float4 endRot,
+    float3 inertiaDiag, float invMass) {
+    const float3 delta = endCom - startCom;
+    const float4 qa = float4(-startRot.xyz, startRot.w);
+    const float4 qb = endRot;
+    const float3 qv = qa.w * qb.xyz + qb.w * qa.xyz + cross(qa.xyz, qb.xyz);
+    const float3 chord = 2.0f * qv;
+    return dot(delta, delta) + invMass * dot(chord, inertiaDiag * chord);
+}
+
+inline float sleep_first_order_displacement_sq(
+    float3 linearVel, float3 localAngularVel, float dt,
+    float3x3 inertia, float invMass) {
+    const float3 delta = linearVel * dt;
+    const float3 rot = localAngularVel * dt;
+    return dot(delta, delta) + invMass * dot(rot, inertia * rot);
+}
+
+inline float sleep_first_order_displacement_sq_diag(
+    float3 linearVel, float3 localAngularVel, float dt,
+    float3 inertiaDiag, float invMass) {
+    const float3 delta = linearVel * dt;
+    const float3 rot = localAngularVel * dt;
+    return dot(delta, delta) + invMass * dot(rot, inertiaDiag * rot);
+}
+
+inline bool sleep_displacement_quiet(float displacementSq, float thresholdSq) {
+    return isfinite(displacementSq) && displacementSq < thresholdSq;
+}
+
 inline bool sleep_needs_support(float3 gravity, bool requirePhysicalSupport) {
     return requirePhysicalSupport || any(gravity != 0.0f);
 }

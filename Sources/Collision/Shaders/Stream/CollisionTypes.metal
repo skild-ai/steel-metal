@@ -161,6 +161,7 @@ struct CollisionParams {
     uint worldFailureMode;  // 1: over-budget worlds are flagged per world, not in the header
     uint contactOverflowRows; // extra eight-row pages in the serial contact arena
     float gravityX, gravityY, gravityZ; // scene gravity: which hull rests on a fixed support face
+    uint stationaryReuse; // 1: replay cached manifolds for stationary non-mesh pairs
 };
 
 // ----------------------------------------------------------------------------
@@ -235,6 +236,8 @@ struct NPCResult {
 #define CTR_TOTAL 4
 
 // A candidate pair's manifold is a place in the pool, or one of these: the pair has no contacts,
-// or it has some and the pool was full (the export header then reports more pairs than it holds).
+// it was proven empty by stationary reuse, or it has contacts and the pool was full (the export
+// header then reports more pairs than it holds).
 #define MANIFOLD_NONE 0xffffffffu
-#define MANIFOLD_OVERFLOW 0xfffffffeu
+#define MANIFOLD_STATIONARY_EMPTY 0xfffffffeu
+#define MANIFOLD_OVERFLOW 0xfffffffdu

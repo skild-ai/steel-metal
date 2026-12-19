@@ -289,6 +289,8 @@ public struct ColoredSceneInput: Sendable {
         public var sleeping = false
         public var sleepRequiresPhysicalSupport = false
         public var sleepLinearThreshold = 0.05, sleepAngularThreshold = 0.15, sleepQuietTime = 0.5
+        /// When positive, limits RMS material displacement [m] over the quiet interval instead of speed.
+        public var sleepMotionThreshold = 0.0
 
         /// Capacities of the working buffers; nil: sized from the scene (`ColoredScenePacker.Capacities`).
         public var constraintFamilies: SteelConstraintFamilyLimits?

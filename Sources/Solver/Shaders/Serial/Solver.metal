@@ -2400,6 +2400,7 @@ kernel void steel_update_sleep(
     const device float* motionAxis [[buffer(18)]],
     const device float4* com [[buffer(19)]],
     const device float4* origin [[buffer(20)]],
+    device XForm* quietPose [[buffer(21)]],
     const device float4* worldGravity [[buffer(22)]],
     device FrictionPatchPair* patchHistory [[buffer(23)]],
     const device int* pairIdentity [[buffer(24)]],
@@ -2407,6 +2408,8 @@ kernel void steel_update_sleep(
     const device int* closureWorldStart [[buffer(26)]],
     device ClosureRowInfo* closureRowStart [[buffer(27)]],
     const device XForm* bodyQ [[buffer(28)]],
+    const device float4* bodyInertia [[buffer(29)]],
+    const device float* bodyMass [[buffer(30)]],
     uint world [[thread_position_in_grid]]) {
     if (steel_sparse_aborted(p) || (p.mappedTotalPairs > 0 && uint(pairStart[p.worldCount]) > p.mappedTotalPairs))
         return;
@@ -2424,6 +2427,10 @@ kernel void steel_update_sleep(
         for (uint art = first; art < end; ++art) {
             state[art] = uint4(0);
             asleep[art] = 0;
+            for (int j = jointStart[art]; j < jointStart[art + 1]; ++j) {
+                quietPose[child[j]].p = float4(0.0f);
+                quietPose[child[j]].q = float4(0.0f, 0.0f, 0.0f, 1.0f);
+            }
         }
         for (int c = closureWorldStart[world]; c < closureWorldStart[world + 1]; ++c) {
             closureRowStart[c].meta.w = 0;
@@ -2535,6 +2542,7 @@ kernel void steel_update_sleep(
         }
     }
     // Gather support and wake vetoes at the island roots before aging any member.
+    const float motionThresholdSq = thresholds.w;
     for (uint art = first; art < end; ++art) {
         const float3 gravity = p.hasWorldGravity ? worldGravity[art].xyz : float3(p.gravityX, p.gravityY, p.gravityZ);
         const bool needsSupport = sleep_needs_support(gravity, thresholds.z != 0);
@@ -2544,8 +2552,9 @@ kernel void steel_update_sleep(
         // Observe each link at its center of mass using the motion subspaces
         // already computed by forward dynamics for this substep.
         for (int j = jointStart[art]; quiet && j < jointStart[art + 1]; ++j) {
+            const int b = child[j];
             if (p.hasBodyWrenches) {
-                const device packed_float3* wrench = (const device packed_float3*)(controls + 3 * p.dofCount + 6 * child[j]);
+                const device packed_float3* wrench = (const device packed_float3*)(controls + 3 * p.dofCount + 6 * b);
                 if (any(float3(wrench[0]) != 0) || any(float3(wrench[1]) != 0)) {
                     quiet = false;
                     break;
@@ -2559,8 +2568,25 @@ kernel void steel_update_sleep(
                     w += float3(axis[3], axis[4], axis[5]) * velocity[d];
                 }
             }
-            v += cross(w, com[child[j]].xyz - origin[art].xyz);
-            quiet = sleep_motion_quiet(v, w, thresholds.x, thresholds.y);
+            v += cross(w, com[b].xyz - origin[art].xyz);
+            if (!isfinite(dot(v, v)) || !isfinite(dot(w, w))) {
+                quiet = false;
+            } else if (motionThresholdSq > 0.0f && bodyMass[b] > 0.0f) {
+                const float invMass = 1.0f / bodyMass[b];
+                const float3 inertiaDiag = bodyInertia[b].xyz;
+                const XForm ref = quietPose[b];
+                float dispSq;
+                if (ref.p.w > 0.5f) {
+                    dispSq = sleep_material_displacement_sq_diag(
+                        ref.p.xyz, ref.q, com[b].xyz, bodyQ[b].q, inertiaDiag, invMass);
+                } else {
+                    const float3 localW = qrot(float4(-bodyQ[b].q.xyz, bodyQ[b].q.w), w);
+                    dispSq = sleep_first_order_displacement_sq_diag(v, localW, p.dt, inertiaDiag, invMass);
+                }
+                quiet = sleep_displacement_quiet(dispSq, motionThresholdSq);
+            } else {
+                quiet = sleep_motion_quiet(v, w, thresholds.x, thresholds.y);
+            }
         }
         if (state[art].y > 0) --state[art].y;
         const uint flags = state[art].w | sleep_node_flags((nodes[art].y & (thresholds.z != 0 ? 4u : 1u)) != 0, needsSupport, !quiet);
@@ -2571,6 +2597,15 @@ kernel void steel_update_sleep(
         const float age = sleep_initial_age(as_type<float>(state[art].x), asleep[art] != 0, state[root].w);
         const float next = sleep_advance_age(age, timing.x, timing.y, state[root].w);
         state[art].x = as_type<uint>(next);
+        if (motionThresholdSq > 0.0f) {
+            for (int j = jointStart[art]; j < jointStart[art + 1]; ++j) {
+                const int b = child[j];
+                if (next == 0.0f || quietPose[b].p.w < 0.5f) {
+                    quietPose[b].p = float4(com[b].xyz, 1.0f);
+                    quietPose[b].q = bodyQ[b].q;
+                }
+            }
+        }
         if (next < timing.y)
             state[root].w |= sleep_pending;
     }
