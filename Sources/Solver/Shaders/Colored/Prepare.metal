@@ -2186,7 +2186,7 @@ struct Prepare {
                 store(&schedule[S_RK2 + p], key.group.z);
                 rows[p] = float4(key.position.x, key.position.y, key.gap, as_type<float>(key.identity));
             }
-            if (load(&schedule[S_RHT_FLAG]) != 0u && listed > 0u) {
+            if (uint(RH) > 0u && load(&schedule[S_RHT_FLAG]) != 0u && listed > 0u) {
                 const uint rh = min(uint(RH), 1u << (32u - clz(max(listed * 2u, 255u))));
                 for (uint i = first; i < rh; i += stride) {
                     store(&schedule[S_RHT + i], 0u);
@@ -2201,7 +2201,7 @@ struct Prepare {
             }
 #if CONTACT_REDUCTION == 2
         } else if (pass == 2u) {
-            const bool use_rht = load(&schedule[S_RHT_FLAG]) != 0u && listed > 0u;
+            const bool use_rht = uint(RH) > 0u && load(&schedule[S_RHT_FLAG]) != 0u && listed > 0u;
             const uint rh = use_rht ? min(uint(RH), 1u << (32u - clz(max(listed * 2u, 255u)))) : 0u;
             for (uint p = first; p < listed; p += stride) {
                 const uint unit = unit_containing(p, units);
