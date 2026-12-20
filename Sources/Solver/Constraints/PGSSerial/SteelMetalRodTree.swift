@@ -8,8 +8,11 @@ import Scene
 /// O(N) Featherstone ABA rod-tree dynamics, body-twist response, and propagation solve
 /// for pure cable/rod worlds on Metal (`Shaders/Serial/RodTree.metal`).
 final class SteelMetalRodTree {
+    static let warmHashBuckets = 2048
+
     let dynamics: MTLComputePipelineState
     let collectContacts: MTLComputePipelineState
+    let collectMimics: MTLComputePipelineState
     let response: MTLComputePipelineState
     let solve: MTLComputePipelineState
 
@@ -36,11 +39,17 @@ final class SteelMetalRodTree {
     let bClosureRows: MTLBuffer      // worldCount * maxClosureRowsPerWorld * 80 bytes
     let bWorldClosureRowCount: MTLBuffer // worldCount ints
     let bWarmBank: MTLBuffer         // worldCount * maxUnitsPerWorld * 48 bytes (sparse-capable)
-    let bWarmCounts: MTLBuffer       // worldCount ints
+    let bWarmCounts: MTLBuffer       // [0..<worldCount] counts + [warmHeadBase..<] per-world 2048-bucket hash heads
+    let bMimicSpecs: MTLBuffer       // enabled RodMimicSpec entries packed by world (32 bytes each)
+    let bMimicWorldStart: MTLBuffer  // (worldCount + 1) ints
+    let bMimicRows: MTLBuffer        // worldCount * maxMimicsPerWorld * 144 bytes
+    let bWorldMimicRowCount: MTLBuffer // worldCount ints
     let worldCount: Int
     let maxUnitsPerWorld: UInt32
     let maxClosureRowsPerWorld: UInt32
+    let maxMimicsPerWorld: UInt32
     let hasClosures: Bool
+    let hasMimics: Bool
     let solveSimdsPerWorld: UInt32
 
     static func unsupportedRuntimeOptionReason(_ options: SteelOptions) -> String? {
@@ -61,7 +70,6 @@ final class SteelMetalRodTree {
     ) -> Bool {
         guard response == .propagation,
               model.jointType.contains(SteelJointType.cable.rawValue),
-              model.mimicConstraints.isEmpty,
               observables.isEmpty,
               !model.hasContactTorsion,
               !model.hasContactAdhesion,
@@ -75,6 +83,27 @@ final class SteelMetalRodTree {
               !model.jointFrictionLoadCoefficient.contains(where: { $0 > 0 }),
               !model.velocityLimit.contains(where: { $0 > 0 && $0.isFinite })
         else { return false }
+        if !model.mimicConstraints.isEmpty {
+            let owners = model.dofJoint
+            for mimic in model.mimicConstraints {
+                guard mimic.enabled else { continue }
+                guard mimic.offset.isFinite, mimic.scale.isFinite,
+                      owners.indices.contains(mimic.followerDof),
+                      owners.indices.contains(mimic.leaderDof),
+                      mimic.followerDof != mimic.leaderDof
+                else { return false }
+                let jF = Int(owners[mimic.followerDof])
+                let jL = Int(owners[mimic.leaderDof])
+                let tF = model.jointType[jF]
+                let tL = model.jointType[jL]
+                let scalar1F = (tF == SteelJointType.revolute.rawValue || tF == SteelJointType.prismatic.rawValue)
+                let scalar1L = (tL == SteelJointType.revolute.rawValue || tL == SteelJointType.prismatic.rawValue)
+                guard scalar1F, scalar1L,
+                      model.articulationWorld[Int(model.jointArticulation[jF])]
+                          == model.articulationWorld[Int(model.jointArticulation[jL])]
+                else { return false }
+            }
+        }
         for c in 0..<model.closureBodyA.count {
             let isCable = c < model.closureIsCable.count && model.closureIsCable[c] != 0
             let hinge = !isCable && c < model.closureHingeAxisA.count && model.closureHingeAxisA[c] != .zero
@@ -95,6 +124,7 @@ final class SteelMetalRodTree {
                     || t == SteelJointType.ball.rawValue
                     || t == SteelJointType.revolute.rawValue
                     || t == SteelJointType.prismatic.rawValue
+                    || t == SteelJointType.d6.rawValue
             else { return false }
             if t == SteelJointType.ball.rawValue || t == SteelJointType.free.rawValue {
                 let ds = Int(model.jointQdStart[j])
@@ -125,6 +155,7 @@ final class SteelMetalRodTree {
         }
         dynamics = try pipe("steel_rod_aba_dynamics")
         collectContacts = try pipe("steel_rod_aba_collect_contacts")
+        collectMimics = try pipe("steel_rod_aba_collect_mimics")
         response = try pipe("steel_rod_aba_response")
         solve = try pipe("steel_rod_aba_solve")
 
@@ -170,8 +201,55 @@ final class SteelMetalRodTree {
         bClosureRows = buf(model.worldCount * Int(self.maxClosureRowsPerWorld) * closRowStride)
         bWorldClosureRowCount = buf(model.worldCount * iStride)
         bWarmBank = try makeRowBuffer(warmStride, "rodTree warm")
-        bWarmCounts = buf(model.worldCount * iStride)
-        memset(bWarmCounts.contents(), 0, bWarmCounts.length)
+        let warmHeadBase = (model.worldCount + 3) & ~3
+        bWarmCounts = buf((warmHeadBase + model.worldCount * Self.warmHashBuckets) * iStride)
+        memset(bWarmCounts.contents(), 0, model.worldCount * iStride)
+
+        struct RodMimicSpecHost {
+            var jointsAndCoords: SIMD4<Int32>
+            var params: SIMD4<Float>
+        }
+        var mimicWorldStart = [Int32](repeating: 0, count: model.worldCount + 1)
+        var perWorldMimics = [[RodMimicSpecHost]](repeating: [], count: model.worldCount)
+        if !model.mimicConstraints.isEmpty {
+            let owners = model.dofJoint
+            for mimic in model.mimicConstraints where mimic.enabled {
+                let jF = Int(owners[mimic.followerDof])
+                let jL = Int(owners[mimic.leaderDof])
+                let w = Int(model.articulationWorld[Int(model.jointArticulation[jF])])
+                perWorldMimics[w].append(RodMimicSpecHost(
+                    jointsAndCoords: SIMD4<Int32>(
+                        Int32(jF), Int32(jL),
+                        Int32(mimic.followerCoordinate), Int32(mimic.leaderCoordinate)),
+                    params: SIMD4<Float>(mimic.offset, mimic.scale, 0, 0)))
+            }
+        }
+        var flatMimics: [RodMimicSpecHost] = []
+        var maxMimics = 0
+        for w in 0..<model.worldCount {
+            mimicWorldStart[w] = Int32(flatMimics.count)
+            flatMimics.append(contentsOf: perWorldMimics[w])
+            maxMimics = max(maxMimics, perWorldMimics[w].count)
+        }
+        mimicWorldStart[model.worldCount] = Int32(flatMimics.count)
+        self.maxMimicsPerWorld = UInt32(maxMimics)
+        self.hasMimics = maxMimics > 0
+        if flatMimics.isEmpty {
+            bMimicSpecs = buf(MemoryLayout<RodMimicSpecHost>.stride)
+        } else {
+            bMimicSpecs = device.makeBuffer(
+                bytes: flatMimics,
+                length: flatMimics.count * MemoryLayout<RodMimicSpecHost>.stride,
+                options: .storageModeShared)!
+        }
+        bMimicWorldStart = device.makeBuffer(
+            bytes: mimicWorldStart,
+            length: mimicWorldStart.count * iStride,
+            options: .storageModeShared)!
+        let mimicRowStride = 9 * v4Stride // RodMimicRow: 1 int4 + 8 float4 = 144 bytes
+        bMimicRows = buf(model.worldCount * maxMimics * mimicRowStride)
+        bWorldMimicRowCount = buf(model.worldCount * iStride)
+        memset(bWorldMimicRowCount.contents(), 0, bWorldMimicRowCount.length)
 
         var artWorldStart = [Int32](repeating: 0, count: model.worldCount + 1)
         var worldBodyStart = [Int32](repeating: 0, count: model.worldCount + 1)
@@ -247,7 +325,7 @@ final class SteelMetalRodTree {
     }
 
     func resetWarmStart() {
-        memset(bWarmCounts.contents(), 0, bWarmCounts.length)
+        memset(bWarmCounts.contents(), 0, worldCount * MemoryLayout<Int32>.stride)
     }
 
     func resetWarmStart(world: Int) {
@@ -307,6 +385,34 @@ final class SteelMetalRodTree {
             MTLSize(width: (wCount + wTG - 1) / wTG, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: wTG, height: 1, depth: 1))
 
+        // 1b. Collect bilateral joint mimic rows & mark touched bodies/articulations.
+        if hasMimics {
+            enc.setComputePipelineState(collectMimics)
+            bindParams()
+            enc.setBuffer(M("topo"), offset: 0, index: 1)
+            enc.setBuffer(M("jointXp"), offset: 0, index: 2)
+            enc.setBuffer(M("jointAxis"), offset: 0, index: 3)
+            enc.setBuffer(M("jointArticulation"), offset: 0, index: 4)
+            enc.setBuffer(solver.bQ, offset: 0, index: 5)
+            enc.setBuffer(solver.bBodyQ, offset: 0, index: 6)
+            enc.setBuffer(solver.bBodyComWorld, offset: 0, index: 7)
+            enc.setBuffer(solver.bArtAsleep, offset: 0, index: 8)
+            enc.setBuffer(bMimicSpecs, offset: 0, index: 9)
+            enc.setBuffer(bMimicWorldStart, offset: 0, index: 10)
+            enc.setBuffer(bMimicRows, offset: 0, index: 11)
+            enc.setBuffer(bWorldMimicRowCount, offset: 0, index: 12)
+            enc.setBuffer(bJointShare, offset: 0, index: 13)
+            enc.setBuffer(bBodyContactMark, offset: 0, index: 14)
+            enc.setBuffer(bArtTouched, offset: 0, index: 15)
+            enc.setBuffer(bArtMaxActiveJ, offset: 0, index: 16)
+            enc.setBuffer(M("bodyJoint"), offset: 0, index: 17)
+            var mimicCap = maxMimicsPerWorld
+            enc.setBytes(&mimicCap, length: MemoryLayout<UInt32>.stride, index: 18)
+            enc.dispatchThreadgroups(
+                MTLSize(width: (wCount + wTG - 1) / wTG, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: wTG, height: 1, depth: 1))
+        }
+
         // 2. O(N) body split responses (5 trees per SIMD group).
         enc.setComputePipelineState(response)
         bindParams()
@@ -336,7 +442,8 @@ final class SteelMetalRodTree {
         enc.setBuffer(bBodyExtra, offset: 0, index: 10)
         enc.setBuffer(solver.bVOut, offset: 0, index: 11)
         let solveFlags = solveSimdsPerWorld | (solver.options.pinchBlocks ? (1 << 16) : 0)
-        var solveConfig = SIMD4<UInt32>(maxUnitsPerWorld, solveFlags, maxClosureRowsPerWorld, warmFlag)
+        var solveConfig = SIMD4<UInt32>(
+            maxUnitsPerWorld, solveFlags, maxClosureRowsPerWorld, (warmFlag & 1) | (maxMimicsPerWorld << 1))
         enc.setBytes(&solveConfig, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 12)
         enc.setBuffer(bBodyUnitHead, offset: 0, index: 13)
         enc.setBuffer(bUnitNext, offset: 0, index: 14)
@@ -349,6 +456,8 @@ final class SteelMetalRodTree {
         enc.setBuffer(bWarmCounts, offset: 0, index: 21)
         enc.setBuffer(bArtMaxActiveJ, offset: 0, index: 22)
         enc.setBuffer(solver.bBodyComWorld, offset: 0, index: 23)
+        enc.setBuffer(bMimicRows, offset: 0, index: 24)
+        enc.setBuffer(bWorldMimicRowCount, offset: 0, index: 25)
         if solveSimdsPerWorld > 1 {
             let tgWidth = Int(solveSimdsPerWorld) * 32
             enc.dispatchThreadgroups(

@@ -35,13 +35,32 @@ inline void npCollidePass(device const float4* posLin,
                           uint lane = 0u, uint width = 1u, uint group = 0u, uint groups = 1u,
                           threadgroup atomic_uint* edgeBins = nullptr, threadgroup uint* winners = nullptr,
                           threadgroup MeshContactRow* meshRows = nullptr,
-                          device ManifoldOverflowRow* overflow = nullptr) {
+                          device ManifoldOverflowRow* overflow = nullptr,
+                          uint chunk = 0u, uint chunkCount = 1u,
+                          device uint2* chunkScratch = nullptr) {
     uint numPairs = atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed);
     if (gid >= numPairs)
         return;
 
     const uint2 pair = pairs[gid];
     const uint stA = shapeType[pair.x] & SHAPE_KIND_MASK, stB = shapeType[pair.y] & SHAPE_KIND_MASK;
+    const bool bothMesh = stA == SHAPE_MESH_SDF && stB == SHAPE_MESH_SDF;
+    if (chunkCount > 1u) {
+        // Pass 1: split mesh-mesh feature-edge pairs across `chunkCount` threadgroups.
+        if (!bothMesh)
+            return;
+        const NPPair p = npLoadPair(pair, stA, stB, posLin, posAng, velLin, velAng, colliderOwner, shape,
+                                    colliderLocalPosition, colliderLocalRotation);
+        const NPPairMargins margins = npPairMargins(p, P, colliderLocalPosition, colliderFriction, velAng);
+        const MeshSDFPair query{NPCShape{p.ia, p.stA, p.centerA, p.qA, p.shapeA},
+                                NPCShape{p.ib, p.stB, p.centerB, p.qB, p.shapeB},
+                                hulls.query_collider(p.ia), hulls.query_collider(p.ib)};
+        const MeshQueryData data{fields, distances, samples, hulls.query_ranges(), hulls.query_vertices()};
+        meshPairEdgeChunk(query, margins.params.collisionMargin, margins.margins, data, hulls, lane, width, group,
+                          groups, chunk, chunkCount, edgeBins, winners,
+                          chunkScratch + 1u + (gid * chunkCount + chunk) * meshReductionSlots);
+        return;
+    }
     const bool sdfPair = stA == SHAPE_MESH_SDF || stB == SHAPE_MESH_SDF;
     // Reject the other kernel's pairs before loading poses.
     if (!sdfPair)
@@ -57,8 +76,15 @@ inline void npCollidePass(device const float4* posLin,
                             NPCShape{p.ib, p.stB, p.centerB, p.qB, p.shapeB},
                             hulls.query_collider(p.ia), hulls.query_collider(p.ib)};
     const MeshQueryData data{fields, distances, samples, hulls.query_ranges(), hulls.query_vertices()};
-    meshPairContacts(query, margins.params.collisionMargin, margins.margins, data, hulls, lane, width, group, groups,
-                     mesh, edgeBins, winners);
+    const uint2 split = chunkScratch != nullptr ? chunkScratch[0] : uint2(0u, 1u);
+    if (bothMesh && gid < split.x && split.y > 1u) {
+        meshPairContactsFromChunks(query, margins.params.collisionMargin, margins.margins, data, hulls, lane, width,
+                                   group, groups, split.y,
+                                   chunkScratch + 1u + gid * split.y * meshReductionSlots, mesh, winners);
+    } else {
+        meshPairContacts(query, margins.params.collisionMargin, margins.margins, data, hulls, lane, width, group,
+                         groups, mesh, edgeBins, winners);
+    }
     if (lane != 0u || group != 0u) return;
     NPManifoldView found{nullptr, meshRows, int(mesh.count), mesh.normalBA};
     npKeepWithinGaps(found, p, margins, P, colliderFriction, velAng);
@@ -85,10 +111,13 @@ kernel void np_collide_mesh_sdf(
         device const float* distances [[buffer(25)]],
         device const float4* samples [[buffer(26)]],
         device ManifoldOverflowRow* overflow [[buffer(27)]],
-        uint pairIndex [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+        device uint2* chunkScratch [[buffer(30)]],
+        uint3 tgid [[threadgroup_position_in_grid]], uint3 gridSize [[threadgroups_per_grid]],
+        uint lane [[thread_index_in_simdgroup]],
         uint width [[threads_per_simdgroup]], uint simdGroup [[simdgroup_index_in_threadgroup]],
         uint simdGroups [[simdgroups_per_threadgroup]]) {
-    // One threadgroup per pair; its SIMD groups split the pair's candidates (MeshContacts.metal).
+    // Pass 1 (gridSize.y > 1): split mesh-mesh pairs across `gridSize.y` threadgroups of up to eight SIMD groups.
+    // Pass 2 (gridSize.y == 1): one threadgroup per pair merges chunk winners or runs single-group mesh queries.
     threadgroup atomic_uint edgeBins[meshMaxSimdGroups * meshReductionSlots];
     threadgroup uint winners[3u * meshReductionSlots];
     threadgroup MeshContactRow meshRows[MESH_MANIFOLD_CAPACITY];
@@ -97,7 +126,7 @@ kernel void np_collide_mesh_sdf(
                         SerialHullTables{records, colliderHulls, hulls, hullBounds, hullEdges, vertices, planes, faces,
                                          faceVertices, edges},
                         manifoldOfPair, manifoldCapacity,
-                        pairIndex, fields, distances, samples, lane, width, simdGroup, min(simdGroups, meshMaxSimdGroups),
-                        edgeBins, winners, meshRows, overflow);
+                        tgid.x, fields, distances, samples, lane, width, simdGroup, min(simdGroups, meshMaxSimdGroups),
+                        edgeBins, winners, meshRows, overflow, tgid.y, gridSize.y, chunkScratch);
 }
 #endif

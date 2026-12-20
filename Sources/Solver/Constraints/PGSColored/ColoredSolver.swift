@@ -253,6 +253,10 @@ public final class ColoredSolver {
     /// The model tables last uploaded. Live edits write the uploaded tables in place and persist
     /// through any reset that loads the same tables.
     let meshSDFBuffers: [MTLBuffer]
+    private let meshChunkScratch: MTLBuffer?
+    private let meshChunkMaxPairs: Int
+    private let meshChunkCount: Int
+    private static let meshChunkSlots = 240
     var uploadedMeshSDF: [ColoredPackedScene.MeshSDFBuffer] = []
     var uploadedModel: (floats: ColoredPackedScene.Contents?, words: ColoredPackedScene.Contents?)?
     let bodyTable: Int
@@ -360,6 +364,50 @@ public final class ColoredSolver {
         let shaders = ColoredShaders(constants: shaderConstants)
         func size(_ width: Int, _ height: Int = 1) -> MTLSize { MTLSize(width: width, height: height, depth: 1) }
         let shapes = try constant("NS")
+        if scene.constants["HAS_MESH_SDF"] == 1 {
+            let meshShapeCount: Int = {
+                guard let data = scene.buffers[.sceneFloats]?.initial,
+                      let shapeBase = scene.constants["SF_SHAPE"] else { return 0 }
+                let base = Int(shapeBase), stride = ColoredPackedScene.shapeStride
+                return data.withUnsafeBytes { raw in
+                    let records = raw.bindMemory(to: SIMD4<Float>.self)
+                    var count = 0
+                    for s in 0..<shapes where base + s * stride + 6 < records.count {
+                        if UInt32(records[base + s * stride + 6].x) == 11 { count += 1 }
+                    }
+                    return count
+                }
+            }()
+            let chunks = batchWorlds == 1 ? 16 : (batchWorlds <= 4 ? 8 : (batchWorlds <= 8 ? 4 : 1))
+            if meshShapeCount >= 2 && chunks > 1 {
+                let possiblePairs = max(1, shapes * (shapes - 1) / 2)
+                meshChunkMaxPairs = min(possiblePairs, scene.capacity.pairs, 32)
+                meshChunkCount = chunks
+                let entries = 1 + meshChunkMaxPairs * meshChunkCount * Self.meshChunkSlots
+                let scratch = try makeBuffer(entries * MemoryLayout<SIMD2<UInt32>>.stride, "mesh SDF chunk scratch")
+                let planeStride = Int(strides[ObjectIdentifier(scratch)]!)
+                for world in 0..<batchWorlds {
+                    (scratch.contents() + world * planeStride).storeBytes(
+                        of: SIMD2<UInt32>(UInt32(meshChunkMaxPairs), UInt32(meshChunkCount)),
+                        as: SIMD2<UInt32>.self)
+                }
+                meshChunkScratch = scratch
+            } else {
+                meshChunkMaxPairs = 0
+                meshChunkCount = 1
+                let scratch = try makeBuffer(MemoryLayout<SIMD2<UInt32>>.stride, "mesh SDF chunk scratch")
+                let planeStride = Int(strides[ObjectIdentifier(scratch)]!)
+                for world in 0..<batchWorlds {
+                    (scratch.contents() + world * planeStride).storeBytes(
+                        of: SIMD2<UInt32>(0, 1), as: SIMD2<UInt32>.self)
+                }
+                meshChunkScratch = scratch
+            }
+        } else {
+            meshChunkScratch = nil
+            meshChunkMaxPairs = 0
+            meshChunkCount = 1
+        }
         let collision = try ColoredContactDetection(
             rawPoints: buffers[.rawContacts]!, counters: buffers[.counters]!, pointCapacity: constant("MAXC"),
             shapes: shapes, gridLevels: constant("GRID_LEVELS"), usesCellMasks: scene.constants["PAIR_CELL_MASKS"] == 1)
@@ -455,6 +503,7 @@ public final class ColoredSolver {
             bindings += collision.bindings(for: stage, motion: motion, grid: grid)
             if stage.usesMeshSDF {
                 bindings += meshSDFBuffers.enumerated().map { (index: 21 + $0.offset, buffer: $0.element) }
+                if let meshChunkScratch { bindings.append((index: 24, buffer: meshChunkScratch)) }
             }
             if stage == .solve || stage == .solveWide {
                 bindings += [
@@ -1262,6 +1311,11 @@ public final class ColoredSolver {
         var groups = dispatch.groups
         // A threadgroup per candidate pair (the ordinary narrow phase and the mesh contacts pass).
         if dispatch.stage == .narrowPhase || dispatch.stage == .meshSDFContacts {
+            if dispatch.stage == .meshSDFContacts && meshChunkMaxPairs > 0 && meshChunkCount > 1 {
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: meshChunkMaxPairs, height: meshChunkCount, depth: batchWorlds),
+                    threadsPerThreadgroup: dispatch.threads)
+            }
             groups = MTLSize(width: narrowGroups, height: 1, depth: 1)
         }
         if dispatch.stage == .buildManifolds {

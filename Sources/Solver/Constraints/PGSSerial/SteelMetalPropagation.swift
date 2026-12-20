@@ -9,7 +9,9 @@ import Scene
 /// (see `SteelPropagation.swift` for the formulation and
 /// `Shaders/steel_propagation.metal` for the kernels).
 final class SteelMetalPropagation {
-    let prepare: MTLComputePipelineState
+    let prepareClassify: MTLComputePipelineState
+    let prepareSplit: MTLComputePipelineState
+    let prepareFinalize: MTLComputePipelineState
     let solve: MTLComputePipelineState
     let dofJoint, dofParent: MTLBuffer
     let slotBody, ySplit, diagSplit, flagsSplit, k01Split, lambdaStart: MTLBuffer
@@ -33,7 +35,9 @@ final class SteelMetalPropagation {
             }
             return try device.makeLabeledPipeline(function)
         }
-        prepare = try pipeline("steel_prop_prepare")
+        prepareClassify = try pipeline("steel_prop_prepare_classify")
+        prepareSplit = try pipeline("steel_prop_prepare_split")
+        prepareFinalize = try pipeline("steel_prop_prepare_finalize")
         solve = try pipeline("steel_prop_solve")
         func buffer(_ name: String, bytes: Int) throws -> MTLBuffer {
             let length = max(bytes, 16)
@@ -84,8 +88,8 @@ final class SteelMetalPropagation {
         _ gpu: SteelMetalSolver, _ enc: MTLComputeCommandEncoder,
         bind: () -> Void
     ) {
+        guard gpu.model.worldCount > 0 else { return }
         let M = { (n: String) in gpu.bModel[n]! }
-        enc.setComputePipelineState(prepare)
         bind()
         let buffers: [MTLBuffer] = [
             gpu.bRowCount, gpu.bRowType, gpu.bRowParent, gpu.bRowBlockMeta, gpu.bRowBodies,
@@ -96,7 +100,23 @@ final class SteelMetalPropagation {
         ]
         for (index, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 1) }
         if let scratch = gpu.bModel["largeResponseScratch"] { enc.setBuffer(scratch, offset: 0, index: 29) }
-        gpu.dispatch(enc, prepare, threads: gpu.model.worldCount)
+
+        // Phase 1: per-world classification, jointShare accumulation, and rowsByArticulation.
+        gpu.dispatch(enc, prepareClassify, threads: gpu.model.worldCount)
+
+        // Phase 2: per-row parallel split-response triangular solves using the active-row
+        // 2D world-coherent indirect dispatch arguments computed before steel_response.
+        enc.setComputePipelineState(prepareSplit)
+        enc.dispatchThreadgroups(
+            indirectBuffer: gpu.bRowDispatchArgs, indirectBufferOffset: 36,
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+
+        // Phase 3: parallel split tangent couplings and per-step scratch reset.
+        enc.setComputePipelineState(prepareFinalize)
+        let finalizeWidth = max(32, min(64, (prepareFinalize.maxTotalThreadsPerThreadgroup / 32) * 32))
+        enc.dispatchThreadgroups(
+            MTLSize(width: gpu.model.worldCount, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: finalizeWidth, height: 1, depth: 1))
     }
 
     /// One position or velocity pass of the propagation sweep.
@@ -104,6 +124,7 @@ final class SteelMetalPropagation {
         _ gpu: SteelMetalSolver, _ enc: MTLComputeCommandEncoder,
         params: inout SteelMetalSolver.Params, rhs: MTLBuffer
     ) {
+        guard gpu.model.worldCount > 0 else { return }
         enc.setComputePipelineState(solve)
         enc.setBytes(&params, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
         let buffers: [MTLBuffer] = [
@@ -112,10 +133,12 @@ final class SteelMetalPropagation {
             gpu.bRowSolveAux, gpu.bRowRest,
             slotBody, ySplit, diagSplit, flagsSplit, k01Split, lambdaStart, bodyVelocity,
             bodyList, worldBodyCount, rowsByArticulation, gpu.bModel["dofArticulation"]!,
+            gpu.bModel["artDofStart"]!,
         ]
         for (index, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 1) }
+        let solveWidth = max(32, min(128, (solve.maxTotalThreadsPerThreadgroup / 32) * 32))
         enc.dispatchThreadgroups(
             MTLSize(width: gpu.model.worldCount, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            threadsPerThreadgroup: MTLSize(width: solveWidth, height: 1, depth: 1))
     }
 }
