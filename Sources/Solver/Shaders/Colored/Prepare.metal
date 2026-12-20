@@ -2210,10 +2210,16 @@ struct Prepare {
                            k2 = load(&schedule[S_RK2 + p]);
                 uint leader = p;
                 bool found = false;
-                if (use_rht) {
-                    uint h = ((unit * 2654435761u) ^ (k0 * 2246822519u) ^ (k1 * 3266489917u) ^ (k2 * 668265263u))
-                             & (rh - 1u);
-                    for (uint probe = 0u; probe < 64u; probe++) {
+                if (use_rht && unit_size(unit) > 32u) {
+                    uint h = (unit * 2654435761u) ^ (k0 * 2246822519u) ^ (k1 * 3266489917u) ^ (k2 * 668265263u);
+                    h ^= h >> 16u;
+                    h *= 0x85ebca6bu;
+                    h ^= h >> 13u;
+                    h *= 0xc2b2ae35u;
+                    h ^= h >> 16u;
+                    h &= (rh - 1u);
+                    uint probe = 0u;
+                    while (probe < 64u) {
                         uint expected = 0u;
                         if (atomic_compare_exchange_weak_explicit(&schedule[S_RHT + h], &expected, p + 1u,
                                                                   memory_order_relaxed, memory_order_relaxed)) {
@@ -2232,6 +2238,7 @@ struct Prepare {
                             break;
                         }
                         h = (h + 1u) & (rh - 1u);
+                        probe++;
                     }
                 }
                 if (!found) {

@@ -30,6 +30,9 @@ struct Vector5 {
 struct Matrix5 {
     float m[25];
 };
+struct Active5 {
+    bool v[5];
+};
 struct BallSolve {
     Vector5 y;
     bool ok;
@@ -56,144 +59,114 @@ static inline void project_to_cone(thread Vector5& y, float3, float load) {
         }
     }
 }
-// Cholesky of H + rho*diag(H) + alpha I over the live rows (5-bit mask): unrolled 5x5 lower
-// triangle in 15 register-resident floats, with reciprocal diagonal pivots (rsqrt) in slots
-// 0, 2, 5, 9, 14 so triangular solves need no divisions. Fails when a pivot keeps under 1e-6
-// of its diagonal.
-static inline bool factor5(const thread Matrix5& H, uint live, float rho, float alpha, thread float* L) {
-    const float r1 = 1.0f + rho;
-    const bool l0 = (live & 1u) != 0u;
-    const float d0 = l0 ? (H.m[0] * r1 + alpha) : 1.0f;
-    if (!(d0 > 0.0f)) {
-        return false;
-    }
-    const float i0 = rsqrt(d0);
-    const bool l1 = (live & 2u) != 0u;
-    const float L10 = ((l1 && l0) ? H.m[5] : 0.0f) * i0;
-    const float d1 = l1 ? (H.m[6] * r1 + alpha) : 1.0f;
-    const float v1 = d1 - L10 * L10;
-    if (!(v1 > 1e-6f * d1)) {
-        return false;
-    }
-    const float i1 = rsqrt(v1);
-    const bool l2 = (live & 4u) != 0u;
-    const float L20 = ((l2 && l0) ? H.m[10] : 0.0f) * i0;
-    const float L21 = (((l2 && l1) ? H.m[11] : 0.0f) - L20 * L10) * i1;
-    const float d2 = l2 ? (H.m[12] * r1 + alpha) : 1.0f;
-    const float v2 = d2 - L20 * L20 - L21 * L21;
-    if (!(v2 > 1e-6f * d2)) {
-        return false;
-    }
-    const float i2 = rsqrt(v2);
-    const bool l3 = (live & 8u) != 0u;
-    const float L30 = ((l3 && l0) ? H.m[15] : 0.0f) * i0;
-    const float L31 = (((l3 && l1) ? H.m[16] : 0.0f) - L30 * L10) * i1;
-    const float L32 = (((l3 && l2) ? H.m[17] : 0.0f) - L30 * L20 - L31 * L21) * i2;
-    const float d3 = l3 ? (H.m[18] * r1 + alpha) : 1.0f;
-    const float v3 = d3 - L30 * L30 - L31 * L31 - L32 * L32;
-    if (!(v3 > 1e-6f * d3)) {
-        return false;
-    }
-    const float i3 = rsqrt(v3);
-    const bool l4 = (live & 16u) != 0u;
-    const float L40 = ((l4 && l0) ? H.m[20] : 0.0f) * i0;
-    const float L41 = (((l4 && l1) ? H.m[21] : 0.0f) - L40 * L10) * i1;
-    const float L42 = (((l4 && l2) ? H.m[22] : 0.0f) - L40 * L20 - L41 * L21) * i2;
-    const float L43 = (((l4 && l3) ? H.m[23] : 0.0f) - L40 * L30 - L41 * L31 - L42 * L32) * i3;
-    const float d4 = l4 ? (H.m[24] * r1 + alpha) : 1.0f;
-    const float v4 = d4 - L40 * L40 - L41 * L41 - L42 * L42 - L43 * L43;
-    if (!(v4 > 1e-6f * d4)) {
-        return false;
-    }
-    L[0] = i0;
-    L[1] = L10;
-    L[2] = i1;
-    L[3] = L20;
-    L[4] = L21;
-    L[5] = i2;
-    L[6] = L30;
-    L[7] = L31;
-    L[8] = L32;
-    L[9] = i3;
-    L[10] = L40;
-    L[11] = L41;
-    L[12] = L42;
-    L[13] = L43;
-    L[14] = rsqrt(v4);
-    return true;
-}
-static inline void lower5(const thread float* L, thread float* x) {
-    const float x0 = x[0] * L[0];
-    const float x1 = (x[1] - L[1] * x0) * L[2];
-    const float x2 = (x[2] - L[3] * x0 - L[4] * x1) * L[5];
-    const float x3 = (x[3] - L[6] * x0 - L[7] * x1 - L[8] * x2) * L[9];
-    const float x4 = (x[4] - L[10] * x0 - L[11] * x1 - L[12] * x2 - L[13] * x3) * L[14];
-    x[0] = x0;
-    x[1] = x1;
-    x[2] = x2;
-    x[3] = x3;
-    x[4] = x4;
-}
-static inline void upper5(const thread float* L, thread float* x) {
-    const float x4 = x[4] * L[14];
-    const float x3 = (x[3] - L[13] * x4) * L[9];
-    const float x2 = (x[2] - L[8] * x3 - L[12] * x4) * L[5];
-    const float x1 = (x[1] - L[4] * x2 - L[7] * x3 - L[11] * x4) * L[2];
-    const float x0 = (x[0] - L[1] * x1 - L[3] * x2 - L[6] * x3 - L[10] * x4) * L[0];
-    x[0] = x0;
-    x[1] = x1;
-    x[2] = x2;
-    x[3] = x3;
-    x[4] = x4;
+// The live rows of a block as a packed symmetric system (lower triangle, row by row). A row is live
+// when it is active and has a positive diagonal; a dead row becomes an identity row with a zero
+// right side, so its solution is zero and the factorization needs no case for it.
+struct BallSystem {
+    float m[15];
+    float b[5];
+    bool live[5];
+};
+static inline uint packed(uint k, uint l) {
+    return k * (k + 1u) / 2u + l;
 }
 
-// y = -(H + rho*diag(H) + alpha I)^-1 c, with alpha by Newton's method on 1 / |y(alpha)| inside a
-// bracket. ok when it met the 1e-5 boundary residual or found an interior minimizer. The search
-// starts from `start`, the multiplier the same block ended on at its previous visit (0 when there
-// is none): a contact that keeps sliding then needs one or two factorizations instead of a search
-// from zero.
-static inline BallSolve
-solve_in_ball(const thread Matrix5& H, const thread Vector5& c, uint active, float rho, float load, float start) {
-    BallSolve r = {};
-    float b[5];
-    uint live = 0u;
-    float cn = 0.0f;
+static inline BallSystem live_system(const thread Matrix5& H, const thread Vector5& c, const thread Active5& active) {
+    BallSystem s;
     for (uint k = 0; k < 5u; k++) {
-        const bool lv = ((active >> k) & 1u) != 0u && H.m[k * 5u + k] > 0.0f;
-        if (lv) {
-            live |= 1u << k;
+        s.live[k] = active.v[k] && H.m[k * 5u + k] > 0;
+    }
+    for (uint k = 0; k < 5u; k++) {
+        s.b[k] = s.live[k] ? c.v[k] : 0.0f;
+        for (uint l = 0; l < k; l++) {
+            s.m[packed(k, l)] = (s.live[k] && s.live[l]) ? H.m[k * 5u + l] : 0.0f;
         }
-        b[k] = lv ? c.v[k] : 0.0f;
-        cn += b[k] * b[k];
+        s.m[packed(k, k)] = s.live[k] ? H.m[k * 5u + k] : 1.0f;
+    }
+    return s;
+}
+
+// Cholesky of the system with alpha added to its live diagonals: L below the diagonal, and the
+// reciprocals of L's diagonal in d. Fails when a pivot keeps under 1e-6 of its diagonal.
+static inline bool factor(const thread BallSystem& s, float alpha, thread float* L, thread float* d) {
+    for (uint k = 0; k < 5u; k++) {
+        for (uint l = 0; l < k; l++) {
+            float v = s.m[packed(k, l)];
+            for (uint m = 0; m < l; m++) {
+                v -= L[packed(k, m)] * L[packed(l, m)];
+            }
+            L[packed(k, l)] = v * d[l];
+        }
+        const float diagonal = s.m[packed(k, k)] + (s.live[k] ? alpha : 0.0f);
+        float v = diagonal;
+        for (uint m = 0; m < k; m++) {
+            v -= L[packed(k, m)] * L[packed(k, m)];
+        }
+        if (!(v > 1e-6f * diagonal)) {
+            return false;
+        }
+        d[k] = rsqrt(v);
+    }
+    return true;
+}
+static inline void solve_lower(const thread float* L, const thread float* d, thread float* x) {
+    for (uint k = 0; k < 5u; k++) {
+        for (uint m = 0; m < k; m++) {
+            x[k] -= L[packed(k, m)] * x[m];
+        }
+        x[k] *= d[k];
+    }
+}
+static inline void solve_upper(const thread float* L, const thread float* d, thread float* x) {
+    for (uint kk = 0; kk < 5u; kk++) {
+        const uint k = 4u - kk;
+        for (uint m = k + 1u; m < 5u; m++) {
+            x[k] -= L[packed(m, k)] * x[m];
+        }
+        x[k] *= d[k];
+    }
+}
+
+// y = -(H + alpha I)^-1 c, with alpha by Newton's method on 1 / |y(alpha)| inside a bracket. ok
+// when it met the 1e-5 boundary residual or found an interior minimizer. The search starts from
+// `start`, the multiplier the same block ended on at its previous visit (0 when there is none): a
+// contact that keeps sliding then needs one or two factorizations instead of a search from zero.
+static inline BallSolve
+solve_in_ball(const thread Matrix5& H, const thread Vector5& c, const thread Active5& active, float load, float start) {
+    BallSolve r = {};
+    const BallSystem s = live_system(H, c, active);
+    float cn = 0;
+    for (uint k = 0; k < 5u; k++) {
+        cn += s.b[k] * s.b[k];
     }
     cn = sqrt(cn);
-    r.interior = !(cn > 0.0f);
+    r.interior = !(cn > 0);
     r.ok = true;
-    if (!(load > 0.0f && cn > 0.0f)) {
+    if (!(load > 0 && cn > 0)) {
         return r;
     }
     r.ok = false;
-    float lo = 0.0f, hi = cn / load, alpha = clamp(start, 0.0f, hi);
+    float lo = 0, hi = cn / load, alpha = clamp(start, 0.0f, hi);
     // An interior minimizer shows only at alpha = 0, which a warm start has not tried yet.
-    bool zero_tried = alpha == 0.0f;
-    float L[15];
+    bool zero_tried = alpha == 0;
+    float L[15], d[5];
     for (uint it = 0; it < 40u; it++) {
         float next = -1.0f;
-        if (factor5(H, live, rho, alpha, L)) {
+        if (factor(s, alpha, L, d)) {
             float y[5], w[5];
             for (uint k = 0; k < 5u; k++) {
-                y[k] = -b[k];
+                y[k] = -s.b[k];
             }
-            lower5(L, y);
-            upper5(L, y);
-            float nn = 0.0f;
+            solve_lower(L, d, y);
+            solve_upper(L, d, y);
+            float nn = 0;
             for (uint k = 0; k < 5u; k++) {
                 r.y.v[k] = y[k];
                 w[k] = y[k];
                 nn += y[k] * y[k];
             }
             const float n = sqrt(nn);
-            if (alpha == 0.0f && n <= load) {
+            if (alpha == 0 && n <= load) {
                 r.interior = true;
                 r.ok = true;
                 return r;
@@ -208,8 +181,11 @@ solve_in_ball(const thread Matrix5& H, const thread Vector5& c, uint active, flo
             } else {
                 lo = alpha;
             }
-            lower5(L, w);
-            const float wn = w[0] * w[0] + w[1] * w[1] + w[2] * w[2] + w[3] * w[3] + w[4] * w[4];
+            solve_lower(L, d, w);
+            float wn = 0;
+            for (uint k = 0; k < 5u; k++) {
+                wn += w[k] * w[k];
+            }
             next = alpha + nn / wn * (n - load) / load;
         } else {
             lo = alpha;
@@ -219,18 +195,17 @@ solve_in_ball(const thread Matrix5& H, const thread Vector5& c, uint active, flo
         }
         if (next > lo && next < hi) {
             alpha = next;
-        } else if (lo > 0.0f) {
+        } else if (lo > 0) {
             alpha = sqrt(lo * hi);
         } else {
             alpha = zero_tried ? 1e-3f * hi : 0.0f;
         }
-        zero_tried = zero_tried || alpha == 0.0f;
+        zero_tried = zero_tried || alpha == 0;
     }
     const float n = euclidean_norm(r.y);
     if (n > load) {
-        const float s = load / n;
         for (uint k = 0; k < 5u; k++) {
-            r.y.v[k] *= s;
+            r.y.v[k] *= load / n;
         }
     }
     return r;
@@ -340,28 +315,30 @@ constant bool spectral_block = true;
 // until the ball solve converges.
 static inline BallSolve trust_region(const thread Matrix5& H,
                                      const thread Vector5& c,
-                                     uint active,
+                                     const thread Active5& active,
                                      float load,
                                      const thread Vector5& centre,
                                      const thread Vector5& scale,
                                      float start) {
-    const BallSolve first = solve_in_ball(H, c, active, 0.0f, load, start);
+    const BallSolve first = solve_in_ball(H, c, active, load, start);
     if (first.ok) {
         return first;
     }
     Vector5 ce = {};
     for (uint k = 0; k < 5u; k++) {
-        ce.v[k] = (((active >> k) & 1u) != 0u && scale.v[k] > 0.0f) ? centre.v[k] / scale.v[k] : 0.0f;
+        ce.v[k] = (active.v[k] && scale.v[k] > 0) ? centre.v[k] / scale.v[k] : 0.0f;
     }
     float rho = 1e-5f;
     for (uint it = 0; it < 7u; it++) {
+        Matrix5 K = H;
         Vector5 g = {};
         for (uint k = 0; k < 5u; k++) {
-            const float weight = (((active >> k) & 1u) != 0u && H.m[k * 5u + k] > 0.0f) ? rho * H.m[k * 5u + k] : 0.0f;
+            const float weight = (active.v[k] && H.m[k * 5u + k] > 0) ? rho * H.m[k * 5u + k] : 0.0f;
+            K.m[k * 5u + k] += weight;
             g.v[k] = c.v[k] - weight * ce.v[k];
         }
-        const BallSolve t = solve_in_ball(H, g, active, rho, load, 0.0f);
         rho *= 10.0f;
+        const BallSolve t = solve_in_ball(K, g, active, load, 0.0f);
         if (!t.ok) {
             continue;
         }
@@ -380,7 +357,7 @@ static inline BallSolve trust_region(const thread Matrix5& H,
 // coordinates.
 static inline Vector5 descend_on_pyramid(const thread Matrix5& H,
                                          const thread Vector5& c,
-                                         uint active,
+                                         const thread Active5& active,
                                          float load,
                                          const thread Vector5& y0) {
     Vector5 s = {};
@@ -390,7 +367,7 @@ static inline Vector5 descend_on_pyramid(const thread Matrix5& H,
         const uint n = g == 1u ? 1u : 2u;
         float largest = 0;
         for (uint k = first; k < first + n; k++) {
-            largest = max(largest, ((active >> k) & 1u) != 0u ? H.m[k * 5u + k] : 0.0f);
+            largest = max(largest, active.v[k] ? H.m[k * 5u + k] : 0.0f);
         }
         const float scale = largest > 0 ? sqrt(largest) : 1.0f;
         w[g] = 1.0f / scale;
@@ -407,7 +384,7 @@ static inline Vector5 descend_on_pyramid(const thread Matrix5& H,
             Hu.m[k * 5u + l] = H.m[k * 5u + l] / (s.v[k] * s.v[l]);
             row_sum += abs(Hu.m[k * 5u + l]);
         }
-        lipschitz = max(lipschitz, ((active >> k) & 1u) != 0u ? row_sum : 0.0f);
+        lipschitz = max(lipschitz, active.v[k] ? row_sum : 0.0f);
         cu.v[k] = c.v[k] / s.v[k];
         u.v[k] = y0.v[k] * s.v[k];
     }
@@ -421,7 +398,7 @@ static inline Vector5 descend_on_pyramid(const thread Matrix5& H,
             for (uint l = 0; l < 5u; l++) {
                 gradient += Hu.m[k * 5u + l] * z.v[l];
             }
-            next.v[k] = ((active >> k) & 1u) != 0u ? z.v[k] - gradient / lipschitz : 0.0f;
+            next.v[k] = active.v[k] ? z.v[k] - gradient / lipschitz : 0.0f;
         }
         project_to_cone(next, w, load);
         const float r0 = length(float2(next.v[0] - z.v[0], next.v[1] - z.v[1])) * w[0];
@@ -465,49 +442,40 @@ static inline Vector5 solve_angular_block(const thread Matrix5& H0,
                                           float relaxation, thread float& multiplier) {
     const float load = max(load_in, 0.0f);
     // Without load the cone is a point: every impulse of the block is zero.
-    if (!(load > 0.0f)) {
-        multiplier = 0.0f;
+    if (!(load > 0)) {
+        multiplier = 0;
         return Vector5{};
     }
     Vector5 mu = {};
-    float largest = 0.0f;
+    Matrix5 H = H0;
+    Vector5 gradient = g0;
+    float largest = 0;
     for (uint k = 0; k < 5u; k++) {
         mu.v[k] = max(mu_in.v[k], 0.0f);
-        largest = max(largest, H0.m[k * 5u + k]);
+        largest = max(largest, H.m[k * 5u + k]);
     }
-    uint active = 0u;
+    Active5 active = {};
     Vector5 compliance = {};
     for (uint k = 0; k < 5u; k++) {
-        if (mu.v[k] > 0.0f && H0.m[k * 5u + k] > 1e-12f * largest) {
-            active |= 1u << k;
-        }
+        active.v[k] = mu.v[k] > 0 && H.m[k * 5u + k] > 1e-12f * largest;
         compliance.v[k] = 0.0f;
     }
-    Vector5 y = {};
+    Vector5 y0 = {}, c = {}, y = {};
     BallSolve region;
     if (spectral_block) {
-        Vector5 c = {};
         // In y = lambda / mu the right side is mu (g - H lambda), over the active rows.
         for (uint k = 0; k < 5u; k++) {
             float v = g0.v[k];
             for (uint l = 0; l < 5u; l++) {
-                v -= H0.m[k * 5u + l] * (((active >> l) & 1u) != 0u ? lambda.v[l] : 0.0f);
+                v -= H0.m[k * 5u + l] * (active.v[l] ? lambda.v[l] : 0.0f);
             }
-            c.v[k] = ((active >> k) & 1u) != 0u ? v * mu.v[k] : 0.0f;
+            c.v[k] = active.v[k] ? v * mu.v[k] : 0.0f;
         }
         region = solve_in_ball(spectrum, c, load, multiplier);
     } else {
-        Matrix5 H = H0;
-        Vector5 gradient = g0;
-        Vector5 y0 = {}, c = {};
         for (uint k = 0; k < 5u; k++) {
-            H.m[k * 5u + k] += compliance.v[k];
-            gradient.v[k] += compliance.v[k] * lambda.v[k];
-        }
-        for (uint k = 0; k < 5u; k++) {
-            const bool ak = ((active >> k) & 1u) != 0u;
-            y0.v[k] = ak ? lambda.v[k] / mu.v[k] : 0.0f;
-            gradient.v[k] = ak ? gradient.v[k] * mu.v[k] : 0.0f;
+            y0.v[k] = active.v[k] ? lambda.v[k] / mu.v[k] : 0.0f;
+            gradient.v[k] = active.v[k] ? gradient.v[k] * mu.v[k] : 0.0f;
             for (uint l = 0; l < 5u; l++) {
                 H.m[k * 5u + l] *= mu.v[k] * mu.v[l];
             }
@@ -517,7 +485,7 @@ static inline Vector5 solve_angular_block(const thread Matrix5& H0,
             for (uint l = 0; l < 5u; l++) {
                 v -= H.m[k * 5u + l] * y0.v[l];
             }
-            c.v[k] = ((active >> k) & 1u) != 0u ? v : 0.0f;
+            c.v[k] = active.v[k] ? v : 0.0f;
         }
         region = trust_region(H, c, active, load, lambda, mu_in, multiplier);
     }
@@ -534,7 +502,7 @@ static inline Vector5 solve_angular_block(const thread Matrix5& H0,
     }
     if (relaxation != 1.0f) {
         for (uint k = 0; k < 5u; k++) {
-            y.v[k] = ((active >> k) & 1u) != 0u ? step.v[k] / mu_in.v[k] : 0.0f;
+            y.v[k] = active.v[k] ? step.v[k] / mu_in.v[k] : 0.0f;
         }
         project_to_cone(y, float3(1.0f), load);
         for (uint k = 0; k < 5u; k++) {
@@ -542,7 +510,7 @@ static inline Vector5 solve_angular_block(const thread Matrix5& H0,
         }
     }
     for (uint k = 0; k < 5u; k++) {
-        y.v[k] = ((active >> k) & 1u) != 0u ? lambda.v[k] / mu_in.v[k] : 0.0f;
+        y.v[k] = active.v[k] ? lambda.v[k] / mu_in.v[k] : 0.0f;
     }
     project_to_cone(y, float3(1.0f), load);
     for (uint k = 0; k < 5u; k++) {
@@ -557,9 +525,8 @@ static inline Vector5 solve_angular_block(const thread Matrix5& H0,
             hs += H0.m[k * 5u + l] * shift.v[l];
             hp += H0.m[k * 5u + l] * step.v[l];
         }
-        const float ck = spectral_block ? 0.0f : compliance.v[k];
-        slope += step.v[k] * (g0.v[k] + hs + ck * (lambda.v[k] + shift.v[k]));
-        curvature += step.v[k] * (hp + ck * step.v[k]);
+        slope += step.v[k] * (g0.v[k] + hs + compliance.v[k] * (lambda.v[k] + shift.v[k]));
+        curvature += step.v[k] * (hp + compliance.v[k] * step.v[k]);
     }
     const float t = slope < 0 ? (curvature > -slope ? -slope / curvature : 1.0f) : 0.0f;
     Vector5 out = {};
@@ -1223,11 +1190,11 @@ struct Solve {
                 // Articulated torsional and rolling friction: after the sliding pair, Steel's
                 // block over sliding, spin and rolling together.
                 const float4 angular = rows[o + row_angular + 2u];
-                const Vector5 old = {{lambda.y, lambda.z, angular.x, angular.y, angular.z}};
-                if (pooled > 0.0f || lambda.y != 0.0f || lambda.z != 0.0f
-                    || angular.x != 0.0f || angular.y != 0.0f || angular.z != 0.0f) {
-                    Vector5 solved = {};
+                if (pooled > 0.0f || lambda.y != 0.0f || lambda.z != 0.0f || angular.x != 0.0f || angular.y != 0.0f
+                    || angular.z != 0.0f) {
+                    const Vector5 old = {{lambda.y, lambda.z, angular.x, angular.y, angular.z}};
                     float multiplier = 0.0f;
+                    Vector5 solved = {};
                     if (pooled > 0.0f) {
                         // The block's response: the upper triangle, row by row, in four records.
                         const float4 h0 = rows[o + EO], h1 = rows[o + EO + 1u], h2 = rows[o + EO + 2u],
@@ -1252,20 +1219,20 @@ struct Solve {
                         Spectrum5 spectrum;
                         if (spectral_block) {
                             // Five eigenvalues, then the eigenvectors, in eight records after the response.
-                            const float4 r0 = rows[o + EO + 4u], r1 = rows[o + EO + 5u];
-                            const float4 r2s = rows[o + EO + 6u], r3 = rows[o + EO + 7u];
-                            const float4 r4 = rows[o + EO + 8u], r5 = rows[o + EO + 9u];
-                            const float4 r6 = rows[o + EO + 10u], r7 = rows[o + EO + 11u];
-                            spectrum.values[0] = r0.x; spectrum.values[1] = r0.y;
-                            spectrum.values[2] = r0.z; spectrum.values[3] = r0.w;
-                            spectrum.values[4] = r1.x;
-                            spectrum.vectors[0] = r1.y; spectrum.vectors[1] = r1.z; spectrum.vectors[2] = r1.w;
-                            spectrum.vectors[3] = r2s.x; spectrum.vectors[4] = r2s.y; spectrum.vectors[5] = r2s.z; spectrum.vectors[6] = r2s.w;
-                            spectrum.vectors[7] = r3.x; spectrum.vectors[8] = r3.y; spectrum.vectors[9] = r3.z; spectrum.vectors[10] = r3.w;
-                            spectrum.vectors[11] = r4.x; spectrum.vectors[12] = r4.y; spectrum.vectors[13] = r4.z; spectrum.vectors[14] = r4.w;
-                            spectrum.vectors[15] = r5.x; spectrum.vectors[16] = r5.y; spectrum.vectors[17] = r5.z; spectrum.vectors[18] = r5.w;
-                            spectrum.vectors[19] = r6.x; spectrum.vectors[20] = r6.y; spectrum.vectors[21] = r6.z; spectrum.vectors[22] = r6.w;
-                            spectrum.vectors[23] = r7.x; spectrum.vectors[24] = r7.y;
+                            const float4 r0 = rows[o + EO + 4u], r1 = rows[o + EO + 5u], r2s = rows[o + EO + 6u],
+                                         r3 = rows[o + EO + 7u], r4 = rows[o + EO + 8u], r5 = rows[o + EO + 9u],
+                                         r6 = rows[o + EO + 10u], r7 = rows[o + EO + 11u];
+                            spectrum.values[0] = r0.x; spectrum.values[1] = r0.y; spectrum.values[2] = r0.z;
+                            spectrum.values[3] = r0.w; spectrum.values[4] = r1.x;
+                            spectrum.vectors[0] = r1.y;  spectrum.vectors[1] = r1.z;  spectrum.vectors[2] = r1.w;
+                            spectrum.vectors[3] = r2s.x; spectrum.vectors[4] = r2s.y; spectrum.vectors[5] = r2s.z;
+                            spectrum.vectors[6] = r2s.w; spectrum.vectors[7] = r3.x;  spectrum.vectors[8] = r3.y;
+                            spectrum.vectors[9] = r3.z;  spectrum.vectors[10] = r3.w; spectrum.vectors[11] = r4.x;
+                            spectrum.vectors[12] = r4.y; spectrum.vectors[13] = r4.z; spectrum.vectors[14] = r4.w;
+                            spectrum.vectors[15] = r5.x; spectrum.vectors[16] = r5.y; spectrum.vectors[17] = r5.z;
+                            spectrum.vectors[18] = r5.w; spectrum.vectors[19] = r6.x; spectrum.vectors[20] = r6.y;
+                            spectrum.vectors[21] = r6.z; spectrum.vectors[22] = r6.w; spectrum.vectors[23] = r7.x;
+                            spectrum.vectors[24] = r7.y;
                         }
                         solved = solve_angular_block(H, spectrum, g, mu5, old, pooled, params.relaxation, multiplier);
                     }
@@ -1286,7 +1253,7 @@ struct Solve {
                     lambda.z = solved.v[1];
                     rows[o + row_angular + 2u] = float4(solved.v[2], solved.v[3], solved.v[4], multiplier);
                 } else if (angular.w != 0.0f) {
-                    rows[o + row_angular + 2u].w = 0.0f;
+                    rows[o + row_angular + 2u] = float4(0.0f);
                 }
             }
             rows[o + 6u] = lambda;

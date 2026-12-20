@@ -363,6 +363,61 @@ final class ColoredContactDetectionTests: XCTestCase {
         }
     }
 
+    func testReductionHashTablePreservesDistinctGridCellsAndEliminatesClusterInteriors() throws {
+        // 1. 120 distinct packed cells (cx = 3 + 8i for i in 0..<8, cy in 24..<39) in one unit > 32 contacts.
+        //    Tests high-bit mixing of cy (bits 11..16) before masking by (rh - 1).
+        var gridInput = ColoredSceneInput(name: "reduction-grid-120")
+        gridInput.gravity = .zero
+        gridInput.substeps = 1
+        gridInput.options.contactReductionPolicy = .spatialExtremes
+        gridInput.options.bodyPairCellSize = 0.06
+        gridInput.options.maxContacts = 256
+        gridInput.bodies = [body(at: SIMD3(0, 0, 0.049))]
+        var plane = ColoredSceneInput.plane(friction: 0)
+        plane.group = 1
+        gridInput.shapes = [plane]
+        let cell = 0.06
+        for i in 0..<8 {
+            let cx = Double(3 + 8 * i)
+            for j in 0..<15 {
+                let cy = Double(24 + j)
+                var s = gridInput.sphere(body: 0, pose: .init(position: SIMD3((cx + 0.5) * cell, (cy + 0.5) * cell, 0)), radius: 0.05, friction: 0)
+                s.group = 1
+                gridInput.shapes.append(s)
+            }
+        }
+        let (gridSolver, gridRef) = try solvers(gridInput, comparing: "REDUCE_RUNS")
+        try compareFrame(gridSolver, gridRef)
+        XCTAssertEqual(gridSolver.statistics.peakDetectedContacts, 120)
+        XCTAssertEqual(gridSolver.statistics.contacts, gridRef.statistics.contacts)
+        XCTAssertEqual(gridSolver.statistics.colors, gridRef.statistics.colors)
+
+        // 2. 80 contacts sharing one spatial cell in a single large unit (> 64 contacts) to exercise
+        //    the hash-table probe path and verify a single canonical leader eliminates interior points.
+        var clusterInput = ColoredSceneInput(name: "reduction-cluster-80")
+        clusterInput.gravity = .zero
+        clusterInput.substeps = 1
+        clusterInput.options.contactReductionPolicy = .spatialExtremes
+        clusterInput.options.bodyPairCellSize = 1
+        clusterInput.options.maxContacts = 256
+        clusterInput.bodies = [body(at: SIMD3(0, 0, 0.049))]
+        clusterInput.shapes = [plane]
+        for k in 0..<80 {
+            let x = 0.001 + Double(k % 10) * 0.002
+            let y = 0.001 + Double(k / 10) * 0.002
+            var s = clusterInput.sphere(body: 0, pose: .init(position: SIMD3(x, y, 0)), radius: 0.05, friction: 0)
+            s.group = 1
+            clusterInput.shapes.append(s)
+        }
+        let (clusterSolver, clusterRef) = try solvers(clusterInput, comparing: "REDUCE_RUNS")
+        try compareFrame(clusterSolver, clusterRef)
+        XCTAssertEqual(clusterSolver.statistics.peakDetectedContacts, 80)
+        XCTAssertEqual(clusterSolver.statistics.contacts, clusterRef.statistics.contacts)
+        // With 1 moving body on a plane, each surviving contact needs its own color.
+        XCTAssertLessThanOrEqual(clusterSolver.statistics.colors, 7)
+        XCTAssertEqual(clusterSolver.statistics.colors, clusterRef.statistics.colors)
+    }
+
     func testContactOrderAcrossTheLocalRefreshRunLimit() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let cutoff = ColoredStepCode.refreshRunsPerThread * ColoredStepCode.refreshThreads
