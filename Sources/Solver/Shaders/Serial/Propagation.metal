@@ -710,12 +710,11 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
 
     const int bodyCount = worldBodyCount[w];
     const device int4* bodies = bodyList + w * 2 * MAX_ROWS;
-    // Free-rigid-only models (1 body per articulation) or single-body worlds (when propagating every
-    // iteration) have jointShare <= 1 everywhere: Ysplit == Y, diagSplit == diag, and direct solve on v
-    // is mathematically identical to private-copy + tree propagation.
-    const uint propInterval = max(P.propagationInterval, 1u);
-    const bool unshared = (P.bodyCount == P.articulationCount) || (bodyCount == 0)
-        || (bodyCount <= 1 && propInterval <= 1u);
+    // Free-rigid-only models (1 body per articulation) or single-body worlds have jointShare <= 1
+    // everywhere: Ysplit == Y, diagSplit == diag, and direct solve on v is mathematically identical
+    // to private-copy + tree propagation. (propagation_interval only defers RodTree propagation,
+    // matching Newton.)
+    const bool unshared = (P.bodyCount == P.articulationCount) || (bodyCount <= 1);
     const bool useTGV = (nD <= PROP_TG_V_FLOATS);
     const bool useTGLambda = (m <= PROP_TG_LAMBDA_FLOATS);
 
@@ -985,11 +984,9 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
     const bool activeWorker = (propSolveLanes == 1) ? (tid == 0u) : (simdInTg == 0u);
     const uint workerLane = (propSolveLanes == 1) ? 0u : lane;
 
-    bool needPropReset = true;
     for (uint iter = 0; iter < iterations; iter++) {
         float sweepMaxDv = 0.0f;
-        const bool doPropagate = (((iter + 1u) % propInterval) == 0u) || (iter + 1u == iterations);
-        const bool record = iter + 1 == iterations || (doPropagate && P.convergenceEpsilon > 0.0f);
+        const bool record = iter + 1 == iterations || P.convergenceEpsilon > 0.0f;
 
         // Dense rows: limits, drives and same-articulation contacts.
         if (denseStart < denseEnd) {
@@ -1014,59 +1011,56 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         }
 
-        // Propagation rows: private body copies, split-response solve, and periodic tree propagation.
+        // Propagation rows: private body copies, split-response solve, and per-sweep tree propagation.
         if (propStart < propEnd) {
             const bool tgProp = useTGAll && useTGBodyVel;
-            if (needPropReset) {
-                if (tgProp) {
-                    if (bodyCount < int(simdCount)) {
-                        for (int b = 0; b < bodyCount; b++) {
-                            int4 entry = bodies[b];
-                            int srcBase = entry.y - dofBase;
-                            int dstBase = (entry.x - bodyBase) * BLOCK_DOFS;
-                            int width = entry.z;
-                            for (int d = int(tid); d < width; d += int(threads))
-                                sBodyVel[dstBase + d] = sV[srcBase + d];
-                        }
-                    } else {
-                        for (int b = int(simdInTg); b < bodyCount; b += int(simdCount)) {
-                            int4 entry = bodies[b];
-                            int srcBase = entry.y - dofBase;
-                            int dstBase = (entry.x - bodyBase) * BLOCK_DOFS;
-                            int width = entry.z;
-                            for (int d = int(lane); d < width; d += 32)
-                                sBodyVel[dstBase + d] = sV[srcBase + d];
-                        }
+            if (tgProp) {
+                if (bodyCount < int(simdCount)) {
+                    for (int b = 0; b < bodyCount; b++) {
+                        int4 entry = bodies[b];
+                        int srcBase = entry.y - dofBase;
+                        int dstBase = (entry.x - bodyBase) * BLOCK_DOFS;
+                        int width = entry.z;
+                        for (int d = int(tid); d < width; d += int(threads))
+                            sBodyVel[dstBase + d] = sV[srcBase + d];
                     }
                 } else {
-                    if (bodyCount < int(simdCount)) {
-                        for (int b = 0; b < bodyCount; b++) {
-                            int4 entry = bodies[b];
-                            int srcBase = entry.y - dofBase;
-                            int dstBase = entry.x * BLOCK_DOFS;
-                            int width = entry.z;
-                            for (int d = int(tid); d < width; d += int(threads))
-                                bodyVelocity[dstBase + d] = useTGAll ? sV[srcBase + d] : vDev[srcBase + d];
-                        }
-                    } else {
-                        for (int b = int(simdInTg); b < bodyCount; b += int(simdCount)) {
-                            int4 entry = bodies[b];
-                            int srcBase = entry.y - dofBase;
-                            int dstBase = entry.x * BLOCK_DOFS;
-                            int width = entry.z;
-                            for (int d = int(lane); d < width; d += 32)
-                                bodyVelocity[dstBase + d] = useTGAll ? sV[srcBase + d] : vDev[srcBase + d];
-                        }
+                    for (int b = int(simdInTg); b < bodyCount; b += int(simdCount)) {
+                        int4 entry = bodies[b];
+                        int srcBase = entry.y - dofBase;
+                        int dstBase = (entry.x - bodyBase) * BLOCK_DOFS;
+                        int width = entry.z;
+                        for (int d = int(lane); d < width; d += 32)
+                            sBodyVel[dstBase + d] = sV[srcBase + d];
                     }
                 }
-                for (int i = propStart + int(tid); i < propEnd; i += int(threads)) {
-                    uint gi = base + i;
-                    if (slotBody[gi].x != PROP_DENSE)
-                        lambdaStart[gi] = useTGAll ? sLambda[i] : rowLambda[gi];
+            } else {
+                if (bodyCount < int(simdCount)) {
+                    for (int b = 0; b < bodyCount; b++) {
+                        int4 entry = bodies[b];
+                        int srcBase = entry.y - dofBase;
+                        int dstBase = entry.x * BLOCK_DOFS;
+                        int width = entry.z;
+                        for (int d = int(tid); d < width; d += int(threads))
+                            bodyVelocity[dstBase + d] = useTGAll ? sV[srcBase + d] : vDev[srcBase + d];
+                    }
+                } else {
+                    for (int b = int(simdInTg); b < bodyCount; b += int(simdCount)) {
+                        int4 entry = bodies[b];
+                        int srcBase = entry.y - dofBase;
+                        int dstBase = entry.x * BLOCK_DOFS;
+                        int width = entry.z;
+                        for (int d = int(lane); d < width; d += 32)
+                            bodyVelocity[dstBase + d] = useTGAll ? sV[srcBase + d] : vDev[srcBase + d];
+                    }
                 }
-                needPropReset = false;
-                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
             }
+            for (int i = propStart + int(tid); i < propEnd; i += int(threads)) {
+                uint gi = base + i;
+                if (slotBody[gi].x != PROP_DENSE)
+                    lambdaStart[gi] = useTGAll ? sLambda[i] : rowLambda[gi];
+            }
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
             if (activeWorker) {
                 for (int i = propStart; i < propEnd;) {
@@ -1104,41 +1098,38 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
                 }
             }
 
-            if (doPropagate) {
-                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
-                // Precompute impulse deltas into lambdaStart (dense slots stay 0.0f).
-                bool localAnyDelta = false;
-                for (int i = propStart + int(tid); i < propEnd; i += int(threads)) {
-                    uint gi = base + i;
-                    if (slotBody[gi].x != PROP_DENSE) {
-                        float cur = useTGAll ? sLambda[i] : rowLambda[gi];
-                        float dl = cur - lambdaStart[gi];
-                        lambdaStart[gi] = dl;
-                        if (dl != 0.0f)
-                            localAnyDelta = true;
-                    }
+            // Precompute impulse deltas into lambdaStart (dense slots stay 0.0f).
+            bool localAnyDelta = false;
+            for (int i = propStart + int(tid); i < propEnd; i += int(threads)) {
+                uint gi = base + i;
+                if (slotBody[gi].x != PROP_DENSE) {
+                    float cur = useTGAll ? sLambda[i] : rowLambda[gi];
+                    float dl = cur - lambdaStart[gi];
+                    lambdaStart[gi] = dl;
+                    if (dl != 0.0f)
+                        localAnyDelta = true;
                 }
-                uint simdAny = uint(simd_any(localAnyDelta));
-                if (lane == 0)
-                    tgAnyDelta[simdInTg] = simdAny;
-                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            }
+            uint simdAny = uint(simd_any(localAnyDelta));
+            if (lane == 0)
+                tgAnyDelta[simdInTg] = simdAny;
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
-                uint anyDelta = 0u;
-                for (uint s = 0; s < simdCount; s++)
-                    anyDelta |= tgAnyDelta[s];
-                if (anyDelta != 0u) {
-                    // Tree propagation: the interval's accumulated impulse change with the exact response.
-                    if (useTGAll) {
-                        steel_prop_apply_rows(w, P.worldCount, dofBase, nD, artCount, tid, threads, rowY, sV,
-                                              rowsByArticulation, dofArticulation, artDofStart, lambdaStart);
-                    } else {
-                        steel_prop_apply_rows(w, P.worldCount, dofBase, nD, artCount, tid, threads, rowY, vDev,
-                                              rowsByArticulation, dofArticulation, artDofStart, lambdaStart);
-                    }
-                    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            uint anyDelta = 0u;
+            for (uint s = 0; s < simdCount; s++)
+                anyDelta |= tgAnyDelta[s];
+            if (anyDelta != 0u) {
+                // Tree propagation: this sweep's impulse change with the exact response.
+                if (useTGAll) {
+                    steel_prop_apply_rows(w, P.worldCount, dofBase, nD, artCount, tid, threads, rowY, sV,
+                                          rowsByArticulation, dofArticulation, artDofStart, lambdaStart);
+                } else {
+                    steel_prop_apply_rows(w, P.worldCount, dofBase, nD, artCount, tid, threads, rowY, vDev,
+                                          rowsByArticulation, dofArticulation, artDofStart, lambdaStart);
                 }
-                needPropReset = true;
+                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
             }
         }
 
@@ -1170,15 +1161,15 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
                 }
             }
 #endif
-            if (doPropagate && P.convergenceEpsilon > 0.0f) {
+            if (P.convergenceEpsilon > 0.0f) {
                 float maxDv = (propSolveLanes == 1) ? sweepMaxDv : simd_max(sweepMaxDv);
                 if (workerLane == 0u)
                     tgSweepMaxDv = maxDv;
             }
         }
-        if ((doPropagate && P.convergenceEpsilon > 0.0f) || iter + 1 < iterations)
+        if (P.convergenceEpsilon > 0.0f || iter + 1 < iterations)
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-        if (doPropagate && P.convergenceEpsilon > 0.0f && tgSweepMaxDv <= P.convergenceEpsilon)
+        if (P.convergenceEpsilon > 0.0f && tgSweepMaxDv <= P.convergenceEpsilon)
             break;
     }
 

@@ -2772,7 +2772,12 @@ extension SteelCPUSolver {
                     // propagation row (the tree propagation), then velocity limits.
                     var startLambda = [Float](repeating: 0, count: m)
                     let bodies = propagationBodies[w]
-                    let propInterval = max(options.propagationInterval, 1)
+                    // Newton defers propagation only on rod-tree workloads; non-rod articulations
+                    // and free bodies always propagate after every sweep.
+                    let deferPropagation = SteelMetalRodTree.isEligible(
+                        model: model, options: options, response: articulatedContactResponse,
+                        observables: options.observables)
+                    let propInterval = deferPropagation ? max(options.propagationInterval, 1) : 1
                     var needPropReset = true
                     for iter in 0..<iterations {
                         var i = 0

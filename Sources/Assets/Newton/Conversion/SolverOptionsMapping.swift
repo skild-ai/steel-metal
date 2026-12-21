@@ -26,7 +26,9 @@ extension SteelScene {
     var requiresImmediateClosures: Bool {
         let metal = document.metalSolver
         let warmStart = metal?["closureWarmStart"]?.boolValue ?? solver.bool("closure_warmstart") ?? false
-        let directLoop = metal?["closureDirectSolve"]?.boolValue ?? solver.bool("direct_loop_closure") ?? false
+        let directLoop = metal?["closureDirectSolve"]?.boolValue
+            ?? solver.bool("direct_loop_closure")
+            ?? (solver.string("closure_direct_factor") == "sparse")
         let requiresImmediate = warmStart || directLoop
             || metal?["closureEigenbasis"]?.boolValue == true
         return requiresImmediate && joints.articulation.contains { $0 < 0 }
@@ -382,6 +384,13 @@ extension SceneCompiler {
         o.restitutionCombine = try combine("restitution_combine")
         o.contactWarmStart = bool("contact_warmstart") ?? false
         o.closureWarmStart = bool("closure_warmstart") ?? false
+        if let rawDirectFactor = raw["closure_direct_factor"], !rawDirectFactor.isNull {
+            switch rawDirectFactor.stringValue {
+            case "sparse": o.closureDirectSolve = true
+            case "none": o.closureDirectSolve = false
+            default: try reject("closure_direct_factor", "expected \"sparse\" or \"none\"")
+            }
+        }
         if let rawDirect = raw["direct_loop_closure"], !rawDirect.isNull {
             if let flag = rawDirect.boolValue {
                 o.closureDirectSolve = flag
@@ -389,11 +398,12 @@ extension SceneCompiler {
                 try reject("direct_loop_closure", "expected a boolean")
             }
         }
-        if let rawRankFloor = raw["closure_rank_floor"], !rawRankFloor.isNull {
-            if let floor = rawRankFloor.doubleValue, floor.isFinite, floor >= 0 {
+        if let rawPivotFloor = raw["closure_direct_pivot_floor"] ?? raw["closure_rank_floor"], !rawPivotFloor.isNull {
+            let key = raw["closure_direct_pivot_floor"] != nil ? "closure_direct_pivot_floor" : "closure_rank_floor"
+            if let floor = rawPivotFloor.doubleValue, floor.isFinite, floor >= 0 {
                 o.closureDirectPivotFloor = Float(floor)
             } else {
-                try reject("closure_rank_floor", "must be finite and nonnegative")
+                try reject(key, "must be finite and nonnegative")
             }
         }
         o.contactWarmStartDecay = Float(number("contact_warmstart_decay") ?? 1)
@@ -433,7 +443,8 @@ extension SceneCompiler {
             "articulated_contact_response", "contact_response", "drive_mode", "enable_joint_limits",
             "enable_joint_velocity_limits", "enable_restitution", "friction_mode", "friction_anchor_beta",
             "friction_combine", "restitution_combine", "contact_warmstart", "contact_warmstart_decay",
-            "closure_warmstart", "direct_loop_closure", "closure_rank_floor", "propagation_interval",
+            "closure_warmstart", "direct_loop_closure", "closure_direct_factor",
+            "closure_rank_floor", "closure_direct_pivot_floor", "propagation_interval",
             "contact_torsion_device", "contact_compliance", "enable_joint_friction", "nesterov_momentum",
         ]
         for key in raw.keys.sorted() where !mapped.contains(key) && !SteelDefaults.nonPhysical.contains(key) {

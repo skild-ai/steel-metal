@@ -2133,8 +2133,10 @@ final class SteelCableTests: XCTestCase {
             gpu5.download(into: &sGpu5)
             for _ in 0..<15 { try cpu5.stepChecked(&sCpu5, dt: dt) }
 
+            // Non-RodTree articulations always propagate every sweep (matching Newton, which defers
+            // propagation only on rod trees), so propagationInterval = 5 matches interval = 1 and CPU.
             let diff1vs5 = zip(sGpu1.qd, sGpu5.qd).map { abs($0 - $1) }.max() ?? 0
-            XCTAssertGreaterThan(diff1vs5, 1e-4, "Propagation.metal propagationInterval=5 must differ from interval=1")
+            XCTAssertLessThan(diff1vs5, 1e-6, "Non-RodTree Propagation.metal must propagate every sweep regardless of propagationInterval")
 
             for i in sCpu5.q.indices {
                 XCTAssertEqual(sGpu5.q[i], sCpu5.q[i], accuracy: 5e-4, "Propagation.metal q[\(i)] parity mismatch")
@@ -2142,6 +2144,69 @@ final class SteelCableTests: XCTestCase {
             for i in sCpu5.qd.indices {
                 XCTAssertEqual(sGpu5.qd[i], sCpu5.qd[i], accuracy: 5e-3, "Propagation.metal qd[\(i)] parity mismatch")
             }
+        }
+    }
+
+    /// Regression test for deterministic RodTree warm-start seeding when multiple contact pairs share
+    /// the same `(localA, localB)` key (e.g. cable segments touching both the ground plane and a
+    /// flush static box, so both pairs map to `(-1, b)`). Repeated Metal GPU runs must produce
+    /// bit-identical trajectories and match CPU.
+    func testRodTreeWarmStartDeterministicUnderSharedBodyKeys() throws {
+        var desc = SceneDescription(name: "rod_warm_shared_keys")
+        desc.gravity = SIMD3(0, 0, -9.81)
+        desc.shapes.append(.ground(friction: 0.7))
+        // Add a second static box flush with the ground plane so every resting segment produces
+        // two distinct contact pairs sharing key (-1, b) in the same collect tile.
+        desc.shapes.append(SceneDescription.Shape(
+            name: "flush_box",
+            body: nil,
+            pose: ScenePose(position: SIMD3(0.2, 0.0, -0.05)),
+            geometry: .box(halfExtents: SIMD3(1.0, 1.0, 0.05)),
+            material: .init(friction: 0.7)))
+        desc.solver.articulatedContactResponse = .propagation
+        let mat = SceneDescription.CableMaterial(
+            stretchRigidity: 2e4, bendRigidity: 2.0, twistRigidity: 2.0,
+            stretchDamping: 0.5, bendDamping: 0.08, twistDamping: 0.08
+        )
+        let pts = (0...6).map { i in SIMD3<Double>(Double(i) * 0.07, 0.0, 0.014) }
+        _ = desc.addCable(name: "rod", points: pts, pinStart: false, radius: 0.015, density: 1200, material: mat, friction: 0.7)
+
+        let compiled = try SceneCompiler.compile(desc, options: SceneCompileOptions(contacts: .builtIn))
+        var opts = compiled.options
+        opts.iterations = 8
+        opts.contactWarmStart = true
+        opts.contactWarmStartDecay = 0.85
+
+        let dt: Float = 1.0 / 240.0
+        func runMetal() throws -> SteelState {
+            let gpu = try SteelMetalSolver(
+                model: compiled.model, options: opts, capacity: compiled.capacity,
+                articulatedContactResponse: .propagation)
+            XCTAssertNotNil(gpu.rodTree)
+            var s = compiled.initialState
+            gpu.upload(s, resetSolverHistory: true)
+            try gpu.run(steps: 25, dt: dt)
+            gpu.download(into: &s)
+            return s
+        }
+
+        let run1 = try runMetal()
+        let run2 = try runMetal()
+        let run3 = try runMetal()
+        XCTAssertEqual(run1.q, run2.q, "RodTree warm-start with shared (-1, b) keys must be bit-deterministic across runs")
+        XCTAssertEqual(run1.qd, run2.qd, "RodTree warm-start qd must be bit-deterministic across runs")
+        XCTAssertEqual(run1.q, run3.q, "RodTree warm-start q must be bit-deterministic across runs (3rd run)")
+
+        let cpu = SteelCPUSolver(
+            model: compiled.model, options: opts, capacity: compiled.capacity,
+            articulatedContactResponse: .propagation)
+        var sCpu = compiled.initialState
+        for _ in 0..<25 { try cpu.stepChecked(&sCpu, dt: dt) }
+        let gpuBodies = cpu.worldBodyStates(run1)
+        let cpuBodies = cpu.worldBodyStates(sCpu)
+        for b in 0..<gpuBodies.count {
+            let dp = simd_length(gpuBodies[b].pose.position - cpuBodies[b].pose.position)
+            XCTAssertLessThan(dp, 2e-3, "RodTree warm-start CPU/Metal mismatch on body \(b): \(dp)")
         }
     }
 }

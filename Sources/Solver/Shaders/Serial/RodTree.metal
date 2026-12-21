@@ -1592,6 +1592,47 @@ kernel void steel_rod_aba_chunks_fwd(constant Params& P [[buffer(0)]],
     }
 }
 
+static inline float4 rod_claim_warm_seed(int headK, int localA, int localB, float3 worldPos,
+                                         float3 t1, float3 t2, float mu, uint w,
+                                         constant Params& P, device RodWarmEntry* warmEntries) {
+    int best = -1;
+    float bestD2 = 0.0004f;
+    for (int k = headK; k >= 0; ) {
+        uint wSlot = uint(k) * P.worldCount + w;
+        int4 key = warmEntries[wSlot].key;
+        int nextK = key.w;
+        if (key.z == 1 && key.x == localA && key.y == localB) {
+            float3 dp = worldPos - warmEntries[wSlot].posAndLamN.xyz;
+            float d2 = dot(dp, dp);
+            if (d2 < bestD2 || (d2 == bestD2 && k > best)) {
+                bestD2 = d2;
+                best = k;
+            }
+        }
+        k = nextK;
+    }
+    if (best < 0) return float4(0.0f);
+    uint bSlot = uint(best) * P.worldCount + w;
+    warmEntries[bSlot].key.z = 0;
+    float lamN0 = max(warmEntries[bSlot].posAndLamN.w * P.warmDecay, 0.0f);
+    float3 fOld = warmEntries[bSlot].worldFric.xyz * P.warmDecay;
+    float lamT1_0 = dot(fOld, t1);
+    float lamT2_0 = dot(fOld, t2);
+    float limit = mu * lamN0;
+    if (limit <= 0.0f) {
+        lamT1_0 = 0.0f;
+        lamT2_0 = 0.0f;
+    } else {
+        float mag = sqrt(lamT1_0 * lamT1_0 + lamT2_0 * lamT2_0);
+        if (mag > limit && mag > 1.0e-12f) {
+            float sc = limit / mag;
+            lamT1_0 *= sc;
+            lamT2_0 *= sc;
+        }
+    }
+    return float4(0.0f, lamN0, lamT1_0, lamT2_0);
+}
+
 // ════════════════════════════════════════════════════════════════════════
 // Kernel 2: Coalesced 128-pair-tiled parallel contact collection
 // ════════════════════════════════════════════════════════════════════════
@@ -1635,6 +1676,8 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
         return;
 
     threadgroup atomic_int tgWarmHead[ROD_WARM_HASH_BUCKETS]; // 8 KB
+    threadgroup atomic_uint tgWarmBucketCount[ROD_WARM_HASH_BUCKETS]; // 8 KB
+    threadgroup atomic_uint tgAnyContended;
     threadgroup uint tgSimdCounts[4];
 
     const uint maxUnitsPerWorld = collectConfig.x;
@@ -1662,8 +1705,12 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
         }
     }
     if (useWarm && prevWarmCount > 0) {
+        if (tid == 0u) {
+            atomic_store_explicit(&tgAnyContended, 0u, memory_order_relaxed);
+        }
         for (uint h = tid; h < ROD_WARM_HASH_BUCKETS; h += ROD_COLLECT_TG_SIZE) {
             atomic_store_explicit(&tgWarmHead[h], -1, memory_order_relaxed);
+            atomic_store_explicit(&tgWarmBucketCount[h], 0u, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int k = int(tid); k < prevWarmCount; k += int(ROD_COLLECT_TG_SIZE)) {
@@ -1680,7 +1727,6 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
     // 2. Coalesced 128-pair tiled scan: 100% coalesced pairBodyA/B + 4-byte normal.w early reject,
     //    100% load-balanced across compacted front pairs, zero spill arrays, exact ascending (pair, s) order!
     const int p0 = worldPairStart[w], p1 = worldPairStart[w + 1];
-    device atomic_int* warmWords = (device atomic_int*)warmEntries;
     uint totalDemanded = 0u;
 
     for (int pBase = p0; pBase < p1; pBase += int(ROD_COLLECT_TG_SIZE)) {
@@ -1730,8 +1776,9 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
             const int localB = (bB >= 0) ? (bB - b0) : -1;
             const float3 comA = (bA >= 0) ? bodyComWorld[bA].xyz : float3(0.0f);
             const float3 comB = (bB >= 0) ? bodyComWorld[bB].xyz : float3(0.0f);
+            const uint warmBucket = rod_warm_hash(localA, localB);
             const int warmHeadBucket = (useWarm && prevWarmCount > 0)
-                ? atomic_load_explicit(&tgWarmHead[rod_warm_hash(localA, localB)], memory_order_relaxed) : -1;
+                ? atomic_load_explicit(&tgWarmHead[warmBucket], memory_order_relaxed) : -1;
 
             uint outIdx = myOutBase;
             while (slotMask != 0u && outIdx < activeUnitsCap) {
@@ -1763,47 +1810,11 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                 const float mu = c.material.x;
                 float4 seed = float4(0.0f);
                 if (warmHeadBucket >= 0) {
-                    for (int attempt = 0; attempt < 4; ++attempt) {
-                        int best = -1;
-                        float bestD2 = 0.0004f;
-                        for (int k = warmHeadBucket; k >= 0; ) {
-                            uint wSlot = uint(k) * P.worldCount + w;
-                            int4 key = warmEntries[wSlot].key;
-                            int nextK = key.w;
-                            if (key.z == 1 && key.x == localA && key.y == localB) {
-                                float3 dp = worldPos - warmEntries[wSlot].posAndLamN.xyz;
-                                float d2 = dot(dp, dp);
-                                if (d2 < bestD2 || (d2 == bestD2 && k > best)) {
-                                    bestD2 = d2;
-                                    best = k;
-                                }
-                            }
-                            k = nextK;
-                        }
-                        if (best < 0) break;
-                        uint bSlot = uint(best) * P.worldCount + w;
-                        int claimed = atomic_exchange_explicit(warmWords + bSlot * 12u + 2u, 0, memory_order_relaxed);
-                        if (claimed == 1) {
-                            float lamN0 = max(warmEntries[bSlot].posAndLamN.w * P.warmDecay, 0.0f);
-                            float3 fOld = warmEntries[bSlot].worldFric.xyz * P.warmDecay;
-                            float lamT1_0 = dot(fOld, t1);
-                            float lamT2_0 = dot(fOld, t2);
-                            float limit = mu * lamN0;
-                            if (limit <= 0.0f) {
-                                lamT1_0 = 0.0f;
-                                lamT2_0 = 0.0f;
-                            } else {
-                                float mag = sqrt(lamT1_0 * lamT1_0 + lamT2_0 * lamT2_0);
-                                if (mag > limit && mag > 1.0e-12f) {
-                                    float sc = limit / mag;
-                                    lamT1_0 *= sc;
-                                    lamT2_0 *= sc;
-                                }
-                            }
-                            seed = float4(0.0f, lamN0, lamT1_0, lamT2_0);
-                            break;
-                        }
-                    }
+                    // Defer warm-start claim to the deterministic post-scan phase; stash worldPos
+                    // in u.solve.xyz and mark u.solve.w = 1.0f so bucket-contended pairs claim in
+                    // exact ascending (pair, slot) order.
+                    atomic_fetch_add_explicit(&tgWarmBucketCount[warmBucket], 1u, memory_order_relaxed);
+                    seed = float4(worldPos, 1.0f);
                 }
 
                 RodContactUnit u;
@@ -1845,8 +1856,44 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
         return;
     }
 
-    threadgroup_barrier(mem_flags::mem_device);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     const uint count = min(totalDemanded, activeUnitsCap);
+
+    // 2b. Deterministic warm-start seed assignment:
+    //     - Uncontended hash buckets (tgWarmBucketCount[h] == 1) claim in parallel with zero races.
+    //     - Contended hash buckets (tgWarmBucketCount[h] > 1, e.g. shared (-1, b) static pairs or
+    //       multi-shape bodies) claim in exact ascending unit order (pair, slot), matching serial scan.
+    if (useWarm && prevWarmCount > 0 && count > 0u) {
+        for (uint ui = tid; ui < count; ui += ROD_COLLECT_TG_SIZE) {
+            RodContactUnit u = units[ui * P.worldCount + w];
+            if (u.solve.w == 0.0f) continue;
+            const int localA = (u.bodies.x >= 0) ? (u.bodies.x - b0) : -1;
+            const int localB = (u.bodies.y >= 0) ? (u.bodies.y - b0) : -1;
+            const uint h = rod_warm_hash(localA, localB);
+            if (atomic_load_explicit(&tgWarmBucketCount[h], memory_order_relaxed) == 1u) {
+                const int headK = atomic_load_explicit(&tgWarmHead[h], memory_order_relaxed);
+                units[ui * P.worldCount + w].solve = rod_claim_warm_seed(
+                    headK, localA, localB, u.solve.xyz, u.tangent1.xyz, u.tangent2.xyz, u.rB.w, w, P, warmEntries);
+            } else {
+                atomic_store_explicit(&tgAnyContended, 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        if (tid == 0u && atomic_load_explicit(&tgAnyContended, memory_order_relaxed) != 0u) {
+            for (uint ui = 0u; ui < count; ++ui) {
+                RodContactUnit u = units[ui * P.worldCount + w];
+                const int localA = (u.bodies.x >= 0) ? (u.bodies.x - b0) : -1;
+                const int localB = (u.bodies.y >= 0) ? (u.bodies.y - b0) : -1;
+                const uint h = rod_warm_hash(localA, localB);
+                if (atomic_load_explicit(&tgWarmBucketCount[h], memory_order_relaxed) <= 1u) continue;
+                if (u.solve.w == 0.0f) continue;
+                const int headK = atomic_load_explicit(&tgWarmHead[h], memory_order_relaxed);
+                units[ui * P.worldCount + w].solve = rod_claim_warm_seed(
+                    headK, localA, localB, u.solve.xyz, u.tangent1.xyz, u.tangent2.xyz, u.rB.w, w, P, warmEntries);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+    }
 
     // 3. Deterministic ascending-idx linking of bodyUnitHead / unitNext / twoBodyUnits + closures on tid 0.
     if (tid == 0u) {
