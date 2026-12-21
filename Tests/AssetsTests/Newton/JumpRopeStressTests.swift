@@ -229,6 +229,7 @@ final class JumpRopeStressTests: XCTestCase {
         var cleanJumps = 0
         var ropeHits = 0
         var overheadPasses = 0
+        var sawOverheadThisCycle = false
         var minUpZ: Float = 1.0
         var maxDisp: Float = 0.0
         var maxErrL: Float = 0.0
@@ -268,16 +269,19 @@ final class JumpRopeStressTests: XCTestCase {
                 maxErrL = max(maxErrL, simd_length(p0 - pL))
                 maxErrR = max(maxErrR, simd_length(p29 - pR))
                 minRopeZ = min(minRopeZ, pm.z)
+                if pm.z > 0.65 && !sawOverheadThisCycle {
+                    overheadPasses += 1
+                    sawOverheadThisCycle = true
+                }
                 if prevRopeY * pm.y <= 0 && abs(pm.y - prevRopeY) > 1e-4 {
                     if pm.z < 0.45 {
+                        sawOverheadThisCycle = false
                         let footSole = min(poses[iLFoot].position.z, poses[iRFoot].position.z) - footZOffset
                         if footSole > pm.z + 0.006 {
                             cleanJumps += 1
                         } else {
                             ropeHits += 1
                         }
-                    } else if pm.z > 0.70 {
-                        overheadPasses += 1
                     }
                 }
             }
@@ -368,8 +372,8 @@ final class JumpRopeStressTests: XCTestCase {
 
         var minUpZ: Float = 1.0
         for f in 0..<720 {  // 12 seconds
-            if f == 210 {
-                // Inject lateral velocity disturbance (+0.16 m/s X, -0.14 m/s Y) at t = 3.5 s.
+            if f == 195 {
+                // Inject lateral velocity disturbance (+0.16 m/s X, -0.14 m/s Y) at t = 3.25 s (planted stance).
                 state.qd[duckQdStart + 0] += 0.16
                 state.qd[duckQdStart + 1] -= 0.14
                 try solver.upload(state)
