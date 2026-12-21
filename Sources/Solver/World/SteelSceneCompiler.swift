@@ -912,7 +912,8 @@ public enum SteelSceneCompiler {
         {
             contactRows = max(baseline, rowsPerPoint * producer.initialManifoldPointEstimate())
         }
-        let recommendedRowsPerWorld = max(64, contactRows + closureRows)
+        let hasMeshSDF = scene.colliders.contains { $0.collisionEnabled && $0.meshSDF != nil }
+        let recommendedRowsPerWorld = max(hasMeshSDF ? 1024 : 64, contactRows + closureRows)
         let state = SteelState(model: model)
         return SteelCompiledScene(
             model: model, initialState: state,

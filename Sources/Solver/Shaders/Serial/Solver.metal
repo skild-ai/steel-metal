@@ -231,6 +231,7 @@ struct Params {
     uint contactWarmStart;
     float convergenceEpsilon;
     uint closureEigenbasis;
+    uint propagationInterval;
 };
 
 inline bool steel_sparse_aborted(constant Params& P) {

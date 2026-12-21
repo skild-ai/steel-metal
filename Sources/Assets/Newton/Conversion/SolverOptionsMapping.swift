@@ -143,6 +143,8 @@ enum SteelDefaults {
         "torsional_rolling_friction_creep_speed": .number(0.0),
         "contact_warmstart_scale": .number(1.0),
         "direct_loop_closure": .bool(false),
+        "closure_rank_floor": .number(1e-4),
+        "propagation_interval": .number(1),
     ]
 
     static func matches(_ value: JSONValue, _ def: Value) -> Bool {
@@ -161,7 +163,6 @@ enum SteelDefaults {
         "propagation_constraint_max", "warn_constraint_overflow", "row_watermark", "parallel_tree",
         "reuse_kinematics", "use_parallel_streams", "double_buffer",
         "propagation_cached_response", "propagation_cached_response_body_max",
-        "propagation_interval", "closure_rank_floor",
     ]
 }
 
@@ -311,7 +312,10 @@ extension SceneCompiler {
         }
         if let propInterval = raw["propagation_interval"], !propInterval.isNull {
             if let interval = solver.integer("propagation_interval"), interval >= 1 {
-                // Accepted for both RodTree/serial propagation and colored propagation scenes.
+                o.propagationInterval = interval
+                if interval > 1 && (colored || response != "propagation") {
+                    try reject("propagation_interval", "propagation_interval > 1 requires serial propagation response")
+                }
             } else {
                 try reject("propagation_interval", "requires a positive integer")
             }
@@ -386,8 +390,7 @@ extension SceneCompiler {
         }
         if let rawRankFloor = raw["closure_rank_floor"], !rawRankFloor.isNull {
             if let floor = rawRankFloor.doubleValue, floor.isFinite, floor >= 0 {
-                // Validated finite nonnegative floor; SteelMetalClosureDirect derives its
-                // pivot floor from closureDirectEps and closureDirectPivotShift.
+                o.closureDirectPivotFloor = Float(floor)
             } else {
                 try reject("closure_rank_floor", "must be finite and nonnegative")
             }

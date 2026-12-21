@@ -30,6 +30,9 @@ extension SceneCompiler {
             throw ColoredSceneError.unsupported(
                 "closureWarmStart, closureDirectSolve and closureEigenbasis require immediate response for scenes with loops")
         }
+        if solver.propagationInterval != 1 {
+            throw ColoredSceneError.unsupported("propagation_interval > 1 is not supported in colored solve mode")
+        }
         input.iterations = solver.iterations
 
         // Joints go over tree by tree, parents first, then the loop closures.

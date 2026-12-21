@@ -626,6 +626,7 @@ public final class SteelMetalSolver {
         var contactWarmStart: UInt32 = 1
         var convergenceEpsilon: Float = 0
         var closureEigenbasis: UInt32 = 0
+        var propagationInterval: UInt32 = 1
     }
 
     struct XFormGPU {
@@ -761,38 +762,13 @@ public final class SteelMetalSolver {
         if configuration.solveMode == .colored && articulatedContactResponse != .immediate {
             throw SteelConfigurationError.unsupported("colored propagation requires the packed ColoredSolver")
         }
-        let requestedCapacity = capacity.constraintFamilies == nil && options.constraintFamilies != nil
+        let capacity = capacity.constraintFamilies == nil && options.constraintFamilies != nil
             ? SteelCapacity(maxRowsPerWorld: capacity.maxRowsPerWorld, maxContactPairsPerWorld: capacity.maxContactPairsPerWorld,
                             constraintFamilies: options.constraintFamilies) : capacity
-        if requestedCapacity.constraintFamilies?.propagation != nil && articulatedContactResponse != .propagation {
+        if capacity.constraintFamilies?.propagation != nil && articulatedContactResponse != .propagation {
             throw SteelConfigurationError.unsupported("propagation_constraint_max requires propagation")
         }
         let model = model.integrated()
-        // Small-body scenes with MeshSDF (or other dense non-primitive external colliders) can
-        // emit up to 240 contacts (~720 rows) per pair while SteelCapacity.recommended(for:)
-        // defaults to 256 rows/world. When using the auto-recommended default capacity, raise the
-        // virtual ceiling to 1024 rows/world (sparse row buffers still commit only the active prefix).
-        let capacity: SteelCapacity = {
-            guard requestedCapacity.constraintFamilies == nil,
-                  !model.contactBodyOfShape.isEmpty,
-                  requestedCapacity.maxRowsPerWorld < 1024
-            else { return requestedCapacity }
-            let closuresPerWorld = model.closureBodyA.count / max(model.worldCount, 1)
-            let recommended = SteelCapacity.recommended(for: model)
-            let isRecommendedDefault =
-                requestedCapacity.maxRowsPerWorld == recommended.maxRowsPerWorld
-                || requestedCapacity.maxRowsPerWorld == recommended.maxRowsPerWorld + 6 * closuresPerWorld
-            guard isRecommendedDefault else { return requestedCapacity }
-            let shapeCount = model.contactBodyOfShape.count
-            let hasMeshLikeCollider = model.contactPatchLeaves.prefix(shapeCount).contains {
-                !$0.isInfinitePlane && !$0.isSphere && $0.boxHalfExtents == .zero && $0.radius > 0
-            }
-            guard hasMeshLikeCollider else { return requestedCapacity }
-            return SteelCapacity(
-                maxRowsPerWorld: max(requestedCapacity.maxRowsPerWorld, 1024),
-                maxContactPairsPerWorld: requestedCapacity.maxContactPairsPerWorld,
-                constraintFamilies: requestedCapacity.constraintFamilies)
-        }()
         try model.validateContactPatchLeaves()
         if let reason = model.mimicUnsupportedReason() ?? model.passiveMaterialUnsupportedReason() {
             throw SteelConfigurationError.unsupported(reason)
@@ -2295,6 +2271,7 @@ public final class SteelMetalSolver {
             budget.closureIterationsPerIteration)
         p.closureEigenbasis = (options.closureEigenbasis || options.closureDirectSolve) ? 1 : 0
         p.propagation = articulatedContactResponse == .propagation ? 1 : 0
+        p.propagationInterval = UInt32(max(options.propagationInterval, 1))
         p.nesterovMomentum = p.propagation == 0 && options.nesterovMomentum ? 1 : 0
         p.massLoad = max(options.massMatrixRelativeLoad, 0)
         p.impactTargets = options.impactModel == .analyticTargets ? 1 : 0

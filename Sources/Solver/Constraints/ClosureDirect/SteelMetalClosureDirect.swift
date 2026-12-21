@@ -390,7 +390,7 @@ final class SteelMetalClosureDirect {
         skipSweep: Bool = false
     ) -> ClosureDirectParamsGPU {
         let eps = options.closureDirectEps
-        let pivotFloor = 1.0e-4 * min(1.0, eps / 1.0e-3)
+        let pivotFloor = options.effectiveClosureDirectPivotFloor
         return ClosureDirectParamsGPU(
             eps: eps,
             pivotFloor: pivotFloor,

@@ -146,6 +146,13 @@ extension SteelModel {
         if let cap = options.speculativeContactGapMax, !cap.isFinite || cap < 0 { return "speculative_contact_gap_max must be finite and nonnegative" }
         if let reason = options.contactPreparationError { return reason }
         if options.massMatrixInterval < 1 { return "update_mass_matrix_interval must be >= 1" }
+        if options.propagationInterval < 1 { return "propagation_interval must be >= 1" }
+        if options.propagationInterval > 1 && response != .propagation {
+            return "propagation_interval > 1 requires articulated_contact_response='propagation'"
+        }
+        if let floor = options.closureDirectPivotFloor, !floor.isFinite || floor < 0 {
+            return "closureDirectPivotFloor must be finite and nonnegative"
+        }
         if !contactShapeAngularFriction.isEmpty && (contactShapeAngularFriction.count != contactBodyOfShape.count
             || contactShapeAngularFriction.contains { !$0.x.isFinite || !$0.y.isFinite || $0.x < 0 || $0.y < 0 }) {
             return "external angular friction requires finite, nonnegative coefficients per shape"
@@ -181,7 +188,7 @@ extension SteelModel {
             {
                 return "closureDirectRefinements and closureDirectResponseRefinements must be in 0...64"
             }
-            let pivotFloor = 1.0e-4 * min(Float(1.0), options.closureDirectEps / 1.0e-3)
+            let pivotFloor = options.effectiveClosureDirectPivotFloor
             if !options.closureDirectPivotShift.isFinite || options.closureDirectPivotShift <= pivotFloor {
                 return "closureDirectPivotShift (\(options.closureDirectPivotShift)) must be finite and greater than the pivot floor (\(pivotFloor))"
             }

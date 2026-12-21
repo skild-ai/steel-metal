@@ -1524,12 +1524,15 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const uint tileTotal = tgSimdCounts[0] + tgSimdCounts[1] + tgSimdCounts[2] + tgSimdCounts[3];
+        uint simdBase = 0u;
+        for (uint g = 0u; g < simdGroup; ++g) simdBase += tgSimdCounts[g];
+        // Synchronize all SIMD groups before any group continues or advances to the next tile
+        // and overwrites tgSimdCounts[simdGroup].
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tileTotal == 0u) {
             continue;
         }
 
-        uint simdBase = 0u;
-        for (uint g = 0u; g < simdGroup; ++g) simdBase += tgSimdCounts[g];
         const uint myOutBase = totalDemanded + simdBase + lanePrefix;
         totalDemanded += tileTotal;
 
@@ -2699,6 +2702,7 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
     //    Single inlined copy of Step 2 keeps binary size < 16 KB!
     const bool hasWarm = (curWarmStep != 0u && P.warmDecay > 0.0f && unitCount > 0);
     const int iters = int(max(P.iterations, 1u));
+    const int propInterval = int(max(P.propagationInterval, 1u));
 
     for (int iter = hasWarm ? -1 : 0; iter < iters; ++iter) {
         if (iter < 0) {
@@ -2764,20 +2768,25 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
         }
 
         // Step 2: Zero-shuffle 1-thread-per-articulation RodV6 ABA propagation!
-        if (FC_ROD_SOLVE_USE_TG) {
-            if (FC_ROD_SOLVE_TG_PTOTAL) {
-                rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
-                                      artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
-                                      tgTwists, tgImpulses, tgVExact, tgPTotal, tgExtra);
+        // Always propagate warm-start realization (iter < 0), every propInterval-th sweep,
+        // and the final iteration; intermediate sweeps accumulate into impulses/twists.
+        const bool doPropagate = (iter < 0) || (((iter + 1) % propInterval) == 0) || (iter + 1 == iters);
+        if (doPropagate) {
+            if (FC_ROD_SOLVE_USE_TG) {
+                if (FC_ROD_SOLVE_TG_PTOTAL) {
+                    rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
+                                          artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
+                                          tgTwists, tgImpulses, tgVExact, tgPTotal, tgExtra);
+                } else {
+                    rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
+                                          artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
+                                          tgTwists, tgImpulses, tgVExact, bodyExtra, tgExtra);
+                }
             } else {
                 rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
                                       artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
-                                      tgTwists, tgImpulses, tgVExact, bodyExtra, tgExtra);
+                                      bodyTwists, bodyImpulses, bodyExtra, bodyExtra, bodyExtra);
             }
-        } else {
-            rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
-                                  artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
-                                  bodyTwists, bodyImpulses, bodyExtra, bodyExtra, bodyExtra);
         }
     }
 

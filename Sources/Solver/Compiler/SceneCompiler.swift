@@ -275,6 +275,9 @@ struct CompileBuilder {
             if solverOptions.nesterovMomentum && response != .immediate {
                 solverOptions.nesterovMomentum = false
             }
+            if solverOptions.propagationInterval > 1 && response != .propagation {
+                solverOptions.propagationInterval = 1
+            }
         }
         model.collisionExcluded = worlds[0].exclusions
         model.collisionExcludedStatic = worlds[0].staticExclusions
@@ -331,10 +334,11 @@ struct CompileBuilder {
             }
         }
 
+        let hasMeshSDF = producerPlan?.colliders.contains(where: { $0.meshSDF != nil }) ?? false
         let capacity =
             producerPlan == nil
             ? Self.capacity(model: model, closuresPerWorld: worlds[0].closures.count)
-            : Self.producerCapacity(model: model, closuresPerWorld: worlds[0].closures.count)
+            : Self.producerCapacity(model: model, closuresPerWorld: worlds[0].closures.count, hasMeshSDF: hasMeshSDF)
         return CompiledScene(
             model: model, options: solverOptions, solveMode: d.solver.solveMode,
             articulatedContactResponse: response,

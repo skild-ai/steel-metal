@@ -2772,7 +2772,9 @@ extension SteelCPUSolver {
                     // propagation row (the tree propagation), then velocity limits.
                     var startLambda = [Float](repeating: 0, count: m)
                     let bodies = propagationBodies[w]
-                    for _ in 0..<iterations {
+                    let propInterval = max(options.propagationInterval, 1)
+                    var needPropReset = true
+                    for iter in 0..<iterations {
                         var i = 0
                         while i < m {
                             if r.isPropagation[i] || r.type[i] == .velocityLimit {
@@ -2781,16 +2783,19 @@ extension SteelCPUSolver {
                             }
                             i = solveRow(i)
                         }
-                        if let pv {
-                            for body in bodies {
-                                let art = Int(model.jointArticulation[jointOfBody(body)])
-                                let base = Int(model.articulationDofStart[art])
-                                let width = Int(model.articulationDofCount[art])
-                                let copy = pv + body * blockDofs
-                                for k in 0..<width { copy[k] = v[base + k] }
+                        if needPropReset {
+                            if let pv {
+                                for body in bodies {
+                                    let art = Int(model.jointArticulation[jointOfBody(body)])
+                                    let base = Int(model.articulationDofStart[art])
+                                    let width = Int(model.articulationDofCount[art])
+                                    let copy = pv + body * blockDofs
+                                    for k in 0..<width { copy[k] = v[base + k] }
+                                }
                             }
+                            for row in 0..<m where r.isPropagation[row] { startLambda[row] = r.lambda[row] }
+                            needPropReset = false
                         }
-                        for row in 0..<m where r.isPropagation[row] { startLambda[row] = r.lambda[row] }
                         propagating = true
                         i = 0
                         while i < m {
@@ -2801,8 +2806,12 @@ extension SteelCPUSolver {
                             i = solveRow(i)
                         }
                         propagating = false
-                        for row in 0..<m where r.isPropagation[row] {
-                            applyRow(row, delta: r.lambda[row] - startLambda[row])
+                        let doPropagate = ((iter + 1) % propInterval == 0) || (iter + 1 == iterations)
+                        if doPropagate {
+                            for row in 0..<m where r.isPropagation[row] {
+                                applyRow(row, delta: r.lambda[row] - startLambda[row])
+                            }
+                            needPropReset = true
                         }
                         for row in 0..<m where r.type[row] == .velocityLimit { _ = solveRow(row) }
                         clampDrivenSpeeds()

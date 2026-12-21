@@ -238,4 +238,96 @@ final class SceneFolderSolverTests: XCTestCase {
         try JSONEncoder().encode(doc).write(to: file)
         XCTAssertThrowsError(try SceneCompiler.compile(SteelScene.load(from: url)))
     }
+
+    func testPropagationIntervalAndClosureRankFloorMappingAndRejection() throws {
+        let url = folder()
+        try SceneFolderWriter.write(scene(), to: url)
+        let file = url.appendingPathComponent("scene.json")
+        var base = try JSONDecoder().decode([String: JSONValue].self, from: Data(contentsOf: file))
+        base.removeValue(forKey: "steel_metal_solver")
+
+        func loadWithSolver(_ solver: [String: JSONValue]) throws -> SteelScene {
+            var doc = base
+            doc["solver"] = .object(solver)
+            try JSONEncoder().encode(doc).write(to: file)
+            return try SteelScene.load(from: url)
+        }
+
+        // 1. propagation_interval = 1 vs 5 in serial propagation reflects distinctly in SteelOptions.
+        let prop1 = try SceneCompiler.compile(loadWithSolver([
+            "articulated_contact_response": .string("propagation"),
+            "propagation_interval": .number(1),
+        ])).options
+        let prop5 = try SceneCompiler.compile(loadWithSolver([
+            "articulated_contact_response": .string("propagation"),
+            "propagation_interval": .number(5),
+        ])).options
+        XCTAssertEqual(prop1.propagationInterval, 1)
+        XCTAssertEqual(prop5.propagationInterval, 5)
+        XCTAssertNotEqual(try snapshot(prop1), try snapshot(prop5))
+
+        // 2. closure_rank_floor = 0.0001 vs 0.0005 reflects distinctly in SteelOptions.
+        let floor1 = try SceneCompiler.compile(loadWithSolver([
+            "direct_loop_closure": .bool(true),
+            "closure_rank_floor": .number(0.0001),
+        ])).options
+        let floor5 = try SceneCompiler.compile(loadWithSolver([
+            "direct_loop_closure": .bool(true),
+            "closure_rank_floor": .number(0.0005),
+        ])).options
+        XCTAssertTrue(floor1.closureDirectSolve)
+        XCTAssertEqual(try XCTUnwrap(floor1.closureDirectPivotFloor), 0.0001, accuracy: 1e-8)
+        XCTAssertEqual(try XCTUnwrap(floor5.closureDirectPivotFloor), 0.0005, accuracy: 1e-8)
+        XCTAssertEqual(floor1.effectiveClosureDirectPivotFloor, 0.0001, accuracy: 1e-8)
+        XCTAssertEqual(floor5.effectiveClosureDirectPivotFloor, 0.0005, accuracy: 1e-8)
+        XCTAssertNotEqual(try snapshot(floor1), try snapshot(floor5))
+
+        // 3. Reject unsupported propagation_interval combinations & invalid values.
+        for bad: [String: JSONValue] in [
+            ["articulated_contact_response": .string("immediate"), "propagation_interval": .number(3)],
+            ["articulated_contact_response": .string("propagation"), "propagation_interval": .number(0)],
+            ["articulated_contact_response": .string("propagation"), "propagation_interval": .number(-1)],
+            ["direct_loop_closure": .bool(true), "closure_rank_floor": .number(-0.0001)],
+            ["direct_loop_closure": .bool(true), "closure_rank_floor": .number(0.005)], // >= default pivotShift (1e-3)
+        ] {
+            let loaded = try loadWithSolver(bad)
+            XCTAssertThrowsError(try SceneCompiler.compile(loaded), "expected rejection for \(bad)")
+        }
+
+        // Colored mode accepts propagation_interval=1 and rejects propagation_interval=3 and non-default closure_rank_floor.
+        let coloredOk = try loadWithSolver([
+            "solve_mode": .string("colored"),
+            "articulated_contact_response": .string("propagation"),
+            "propagation_interval": .number(1),
+            "closure_rank_floor": .number(0.0001),
+        ])
+        XCTAssertNoThrow(try NewtonSceneConversion.description(of: coloredOk, acceptsColoredSolveMode: true))
+        XCTAssertNoThrow(try ColoredSceneInput(newtonScene: coloredOk))
+
+        let coloredBadInterval = try loadWithSolver([
+            "solve_mode": .string("colored"),
+            "articulated_contact_response": .string("propagation"),
+            "propagation_interval": .number(3),
+        ])
+        XCTAssertThrowsError(try NewtonSceneConversion.description(of: coloredBadInterval, acceptsColoredSolveMode: true))
+        XCTAssertThrowsError(try ColoredSceneInput(newtonScene: coloredBadInterval))
+
+        let coloredBadFloor = try loadWithSolver([
+            "solve_mode": .string("colored"),
+            "articulated_contact_response": .string("propagation"),
+            "closure_rank_floor": .number(0.0005),
+        ])
+        XCTAssertThrowsError(try ColoredSceneInput(newtonScene: coloredBadFloor))
+
+        // 4. SceneFolderWriter round-trip preserves custom propagationInterval & closureDirectPivotFloor.
+        let rtUrl = folder()
+        var custom = scene()
+        custom.solver.articulatedContactResponse = .propagation
+        custom.solver.options.propagationInterval = 4
+        custom.solver.options.closureDirectPivotFloor = 0.0004
+        try SceneFolderWriter.write(custom, to: rtUrl)
+        let reopened = try SceneCompiler.compile(SteelScene.load(from: rtUrl))
+        XCTAssertEqual(reopened.options.propagationInterval, 4)
+        XCTAssertEqual(try XCTUnwrap(reopened.options.closureDirectPivotFloor), 0.0004, accuracy: 1e-8)
+    }
 }

@@ -299,10 +299,15 @@ extension CompileBuilder {
     /// Rows and contact pairs for producer contacts, delegating to `SteelCapacity.recommended(for:)`
     /// plus loop-closure rows so large scenes stay within the sparse auto-size bounds instead of
     /// allocating an unbounded 60-rows-per-body capacity. A session grows on overflow if needed.
-    static func producerCapacity(model: SteelModel, closuresPerWorld: Int) -> SteelCapacity {
+    /// Scenes with MeshSDF colliders raise the virtual row floor to 1024 since a single MeshSDF pair
+    /// can emit up to 240 contacts (~720 rows).
+    static func producerCapacity(
+        model: SteelModel, closuresPerWorld: Int, hasMeshSDF: Bool = false
+    ) -> SteelCapacity {
         let base = SteelCapacity.recommended(for: model)
+        let rowFloor = hasMeshSDF ? 1024 : 0
         return SteelCapacity(
-            maxRowsPerWorld: base.maxRowsPerWorld + 6 * closuresPerWorld,
+            maxRowsPerWorld: max(base.maxRowsPerWorld + 6 * closuresPerWorld, rowFloor),
             maxContactPairsPerWorld: base.maxContactPairsPerWorld,
             constraintFamilies: base.constraintFamilies)
     }

@@ -487,4 +487,50 @@ final class NewtonMeshSDFTests: XCTestCase {
             try NewtonSceneConversion.description(of: hullOnly).issues.filter { $0.feature == .meshHull })
         XCTAssertTrue(try ColoredSceneInput(newtonScene: withMesh).issues.isEmpty)
     }
+
+    func testMeshSDFAutomaticCapacityAndExplicitSolverCapacityPreservation() throws {
+        // 1. MeshSDF scene gets automatic >= 1024 rows/world from SceneCompiler.
+        let dir = try makeTroughSceneFolder()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let meshScene = try SteelScene.load(from: dir)
+        let compiledMesh = try SceneCompiler.compile(meshScene)
+        XCTAssertNotNil(compiledMesh.contacts)
+        XCTAssertGreaterThanOrEqual(
+            compiledMesh.capacity.maxRowsPerWorld, 1024,
+            "MeshSDF scenes must receive automatic >= 1024 row capacity from SceneCompiler")
+
+        // 2. A 2-capsule compound body (producer path, non-sphere, boxHalfExtents == .zero, radius > 0)
+        //    must keep the normal recommended capacity (256 on macOS 26), NOT bumped to 1024.
+        var compoundDesc = SceneDescription(name: "two_capsule_compound")
+        compoundDesc.bodies = [.box(name: "compound", mass: 1.0, halfExtents: SIMD3(0.1, 0.1, 0.1))]
+        compoundDesc.joints = [.free("root", child: 0, pose: .translation(0, 0, 0.5))]
+        compoundDesc.shapes = [
+            .ground(friction: 0.5),
+            .init(name: "cap0", body: 0, pose: .translation(-0.05, 0, 0), geometry: .capsule(radius: 0.04, halfLength: 0.08)),
+            .init(name: "cap1", body: 0, pose: .translation(0.05, 0, 0), geometry: .capsule(radius: 0.04, halfLength: 0.08)),
+        ]
+        let compiledCompound = try SceneCompiler.compile(compoundDesc)
+        XCTAssertNotNil(compiledCompound.contacts, "2-capsule compound should use external contact producer")
+        let expectedRecommended = SteelCapacity.recommended(for: compiledCompound.model).maxRowsPerWorld
+        XCTAssertEqual(
+            compiledCompound.capacity.maxRowsPerWorld, expectedRecommended,
+            "2-capsule compound must keep normal recommended capacity, not MeshSDF 1024 floor")
+        XCTAssertLessThan(compiledCompound.capacity.maxRowsPerWorld, 1024)
+
+        // 3. Explicitly passing SteelCapacity(maxRowsPerWorld: 256, maxContactPairsPerWorld: 37)
+        //    to SteelMetalSolver must be preserved verbatim for BOTH MeshSDF and 2-capsule compound scenes.
+        guard MTLCreateSystemDefaultDevice() != nil else { return }
+        let explicit = SteelCapacity(maxRowsPerWorld: 256, maxContactPairsPerWorld: 37)
+        let meshSolver = try SteelMetalSolver(
+            model: compiledMesh.model, options: compiledMesh.options, capacity: explicit)
+        XCTAssertEqual(meshSolver.capacity.maxRowsPerWorld, 256)
+        XCTAssertEqual(meshSolver.maxRows, 256)
+        XCTAssertEqual(meshSolver.capacity.maxContactPairsPerWorld, 37)
+
+        let compoundSolver = try SteelMetalSolver(
+            model: compiledCompound.model, options: compiledCompound.options, capacity: explicit)
+        XCTAssertEqual(compoundSolver.capacity.maxRowsPerWorld, 256)
+        XCTAssertEqual(compoundSolver.maxRows, 256)
+        XCTAssertEqual(compoundSolver.capacity.maxContactPairsPerWorld, 37)
+    }
 }
