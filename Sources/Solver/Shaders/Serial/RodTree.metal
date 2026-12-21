@@ -1779,6 +1779,11 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
             const uint warmBucket = rod_warm_hash(localA, localB);
             const int warmHeadBucket = (useWarm && prevWarmCount > 0)
                 ? atomic_load_explicit(&tgWarmHead[warmBucket], memory_order_relaxed) : -1;
+            // Count claiming pairs, not contacts: one thread claims all of a pair's slots in order, so
+            // only distinct pairs sharing a bucket contend.
+            if (warmHeadBucket >= 0) {
+                atomic_fetch_add_explicit(&tgWarmBucketCount[warmBucket], 1u, memory_order_relaxed);
+            }
 
             uint outIdx = myOutBase;
             while (slotMask != 0u && outIdx < activeUnitsCap) {
@@ -1813,7 +1818,6 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                     // Defer warm-start claim to the deterministic post-scan phase; stash worldPos
                     // in u.solve.xyz and mark u.solve.w = 1.0f so bucket-contended pairs claim in
                     // exact ascending (pair, slot) order.
-                    atomic_fetch_add_explicit(&tgWarmBucketCount[warmBucket], 1u, memory_order_relaxed);
                     seed = float4(worldPos, 1.0f);
                 }
 
@@ -1860,20 +1864,29 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
     const uint count = min(totalDemanded, activeUnitsCap);
 
     // 2b. Deterministic warm-start seed assignment:
-    //     - Uncontended hash buckets (tgWarmBucketCount[h] == 1) claim in parallel with zero races.
+    //     - Hash buckets with one claiming pair (tgWarmBucketCount[h] == 1) claim in parallel with zero
+    //       races: the thread holding the pair's first unit claims for every slot of the pair in order.
     //     - Contended hash buckets (tgWarmBucketCount[h] > 1, e.g. shared (-1, b) static pairs or
     //       multi-shape bodies) claim in exact ascending unit order (pair, slot), matching serial scan.
     if (useWarm && prevWarmCount > 0 && count > 0u) {
         for (uint ui = tid; ui < count; ui += ROD_COLLECT_TG_SIZE) {
-            RodContactUnit u = units[ui * P.worldCount + w];
-            if (u.solve.w == 0.0f) continue;
-            const int localA = (u.bodies.x >= 0) ? (u.bodies.x - b0) : -1;
-            const int localB = (u.bodies.y >= 0) ? (u.bodies.y - b0) : -1;
+            // Only a pair's first unit goes on. The others read `bodies` alone: the pair's thread writes
+            // their `solve`.
+            const int4 bodies = units[ui * P.worldCount + w].bodies;
+            const int pair = bodies.z / SLOTS_PER_PAIR;
+            if (ui > 0u && units[(ui - 1u) * P.worldCount + w].bodies.z / SLOTS_PER_PAIR == pair) continue;
+            if (units[ui * P.worldCount + w].solve.w == 0.0f) continue;
+            const int localA = (bodies.x >= 0) ? (bodies.x - b0) : -1;
+            const int localB = (bodies.y >= 0) ? (bodies.y - b0) : -1;
             const uint h = rod_warm_hash(localA, localB);
             if (atomic_load_explicit(&tgWarmBucketCount[h], memory_order_relaxed) == 1u) {
                 const int headK = atomic_load_explicit(&tgWarmHead[h], memory_order_relaxed);
-                units[ui * P.worldCount + w].solve = rod_claim_warm_seed(
-                    headK, localA, localB, u.solve.xyz, u.tangent1.xyz, u.tangent2.xyz, u.rB.w, w, P, warmEntries);
+                for (uint k = ui; k < count; ++k) {
+                    if (units[k * P.worldCount + w].bodies.z / SLOTS_PER_PAIR != pair) break;
+                    const RodContactUnit u = units[k * P.worldCount + w];
+                    units[k * P.worldCount + w].solve = rod_claim_warm_seed(
+                        headK, localA, localB, u.solve.xyz, u.tangent1.xyz, u.tangent2.xyz, u.rB.w, w, P, warmEntries);
+                }
             } else {
                 atomic_store_explicit(&tgAnyContended, 1u, memory_order_relaxed);
             }
