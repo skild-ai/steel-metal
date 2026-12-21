@@ -178,6 +178,7 @@ struct NewtonSceneConverter {
         if let issue = scene.hullOnlyMeshIssue { note(issue.feature, issue.location, issue.detail) }
         d.excludedShapePairs = doc.filters.map { SceneDescription.ShapePair($0.a, $0.b) }
         d.actuators = doc.metalActuators ?? []
+        applyRodAttachments(to: &d)
         d.visuals = try NewtonSceneVisuals.visuals(of: scene)
         d.camera = scene.rendering.document.camera.map { .init(eye: $0.eye.simd, target: $0.target.simd) }
         return d.resolvingPassthroughBodies()
@@ -253,9 +254,14 @@ struct NewtonSceneConverter {
         }
         if !joint.isLoopClosure { joint.sourceArticulation = joints.articulation[j] }
         joint.position = Array(joints.q[joints.coordRange(j)])
-        if case .cable = kind {
+        if case let .cable(linear, _) = kind {
             if let rest = joints.restQ, rest.count == joints.q.count {
                 joint.restPosition = Array(rest[joints.coordRange(j)])
+            } else if doc.cables != nil, let pos = joint.position, pos.count >= 4 {
+                // Exports with `cables` and no `rest_q` treat the initial joint rotation as the
+                // cable's stress-free rest shape (matching `steel-webgpu` `compileRodTree`).
+                let rot = Array(pos.suffix(4))
+                joint.restPosition = linear > 0 ? [0, 0, 0] + rot : rot
             }
             joint.dahlEpsMax = element(joints.dahlEpsMax, j) ?? 0
             joint.dahlTau = element(joints.dahlTau, j) ?? 0
@@ -436,6 +442,165 @@ struct NewtonSceneConverter {
         ScenePose(
             position: x.position,
             rotation: simd_quatd(ix: x.rotation.x, iy: x.rotation.y, iz: x.rotation.z, r: x.rotation.w))
+    }
+
+    func quat(_ values: [Double]?) -> simd_quatd? {
+        guard let values, values.count == 4 else { return nil }
+        let q = simd_quatd(ix: values[0], iy: values[1], iz: values[2], r: values[3])
+        return simd_length(q.vector) > 1e-12 ? q.normalized : nil
+    }
+
+    /// Converts exported `rod_anchors`, `rod_clamps`, and VBD-style zero-mass pinned cable bodies
+    /// into native `SceneDescription` fixed/revolute joints and weld loop closures so both
+    /// `SteelMetalRodTree` and CPU/colored solvers simulate them accurately.
+    func applyRodAttachments(to d: inout SceneDescription) {
+        var cableBodies = Set<Int>()
+        for joint in d.joints {
+            if case .cable = joint.kind {
+                if let p = joint.parent { cableBodies.insert(p) }
+                cableBodies.insert(joint.child)
+            }
+        }
+        guard !cableBodies.isEmpty else { return }
+
+        var massSum = 0.0
+        var ixSum = 0.0, iySum = 0.0, izSum = 0.0
+        var dynCount = 0
+        var zeroMassCableBodies: [Int] = []
+        for b in cableBodies.sorted() where d.bodies.indices.contains(b) {
+            let m = d.bodies[b].mass
+            if m <= 0 {
+                zeroMassCableBodies.append(b)
+            } else if m < 1e5 {
+                massSum += m
+                ixSum += max(d.bodies[b].inertia[0], 1e-8)
+                iySum += max(d.bodies[b].inertia[4], 1e-8)
+                izSum += max(d.bodies[b].inertia[8], 1e-8)
+                dynCount += 1
+            }
+        }
+        let avgMass = dynCount > 0 ? massSum / Double(dynCount) : 0.02
+        let avgIx = dynCount > 0 ? ixSum / Double(dynCount) : 1e-5
+        let avgIy = dynCount > 0 ? iySum / Double(dynCount) : 1e-5
+        let avgIz = dynCount > 0 ? izSum / Double(dynCount) : 1e-5
+        for b in cableBodies where d.bodies.indices.contains(b) {
+            let m = d.bodies[b].mass
+            if m <= 0 || m >= 1e5 {
+                d.bodies[b].mass = avgMass
+                d.bodies[b].inertia = [avgIx, 0, 0, 0, avgIy, 0, 0, 0, avgIz]
+            }
+        }
+
+        var handled = Set<Int>()
+        for anchor in doc.rodAnchors ?? [] {
+            guard d.bodies.indices.contains(anchor.body),
+                  let j = d.joints.firstIndex(where: { !$0.isLoopClosure && $0.child == anchor.body })
+            else { continue }
+            handled.insert(anchor.body)
+            let bq = pose(bodies.q[anchor.body])
+            let anchorPos = anchor.offset?.simd ?? anchor.pos?.simd
+            let anchorRot = quat(anchor.quat)
+            if anchor.anchorBody >= 0 && d.bodies.indices.contains(anchor.anchorBody) {
+                let parentQ = pose(bodies.q[anchor.anchorBody])
+                let rel = parentQ.inverse * bq
+                let xp = ScenePose(position: anchorPos ?? rel.position, rotation: anchorRot ?? rel.rotation)
+                var fixed = SceneDescription.Joint.fixed(
+                    d.joints[j].name, parent: anchor.anchorBody, child: anchor.body,
+                    parentFrame: xp, childFrame: .identity)
+                fixed.sourceArticulation = d.joints.first {
+                    !$0.isLoopClosure && $0.child == anchor.anchorBody
+                }?.sourceArticulation
+                d.joints[j] = fixed
+            } else {
+                let xp = ScenePose(position: anchorPos ?? bq.position, rotation: anchorRot ?? bq.rotation)
+                let twistSign = anchor.twistSign ?? 0
+                if abs(twistSign) > 0 {
+                    var dof = SceneDescription.Dof(axis: SIMD3<Double>(0, 0, 1))
+                    dof.armature = 1.0
+                    dof.drive = SceneDescription.Drive(
+                        stiffness: 1e6, damping: 1e3, targetPosition: 0, targetVelocity: 0, maxForce: 1e9)
+                    var rev = SceneDescription.Joint(
+                        name: "rod_anchor_twist_\(anchor.body)", kind: .revolute,
+                        parent: nil, child: anchor.body, parentFrame: xp, childFrame: .identity, dofs: [dof])
+                    rev.position = [0]
+                    rev.velocity = [0]
+                    rev.sourceArticulation = d.joints[j].sourceArticulation
+                    d.joints[j] = rev
+                } else {
+                    var fixed = SceneDescription.Joint.fixed(
+                        d.joints[j].name, parent: nil, child: anchor.body,
+                        parentFrame: xp, childFrame: .identity)
+                    fixed.sourceArticulation = d.joints[j].sourceArticulation
+                    d.joints[j] = fixed
+                }
+            }
+        }
+
+        for clamp in doc.rodClamps ?? [] {
+            guard d.bodies.indices.contains(clamp.body) else { continue }
+            handled.insert(clamp.body)
+            let bq = pose(bodies.q[clamp.body])
+            let clampPose = ScenePose(position: clamp.pos.simd, rotation: quat(clamp.quat) ?? bq.rotation)
+            let twistSign = clamp.twistSign ?? 0
+            if abs(twistSign) > 0 {
+                let rotorIndex = d.bodies.count
+                var rotor = SceneDescription.Body(
+                    name: "rod_clamp_rotor_\(clamp.body)",
+                    mass: 1.0, inertia: [0.1, 0, 0, 0, 0.1, 0, 0, 0, 0.1])
+                rotor.world = d.bodies[clamp.body].world
+                rotor.affectedByGravity = false
+                rotor.visible = false
+                d.bodies.append(rotor)
+
+                var localAxis = SIMD3<Double>(0, 0, 1)
+                if let wa = clamp.twistAxis?.simd, simd_length(wa) > 1e-8 {
+                    localAxis = simd_normalize(clampPose.rotation.inverse.act(wa))
+                }
+                var dof = SceneDescription.Dof(axis: localAxis)
+                dof.armature = 1.0
+                dof.drive = SceneDescription.Drive(
+                    stiffness: 1e6, damping: 1e3, targetPosition: 0, targetVelocity: 0, maxForce: 1e9)
+                var rev = SceneDescription.Joint(
+                    name: "rod_clamp_twist_\(clamp.body)", kind: .revolute,
+                    parent: nil, child: rotorIndex, parentFrame: clampPose, childFrame: .identity, dofs: [dof])
+                rev.position = [0]
+                rev.velocity = [0]
+                d.joints.append(rev)
+
+                var weld = SceneDescription.Joint.fixed(
+                    "rod_clamp_weld_\(clamp.body)", parent: rotorIndex, child: clamp.body,
+                    parentFrame: .identity, childFrame: .identity)
+                weld.isLoopClosure = true
+                d.joints.append(weld)
+            } else {
+                var weld = SceneDescription.Joint.fixed(
+                    "rod_clamp_\(clamp.body)", parent: nil, child: clamp.body,
+                    parentFrame: clampPose, childFrame: .identity)
+                weld.isLoopClosure = true
+                d.joints.append(weld)
+            }
+            if let compliance = clamp.compliance, compliance.isFinite, compliance >= 0 {
+                d.solver.options.closureCompliance = min(d.solver.options.closureCompliance, Float(compliance))
+            }
+            d.solver.options.closureMaxRecoveryVelocity = max(d.solver.options.closureMaxRecoveryVelocity, 40.0)
+        }
+
+        // Pin any remaining VBD-style zero-mass cable bodies (e.g. Y-junction suspended tip) to the world.
+        for b in zeroMassCableBodies where !handled.contains(b) {
+            let bq = pose(bodies.q[b])
+            if let j = d.joints.firstIndex(where: { !$0.isLoopClosure && $0.child == b && $0.parent == nil && $0.kind == .free }) {
+                var fixed = SceneDescription.Joint.fixed(
+                    d.joints[j].name, parent: nil, child: b, parentFrame: bq, childFrame: .identity)
+                fixed.sourceArticulation = d.joints[j].sourceArticulation
+                d.joints[j] = fixed
+            } else {
+                var weld = SceneDescription.Joint.fixed(
+                    "rod_pin_\(b)", parent: nil, child: b, parentFrame: bq, childFrame: .identity)
+                weld.isLoopClosure = true
+                d.joints.append(weld)
+                d.solver.options.closureCompliance = min(d.solver.options.closureCompliance, 1e-5)
+            }
+        }
     }
 }
 

@@ -36,7 +36,9 @@ extension VisualScene {
             },
             undrawn: { drawn in
                 (0..<bodiesPerWorld).filter {
-                    !drawn.contains(compiled.sceneBodyOfSteelBody[$0]) && model.bodyMass[$0] > 0
+                    let sceneBody = compiled.sceneBodyOfSteelBody[$0]
+                    let isVisible = d.bodies.indices.contains(sceneBody) ? d.bodies[sceneBody].visible : true
+                    return !drawn.contains(sceneBody) && model.bodyMass[$0] > 0 && isVisible
                 }.map { steel in
                     VisualShape(
                         attachment: .body(steel),
@@ -55,7 +57,7 @@ extension VisualScene {
             description: d, bodiesPerWorld: d.bodies.count, collisionOnly: collisionOnly, textures: textures,
             frame: { ($0, .identity) },
             undrawn: { drawn in
-                d.bodies.indices.filter { !drawn.contains($0) && d.bodies[$0].mass > 0 }.map { body in
+                d.bodies.indices.filter { !drawn.contains($0) && d.bodies[$0].mass > 0 && d.bodies[$0].visible }.map { body in
                     let inertia = d.bodies[body].inertia
                     return VisualShape(
                         attachment: .body(body),

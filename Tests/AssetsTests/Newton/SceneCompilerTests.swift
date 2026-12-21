@@ -1013,6 +1013,142 @@ final class SceneCompilerTests: XCTestCase {
             for k in 0..<3 { XCTAssertLessThan(simd_length(rebuilt[k] - t[k]), 1e-6) }
         }
     }
+
+    func testCableAttachmentsAndDefaultRestRotation() throws {
+        // Minimal self-contained Newton cable scene exercising rod_anchors, rod_clamps,
+        // zero-mass pinning, hidden clamp rotor visibility, and default rest rotation.
+        let qRot: [Double] = [0, 0, sin(0.35), cos(0.35)]
+        let qExplicitRest: [Double] = [0, 0, sin(-0.2), cos(-0.2)]
+        func makeCableSceneJSON(explicitRestQ: Bool) -> JSON {
+            let I: [Double] = [1e-4, 0, 0, 0, 1e-4, 0, 0, 0, 1e-4]
+            let zeroI: [Double] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+            var joints: JSON = [
+                "count": 6,
+                // 0: free root for support body 0
+                // 1: free root for cable 0 (body 1)
+                // 2: cable joint body 1 -> body 2 (non-identity initial q)
+                // 3: free root for cable 1 (body 3, body-anchored to body 0)
+                // 4: cable joint body 3 -> body 4 (body 4 has zero mass -> pinned)
+                // 5: cable joint body 4 -> body 5 (clamped to world with twistSign = 0)
+                "type": [4, 4, 7, 4, 7, 7],
+                "parent": [-1, -1, 1, -1, 3, 4],
+                "child": [0, 1, 2, 3, 4, 5],
+                "X_p": Array(repeating: [0.0, 0, 0, 0, 0, 0, 1], count: 6),
+                "X_c": Array(repeating: [0.0, 0, 0, 0, 0, 0, 1], count: 6),
+                "axis": Array(repeating: [1.0, 0, 0], count: 27),
+                "dof_dim": [[3, 3], [3, 3], [0, 3], [3, 3], [0, 3], [0, 3]],
+                "q_start": [0, 7, 14, 18, 25, 29, 33],
+                "qd_start": [0, 6, 12, 15, 21, 24, 27],
+                "articulation": [0, 1, 1, 2, 2, 2],
+                "q": [
+                    0.0, 0, 1, 0, 0, 0, 1,
+                    0.0, 0, 1, 0, 0, 0, 1,
+                    qRot[0], qRot[1], qRot[2], qRot[3],
+                    1.0, 0, 1, 0, 0, 0, 1,
+                    0.0, 0, 0, 1,
+                    0.0, 0, 0, 1,
+                ],
+                "armature": Array(repeating: 0.0, count: 27),
+                "ke": Array(repeating: 0.0, count: 27),
+                "kd": Array(repeating: 0.0, count: 27),
+                "effort": Array(repeating: 1e6, count: 27),
+                "lower": Array(repeating: -1e10, count: 27),
+                "upper": Array(repeating: 1e10, count: 27),
+                "vel_limit": Array(repeating: 1e6, count: 27),
+                "friction": Array(repeating: 0.0, count: 27),
+            ]
+            if explicitRestQ {
+                joints["rest_q"] = [
+                    0.0, 0, 0, 0, 0, 0, 1,
+                    0.0, 0, 0, 0, 0, 0, 1,
+                    qExplicitRest[0], qExplicitRest[1], qExplicitRest[2], qExplicitRest[3],
+                    0.0, 0, 0, 0, 0, 0, 1,
+                    0.0, 0, 0, 1,
+                    0.0, 0, 0, 1,
+                ]
+            }
+            return [
+                "gravity": [0.0, 0, -9.81],
+                "fps": 60.0,
+                "substeps": 4,
+                "iterations": 8,
+                "demo": "cable_attach_test",
+                "bodies": [
+                    "count": 6,
+                    "mass": [1.0, 0.05, 0.05, 0.05, 0.0, 0.05],
+                    "inertia": [I, I, I, I, zeroI, I],
+                    "com": Array(repeating: [0.0, 0, 0], count: 6),
+                    "q": [
+                        [0.0, 0, 1, 0, 0, 0, 1],
+                        [0.0, 0, 1, 0, 0, 0, 1],
+                        [0.2, 0, 1, 0, 0, 0, 1],
+                        [1.0, 0, 1, 0, 0, 0, 1],
+                        [1.2, 0, 1, 0, 0, 0, 1],
+                        [1.4, 0, 1, 0, 0, 0, 1],
+                    ],
+                ],
+                "joints": joints,
+                "shapes": [],
+                "visuals": [],
+                "filters": [],
+                "targets": ["off": 0, "n": 0],
+                "target_frames": 0,
+                "driven": 0,
+                "integral_count": 0,
+                "cables": [["bodies": [1, 2]], ["bodies": [3, 4, 5]]],
+                "rod_anchors": [
+                    ["body": 1, "anchor_body": -1, "pos": [0.0, 0, 1], "quat": [0.0, 0, 0, 1], "twist_sign": 1.0],
+                    ["body": 3, "anchor_body": 0, "offset": [1.0, 0, 0]],
+                ],
+                "rod_clamps": [
+                    ["body": 2, "pos": [0.2, 0, 1], "quat": [0.0, 0, 0, 1], "twist_axis": [1.0, 0, 0], "twist_sign": -1.0, "compliance": 1e-7],
+                    ["body": 5, "pos": [1.4, 0, 1], "quat": [0.0, 0, 0, 1]],
+                ],
+                "solver": [
+                    "articulated_contact_response": "propagation",
+                    "propagation_interval": 2,
+                ],
+            ]
+        }
+
+        // Case 1: rest_q omitted -> cable joint inherits initial rotation.
+        let dataDefault = try JSONSerialization.data(withJSONObject: makeCableSceneJSON(explicitRestQ: false))
+        let sceneDefault = try SteelScene.load(json: dataDefault, bin: Data(), folder: URL(fileURLWithPath: "/tmp"))
+        let (desc, _) = try NewtonSceneConversion.description(of: sceneDefault, lenient: true)
+
+        // Zero-mass cable body 4 normalized to positive mass/inertia and pinned to world.
+        XCTAssertGreaterThan(desc.bodies[4].mass, 0)
+        XCTAssertTrue(desc.joints.contains { $0.name == "rod_pin_4" && $0.parent == nil && $0.child == 4 && $0.kind == .fixed })
+        // Body-attached anchor replaced body 3's free root with a tree fixed joint to body 0.
+        XCTAssertTrue(desc.joints.contains { $0.parent == 0 && $0.child == 3 && $0.kind == .fixed && !$0.isLoopClosure })
+        // World twisted anchor became a driven revolute joint with finite maxForce.
+        let anchorTwist = try XCTUnwrap(desc.joints.first { $0.name == "rod_anchor_twist_1" })
+        XCTAssertEqual(anchorTwist.kind, .revolute)
+        XCTAssertTrue(anchorTwist.dofs.first?.drive?.maxForce?.isFinite == true)
+        // World twisted clamp created a hidden rotor body + driven revolute + closure weld + recovery cap >= 40.
+        let rotorIdx = try XCTUnwrap(desc.bodies.firstIndex { $0.name == "rod_clamp_rotor_2" })
+        XCTAssertFalse(desc.bodies[rotorIdx].visible)
+        XCTAssertTrue(desc.joints.contains { $0.name == "rod_clamp_twist_2" && $0.child == rotorIdx && $0.kind == .revolute })
+        XCTAssertTrue(desc.joints.contains { $0.name == "rod_clamp_weld_2" && $0.parent == rotorIdx && $0.child == 2 && $0.isLoopClosure })
+        // Untwisted world clamp became a world-anchored loop-closure fixed weld.
+        XCTAssertTrue(desc.joints.contains { $0.name == "rod_clamp_5" && $0.parent == nil && $0.child == 5 && $0.isLoopClosure })
+        XCTAssertGreaterThanOrEqual(desc.solver.options.closureMaxRecoveryVelocity, 40.0)
+        // Cable joint 2 defaulted restPosition to initial rotation qRot.
+        let cableRest = try XCTUnwrap(desc.joints[2].restPosition)
+        XCTAssertEqual(cableRest.count, 4)
+        for i in 0..<4 { XCTAssertEqual(cableRest[i], qRot[i], accuracy: 1e-6) }
+        // Compiles cleanly with propagation_interval preserved.
+        let compiled = try SceneCompiler.compile(desc, options: SceneCompileOptions(lenient: true))
+        XCTAssertEqual(compiled.options.propagationInterval, 2)
+
+        // Case 2: explicit rest_q -> preserved instead of overwritten by initial rotation.
+        let dataExplicit = try JSONSerialization.data(withJSONObject: makeCableSceneJSON(explicitRestQ: true))
+        let sceneExplicit = try SteelScene.load(json: dataExplicit, bin: Data(), folder: URL(fileURLWithPath: "/tmp"))
+        let (descExplicit, _) = try NewtonSceneConversion.description(of: sceneExplicit, lenient: true)
+        let explicitRest = try XCTUnwrap(descExplicit.joints[2].restPosition)
+        XCTAssertEqual(explicitRest.count, 4)
+        for i in 0..<4 { XCTAssertEqual(explicitRest[i], qExplicitRest[i], accuracy: 1e-6) }
+    }
 }
 
 private extension simd_float3x3 {

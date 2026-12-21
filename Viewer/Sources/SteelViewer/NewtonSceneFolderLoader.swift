@@ -13,7 +13,22 @@ enum NewtonSceneFolderLoader {
     static func load(_ request: ContentLoadRequest, mode: SteelSolveMode = .serial) throws -> SimulationContent {
         do {
             let scene = try SteelScene.load(from: request.url)
-            let (description, issues) = try NewtonSceneConversion.description(of: scene, lenient: true)
+            var (description, issues) = try NewtonSceneConversion.description(of: scene, lenient: true)
+            let hasCables = scene.joints.type.contains(SceneJointType.cable.rawValue)
+            if mode == .serial && hasCables && description.solver.articulatedContactResponse != .propagation
+                && scene.solver.string("articulated_contact_response") == nil
+                && scene.solver.string("contact_response") == nil
+            {
+                // Route exported cable scenes through serial propagation so SteelMetalRodTree engages.
+                description.solver.articulatedContactResponse = .propagation
+                description.solver.options.nesterovMomentum = false
+                if let interval = scene.solver.integer("propagation_interval"),
+                   interval >= 1, interval <= Int(UInt32.max)
+                {
+                    description.solver.options.propagationInterval = interval
+                }
+                issues.removeAll { $0.location == "solver.propagation_interval" }
+            }
             let images = try textures(of: scene, folder: scene.folder)
             var content: SimulationContent
             if mode == .colored && scene.coloredResponse == .propagation {
@@ -42,21 +57,28 @@ enum NewtonSceneFolderLoader {
         _ images: [String: VisualTexture], notes: [String]
     ) throws -> SimulationContent {
         var notes = notes
-        let cycle = scene.document.control?["type"]?.stringValue == "drive_cycle"
-        if let control = scene.document.control, control != .null, !cycle {
+        let controlType = scene.document.control?["type"]?.stringValue
+        let knownControl = controlType == "drive_cycle" || controlType == "crank" || controlType == "plectoneme"
+        if let control = scene.document.control, control != .null, !knownControl {
             notes.append("the scene's demo controller (`control`) is not supported and does not run")
         }
-        let plays = request.runsController && (cycle || !scene.targets.isEmpty)
+        let plays = request.runsController && (knownControl || !scene.targets.isEmpty)
         return try SimulationContent.description(
             description, name: scene.folder.lastPathComponent, worlds: request.worlds, extraNotes: notes,
             draggable: dragPolicy(scene.rendering.document.mouseDrag), textures: images, controlSubsteps: 1,
             controller: plays ? { compiled in
-                if cycle {
+                if controlType == "drive_cycle" {
                     return try DriveCycle.load(scene) { dof in
                         guard compiled.steelDofOfSceneDof.indices.contains(dof),
                             compiled.worldOfSceneDof[dof] == 0 else { return nil }
                         return compiled.steelDofOfSceneDof[dof]
                     }
+                }
+                if controlType == "crank" {
+                    return try CrankController.load(scene, compiled: compiled)
+                }
+                if controlType == "plectoneme" {
+                    return try PlectonemeController.load(scene, compiled: compiled)
                 }
                 return try BakedTargetPlayback(scene: scene, compiled: compiled)
             } : nil)

@@ -63,6 +63,12 @@ public struct SceneDocument: Codable, Sendable {
     public var geoTypeNames: [String: Int]?
     /// Newton’s world assignments for multi-world models. When absent, all entities belong to one world.
     public var worlds: SceneWorlds?
+    /// Optional rod-root anchor attachments (`rod_anchors` from `newton_export.py`).
+    public var rodAnchors: [SceneRodAnchor]?
+    /// Optional rod-endpoint clamps (`rod_clamps` from `newton_export.py`).
+    public var rodClamps: [SceneRodClamp]?
+    /// Optional exported cable descriptors (`cables` from `newton_export.py`).
+    public var cables: [JSONValue]?
 
     enum CodingKeys: String, CodingKey {
         case gravity, fps, substeps, iterations, bodies, joints, shapes, filters, mimics, equalities, targets, worlds
@@ -75,6 +81,42 @@ public struct SceneDocument: Codable, Sendable {
         case demo, control, solver, info
         case jointTypeNames = "joint_type_names"
         case geoTypeNames = "geo_type_names"
+        case rodAnchors = "rod_anchors"
+        case rodClamps = "rod_clamps"
+        case cables
+    }
+}
+
+/// Optional rod-root anchor exported by `newton_export.py` (attaches a cable root to a host body or the world).
+public struct SceneRodAnchor: Codable, Equatable, Sendable {
+    public var body: Int
+    public var anchorBody: Int
+    public var offset: SceneVec3?
+    public var pos: SceneVec3?
+    public var quat: [Double]?
+    public var twistSign: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case body
+        case anchorBody = "anchor_body"
+        case offset, pos, quat
+        case twistSign = "twist_sign"
+    }
+}
+
+/// Optional rod-endpoint world clamp exported by `newton_export.py` (with optional counter-twist axis).
+public struct SceneRodClamp: Codable, Equatable, Sendable {
+    public var body: Int
+    public var pos: SceneVec3
+    public var quat: [Double]?
+    public var compliance: Double?
+    public var twistAxis: SceneVec3?
+    public var twistSign: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case body, pos, quat, compliance
+        case twistAxis = "twist_axis"
+        case twistSign = "twist_sign"
     }
 }
 

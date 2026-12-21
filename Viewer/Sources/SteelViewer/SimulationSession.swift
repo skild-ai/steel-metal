@@ -70,7 +70,7 @@ public final class SimulationSession {
     /// Forward kinematics of the model, for the spring of those solvers.
     private lazy var kinematics: SteelCPUSolver? = content.model.map {
         SteelCPUSolver(
-            model: $0, options: content.options, capacity: SteelCapacity(maxRowsPerWorld: 64),
+            model: $0, options: SteelOptions(), capacity: SteelCapacity(maxRowsPerWorld: 64),
             contactStorage: .externalOnly)
     }
     /// The session's own copy of the body poses, for `bodyPoses()`.
