@@ -2361,101 +2361,63 @@ inline bool steel_sleep_endpoint_at_rest(
     return true;
 }
 
-kernel void steel_update_sleep(
-    constant Params& p [[buffer(0)]],
-    const device int* pairStart [[buffer(1)]],
-    const device int* bodyA [[buffer(2)]],
-    const device int* bodyB [[buffer(3)]],
-    device StagedPair* staged [[buffer(4)]],
-    const device float* velocity [[buffer(5)]],
-    const device float* controls [[buffer(6)]],
-    const device int* bodyArt [[buffer(7)]],
-    const device int* dofStart [[buffer(8)]],
-    const device uint2* nodes [[buffer(9)]],
-    device uint4* state [[buffer(10)]],
-    device uint* asleep [[buffer(11)]],
-    constant float4& thresholds [[buffer(12)]],
-    constant float2& timing [[buffer(13)]],
-    const device int* jointStart [[buffer(14)]],
-    const device int* child [[buffer(15)]],
-    const device int* ancestor [[buffer(16)]],
-    const device int* jointDofStart [[buffer(17)]],
-    const device float* motionAxis [[buffer(18)]],
-    const device float4* com [[buffer(19)]],
-    const device float4* origin [[buffer(20)]],
-    device XForm* quietPose [[buffer(21)]],
-    const device float4* worldGravity [[buffer(22)]],
-    device FrictionPatchPair* patchHistory [[buffer(23)]],
-    const device int* pairIdentity [[buffer(24)]],
-    const device ClosureGPU* closures [[buffer(25)]],
-    const device int* closureWorldStart [[buffer(26)]],
-    device ClosureRowInfo* closureRowStart [[buffer(27)]],
-    const device XForm* bodyQ [[buffer(28)]],
-    const device float4* bodyInertia [[buffer(29)]],
-    const device float* bodyMass [[buffer(30)]],
-    uint world [[thread_position_in_grid]]) {
-    if (steel_sparse_aborted(p) || (p.mappedTotalPairs > 0 && uint(pairStart[p.worldCount]) > p.mappedTotalPairs))
+inline void steel_sleep_apply_pair(
+    int pair,
+    const device int* bodyA,
+    const device int* bodyB,
+    const device StagedPair* staged,
+    const device float* velocity,
+    const device int* bodyArt,
+    const device int* dofStart,
+    const device uint2* nodes,
+    device uint4* state
+) {
+    bool supported = false;
+    if (!steel_sleep_observe_pair(staged[pair], supported))
         return;
-    const uint perWorld = p.articulationCount / p.worldCount;
-    const uint first = world * perWorld, end = first + perWorld;
-    for (uint art = first; art < end; ++art) {
-        const bool wasAsleep = asleep[art] != 0;
-        const uint previous = state[art].z;
-        // Frozen contacts can disappear from detection. Keep the last sleeping
-        // component connected and supported until something wakes it.
-        const bool keepParent = wasAsleep && previous >= first && previous <= art;
-        state[art].zw = uint2(keepParent ? previous : art, wasAsleep ? sleep_supported : sleep_previously_awake);
-    }
-    if (timing.x == 0) {
-        for (uint art = first; art < end; ++art) {
-            state[art] = uint4(0);
-            asleep[art] = 0;
-            for (int j = jointStart[art]; j < jointStart[art + 1]; ++j) {
-                quietPose[child[j]].p = float4(0.0f);
-                quietPose[child[j]].q = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    int a = bodyA[pair] >= 0 ? bodyArt[bodyA[pair]] : -1;
+    int b = bodyB[pair] >= 0 ? bodyArt[bodyB[pair]] : -1;
+    // A prescribed body supplies support independently to each contact island.
+    // Its generalized velocity is prescribed, so any motion wakes the neighbor.
+    const int endpoints[] = {a, b};
+    for (uint side = 0; side < 2; ++side) {
+        const int art = endpoints[side], other = endpoints[1 - side];
+        if (art < 0 || (nodes[art].y & 2u) == 0) continue;
+        if (other >= 0) {
+            for (int d = dofStart[art]; d < dofStart[art + 1]; ++d) {
+                if (velocity[d] != 0.0f) state[other].w |= sleep_vetoed;
             }
         }
-        for (int c = closureWorldStart[world]; c < closureWorldStart[world + 1]; ++c) {
-            closureRowStart[c].meta.w = 0;
-        }
-        return;
+        if (side == 0) a = -1; else b = -1;
     }
-
-    const int firstPair = pairStart[world], endPair = pairStart[world + 1];
-    for (int pair = firstPair; pair < endPair; ++pair) {
-        bool supported = false;
-        if (!steel_sleep_observe_pair(staged[pair], supported))
-            continue;
-        int a = bodyA[pair] >= 0 ? bodyArt[bodyA[pair]] : -1;
-        int b = bodyB[pair] >= 0 ? bodyArt[bodyB[pair]] : -1;
-        // A prescribed body supplies support independently to each contact island.
-        // Its generalized velocity is prescribed, so any motion wakes the neighbor.
-        const int endpoints[] = {a, b};
-        for (uint side = 0; side < 2; ++side) {
-            const int art = endpoints[side], other = endpoints[1 - side];
-            if (art < 0 || (nodes[art].y & 2u) == 0) continue;
-            if (other >= 0) {
-                for (int d = dofStart[art]; d < dofStart[art + 1]; ++d) {
-                    if (velocity[d] != 0.0f) state[other].w |= sleep_vetoed;
-                }
-            }
-            if (side == 0) a = -1; else b = -1;
-        }
-        const int supportedNode = sleep_supported_node(a, b, supported);
-        if (supportedNode >= 0) state[supportedNode].w |= sleep_supported;
+    const int supportedNode = sleep_supported_node(a, b, supported);
+    if (supportedNode >= 0) state[supportedNode].w |= sleep_supported;
 #if STEEL_HAS_KINEMATIC_ROTATION
-        if (a >= 0 && any(staged[pair].motionB.angular.xyz != 0.0f)) state[a].w |= sleep_vetoed;
-        if (b >= 0 && any(staged[pair].motionA.angular.xyz != 0.0f)) state[b].w |= sleep_vetoed;
+    if (a >= 0 && any(staged[pair].motionB.angular.xyz != 0.0f)) state[a].w |= sleep_vetoed;
+    if (b >= 0 && any(staged[pair].motionA.angular.xyz != 0.0f)) state[b].w |= sleep_vetoed;
 #endif
-        if (a >= 0 && b >= 0) {
-            const uint ra = steel_sleep_root(state, uint(a)), rb = steel_sleep_root(state, uint(b));
-            state[max(ra, rb)].z = min(ra, rb);
-        }
+    if (a >= 0 && b >= 0) {
+        const uint ra = steel_sleep_root(state, uint(a)), rb = steel_sleep_root(state, uint(b));
+        state[max(ra, rb)].z = min(ra, rb);
     }
+}
+
+inline void steel_sleep_apply_closures(
+    constant Params& p,
+    int firstClosure,
+    int endClosure,
+    const device ClosureGPU* closures,
+    const device int* bodyArt,
+    const device XForm* bodyQ,
+    const device uint2* nodes,
+    const device int* dofStart,
+    const device float* velocity,
+    constant float4& thresholds,
+    device uint4* state
+) {
     // Loop closures: world-anchored or fixed-boundary closures supply physical support,
     // moving closure targets veto sleep, and cross-articulation closures couple endpoints
     // into the same sleep island so they sleep and wake together.
-    const int firstClosure = closureWorldStart[world], endClosure = closureWorldStart[world + 1];
     const float closurePosTol = max(1.0e-4f, thresholds.x * p.dt);
     const float closurePosTolSq = closurePosTol * closurePosTol;
     const float closureAngTol = max(1.0e-3f, thresholds.y * p.dt);
@@ -2524,55 +2486,204 @@ kernel void steel_update_sleep(
             }
         }
     }
-    // Gather support and wake vetoes at the island roots before aging any member.
-    const float motionThresholdSq = thresholds.w;
-    for (uint art = first; art < end; ++art) {
-        const float3 gravity = p.hasWorldGravity ? worldGravity[art].xyz : float3(p.gravityX, p.gravityY, p.gravityZ);
-        const bool needsSupport = sleep_needs_support(gravity, thresholds.z != 0);
-        bool quiet = nodes[art].x != 0 && state[art].y == 0;
-        for (int d = dofStart[art]; quiet && d < dofStart[art + 1]; ++d)
-            quiet = controls[2 * p.dofCount + d] == 0;
-        // Observe each link at its center of mass using the motion subspaces
-        // already computed by forward dynamics for this substep.
-        for (int j = jointStart[art]; quiet && j < jointStart[art + 1]; ++j) {
-            const int b = child[j];
-            if (p.hasBodyWrenches) {
-                const device packed_float3* wrench = (const device packed_float3*)(controls + 3 * p.dofCount + 6 * b);
-                if (any(float3(wrench[0]) != 0) || any(float3(wrench[1]) != 0)) {
-                    quiet = false;
-                    break;
-                }
+}
+
+inline uint steel_sleep_check_art_flags(
+    constant Params& p,
+    uint art,
+    const device float* velocity,
+    const device float* controls,
+    const device int* dofStart,
+    const device uint2* nodes,
+    const device uint4* state,
+    constant float4& thresholds,
+    const device int* jointStart,
+    const device int* child,
+    const device int* ancestor,
+    const device int* jointDofStart,
+    const device float* motionAxis,
+    const device float4* com,
+    const device float4* origin,
+    const device XForm* quietPose,
+    const device float4* worldGravity,
+    const device XForm* bodyQ,
+    const device float4* bodyInertia,
+    const device float* bodyMass,
+    float motionThresholdSq
+) {
+    const float3 gravity = p.hasWorldGravity ? worldGravity[art].xyz : float3(p.gravityX, p.gravityY, p.gravityZ);
+    const bool needsSupport = sleep_needs_support(gravity, thresholds.z != 0);
+    bool quiet = nodes[art].x != 0 && state[art].y == 0;
+    for (int d = dofStart[art]; quiet && d < dofStart[art + 1]; ++d)
+        quiet = controls[2 * p.dofCount + d] == 0;
+    // Observe each link at its center of mass using the motion subspaces
+    // already computed by forward dynamics for this substep. Carry the spatial
+    // twist (at origin[art]) incrementally down serial chains so long cables
+    // check in O(N) instead of O(N^2) ancestor walks.
+    const int jStart = jointStart[art], jEnd = jointStart[art + 1];
+    float3 prevV = 0.0f, prevW = 0.0f;
+    int prevJ = -1;
+    for (int j = jStart; quiet && j < jEnd; ++j) {
+        const int b = child[j];
+        if (p.hasBodyWrenches) {
+            const device packed_float3* wrench = (const device packed_float3*)(controls + 3 * p.dofCount + 6 * b);
+            if (any(float3(wrench[0]) != 0) || any(float3(wrench[1]) != 0)) {
+                quiet = false;
+                break;
             }
-            float3 v = 0, w = 0;
-            for (int parent = j; parent >= jointStart[art]; parent = ancestor[parent]) {
+        }
+        float3 v, w;
+        const int parentJ = ancestor[j];
+        if (j == jStart || parentJ < jStart) {
+            v = 0.0f;
+            w = 0.0f;
+        } else if (parentJ == prevJ) {
+            v = prevV;
+            w = prevW;
+        } else {
+            v = 0.0f;
+            w = 0.0f;
+            for (int parent = parentJ; parent >= jStart; parent = ancestor[parent]) {
                 for (int d = jointDofStart[parent]; d < jointDofStart[parent + 1]; ++d) {
                     const device float* axis = motionAxis + 6 * d;
                     v += float3(axis[0], axis[1], axis[2]) * velocity[d];
                     w += float3(axis[3], axis[4], axis[5]) * velocity[d];
                 }
             }
-            v += cross(w, com[b].xyz - origin[art].xyz);
-            if (!isfinite(dot(v, v)) || !isfinite(dot(w, w))) {
-                quiet = false;
-            } else if (motionThresholdSq > 0.0f && bodyMass[b] > 0.0f) {
-                const float invMass = 1.0f / bodyMass[b];
-                const float3 inertiaDiag = bodyInertia[b].xyz;
-                const XForm ref = quietPose[b];
-                float dispSq;
-                if (ref.p.w > 0.5f) {
-                    dispSq = sleep_material_displacement_sq_diag(
-                        ref.p.xyz, ref.q, com[b].xyz, bodyQ[b].q, inertiaDiag, invMass);
-                } else {
-                    const float3 localW = qrot(float4(-bodyQ[b].q.xyz, bodyQ[b].q.w), w);
-                    dispSq = sleep_first_order_displacement_sq_diag(v, localW, p.dt, inertiaDiag, invMass);
-                }
-                quiet = sleep_displacement_quiet(dispSq, motionThresholdSq);
+        }
+        for (int d = jointDofStart[j]; d < jointDofStart[j + 1]; ++d) {
+            const device float* axis = motionAxis + 6 * d;
+            v += float3(axis[0], axis[1], axis[2]) * velocity[d];
+            w += float3(axis[3], axis[4], axis[5]) * velocity[d];
+        }
+        prevV = v;
+        prevW = w;
+        prevJ = j;
+        v += cross(w, com[b].xyz - origin[art].xyz);
+        if (!isfinite(dot(v, v)) || !isfinite(dot(w, w))) {
+            quiet = false;
+        } else if (motionThresholdSq > 0.0f && bodyMass[b] > 0.0f) {
+            const float invMass = 1.0f / bodyMass[b];
+            const float3 inertiaDiag = bodyInertia[b].xyz;
+            const XForm ref = quietPose[b];
+            float dispSq;
+            if (ref.p.w > 0.5f) {
+                dispSq = sleep_material_displacement_sq_diag(
+                    ref.p.xyz, ref.q, com[b].xyz, bodyQ[b].q, inertiaDiag, invMass);
             } else {
-                quiet = sleep_motion_quiet(v, w, thresholds.x, thresholds.y);
+                const float3 localW = qrot(float4(-bodyQ[b].q.xyz, bodyQ[b].q.w), w);
+                dispSq = sleep_first_order_displacement_sq_diag(v, localW, p.dt, inertiaDiag, invMass);
+            }
+            quiet = sleep_displacement_quiet(dispSq, motionThresholdSq);
+        } else {
+            quiet = sleep_motion_quiet(v, w, thresholds.x, thresholds.y);
+        }
+    }
+    return sleep_node_flags((nodes[art].y & (thresholds.z != 0 ? 4u : 1u)) != 0, needsSupport, !quiet);
+}
+
+inline void steel_sleep_skip_pair(
+    constant Params& p,
+    int pair,
+    const device int* bodyA,
+    const device int* bodyB,
+    const device int* bodyArt,
+    const device uint* asleep,
+    device StagedPair* staged,
+    device FrictionPatchPair* patchHistory,
+    const device int* pairIdentity
+) {
+    const int a = bodyA[pair] >= 0 ? bodyArt[bodyA[pair]] : -1;
+    const int b = bodyB[pair] >= 0 ? bodyArt[bodyB[pair]] : -1;
+    if ((a >= 0 || b >= 0) && (a < 0 || asleep[a] != 0) && (b < 0 || asleep[b] != 0)) {
+        uint witnessMask = 0;
+        for (uint slot = 0; slot < SLOTS_PER_PAIR; ++slot) {
+            if (staged[pair].contacts[slot].normal.w != 0) witnessMask |= 1u << slot;
+            staged[pair].contacts[slot].normal.w = 0.0f;
+        }
+        if (p.useFrictionPatches && witnessMask != 0) {
+            device FrictionPatchPair& previous = patchHistory[steel_pair_slot(uint(pairIdentity[pair]), p.pairSlotStride, p.worldCount)];
+            previous.extra.yz = as_type<float2>(uint2(witnessMask, p.stepIndex));
+        }
+    }
+}
+
+kernel void steel_update_sleep(
+    constant Params& p [[buffer(0)]],
+    const device int* pairStart [[buffer(1)]],
+    const device int* bodyA [[buffer(2)]],
+    const device int* bodyB [[buffer(3)]],
+    device StagedPair* staged [[buffer(4)]],
+    const device float* velocity [[buffer(5)]],
+    const device float* controls [[buffer(6)]],
+    const device int* bodyArt [[buffer(7)]],
+    const device int* dofStart [[buffer(8)]],
+    const device uint2* nodes [[buffer(9)]],
+    device uint4* state [[buffer(10)]],
+    device uint* asleep [[buffer(11)]],
+    constant float4& thresholds [[buffer(12)]],
+    constant float2& timing [[buffer(13)]],
+    const device int* jointStart [[buffer(14)]],
+    const device int* child [[buffer(15)]],
+    const device int* ancestor [[buffer(16)]],
+    const device int* jointDofStart [[buffer(17)]],
+    const device float* motionAxis [[buffer(18)]],
+    const device float4* com [[buffer(19)]],
+    const device float4* origin [[buffer(20)]],
+    device XForm* quietPose [[buffer(21)]],
+    const device float4* worldGravity [[buffer(22)]],
+    device FrictionPatchPair* patchHistory [[buffer(23)]],
+    const device int* pairIdentity [[buffer(24)]],
+    const device ClosureGPU* closures [[buffer(25)]],
+    const device int* closureWorldStart [[buffer(26)]],
+    device ClosureRowInfo* closureRowStart [[buffer(27)]],
+    const device XForm* bodyQ [[buffer(28)]],
+    const device float4* bodyInertia [[buffer(29)]],
+    const device float* bodyMass [[buffer(30)]],
+    uint world [[thread_position_in_grid]]) {
+    if (steel_sparse_aborted(p) || (p.mappedTotalPairs > 0 && uint(pairStart[p.worldCount]) > p.mappedTotalPairs))
+        return;
+    const uint perWorld = p.articulationCount / p.worldCount;
+    const uint first = world * perWorld, end = first + perWorld;
+    for (uint art = first; art < end; ++art) {
+        const bool wasAsleep = asleep[art] != 0;
+        const uint previous = state[art].z;
+        // Frozen contacts can disappear from detection. Keep the last sleeping
+        // component connected and supported until something wakes it.
+        const bool keepParent = wasAsleep && previous >= first && previous <= art;
+        state[art].zw = uint2(keepParent ? previous : art, wasAsleep ? sleep_supported : sleep_previously_awake);
+    }
+    if (timing.x == 0) {
+        for (uint art = first; art < end; ++art) {
+            state[art] = uint4(0);
+            asleep[art] = 0;
+            for (int j = jointStart[art]; j < jointStart[art + 1]; ++j) {
+                quietPose[child[j]].p = float4(0.0f);
+                quietPose[child[j]].q = float4(0.0f, 0.0f, 0.0f, 1.0f);
             }
         }
+        for (int c = closureWorldStart[world]; c < closureWorldStart[world + 1]; ++c) {
+            closureRowStart[c].meta.w = 0;
+        }
+        return;
+    }
+
+    const int firstPair = pairStart[world], endPair = pairStart[world + 1];
+    for (int pair = firstPair; pair < endPair; ++pair) {
+        steel_sleep_apply_pair(pair, bodyA, bodyB, staged, velocity, bodyArt, dofStart, nodes, state);
+    }
+    const int firstClosure = closureWorldStart[world], endClosure = closureWorldStart[world + 1];
+    steel_sleep_apply_closures(
+        p, firstClosure, endClosure, closures, bodyArt, bodyQ, nodes, dofStart, velocity, thresholds, state);
+    // Gather support and wake vetoes at the island roots before aging any member.
+    const float motionThresholdSq = thresholds.w;
+    for (uint art = first; art < end; ++art) {
+        const uint artFlags = steel_sleep_check_art_flags(
+            p, art, velocity, controls, dofStart, nodes, state, thresholds,
+            jointStart, child, ancestor, jointDofStart, motionAxis, com, origin,
+            quietPose, worldGravity, bodyQ, bodyInertia, bodyMass, motionThresholdSq);
         if (state[art].y > 0) --state[art].y;
-        const uint flags = state[art].w | sleep_node_flags((nodes[art].y & (thresholds.z != 0 ? 4u : 1u)) != 0, needsSupport, !quiet);
+        const uint flags = state[art].w | artFlags;
         state[steel_sleep_root(state, art)].w |= flags;
     }
     for (uint art = first; art < end; ++art) {
@@ -2597,22 +2708,201 @@ kernel void steel_update_sleep(
         state[art].z = root;
         asleep[art] = sleep_is_ready(state[root].w) ? 1 : 0;
     }
-    for (int pair = firstPair; pair < endPair; ++pair) {
-        const int a = bodyA[pair] >= 0 ? bodyArt[bodyA[pair]] : -1;
-        const int b = bodyB[pair] >= 0 ? bodyArt[bodyB[pair]] : -1;
-        if (p.sleepSkipConstraints && (a >= 0 || b >= 0) && (a < 0 || asleep[a] != 0) && (b < 0 || asleep[b] != 0)) {
-            uint witnessMask = 0;
-            for (uint slot = 0; slot < SLOTS_PER_PAIR; ++slot) {
-                if (staged[pair].contacts[slot].normal.w != 0) witnessMask |= 1u << slot;
-                staged[pair].contacts[slot].normal.w = 0.0f;
-            }
-            if (p.useFrictionPatches && witnessMask != 0) {
-                device FrictionPatchPair& previous = patchHistory[steel_pair_slot(uint(pairIdentity[pair]), p.pairSlotStride, p.worldCount)];
-                previous.extra.yz = as_type<float2>(uint2(witnessMask, p.stepIndex));
-            }
+    if (p.sleepSkipConstraints) {
+        for (int pair = firstPair; pair < endPair; ++pair) {
+            steel_sleep_skip_pair(p, pair, bodyA, bodyB, bodyArt, asleep, staged, patchHistory, pairIdentity);
         }
     }
     for (int c = firstClosure; c < endClosure; ++c) {
+        const int a = closures[c].meta.x >= 0 ? bodyArt[closures[c].meta.x] : -1;
+        const int b = closures[c].meta.y >= 0 ? bodyArt[closures[c].meta.y] : -1;
+        const bool skip = p.sleepSkipConstraints != 0
+            && (a >= 0 || b >= 0)
+            && steel_sleep_endpoint_at_rest(a, asleep, nodes, dofStart, velocity)
+            && steel_sleep_endpoint_at_rest(b, asleep, nodes, dofStart, velocity);
+        closureRowStart[c].meta.w = skip ? 1 : 0;
+    }
+}
+
+// Threadgroup-parallel per-world sleep update for large-pair / low-worldCount scenes
+// (e.g. multi-cable piles with tens of thousands of broadphase pairs). Preserves the
+// exact island root invariants (minimum articulation index per component) of steel_update_sleep.
+kernel void steel_update_sleep_tg(
+    constant Params& p [[buffer(0)]],
+    const device int* pairStart [[buffer(1)]],
+    const device int* bodyA [[buffer(2)]],
+    const device int* bodyB [[buffer(3)]],
+    device StagedPair* staged [[buffer(4)]],
+    const device float* velocity [[buffer(5)]],
+    const device float* controls [[buffer(6)]],
+    const device int* bodyArt [[buffer(7)]],
+    const device int* dofStart [[buffer(8)]],
+    const device uint2* nodes [[buffer(9)]],
+    device uint4* state [[buffer(10)]],
+    device uint* asleep [[buffer(11)]],
+    constant float4& thresholds [[buffer(12)]],
+    constant float2& timing [[buffer(13)]],
+    const device int* jointStart [[buffer(14)]],
+    const device int* child [[buffer(15)]],
+    const device int* ancestor [[buffer(16)]],
+    const device int* jointDofStart [[buffer(17)]],
+    const device float* motionAxis [[buffer(18)]],
+    const device float4* com [[buffer(19)]],
+    const device float4* origin [[buffer(20)]],
+    device XForm* quietPose [[buffer(21)]],
+    const device float4* worldGravity [[buffer(22)]],
+    device FrictionPatchPair* patchHistory [[buffer(23)]],
+    const device int* pairIdentity [[buffer(24)]],
+    const device ClosureGPU* closures [[buffer(25)]],
+    const device int* closureWorldStart [[buffer(26)]],
+    device ClosureRowInfo* closureRowStart [[buffer(27)]],
+    const device XForm* bodyQ [[buffer(28)]],
+    const device float4* bodyInertia [[buffer(29)]],
+    const device float* bodyMass [[buffer(30)]],
+    uint world [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tgSize [[threads_per_threadgroup]]) {
+    if (steel_sparse_aborted(p) || (p.mappedTotalPairs > 0 && uint(pairStart[p.worldCount]) > p.mappedTotalPairs))
+        return;
+    const uint perWorld = p.articulationCount / p.worldCount;
+    const uint first = world * perWorld, end = first + perWorld;
+    for (uint art = first + tid; art < end; art += tgSize) {
+        const bool wasAsleep = asleep[art] != 0;
+        const uint previous = state[art].z;
+        const bool keepParent = wasAsleep && previous >= first && previous <= art;
+        state[art].zw = uint2(keepParent ? previous : art, wasAsleep ? sleep_supported : sleep_previously_awake);
+    }
+    if (timing.x == 0) {
+        for (uint art = first + tid; art < end; art += tgSize) {
+            state[art] = uint4(0);
+            asleep[art] = 0;
+            for (int j = jointStart[art]; j < jointStart[art + 1]; ++j) {
+                quietPose[child[j]].p = float4(0.0f);
+                quietPose[child[j]].q = float4(0.0f, 0.0f, 0.0f, 1.0f);
+            }
+        }
+        for (int c = closureWorldStart[world] + int(tid); c < closureWorldStart[world + 1]; c += int(tgSize)) {
+            closureRowStart[c].meta.w = 0;
+        }
+        return;
+    }
+
+    constexpr uint sleepActiveCap = 2048u;
+    threadgroup int tgActivePairs[sleepActiveCap];
+    threadgroup atomic_uint tgActiveCount;
+    threadgroup atomic_uint tgOverflowMin;
+    if (tid == 0) {
+        atomic_store_explicit(&tgActiveCount, 0u, memory_order_relaxed);
+        atomic_store_explicit(&tgOverflowMin, 0xffffffffu, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+    // Parallel filter of staged pairs: skip inactive pairs in 4 float loads.
+    const int firstPair = pairStart[world], endPair = pairStart[world + 1];
+    for (int pair = firstPair + int(tid); pair < endPair; pair += int(tgSize)) {
+        bool anyNonZero = false;
+        for (uint slot = 0; slot < SLOTS_PER_PAIR; ++slot) {
+            if (staged[pair].contacts[slot].normal.w != 0.0f) {
+                anyNonZero = true;
+                break;
+            }
+        }
+        if (anyNonZero) {
+            const uint idx = atomic_fetch_add_explicit(&tgActiveCount, 1u, memory_order_relaxed);
+            if (idx < sleepActiveCap) {
+                tgActivePairs[idx] = pair;
+            } else {
+                atomic_fetch_min_explicit(&tgOverflowMin, uint(pair), memory_order_relaxed);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint activeCount = atomic_load_explicit(&tgActiveCount, memory_order_relaxed);
+    const int firstClosure = closureWorldStart[world], endClosure = closureWorldStart[world + 1];
+
+    // Union-find over compacted active pairs + closures (order-independent min-root).
+    if (tid == 0) {
+        const uint stored = min(activeCount, sleepActiveCap);
+        for (uint k = 0; k < stored; ++k) {
+            steel_sleep_apply_pair(tgActivePairs[k], bodyA, bodyB, staged, velocity, bodyArt, dofStart, nodes, state);
+        }
+        if (activeCount > sleepActiveCap) {
+            const int overflowStart = max(firstPair, int(atomic_load_explicit(&tgOverflowMin, memory_order_relaxed)));
+            for (int pair = overflowStart; pair < endPair; ++pair) {
+                steel_sleep_apply_pair(pair, bodyA, bodyB, staged, velocity, bodyArt, dofStart, nodes, state);
+            }
+        }
+        steel_sleep_apply_closures(
+            p, firstClosure, endClosure, closures, bodyArt, bodyQ, nodes, dofStart, velocity, thresholds, state);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // Parallel per-articulation quietness check with O(N) chain twist accumulator.
+    const float motionThresholdSq = thresholds.w;
+    for (uint art = first + tid; art < end; art += tgSize) {
+        const uint artFlags = steel_sleep_check_art_flags(
+            p, art, velocity, controls, dofStart, nodes, state, thresholds,
+            jointStart, child, ancestor, jointDofStart, motionAxis, com, origin,
+            quietPose, worldGravity, bodyQ, bodyInertia, bodyMass, motionThresholdSq);
+        if (state[art].y > 0) --state[art].y;
+        state[art].w |= artFlags;
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // Fold island flags to canonical minimum roots and flatten parents.
+    if (tid == 0) {
+        for (uint art = first; art < end; ++art) {
+            const uint root = steel_sleep_root(state, art);
+            state[art].z = root;
+            if (root != art) state[root].w |= state[art].w;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // Parallel age advance & quietPose update (reads state[root].w read-only).
+    for (uint art = first + tid; art < end; art += tgSize) {
+        const uint root = state[art].z;
+        const float age = sleep_initial_age(as_type<float>(state[art].x), asleep[art] != 0, state[root].w);
+        const float next = sleep_advance_age(age, timing.x, timing.y, state[root].w);
+        state[art].x = as_type<uint>(next);
+        if (motionThresholdSq > 0.0f) {
+            for (int j = jointStart[art]; j < jointStart[art + 1]; ++j) {
+                const int b = child[j];
+                if (next == 0.0f || quietPose[b].p.w < 0.5f) {
+                    quietPose[b].p = float4(com[b].xyz, 1.0f);
+                    quietPose[b].q = bodyQ[b].q;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    if (tid == 0) {
+        for (uint art = first; art < end; ++art) {
+            if (as_type<float>(state[art].x) < timing.y)
+                state[state[art].z].w |= sleep_pending;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    for (uint art = first + tid; art < end; art += tgSize) {
+        asleep[art] = sleep_is_ready(state[state[art].z].w) ? 1 : 0;
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    if (p.sleepSkipConstraints) {
+        if (activeCount <= sleepActiveCap) {
+            for (uint k = tid; k < activeCount; k += tgSize) {
+                steel_sleep_skip_pair(p, tgActivePairs[k], bodyA, bodyB, bodyArt, asleep, staged, patchHistory, pairIdentity);
+            }
+        } else {
+            for (int pair = firstPair + int(tid); pair < endPair; pair += int(tgSize)) {
+                steel_sleep_skip_pair(p, pair, bodyA, bodyB, bodyArt, asleep, staged, patchHistory, pairIdentity);
+            }
+        }
+    }
+    for (int c = firstClosure + int(tid); c < endClosure; c += int(tgSize)) {
         const int a = closures[c].meta.x >= 0 ? bodyArt[closures[c].meta.x] : -1;
         const int b = closures[c].meta.y >= 0 ? bodyArt[closures[c].meta.y] : -1;
         const bool skip = p.sleepSkipConstraints != 0

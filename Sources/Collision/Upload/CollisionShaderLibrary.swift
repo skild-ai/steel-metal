@@ -120,9 +120,9 @@ final class CollisionShaderLibrary {
             static_assert(HIERARCHY_MAX_LEAVES == \(RigidBroadphaseHierarchy.maxLeavesPerProxy)u, "leaves per proxy");
 
             """
-        // The colored step's GJK contract and inlined recovery (ColoredShaders.function): the
-        // shared narrow phase rounds the same way in both solvers.
-        let pairs = prefix + "#define HAS_CURVED 1u\n#define HAS_VERT_ADJ 1u\n#define NPC_GJK_PROVEN_SEPARATION 0\n#define NPC_COLD inline\n"
+        // Keep the colored step's GJK contract (ColoredShaders.function) while allowing
+        // cold recovery routines (NPC_COLD) to stay out-of-line so binaries stay compact.
+        let pairs = prefix + "#define HAS_CURVED 1u\n#define HAS_VERT_ADJ 1u\n#define NPC_GJK_PROVEN_SEPARATION 0\n"
             + (try text(Self.pairLibraryFiles.compactMap { name in urls.first { $0.lastPathComponent == name } }))
             + layout
         let options = MTLCompileOptions()

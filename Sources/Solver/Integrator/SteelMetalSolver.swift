@@ -6,6 +6,7 @@ import Metal
 import simd
 import Scene
 import Collision
+import Utils
 
 /// A valid Steel model that exceeds a fixed Metal kernel resource limit.
 /// Such a model may require `SteelCPUSolver`; runtime/compilation
@@ -649,7 +650,7 @@ public final class SteelMetalSolver {
     var bRunDiagnostics: MTLBuffer
     /// The integrator skips articulations marked asleep.
     let bArtAsleep, bSleepState, bSleepQuietPose: MTLBuffer
-    let updateSleep: MTLComputePipelineState
+    let updateSleep, updateSleepTG: MTLComputePipelineState
     private var hadSleepEnabled = false
     var bClosureRowStart, bClosureFactors: MTLBuffer
     var bMomentumHistory: MTLBuffer?
@@ -760,13 +761,38 @@ public final class SteelMetalSolver {
         if configuration.solveMode == .colored && articulatedContactResponse != .immediate {
             throw SteelConfigurationError.unsupported("colored propagation requires the packed ColoredSolver")
         }
-        let capacity = capacity.constraintFamilies == nil && options.constraintFamilies != nil
+        let requestedCapacity = capacity.constraintFamilies == nil && options.constraintFamilies != nil
             ? SteelCapacity(maxRowsPerWorld: capacity.maxRowsPerWorld, maxContactPairsPerWorld: capacity.maxContactPairsPerWorld,
                             constraintFamilies: options.constraintFamilies) : capacity
-        if capacity.constraintFamilies?.propagation != nil && articulatedContactResponse != .propagation {
+        if requestedCapacity.constraintFamilies?.propagation != nil && articulatedContactResponse != .propagation {
             throw SteelConfigurationError.unsupported("propagation_constraint_max requires propagation")
         }
         let model = model.integrated()
+        // Small-body scenes with MeshSDF (or other dense non-primitive external colliders) can
+        // emit up to 240 contacts (~720 rows) per pair while SteelCapacity.recommended(for:)
+        // defaults to 256 rows/world. When using the auto-recommended default capacity, raise the
+        // virtual ceiling to 1024 rows/world (sparse row buffers still commit only the active prefix).
+        let capacity: SteelCapacity = {
+            guard requestedCapacity.constraintFamilies == nil,
+                  !model.contactBodyOfShape.isEmpty,
+                  requestedCapacity.maxRowsPerWorld < 1024
+            else { return requestedCapacity }
+            let closuresPerWorld = model.closureBodyA.count / max(model.worldCount, 1)
+            let recommended = SteelCapacity.recommended(for: model)
+            let isRecommendedDefault =
+                requestedCapacity.maxRowsPerWorld == recommended.maxRowsPerWorld
+                || requestedCapacity.maxRowsPerWorld == recommended.maxRowsPerWorld + 6 * closuresPerWorld
+            guard isRecommendedDefault else { return requestedCapacity }
+            let shapeCount = model.contactBodyOfShape.count
+            let hasMeshLikeCollider = model.contactPatchLeaves.prefix(shapeCount).contains {
+                !$0.isInfinitePlane && !$0.isSphere && $0.boxHalfExtents == .zero && $0.radius > 0
+            }
+            guard hasMeshLikeCollider else { return requestedCapacity }
+            return SteelCapacity(
+                maxRowsPerWorld: max(requestedCapacity.maxRowsPerWorld, 1024),
+                maxContactPairsPerWorld: requestedCapacity.maxContactPairsPerWorld,
+                constraintFamilies: requestedCapacity.constraintFamilies)
+        }()
         try model.validateContactPatchLeaves()
         if let reason = model.mimicUnsupportedReason() ?? model.passiveMaterialUnsupportedReason() {
             throw SteelConfigurationError.unsupported(reason)
@@ -1067,35 +1093,77 @@ public final class SteelMetalSolver {
             longestFactorRow: longestFactorRow, capture: { compileObservations = $0 }, captureConstraintPullback: { compileConstraintPullback = $0 })
         self.makeConstraintPullbackLibrary = compileConstraintPullback
         observationLibrary = observables.isEmpty ? compileObservations : nil
-        func pipeline(_ name: String) throws -> MTLComputePipelineState {
-            try dev.makeLabeledPipeline(library.makeFunction(name: name)!)
+        // Compile every required compute pipeline in parallel across CPU cores so warm and cold
+        // startup overlap XPC/compiler work instead of serializing ~35-45 pipeline creations.
+        var pipelineNames: [String] = [
+            "steel_device_contact_params", "steel_publish_motion", "steel_update_sleep", "steel_update_sleep_tg",
+            "steel_publish_link_rotations", "steel_dynamics",
+            "steel_contacts", "steel_contacts_capture_local", "steel_contacts_refresh",
+            "steel_contacts_gate", "steel_external_contacts",
+            "steel_reduce_primitive_manifold", "steel_reduce_support_polygon",
+            "steel_reduce_contacts", "steel_build_rows",
+            "steel_pair_count", "steel_pair_scan",
+            "steel_friction_patch_fill", "steel_friction_patch_finish",
+            "steel_response", "steel_row_dispatch_args", "steel_prepare_closures",
+            "steel_velocity_rhs", "steel_gs_solve", "steel_solve_plan",
+            "steel_copy_dofs", "steel_integrate",
+            "steel_warm_seed", "steel_warm_clear_active_history", "steel_warm_store",
+            "steel_fill_zero", "steel_fill_zero_unless_grown",
+        ]
+        if !model.kinematicRotations.isEmpty { pipelineNames.append("steel_publish_prescribed_motion") }
+        if observables.contains(.bodyParentForce) { pipelineNames.append("steel_parent_wrenches") }
+        let groupedMassName = sparseMassPlan == nil ? "steel_group_mass_factor" : "steel_sparse_mass_factor"
+        if !groupedArticulations.isEmpty { pipelineNames.append(groupedMassName) }
+        if options.speculativeContactGapMax != nil { pipelineNames.append("steel_predict_contacts") }
+        if model.worldCount == 1 && model.closureBodyA.count > 1 { pipelineNames.append("steel_fill_closure_rows") }
+        if torsion { pipelineNames.append("steel_articulated_torsion") }
+        if compounds {
+            pipelineNames += ["steel_compound_order", "steel_compound_build", "steel_compound_link", "steel_compound_save"]
         }
-        deviceContactParams = try pipeline("steel_device_contact_params")
-        publishMotion = try pipeline("steel_publish_motion")
-        updateSleep = try pipeline("steel_update_sleep")
-        publishPrescribedMotion = model.kinematicRotations.isEmpty ? nil : try pipeline("steel_publish_prescribed_motion")
-        publishLinkRotations = try pipeline("steel_publish_link_rotations")
-        dynamics = try pipeline("steel_dynamics")
-        parentWrenches = observables.contains(.bodyParentForce) ? try pipeline("steel_parent_wrenches") : nil
-        groupedMassFactor = groupedArticulations.isEmpty ? nil : try MassFactorDispatch(
-            pipeline: pipeline(sparseMassPlan == nil ? "steel_group_mass_factor" : "steel_sparse_mass_factor"),
+        if options.contactWarmStart {
+            pipelineNames += ["steel_newton_warm_store", "steel_newton_warm_seed"]
+        }
+        if serialWorldDofs > 0 && factorRows {
+            pipelineNames += ["steel_pack_rows", "steel_unpack_impulses"]
+        }
+        if warmClosures { pipelineNames.append("steel_store_closure_loads") }
+        if hasBreakableClosures { pipelineNames.append("steel_fracture_closures") }
+        let builtPipelines = try concurrentMap(pipelineNames.count) { index -> MTLComputePipelineState in
+            let name = pipelineNames[index]
+            if name == "steel_reduce_contacts" {
+                return try Self.reductionPipeline(device: dev, library: library)
+            }
+            return try dev.makeLabeledPipeline(library.makeFunction(name: name)!)
+        }
+        let pipelineMap = Dictionary(uniqueKeysWithValues: zip(pipelineNames, builtPipelines))
+        func pipeline(_ name: String) -> MTLComputePipelineState { pipelineMap[name]! }
+        deviceContactParams = pipeline("steel_device_contact_params")
+        publishMotion = pipeline("steel_publish_motion")
+        updateSleep = pipeline("steel_update_sleep")
+        updateSleepTG = pipeline("steel_update_sleep_tg")
+        publishPrescribedMotion = model.kinematicRotations.isEmpty ? nil : pipeline("steel_publish_prescribed_motion")
+        publishLinkRotations = pipeline("steel_publish_link_rotations")
+        dynamics = pipeline("steel_dynamics")
+        parentWrenches = observables.contains(.bodyParentForce) ? pipeline("steel_parent_wrenches") : nil
+        groupedMassFactor = groupedArticulations.isEmpty ? nil : MassFactorDispatch(
+            pipeline: pipeline(groupedMassName),
             count: groupedArticulations.count, sparseWarps: sparseMassPlan?.warpsPerGroup ?? 0)
-        contacts = try pipeline("steel_contacts")
-        contactsCaptureLocal = try pipeline("steel_contacts_capture_local")
-        contactsRefresh = try pipeline("steel_contacts_refresh")
-        contactsGate = try pipeline("steel_contacts_gate")
-        externalContacts = try pipeline("steel_external_contacts")
-        reducePrimitiveManifold = try pipeline("steel_reduce_primitive_manifold")
-        reduceSupportPolygon = try pipeline("steel_reduce_support_polygon")
-        predictContactsKernel = options.speculativeContactGapMax == nil ? nil : try pipeline("steel_predict_contacts")
+        contacts = pipeline("steel_contacts")
+        contactsCaptureLocal = pipeline("steel_contacts_capture_local")
+        contactsRefresh = pipeline("steel_contacts_refresh")
+        contactsGate = pipeline("steel_contacts_gate")
+        externalContacts = pipeline("steel_external_contacts")
+        reducePrimitiveManifold = pipeline("steel_reduce_primitive_manifold")
+        reduceSupportPolygon = pipeline("steel_reduce_support_polygon")
+        predictContactsKernel = options.speculativeContactGapMax == nil ? nil : pipeline("steel_predict_contacts")
         reductionLibrary = library
-        reduceContacts = try Self.reductionPipeline(device: dev, library: library)
-        buildRows = try pipeline("steel_build_rows")
+        reduceContacts = pipeline("steel_reduce_contacts")
+        buildRows = pipeline("steel_build_rows")
         fillClosureRows = model.worldCount == 1 && model.closureBodyA.count > 1
-            ? try pipeline("steel_fill_closure_rows") : nil
-        pairCountK = try pipeline("steel_pair_count")
-        pairScanK = try pipeline("steel_pair_scan")
-        articulatedTorsionK = torsion ? try pipeline("steel_articulated_torsion") : nil
+            ? pipeline("steel_fill_closure_rows") : nil
+        pairCountK = pipeline("steel_pair_count")
+        pairScanK = pipeline("steel_pair_scan")
+        articulatedTorsionK = torsion ? pipeline("steel_articulated_torsion") : nil
         var localSparseContext: AnyObject? = nil
         var localSparseEntries: [(buffer: AnyObject, bytesPerRow: Int)] = []
         var localSparsePairSlotEntries: [(buffer: AnyObject, bytesPerSlot: Int)] = []
@@ -1165,15 +1233,15 @@ public final class SteelMetalSolver {
         } else {
             compoundPatches = nil
         }
-        frictionPatchFillK = try pipeline("steel_friction_patch_fill")
-        newtonWarmStore = options.contactWarmStart ? try pipeline("steel_newton_warm_store") : nil
-        newtonWarmSeed = options.contactWarmStart ? try pipeline("steel_newton_warm_seed") : nil
-        frictionPatchFinishK = try pipeline("steel_friction_patch_finish")
-        response = try pipeline("steel_response")
-        rowDispatchArgs = try pipeline("steel_row_dispatch_args")
-        prepareClosures = try pipeline("steel_prepare_closures")
-        velocityRhs = try pipeline("steel_velocity_rhs")
-        gsSolve = try pipeline("steel_gs_solve")
+        frictionPatchFillK = pipeline("steel_friction_patch_fill")
+        newtonWarmStore = options.contactWarmStart ? pipeline("steel_newton_warm_store") : nil
+        newtonWarmSeed = options.contactWarmStart ? pipeline("steel_newton_warm_seed") : nil
+        frictionPatchFinishK = pipeline("steel_friction_patch_finish")
+        response = pipeline("steel_response")
+        rowDispatchArgs = pipeline("steel_row_dispatch_args")
+        prepareClosures = pipeline("steel_prepare_closures")
+        velocityRhs = pipeline("steel_velocity_rhs")
+        gsSolve = pipeline("steel_gs_solve")
         if colorGroups > 1 {
             guard gsSolve.threadExecutionWidth == 32,
                 gsSolve.maxTotalThreadsPerThreadgroup >= 32 * colorGroups,
@@ -1183,23 +1251,20 @@ public final class SteelMetalSolver {
                     "colored immediate requires \(colorGroups) 32-lane SIMD groups and one world's scratch per threadgroup")
             }
         }
-        solvePlan = try pipeline("steel_solve_plan")
+        solvePlan = pipeline("steel_solve_plan")
         if serialWorldDofs > 0 && factorRows {
-            packRows = try pipeline("steel_pack_rows")
-            unpackImpulses = try pipeline("steel_unpack_impulses")
+            packRows = pipeline("steel_pack_rows")
+            unpackImpulses = pipeline("steel_unpack_impulses")
         }
-        copyDofs = try pipeline("steel_copy_dofs")
-        integrate = try pipeline("steel_integrate")
-        warmSeed = try pipeline("steel_warm_seed")
-        warmClearActiveHistory = try pipeline(
-            "steel_warm_clear_active_history")
-        warmStoreK = try pipeline("steel_warm_store")
-        storeClosureLoads = warmClosures ? try pipeline("steel_store_closure_loads") : nil
-        fractureK =
-            hasBreakableClosures
-            ? try pipeline("steel_fracture_closures") : nil
-        fillZero = try pipeline("steel_fill_zero")
-        fillZeroUnlessGrown = try pipeline("steel_fill_zero_unless_grown")
+        copyDofs = pipeline("steel_copy_dofs")
+        integrate = pipeline("steel_integrate")
+        warmSeed = pipeline("steel_warm_seed")
+        warmClearActiveHistory = pipeline("steel_warm_clear_active_history")
+        warmStoreK = pipeline("steel_warm_store")
+        storeClosureLoads = warmClosures ? pipeline("steel_store_closure_loads") : nil
+        fractureK = hasBreakableClosures ? pipeline("steel_fracture_closures") : nil
+        fillZero = pipeline("steel_fill_zero")
+        fillZeroUnlessGrown = pipeline("steel_fill_zero_unless_grown")
 
         func makeBuf<T>(_ data: [T], line: Int = #line) -> MTLBuffer {
             let byteCount = data.count * MemoryLayout<T>.stride
@@ -3712,7 +3777,18 @@ public final class SteelMetalSolver {
             enc.setBuffer(bBodyQ, offset: 0, index: 28)
             enc.setBuffer(M("bodyInertia"), offset: 0, index: 29)
             enc.setBuffer(M("bodyMass"), offset: 0, index: 30)
-            dispatch(enc, updateSleep, threads: model.worldCount)
+            let perWorldArt = model.worldCount > 0 ? model.articulationCount / model.worldCount : 0
+            let perWorldPairs = model.worldCount > 0 ? activePairCount / model.worldCount : 0
+            if perWorldPairs >= 64 || perWorldArt >= 16 || model.worldCount <= 16
+                || (devicePairCount != nil && model.worldCount <= 64) {
+                let tg = min(128, updateSleepTG.maxTotalThreadsPerThreadgroup)
+                enc.setComputePipelineState(updateSleepTG)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: model.worldCount, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: tg, height: 1, depth: 1))
+            } else {
+                dispatch(enc, updateSleep, threads: model.worldCount)
+            }
             hadSleepEnabled = options.sleepEnabled
         }
 

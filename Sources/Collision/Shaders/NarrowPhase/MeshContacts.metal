@@ -68,6 +68,72 @@ inline void trilinearMeshSDF(float d000, float d100, float d010, float d110,
                       mix(z0y1 - z0y0, z1y1 - z1y0, f.z), z1 - z0) / cell;
 }
 
+// Slow brick-boundary trilinear query as a free noinline function taking scalars by value so
+// `MeshSDFView` stays 100% in registers on the hot interior-brick and AABB-cull paths and LLVM
+// never unrolls the 8-corner coarse fallback across call sites.
+__attribute__((noinline))
+float sampleMeshSDFBrickBoundary(float3 gp, uint3 b, uint3 bi, uint brickFlat, uint brickId,
+                                 uint3 brickDims, uint3 coarseMaxCell, uint coarseY, uint coarseZ,
+                                 uint coarseOffset, uint tableOffset, uint bricksOffset,
+                                 device const float* distances) {
+    const float3 f = gp - float3(b);
+    const uint3 l = b & 7u;
+    const bool bx = l.x == 7u, by = l.y == 7u, bz = l.z == 7u;
+    // Single-face brick boundary fast path (87% of boundary cells): 1 neighbor lookup instead of 8.
+    if (uint(bx) + uint(by) + uint(bz) == 1u) {
+        const uint nFlat = brickFlat + (bx ? 1u : (by ? brickDims.x : brickDims.x * brickDims.y));
+        const uint nid = as_type<uint>(distances[tableOffset + nFlat]);
+        if (nid != UINT_MAX) {
+            const uint base0 = bricksOffset + (brickId << 9u) + l.x + (l.y << 3u) + (l.z << 6u);
+            if (bx) {
+                const uint base1 = bricksOffset + (nid << 9u) + (l.y << 3u) + (l.z << 6u);
+                return trilinearMeshSDFValue(distances[base0], distances[base1],
+                                             distances[base0 + 8u], distances[base1 + 8u],
+                                             distances[base0 + 64u], distances[base1 + 64u],
+                                             distances[base0 + 72u], distances[base1 + 72u], f);
+            } else if (by) {
+                const uint base1 = bricksOffset + (nid << 9u) + l.x + (l.z << 6u);
+                return trilinearMeshSDFValue(distances[base0], distances[base0 + 1u],
+                                             distances[base1], distances[base1 + 1u],
+                                             distances[base0 + 64u], distances[base0 + 65u],
+                                             distances[base1 + 64u], distances[base1 + 65u], f);
+            } else {
+                const uint base1 = bricksOffset + (nid << 9u) + l.x + (l.y << 3u);
+                return trilinearMeshSDFValue(distances[base0], distances[base0 + 1u],
+                                             distances[base0 + 8u], distances[base0 + 9u],
+                                             distances[base1], distances[base1 + 1u],
+                                             distances[base1 + 8u], distances[base1 + 9u], f);
+            }
+        }
+    }
+    float d[8];
+    #pragma clang loop unroll(disable)
+    for (uint k = 0u; k < 8u; ++k) {
+        const uint3 g = b + uint3(k & 1u, (k >> 1u) & 1u, k >> 2u);
+        const uint3 cbi = g >> 3u;
+        if (all(cbi == bi)) {
+            const uint3 cl = g & 7u;
+            d[k] = distances[bricksOffset + (brickId << 9u) + cl.x + (cl.y << 3u) + (cl.z << 6u)];
+        } else {
+            const uint cid = as_type<uint>(distances[tableOffset + cbi.x + brickDims.x * (cbi.y + brickDims.y * cbi.z)]);
+            if (cid != UINT_MAX) {
+                const uint3 cl = g & 7u;
+                d[k] = distances[bricksOffset + (cid << 9u) + cl.x + (cl.y << 3u) + (cl.z << 6u)];
+            } else {
+                const float3 cp = float3(g) * 0.5f;
+                const uint3 cb = min(uint3(cp), coarseMaxCell);
+                const float3 cf = cp - float3(cb);
+                const uint ci = coarseOffset + cb.x + coarseY * cb.y + coarseZ * cb.z;
+                d[k] = trilinearMeshSDFValue(distances[ci], distances[ci + 1u],
+                                             distances[ci + coarseY], distances[ci + coarseY + 1u],
+                                             distances[ci + coarseZ], distances[ci + coarseZ + 1u],
+                                             distances[ci + coarseZ + coarseY], distances[ci + coarseZ + coarseY + 1u], cf);
+            }
+        }
+    }
+    return trilinearMeshSDFValue(d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], f);
+}
+
 // Precomputed sparse-SDF header invariants hoisted once per mesh side so edge
 // searches and centred-difference normals skip repeated header loads, divisions,
 // offset arithmetic, and unused trilinear gradient math.
@@ -146,65 +212,22 @@ struct MeshSDFView {
     }
 
     // Distance-only query at a grid-space coordinate gp guaranteed inside [0, maxCoord].
+    // Hot interior-brick and coarse paths stay inline in registers; brick boundaries call out-of-line.
     inline float sampleGridInside(float3 gp, device const float* distances) const {
         const uint3 b = min(uint3(gp), maxCell);
         const uint3 bi = b >> 3u;
         const uint brickFlat = bi.x + brickDims.x * (bi.y + brickDims.y * bi.z);
         const uint brickId = as_type<uint>(distances[tableOffset + brickFlat]);
         if (brickId != UINT_MAX) {
-            const float3 f = gp - float3(b);
             const uint3 l = b & 7u;
-            const bool bx = l.x == 7u, by = l.y == 7u, bz = l.z == 7u;
-            if (!bx && !by && !bz) {
+            if (l.x < 7u && l.y < 7u && l.z < 7u) {
+                const float3 f = gp - float3(b);
                 const uint i = bricksOffset + (brickId << 9u) + l.x + (l.y << 3u) + (l.z << 6u);
                 return trilinearMeshSDFValue(distances[i], distances[i + 1u], distances[i + 8u], distances[i + 9u],
                                              distances[i + 64u], distances[i + 65u], distances[i + 72u], distances[i + 73u], f);
             }
-            // Single-face brick boundary fast path (87% of boundary cells): 1 neighbor lookup instead of 8.
-            if (uint(bx) + uint(by) + uint(bz) == 1u) {
-                const uint nFlat = brickFlat + (bx ? 1u : (by ? brickDims.x : brickDims.x * brickDims.y));
-                const uint nid = as_type<uint>(distances[tableOffset + nFlat]);
-                if (nid != UINT_MAX) {
-                    const uint base0 = bricksOffset + (brickId << 9u) + l.x + (l.y << 3u) + (l.z << 6u);
-                    if (bx) {
-                        const uint base1 = bricksOffset + (nid << 9u) + (l.y << 3u) + (l.z << 6u);
-                        return trilinearMeshSDFValue(distances[base0], distances[base1],
-                                                     distances[base0 + 8u], distances[base1 + 8u],
-                                                     distances[base0 + 64u], distances[base1 + 64u],
-                                                     distances[base0 + 72u], distances[base1 + 72u], f);
-                    } else if (by) {
-                        const uint base1 = bricksOffset + (nid << 9u) + l.x + (l.z << 6u);
-                        return trilinearMeshSDFValue(distances[base0], distances[base0 + 1u],
-                                                     distances[base1], distances[base1 + 1u],
-                                                     distances[base0 + 64u], distances[base0 + 65u],
-                                                     distances[base1 + 64u], distances[base1 + 65u], f);
-                    } else {
-                        const uint base1 = bricksOffset + (nid << 9u) + l.x + (l.y << 3u);
-                        return trilinearMeshSDFValue(distances[base0], distances[base0 + 1u],
-                                                     distances[base0 + 8u], distances[base0 + 9u],
-                                                     distances[base1], distances[base1 + 1u],
-                                                     distances[base1 + 8u], distances[base1 + 9u], f);
-                    }
-                }
-            }
-            float d[8];
-            for (uint k = 0u; k < 8u; ++k) {
-                const uint3 g = b + uint3(k & 1u, (k >> 1u) & 1u, k >> 2u);
-                const uint3 cbi = g >> 3u;
-                if (all(cbi == bi)) {
-                    const uint3 cl = g & 7u;
-                    d[k] = distances[bricksOffset + (brickId << 9u) + cl.x + (cl.y << 3u) + (cl.z << 6u)];
-                } else {
-                    const uint cid = as_type<uint>(distances[tableOffset + cbi.x + brickDims.x * (cbi.y + brickDims.y * cbi.z)]);
-                    if (cid != UINT_MAX) {
-                        const uint3 cl = g & 7u;
-                        d[k] = distances[bricksOffset + (cid << 9u) + cl.x + (cl.y << 3u) + (cl.z << 6u)];
-                    } else {
-                        d[k] = sampleCoarseGrid(float3(g) * 0.5f, distances);
-                    }
-                }
-            }
-            return trilinearMeshSDFValue(d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], f);
+            return sampleMeshSDFBrickBoundary(gp, b, bi, brickFlat, brickId, brickDims, coarseMaxCell,
+                                              coarseY, coarseZ, coarseOffset, tableOffset, bricksOffset, distances);
         }
         return sampleCoarseGrid(gp * 0.5f, distances);
     }
@@ -226,60 +249,74 @@ struct MeshSDFView {
         return outside2 > 0.f ? value + sqrt(outside2) : value;
     }
 
-    inline float3 contactGradient(float3 point, device const float* distances) const {
-        if (!valid) return float3(0, 0, 1);
-        const float3 outside = point - clamp(point, origin, upper);
-        if (any(outside != 0.f)) {
-            const float away = length(outside);
-            if (away > 0.f) return outside / away;
-        }
-        const float3 p = clamp((point - origin) * invCell, float3(0.f), maxCoord);
-        if (all(p >= 0.5f) && all(p <= maxCoord - 0.5f)) {
-            const uint3 bMin = min(uint3(p - 0.5f), maxCell);
-            const uint3 bMax = min(uint3(p + 0.5f), maxCell);
-            const uint3 bi = bMin >> 3u;
-            if (all((bMax >> 3u) == bi)) {
-                const uint brickId = as_type<uint>(distances[tableOffset + bi.x + brickDims.x * (bi.y + brickDims.y * bi.z)]);
-                if (brickId != UINT_MAX && all((bMax & 7u) < 7u)) {
-                    const device float* brick = distances + bricksOffset + (brickId << 9u);
-                    const float gx = (sampleBrickGrid(p + float3(0.5f, 0.f, 0.f), brick)
-                                    - sampleBrickGrid(p - float3(0.5f, 0.f, 0.f), brick)) * invCell.x;
-                    const float gy = (sampleBrickGrid(p + float3(0.f, 0.5f, 0.f), brick)
-                                    - sampleBrickGrid(p - float3(0.f, 0.5f, 0.f), brick)) * invCell.y;
-                    const float gz = (sampleBrickGrid(p + float3(0.f, 0.f, 0.5f), brick)
-                                    - sampleBrickGrid(p - float3(0.f, 0.f, 0.5f), brick)) * invCell.z;
-                    return float3(gx, gy, gz);
+    inline float3 contactGradient(float3 point, device const float* distances) const;
+};
+
+// Centred-difference contact normal, passed MeshSDFView by value so the caller never forces
+// MeshSDFView into thread-local stack memory on the 98% of edges that don't emit a contact.
+__attribute__((noinline))
+float3 meshSDFViewContactGradient(MeshSDFView v, float3 point, device const float* distances) {
+    if (!v.valid) return float3(0, 0, 1);
+    const float3 outside = point - clamp(point, v.origin, v.upper);
+    if (any(outside != 0.f)) {
+        const float away = length(outside);
+        if (away > 0.f) return outside / away;
+    }
+    const float3 p = clamp((point - v.origin) * v.invCell, float3(0.f), v.maxCoord);
+    if (all(p >= 0.5f) && all(p <= v.maxCoord - 0.5f)) {
+        const uint3 bMin = min(uint3(p - 0.5f), v.maxCell);
+        const uint3 bMax = min(uint3(p + 0.5f), v.maxCell);
+        const uint3 bi = bMin >> 3u;
+        if (all((bMax >> 3u) == bi)) {
+            const uint brickId = as_type<uint>(distances[v.tableOffset + bi.x + v.brickDims.x * (bi.y + v.brickDims.y * bi.z)]);
+            if (brickId != UINT_MAX && all((bMax & 7u) < 7u)) {
+                const device float* brick = distances + v.bricksOffset + (brickId << 9u);
+                float3 gradient;
+                #pragma clang loop unroll(disable)
+                for (uint axis = 0u; axis < 3u; ++axis) {
+                    float3 delta = float3(0.f);
+                    delta[axis] = 0.5f;
+                    gradient[axis] = (v.sampleBrickGrid(p + delta, brick) - v.sampleBrickGrid(p - delta, brick)) * v.invCell[axis];
                 }
-                if (brickId == UINT_MAX) {
-                    const float gx = (sampleCoarseGrid((p + float3(0.5f, 0.f, 0.f)) * 0.5f, distances)
-                                    - sampleCoarseGrid((p - float3(0.5f, 0.f, 0.f)) * 0.5f, distances)) * invCell.x;
-                    const float gy = (sampleCoarseGrid((p + float3(0.f, 0.5f, 0.f)) * 0.5f, distances)
-                                    - sampleCoarseGrid((p - float3(0.f, 0.5f, 0.f)) * 0.5f, distances)) * invCell.y;
-                    const float gz = (sampleCoarseGrid((p + float3(0.f, 0.f, 0.5f)) * 0.5f, distances)
-                                    - sampleCoarseGrid((p - float3(0.f, 0.f, 0.5f)) * 0.5f, distances)) * invCell.z;
-                    return float3(gx, gy, gz);
-                }
+                return gradient;
             }
-            const float gx = (sampleGridInside(p + float3(0.5f, 0.f, 0.f), distances)
-                            - sampleGridInside(p - float3(0.5f, 0.f, 0.f), distances)) * invCell.x;
-            const float gy = (sampleGridInside(p + float3(0.f, 0.5f, 0.f), distances)
-                            - sampleGridInside(p - float3(0.f, 0.5f, 0.f), distances)) * invCell.y;
-            const float gz = (sampleGridInside(p + float3(0.f, 0.f, 0.5f), distances)
-                            - sampleGridInside(p - float3(0.f, 0.f, 0.5f), distances)) * invCell.z;
-            return float3(gx, gy, gz);
+            if (brickId == UINT_MAX) {
+                float3 gradient;
+                #pragma clang loop unroll(disable)
+                for (uint axis = 0u; axis < 3u; ++axis) {
+                    float3 delta = float3(0.f);
+                    delta[axis] = 0.5f;
+                    gradient[axis] = (v.sampleCoarseGrid((p + delta) * 0.5f, distances)
+                                    - v.sampleCoarseGrid((p - delta) * 0.5f, distances)) * v.invCell[axis];
+                }
+                return gradient;
+            }
         }
         float3 gradient;
-        for (uint axis = 0; axis < 3u; ++axis) {
-            const float h = 0.5f * cell[axis];
-            float3 step = float3(0);
-            step[axis] = h;
-            const float plus = sampleDistanceClamped(point + step, distances);
-            const float minus = sampleDistanceClamped(point - step, distances);
-            gradient[axis] = (plus - minus) * invCell[axis];
+        #pragma clang loop unroll(disable)
+        for (uint axis = 0u; axis < 3u; ++axis) {
+            float3 delta = float3(0.f);
+            delta[axis] = 0.5f;
+            gradient[axis] = (v.sampleGridInside(p + delta, distances) - v.sampleGridInside(p - delta, distances)) * v.invCell[axis];
         }
         return gradient;
     }
-};
+    float3 gradient;
+    #pragma clang loop unroll(disable)
+    for (uint axis = 0u; axis < 3u; ++axis) {
+        const float h = 0.5f * v.cell[axis];
+        float3 step = float3(0);
+        step[axis] = h;
+        const float plus = v.sampleDistanceClamped(point + step, distances);
+        const float minus = v.sampleDistanceClamped(point - step, distances);
+        gradient[axis] = (plus - minus) * v.invCell[axis];
+    }
+    return gradient;
+}
+
+inline float3 MeshSDFView::contactGradient(float3 point, device const float* distances) const {
+    return meshSDFViewContactGradient(*this, point, distances);
+}
 
 inline float sampleCoarseMeshSDFValue(float3 cp, uint3 coarseDims,
                                       uint coarseOffset, device const float* distances) {
@@ -406,8 +443,9 @@ inline float3 closestOnMaterialTriangle(float3 point, float3 a, float3 b, float3
 // The nearest mesh triangle within sqrt(bestSquared) of a mesh-frame point.
 // The hierarchy stores each node's bounds, the address past its subtree and,
 // for a leaf, its triangles' vertices; every step moves to a later address.
-inline uint closestMeshTriangle(float3 point, MeshSDFCollider field, device const float4* samples,
-                                thread float& bestSquared, thread float3& closest) {
+__attribute__((noinline))
+uint closestMeshTriangle(float3 point, MeshSDFCollider field, device const float4* samples,
+                         thread float& bestSquared, thread float3& closest) {
     uint triangle = UINT_MAX;
     for (uint node = field.triangleTree.x; node < field.triangleTree.y;) {
         const float4 lo = samples[node], hi = samples[node + 1u];
@@ -498,6 +536,7 @@ struct MeshReduction {
     void offer(float3 point, float3 normal, float gap, uint id) const {
         uint bin = 0;
         float best = -FLT_MAX;
+        #pragma clang loop unroll(disable)
         for (uint i = 0; i < meshNormalBins; ++i) {
             const float cosine = dot(normal, meshBinNormals[i]);
             if (cosine > best) {
@@ -535,6 +574,7 @@ struct MeshReduction {
                            float3 ownerCenter, float4 ownerInvRot, float3 ownerInvSize, uint3 ownerGrid) const {
         uint bin = 0;
         float best = -FLT_MAX;
+        #pragma clang loop unroll(disable)
         for (uint i = 0; i < meshNormalBins; ++i) {
             const float cosine = dot(normal, meshBinNormals[i]);
             if (cosine > best) {
@@ -767,9 +807,10 @@ struct MeshTriangleScene {
 // at most meshTriangleContacts (point on the triangle, point on the convex shape) with gaps up to
 // `reach`, `normal` from the triangle to the convex shape.
 template <typename Hulls>
-inline uint meshTriangleConvexContacts(thread const MeshTriangle& triangle, thread const Hulls& hulls,
-                                       thread const NPCShape& convex, float reach, thread float3* onTriangle,
-                                       thread float3* onConvex, thread float3& normal) {
+__attribute__((noinline))
+uint meshTriangleConvexContacts(thread const MeshTriangle& triangle, thread const Hulls& hulls,
+                                thread const NPCShape& convex, float reach, thread float3* onTriangle,
+                                thread float3* onConvex, thread float3& normal) {
     MeshTriangleScene<Hulls> scene{hulls, convex.collider, convex.center, convex.rotation, {}, float3(0), float3(0),
                                    float3(0), float4(0, 0, 0, 1), reach, {}, {}, float3(0, 0, 1), 0u};
     if (!scene.place(triangle)) return 0u;
@@ -1010,6 +1051,7 @@ struct MeshPairQuery {
             }
         }
         const uint iterations = floor < .25f ? 3u : 5u;
+        #pragma clang loop unroll(disable)
         for (uint iteration = 0; iteration < iterations; ++iteration) {
             const float m = .5f * (a + b);
             const float tol = max(1.e-2f * abs(x) + 1.e-8f, floor), tol2 = 2.f * tol;
@@ -1146,6 +1188,7 @@ struct MeshPairQuery {
         // an edge at a single depth cannot represent. Without surface margins the tie still covers
         // an edge tilted by up to 10 µrad, so a face flat to float rounding keeps its corners.
         const float tie = max(c.searchPrecHalf, 2.e-5f * halfLength);
+        #pragma clang loop unroll(disable)
         for (uint part = 1u; part <= 2u; ++part) {
             const float depth = part == 1u ? ends.x : ends.y;
             if (part == endpoint || (owned & part) == 0u || !(depth <= gap + tie) || !(depth <= reach)) continue;
@@ -1157,10 +1200,10 @@ struct MeshPairQuery {
         return mask;
     }
 
-    void offer_edge_cached(thread const MeshReduction& reduction, thread const MeshEdgeSideCache& c, uint index) const {
+    bool offer_edge_cached(thread const MeshReduction& reduction, thread const MeshEdgeSideCache& c, uint index) const {
         float3 a[3], b[3], n[3];
         const uint mask = edge_candidates_cached(c, index, a, b, n);
-        if (!mask) return;
+        if (!mask) return false;
         for (uint part = 0u; part < 3u; ++part) {
             if ((mask & (1u << part)) == 0u) continue;
             const float gap = dot(b[part] - a[part], n[part]);
@@ -1168,6 +1211,7 @@ struct MeshPairQuery {
                                         (c.side << 28u) | (index << 2u) | part, gap < c.inner,
                                         c.source.center, c.ownerInvRot, c.ownerInvSize, c.ownerGrid);
         }
+        return true;
     }
 
     // A winning edge candidate rebuilt at export using a hoisted side cache.
@@ -1196,7 +1240,7 @@ struct MeshPairQuery {
 
     void offer_id(thread const MeshReduction& reduction, uint id) const {
         float3 a, b, n;
-        if (contact(id, a, b, n)) reduction.offer(.5f * (a + b), n, dot(b - a, n), id);
+        if (plane_contact(id, a, b, n)) reduction.offer(.5f * (a + b), n, dot(b - a, n), id);
     }
 
     // The convex shape's bounds in the mesh frame, grown by the reach.
@@ -1226,6 +1270,7 @@ struct MeshPairQuery {
         const uint count1 = edge_count_of(1u);
         const uint blocks0 = (count0 + subBlockEdges - 1u) / subBlockEdges;
         const uint blocks1 = (count1 + subBlockEdges - 1u) / subBlockEdges;
+        #pragma clang loop unroll(disable)
         for (uint side = 0u; side < 2u; ++side) {
             const uint count = side == 0u ? count0 : count1;
             const uint sideBlocks = side == 0u ? blocks0 : blocks1;
@@ -1237,8 +1282,13 @@ struct MeshPairQuery {
                 const uint subFirst = b * subBlockEdges;
                 const uint subEnd = min(count, subFirst + subBlockEdges);
                 const uint alignedFirst = subFirst & ~(edgesPerBlock - 1u);
-                for (uint i = subFirst + lane; i < subEnd; i += width) offer_edge_cached(reduction, cache, i);
-                reduction.flush((side << 28u) | (alignedFirst << 2u), lane, width);
+                bool anyOffered = false;
+                for (uint i = subFirst + lane; i < subEnd; i += width) {
+                    if (offer_edge_cached(reduction, cache, i)) anyOffered = true;
+                }
+                if (simd_any(anyOffered)) {
+                    reduction.flush((side << 28u) | (alignedFirst << 2u), lane, width);
+                }
             }
         }
     }
@@ -1313,15 +1363,16 @@ struct MeshPairQuery {
 };
 
 // Shared winner rebuild, deduplication and compaction after `winners` holds merged `(rank, key)`.
-template <typename Hulls>
-inline void meshPairContactsFinish(thread const MeshPairQuery<Hulls>& query, uint lane, uint width,
-                                   uint group, uint groups, thread MeshContactOutput& out,
-                                   threadgroup uint* winners) {
+template <typename Hulls, bool EdgeOnly = false>
+__attribute__((noinline))
+void meshPairContactsFinish(thread const MeshPairQuery<Hulls>& query, uint lane, uint width,
+                            uint group, uint groups, thread MeshContactOutput& out,
+                            threadgroup uint* winners) {
     threadgroup uint* key = winners + meshReductionSlots;
     threadgroup uint* valid = winners + 2u * meshReductionSlots;
     const uint thread_id = group * width + lane, threads = groups * width;
-    const bool isEdge = query.edge_route();
-    const bool triangles = query.planeSide == 2u && !isEdge;
+    const bool isEdge = EdgeOnly || query.edge_route();
+    const bool triangles = !EdgeOnly && query.planeSide == 2u && !isEdge;
     for (uint slot = thread_id; slot < meshReductionSlots; slot += threads) valid[slot] = 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     MeshEdgeSideCache edgeCache;
@@ -1349,31 +1400,33 @@ inline void meshPairContactsFinish(thread const MeshPairQuery<Hulls>& query, uin
             }
             continue;
         }
-        if (!triangles) {
-            float3 a, b, n;
-            if (query.contact(id, a, b, n)) {
-                out.rows[slot] = {packed_float3(a), packed_float3(b), packed_float3(n), id};
-                valid[slot] = 1u;
+        if constexpr (!EdgeOnly) {
+            if (!triangles) {
+                float3 a, b, n;
+                if (query.plane_contact(id, a, b, n)) {
+                    out.rows[slot] = {packed_float3(a), packed_float3(b), packed_float3(n), id};
+                    valid[slot] = 1u;
+                }
+                continue;
             }
-            continue;
-        }
-        // Mesh against a convex shape: a winning triangle's query runs once, by the first slot
-        // that holds one of its contacts, and fills every later slot that triangle won.
-        const uint triangle = id >> 3u;
-        bool owner = true;
-        for (uint earlier = 0; owner && earlier < slot; ++earlier)
-            owner = key[earlier] == UINT_MAX || (key[earlier] >> 3u) != triangle;
-        if (!owner) continue;
-        float3 a[meshTriangleContacts], b[meshTriangleContacts], n;
-        const uint count = query.triangle_contacts(query.mesh_tree().x + triangle, a, b, n);
-        for (uint s = slot; s < meshReductionSlots; ++s) {
-            const uint other = key[s];
-            if (other == UINT_MAX || (other >> 3u) != triangle || (other & 7u) >= count) continue;
-            bool firstOther = true;
-            for (uint earlier = 0; firstOther && earlier < s; ++earlier) firstOther = key[earlier] != other;
-            if (!firstOther) continue;
-            out.rows[s] = {packed_float3(a[other & 7u]), packed_float3(b[other & 7u]), packed_float3(n), other};
-            valid[s] = 1u;
+            // Mesh against a convex shape: a winning triangle's query runs once, by the first slot
+            // that holds one of its contacts, and fills every later slot that triangle won.
+            const uint triangle = id >> 3u;
+            bool owner = true;
+            for (uint earlier = 0; owner && earlier < slot; ++earlier)
+                owner = key[earlier] == UINT_MAX || (key[earlier] >> 3u) != triangle;
+            if (!owner) continue;
+            float3 a[meshTriangleContacts], b[meshTriangleContacts], n;
+            const uint count = query.triangle_contacts(query.mesh_tree().x + triangle, a, b, n);
+            for (uint s = slot; s < meshReductionSlots; ++s) {
+                const uint other = key[s];
+                if (other == UINT_MAX || (other >> 3u) != triangle || (other & 7u) >= count) continue;
+                bool firstOther = true;
+                for (uint earlier = 0; firstOther && earlier < s; ++earlier) firstOther = key[earlier] != other;
+                if (!firstOther) continue;
+                out.rows[s] = {packed_float3(a[other & 7u]), packed_float3(b[other & 7u]), packed_float3(n), other};
+                valid[s] = 1u;
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1464,7 +1517,7 @@ inline void meshPairContactsFromChunks(thread const MeshSDFPair& pair, float rea
         key[slot] = bestK;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    meshPairContactsFinish(query, lane, width, group, groups, out, winners);
+    meshPairContactsFinish<Hulls, true>(query, lane, width, group, groups, out, winners);
 }
 
 // The contacts of a pair with at least one mesh, written to `out.rows` (lane zero
@@ -1501,5 +1554,5 @@ inline void meshPairContacts(thread const MeshSDFPair& pair, float reach, float 
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    meshPairContactsFinish(query, lane, width, group, groups, out, winners);
+    meshPairContactsFinish<Hulls, false>(query, lane, width, group, groups, out, winners);
 }

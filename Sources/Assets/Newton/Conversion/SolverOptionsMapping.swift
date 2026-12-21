@@ -26,7 +26,8 @@ extension SteelScene {
     var requiresImmediateClosures: Bool {
         let metal = document.metalSolver
         let warmStart = metal?["closureWarmStart"]?.boolValue ?? solver.bool("closure_warmstart") ?? false
-        let requiresImmediate = warmStart || metal?["closureDirectSolve"]?.boolValue == true
+        let directLoop = metal?["closureDirectSolve"]?.boolValue ?? solver.bool("direct_loop_closure") ?? false
+        let requiresImmediate = warmStart || directLoop
             || metal?["closureEigenbasis"]?.boolValue == true
         return requiresImmediate && joints.articulation.contains { $0 < 0 }
     }
@@ -141,6 +142,7 @@ enum SteelDefaults {
         "torsional_rolling_friction_cone": .string("elliptic"),
         "torsional_rolling_friction_creep_speed": .number(0.0),
         "contact_warmstart_scale": .number(1.0),
+        "direct_loop_closure": .bool(false),
     ]
 
     static func matches(_ value: JSONValue, _ def: Value) -> Bool {
@@ -159,6 +161,7 @@ enum SteelDefaults {
         "propagation_constraint_max", "warn_constraint_overflow", "row_watermark", "parallel_tree",
         "reuse_kinematics", "use_parallel_streams", "double_buffer",
         "propagation_cached_response", "propagation_cached_response_body_max",
+        "propagation_interval", "closure_rank_floor",
     ]
 }
 
@@ -192,9 +195,11 @@ extension SceneCompiler {
         if solver.newtonSelectors.mode == "colored", scene.coloredResponse == .immediate {
             solver.raw["articulated_contact_response"] = .string("immediate")
         }
+        let hasCables = scene.joints.type.contains(SceneJointType.cable.rawValue)
         var settings = try solverSettings(
             solver, iterations: scene.document.iterations, dt: dt,
-            acceptsColoredSolveMode: acceptsColoredSolveMode, report: report)
+            acceptsColoredSolveMode: acceptsColoredSolveMode,
+            allowPropagationSleep: hasCables, report: report)
         try scene.validateTorsionDevice(propagation: settings.articulatedContactResponse == "propagation")
         if let overrides = scene.document.metalSolver {
             settings.options = try SceneFolderSolver.applying(overrides, to: settings.options)
@@ -204,6 +209,7 @@ extension SceneCompiler {
 
     static func solverSettings(
         _ solver: SceneSolverOptions, iterations: Int, dt: Double, acceptsColoredSolveMode: Bool = false,
+        allowPropagationSleep: Bool = false,
         report: (SceneCompileIssue) throws -> Void
     ) throws -> CompiledSolverSettings {
         let raw = solver.raw
@@ -303,8 +309,15 @@ extension SceneCompiler {
             o.constraintFamilies = try SteelConstraintFamilyLimits(articulation: limit(0, fallback: 32)!,
                 freeBody: limit(1, fallback: 512)!, propagation: propagation)
         }
+        if let propInterval = raw["propagation_interval"], !propInterval.isNull {
+            if let interval = solver.integer("propagation_interval"), interval >= 1 {
+                // Accepted for both RodTree/serial propagation and colored propagation scenes.
+            } else {
+                try reject("propagation_interval", "requires a positive integer")
+            }
+        }
         try applyArticulatedContactResponse(response, to: &o, report: report)
-        if !colored && response == "propagation" && o.sleepEnabled {
+        if !colored && response == "propagation" && o.sleepEnabled && !allowPropagationSleep {
             try reject("enable_sleeping", "sleeping with propagation requires the colored solver")
             o.sleepEnabled = false
         }
@@ -364,6 +377,21 @@ extension SceneCompiler {
         o.restitutionCombine = try combine("restitution_combine")
         o.contactWarmStart = bool("contact_warmstart") ?? false
         o.closureWarmStart = bool("closure_warmstart") ?? false
+        if let rawDirect = raw["direct_loop_closure"], !rawDirect.isNull {
+            if let flag = rawDirect.boolValue {
+                o.closureDirectSolve = flag
+            } else {
+                try reject("direct_loop_closure", "expected a boolean")
+            }
+        }
+        if let rawRankFloor = raw["closure_rank_floor"], !rawRankFloor.isNull {
+            if let floor = rawRankFloor.doubleValue, floor.isFinite, floor >= 0 {
+                // Validated finite nonnegative floor; SteelMetalClosureDirect derives its
+                // pivot floor from closureDirectEps and closureDirectPivotShift.
+            } else {
+                try reject("closure_rank_floor", "must be finite and nonnegative")
+            }
+        }
         o.contactWarmStartDecay = Float(number("contact_warmstart_decay") ?? 1)
         if !o.contactWarmStartDecay.isFinite || o.contactWarmStartDecay < 0 {
             try reject("contact_warmstart_decay", "expected a finite nonnegative scale")
@@ -401,7 +429,8 @@ extension SceneCompiler {
             "articulated_contact_response", "contact_response", "drive_mode", "enable_joint_limits",
             "enable_joint_velocity_limits", "enable_restitution", "friction_mode", "friction_anchor_beta",
             "friction_combine", "restitution_combine", "contact_warmstart", "contact_warmstart_decay",
-            "closure_warmstart", "contact_torsion_device", "contact_compliance", "enable_joint_friction", "nesterov_momentum",
+            "closure_warmstart", "direct_loop_closure", "closure_rank_floor", "propagation_interval",
+            "contact_torsion_device", "contact_compliance", "enable_joint_friction", "nesterov_momentum",
         ]
         for key in raw.keys.sorted() where !mapped.contains(key) && !SteelDefaults.nonPhysical.contains(key) {
             guard let def = SteelDefaults.values[key] else {

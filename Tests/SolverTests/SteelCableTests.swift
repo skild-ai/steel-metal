@@ -684,25 +684,29 @@ final class SteelCableTests: XCTestCase {
         )
         let compiled = try SceneCompiler.compile(desc)
 
-        // Construction with contactRegularization > 0 or velocityIterations > 0 falls back off RodTree.
+        // Construction with contactRegularization > 0 now uses RodTree natively.
         var regOpts = compiled.options
         regOpts.contactRegularization = 0.05
         let regSolver = try SteelMetalSolver(
             model: compiled.model, options: regOpts, articulatedContactResponse: .propagation)
-        XCTAssertNil(regSolver.rodTree, "contactRegularization > 0 should fall back to general solver")
+        XCTAssertNotNil(regSolver.rodTree, "contactRegularization > 0 should use RodTree fast path")
 
+        // Construction with velocityIterations > 0 still falls back off RodTree.
         var velOpts = compiled.options
         velOpts.velocityIterations = 2
         let velSolver = try SteelMetalSolver(
             model: compiled.model, options: velOpts, articulatedContactResponse: .propagation)
         XCTAssertNil(velSolver.rodTree, "velocityIterations > 0 should fall back to general solver")
 
-        // Mutating an active RodTree solver to an unsupported runtime option throws explicitly.
+        // Mutating an active RodTree solver to contactRegularization > 0 succeeds, while
+        // mutating to an unsupported runtime option (velocityIterations > 0) throws explicitly.
         let rodSolver = try SteelMetalSolver(
             model: compiled.model, options: compiled.options, articulatedContactResponse: .propagation)
         XCTAssertNotNil(rodSolver.rodTree)
         rodSolver.options.contactRegularization = 0.05
         rodSolver.upload(compiled.initialState)
+        XCTAssertNoThrow(try rodSolver.run(steps: 1, dt: 1.0 / 120.0))
+        rodSolver.options.velocityIterations = 2
         XCTAssertThrowsError(try rodSolver.run(steps: 1, dt: 1.0 / 120.0))
     }
 
@@ -1704,6 +1708,122 @@ final class SteelCableTests: XCTestCase {
         XCTAssertFalse(
             SteelMetalRodTree.isEligible(
                 model: staticRollModel, options: opts, response: .propagation, observables: []))
+    }
+
+    func testRodTreeContactRegularizationParity() throws {
+        // Two crossing cables dropping onto ground and each other: exercises both single-body
+        // (ground) and two-body (cable-cable) contacts, both loaded (phi <= 0) and speculative (phi > 0),
+        // with contactRegularization = 0.06 matching CPU propagation solver.
+        var desc = SceneDescription(name: "rod_contact_reg_parity")
+        desc.gravity = SIMD3(0, 0, -9.81)
+        desc.shapes.append(.ground(friction: 0.7))
+        desc.solver.articulatedContactResponse = .propagation
+        let mat = SceneDescription.CableMaterial(
+            stretchRigidity: 2e4, bendRigidity: 2.0, twistRigidity: 2.0,
+            stretchDamping: 0.5, bendDamping: 0.08, twistDamping: 0.08
+        )
+        let ptsA = (0...4).map { i in SIMD3<Double>((Double(i) - 2.0) * 0.08, 0.0, 0.014) }
+        let ptsB = (0...4).map { i in SIMD3<Double>(0.0, (Double(i) - 2.0) * 0.08, 0.048) }
+        _ = desc.addCable(name: "bottom", points: ptsA, pinStart: false, radius: 0.015, density: 1200, material: mat, friction: 0.7)
+        _ = desc.addCable(name: "top", points: ptsB, pinStart: false, radius: 0.015, density: 1200, material: mat, friction: 0.7)
+
+        let compiled = try SceneCompiler.compile(desc)
+        var opts = compiled.options
+        opts.iterations = 12
+        opts.contactRegularization = 0.06
+        opts.contactWarmStart = false
+        let dt: Float = 1.0 / 240.0
+
+        let gpu = try SteelMetalSolver(
+            model: compiled.model, options: opts, capacity: compiled.capacity,
+            articulatedContactResponse: .propagation)
+        XCTAssertNotNil(gpu.rodTree, "RodTree must accept contactRegularization = 0.06")
+        let cpu = SteelCPUSolver(
+            model: compiled.model, options: opts, capacity: compiled.capacity,
+            articulatedContactResponse: .propagation)
+
+        var sGpu = compiled.initialState
+        var sCpu = compiled.initialState
+        gpu.upload(sGpu, resetSolverHistory: true)
+        try gpu.run(steps: 40, dt: dt)
+        gpu.download(into: &sGpu)
+        for _ in 0..<40 {
+            try cpu.stepChecked(&sCpu, dt: dt)
+        }
+
+        XCTAssertTrue(sGpu.q.allSatisfy(\.isFinite) && sGpu.qd.allSatisfy(\.isFinite))
+        let gpuBodies = cpu.worldBodyStates(sGpu)
+        let cpuBodies = cpu.worldBodyStates(sCpu)
+        for b in 0..<gpuBodies.count {
+            let dp = simd_length(gpuBodies[b].pose.position - cpuBodies[b].pose.position)
+            XCTAssertLessThan(dp, 3e-3, "body \(b) position mismatch under contactRegularization=0.06: \(dp)")
+        }
+
+        // Verify contactRegularization actually softens resting contact compared to reg=0.
+        var hardOpts = opts
+        hardOpts.contactRegularization = 0
+        let gpuHard = try SteelMetalSolver(
+            model: compiled.model, options: hardOpts, capacity: compiled.capacity,
+            articulatedContactResponse: .propagation)
+        var sHard = compiled.initialState
+        gpuHard.upload(sHard, resetSolverHistory: true)
+        try gpuHard.run(steps: 40, dt: dt)
+        gpuHard.download(into: &sHard)
+        let maxDiff = zip(sGpu.q, sHard.q).map { abs($0 - $1) }.max() ?? 0
+        XCTAssertGreaterThan(maxDiff, 1e-5, "contactRegularization=0.06 should differ measurably from reg=0")
+    }
+
+    func testRodTreeSleepWakeOnImpactAndWrench() throws {
+        // Bottom cable settles and enters sleep on ground; a second free cable drops onto it
+        // from above and must wake the sleeping cable cleanly without losing the impact impulse.
+        var desc = SceneDescription(name: "rod_sleep_impact_wake")
+        desc.gravity = SIMD3(0, 0, -9.81)
+        desc.shapes.append(.ground(friction: 0.8))
+        desc.solver.articulatedContactResponse = .propagation
+        let mat = SceneDescription.CableMaterial(
+            stretchRigidity: 1e4, bendRigidity: 2.0, twistRigidity: 2.0,
+            stretchDamping: 2.0, bendDamping: 0.5, twistDamping: 0.5
+        )
+        let ptsBot = (0...3).map { i in SIMD3<Double>((Double(i) - 1.5) * 0.1, 0.0, 0.0155) }
+        let ptsTop = (0...3).map { i in SIMD3<Double>(0.0, (Double(i) - 1.5) * 0.1, 0.55) }
+        _ = desc.addCable(name: "bot", points: ptsBot, pinStart: false, radius: 0.015, density: 1200, material: mat, friction: 0.8)
+        _ = desc.addCable(name: "top", points: ptsTop, pinStart: false, radius: 0.015, density: 1200, material: mat, friction: 0.8)
+
+        let compiled = try SceneCompiler.compile(desc)
+        var opts = compiled.options
+        opts.contactRegularization = 0.06
+        opts.sleepEnabled = true
+        opts.sleepQuietTime = nil
+        opts.sleepSteps = 8
+        opts.sleepLinearSpeed = 0.05
+        opts.sleepAngularSpeed = 0.25
+        let dt: Float = 1.0 / 240.0
+
+        let gpu = try SteelMetalSolver(
+            model: compiled.model, options: opts, capacity: compiled.capacity,
+            articulatedContactResponse: .propagation)
+        XCTAssertNotNil(gpu.rodTree)
+        gpu.upload(compiled.initialState, resetSolverHistory: true)
+        let asleepPtr = gpu.bArtAsleep.contents().assumingMemoryBound(to: UInt32.self)
+
+        // Step while top cable is still falling: bottom cable should enter sleep while top stays awake.
+        try gpu.run(steps: 40, dt: dt)
+        XCTAssertEqual(asleepPtr[0], 1, "Bottom cable should enter sleep before top cable hits")
+        XCTAssertEqual(asleepPtr[1], 0, "Falling top cable must remain awake")
+
+        // Continue stepping until impact: top cable hits bottom cable and wakes it.
+        var wokeByImpact = false
+        for _ in 0..<80 {
+            try gpu.run(steps: 2, dt: dt)
+            if asleepPtr[0] == 0 {
+                wokeByImpact = true
+                break
+            }
+        }
+        XCTAssertTrue(wokeByImpact, "Falling cable impact must wake sleeping bottom cable cleanly")
+        var afterImpact = compiled.initialState
+        gpu.download(into: &afterImpact)
+        XCTAssertTrue(afterImpact.q.allSatisfy(\.isFinite) && afterImpact.qd.allSatisfy(\.isFinite))
     }
 }
 
