@@ -380,10 +380,10 @@ public final class ColoredSolver {
                     return count
                 }
             }()
-            let chunks = batchWorlds == 1 ? 16 : (batchWorlds <= 4 ? 8 : (batchWorlds <= 8 ? 4 : 1))
+            let chunks = batchWorlds == 1 ? 64 : (batchWorlds <= 4 ? 16 : (batchWorlds <= 8 ? 8 : 1))
             if meshShapeCount >= 2 && chunks > 1 {
                 let possiblePairs = max(1, shapes * (shapes - 1) / 2)
-                meshChunkMaxPairs = min(possiblePairs, scene.capacity.pairs, 32)
+                meshChunkMaxPairs = min(possiblePairs, scene.capacity.pairs, chunks >= 64 ? 16 : 32)
                 meshChunkCount = chunks
                 let entries = 1 + meshChunkMaxPairs * meshChunkCount * Self.meshChunkSlots
                 let scratch = try makeBuffer(entries * MemoryLayout<SIMD2<UInt32>>.stride, "mesh SDF chunk scratch")

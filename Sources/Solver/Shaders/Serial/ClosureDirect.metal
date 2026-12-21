@@ -107,8 +107,12 @@ inline bool steel_cd_is_factored_row(int rowIdxW, int klCount, const device int*
 
 template <mem_flags BarrierFlag, typename MatPtr, typename VecPtr>
 inline void steel_cd_trisolve(
-    int n,
+    int levelCount,
     uint lane,
+    const device int* lvlStart,
+    const device int* lvlSn,
+    const device int* snC0,
+    const device int* snW,
     const device int* colOff,
     const device int* rowIdx,
     const device int* rowPtr,
@@ -117,31 +121,77 @@ inline void steel_cd_trisolve(
     MatPtr L,
     VecPtr x
 ) {
-    // Forward L y = b
-    for (int i = 0; i < n; i++) {
-        int e0 = rowPtr[i], e1 = rowPtr[i + 1];
-        float acc = 0.0f;
-        for (int e = e0 + int(lane); e < e1; e += 32) {
-            acc += L[rowEnt[e]] * x[rowCol[e]];
+    // Forward L y = b (supernode-level parallel on independent tree branches, 32-lane parallel on wide root levels).
+    for (int lev = 0; lev < levelCount; lev++) {
+        int l0 = lvlStart[lev], l1 = lvlStart[lev + 1];
+        if (l1 - l0 >= 2) {
+            for (int li = l0 + int(lane); li < l1; li += 32) {
+                int s = lvlSn[li];
+                int c0 = snC0[s], sw = snW[s];
+                for (int i = c0; i < c0 + sw; i++) {
+                    int e0 = rowPtr[i], e1 = rowPtr[i + 1];
+                    float acc = 0.0f;
+                    for (int e = e0; e < e1; e++) {
+                        acc = fma(L[rowEnt[e]], x[rowCol[e]], acc);
+                    }
+                    x[i] = (x[i] - acc) / L[colOff[i]];
+                }
+            }
+            simdgroup_barrier(BarrierFlag);
+        } else {
+            for (int li = l0; li < l1; li++) {
+                int s = lvlSn[li];
+                int c0 = snC0[s], sw = snW[s];
+                for (int i = c0; i < c0 + sw; i++) {
+                    int e0 = rowPtr[i], e1 = rowPtr[i + 1];
+                    float acc = 0.0f;
+                    for (int e = e0 + int(lane); e < e1; e += 32) {
+                        acc = fma(L[rowEnt[e]], x[rowCol[e]], acc);
+                    }
+                    acc = simd_sum(acc);
+                    if (lane == 0u) {
+                        x[i] = (x[i] - acc) / L[colOff[i]];
+                    }
+                    simdgroup_barrier(BarrierFlag);
+                }
+            }
         }
-        acc = simd_sum(acc);
-        if (lane == 0) {
-            x[i] = (x[i] - acc) / L[colOff[i]];
-        }
-        simdgroup_barrier(BarrierFlag);
     }
-    // Backward L^T x = y
-    for (int j = n - 1; j >= 0; j--) {
-        int o = colOff[j], o1 = colOff[j + 1];
-        float acc = 0.0f;
-        for (int e = o + 1 + int(lane); e < o1; e += 32) {
-            acc += L[e] * x[rowIdx[e]];
+    // Backward L^T x = y (top-down supernode-level parallel).
+    for (int lev = levelCount - 1; lev >= 0; lev--) {
+        int l0 = lvlStart[lev], l1 = lvlStart[lev + 1];
+        if (l1 - l0 >= 2) {
+            for (int li = l0 + int(lane); li < l1; li += 32) {
+                int s = lvlSn[li];
+                int c0 = snC0[s], sw = snW[s];
+                for (int j = c0 + sw - 1; j >= c0; j--) {
+                    int o = colOff[j], o1 = colOff[j + 1];
+                    float acc = 0.0f;
+                    for (int e = o + 1; e < o1; e++) {
+                        acc = fma(L[e], x[rowIdx[e]], acc);
+                    }
+                    x[j] = (x[j] - acc) / L[o];
+                }
+            }
+            simdgroup_barrier(BarrierFlag);
+        } else {
+            for (int li = l1 - 1; li >= l0; li--) {
+                int s = lvlSn[li];
+                int c0 = snC0[s], sw = snW[s];
+                for (int j = c0 + sw - 1; j >= c0; j--) {
+                    int o = colOff[j], o1 = colOff[j + 1];
+                    float acc = 0.0f;
+                    for (int e = o + 1 + int(lane); e < o1; e += 32) {
+                        acc = fma(L[e], x[rowIdx[e]], acc);
+                    }
+                    acc = simd_sum(acc);
+                    if (lane == 0u) {
+                        x[j] = (x[j] - acc) / L[o];
+                    }
+                    simdgroup_barrier(BarrierFlag);
+                }
+            }
         }
-        acc = simd_sum(acc);
-        if (lane == 0) {
-            x[j] = (x[j] - acc) / L[o];
-        }
-        simdgroup_barrier(BarrierFlag);
     }
 }
 
@@ -170,7 +220,7 @@ inline void steel_cd_mulH(
     simdgroup_barrier(BarrierFlag);
 }
 
-template <mem_flags BarrierFlag, typename FloatPtr>
+template <mem_flags BarrierFlag, mem_flags ClosBarrierFlag, typename FloatPtr, typename ClosPtr>
 inline void steel_cd_solve_body(
     constant Params& P,
     constant ClosureDirectParams& CP,
@@ -191,6 +241,8 @@ inline void steel_cd_solve_body(
     device float* work,
     const device int* track,
     device atomic_uint* sweepArgs,
+    const device int2* closureOwner,
+    uint instIdx,
     int m,
     int totalClosureRows,
     uint lane,
@@ -200,7 +252,11 @@ inline void steel_cd_solve_body(
     FloatPtr sm,
     FloatPtr g0,
     FloatPtr dK,
-    FloatPtr tv
+    FloatPtr tv,
+    ClosPtr scaledJ,
+    ClosPtr sqrtW,
+    ClosPtr Q,
+    bool mirrorClosToDevice
 ) {
     const int n = inst.dofCount;
     const int naMax = pl.naMax;
@@ -236,60 +292,60 @@ inline void steel_cd_solve_body(
     const device int2* gList = planVec2 + pl.gListOff;
     const device int2* hList = planVec2 + pl.hListOff;
 
-    device float* scaledJ = work + inst.scaledJOff;
-    device float* sqrtW = work + inst.sqrtWOff;
-    device float* Q = work + inst.qOff;
+    device float* scaledJDev = work + inst.scaledJOff;
+    device float* sqrtWDev = work + inst.sqrtWOff;
     device float* initLambda = work + inst.initLambdaOff;
     device float* vClosure = work + inst.vClosureOff;
 
     // 2. Closure row weights W, sqrt(W), q = sqrt(W) * (J v_hat + b), and scaled J.
-    for (int kl = 0; kl < klCount; kl++) {
+    //    1 lane per (kl, r) slot — zero simd_sum reductions, full 32-lane parallelism.
+    const int totalSlots = klCount * 6;
+    for (int idx = int(lane); idx < totalSlots; idx += 32) {
+        int kl = idx / 6;
+        int r = idx - kl * 6;
         int rStart = track[kl * 2 + 0];
         int rc = track[kl * 2 + 1];
         int s0 = supStart[kl], ns = supStart[kl + 1] - s0;
-        device float* Jk = scaledJ + kl * 6 * maxSup;
-        for (int r = 0; r < 6; r++) {
-            float sw = 0.0f, q = 0.0f;
-            if (rStart >= 0 && r < rc) {
-                int rowIdxW = rStart + r;
-                int gi = w * MAX_ROWS + rowIdxW;
-                if (lane == 0) {
-                    rowLambda[gi] = 0.0f;
-                    rowDiag[gi] = 0.0f;
-                }
-                int slot = rowBlockMeta[gi * 8 + 0] == dofStart ? 0 : 1;
-                const device float* Jr = rowJ + steel_row_slot(uint(w), uint(rowIdxW), P.worldCount) * ROW_STRIDE
-                                         + slot * BLOCK_DOFS;
-                float jv = 0.0f, js = 0.0f;
-                for (int a = int(lane); a < ns; a += 32) {
-                    int d = supDof[s0 + a];
-                    float val = Jr[d];
-                    jv += val * vOut[dofStart + d];
-                    float hd = Ha[d * naMax];
-                    if (hd > 0.0f) js += val * val / hd;
-                }
-                jv = simd_sum(jv);
-                js = simd_sum(js);
-                float wVal = js > 0.0f ? 1.0f / (CP.eps * js) : 0.0f;
-                sw = sqrt(wVal);
-                q = sw * (jv + rowRhs[gi]);
-                for (int a = int(lane); a < ns; a += 32) {
-                    int d = supDof[s0 + a];
-                    Jk[r * maxSup + a] = Jr[d] * sw;
-                }
-            } else {
-                for (int a = int(lane); a < ns; a += 32) {
-                    Jk[r * maxSup + a] = 0.0f;
-                }
+        ClosPtr Jk = scaledJ + idx * maxSup;
+        device float* JkDev = scaledJDev + idx * maxSup;
+        float sw = 0.0f, q = 0.0f;
+        if (rStart >= 0 && r < rc) {
+            int rowIdxW = rStart + r;
+            int gi = w * MAX_ROWS + rowIdxW;
+            rowLambda[gi] = 0.0f;
+            rowDiag[gi] = 0.0f;
+            int slot = rowBlockMeta[gi * 8 + 0] == dofStart ? 0 : 1;
+            const device float* Jr = rowJ + steel_row_slot(uint(w), uint(rowIdxW), P.worldCount) * ROW_STRIDE
+                                     + slot * BLOCK_DOFS;
+            float jv = 0.0f, js = 0.0f;
+            for (int a = 0; a < ns; a++) {
+                int d = supDof[s0 + a];
+                float val = Jr[d];
+                jv = fma(val, vOut[dofStart + d], jv);
+                float hd = Ha[d * naMax];
+                if (hd > 0.0f) js = fma(val * val, 1.0f / hd, js);
             }
-            if (lane == 0) {
-                sqrtW[kl * 6 + r] = sw;
-                Q[kl * 6 + r] = q;
-                initLambda[kl * 6 + r] = 0.0f;
+            float wVal = js > 0.0f ? 1.0f / (CP.eps * js) : 0.0f;
+            sw = sqrt(wVal);
+            q = sw * (jv + rowRhs[gi]);
+            for (int a = 0; a < ns; a++) {
+                int d = supDof[s0 + a];
+                float sj = Jr[d] * sw;
+                Jk[a] = sj;
+                if (mirrorClosToDevice) JkDev[a] = sj;
+            }
+        } else {
+            for (int a = 0; a < ns; a++) {
+                Jk[a] = 0.0f;
+                if (mirrorClosToDevice) JkDev[a] = 0.0f;
             }
         }
+        sqrtW[idx] = sw;
+        if (mirrorClosToDevice) sqrtWDev[idx] = sw;
+        Q[idx] = q;
+        initLambda[idx] = 0.0f;
     }
-    simdgroup_barrier(mem_flags::mem_device);
+    simdgroup_barrier(ClosBarrierFlag);
 
     // 3. Assemble g0 = -J^T W r0.
     for (int i = int(lane); i < n; i += 32) {
@@ -299,9 +355,9 @@ inline void steel_cd_solve_body(
             int2 rec = gList[c];
             int kl = rec.x, a = rec.y;
             int rc = track[kl * 2 + 1];
-            const device float* Jk = scaledJ + kl * 6 * maxSup;
+            ClosPtr Jk = scaledJ + kl * 6 * maxSup;
             for (int r = 0; r < rc; r++) {
-                s += Jk[r * maxSup + a] * Q[kl * 6 + r];
+                s = fma(Jk[r * maxSup + a], Q[kl * 6 + r], s);
             }
         }
         g0[i] = -s;
@@ -310,21 +366,30 @@ inline void steel_cd_solve_body(
 
     // 4. Assemble P K P^T and factor via level-by-level left-looking supernodal Cholesky
     //    with automatic diagonal-shift refactor on near-singular poses (Newton PRs #46, #139).
+    device float* LSave = work + inst.lOff;
+    const bool cacheKForRetry = (CP.useTG & 1u) != 0u;
     bool shifted = false;
     for (int pass = 0; pass < 2; pass++) {
-        for (int e = int(lane); e < nnz; e += 32) {
-            float v = hIdx[e] >= 0 ? Ha[hIdx[e]] : 0.0f;
-            int a0 = asmPtr[e], a1 = asmPtr[e + 1];
-            for (int ai = a0; ai < a1; ai++) {
-                int4 rec = asmRec[ai];
-                int kl = rec.x, a = rec.y, b = rec.z;
-                int rc = track[kl * 2 + 1];
-                const device float* Jk = scaledJ + kl * 6 * maxSup;
-                for (int r = 0; r < rc; r++) {
-                    v += Jk[r * maxSup + a] * Jk[r * maxSup + b];
+        if (pass == 0 || !cacheKForRetry) {
+            for (int e = int(lane); e < nnz; e += 32) {
+                float v = hIdx[e] >= 0 ? Ha[hIdx[e]] : 0.0f;
+                int a0 = asmPtr[e], a1 = asmPtr[e + 1];
+                for (int ai = a0; ai < a1; ai++) {
+                    int4 rec = asmRec[ai];
+                    int kl = rec.x, a = rec.y, b = rec.z;
+                    int rc = track[kl * 2 + 1];
+                    ClosPtr Jk = scaledJ + kl * 6 * maxSup;
+                    for (int r = 0; r < rc; r++) {
+                        v = fma(Jk[r * maxSup + a], Jk[r * maxSup + b], v);
+                    }
                 }
+                L[e] = v;
+                if (pass == 0 && cacheKForRetry) LSave[e] = v;
             }
-            L[e] = v;
+        } else {
+            for (int e = int(lane); e < nnz; e += 32) {
+                L[e] = LSave[e];
+            }
         }
         simdgroup_barrier(BarrierFlag);
 
@@ -338,6 +403,58 @@ inline void steel_cd_solve_body(
         bool fail = false;
         for (int lev = 0; lev < pl.levelCount; lev++) {
             int l0 = lvlStart[lev], l1 = lvlStart[lev + 1];
+            if (l1 - l0 >= 2) {
+                // Supernode-parallel level: disjoint elimination-tree branches execute 1 lane/supernode
+                // with zero intra-level barriers.
+                for (int li = l0 + int(lane); li < l1; li += 32) {
+                    int s = lvlSn[li];
+                    int c0 = snC0[s], sw = snW[s], sq = snQ[s];
+                    for (int ui = updStart[s]; ui < updStart[s + 1]; ui++) {
+                        int4 pr = pairs[ui];
+                        int d = pr.x, p0 = pr.y, p1 = pr.z, relBase = pr.w;
+                        int c0d = snC0[d], wd = snW[d], qd = snQ[d];
+                        int ocArr[16];
+                        int wdCached = min(wd, 16);
+                        for (int c = 0; c < wdCached; c++) ocArr[c] = colOff[c0d + c] - c;
+                        int baseRowD = colOff[c0d];
+                        for (int pj = p0; pj < p1; pj++) {
+                            int t = rowIdx[baseRowD + pj] - c0;
+                            int colT = colOff[c0 + t] - t;
+                            for (int pi = pj; pi < qd; pi++) {
+                                float acc = 0.0f;
+                                for (int c = 0; c < wd; c++) {
+                                    int oc = c < 16 ? ocArr[c] : (colOff[c0d + c] - c);
+                                    acc = fma(L[oc + pi], L[oc + pj], acc);
+                                }
+                                L[colT + rel[relBase + pi - p0]] -= acc;
+                            }
+                        }
+                    }
+                    for (int t = 0; t < sw; t++) {
+                        int o = colOff[c0 + t];
+                        float raw = L[o];
+                        float floorVal = max(CP.pivotFloor * dK[c0 + t], 1.0e-30f);
+                        if (pass == 0 && (!isfinite(raw) || raw <= floorVal)) fail = true;
+                        float piv = sqrt(max(raw, floorVal));
+                        float invPiv = 1.0f / piv;
+                        L[o] = piv;
+                        for (int u = 1; u < sq - t; u++) {
+                            L[o + u] *= invPiv;
+                        }
+                        for (int t2 = t + 1; t2 < sw; t2++) {
+                            int o2 = colOff[c0 + t2];
+                            int dt = t2 - t;
+                            float scale = L[o + dt];
+                            int len = sq - t2;
+                            for (int u = 0; u < len; u++) {
+                                L[o2 + u] = fma(-L[o + dt + u], scale, L[o2 + u]);
+                            }
+                        }
+                    }
+                }
+                simdgroup_barrier(BarrierFlag);
+                continue;
+            }
             for (int li = l0; li < l1; li++) {
                 int s = lvlSn[li];
                 int c0 = snC0[s], sw = snW[s], sq = snQ[s];
@@ -345,19 +462,36 @@ inline void steel_cd_solve_body(
                     int4 pr = pairs[ui];
                     int d = pr.x, p0 = pr.y, p1 = pr.z, relBase = pr.w;
                     int c0d = snC0[d], wd = snW[d], qd = snQ[d];
-                    for (int pj = p0; pj < p1; pj++) {
-                        int t = rowIdx[colOff[c0d] + pj] - c0;
-                        int colT = colOff[c0 + t] - t;
-                        for (int pi = pj + int(lane); pi < qd; pi += 32) {
-                            float acc = 0.0f;
-                            for (int c = 0; c < wd; c++) {
-                                int oc = colOff[c0d + c] - c;
-                                acc += L[oc + pi] * L[oc + pj];
-                            }
-                            L[colT + rel[relBase + pi - p0]] -= acc;
+                    int ocArr[16];
+                    int wdCached = min(wd, 16);
+                    for (int c = 0; c < wdCached; c++) ocArr[c] = colOff[c0d + c] - c;
+                    int baseRowD = colOff[c0d];
+                    // 2D-parallelize over all (pj, pi) lower-triangle pairs so narrow root supernodes
+                    // saturate all 32 SIMD lanes instead of looping serially over pj.
+                    int nCols = p1 - p0;
+                    int mRows = qd - p0;
+                    int nPairs = nCols * mRows - ((nCols * (nCols - 1)) >> 1);
+                    for (int pairIdx = int(lane); pairIdx < nPairs; pairIdx += 32) {
+                        int rem = pairIdx;
+                        int dj = 0;
+                        int colLen = mRows;
+                        while (rem >= colLen) {
+                            rem -= colLen;
+                            dj++;
+                            colLen--;
                         }
-                        simdgroup_barrier(BarrierFlag);
+                        int pj = p0 + dj;
+                        int pi = pj + rem;
+                        int t = rowIdx[baseRowD + pj] - c0;
+                        int colT = colOff[c0 + t] - t;
+                        float acc = 0.0f;
+                        for (int c = 0; c < wd; c++) {
+                            int oc = c < 16 ? ocArr[c] : (colOff[c0d + c] - c);
+                            acc = fma(L[oc + pi], L[oc + pj], acc);
+                        }
+                        L[colT + rel[relBase + pi - p0]] -= acc;
                     }
+                    simdgroup_barrier(BarrierFlag);
                 }
                 for (int t = 0; t < sw; t++) {
                     int o = colOff[c0 + t];
@@ -378,7 +512,7 @@ inline void steel_cd_solve_body(
                         float scale = L[o + dt];
                         int len = sq - t2;
                         for (int u = 0; u < len; u++) {
-                            L[o2 + u] -= L[o + dt + u] * scale;
+                            L[o2 + u] = fma(-L[o + dt + u], scale, L[o2 + u]);
                         }
                     }
                     simdgroup_barrier(BarrierFlag);
@@ -405,7 +539,8 @@ inline void steel_cd_solve_body(
             for (int i = int(lane); i < n; i += 32) x[i] = g0[i] + tv[i];
             simdgroup_barrier(BarrierFlag);
         }
-        steel_cd_trisolve<BarrierFlag>(n, lane, colOff, rowIdx, rowPtr, rowCol, rowEnt, L, x);
+        steel_cd_trisolve<BarrierFlag>(pl.levelCount, lane, lvlStart, lvlSn, snC0, snW,
+                                       colOff, rowIdx, rowPtr, rowCol, rowEnt, L, x);
         for (int i = int(lane); i < n; i += 32) sm[i] += x[i];
         simdgroup_barrier(BarrierFlag);
     }
@@ -417,22 +552,19 @@ inline void steel_cd_solve_body(
         vOut[dofStart + d] = vn;
         vClosure[d] = vn;
     }
-    for (int kl = 0; kl < klCount; kl++) {
+    for (int idx = int(lane); idx < totalSlots; idx += 32) {
+        int kl = idx / 6;
+        int r = idx - kl * 6;
         int rc = track[kl * 2 + 1];
-        if (rc <= 0) continue;
+        if (r >= rc) continue;
         int s0 = supStart[kl], ns = supStart[kl + 1] - s0;
-        const device float* Jk = scaledJ + kl * 6 * maxSup;
-        for (int r = 0; r < rc; r++) {
-            float dot = 0.0f;
-            for (int a = int(lane); a < ns; a += 32) {
-                int d = supDof[s0 + a];
-                dot += Jk[r * maxSup + a] * sm[iperm[d]];
-            }
-            dot = simd_sum(dot);
-            if (lane == 0) {
-                initLambda[kl * 6 + r] = -sqrtW[kl * 6 + r] * (float(CP.nsolve) * Q[kl * 6 + r] + dot);
-            }
+        ClosPtr Jk = scaledJ + idx * maxSup;
+        float dot = 0.0f;
+        for (int a = 0; a < ns; a++) {
+            int d = supDof[s0 + a];
+            dot = fma(Jk[a], sm[iperm[d]], dot);
         }
+        initLambda[idx] = -sqrtW[idx] * (float(CP.nsolve) * Q[idx] + dot);
     }
 
     // Fast exit if this world has no non-factored rows to couple via sweep, or if this is the
@@ -442,7 +574,7 @@ inline void steel_cd_solve_body(
     // Latency path (small instanceCount): publish factored data to L2-cached workspace and
     // defer Step 7 to steel_closure_direct_sweep_rows (1 SIMD-group per non-factored row).
     if (CP.parallelSweep == 1u) {
-        if (CP.useTG != 0u) {
+        if ((CP.useTG & 1u) != 0u) {
             device float* HaOut = work + inst.haOff;
             device float* LOut = work + inst.lOff;
             device float* dKOut = work + inst.vecOff + 3 * n;
@@ -463,7 +595,7 @@ inline void steel_cd_solve_body(
     device float* refinedZ = work + inst.zOff;
     for (int rowIdxW = 0; rowIdxW < m; rowIdxW++) {
         int gi = w * MAX_ROWS + rowIdxW;
-        if (steel_closure_row(rowType[gi]) && steel_cd_is_factored_row(rowIdxW, klCount, track)) continue;
+        if (steel_closure_row(rowType[gi]) && closureOwner[rowBlockMeta[gi * 8 + 5]].x == int(instIdx)) continue;
         for (int slot = 0; slot < 2; slot++) {
             if (rowBlockMeta[gi * 8 + slot * 2 + 0] != dofStart || rowBlockMeta[gi * 8 + slot * 2 + 1] != n) {
                 continue;
@@ -493,7 +625,8 @@ inline void steel_cd_solve_body(
             oldDot = simd_sum(oldDot);
             simdgroup_barrier(BarrierFlag);
 
-            steel_cd_trisolve<BarrierFlag>(n, lane, colOff, rowIdx, rowPtr, rowCol, rowEnt, L, x);
+            steel_cd_trisolve<BarrierFlag>(pl.levelCount, lane, lvlStart, lvlSn, snC0, snW,
+                                           colOff, rowIdx, rowPtr, rowCol, rowEnt, L, x);
             if (CP.responseRefinements > 0u) {
                 for (int i = int(lane); i < n; i += 32) sm[i] = x[i];
                 simdgroup_barrier(BarrierFlag);
@@ -501,7 +634,8 @@ inline void steel_cd_solve_body(
                     steel_cd_mulH<BarrierFlag>(n, lane, hPtr, hList, Ha, x, dK, shifted, CP.pivotShift, tv);
                     for (int i = int(lane); i < n; i += 32) x[i] = tv[i];
                     simdgroup_barrier(BarrierFlag);
-                    steel_cd_trisolve<BarrierFlag>(n, lane, colOff, rowIdx, rowPtr, rowCol, rowEnt, L, x);
+                    steel_cd_trisolve<BarrierFlag>(pl.levelCount, lane, lvlStart, lvlSn, snC0, snW,
+                                                   colOff, rowIdx, rowPtr, rowCol, rowEnt, L, x);
                     for (int i = int(lane); i < n; i += 32) sm[i] += x[i];
                     simdgroup_barrier(BarrierFlag);
                 }
@@ -549,6 +683,7 @@ kernel void steel_closure_direct_solve(
     device float* work [[buffer(21)]],
     device int* rowTrack [[buffer(22)]],
     device atomic_uint* sweepArgs [[buffer(23)]],
+    const device int2* closureOwner [[buffer(24)]],
     threadgroup float* tgMem [[threadgroup(0)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
@@ -572,69 +707,115 @@ kernel void steel_closure_direct_solve(
     const device int* na = planInts + pl.naOff;
     device int* track = rowTrack + inst.rowTrackOff;
 
-    // 0. Locate each factored closure's contiguous rows and mark PGS closure blocks skipped.
-    int totalClosureRows = 0;
-    for (int kl = 0; kl < klCount; kl++) {
+    // 0. Single-pass O(m) closure row discovery + parallel PGS closure skip marking.
+    for (int kl = int(lane); kl < klCount; kl += 32) {
+        track[kl * 2 + 0] = m;
+        track[kl * 2 + 1] = 0;
+    }
+    const int totalFactorEntries = klCount * 36;
+    for (int idx = int(lane); idx < totalFactorEntries; idx += 32) {
+        int kl = idx / 36;
+        int k = idx - kl * 36;
         int c = instanceClosures[inst.closureListOff + kl];
-        for (int k = int(lane); k < 36; k += 32) {
-            closureFactors[c * 36 + k] = -1.0f;
-        }
-        int first = m, cnt = 0;
-        for (int r = int(lane); r < m; r += 32) {
-            int gi = w * MAX_ROWS + r;
-            if (steel_closure_row(rowType[gi]) && rowBlockMeta[gi * 8 + 5] == c) {
-                first = min(first, r);
-                cnt += 1;
+        closureFactors[c * 36 + k] = -1.0f;
+    }
+    simdgroup_barrier(mem_flags::mem_device);
+    device atomic_int* trackAtom = reinterpret_cast<device atomic_int*>(track);
+    for (int r = int(lane); r < m; r += 32) {
+        int gi = w * MAX_ROWS + r;
+        if (steel_closure_row(rowType[gi])) {
+            int c = rowBlockMeta[gi * 8 + 5];
+            int2 own = closureOwner[c];
+            if (own.x == int(instIdx)) {
+                int kl = own.y;
+                atomic_fetch_min_explicit(trackAtom + kl * 2 + 0, r, memory_order_relaxed);
+                atomic_fetch_add_explicit(trackAtom + kl * 2 + 1, 1, memory_order_relaxed);
             }
         }
-        int minFirst = simd_min(first);
-        int totalCnt = simd_sum(cnt);
-        totalClosureRows += totalCnt;
-        if (lane == 0) {
-            track[kl * 2 + 0] = totalCnt > 0 ? minFirst : -1;
-            track[kl * 2 + 1] = totalCnt;
-        }
     }
+    simdgroup_barrier(mem_flags::mem_device);
+    int myClosTotal = 0;
+    for (int kl = int(lane); kl < klCount; kl += 32) {
+        int cnt = track[kl * 2 + 1];
+        if (cnt <= 0) track[kl * 2 + 0] = -1;
+        myClosTotal += cnt;
+    }
+    int totalClosureRows = simd_sum(myClosTotal);
+    if (lane == 0) track[klCount * 2] = totalClosureRows;
     simdgroup_barrier(mem_flags::mem_device);
     if (totalClosureRows == 0) return;
 
     const device float* artL = Lbuf + artLStart[inst.articulation];
-    if (CP.useTG != 0u) {
+    if ((CP.useTG & 1u) != 0u) {
         threadgroup float* tg = tgMem + sgid * CP.tgStride;
         threadgroup float* Ha = tg;
-        threadgroup float* L = Ha + n * naMax;  // also stages artL during Step 1
-        threadgroup float* x = L + max(pl.nnz, n * n);
+        threadgroup float* L = Ha + n * naMax;
+        const bool stageArtL = (CP.useTG & 2u) != 0u;
+        // artL is only read in Step 1 (before L/x/sm/g0/dK/tv are written), so it aliases L + vectors!
+        threadgroup float* x = L + pl.nnz;
         threadgroup float* sm = x + n;
         threadgroup float* g0 = sm + n;
         threadgroup float* dK = g0 + n;
         threadgroup float* tv = dK + n;
 
-        // 1. Coalesced load of artL into TG SRAM, then reconstruct sparse Ha = L^T L.
-        for (int k = int(lane); k < n * n; k += 32) {
-            L[k] = artL[k];
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        for (int idx = int(lane); idx < n * naMax; idx += 32) {
-            int d = idx / naMax;
-            int s = idx - d * naMax;
-            if (s < na[d]) {
-                int a = ancestors[idx];
-                int kStart = max(d, a);
-                float sum = 0.0f;
-                for (int k = kStart; k < n; k++) {
-                    sum += L[k * n + d] * L[k * n + a];
+        if (stageArtL) {
+            // 1. Coalesced load of artL into TG SRAM, then reconstruct sparse Ha = L^T L.
+            for (int k = int(lane); k < n * n; k += 32) {
+                L[k] = artL[k];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (int idx = int(lane); idx < n * naMax; idx += 32) {
+                int d = idx / naMax;
+                int s = idx - d * naMax;
+                if (s < na[d]) {
+                    int a = ancestors[idx];
+                    int kStart = max(d, a);
+                    float sum = 0.0f;
+                    for (int k = kStart; k < n; k++) {
+                        sum = fma(L[k * n + d], L[k * n + a], sum);
+                    }
+                    Ha[idx] = sum;
+                } else {
+                    Ha[idx] = 0.0f;
                 }
-                Ha[idx] = sum;
-            } else {
-                Ha[idx] = 0.0f;
+            }
+        } else {
+            for (int idx = int(lane); idx < n * naMax; idx += 32) {
+                int d = idx / naMax;
+                int s = idx - d * naMax;
+                if (s < na[d]) {
+                    int a = ancestors[idx];
+                    int kStart = max(d, a);
+                    float sum = 0.0f;
+                    for (int k = kStart; k < n; k++) {
+                        sum = fma(artL[k * n + d], artL[k * n + a], sum);
+                    }
+                    Ha[idx] = sum;
+                } else {
+                    Ha[idx] = 0.0f;
+                }
             }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        steel_cd_solve_body<mem_flags::mem_threadgroup>(
-            P, CP, inst, pl, planInts, planPairs, planAsmRec, planVec2,
-            rowType, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs, rowLambda, vOut, work,
-            track, sweepArgs, m, totalClosureRows, lane, Ha, L, x, sm, g0, dK, tv);
+        if ((CP.useTG & 4u) != 0u) {
+            const int baseFloats = n * naMax + max(stageArtL ? n * n : 0, pl.nnz + 5 * n);
+            const int totalSlots = klCount * 6;
+            threadgroup float* tgScaledJ = tg + baseFloats;
+            threadgroup float* tgSqrtW = tgScaledJ + totalSlots * pl.maxSupport;
+            threadgroup float* tgQ = tgSqrtW + totalSlots;
+            steel_cd_solve_body<mem_flags::mem_threadgroup, mem_flags::mem_threadgroup>(
+                P, CP, inst, pl, planInts, planPairs, planAsmRec, planVec2,
+                rowType, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs, rowLambda, vOut, work,
+                track, sweepArgs, closureOwner, instIdx, m, totalClosureRows, lane, Ha, L, x, sm, g0, dK, tv,
+                tgScaledJ, tgSqrtW, tgQ, true);
+        } else {
+            steel_cd_solve_body<mem_flags::mem_threadgroup, mem_flags::mem_device>(
+                P, CP, inst, pl, planInts, planPairs, planAsmRec, planVec2,
+                rowType, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs, rowLambda, vOut, work,
+                track, sweepArgs, closureOwner, instIdx, m, totalClosureRows, lane, Ha, L, x, sm, g0, dK, tv,
+                work + inst.scaledJOff, work + inst.sqrtWOff, work + inst.qOff, false);
+        }
     } else {
         device float* Ha = work + inst.haOff;
         device float* L = work + inst.lOff;
@@ -652,7 +833,7 @@ kernel void steel_closure_direct_solve(
                 int kStart = max(d, a);
                 float sum = 0.0f;
                 for (int k = kStart; k < n; k++) {
-                    sum += artL[k * n + d] * artL[k * n + a];
+                    sum = fma(artL[k * n + d], artL[k * n + a], sum);
                 }
                 Ha[idx] = sum;
             } else {
@@ -661,10 +842,11 @@ kernel void steel_closure_direct_solve(
         }
         simdgroup_barrier(mem_flags::mem_device);
 
-        steel_cd_solve_body<mem_flags::mem_device>(
+        steel_cd_solve_body<mem_flags::mem_device, mem_flags::mem_device>(
             P, CP, inst, pl, planInts, planPairs, planAsmRec, planVec2,
             rowType, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs, rowLambda, vOut, work,
-            track, sweepArgs, m, totalClosureRows, lane, Ha, L, x, sm, g0, dK, tv);
+            track, sweepArgs, closureOwner, instIdx, m, totalClosureRows, lane, Ha, L, x, sm, g0, dK, tv,
+            work + inst.scaledJOff, work + inst.sqrtWOff, work + inst.qOff, false);
     }
 }
 
@@ -686,6 +868,7 @@ kernel void steel_closure_direct_sweep_rows(
     device float* rowDiag [[buffer(11)]],
     device float* work [[buffer(12)]],
     const device int* rowTrack [[buffer(13)]],
+    const device int2* closureOwner [[buffer(14)]],
     threadgroup float* tgMem [[threadgroup(0)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_threadgroup]]
@@ -700,22 +883,24 @@ kernel void steel_closure_direct_sweep_rows(
     const int m = rowCount[w];
     if (rowIdxW >= m) return;
 
-    const int gi = w * MAX_ROWS + rowIdxW;
-    const device int* track = rowTrack + inst.rowTrackOff;
-    int totalClosureRows = 0;
-    for (int kl = 0; kl < inst.closureCount; kl++) totalClosureRows += track[kl * 2 + 1];
-    if (totalClosureRows == 0) return;
-    if (steel_closure_row(rowType[gi]) && steel_cd_is_factored_row(rowIdxW, inst.closureCount, track)) return;
-
     const int n = inst.dofCount;
     const int dofStart = inst.dofStart;
+    const int gi = w * MAX_ROWS + rowIdxW;
     const bool match0 = rowBlockMeta[gi * 8 + 0] == dofStart && rowBlockMeta[gi * 8 + 1] == n;
     const bool match1 = rowBlockMeta[gi * 8 + 2] == dofStart && rowBlockMeta[gi * 8 + 3] == n;
     if (!match0 && !match1) return;
 
+    const device int* track = rowTrack + inst.rowTrackOff;
+    if (track[inst.closureCount * 2] == 0) return;
+    if (steel_closure_row(rowType[gi]) && closureOwner[rowBlockMeta[gi * 8 + 5]].x == int(instIdx)) return;
+
     const ClosureDirectPlanGPU pl = plans[inst.planIndex];
     const device int* perm = planInts + pl.permOff;
     const device int* iperm = planInts + pl.ipermOff;
+    const device int* snC0 = planInts + pl.snC0Off;
+    const device int* snW = planInts + pl.snWOff;
+    const device int* lvlSn = planInts + pl.lvlSnOff;
+    const device int* lvlStart = planInts + pl.lvlStartOff;
     const device int* colOff = planInts + pl.colOffOff;
     const device int* rowIdx = planInts + pl.rowIdxOff;
     const device int* rowPtr = planInts + pl.rowPtrOff;
@@ -761,7 +946,8 @@ kernel void steel_closure_direct_sweep_rows(
         oldDot = simd_sum(oldDot);
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        steel_cd_trisolve<mem_flags::mem_threadgroup>(n, lane, colOff, rowIdx, rowPtr, rowCol, rowEnt, L, x);
+        steel_cd_trisolve<mem_flags::mem_threadgroup>(pl.levelCount, lane, lvlStart, lvlSn, snC0, snW,
+                                                      colOff, rowIdx, rowPtr, rowCol, rowEnt, L, x);
         if (CP.responseRefinements > 0u) {
             for (int i = int(lane); i < n; i += 32) sm[i] = x[i];
             simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -769,7 +955,8 @@ kernel void steel_closure_direct_sweep_rows(
                 steel_cd_mulH<mem_flags::mem_threadgroup>(n, lane, hPtr, hList, Ha, x, dK, shifted, CP.pivotShift, tv);
                 for (int i = int(lane); i < n; i += 32) x[i] = tv[i];
                 simdgroup_barrier(mem_flags::mem_threadgroup);
-                steel_cd_trisolve<mem_flags::mem_threadgroup>(n, lane, colOff, rowIdx, rowPtr, rowCol, rowEnt, L, x);
+                steel_cd_trisolve<mem_flags::mem_threadgroup>(pl.levelCount, lane, lvlStart, lvlSn, snC0, snW,
+                                                              colOff, rowIdx, rowPtr, rowCol, rowEnt, L, x);
                 for (int i = int(lane); i < n; i += 32) sm[i] += x[i];
                 simdgroup_barrier(mem_flags::mem_threadgroup);
             }
@@ -805,6 +992,7 @@ kernel void steel_closure_direct_reaction(
     device float* work [[buffer(10)]],
     const device int* rowTrack [[buffer(11)]],
     device uint* sweepArgs [[buffer(12)]],
+    const device int2* closureOwner [[buffer(13)]],
     threadgroup float* tgMem [[threadgroup(0)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
@@ -836,44 +1024,56 @@ kernel void steel_closure_direct_reaction(
     const device float* vClosure = work + inst.vClosureOff;
     const device int* track = rowTrack + inst.rowTrackOff;
 
-    int totalClosureRows = 0;
-    for (int kl = 0; kl < klCount; kl++) {
-        totalClosureRows += track[kl * 2 + 1];
-    }
+    const int totalClosureRows = track[klCount * 2];
     if (totalClosureRows == 0) return;
 
-    // Fast path: no non-closure rows in this world => dv == 0, publish initLambda directly.
+    const int totalSlots = klCount * 6;
+    // Fast path: no non-closure rows in this world => dv == 0, publish initLambda directly in parallel.
     if (totalClosureRows >= m) {
-        if (lane == 0) {
-            for (int kl = 0; kl < klCount; kl++) {
-                int rStart = track[kl * 2 + 0];
-                int rc = track[kl * 2 + 1];
-                if (rStart < 0 || rc <= 0) continue;
-                for (int r = 0; r < rc; r++) {
-                    rowLambda[w * MAX_ROWS + rStart + r] = initLambda[kl * 6 + r];
-                }
+        for (int idx = int(lane); idx < totalSlots; idx += 32) {
+            int kl = idx / 6;
+            int r = idx - kl * 6;
+            int rStart = track[kl * 2 + 0];
+            int rc = track[kl * 2 + 1];
+            if (rStart >= 0 && r < rc) {
+                rowLambda[w * MAX_ROWS + rStart + r] = initLambda[idx];
             }
         }
         return;
     }
 
-    if (CP.useTG != 0u) {
+    if ((CP.useTG & 1u) != 0u) {
         threadgroup float* dv = tgMem + sgid * CP.tgStride;
         if (CP.responseRefinements > 0u) {
             const device float* refinedZ = work + inst.zOff;
             for (int d = int(lane); d < n; d += 32) dv[d] = 0.0f;
             simdgroup_barrier(mem_flags::mem_threadgroup);
-            for (int rowIdxW = 0; rowIdxW < m; rowIdxW++) {
-                int gi = w * MAX_ROWS + rowIdxW;
-                if (steel_closure_row(rowType[gi]) && steel_cd_is_factored_row(rowIdxW, klCount, track)) continue;
-                bool touches = (rowBlockMeta[gi * 8 + 0] == dofStart && rowBlockMeta[gi * 8 + 1] == n)
-                               || (rowBlockMeta[gi * 8 + 2] == dofStart && rowBlockMeta[gi * 8 + 3] == n);
-                if (!touches) continue;
-                float lam = rowLambda[gi];
-                if (lam == 0.0f) continue;
-                const device float* Zr = refinedZ + rowIdxW * n;
-                for (int d = int(lane); d < n; d += 32) {
-                    dv[d] += Zr[d] * lam;
+            for (int base = 0; base < m; base += 32) {
+                int rowIdxW = base + int(lane);
+                float lam = 0.0f;
+                bool active = false;
+                if (rowIdxW < m) {
+                    int gi = w * MAX_ROWS + rowIdxW;
+                    lam = rowLambda[gi];
+                    if (lam != 0.0f) {
+                        bool touches = (rowBlockMeta[gi * 8 + 0] == dofStart && rowBlockMeta[gi * 8 + 1] == n)
+                                       || (rowBlockMeta[gi * 8 + 2] == dofStart && rowBlockMeta[gi * 8 + 3] == n);
+                        if (touches && !(steel_closure_row(rowType[gi])
+                                         && closureOwner[rowBlockMeta[gi * 8 + 5]].x == int(instIdx))) {
+                            active = true;
+                        }
+                    }
+                }
+                uint mask = uint(simd_vote::vote_t(simd_ballot(active)));
+                while (mask != 0u) {
+                    uint bit = ctz(mask);
+                    mask &= mask - 1u;
+                    int rW = base + int(bit);
+                    float rLam = simd_broadcast(lam, ushort(bit));
+                    const device float* Zr = refinedZ + rW * n;
+                    for (int d = int(lane); d < n; d += 32) {
+                        dv[d] = fma(Zr[d], rLam, dv[d]);
+                    }
                 }
             }
         } else {
@@ -883,23 +1083,20 @@ kernel void steel_closure_direct_reaction(
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (int kl = 0; kl < klCount; kl++) {
+        for (int idx = int(lane); idx < totalSlots; idx += 32) {
+            int kl = idx / 6;
+            int r = idx - kl * 6;
             int rStart = track[kl * 2 + 0];
             int rc = track[kl * 2 + 1];
-            if (rStart < 0 || rc <= 0) continue;
+            if (rStart < 0 || r >= rc) continue;
             int s0 = supStart[kl], ns = supStart[kl + 1] - s0;
-            const device float* Jk = scaledJ + kl * 6 * maxSup;
-            for (int r = 0; r < rc; r++) {
-                float dot = 0.0f;
-                for (int a = int(lane); a < ns; a += 32) {
-                    int d = supDof[s0 + a];
-                    dot += Jk[r * maxSup + a] * dv[d];
-                }
-                dot = simd_sum(dot);
-                if (lane == 0) {
-                    rowLambda[w * MAX_ROWS + rStart + r] = initLambda[kl * 6 + r] - sqrtW[kl * 6 + r] * dot;
-                }
+            const device float* Jk = scaledJ + idx * maxSup;
+            float dot = 0.0f;
+            for (int a = 0; a < ns; a++) {
+                int d = supDof[s0 + a];
+                dot = fma(Jk[a], dv[d], dot);
             }
+            rowLambda[w * MAX_ROWS + rStart + r] = initLambda[idx] - sqrtW[idx] * dot;
         }
     } else {
         device float* dv = work + inst.vecOff;
@@ -907,17 +1104,32 @@ kernel void steel_closure_direct_reaction(
             const device float* refinedZ = work + inst.zOff;
             for (int d = int(lane); d < n; d += 32) dv[d] = 0.0f;
             simdgroup_barrier(mem_flags::mem_device);
-            for (int rowIdxW = 0; rowIdxW < m; rowIdxW++) {
-                int gi = w * MAX_ROWS + rowIdxW;
-                if (steel_closure_row(rowType[gi]) && steel_cd_is_factored_row(rowIdxW, klCount, track)) continue;
-                bool touches = (rowBlockMeta[gi * 8 + 0] == dofStart && rowBlockMeta[gi * 8 + 1] == n)
-                               || (rowBlockMeta[gi * 8 + 2] == dofStart && rowBlockMeta[gi * 8 + 3] == n);
-                if (!touches) continue;
-                float lam = rowLambda[gi];
-                if (lam == 0.0f) continue;
-                const device float* Zr = refinedZ + rowIdxW * n;
-                for (int d = int(lane); d < n; d += 32) {
-                    dv[d] += Zr[d] * lam;
+            for (int base = 0; base < m; base += 32) {
+                int rowIdxW = base + int(lane);
+                float lam = 0.0f;
+                bool active = false;
+                if (rowIdxW < m) {
+                    int gi = w * MAX_ROWS + rowIdxW;
+                    lam = rowLambda[gi];
+                    if (lam != 0.0f) {
+                        bool touches = (rowBlockMeta[gi * 8 + 0] == dofStart && rowBlockMeta[gi * 8 + 1] == n)
+                                       || (rowBlockMeta[gi * 8 + 2] == dofStart && rowBlockMeta[gi * 8 + 3] == n);
+                        if (touches && !(steel_closure_row(rowType[gi])
+                                         && closureOwner[rowBlockMeta[gi * 8 + 5]].x == int(instIdx))) {
+                            active = true;
+                        }
+                    }
+                }
+                uint mask = uint(simd_vote::vote_t(simd_ballot(active)));
+                while (mask != 0u) {
+                    uint bit = ctz(mask);
+                    mask &= mask - 1u;
+                    int rW = base + int(bit);
+                    float rLam = simd_broadcast(lam, ushort(bit));
+                    const device float* Zr = refinedZ + rW * n;
+                    for (int d = int(lane); d < n; d += 32) {
+                        dv[d] = fma(Zr[d], rLam, dv[d]);
+                    }
                 }
             }
         } else {
@@ -927,23 +1139,20 @@ kernel void steel_closure_direct_reaction(
         }
         simdgroup_barrier(mem_flags::mem_device);
 
-        for (int kl = 0; kl < klCount; kl++) {
+        for (int idx = int(lane); idx < totalSlots; idx += 32) {
+            int kl = idx / 6;
+            int r = idx - kl * 6;
             int rStart = track[kl * 2 + 0];
             int rc = track[kl * 2 + 1];
-            if (rStart < 0 || rc <= 0) continue;
+            if (rStart < 0 || r >= rc) continue;
             int s0 = supStart[kl], ns = supStart[kl + 1] - s0;
-            const device float* Jk = scaledJ + kl * 6 * maxSup;
-            for (int r = 0; r < rc; r++) {
-                float dot = 0.0f;
-                for (int a = int(lane); a < ns; a += 32) {
-                    int d = supDof[s0 + a];
-                    dot += Jk[r * maxSup + a] * dv[d];
-                }
-                dot = simd_sum(dot);
-                if (lane == 0) {
-                    rowLambda[w * MAX_ROWS + rStart + r] = initLambda[kl * 6 + r] - sqrtW[kl * 6 + r] * dot;
-                }
+            const device float* Jk = scaledJ + idx * maxSup;
+            float dot = 0.0f;
+            for (int a = 0; a < ns; a++) {
+                int d = supDof[s0 + a];
+                dot = fma(Jk[a], dv[d], dot);
             }
+            rowLambda[w * MAX_ROWS + rStart + r] = initLambda[idx] - sqrtW[idx] * dot;
         }
     }
 }
@@ -1032,6 +1241,8 @@ inline void steel_cd_solve_thread_body(
     device float* work,
     device int* track,
     device atomic_uint* sweepArgs,
+    const device int2* closureOwner,
+    uint instIdx,
     int m,
     PtrHa Ha,
     PtrL L,
@@ -1083,27 +1294,33 @@ inline void steel_cd_solve_thread_body(
     device float* initLambda = work + inst.initLambdaOff;
     device float* vClosure = work + inst.vClosureOff;
 
-    // 0. Locate factored closure rows and mark PGS closure blocks skipped.
-    int totalClosureRows = 0;
+    // 0. Single-pass O(m) closure row discovery and PGS closure skip marking.
     for (int kl = 0; kl < klCount; kl++) {
         int c = instanceClosures[inst.closureListOff + kl];
-        // steel_solve_closure_block checks diagonal A[a * n + a] < 0 with stride n = closureRows (3, 5, or 6);
-        // fill the full 6x6 block with -1 so every diagonal is skipped regardless of closure row count.
         for (int k = 0; k < 36; k++) {
             closureFactors[c * 36 + k] = -1.0f;
         }
-        int first = m, cnt = 0;
-        for (int r = 0; r < m; r++) {
-            int gi = w * MAX_ROWS + r;
-            if (steel_closure_row(rowType[gi]) && rowBlockMeta[gi * 8 + 5] == c) {
-                if (r < first) first = r;
-                cnt += 1;
+        track[kl * 2 + 0] = m;
+        track[kl * 2 + 1] = 0;
+    }
+    int totalClosureRows = 0;
+    for (int r = 0; r < m; r++) {
+        int gi = w * MAX_ROWS + r;
+        if (steel_closure_row(rowType[gi])) {
+            int c = rowBlockMeta[gi * 8 + 5];
+            int2 own = closureOwner[c];
+            if (own.x == int(instIdx)) {
+                int kl = own.y;
+                if (r < track[kl * 2 + 0]) track[kl * 2 + 0] = r;
+                track[kl * 2 + 1] += 1;
+                totalClosureRows += 1;
             }
         }
-        totalClosureRows += cnt;
-        track[kl * 2 + 0] = cnt > 0 ? first : -1;
-        track[kl * 2 + 1] = cnt;
     }
+    for (int kl = 0; kl < klCount; kl++) {
+        if (track[kl * 2 + 1] <= 0) track[kl * 2 + 0] = -1;
+    }
+    track[klCount * 2] = totalClosureRows;
     if (totalClosureRows == 0) return;
 
     // 1. Reconstruct sparse ancestor-layout Ha = L^T L from reverse-Cholesky bL.
@@ -1301,7 +1518,7 @@ inline void steel_cd_solve_thread_body(
     device float* refinedZ = work + inst.zOff;
     for (int rowIdxW = 0; rowIdxW < m; rowIdxW++) {
         int gi = w * MAX_ROWS + rowIdxW;
-        if (steel_closure_row(rowType[gi]) && steel_cd_is_factored_row(rowIdxW, klCount, track)) continue;
+        if (steel_closure_row(rowType[gi]) && closureOwner[rowBlockMeta[gi * 8 + 5]].x == int(instIdx)) continue;
         for (int slot = 0; slot < 2; slot++) {
             if (rowBlockMeta[gi * 8 + slot * 2 + 0] != dofStart || rowBlockMeta[gi * 8 + slot * 2 + 1] != n) {
                 continue;
@@ -1377,6 +1594,7 @@ kernel void steel_closure_direct_solve_thread(
     device float* work [[buffer(21)]],
     device int* rowTrack [[buffer(22)]],
     device atomic_uint* sweepArgs [[buffer(23)]],
+    const device int2* closureOwner [[buffer(24)]],
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid >= CP.instanceCount) return;
@@ -1396,7 +1614,7 @@ kernel void steel_closure_direct_solve_thread(
         steel_cd_solve_thread_body(
             P, CP, inst, pl, planInts, planPairs, planAsmRec, planVec2, instanceClosures,
             artLStart, Lbuf, rowType, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs, rowLambda,
-            vOut, closureFactors, work, track, sweepArgs, m, Ha, L, x, sm, g0, dK, tv);
+            vOut, closureFactors, work, track, sweepArgs, closureOwner, gid, m, Ha, L, x, sm, g0, dK, tv);
     } else {
         device float* Ha = work + inst.haOff;
         device float* L = work + inst.lOff;
@@ -1404,7 +1622,7 @@ kernel void steel_closure_direct_solve_thread(
         steel_cd_solve_thread_body(
             P, CP, inst, pl, planInts, planPairs, planAsmRec, planVec2, instanceClosures,
             artLStart, Lbuf, rowType, rowBlockMeta, rowJ, rowY, rowDiag, rowRhs, rowLambda,
-            vOut, closureFactors, work, track, sweepArgs, m, Ha, L, x, sm, g0, dK, tv);
+            vOut, closureFactors, work, track, sweepArgs, closureOwner, gid, m, Ha, L, x, sm, g0, dK, tv);
     }
 }
 
@@ -1422,6 +1640,7 @@ kernel void steel_closure_direct_reaction_thread(
     device float* work [[buffer(10)]],
     const device int* rowTrack [[buffer(11)]],
     device uint* sweepArgs [[buffer(12)]],
+    const device int2* closureOwner [[buffer(13)]],
     uint gid [[thread_position_in_grid]]
 ) {
     if (CP.parallelSweep == 1u && gid == 0u) {
@@ -1448,10 +1667,7 @@ kernel void steel_closure_direct_reaction_thread(
     const device float* vClosure = work + inst.vClosureOff;
     const device int* track = rowTrack + inst.rowTrackOff;
 
-    int totalClosureRows = 0;
-    for (int kl = 0; kl < klCount; kl++) {
-        totalClosureRows += track[kl * 2 + 1];
-    }
+    const int totalClosureRows = track[klCount * 2];
     if (totalClosureRows == 0) return;
     if (totalClosureRows >= m) {
         for (int kl = 0; kl < klCount; kl++) {
@@ -1471,14 +1687,14 @@ kernel void steel_closure_direct_reaction_thread(
         for (int d = 0; d < n; d++) dv[d] = 0.0f;
         for (int rowIdxW = 0; rowIdxW < m; rowIdxW++) {
             int gi = w * MAX_ROWS + rowIdxW;
-            if (steel_closure_row(rowType[gi]) && steel_cd_is_factored_row(rowIdxW, klCount, track)) continue;
+            float lam = rowLambda[gi];
+            if (lam == 0.0f) continue;
             bool touches = (rowBlockMeta[gi * 8 + 0] == dofStart && rowBlockMeta[gi * 8 + 1] == n)
                            || (rowBlockMeta[gi * 8 + 2] == dofStart && rowBlockMeta[gi * 8 + 3] == n);
             if (!touches) continue;
-            float lam = rowLambda[gi];
-            if (lam == 0.0f) continue;
+            if (steel_closure_row(rowType[gi]) && closureOwner[rowBlockMeta[gi * 8 + 5]].x == int(gid)) continue;
             const device float* Zr = refinedZ + rowIdxW * n;
-            for (int d = 0; d < n; d++) dv[d] += Zr[d] * lam;
+            for (int d = 0; d < n; d++) dv[d] = fma(Zr[d], lam, dv[d]);
         }
     } else {
         for (int d = 0; d < n; d++) {

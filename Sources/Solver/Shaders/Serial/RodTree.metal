@@ -40,6 +40,8 @@ constant bool FC_ROD_HAS_CLOSURES [[function_constant(6)]];
 constant bool FC_ROD_HAS_MIMICS [[function_constant(7)]];
 constant bool FC_ROD_SOLVE_TG_PTOTAL [[function_constant(8)]];
 constant bool FC_ROD_HAS_BRANCHES [[function_constant(9)]];
+constant bool FC_ROD_USE_CHUNKS [[function_constant(10)]];
+constant bool FC_ROD_HAS_DFS_ORDER [[function_constant(11)]];
 
 #ifndef T_AJS
 #define T_AJS(i) topo[(i)]
@@ -389,6 +391,7 @@ kernel void steel_rod_aba_fk(constant Params& P [[buffer(0)]],
                              device float4* jointRotP [[buffer(26)]],
                              const device int* bodyTopoFlags [[buffer(27)]],
                              constant uint& mode [[buffer(28)]],       // 0=normal, 1=wake-replay
+                             const device int* chunkMeta [[buffer(29)]],
                              uint art [[thread_position_in_grid]]) {
     if (art >= P.articulationCount)
         return;
@@ -452,12 +455,6 @@ kernel void steel_rod_aba_fk(constant Params& P [[buffer(0)]],
         }
     }
 
-    if (!P.posesPublished)
-        steel_forward_poses(P, topo, jointXp, jointXc, jointAxis, bodyCom, q, bodyQ, bodyComWorld, art);
-
-    const float3 origin = bodyComWorld[T_JC(jStart)].xyz;
-    artOrigin[art] = float4(origin, 0.0f);
-
     bool carriedOk = false;
     if (FC_ROD_HAS_DC3 && isInextCableArt && dt > 0.0f) {
         const uint carriedBase = 2u * P.jointCount;
@@ -481,21 +478,22 @@ kernel void steel_rod_aba_fk(constant Params& P [[buffer(0)]],
 
     artDynState[art] = uint4(mode != 0u ? 1u : 0u, dtBits, qHash, carriedOk ? 1u : 0u);
 
+    float3 origin = float3(0.0f);
     int prevChild = -1;
     XForm prevPose = XForm{float4(0.0f), float4(0.0f, 0.0f, 0.0f, 1.0f)};
     float3 prevCom = float3(0.0f);
     float3 prevVLin = float3(0.0f), prevVAng = float3(0.0f);
     float3 prevALin = float3(0.0f), prevAAng = float3(0.0f);
 
-    for (int j = jStart; j < jEnd; ++j) {
+    const device int* dfsOrder = FC_ROD_HAS_DFS_ORDER ? (chunkMeta + chunkMeta[4]) : nullptr;
+    for (int idx = jStart; idx < jEnd; ++idx) {
+        int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
         int parent = T_JP(j);
         int child = T_JC(j);
         int t = T_JT(j);
         int ds = T_JQD(j), de = T_JQD(j + 1);
         int dc = de - ds;
 
-        XForm xChild = bodyQ[child];
-        float3 comChild = bodyComWorld[child].xyz;
         XForm xwpj = jointXp[j];
         float3 comParent = float3(0.0f);
         float3 vParLin = float3(0.0f), vParAng = float3(0.0f);
@@ -512,6 +510,21 @@ kernel void steel_rod_aba_fk(constant Params& P [[buffer(0)]],
                 vParLin = float3(pTw[0], pTw[1], pTw[2]);
                 vParAng = float3(pTw[3], pTw[4], pTw[5]);
             }
+        }
+        XForm xChild;
+        float3 comChild;
+        if (!P.posesPublished) {
+            xChild = steel_joint_pose(P, topo, xwpj, jointXc, jointAxis, q, j);
+            comChild = xpoint(xChild, bodyCom[child].xyz);
+            bodyQ[child] = xChild;
+            bodyComWorld[child] = float4(comChild, 0.0f);
+        } else {
+            xChild = bodyQ[child];
+            comChild = bodyComWorld[child].xyz;
+        }
+        if (idx == jStart) {
+            origin = comChild;
+            artOrigin[art] = float4(origin, 0.0f);
         }
         float4 rot = xwpj.q;
         jointRotP[j] = rot;
@@ -1240,30 +1253,34 @@ kernel void steel_rod_aba_dynamics(constant Params& P [[buffer(0)]],
                                    const device int* bodyTopoFlags [[buffer(20)]],
                                    const device uint* artAsleep [[buffer(21)]],
                                    constant uint& mode [[buffer(22)]],
+                                   const device int* chunkMeta [[buffer(23)]],
                                    uint art [[thread_position_in_grid]]) {
     if (art >= P.articulationCount)
         return;
     if ((T_ARF(art) & 16) != 0)
         return;
 
+    const bool isChunked = FC_ROD_USE_CHUNKS && (chunkMeta[chunkMeta[1] + int(art) * 2 + 1] >= 2);
     const uint4 dynSt = artDynState[art];
     if (mode == 0u) {
         if (dynSt.x != 0u) return;
     } else {
         if (dynSt.x == 0u || artAsleep[art] != 0u) return;
-        artDynState[art].x = 0u;
+        if (!isChunked) artDynState[art].x = 0u;
     }
 
     const int jStart = T_AJS(art);
     const int jEnd = T_AJS(art + 1);
     const float dt = P.dt;
 
-    // Step 2: Leaf-to-root O(N) ABA factorization.
+    // Step 2: Leaf-to-root O(N) ABA factorization (in DFS pre-order so branch chains carry in registers).
+    const device int* dfsOrder = FC_ROD_HAS_DFS_ORDER ? (chunkMeta + chunkMeta[4]) : nullptr;
     int carryBody = -1;
     RodM6 carryI = rm6_zero();
     RodV6 carryP = rv6_zero();
 
-    for (int j = jEnd - 1; j >= jStart; --j) {
+    for (int idx = jEnd - 1; idx >= jStart; --idx) {
+        const int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
         const int parent = T_JP(j);
         const int child = T_JC(j);
         const int t = T_JT(j);
@@ -1305,35 +1322,22 @@ kernel void steel_rod_aba_dynamics(constant Params& P [[buffer(0)]],
         } else {
             const device float* M = jointMmatScratch + uint(j) * 36u;
             if (dc == 6 && !(FC_ROD_HAS_D6 && t == JOINT_D6) && P.massLoad == 0.0f) {
-                const float3x3 Rp = rod_qmat(jointRotP[j]);
-                const float3x3 RpT = transpose(Rp);
-                const float3x3 negRpT = rod_neg3(RpT);
                 const RodM6 Kw = rm6_load(M);
                 const RodM6 Dw = rm6_add(Ia, Kw);
                 const RodM6 Minv = rm6_inv_sym(Dw);
-
                 rm6_store(rec + 36u, Minv);
-                rm6_store(rec + 72u, RodM6{negRpT * Minv.a, negRpT * Minv.b,
-                                           negRpT * Minv.c, negRpT * Minv.d});
-                const RodM6 Pmat = rm6_mul(Kw, Minv);
-                rm6_store(rec + 0u, rm6_shift_left(Pmat, eOff));
-                if (parent >= 0) {
-                    const RodM6 MinvIa = rm6_mul(Minv, Ia);
-                    const RodM6 Qpre = RodM6{negRpT * MinvIa.a, negRpT * MinvIa.b,
-                                             negRpT * MinvIa.c, negRpT * MinvIa.d};
-                    rm6_store(rec + 108u, rm6_shift_right(Qpre, eOff));
-                } else {
-                    rm6_store(rec + 108u, rm6_zero());
-                }
 
                 const RodV6 tauW = rv6_load(jointTauScratch + ds);
                 const RodV6 s_dInvU = rm6_mul_v6(Minv, rv6_sub(tauW, pa));
                 rv6_store(acc + 42u, s_dInvU);
-                rv6_store(jointTauScratch + ds, RodV6{RpT * s_dInvU.l, RpT * s_dInvU.a});
 
                 if (parent >= 0) {
+                    const RodM6 Pmat = rm6_mul(Kw, Minv);
+                    rm6_store(rec + 0u, rm6_shift_left(Pmat, eOff));
                     Ired = rm6_sym(rm6_mul(Pmat, Ia));
                     pPass = rv6_add(pa, rm6_mul_v6(Ia, s_dInvU));
+                } else {
+                    rm6_store(rec + 0u, rm6_zero());
                 }
             } else if (FC_ROD_HAS_DC3 && dc == 3 && !(FC_ROD_HAS_D6 && t == JOINT_D6)) {
                 rod_factor_dc3(P, dofParams, jointXc, bodyCom, bodyQ, jointRotP, M,
@@ -1350,7 +1354,8 @@ kernel void steel_rod_aba_dynamics(constant Params& P [[buffer(0)]],
         if (parent >= 0) {
             RodM6 Ish = rm6_shift_right(rm6_shift_left(Ired, eOff), eOff);
             RodV6 psh = rv6_shift_wrench(pPass, eOff);
-            if (!FC_ROD_HAS_BRANCHES || (j > jStart && parent == T_JC(j - 1))) {
+            const int prevJ = (idx > jStart) ? (FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx - 1] : (idx - 1)) : -1;
+            if (!FC_ROD_HAS_BRANCHES || (prevJ >= 0 && parent == T_JC(prevJ))) {
                 carryBody = parent; carryI = Ish; carryP = psh;
             } else {
                 device float* pAcc = abaAccum + uint(parent) * ROD_ABA_ACCUM_FLOATS;
@@ -1360,13 +1365,18 @@ kernel void steel_rod_aba_dynamics(constant Params& P [[buffer(0)]],
         }
     }
 
+    // Chunked articulations run Step 3 in parallel inside steel_rod_aba_chunks_fwd.
+    if (isChunked) return;
+
     // Step 3: Root-to-leaf O(N) unconstrained velocity vHat & initial body COM twists.
     int prevChild = -1;
     RodV6 prevA = rv6_zero();
 
-    for (int j = jStart; j < jEnd; ++j) {
+    for (int idx = jStart; idx < jEnd; ++idx) {
+        const int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
         const int parent = T_JP(j);
         const int child = T_JC(j);
+        const int t = T_JT(j);
         const int ds = T_JQD(j), de = T_JQD(j + 1);
         const int dc = de - ds;
         const device float* rec = rodRecords + uint(j) * ROD_CHAIN_REC_FLOATS;
@@ -1386,7 +1396,7 @@ kernel void steel_rod_aba_dynamics(constant Params& P [[buffer(0)]],
         prevChild = child;
         prevA = aChild;
 
-        if (dc > 0) {
+        if (dc > 0 && !(dc == 6 && !(FC_ROD_HAS_D6 && t == JOINT_D6) && P.massLoad == 0.0f)) {
             const device float* Qbase = rec + 108u;
             for (int k = 0; k < dc; ++k) {
                 float qdd = jointTauScratch[ds + k];
@@ -1400,6 +1410,185 @@ kernel void steel_rod_aba_dynamics(constant Params& P [[buffer(0)]],
         device float* cTw = bodyTwists + uint(child) * 6u;
         RodV6 vPre = rv6_load(cTw);
         rv6_store(cTw, RodV6{fma(dt, aChild.l, vPre.l), fma(dt, aChild.a, vPre.a)});
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// Kernel 1d: Parallel chunk transition products (chunkB) + chunk-scan forward vHat/bodyTwists
+// ════════════════════════════════════════════════════════════════════════
+inline void rod_chunks_fwd_barrier() {
+    if (FC_ROD_SOLVE_MULTI_SIMD) threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    else simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+}
+
+inline void rod_chunks_fwd_write_vhat(int j, int parent, float dt, RodV6 aPar,
+                                      constant Params& P, const device int* topo,
+                                      const device float* rec, const device float* qdWork,
+                                      const device float* jointTauScratch,
+                                      device float* vHat, device float* vOut) {
+    const int ds = T_JQD(j), de = T_JQD(j + 1);
+    const int dc = de - ds;
+    const int t = T_JT(j);
+    if (dc > 0 && !(dc == 6 && !(FC_ROD_HAS_D6 && t == JOINT_D6) && P.massLoad == 0.0f)) {
+        const device float* Qbase = rec + 108u;
+        for (int k = 0; k < dc; ++k) {
+            float qdd = jointTauScratch[ds + k];
+            if (parent >= 0) qdd += rod_load_row_dot_v6(Qbase + uint(k) * 6u, aPar);
+            float vH = qdWork[ds + k] + dt * qdd;
+            vHat[ds + k] = vH;
+            vOut[ds + k] = vH;
+        }
+    }
+}
+
+kernel void steel_rod_aba_chunks_fwd(constant Params& P [[buffer(0)]],
+                                     const device int* topo [[buffer(1)]],
+                                     const device float* qdWork [[buffer(2)]],
+                                     device float* vHat [[buffer(3)]],
+                                     device float* vOut [[buffer(4)]],
+                                     device float* rodRecords [[buffer(5)]],
+                                     const device float* abaAccum [[buffer(6)]],
+                                     device float* bodyTwists [[buffer(7)]],
+                                     const device float* jointTauScratch [[buffer(8)]],
+                                     device uint4* artDynState [[buffer(9)]],
+                                     const device uint* artAsleep [[buffer(10)]],
+                                     const device int* artWorldStart [[buffer(11)]],
+                                     const device int* chunkMeta [[buffer(12)]],
+                                     constant uint& mode [[buffer(13)]],
+                                     threadgroup float* tgScratch [[threadgroup(0)]],
+                                     uint tgPos [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint tgSize [[threads_per_threadgroup]]) {
+    if (!FC_ROD_USE_CHUNKS) return;
+    const uint w = tgPos;
+    if (w >= P.worldCount) return;
+
+    const device int* worldChunkStart = chunkMeta + chunkMeta[0];
+    const device int* artChunkRange = chunkMeta + chunkMeta[1];
+    const device int* chunkDescs = chunkMeta + chunkMeta[2];
+    const device int* dfsOrder = FC_ROD_HAS_DFS_ORDER ? (chunkMeta + chunkMeta[4]) : nullptr;
+    const int wC0 = worldChunkStart[w], wC1 = worldChunkStart[w + 1];
+    const int wChunkCount = wC1 - wC0;
+    if (wChunkCount <= 0) return;
+
+    device float* chunkB = rodRecords + uint(P.jointCount) * ROD_CHAIN_REC_FLOATS;
+    threadgroup float* tgA = tgScratch;
+    threadgroup float* tgB = tgScratch + uint(wChunkCount) * 6u;
+    const float dt = P.dt;
+
+    // Phase 1: Parallel per-chunk B product + local forward sweep.
+    for (int lc = int(tid); lc < wChunkCount; lc += int(tgSize)) {
+        const int c = wC0 + lc;
+        const int a = chunkDescs[c * 4 + 0];
+        if ((T_ARF(a) & 16) != 0) continue;
+        const uint4 dynSt = artDynState[a];
+        if (mode == 0u ? (dynSt.x != 0u) : (dynSt.x == 0u || artAsleep[a] != 0u)) continue;
+
+        const int jLo = chunkDescs[c * 4 + 1];
+        const int jHi = chunkDescs[c * 4 + 2];
+        const int pf = chunkDescs[c * 4 + 3];
+        const int parentLocal = (pf << 16) >> 16;
+
+        if (parentLocal >= 0) {
+            const int j0 = FC_ROD_HAS_DFS_ORDER ? dfsOrder[jLo] : jLo;
+            RodM6 Pmat = rm6_load(rodRecords + uint(j0) * ROD_CHAIN_REC_FLOATS);
+            for (int idx = jLo + 1; idx <= jHi; ++idx) {
+                const int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
+                Pmat = rm6_mul(Pmat, rm6_load(rodRecords + uint(j) * ROD_CHAIN_REC_FLOATS));
+            }
+            rm6_store(chunkB + uint(c) * 36u, Pmat);
+        }
+
+        RodV6 aLoc = rv6_zero();
+        for (int idx = jLo; idx <= jHi; ++idx) {
+            const int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
+            const int parent = T_JP(j);
+            const int child = T_JC(j);
+            const device float* rec = rodRecords + uint(j) * ROD_CHAIN_REC_FLOATS;
+            const RodV6 s_dInvU = rv6_load(abaAccum + uint(child) * ROD_ABA_ACCUM_FLOATS + 42u);
+            const RodV6 aPar = (idx > jLo) ? aLoc : rv6_zero();
+            aLoc = (idx > jLo) ? rv6_add(s_dInvU, rm6_load_mulT_v6(rec + 0u, aPar)) : s_dInvU;
+            if (parentLocal < 0) {
+                rod_chunks_fwd_write_vhat(j, parent, dt, aPar, P, topo, rec, qdWork, jointTauScratch, vHat, vOut);
+                device float* cTw = bodyTwists + uint(child) * 6u;
+                RodV6 vPre = rv6_load(cTw);
+                rv6_store(cTw, RodV6{fma(dt, aLoc.l, vPre.l), fma(dt, aLoc.a, vPre.a)});
+            }
+        }
+        rv6_store(tgA + uint(lc) * 6u, aLoc);
+    }
+    rod_chunks_fwd_barrier();
+
+    // Phase 2: 1 lane per active chunked articulation scans chunk boundary accelerations.
+    const int a0 = artWorldStart[w], a1 = artWorldStart[w + 1];
+    for (int a = a0 + int(tid); a < a1; a += int(tgSize)) {
+        const int cm = artChunkRange[a * 2 + 1];
+        if (cm < 2 || (T_ARF(a) & 16) != 0) continue;
+        const uint4 dynSt = artDynState[a];
+        if (mode == 0u ? (dynSt.x != 0u) : (dynSt.x == 0u || artAsleep[a] != 0u)) continue;
+
+        const int c0 = artChunkRange[a * 2 + 0];
+        for (int k = 0; k < cm; ++k) {
+            const int c = c0 + k;
+            const int lc = c - wC0;
+            const int pf = chunkDescs[c * 4 + 3];
+            const int parentLocal = (pf << 16) >> 16;
+            const bool hasChild = ((pf >> 16) & 1) != 0;
+            const RodV6 aIn = rv6_load(tgA + uint(lc) * 6u);
+            if (parentLocal < 0) {
+                rv6_store(tgB + uint(lc) * 6u, aIn);
+            } else {
+                const int plc = (c0 - wC0) + parentLocal;
+                const RodV6 aPar = rv6_load(tgB + uint(plc) * 6u);
+                rv6_store(tgA + uint(lc) * 6u, aPar);
+                if (hasChild) {
+                    const RodV6 aEnd = rv6_add(rm6_load_mulT_v6(chunkB + uint(c) * 36u, aPar), aIn);
+                    rv6_store(tgB + uint(lc) * 6u, aEnd);
+                }
+            }
+        }
+    }
+    rod_chunks_fwd_barrier();
+
+    // Phase 3: Parallel per-chunk forward finish for non-root chunks.
+    for (int lc = int(tid); lc < wChunkCount; lc += int(tgSize)) {
+        const int c = wC0 + lc;
+        const int a = chunkDescs[c * 4 + 0];
+        if ((T_ARF(a) & 16) != 0) continue;
+        const uint4 dynSt = artDynState[a];
+        if (mode == 0u ? (dynSt.x != 0u) : (dynSt.x == 0u || artAsleep[a] != 0u)) continue;
+
+        const int pf = chunkDescs[c * 4 + 3];
+        const int parentLocal = (pf << 16) >> 16;
+        if (parentLocal < 0) continue;
+
+        const int jLo = chunkDescs[c * 4 + 1];
+        const int jHi = chunkDescs[c * 4 + 2];
+        RodV6 aCur = rv6_load(tgA + uint(lc) * 6u);
+        for (int idx = jLo; idx <= jHi; ++idx) {
+            const int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
+            const int parent = T_JP(j);
+            const int child = T_JC(j);
+            const device float* rec = rodRecords + uint(j) * ROD_CHAIN_REC_FLOATS;
+            const RodV6 s_dInvU = rv6_load(abaAccum + uint(child) * ROD_ABA_ACCUM_FLOATS + 42u);
+            const RodV6 aPar = aCur;
+            aCur = rv6_add(s_dInvU, rm6_load_mulT_v6(rec + 0u, aPar));
+            rod_chunks_fwd_write_vhat(j, parent, dt, aPar, P, topo, rec, qdWork, jointTauScratch, vHat, vOut);
+            device float* cTw = bodyTwists + uint(child) * 6u;
+            RodV6 vPre = rv6_load(cTw);
+            rv6_store(cTw, RodV6{fma(dt, aCur.l, vPre.l), fma(dt, aCur.a, vPre.a)});
+        }
+    }
+
+    if (mode != 0u) {
+        rod_chunks_fwd_barrier();
+        for (int a = a0 + int(tid); a < a1; a += int(tgSize)) {
+            if (artChunkRange[a * 2 + 1] >= 2 && (T_ARF(a) & 16) == 0) {
+                if (artDynState[a].x != 0u && artAsleep[a] == 0u) {
+                    artDynState[a].x = 0u;
+                }
+            }
+        }
     }
 }
 
@@ -1418,8 +1607,8 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                                            const device float* bodyTwists [[buffer(9)]],
                                            device RodContactUnit* units [[buffer(10)]],
                                            device int* rowCount [[buffer(11)]],
-                                           device int* jointShare [[buffer(12)]],
-                                           device int* bodyContactMark [[buffer(13)]],
+                                           device float* jointShare [[buffer(12)]],
+                                           device atomic_uint* bodyContactMark [[buffer(13)]],
                                            device int* artTouched [[buffer(14)]],
                                            const device int* artWorldStart [[buffer(15)]],
                                            const device uint* artAsleep [[buffer(16)]],
@@ -1428,15 +1617,15 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                                            device int* bodyUnitHead [[buffer(19)]],
                                            device int* unitNext [[buffer(20)]],
                                            device int* twoBodyUnits [[buffer(21)]],
-                                           device int* worldTwoBodyCount [[buffer(22)]],
+                                           device int4* worldCounts [[buffer(22)]],
                                            device ClosureGPU* closures [[buffer(23)]],
                                            const device int* closureWorldStart [[buffer(24)]],
                                            const device XForm* bodyQ [[buffer(25)]],
                                            device RodClosureRow* closureRows [[buffer(26)]],
-                                           device int* worldClosureRowCount [[buffer(27)]],
-                                           device RodWarmEntry* warmEntries [[buffer(28)]],
-                                           device int* warmCounts [[buffer(29)]],
-                                           device int* artMaxActiveJ [[buffer(30)]],
+                                           device RodWarmEntry* warmEntries [[buffer(27)]],
+                                           device int* artMaxActiveJ [[buffer(28)]],
+                                           device float2* bodySplit [[buffer(29)]],
+                                           const device int* chunkMeta [[buffer(30)]],
                                            uint tgPos [[threadgroup_position_in_grid]],
                                            uint tid [[thread_index_in_threadgroup]],
                                            uint simdLane [[thread_index_in_simdgroup]],
@@ -1454,7 +1643,7 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
     const uint warmEnabled = collectConfig.z;
     const bool hasClosures = (collectConfig.w != 0u);
     const bool useWarm = (warmEnabled != 0u && P.warmDecay > 0.0f);
-    const int prevWarmCount = useWarm ? min(max(warmCounts[w], 0), int(activeUnitsCap)) : 0;
+    const int prevWarmCount = useWarm ? min(max(worldCounts[w].z, 0), int(activeUnitsCap)) : 0;
 
     // 1. Parallel clear of per-world marks and TG warm-start hash table.
     const int a0 = artWorldStart[w], a1 = artWorldStart[w + 1];
@@ -1466,9 +1655,9 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
     if (a0 < a1) {
         const int j0 = T_AJS(a0), j1 = T_AJS(a1);
         for (int j = j0 + int(tid); j < j1; j += int(ROD_COLLECT_TG_SIZE)) {
-            jointShare[j] = 0;
+            jointShare[j] = 0.0f;
             int child = T_JC(j);
-            bodyContactMark[child] = 0;
+            atomic_store_explicit(bodyContactMark + child, 0u, memory_order_relaxed);
             bodyUnitHead[child] = -1;
         }
     }
@@ -1627,14 +1816,20 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                 u.solve = seed;
                 units[outIdx * P.worldCount + w] = u;
                 outIdx += 1u;
+                const uint penQ = (phi < 0.0f) ? uint(min(-phi, 10.0f) * 1.0e6f) : 0u;
+                const uint hitBits = 1u | (penQ << 2u);
+                if (bA >= 0) {
+                    atomic_fetch_max_explicit(bodyContactMark + bA, hitBits, memory_order_relaxed);
+                }
+                if (bB >= 0) {
+                    atomic_fetch_max_explicit(bodyContactMark + bB, hitBits, memory_order_relaxed);
+                }
             }
 
             if (bA >= 0) {
-                bodyContactMark[bA] = 1;
                 artTouched[jointArticulation[bodyJoint[bA]]] = 1;
             }
             if (bB >= 0) {
-                bodyContactMark[bB] = 1;
                 artTouched[jointArticulation[bodyJoint[bB]]] = 1;
             }
         }
@@ -1645,9 +1840,7 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
         if (tid == 0u) {
             rowCount[w] = 0;
             rowCount[P.worldCount + w] = 0;
-            warmCounts[w] = 0;
-            worldTwoBodyCount[w] = 0;
-            worldClosureRowCount[w] = 0;
+            worldCounts[w] = int4(0);
         }
         return;
     }
@@ -1669,7 +1862,7 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
             atomic_compare_exchange_weak_explicit(overStep, &expected, P.stepIndex + 1u, memory_order_relaxed, memory_order_relaxed);
         }
         if (warmEnabled == 0u || count == 0u) {
-            warmCounts[w] = 0;
+            worldCounts[w].z = 0;
         }
 
         int twoCount = 0;
@@ -1687,7 +1880,8 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                 twoBodyUnits[uint(twoCount++) * P.worldCount + w] = idx;
             }
         }
-        worldTwoBodyCount[w] = twoCount;
+        worldCounts[w].x = twoCount;
+        worldCounts[w].w = 0;
 
         int closCount = 0;
         if (hasClosures && maxClosRowsPerWorld > 0u) {
@@ -1706,8 +1900,8 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                     (artB < 0 || artAsleep[artB] != 0u)) {
                     continue;
                 }
-                if (bA >= 0) { bodyContactMark[bA] = 1; artTouched[artA] = 1; }
-                if (bB >= 0) { bodyContactMark[bB] = 1; artTouched[artB] = 1; }
+                if (bA >= 0) { atomic_fetch_or_explicit(bodyContactMark + bA, 2u, memory_order_relaxed); artTouched[artA] = 1; }
+                if (bB >= 0) { atomic_fetch_or_explicit(bodyContactMark + bB, 2u, memory_order_relaxed); artTouched[artB] = 1; }
 
                 float3 pA = (bA >= 0) ? xpoint(bodyQ[bA], closures[c].rA.xyz) : closures[c].rA.xyz;
                 float3 pB = xpoint(bodyQ[bB], closures[c].rB.xyz);
@@ -1825,23 +2019,44 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                 }
             }
         }
-        worldClosureRowCount[w] = closCount;
+        worldCounts[w].y = closCount;
     }
     threadgroup_barrier(mem_flags::mem_device);
 
-    // 4. Parallel O(N) leaf-to-root subtree sum for jointShare & artMaxActiveJ across articulations!
+    // 4. Parallel O(N) leaf-to-root activity/penetration-weighted subtree sum for jointShare & bodyWeight!
+    const device int* dfsOrder = FC_ROD_HAS_DFS_ORDER ? (chunkMeta + chunkMeta[4]) : nullptr;
     for (int a = a0 + int(tid); a < a1; a += int(ROD_COLLECT_TG_SIZE)) {
         if (artTouched[a] == 0) continue;
         int js = T_AJS(a), je = T_AJS(a + 1);
-        int maxJ = js - 1;
-        for (int j = je - 1; j >= js; --j) {
+        float topAct = 0.0f, topPen = 0.0f;
+        for (int j = js; j < je; ++j) {
             int child = T_JC(j);
-            int mark = bodyContactMark[child];
-            if (mark != 0 && maxJ < j) maxJ = j;
-            int s = jointShare[j] + mark;
+            uint hit = atomic_load_explicit(bodyContactMark + child, memory_order_relaxed);
+            if (hit != 0u) {
+                topAct = max(topAct, bodySplit[child].x);
+                topPen = max(topPen, float(hit >> 2u) * 1.0e-6f);
+            }
+        }
+        int maxJ = js - 1;
+        for (int idx = je - 1; idx >= js; --idx) {
+            int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
+            int child = T_JC(j);
+            uint hit = atomic_load_explicit(bodyContactMark + child, memory_order_relaxed);
+            float wB = 1.0f;
+            if (hit != 0u) {
+                if (maxJ < idx) maxJ = idx;
+                float actF = (topAct > 0.0f)
+                    ? (((hit & 2u) != 0u ? topAct : bodySplit[child].x) / topAct) : 0.0f;
+                float penM = float(hit >> 2u) * 1.0e-6f;
+                float penF = (penM > 0.0f) ? (penM / max(topPen, 0.002f)) : 0.0f;
+                float urgency = ((hit & 2u) != 0u) ? 1.0f : max(actF, penF);
+                wB = 1.0f + round(15.0f * clamp(urgency, 0.0f, 1.0f));
+            }
+            bodySplit[child].y = wB;
+            float s = jointShare[j] + ((hit != 0u) ? wB : 0.0f);
             jointShare[j] = s;
             int pj = T_JA(j);
-            if (pj >= 0 && s > 0) jointShare[pj] += s;
+            if (pj >= 0 && s > 0.0f) jointShare[pj] += s;
         }
         artMaxActiveJ[a] = maxJ;
     }
@@ -1870,17 +2085,20 @@ inline void rod_mimic_add_term(thread int4& bodies, thread float3 wLin[4], threa
 
 inline void rod_mark_touched_body(int b, const device int* bodyJoint, const device int* jointArticulation,
                                   const device int* topo, constant Params& P,
-                                  device int* bodyContactMark, device int* artTouched,
-                                  device int* artMaxActiveJ, device int* jointShare) {
+                                  device atomic_uint* bodyContactMark, device int* artTouched,
+                                  device int* artMaxActiveJ, device float* jointShare,
+                                  device float2* bodySplit, const device int* dfsPos) {
     if (b < 0) return;
     int j = bodyJoint[b];
     int art = jointArticulation[j];
-    artMaxActiveJ[art] = max(artMaxActiveJ[art], j);
-    if (bodyContactMark[b] == 0) {
-        bodyContactMark[b] = 1;
+    int jPos = FC_ROD_HAS_DFS_ORDER ? dfsPos[j] : j;
+    artMaxActiveJ[art] = max(artMaxActiveJ[art], jPos);
+    uint prev = atomic_fetch_or_explicit(bodyContactMark + b, 2u, memory_order_relaxed);
+    if (prev == 0u) {
         artTouched[art] = 1;
+        bodySplit[b].y = 16.0f;
         for (int jj = j; jj >= 0; jj = T_JA(jj))
-            jointShare[jj] += 1;
+            jointShare[jj] += 16.0f;
     }
 }
 
@@ -1896,16 +2114,19 @@ kernel void steel_rod_aba_collect_mimics(constant Params& P [[buffer(0)]],
                                          const device RodMimicSpec* mimicSpecs [[buffer(9)]],
                                          const device int* mimicWorldStart [[buffer(10)]],
                                          device RodMimicRow* mimicRows [[buffer(11)]],
-                                         device int* worldMimicRowCount [[buffer(12)]],
-                                         device int* jointShare [[buffer(13)]],
-                                         device int* bodyContactMark [[buffer(14)]],
+                                         device int4* worldCounts [[buffer(12)]],
+                                         device float* jointShare [[buffer(13)]],
+                                         device atomic_uint* bodyContactMark [[buffer(14)]],
                                          device int* artTouched [[buffer(15)]],
                                          device int* artMaxActiveJ [[buffer(16)]],
                                          const device int* bodyJoint [[buffer(17)]],
                                          constant uint& maxMimicsPerWorld [[buffer(18)]],
+                                         device float2* bodySplit [[buffer(19)]],
+                                         const device int* chunkMeta [[buffer(20)]],
                                          uint w [[thread_position_in_grid]]) {
     if (w >= P.worldCount)
         return;
+    const device int* dfsPos = FC_ROD_HAS_DFS_ORDER ? (chunkMeta + chunkMeta[5]) : nullptr;
     int m0 = mimicWorldStart[w], m1 = mimicWorldStart[w + 1];
     device RodMimicRow* mOut = mimicRows + w * maxMimicsPerWorld;
     int count = 0;
@@ -1960,7 +2181,7 @@ kernel void steel_rod_aba_collect_mimics(constant Params& P [[buffer(0)]],
 
         for (int k = 0; k < nTerms; ++k) {
             rod_mark_touched_body(bodies[k], bodyJoint, jointArticulation, topo, P,
-                                  bodyContactMark, artTouched, artMaxActiveJ, jointShare);
+                                  bodyContactMark, artTouched, artMaxActiveJ, jointShare, bodySplit, dfsPos);
         }
 
         float phi = q[coordF] - offset - scale * q[coordL];
@@ -1976,47 +2197,42 @@ kernel void steel_rod_aba_collect_mimics(constant Params& P [[buffer(0)]],
         mr.wLin[0].w = rhs;
         mOut[count++] = mr;
     }
-    worldMimicRowCount[w] = count;
+    worldCounts[w].w = count;
 }
 
 // ════════════════════════════════════════════════════════════════════════
-// Kernel 3: Zero-shuffle RodM6 O(N) Body Response R_split (active-pruned)
+// Kernel 3: Zero-shuffle RodM6 O(N) Body Response R_split (parallel tree chunk-scan)
 // ════════════════════════════════════════════════════════════════════════
-kernel void steel_rod_aba_response(constant Params& P [[buffer(0)]],
-                                   const device int* topo [[buffer(1)]],
-                                   const device float* rodRecords [[buffer(2)]],
-                                   const device int* jointShare [[buffer(3)]],
-                                   const device int* artTouched [[buffer(4)]],
-                                   device float* bodyRespSplit [[buffer(5)]], // bodyCount * 36
-                                   const device int* artMaxActiveJ [[buffer(6)]],
-                                   const device uint* artAsleep [[buffer(7)]],
-                                   uint art [[thread_position_in_grid]]) {
-    if (art >= P.articulationCount)
-        return;
-    if (artTouched[art] == 0)
-        return;
-    if (P.sleepSkipConstraints != 0u && artAsleep[art] != 0u)
-        return;
+inline void rod_response_art_serial(int art, constant Params& P, const device int* topo,
+                                    const device float* rodRecords, const device float* jointShare,
+                                    const device int* artTouched, device float* bodyRespSplit,
+                                    const device int* artMaxActiveJ, const device uint* artAsleep,
+                                    const device float2* bodySplit, const device int* dfsOrder,
+                                    bool divideByWeight) {
+    if (artTouched[art] == 0) return;
+    if (P.sleepSkipConstraints != 0u && artAsleep[art] != 0u) return;
 
     const int jStart = T_AJS(art);
     const int maxJ = min(artMaxActiveJ[art], T_AJS(art + 1) - 1);
-    if (maxJ < jStart)
-        return;
+    if (maxJ < jStart) return;
 
     if ((T_ARF(art) & 16) != 0) {
         RodM6 Z = rm6_zero();
-        for (int j = jStart; j <= maxJ; ++j)
+        for (int idx = jStart; idx <= maxJ; ++idx) {
+            const int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
             rm6_store(bodyRespSplit + uint(T_JC(j)) * 36u, Z);
+        }
         return;
     }
 
     int prevChild = -1;
     RodM6 prevR = rm6_zero();
-    for (int j = jStart; j <= maxJ; ++j) {
+    for (int idx = jStart; idx <= maxJ; ++idx) {
+        const int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
         const int parent = T_JP(j);
         const int child = T_JC(j);
         const device float* rec = rodRecords + uint(j) * ROD_CHAIN_REC_FLOATS;
-        const float wgt = float(max(jointShare[j], 1));
+        const float wgt = max(jointShare[j], 1.0f);
         const RodM6 Lscaled = rm6_scale(rm6_load(rec + 36u), wgt);
         RodM6 Rs;
         if (parent >= 0) {
@@ -2027,10 +2243,293 @@ kernel void steel_rod_aba_response(constant Params& P [[buffer(0)]],
         } else {
             Rs = Lscaled;
         }
-        rm6_store(bodyRespSplit + uint(child) * 36u, Rs);
         prevChild = child;
         prevR = Rs;
+        if (divideByWeight && !FC_ROD_HAS_BRANCHES) {
+            const float wb = max(bodySplit[child].y, 1.0f);
+            rm6_store(bodyRespSplit + uint(child) * 36u, (wb > 1.0f) ? rm6_scale(Rs, 1.0f / wb) : Rs);
+        } else {
+            rm6_store(bodyRespSplit + uint(child) * 36u, Rs);
+        }
     }
+    if (divideByWeight && FC_ROD_HAS_BRANCHES) {
+        for (int idx = jStart; idx <= maxJ; ++idx) {
+            const int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
+            const int child = T_JC(j);
+            const float wb = max(bodySplit[child].y, 1.0f);
+            if (wb > 1.0f) {
+                device float* dst = bodyRespSplit + uint(child) * 36u;
+                rm6_store(dst, rm6_scale(rm6_load(dst), 1.0f / wb));
+            }
+        }
+    }
+}
+
+kernel void steel_rod_aba_response(constant Params& P [[buffer(0)]],
+                                   const device int* topo [[buffer(1)]],
+                                   const device float* rodRecords [[buffer(2)]],
+                                   const device float* jointShare [[buffer(3)]],
+                                   const device int* artTouched [[buffer(4)]],
+                                   device float* bodyRespSplit [[buffer(5)]], // bodyCount * 36
+                                   const device int* artMaxActiveJ [[buffer(6)]],
+                                   const device uint* artAsleep [[buffer(7)]],
+                                   const device float2* bodySplit [[buffer(8)]],
+                                   const device int* artWorldStart [[buffer(9)]],
+                                   const device int* worldBodyStart [[buffer(10)]],
+                                   const device int* chunkMeta [[buffer(11)]],
+                                   uint gid [[thread_position_in_grid]],
+                                   uint tgPos [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]],
+                                   uint tgSize [[threads_per_threadgroup]]) {
+    const device int* dfsOrder = FC_ROD_HAS_DFS_ORDER ? (chunkMeta + chunkMeta[4]) : nullptr;
+    if (!FC_ROD_USE_CHUNKS) {
+        if (gid >= P.articulationCount) return;
+        rod_response_art_serial(int(gid), P, topo, rodRecords, jointShare, artTouched,
+                                bodyRespSplit, artMaxActiveJ, artAsleep, bodySplit, dfsOrder, true);
+        return;
+    }
+
+    const uint w = tgPos;
+    if (w >= P.worldCount) return;
+
+    const device int* worldChunkStart = chunkMeta + chunkMeta[0];
+    const device int* artChunkRange = chunkMeta + chunkMeta[1];
+    const device int* chunkDescs = chunkMeta + chunkMeta[2];
+    const device float* chunkB = rodRecords + uint(P.jointCount) * ROD_CHAIN_REC_FLOATS;
+    const int wC0 = worldChunkStart[w], wC1 = worldChunkStart[w + 1];
+    const int wChunkCount = wC1 - wC0;
+
+    // Phase 1: Parallel per-chunk local R_split (root chunks finalize all joints; interior chunks store tail).
+    for (int lc = int(tid); lc < wChunkCount; lc += int(tgSize)) {
+        const int c = wC0 + lc;
+        const int a = chunkDescs[c * 4 + 0];
+        if (artTouched[a] == 0) continue;
+        if (P.sleepSkipConstraints != 0u && artAsleep[a] != 0u) continue;
+        const int jLo = chunkDescs[c * 4 + 1];
+        const int jHi = chunkDescs[c * 4 + 2];
+        const int maxJ = min(artMaxActiveJ[a], T_AJS(a + 1) - 1);
+        if (jLo > maxJ) continue;
+        const int jStop = min(jHi, maxJ);
+
+        if ((T_ARF(a) & 16) != 0) {
+            RodM6 Z = rm6_zero();
+            for (int idx = jLo; idx <= jStop; ++idx) {
+                const int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
+                rm6_store(bodyRespSplit + uint(T_JC(j)) * 36u, Z);
+            }
+            continue;
+        }
+
+        const int pf = chunkDescs[c * 4 + 3];
+        const int parentLocal = (pf << 16) >> 16;
+        const bool hasChild = ((pf >> 16) & 1) != 0;
+        const bool isRoot = (parentLocal < 0);
+        if (!isRoot && !(hasChild && jHi <= maxJ)) continue;
+
+        RodM6 Rs = rm6_zero();
+        for (int idx = jLo; idx <= jStop; ++idx) {
+            const int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
+            const int child = T_JC(j);
+            const device float* rec = rodRecords + uint(j) * ROD_CHAIN_REC_FLOATS;
+            const float wgt = max(jointShare[j], 1.0f);
+            const RodM6 Lscaled = rm6_scale(rm6_load(rec + 36u), wgt);
+            if (idx > jLo) {
+                const RodM6 B = rm6_load(rec + 0u);
+                Rs = rm6_add(rm6_mul(rm6_mul(rm6_transpose(B), Rs), B), Lscaled);
+            } else {
+                Rs = Lscaled;
+            }
+            if (isRoot || idx == jHi) {
+                rm6_store(bodyRespSplit + uint(child) * 36u, Rs);
+            }
+        }
+    }
+    rod_chunks_fwd_barrier();
+
+    // Phase 2: 1 lane per touched chunked articulation scans boundary R_split across chunks.
+    const int a0 = artWorldStart[w], a1 = artWorldStart[w + 1];
+    for (int a = a0 + int(tid); a < a1; a += int(tgSize)) {
+        const int cm = artChunkRange[a * 2 + 1];
+        if (cm < 2 || artTouched[a] == 0 || (T_ARF(a) & 16) != 0) continue;
+        if (P.sleepSkipConstraints != 0u && artAsleep[a] != 0u) continue;
+        const int maxJ = min(artMaxActiveJ[a], T_AJS(a + 1) - 1);
+        const int c0 = artChunkRange[a * 2 + 0];
+        for (int k = 0; k < cm; ++k) {
+            const int c = c0 + k;
+            const int jHi = chunkDescs[c * 4 + 2];
+            const int pf = chunkDescs[c * 4 + 3];
+            const int parentLocal = (pf << 16) >> 16;
+            const bool hasChild = ((pf >> 16) & 1) != 0;
+            if (parentLocal < 0 || !hasChild || jHi > maxJ) continue;
+            const int pChunk = c0 + parentLocal;
+            const int pHi = chunkDescs[pChunk * 4 + 2];
+            const int pBody = T_JC(FC_ROD_HAS_DFS_ORDER ? dfsOrder[pHi] : pHi);
+            const int cBody = T_JC(FC_ROD_HAS_DFS_ORDER ? dfsOrder[jHi] : jHi);
+            const RodM6 Rp = rm6_load(bodyRespSplit + uint(pBody) * 36u);
+            const RodM6 P0 = rm6_load(chunkB + uint(c) * 36u);
+            const RodM6 Rloc = rm6_load(bodyRespSplit + uint(cBody) * 36u);
+            rm6_store(bodyRespSplit + uint(cBody) * 36u,
+                      rm6_add(rm6_mul(rm6_mul(rm6_transpose(P0), Rp), P0), Rloc));
+        }
+    }
+    rod_chunks_fwd_barrier();
+
+    // Phase 3: Parallel per-chunk finish for non-root chunks + unchunked articulations.
+    for (int lc = int(tid); lc < wChunkCount; lc += int(tgSize)) {
+        const int c = wC0 + lc;
+        const int a = chunkDescs[c * 4 + 0];
+        if (artTouched[a] == 0 || (T_ARF(a) & 16) != 0) continue;
+        if (P.sleepSkipConstraints != 0u && artAsleep[a] != 0u) continue;
+        const int pf = chunkDescs[c * 4 + 3];
+        const int parentLocal = (pf << 16) >> 16;
+        if (parentLocal < 0) continue;
+        const int jLo = chunkDescs[c * 4 + 1];
+        const int jHi = chunkDescs[c * 4 + 2];
+        const int maxJ = min(artMaxActiveJ[a], T_AJS(a + 1) - 1);
+        if (jLo > maxJ) continue;
+        const bool hasChild = ((pf >> 16) & 1) != 0;
+        const int jEndP3 = (hasChild && jHi <= maxJ) ? jHi : (min(jHi, maxJ) + 1);
+        if (jLo >= jEndP3) continue;
+
+        const int jLoJ = FC_ROD_HAS_DFS_ORDER ? dfsOrder[jLo] : jLo;
+        RodM6 prevR = rm6_load(bodyRespSplit + uint(T_JP(jLoJ)) * 36u);
+        for (int idx = jLo; idx < jEndP3; ++idx) {
+            const int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
+            const int child = T_JC(j);
+            const device float* rec = rodRecords + uint(j) * ROD_CHAIN_REC_FLOATS;
+            const RodM6 B = rm6_load(rec + 0u);
+            const float wgt = max(jointShare[j], 1.0f);
+            const RodM6 Lscaled = rm6_scale(rm6_load(rec + 36u), wgt);
+            prevR = rm6_add(rm6_mul(rm6_mul(rm6_transpose(B), prevR), B), Lscaled);
+            rm6_store(bodyRespSplit + uint(child) * 36u, prevR);
+        }
+    }
+    for (int a = a0 + int(tid); a < a1; a += int(tgSize)) {
+        if (artChunkRange[a * 2 + 1] >= 2) continue;
+        rod_response_art_serial(a, P, topo, rodRecords, jointShare, artTouched,
+                                bodyRespSplit, artMaxActiveJ, artAsleep, bodySplit, dfsOrder, false);
+    }
+    rod_chunks_fwd_barrier();
+
+    // Phase 4: Parallel per-body urgency weight division R_split[b] /= w_b.
+    const int b0 = worldBodyStart[w], b1 = worldBodyStart[w + 1];
+    for (int b = b0 + int(tid); b < b1; b += int(tgSize)) {
+        const float wb = bodySplit[b].y;
+        if (wb > 1.0f) {
+            device float* dst = bodyRespSplit + uint(b) * 36u;
+            rm6_store(dst, rm6_scale(rm6_load(dst), 1.0f / wb));
+        }
+    }
+}
+
+// Fused 3-direction coupled two-body same-chain response with O(N/chunk) chunk skipping!
+inline float3 rod_refine_chain_pair_3dir(
+    int bA, int bB, int jA, int jB,
+    float3 dir0, float3 dir1, float3 dir2, float3 rA, float3 rB,
+    const device float* rodRecords, const device float* chunkB,
+    const device int* chunkDescs, const device int* jointChunk,
+    const device float* bodyRespSplit, const device float2* bodySplit,
+    device float* outYA, device float* outYB
+) {
+    const bool swapped = (jA > jB);
+    const int sBody = swapped ? bB : bA;
+    const int dBody = swapped ? bA : bB;
+    const int sJ = swapped ? jB : jA;
+    const int dJ = swapped ? jA : jB;
+
+    const RodV6 fA0 = RodV6{-dir0, -cross(rA, dir0)}, fB0 = RodV6{dir0, cross(rB, dir0)};
+    const RodV6 fA1 = RodV6{-dir1, -cross(rA, dir1)}, fB1 = RodV6{dir1, cross(rB, dir1)};
+    const RodV6 fA2 = RodV6{-dir2, -cross(rA, dir2)}, fB2 = RodV6{dir2, cross(rB, dir2)};
+
+    const RodV6 fs0 = swapped ? fB0 : fA0, fd0 = swapped ? fA0 : fB0;
+    const RodV6 fs1 = swapped ? fB1 : fA1, fd1 = swapped ? fA1 : fB1;
+    const RodV6 fs2 = swapped ? fB2 : fA2, fd2 = swapped ? fA2 : fB2;
+
+    RodV6 g0 = fd0, g1 = fd1, g2 = fd2;
+    for (int k = dJ; k > sJ; --k) {
+        if (FC_ROD_USE_CHUNKS) {
+            int c = jointChunk[k];
+            if (c >= 0) {
+                int cLo = chunkDescs[c * 4 + 1];
+                int cHi = chunkDescs[c * 4 + 2];
+                if (k == cHi && cLo > sJ) {
+                    const device float* cb = chunkB + uint(c) * 36u;
+                    g0 = rm6_load_mul_v6(cb, g0);
+                    g1 = rm6_load_mul_v6(cb, g1);
+                    g2 = rm6_load_mul_v6(cb, g2);
+                    k = cLo;
+                    continue;
+                }
+            }
+        }
+        const device float* recB = rodRecords + uint(k) * ROD_CHAIN_REC_FLOATS;
+        g0 = rm6_load_mul_v6(recB, g0);
+        g1 = rm6_load_mul_v6(recB, g1);
+        g2 = rm6_load_mul_v6(recB, g2);
+    }
+
+    const float wS = max(bodySplit[sBody].y, 1.0f);
+    const float wD = max(bodySplit[dBody].y, 1.0f);
+    const float wRow = min(wS, wD);
+    const float scaleS = wS / wRow;
+    const float scaleD = wD / wRow;
+
+    const RodM6 Rs = rm6_load(bodyRespSplit + uint(sBody) * 36u);
+    const RodV6 rSum0 = rm6_mul_v6(Rs, rv6_add(fs0, g0));
+    const RodV6 rSum1 = rm6_mul_v6(Rs, rv6_add(fs1, g1));
+    const RodV6 rSum2 = rm6_mul_v6(Rs, rv6_add(fs2, g2));
+    const RodV6 ds0 = RodV6{rSum0.l * scaleS, rSum0.a * scaleS};
+    const RodV6 ds1 = RodV6{rSum1.l * scaleS, rSum1.a * scaleS};
+    const RodV6 ds2 = RodV6{rSum2.l * scaleS, rSum2.a * scaleS};
+
+    const RodV6 rFs0 = rm6_mul_v6(Rs, fs0);
+    const RodV6 rFs1 = rm6_mul_v6(Rs, fs1);
+    const RodV6 rFs2 = rm6_mul_v6(Rs, fs2);
+    RodV6 h0 = RodV6{rFs0.l * scaleS, rFs0.a * scaleS};
+    RodV6 h1 = RodV6{rFs1.l * scaleS, rFs1.a * scaleS};
+    RodV6 h2 = RodV6{rFs2.l * scaleS, rFs2.a * scaleS};
+
+    for (int k = sJ + 1; k <= dJ; ++k) {
+        if (FC_ROD_USE_CHUNKS) {
+            int c = jointChunk[k];
+            if (c >= 0) {
+                int cLo = chunkDescs[c * 4 + 1];
+                int cHi = chunkDescs[c * 4 + 2];
+                if (k == cLo && cHi <= dJ) {
+                    const device float* cb = chunkB + uint(c) * 36u;
+                    h0 = rm6_load_mulT_v6(cb, h0);
+                    h1 = rm6_load_mulT_v6(cb, h1);
+                    h2 = rm6_load_mulT_v6(cb, h2);
+                    k = cHi;
+                    continue;
+                }
+            }
+        }
+        const device float* recB = rodRecords + uint(k) * ROD_CHAIN_REC_FLOATS;
+        h0 = rm6_load_mulT_v6(recB, h0);
+        h1 = rm6_load_mulT_v6(recB, h1);
+        h2 = rm6_load_mulT_v6(recB, h2);
+    }
+
+    const RodM6 Rd = rm6_load(bodyRespSplit + uint(dBody) * 36u);
+    const RodV6 rFd0 = rm6_mul_v6(Rd, fd0);
+    const RodV6 rFd1 = rm6_mul_v6(Rd, fd1);
+    const RodV6 rFd2 = rm6_mul_v6(Rd, fd2);
+    const RodV6 dd0 = RodV6{h0.l + rFd0.l * scaleD, h0.a + rFd0.a * scaleD};
+    const RodV6 dd1 = RodV6{h1.l + rFd1.l * scaleD, h1.a + rFd1.a * scaleD};
+    const RodV6 dd2 = RodV6{h2.l + rFd2.l * scaleD, h2.a + rFd2.a * scaleD};
+
+    const RodV6 Ma0 = swapped ? dd0 : ds0, Mb0 = swapped ? ds0 : dd0;
+    const RodV6 Ma1 = swapped ? dd1 : ds1, Mb1 = swapped ? ds1 : dd1;
+    const RodV6 Ma2 = swapped ? dd2 : ds2, Mb2 = swapped ? ds2 : dd2;
+    rv6_store(outYA + 0, rv6_neg(Ma0)); rv6_store(outYB + 0, Mb0);
+    rv6_store(outYA + 6, rv6_neg(Ma1)); rv6_store(outYB + 6, Mb1);
+    rv6_store(outYA + 12, rv6_neg(Ma2)); rv6_store(outYB + 12, Mb2);
+
+    return float3(
+        dot(fA0.l, Ma0.l) + dot(fA0.a, Ma0.a) + dot(fB0.l, Mb0.l) + dot(fB0.a, Mb0.a),
+        dot(fA1.l, Ma1.l) + dot(fA1.a, Ma1.a) + dot(fB1.l, Mb1.l) + dot(fB1.a, Mb1.a),
+        dot(fA2.l, Ma2.l) + dot(fA2.a, Ma2.a) + dot(fB2.l, Mb2.l) + dot(fB2.a, Mb2.a));
 }
 
 // ── Solve helpers: precompute y = R * f & diag = f^T * y once before PGS loop ──
@@ -2220,133 +2719,123 @@ inline void rod_solve_step1_single_t(int b0, int b1, uint tidInWorld, uint nThre
 }
 
 template <typename TwistPtr, typename ImpPtr>
-inline void rod_solve_step1_coupled_t(int b0, uint w, uint wCount, constant Params& P,
-                                      bool pinchBlocksEnabled, int twoCount, int closCount, int mimicCount,
-                                      const device int* twoBodyUnits, device RodContactUnit* units,
-                                      const device RodUnitResp* unitResp,
-                                      device RodClosureRow* wClos, device RodMimicRow* wMimics,
-                                      TwistPtr twists, ImpPtr impulses) {
+inline void rod_solve_two_unit_t(int i, int b0, uint w, uint wCount, constant Params& P,
+                                 device RodContactUnit* units, const device RodUnitResp* unitResp,
+                                 TwistPtr twists, ImpPtr impulses) {
     const float reg = P.contactRegularization;
     const float cfm = P.cfm;
     const float omega = P.omega;
-    const float omegaClos = min(omega, 1.0f);
-    const bool coupledPinchMimic = FC_ROD_HAS_MIMICS && (pinchBlocksEnabled && twoCount > 0 && twoCount <= 32 && mimicCount > 0);
+    uint uSlot = uint(i) * wCount + w;
+    RodContactUnit u = units[uSlot];
+    int bA = u.bodies.x, bB = u.bodies.y;
+    uint idxA = uint(FC_ROD_SOLVE_USE_TG ? (bA - b0) : bA) * 6u;
+    uint idxB = uint(FC_ROD_SOLVE_USE_TG ? (bB - b0) : bB) * 6u;
 
-    if (twoCount > 0) {
-        const int subIters = (pinchBlocksEnabled && twoCount <= 32) ? 4 : 1;
-        for (int sub = 0; sub < subIters; ++sub) {
-            for (int ti = 0; ti < twoCount; ++ti) {
-                int i = twoBodyUnits[uint(ti) * wCount + w];
-                uint uSlot = uint(i) * wCount + w;
-                RodContactUnit u = units[uSlot];
-                int bA = u.bodies.x, bB = u.bodies.y;
-                uint idxA = uint(FC_ROD_SOLVE_USE_TG ? (bA - b0) : bA) * 6u;
-                uint idxB = uint(FC_ROD_SOLVE_USE_TG ? (bB - b0) : bB) * 6u;
+    float btA[6], btB[6];
+    for (int k = 0; k < 6; ++k) {
+        btA[k] = twists[idxA + k];
+        btB[k] = twists[idxB + k];
+    }
+    float impA[6] = {0, 0, 0, 0, 0, 0};
+    float impB[6] = {0, 0, 0, 0, 0, 0};
+    bool changed = false;
 
-                float btA[6], btB[6];
-                for (int k = 0; k < 6; ++k) {
-                    btA[k] = twists[idxA + k];
-                    btB[k] = twists[idxB + k];
-                }
-                float impA[6] = {0, 0, 0, 0, 0, 0};
-                float impB[6] = {0, 0, 0, 0, 0, 0};
-                bool changed = false;
+    float3 vA = float3(btA[0], btA[1], btA[2]) + cross(float3(btA[3], btA[4], btA[5]), u.rA.xyz);
+    float3 vB = float3(btB[0], btB[1], btB[2]) + cross(float3(btB[3], btB[4], btB[5]), u.rB.xyz);
+    float3 vRel = vB - vA;
 
-                float3 vA = float3(btA[0], btA[1], btA[2]) + cross(float3(btA[3], btA[4], btA[5]), u.rA.xyz);
-                float3 vB = float3(btB[0], btB[1], btB[2]) + cross(float3(btB[3], btB[4], btB[5]), u.rB.xyz);
-                float3 vRel = vB - vA;
-
-                float dN = u.tangent1.w;
-                float lamN = u.solve.y;
-                if (dN > 1.0e-12f) {
-                    float vn = dot(u.normal.xyz, vRel);
-                    float res = u.normal.w - vn;
-                    float solveDiag = dN;
-                    if (reg > 0.0f && u.rA.w <= 0.0f) {
-                        float alpha = reg * max(dN - cfm, 0.0f);
-                        res -= alpha * lamN;
-                        solveDiag = dN + alpha;
-                    }
-                    float newN = max(lamN + omega * res / solveDiag, 0.0f);
-                    float dlN = newN - lamN;
-                    if (dlN != 0.0f) {
-                        lamN = newN;
-                        changed = true;
-                        const device float* yA = unitResp[uSlot].yA;
-                        const device float* yB = unitResp[uSlot].yB;
-                        for (int rr = 0; rr < 6; ++rr) {
-                            btA[rr] = fma(-dlN, yA[rr], btA[rr]);
-                            btB[rr] = fma(+dlN, yB[rr], btB[rr]);
-                        }
-                        float3 fB = dlN * u.normal.xyz;
-                        float3 fA = -fB;
-                        float3 tA = cross(u.rA.xyz, fA);
-                        float3 tB = cross(u.rB.xyz, fB);
-                        impA[0] += fA.x; impA[1] += fA.y; impA[2] += fA.z;
-                        impA[3] += tA.x; impA[4] += tA.y; impA[5] += tA.z;
-                        impB[0] += fB.x; impB[1] += fB.y; impB[2] += fB.z;
-                        impB[3] += tB.x; impB[4] += tB.y; impB[5] += tB.z;
-                    }
-                }
-
-                float mu = u.rB.w;
-                float lamT1 = u.solve.z, lamT2 = u.solve.w;
-                if ((mu > 0.0f && lamN > 0.0f) || lamT1 != 0.0f || lamT2 != 0.0f) {
-                    float cand1 = 0.0f, cand2 = 0.0f;
-                    if (mu > 0.0f && lamN > 0.0f) {
-                        float3 vA2 = float3(btA[0], btA[1], btA[2]) + cross(float3(btA[3], btA[4], btA[5]), u.rA.xyz);
-                        float3 vB2 = float3(btB[0], btB[1], btB[2]) + cross(float3(btB[3], btB[4], btB[5]), u.rB.xyz);
-                        float3 vRel2 = vB2 - vA2;
-                        float dT1 = u.tangent2.w, dT2 = u.solve.x;
-                        cand1 = (dT1 > 1.0e-12f) ? (lamT1 - omega * dot(u.tangent1.xyz, vRel2) / dT1) : lamT1;
-                        cand2 = (dT2 > 1.0e-12f) ? (lamT2 - omega * dot(u.tangent2.xyz, vRel2) / dT2) : lamT2;
-                        float limit = mu * lamN;
-                        float mag = sqrt(cand1 * cand1 + cand2 * cand2);
-                        if (mag > limit && mag > 1.0e-12f) {
-                            float scale = limit / mag;
-                            cand1 *= scale;
-                            cand2 *= scale;
-                        }
-                    }
-                    float dl1 = cand1 - lamT1;
-                    float dl2 = cand2 - lamT2;
-                    if (dl1 != 0.0f || dl2 != 0.0f) {
-                        lamT1 = cand1;
-                        lamT2 = cand2;
-                        changed = true;
-                        const device float* yA = unitResp[uSlot].yA;
-                        const device float* yB = unitResp[uSlot].yB;
-                        for (int rr = 0; rr < 6; ++rr) {
-                            btA[rr] = fma(-dl1, yA[6 + rr], fma(-dl2, yA[12 + rr], btA[rr]));
-                            btB[rr] = fma(+dl1, yB[6 + rr], fma(+dl2, yB[12 + rr], btB[rr]));
-                        }
-                        float3 fB = dl1 * u.tangent1.xyz + dl2 * u.tangent2.xyz;
-                        float3 fA = -fB;
-                        float3 tA = cross(u.rA.xyz, fA);
-                        float3 tB = cross(u.rB.xyz, fB);
-                        impA[0] += fA.x; impA[1] += fA.y; impA[2] += fA.z;
-                        impA[3] += tA.x; impA[4] += tA.y; impA[5] += tA.z;
-                        impB[0] += fB.x; impB[1] += fB.y; impB[2] += fB.z;
-                        impB[3] += tB.x; impB[4] += tB.y; impB[5] += tB.z;
-                    }
-                }
-                if (changed) {
-                    for (int k = 0; k < 6; ++k) {
-                        twists[idxA + k] = btA[k];
-                        twists[idxB + k] = btB[k];
-                        impulses[idxA + k] += impA[k];
-                        impulses[idxB + k] += impB[k];
-                    }
-                    units[uSlot].solve.y = lamN;
-                    units[uSlot].solve.z = lamT1;
-                    units[uSlot].solve.w = lamT2;
-                }
+    float dN = u.tangent1.w;
+    float lamN = u.solve.y;
+    if (dN > 1.0e-12f) {
+        float vn = dot(u.normal.xyz, vRel);
+        float res = u.normal.w - vn;
+        float solveDiag = dN;
+        if (reg > 0.0f && u.rA.w <= 0.0f) {
+            float alpha = reg * max(dN - cfm, 0.0f);
+            res -= alpha * lamN;
+            solveDiag = dN + alpha;
+        }
+        float newN = max(lamN + omega * res / solveDiag, 0.0f);
+        float dlN = newN - lamN;
+        if (dlN != 0.0f) {
+            lamN = newN;
+            changed = true;
+            const device float* yA = unitResp[uSlot].yA;
+            const device float* yB = unitResp[uSlot].yB;
+            for (int rr = 0; rr < 6; ++rr) {
+                btA[rr] = fma(-dlN, yA[rr], btA[rr]);
+                btB[rr] = fma(+dlN, yB[rr], btB[rr]);
             }
-            if (coupledPinchMimic) {
-                rod_solve_mimic_rows_t(wMimics, mimicCount, omegaClos, b0, twists, impulses);
-            }
+            float3 fB = dlN * u.normal.xyz;
+            float3 fA = -fB;
+            float3 tA = cross(u.rA.xyz, fA);
+            float3 tB = cross(u.rB.xyz, fB);
+            impA[0] += fA.x; impA[1] += fA.y; impA[2] += fA.z;
+            impA[3] += tA.x; impA[4] += tA.y; impA[5] += tA.z;
+            impB[0] += fB.x; impB[1] += fB.y; impB[2] += fB.z;
+            impB[3] += tB.x; impB[4] += tB.y; impB[5] += tB.z;
         }
     }
+
+    float mu = u.rB.w;
+    float lamT1 = u.solve.z, lamT2 = u.solve.w;
+    if ((mu > 0.0f && lamN > 0.0f) || lamT1 != 0.0f || lamT2 != 0.0f) {
+        float cand1 = 0.0f, cand2 = 0.0f;
+        if (mu > 0.0f && lamN > 0.0f) {
+            float3 vA2 = float3(btA[0], btA[1], btA[2]) + cross(float3(btA[3], btA[4], btA[5]), u.rA.xyz);
+            float3 vB2 = float3(btB[0], btB[1], btB[2]) + cross(float3(btB[3], btB[4], btB[5]), u.rB.xyz);
+            float3 vRel2 = vB2 - vA2;
+            float dT1 = u.tangent2.w, dT2 = u.solve.x;
+            cand1 = (dT1 > 1.0e-12f) ? (lamT1 - omega * dot(u.tangent1.xyz, vRel2) / dT1) : lamT1;
+            cand2 = (dT2 > 1.0e-12f) ? (lamT2 - omega * dot(u.tangent2.xyz, vRel2) / dT2) : lamT2;
+            float limit = mu * lamN;
+            float mag = sqrt(cand1 * cand1 + cand2 * cand2);
+            if (mag > limit && mag > 1.0e-12f) {
+                float scale = limit / mag;
+                cand1 *= scale;
+                cand2 *= scale;
+            }
+        }
+        float dl1 = cand1 - lamT1;
+        float dl2 = cand2 - lamT2;
+        if (dl1 != 0.0f || dl2 != 0.0f) {
+            lamT1 = cand1;
+            lamT2 = cand2;
+            changed = true;
+            const device float* yA = unitResp[uSlot].yA;
+            const device float* yB = unitResp[uSlot].yB;
+            for (int rr = 0; rr < 6; ++rr) {
+                btA[rr] = fma(-dl1, yA[6 + rr], fma(-dl2, yA[12 + rr], btA[rr]));
+                btB[rr] = fma(+dl1, yB[6 + rr], fma(+dl2, yB[12 + rr], btB[rr]));
+            }
+            float3 fB = dl1 * u.tangent1.xyz + dl2 * u.tangent2.xyz;
+            float3 fA = -fB;
+            float3 tA = cross(u.rA.xyz, fA);
+            float3 tB = cross(u.rB.xyz, fB);
+            impA[0] += fA.x; impA[1] += fA.y; impA[2] += fA.z;
+            impA[3] += tA.x; impA[4] += tA.y; impA[5] += tA.z;
+            impB[0] += fB.x; impB[1] += fB.y; impB[2] += fB.z;
+            impB[3] += tB.x; impB[4] += tB.y; impB[5] += tB.z;
+        }
+    }
+    if (changed) {
+        for (int k = 0; k < 6; ++k) {
+            twists[idxA + k] = btA[k];
+            twists[idxB + k] = btB[k];
+            impulses[idxA + k] += impA[k];
+            impulses[idxB + k] += impB[k];
+        }
+        units[uSlot].solve.y = lamN;
+        units[uSlot].solve.z = lamT1;
+        units[uSlot].solve.w = lamT2;
+    }
+}
+
+template <typename TwistPtr, typename ImpPtr>
+inline void rod_solve_closures_mimics_t(int b0, constant Params& P, int closCount, int mimicCount,
+                                        bool skipMimics, device RodClosureRow* wClos,
+                                        device RodMimicRow* wMimics, TwistPtr twists, ImpPtr impulses) {
+    const float omegaClos = min(P.omega, 1.0f);
     if (FC_ROD_HAS_CLOSURES && closCount > 0) {
         const int subC = (closCount <= 36) ? 4 : 1;
         for (int sub = 0; sub < subC; ++sub) {
@@ -2406,10 +2895,68 @@ inline void rod_solve_step1_coupled_t(int b0, uint w, uint wCount, constant Para
             }
         }
     }
-    if (FC_ROD_HAS_MIMICS && mimicCount > 0 && !coupledPinchMimic) {
+    if (FC_ROD_HAS_MIMICS && mimicCount > 0 && !skipMimics) {
         const int subM = (mimicCount <= 16) ? 4 : 1;
         for (int sub = 0; sub < subM; ++sub) {
             rod_solve_mimic_rows_t(wMimics, mimicCount, omegaClos, b0, twists, impulses);
+        }
+    }
+}
+
+template <typename TwistPtr, typename ImpPtr>
+inline void rod_solve_step1_coupled_t(int b0, uint w, uint wCount, constant Params& P,
+                                      bool pinchBlocksEnabled, int twoCount, int closCount, int mimicCount,
+                                      const device int* twoBodyUnits, device RodContactUnit* units,
+                                      const device RodUnitResp* unitResp,
+                                      device RodClosureRow* wClos, device RodMimicRow* wMimics,
+                                      TwistPtr twists, ImpPtr impulses) {
+    const float omegaClos = min(P.omega, 1.0f);
+    const bool coupledPinchMimic = FC_ROD_HAS_MIMICS && (pinchBlocksEnabled && twoCount > 0 && twoCount <= 32 && mimicCount > 0);
+    if (twoCount > 0) {
+        const int subIters = (pinchBlocksEnabled && twoCount <= 32) ? 4 : 1;
+        for (int sub = 0; sub < subIters; ++sub) {
+            for (int ti = 0; ti < twoCount; ++ti) {
+                int i = twoBodyUnits[uint(ti) * wCount + w];
+                rod_solve_two_unit_t(i, b0, w, wCount, P, units, unitResp, twists, impulses);
+            }
+            if (coupledPinchMimic) {
+                rod_solve_mimic_rows_t(wMimics, mimicCount, omegaClos, b0, twists, impulses);
+            }
+        }
+    }
+    rod_solve_closures_mimics_t(b0, P, closCount, mimicCount, coupledPinchMimic, wClos, wMimics, twists, impulses);
+}
+
+template <typename TwistPtr, typename ImpPtr>
+inline void rod_solve_step1_two_colored_t(int b0, uint tidInWorld, uint nThreadsInWorld,
+                                          uint w, uint wCount, constant Params& P,
+                                          int closCount, int mimicCount,
+                                          const threadgroup int* tgTwoColorStart,
+                                          const device int* twoBodyUnits, device RodContactUnit* units,
+                                          const device RodUnitResp* unitResp,
+                                          device RodClosureRow* wClos, device RodMimicRow* wMimics,
+                                          TwistPtr twists, ImpPtr impulses) {
+    const int parEnd = tgTwoColorStart[31];
+    for (int c = 0; c < 31; ++c) {
+        const int cStart = tgTwoColorStart[c];
+        if (cStart >= parEnd) break;
+        const int cEnd = tgTwoColorStart[c + 1];
+        if (cStart >= cEnd) continue;
+        for (int ti = cStart + int(tidInWorld); ti < cEnd; ti += int(nThreadsInWorld)) {
+            int i = twoBodyUnits[uint(ti) * wCount + w];
+            rod_solve_two_unit_t(i, b0, w, wCount, P, units, unitResp, twists, impulses);
+        }
+        rod_solve_barrier();
+    }
+    const int ovfStart = tgTwoColorStart[31];
+    const int ovfEnd = tgTwoColorStart[32];
+    if (ovfStart < ovfEnd || closCount > 0 || mimicCount > 0) {
+        if (tidInWorld == 0u) {
+            for (int ti = ovfStart; ti < ovfEnd; ++ti) {
+                int i = twoBodyUnits[uint(ti) * wCount + w];
+                rod_solve_two_unit_t(i, b0, w, wCount, P, units, unitResp, twists, impulses);
+            }
+            rod_solve_closures_mimics_t(b0, P, closCount, mimicCount, false, wClos, wMimics, twists, impulses);
         }
     }
 }
@@ -2424,15 +2971,20 @@ inline void rod_solve_aba_prop_v6(int a0, int a1, int b0, uint tidInWorld, uint 
                                   constant Params& P, const device int* topo, const device float* rodRecords,
                                   const device int* artTouched, const device int* artMaxActiveJ,
                                   const device uint* artAsleep, const device int* bodyTopoFlags,
+                                  const device int* artChunkRange, const device int* dfsOrder,
+                                  bool skipChunked, bool doBarrier,
                                   TwistPtr twists, ImpPtr impulses, VExactPtr vExact,
                                   PTotalPtr pTotal, ExtraPtr extra) {
     for (int a = a0 + int(tidInWorld); a < a1; a += int(nThreadsInWorld)) {
+        if (skipChunked && artChunkRange[a * 2 + 1] >= 2) continue;
         if (artTouched[a] == 0 || (T_ARF(a) & 16) != 0) continue;
         if (P.sleepSkipConstraints != 0u && artAsleep[a] != 0u) continue;
 
         const int jStart = T_AJS(a), maxJ = artMaxActiveJ[a];
+        if (maxJ < jStart) continue;
         if (FC_ROD_HAS_BRANCHES) {
-            for (int j = jStart; j <= maxJ; ++j) {
+            for (int idx = jStart; idx <= maxJ; ++idx) {
+                int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
                 int child = T_JC(j);
                 if ((bodyTopoFlags[child] & 1) != 0) {
                     uint eIdx = FC_ROD_SOLVE_USE_TG ? (uint(child - b0) * 6u) : (uint(child) * ROD_BODY_EXTRA_FLOATS);
@@ -2441,10 +2993,11 @@ inline void rod_solve_aba_prop_v6(int a0, int a1, int b0, uint tidInWorld, uint 
             }
         }
 
-        // Backward pass: maxJ down to jStart
+        // Backward pass: maxJ down to jStart (in DFS pre-order)
         int carryBody = -1;
         RodV6 carryP = rv6_zero();
-        for (int j = maxJ; j >= jStart; --j) {
+        for (int idx = maxJ; idx >= jStart; --idx) {
+            const int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
             const int parent = T_JP(j);
             const int child = T_JC(j);
             const device float* rec = rodRecords + uint(j) * ROD_CHAIN_REC_FLOATS;
@@ -2472,7 +3025,8 @@ inline void rod_solve_aba_prop_v6(int a0, int a1, int b0, uint tidInWorld, uint 
 
             if (parent >= 0) {
                 const RodV6 pPar = rm6_load_mul_v6(rec + 0u, p);
-                if (!FC_ROD_HAS_BRANCHES || (j > jStart && parent == T_JC(j - 1))) {
+                const int prevJ = (idx > jStart) ? (FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx - 1] : (idx - 1)) : -1;
+                if (!FC_ROD_HAS_BRANCHES || (prevJ >= 0 && parent == T_JC(prevJ))) {
                     carryBody = parent;
                     carryP = pPar;
                 } else {
@@ -2485,7 +3039,8 @@ inline void rod_solve_aba_prop_v6(int a0, int a1, int b0, uint tidInWorld, uint 
         // Forward pass: jStart up to maxJ (reads ONLY sequential B^T + sw from impulses!)
         int prevChild = -1;
         RodV6 prevD = rv6_zero();
-        for (int j = jStart; j <= maxJ; ++j) {
+        for (int idx = jStart; idx <= maxJ; ++idx) {
+            const int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
             const int parent = T_JP(j);
             const int child = T_JC(j);
             const device float* rec = rodRecords + uint(j) * ROD_CHAIN_REC_FLOATS;
@@ -2517,11 +3072,235 @@ inline void rod_solve_aba_prop_v6(int a0, int a1, int b0, uint tidInWorld, uint 
             rv6_store(twists + cIdx, vNew);
         }
     }
+    if (doBarrier) {
+        rod_solve_barrier();
+    }
+}
+
+// 5-phase parallel Tree Chunk-Scan ABA propagation for long chains & branched rod trees!
+template <typename TwistPtr, typename ImpPtr, typename VExactPtr, typename PTotalPtr, typename ExtraPtr>
+inline void rod_solve_aba_prop_chunked(uint w, int a0, int a1, int b0, uint tidInWorld, uint nThreadsInWorld,
+                                       constant Params& P, const device int* topo, const device float* rodRecords,
+                                       const device int* chunkMeta,
+                                       const device int* artTouched, const device int* artMaxActiveJ,
+                                       const device uint* artAsleep, const device int* bodyTopoFlags,
+                                       threadgroup float* tgChunkA, threadgroup float* tgChunkB,
+                                       TwistPtr twists, ImpPtr impulses, VExactPtr vExact,
+                                       PTotalPtr pTotal, ExtraPtr extra) {
+    const device int* worldChunkStart = chunkMeta + chunkMeta[0];
+    const device int* artChunkRange = chunkMeta + chunkMeta[1];
+    const device int* chunkDescs = chunkMeta + chunkMeta[2];
+    const device int* dfsOrder = FC_ROD_HAS_DFS_ORDER ? (chunkMeta + chunkMeta[4]) : nullptr;
+    const int wC0 = worldChunkStart[w], wC1 = worldChunkStart[w + 1];
+    const int wChunkCount = wC1 - wC0;
+    if (wChunkCount <= 0) {
+        rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
+                              artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
+                              artChunkRange, dfsOrder, false, true, twists, impulses, vExact, pTotal, extra);
+        return;
+    }
+    const device float* chunkB = rodRecords + uint(P.jointCount) * ROD_CHAIN_REC_FLOATS;
+
+    // Phase 1: Parallel per-chunk local backward sweep (leaf/partial chunks finalize pTotal + sw immediately).
+    for (int lc = int(tidInWorld); lc < wChunkCount; lc += int(nThreadsInWorld)) {
+        const int c = wC0 + lc;
+        const int a = chunkDescs[c * 4 + 0];
+        rv6_store(tgChunkB + uint(lc) * 6u, rv6_zero());
+        if (artTouched[a] == 0 || (T_ARF(a) & 16) != 0) continue;
+        if (P.sleepSkipConstraints != 0u && artAsleep[a] != 0u) continue;
+        const int jLo = chunkDescs[c * 4 + 1];
+        const int jHi = chunkDescs[c * 4 + 2];
+        const int maxJ = min(artMaxActiveJ[a], T_AJS(a + 1) - 1);
+        if (jLo > maxJ) continue;
+
+        const int pf = chunkDescs[c * 4 + 3];
+        const int parentLocal = (pf << 16) >> 16;
+        const bool hasActChild = (((pf >> 16) & 1) != 0) && (jHi <= maxJ);
+        const int jTop = min(jHi, maxJ);
+
+        RodV6 carry = rv6_zero();
+        for (int idx = jTop; idx >= jLo; --idx) {
+            const int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
+            const int child = T_JC(j);
+            const device float* rec = rodRecords + uint(j) * ROD_CHAIN_REC_FLOATS;
+            const uint cIdx = uint(FC_ROD_SOLVE_USE_TG ? (child - b0) : child) * 6u;
+            const RodV6 p = rv6_sub(carry, rv6_load(impulses + cIdx));
+            if (!hasActChild) {
+                const uint ptIdx = FC_ROD_SOLVE_TG_PTOTAL ? cIdx : (uint(child) * ROD_BODY_EXTRA_FLOATS + 6u);
+                rv6_store(pTotal + ptIdx, rv6_add(rv6_load(pTotal + ptIdx), p));
+                rv6_store(impulses + cIdx, rv6_neg(rm6_load_mul_v6(rec + 36u, p)));
+            }
+            if (idx > jLo || parentLocal >= 0) {
+                carry = rm6_load_mul_v6(rec + 0u, p);
+            }
+        }
+        rv6_store(tgChunkA + uint(lc) * 6u, carry);
+    }
+    rod_solve_barrier();
+
+    // Phase 2: 1 lane per touched chunked articulation propagates chunk boundary wrenches leaf-to-root.
+    for (int a = a0 + int(tidInWorld); a < a1; a += int(nThreadsInWorld)) {
+        const int cm = artChunkRange[a * 2 + 1];
+        if (cm < 2 || artTouched[a] == 0 || (T_ARF(a) & 16) != 0) continue;
+        if (P.sleepSkipConstraints != 0u && artAsleep[a] != 0u) continue;
+        const int maxJ = min(artMaxActiveJ[a], T_AJS(a + 1) - 1);
+        const int c0 = artChunkRange[a * 2 + 0];
+        for (int k = cm - 1; k >= 0; --k) {
+            const int c = c0 + k;
+            if (chunkDescs[c * 4 + 1] > maxJ) continue;
+            const int pf = chunkDescs[c * 4 + 3];
+            const int parentLocal = (pf << 16) >> 16;
+            if (parentLocal < 0) continue;
+            const int lc = c - wC0;
+            const int plc = (c0 - wC0) + parentLocal;
+            const bool hasActChild = (((pf >> 16) & 1) != 0) && (chunkDescs[c * 4 + 2] <= maxJ);
+            const RodV6 pLocOut = rv6_load(tgChunkA + uint(lc) * 6u);
+            const RodV6 pOut = hasActChild
+                ? rv6_add(pLocOut, rm6_load_mul_v6(chunkB + uint(c) * 36u, rv6_load(tgChunkB + uint(lc) * 6u)))
+                : pLocOut;
+            rv6_store(tgChunkB + uint(plc) * 6u, rv6_add(rv6_load(tgChunkB + uint(plc) * 6u), pOut));
+        }
+    }
+    rod_solve_barrier();
+
+    // Phase 3: Parallel per-chunk exact backward (internal chunks) + local/final forward (root & internal chunks).
+    for (int lc = int(tidInWorld); lc < wChunkCount; lc += int(nThreadsInWorld)) {
+        const int c = wC0 + lc;
+        const int a = chunkDescs[c * 4 + 0];
+        if (artTouched[a] == 0 || (T_ARF(a) & 16) != 0) continue;
+        if (P.sleepSkipConstraints != 0u && artAsleep[a] != 0u) continue;
+        const int jLo = chunkDescs[c * 4 + 1];
+        const int jHi = chunkDescs[c * 4 + 2];
+        const int maxJ = min(artMaxActiveJ[a], T_AJS(a + 1) - 1);
+        if (jLo > maxJ) continue;
+
+        const int pf = chunkDescs[c * 4 + 3];
+        const int parentLocal = (pf << 16) >> 16;
+        const bool hasActChild = (((pf >> 16) & 1) != 0) && (jHi <= maxJ);
+        const int jTop = min(jHi, maxJ);
+
+        if (hasActChild) {
+            RodV6 carry = rv6_load(tgChunkB + uint(lc) * 6u);
+            for (int idx = jHi; idx >= jLo; --idx) {
+                const int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
+                const int child = T_JC(j);
+                const device float* rec = rodRecords + uint(j) * ROD_CHAIN_REC_FLOATS;
+                const uint cIdx = uint(FC_ROD_SOLVE_USE_TG ? (child - b0) : child) * 6u;
+                const RodV6 p = rv6_sub(carry, rv6_load(impulses + cIdx));
+                const uint ptIdx = FC_ROD_SOLVE_TG_PTOTAL ? cIdx : (uint(child) * ROD_BODY_EXTRA_FLOATS + 6u);
+                rv6_store(pTotal + ptIdx, rv6_add(rv6_load(pTotal + ptIdx), p));
+                rv6_store(impulses + cIdx, rv6_neg(rm6_load_mul_v6(rec + 36u, p)));
+                if (idx > jLo) {
+                    carry = rm6_load_mul_v6(rec + 0u, p);
+                }
+            }
+        }
+
+        if (parentLocal < 0) {
+            // Root chunk has dIn = 0: finalize vExact, twists, impulses immediately!
+            RodV6 dCur = rv6_zero();
+            for (int idx = jLo; idx <= jTop; ++idx) {
+                const int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
+                const int child = T_JC(j);
+                const device float* rec = rodRecords + uint(j) * ROD_CHAIN_REC_FLOATS;
+                const uint cIdx = uint(FC_ROD_SOLVE_USE_TG ? (child - b0) : child) * 6u;
+                const RodV6 sw = rv6_load(impulses + cIdx);
+                rv6_store(impulses + cIdx, rv6_zero());
+                dCur = (idx > jLo) ? rv6_add(rm6_load_mulT_v6(rec + 0u, dCur), sw) : sw;
+                const uint veIdx = FC_ROD_SOLVE_USE_TG ? cIdx : (uint(child) * ROD_BODY_EXTRA_FLOATS + 12u);
+                const RodV6 vNew = rv6_add(rv6_load(vExact + veIdx), dCur);
+                rv6_store(vExact + veIdx, vNew);
+                rv6_store(twists + cIdx, vNew);
+            }
+            if (hasActChild) {
+                rv6_store(tgChunkA + uint(lc) * 6u, dCur);
+            }
+        } else if (hasActChild) {
+            // Internal non-root chunk: compute local forward dLoc (leaving sw in impulses for Phase 5).
+            RodV6 dLoc = rv6_zero();
+            for (int idx = jLo; idx <= jHi; ++idx) {
+                const int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
+                const int child = T_JC(j);
+                const device float* rec = rodRecords + uint(j) * ROD_CHAIN_REC_FLOATS;
+                const uint cIdx = uint(FC_ROD_SOLVE_USE_TG ? (child - b0) : child) * 6u;
+                const RodV6 sw = rv6_load(impulses + cIdx);
+                dLoc = (idx > jLo) ? rv6_add(rm6_load_mulT_v6(rec + 0u, dLoc), sw) : sw;
+            }
+            rv6_store(tgChunkA + uint(lc) * 6u, dLoc);
+        }
+    }
+    rod_solve_barrier();
+
+    // Phase 4: 1 lane per touched chunked articulation propagates chunk boundary velocity deltas root-to-leaf.
+    for (int a = a0 + int(tidInWorld); a < a1; a += int(nThreadsInWorld)) {
+        const int cm = artChunkRange[a * 2 + 1];
+        if (cm < 2 || artTouched[a] == 0 || (T_ARF(a) & 16) != 0) continue;
+        if (P.sleepSkipConstraints != 0u && artAsleep[a] != 0u) continue;
+        const int maxJ = min(artMaxActiveJ[a], T_AJS(a + 1) - 1);
+        const int c0 = artChunkRange[a * 2 + 0];
+        for (int k = 0; k < cm; ++k) {
+            const int c = c0 + k;
+            if (chunkDescs[c * 4 + 1] > maxJ) continue;
+            const int lc = c - wC0;
+            const int pf = chunkDescs[c * 4 + 3];
+            const int parentLocal = (pf << 16) >> 16;
+            const bool hasActChild = (((pf >> 16) & 1) != 0) && (chunkDescs[c * 4 + 2] <= maxJ);
+            if (parentLocal < 0) {
+                if (hasActChild) {
+                    rv6_store(tgChunkB + uint(lc) * 6u, rv6_load(tgChunkA + uint(lc) * 6u));
+                }
+            } else {
+                const int plc = (c0 - wC0) + parentLocal;
+                const RodV6 dIn = rv6_load(tgChunkB + uint(plc) * 6u);
+                const RodV6 dLoc = rv6_load(tgChunkA + uint(lc) * 6u);
+                rv6_store(tgChunkA + uint(lc) * 6u, dIn);
+                if (hasActChild) {
+                    const RodV6 dEnd = rv6_add(rm6_load_mulT_v6(chunkB + uint(c) * 36u, dIn), dLoc);
+                    rv6_store(tgChunkB + uint(lc) * 6u, dEnd);
+                }
+            }
+        }
+    }
+    rod_solve_barrier();
+
+    // Phase 5: Parallel per-chunk final forward sweep for non-root chunks + unchunked articulations.
+    for (int lc = int(tidInWorld); lc < wChunkCount; lc += int(nThreadsInWorld)) {
+        const int c = wC0 + lc;
+        const int a = chunkDescs[c * 4 + 0];
+        if (artTouched[a] == 0 || (T_ARF(a) & 16) != 0) continue;
+        if (P.sleepSkipConstraints != 0u && artAsleep[a] != 0u) continue;
+        const int pf = chunkDescs[c * 4 + 3];
+        const int parentLocal = (pf << 16) >> 16;
+        if (parentLocal < 0) continue;
+        const int jLo = chunkDescs[c * 4 + 1];
+        const int jHi = chunkDescs[c * 4 + 2];
+        const int maxJ = min(artMaxActiveJ[a], T_AJS(a + 1) - 1);
+        if (jLo > maxJ) continue;
+
+        const int jTop = min(jHi, maxJ);
+        RodV6 dCur = rv6_load(tgChunkA + uint(lc) * 6u);
+        for (int idx = jLo; idx <= jTop; ++idx) {
+            const int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
+            const int child = T_JC(j);
+            const device float* rec = rodRecords + uint(j) * ROD_CHAIN_REC_FLOATS;
+            const uint cIdx = uint(FC_ROD_SOLVE_USE_TG ? (child - b0) : child) * 6u;
+            const RodV6 sw = rv6_load(impulses + cIdx);
+            rv6_store(impulses + cIdx, rv6_zero());
+            dCur = rv6_add(rm6_load_mulT_v6(rec + 0u, dCur), sw);
+            const uint veIdx = FC_ROD_SOLVE_USE_TG ? cIdx : (uint(child) * ROD_BODY_EXTRA_FLOATS + 12u);
+            const RodV6 vNew = rv6_add(rv6_load(vExact + veIdx), dCur);
+            rv6_store(vExact + veIdx, vNew);
+            rv6_store(twists + cIdx, vNew);
+        }
+    }
+    rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
+                          artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
+                          artChunkRange, dfsOrder, true, false, twists, impulses, vExact, pTotal, extra);
     rod_solve_barrier();
 }
 
 // ════════════════════════════════════════════════════════════════════════
-// Kernel 4: Fused Body-Twist PGS + Zero-Shuffle RodV6 ABA Tree Propagation
+// Kernel 4: Fused Body-Twist PGS + Parallel Tree Chunk-Scan ABA Propagation
 // ════════════════════════════════════════════════════════════════════════
 kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
                                 const device int* topo [[buffer(1)]],
@@ -2537,24 +3316,34 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
                                 device float* vOut [[buffer(11)]],
                                 constant uint4& solveConfig [[buffer(12)]], // x=maxUnits, y=simds|(pinch<<16), z=maxClosRows, w=warmFlag|(maxMimics<<1)
                                 const device int* bodyUnitHead [[buffer(13)]],
-                                const device int* unitNext [[buffer(14)]],
-                                const device int* twoBodyUnits [[buffer(15)]],
-                                const device int* worldTwoBodyCount [[buffer(16)]],
+                                device int* unitNext [[buffer(14)]],
+                                device int* twoBodyUnits [[buffer(15)]],
+                                device int4* worldCounts [[buffer(16)]],
                                 const device int* worldBodyStart [[buffer(17)]],
                                 device RodClosureRow* closureRows [[buffer(18)]],
-                                const device int* worldClosureRowCount [[buffer(19)]],
-                                device RodWarmEntry* warmEntries [[buffer(20)]],
-                                device int* warmCounts [[buffer(21)]],
-                                const device int* artMaxActiveJ [[buffer(22)]],
-                                const device float4* bodyComWorld [[buffer(23)]],
-                                device RodMimicRow* mimicRows [[buffer(24)]],
-                                const device int* worldMimicRowCount [[buffer(25)]],
-                                device RodUnitResp* unitResp [[buffer(26)]],
-                                const device uint* artAsleep [[buffer(27)]],
-                                const device int* bodyTopoFlags [[buffer(28)]],
+                                device RodWarmEntry* warmEntries [[buffer(19)]],
+                                const device int* artMaxActiveJ [[buffer(20)]],
+                                const device float4* bodyComWorld [[buffer(21)]],
+                                device RodMimicRow* mimicRows [[buffer(22)]],
+                                device RodUnitResp* unitResp [[buffer(23)]],
+                                const device uint* artAsleep [[buffer(24)]],
+                                const device int* bodyTopoFlags [[buffer(25)]],
+                                device float2* bodySplit [[buffer(26)]],
+                                const device int* bodyJoint [[buffer(27)]],
+                                const device int* jointArticulation [[buffer(28)]],
+                                device float4* unitMomentum [[buffer(29)]],
+                                const device int* chunkMeta [[buffer(30)]],
                                 threadgroup float* tgScratch [[threadgroup(0)]],
                                 uint tidInTG [[thread_index_in_threadgroup]],
+                                uint simdLane [[thread_index_in_simdgroup]],
+                                uint simdGroup [[simdgroup_index_in_threadgroup]],
                                 uint tgPos [[threadgroup_position_in_grid]]) {
+    threadgroup float tgMomGrad[4];
+    threadgroup float tgMomTurn[4];
+    threadgroup float tgMomBeta;
+    threadgroup int tgTwoColorStart[33];
+    threadgroup int tgColorHead[32];
+
     const uint simdsPerWorld = solveConfig.y & 0xFFFFu;
     const bool pinchBlocksEnabled = (((solveConfig.y >> 16u) & 1u) != 0u);
     const uint maxClosRowsPerWorld = solveConfig.z;
@@ -2564,9 +3353,10 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
     const uint w = tgPos;
     if (w >= P.worldCount)
         return;
+    const int4 wc = worldCounts[w];
     const int unitCount = worldUnitCount[w];
-    const int closCount = (FC_ROD_HAS_CLOSURES && maxClosRowsPerWorld > 0u) ? worldClosureRowCount[w] : 0;
-    const int mimicCount = (FC_ROD_HAS_MIMICS && maxMimicsPerWorld > 0u) ? worldMimicRowCount[w] : 0;
+    const int closCount = (FC_ROD_HAS_CLOSURES && maxClosRowsPerWorld > 0u) ? wc.y : 0;
+    const int mimicCount = (FC_ROD_HAS_MIMICS && maxMimicsPerWorld > 0u) ? wc.w : 0;
     if (unitCount <= 0 && closCount <= 0 && mimicCount <= 0)
         return;
 
@@ -2575,46 +3365,85 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
     const uint wCount = P.worldCount;
     device RodClosureRow* wClos = closureRows + w * maxClosRowsPerWorld;
     device RodMimicRow* wMimics = mimicRows + w * maxMimicsPerWorld;
-    const int twoCount = worldTwoBodyCount[w];
+    const int twoCount = wc.x;
     const int a0 = artWorldStart[w], a1 = artWorldStart[w + 1];
     const int b0 = worldBodyStart[w], b1 = worldBodyStart[w + 1];
     const uint worldBodies = uint(max(b1 - b0, 1));
 
     // Dynamic TG layout:
     //   [0 .. 6B)    tgTwists
-    //   [6B .. 12B)  tgImpulses (doubles as sw in ABA pass)
+    //   [6B .. 12B)  tgImpulses (doubles as sw in ABA pass & temporary bodyMask during 2-body coloring)
     //   [12B .. 18B) tgVExact   (v0 + d_total)
     //   Optional (when FC_ROD_SOLVE_TG_PTOTAL): [18B .. 24B) tgPTotal
     //   Optional (when FC_ROD_HAS_BRANCHES):    [tail .. +6B) tgExtra
+    //   Optional (when FC_ROD_USE_CHUNKS):      aligned tail holds tgChunkA(6C) + tgChunkB(6C)
     threadgroup float* tgTwists = tgScratch;
     threadgroup float* tgImpulses = tgScratch + worldBodies * 6u;
     threadgroup float* tgVExact = tgScratch + worldBodies * 12u;
     threadgroup float* tgPTotal = tgScratch + worldBodies * 18u;
     threadgroup float* tgExtra = tgScratch + worldBodies * (FC_ROD_SOLVE_TG_PTOTAL ? 24u : 18u);
+    const uint bodyTGFloatStride = FC_ROD_SOLVE_USE_TG
+        ? ((FC_ROD_SOLVE_TG_PTOTAL ? 24u : 18u) + (FC_ROD_HAS_BRANCHES ? 6u : 0u)) : 0u;
+    const uint chunkTGFloatBase = (worldBodies * bodyTGFloatStride + 3u) & ~3u;
+    const int wChunkCount = FC_ROD_USE_CHUNKS
+        ? (chunkMeta[chunkMeta[0] + int(w) + 1] - chunkMeta[chunkMeta[0] + int(w)]) : 0;
+    threadgroup float* tgChunkA = tgScratch + chunkTGFloatBase;
+    threadgroup float* tgChunkB = tgChunkA + uint(max(wChunkCount, 0)) * 6u;
+
+    const device float* chunkB = rodRecords + uint(P.jointCount) * ROD_CHAIN_REC_FLOATS;
+    const device int* chunkDescs = FC_ROD_USE_CHUNKS ? (chunkMeta + chunkMeta[2]) : nullptr;
+    const device int* jointChunk = FC_ROD_USE_CHUNKS ? (chunkMeta + chunkMeta[3]) : nullptr;
+    const device int* artChunkRange = FC_ROD_USE_CHUNKS ? (chunkMeta + chunkMeta[1]) : nullptr;
+    const device int* dfsOrder = FC_ROD_HAS_DFS_ORDER ? (chunkMeta + chunkMeta[4]) : nullptr;
+    const device int* dfsPos = FC_ROD_HAS_DFS_ORDER ? (chunkMeta + chunkMeta[5]) : nullptr;
 
     // 0a. Precompute contact diagonals AND response vectors y = R * J in parallel!
+    //     For same-chain self-contacts, compute fused 3-direction coupled response with chunk skipping.
     for (int i = int(tidInWorld); i < unitCount; i += int(nThreadsInWorld)) {
         uint uSlot = uint(i) * wCount + w;
         RodContactUnit u = units[uSlot];
         int bA = u.bodies.x, bB = u.bodies.y;
         float dN = P.cfm, dT1 = P.cfm, dT2 = P.cfm;
-        if (bA >= 0) {
-            const device float* RA = bodyRespSplit + uint(bA) * 36u;
-            device float* yA = unitResp[uSlot].yA;
-            dN += rod_contact_resp_diag(RA, u.normal.xyz, u.rA.xyz, yA + 0);
-            dT1 += rod_contact_resp_diag(RA, u.tangent1.xyz, u.rA.xyz, yA + 6);
-            dT2 += rod_contact_resp_diag(RA, u.tangent2.xyz, u.rA.xyz, yA + 12);
+        bool sameChain = false;
+        int jA = -1, jB = -1;
+        if (!FC_ROD_HAS_BRANCHES && bA >= 0 && bB >= 0 && bA != bB) {
+            jA = bodyJoint[bA];
+            jB = bodyJoint[bB];
+            sameChain = (jointArticulation[jA] == jointArticulation[jB]);
         }
-        if (bB >= 0) {
-            const device float* RB = bodyRespSplit + uint(bB) * 36u;
+        if (sameChain) {
+            device float* yA = unitResp[uSlot].yA;
             device float* yB = unitResp[uSlot].yB;
-            dN += rod_contact_resp_diag(RB, u.normal.xyz, u.rB.xyz, yB + 0);
-            dT1 += rod_contact_resp_diag(RB, u.tangent1.xyz, u.rB.xyz, yB + 6);
-            dT2 += rod_contact_resp_diag(RB, u.tangent2.xyz, u.rB.xyz, yB + 12);
+            float3 diags = rod_refine_chain_pair_3dir(
+                bA, bB, jA, jB, u.normal.xyz, u.tangent1.xyz, u.tangent2.xyz, u.rA.xyz, u.rB.xyz,
+                rodRecords, chunkB, chunkDescs, jointChunk, bodyRespSplit, bodySplit, yA, yB);
+            dN += diags.x;
+            dT1 += diags.y;
+            dT2 += diags.z;
+        } else {
+            if (bA >= 0) {
+                const device float* RA = bodyRespSplit + uint(bA) * 36u;
+                device float* yA = unitResp[uSlot].yA;
+                dN += rod_contact_resp_diag(RA, u.normal.xyz, u.rA.xyz, yA + 0);
+                dT1 += rod_contact_resp_diag(RA, u.tangent1.xyz, u.rA.xyz, yA + 6);
+                dT2 += rod_contact_resp_diag(RA, u.tangent2.xyz, u.rA.xyz, yA + 12);
+            }
+            if (bB >= 0) {
+                const device float* RB = bodyRespSplit + uint(bB) * 36u;
+                device float* yB = unitResp[uSlot].yB;
+                dN += rod_contact_resp_diag(RB, u.normal.xyz, u.rB.xyz, yB + 0);
+                dT1 += rod_contact_resp_diag(RB, u.tangent1.xyz, u.rB.xyz, yB + 6);
+                dT2 += rod_contact_resp_diag(RB, u.tangent2.xyz, u.rB.xyz, yB + 12);
+            }
         }
         units[uSlot].tangent1.w = dN;
         units[uSlot].tangent2.w = dT1;
         units[uSlot].solve.x = dT2;
+        if (P.nesterovMomentum != 0u) {
+            float4 lam0 = float4(u.solve.y, u.solve.z, u.solve.w, 0.0f);
+            unitMomentum[uSlot * 2u + 0u] = lam0;
+            unitMomentum[uSlot * 2u + 1u] = lam0;
+        }
     }
 
     // 0b. Precompute closure diagonals + response vectors yA/yB (compiled out when !FC_ROD_HAS_CLOSURES).
@@ -2698,11 +3527,51 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
     if (FC_ROD_SOLVE_MULTI_SIMD) threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     else simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
+    // 0e. Greedy bitmask graph coloring of two-body contact units for lock-free parallel Step 1.
+    //     Reuses already-zeroed tgImpulses[0..worldBodies-1] as uint bodyMask and unused unitNext[twoBodySlot].
+    const bool useColoredTwoBody = FC_ROD_SOLVE_USE_TG && (twoCount > 4) && !(pinchBlocksEnabled && twoCount <= 32);
+    if (useColoredTwoBody) {
+        threadgroup uint* bodyMask = reinterpret_cast<threadgroup uint*>(tgImpulses);
+        if (tidInWorld == 0u) {
+            for (int c = 0; c < 32; ++c) tgColorHead[c] = -1;
+            for (int ti = twoCount - 1; ti >= 0; --ti) {
+                int uIdx = twoBodyUnits[uint(ti) * wCount + w];
+                uint uSlot = uint(uIdx) * wCount + w;
+                int lbA = units[uSlot].bodies.x - b0;
+                int lbB = units[uSlot].bodies.y - b0;
+                uint used = bodyMask[lbA] | bodyMask[lbB];
+                uint avail = ~used & 0x7FFFFFFFu;
+                int c = (avail != 0u) ? int(ctz(avail)) : 31;
+                if (c < 31) {
+                    uint bit = 1u << uint(c);
+                    bodyMask[lbA] |= bit;
+                    bodyMask[lbB] |= bit;
+                }
+                unitNext[uSlot] = tgColorHead[c];
+                tgColorHead[c] = uIdx;
+            }
+            int outPos = 0;
+            for (int c = 0; c < 32; ++c) {
+                tgTwoColorStart[c] = outPos;
+                for (int uIdx = tgColorHead[c]; uIdx >= 0; uIdx = unitNext[uint(uIdx) * wCount + w]) {
+                    twoBodyUnits[uint(outPos++) * wCount + w] = uIdx;
+                }
+            }
+            tgTwoColorStart[32] = outPos;
+        }
+        if (FC_ROD_SOLVE_MULTI_SIMD) threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        else simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        for (uint i = tidInWorld; i < worldBodies; i += nThreadsInWorld) {
+            bodyMask[i] = 0u;
+        }
+        rod_solve_barrier();
+    }
+
     // 1. Unified loop: iter == -1 realizes warm-start impulses, iter == 0..iters-1 runs PGS + ABA!
-    //    Single inlined copy of Step 2 keeps binary size < 16 KB!
     const bool hasWarm = (curWarmStep != 0u && P.warmDecay > 0.0f && unitCount > 0);
     const int iters = int(max(P.iterations, 1u));
     const uint propInterval = max(P.propagationInterval, 1u);
+    float momTk = 1.0f;
 
     for (int iter = hasWarm ? -1 : 0; iter < iters; ++iter) {
         if (iter < 0) {
@@ -2746,7 +3615,11 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
                                          bodyUnitHead, unitNext, units, unitResp, tgTwists, tgImpulses);
                 if (twoCount > 0 || closCount > 0 || mimicCount > 0) {
                     rod_solve_barrier();
-                    if (tidInWorld == 0u) {
+                    if (useColoredTwoBody) {
+                        rod_solve_step1_two_colored_t(b0, tidInWorld, nThreadsInWorld, w, wCount, P,
+                                                      closCount, mimicCount, tgTwoColorStart, twoBodyUnits,
+                                                      units, unitResp, wClos, wMimics, tgTwists, tgImpulses);
+                    } else if (tidInWorld == 0u) {
                         rod_solve_step1_coupled_t(b0, w, wCount, P, pinchBlocksEnabled,
                                                   twoCount, closCount, mimicCount, twoBodyUnits, units,
                                                   unitResp, wClos, wMimics, tgTwists, tgImpulses);
@@ -2767,54 +3640,195 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
             rod_solve_barrier();
         }
 
-        // Step 2: Zero-shuffle 1-thread-per-articulation RodV6 ABA propagation!
-        // Always propagate warm-start realization (iter < 0), every propInterval-th sweep,
-        // and the final iteration; intermediate sweeps accumulate into impulses/twists.
+        // Step 1b: Post-sweep adaptive-restart Nesterov momentum on cable contact impulses.
+        // Extrapolation delta joins pending `impulses` so the single ABA pass below installs both!
         const bool doPropagate = (iter < 0) || ((uint(iter + 1) % propInterval) == 0u) || (iter + 1 == iters);
+        if (P.nesterovMomentum != 0u && iter >= 0 && doPropagate && (iter + 1 < iters) && unitCount > 0) {
+            float gradD = 0.0f, turnD = 0.0f;
+            for (int i = int(tidInWorld); i < unitCount; i += int(nThreadsInWorld)) {
+                uint uSlot = uint(i) * wCount + w;
+                float3 x = units[uSlot].solve.yzw;
+                float3 xp = unitMomentum[uSlot * 2u + 0u].xyz;
+                float3 yp = unitMomentum[uSlot * 2u + 1u].xyz;
+                float3 dx = x - xp;
+                gradD += dot(x - yp, dx);
+                turnD += dot(dx, yp - xp);
+            }
+            float sgG = simd_sum(gradD);
+            float sgT = simd_sum(turnD);
+            if (FC_ROD_SOLVE_MULTI_SIMD) {
+                if (simdLane == 0u) {
+                    tgMomGrad[simdGroup] = sgG;
+                    tgMomTurn[simdGroup] = sgT;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tidInWorld == 0u) {
+                    float gSum = 0.0f, tSum = 0.0f;
+                    for (uint s = 0u; s < simdsPerWorld; ++s) { gSum += tgMomGrad[s]; tSum += tgMomTurn[s]; }
+                    if (gSum < 0.0f || tSum < 0.0f) {
+                        momTk = 1.0f;
+                        tgMomBeta = 0.0f;
+                    } else {
+                        float tn = 0.5f * (1.0f + sqrt(1.0f + 4.0f * momTk * momTk));
+                        tgMomBeta = (momTk - 1.0f) / tn;
+                        momTk = tn;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                if (tidInWorld == 0u) {
+                    if (sgG < 0.0f || sgT < 0.0f) {
+                        momTk = 1.0f;
+                        tgMomBeta = 0.0f;
+                    } else {
+                        float tn = 0.5f * (1.0f + sqrt(1.0f + 4.0f * momTk * momTk));
+                        tgMomBeta = (momTk - 1.0f) / tn;
+                        momTk = tn;
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            const float beta = tgMomBeta;
+            if (beta == 0.0f) {
+                for (int i = int(tidInWorld); i < unitCount; i += int(nThreadsInWorld)) {
+                    uint uSlot = uint(i) * wCount + w;
+                    float4 lam = float4(units[uSlot].solve.yzw, 0.0f);
+                    unitMomentum[uSlot * 2u + 0u] = lam;
+                    unitMomentum[uSlot * 2u + 1u] = lam;
+                }
+            } else if (tidInWorld == 0u) {
+                for (int i = 0; i < unitCount; ++i) {
+                    uint uSlot = uint(i) * wCount + w;
+                    RodContactUnit u = units[uSlot];
+                    float3 x = u.solve.yzw;
+                    float3 xp = unitMomentum[uSlot * 2u + 0u].xyz;
+                    float3 y = x + beta * (x - xp);
+                    if (y.x <= 0.0f) y = float3(0.0f);
+                    float3 e = y - x;
+                    unitMomentum[uSlot * 2u + 0u] = float4(x, 0.0f);
+                    unitMomentum[uSlot * 2u + 1u] = float4(y, 0.0f);
+                    if (e.x == 0.0f && e.y == 0.0f && e.z == 0.0f) continue;
+                    units[uSlot].solve.y = y.x;
+                    units[uSlot].solve.z = y.y;
+                    units[uSlot].solve.w = y.z;
+                    float3 f = e.x * u.normal.xyz + e.y * u.tangent1.xyz + e.z * u.tangent2.xyz;
+                    int bA = u.bodies.x, bB = u.bodies.y;
+                    if (bA >= 0) {
+                        float3 fA = -f, tA = cross(u.rA.xyz, fA);
+                        if (FC_ROD_SOLVE_USE_TG) {
+                            uint idx = uint(bA - b0) * 6u;
+                            tgImpulses[idx + 0] += fA.x; tgImpulses[idx + 1] += fA.y; tgImpulses[idx + 2] += fA.z;
+                            tgImpulses[idx + 3] += tA.x; tgImpulses[idx + 4] += tA.y; tgImpulses[idx + 5] += tA.z;
+                        } else {
+                            device float* bi = bodyImpulses + uint(bA) * 6u;
+                            bi[0] += fA.x; bi[1] += fA.y; bi[2] += fA.z;
+                            bi[3] += tA.x; bi[4] += tA.y; bi[5] += tA.z;
+                        }
+                    }
+                    if (bB >= 0) {
+                        float3 tB = cross(u.rB.xyz, f);
+                        if (FC_ROD_SOLVE_USE_TG) {
+                            uint idx = uint(bB - b0) * 6u;
+                            tgImpulses[idx + 0] += f.x; tgImpulses[idx + 1] += f.y; tgImpulses[idx + 2] += f.z;
+                            tgImpulses[idx + 3] += tB.x; tgImpulses[idx + 4] += tB.y; tgImpulses[idx + 5] += tB.z;
+                        } else {
+                            device float* bi = bodyImpulses + uint(bB) * 6u;
+                            bi[0] += f.x; bi[1] += f.y; bi[2] += f.z;
+                            bi[3] += tB.x; bi[4] += tB.y; bi[5] += tB.z;
+                        }
+                    }
+                }
+            }
+            rod_solve_barrier();
+        }
+
+        // Step 2: Parallel Tree Chunk-Scan (or 1-thread/art) RodV6 ABA propagation!
         if (doPropagate) {
-            if (FC_ROD_SOLVE_USE_TG) {
+            if (FC_ROD_USE_CHUNKS) {
+                if (FC_ROD_SOLVE_USE_TG) {
+                    if (FC_ROD_SOLVE_TG_PTOTAL) {
+                        rod_solve_aba_prop_chunked(w, a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
+                                                   chunkMeta, artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
+                                                   tgChunkA, tgChunkB, tgTwists, tgImpulses, tgVExact, tgPTotal, tgExtra);
+                    } else {
+                        rod_solve_aba_prop_chunked(w, a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
+                                                   chunkMeta, artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
+                                                   tgChunkA, tgChunkB, tgTwists, tgImpulses, tgVExact, bodyExtra, tgExtra);
+                    }
+                } else {
+                    rod_solve_aba_prop_chunked(w, a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
+                                               chunkMeta, artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
+                                               tgChunkA, tgChunkB, bodyTwists, bodyImpulses, bodyExtra, bodyExtra, bodyExtra);
+                }
+            } else if (FC_ROD_SOLVE_USE_TG) {
                 if (FC_ROD_SOLVE_TG_PTOTAL) {
                     rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
                                           artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
+                                          artChunkRange, dfsOrder, false, true,
                                           tgTwists, tgImpulses, tgVExact, tgPTotal, tgExtra);
                 } else {
                     rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
                                           artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
+                                          artChunkRange, dfsOrder, false, true,
                                           tgTwists, tgImpulses, tgVExact, bodyExtra, tgExtra);
                 }
             } else {
                 rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
                                       artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
+                                      artChunkRange, dfsOrder, false, true,
                                       bodyTwists, bodyImpulses, bodyExtra, bodyExtra, bodyExtra);
             }
         }
     }
 
-    // 2. Exact single-pass post-loop vOut reconstruction + tail propagation (1 thread/art, zero shuffles!):
-    //    d_total[child] = vExact[child] - v0[child]
-    //    vOut[j] += Q[j] * d_total[parent] + W[j] * p_total[child]
+    // 2. Post-loop reconstruction:
+    //    - Non-fast-6DOF joints reconstruct vOut[j] += Q * d_total[parent] + W * p_total[child].
+    //    - Pruned tails (idx > maxJ) propagate d_total and add it to bodyTwists[child].
+    //    - Fast-6DOF active bodies (idx <= maxJ) write tgVExact -> bodyTwists in parallel!
+    const bool hasSlowVOutJoints = FC_ROD_HAS_DC1 || FC_ROD_HAS_DC3 || FC_ROD_HAS_D6 || (P.massLoad != 0.0f);
     for (int a = a0 + int(tidInWorld); a < a1; a += int(nThreadsInWorld)) {
         if (artTouched[a] == 0 || (T_ARF(a) & 16) != 0) continue;
         if (P.sleepSkipConstraints != 0u && artAsleep[a] != 0u) continue;
 
         const int jStart = T_AJS(a), jEnd = T_AJS(a + 1), maxJ = artMaxActiveJ[a];
+        if (maxJ < jStart) continue;
+        if (!hasSlowVOutJoints && maxJ >= jEnd - 1) continue;
+
+        const int jBegin = hasSlowVOutJoints ? jStart : (maxJ + 1);
         int prevChild = -1;
         RodV6 prevDTot = rv6_zero();
-        for (int j = jStart; j < jEnd; ++j) {
+        for (int idx = jBegin; idx < jEnd; ++idx) {
+            const int j = FC_ROD_HAS_DFS_ORDER ? dfsOrder[idx] : idx;
             const int parent = T_JP(j);
             const int child = T_JC(j);
+            const int t = T_JT(j);
             const int ds = T_JQD(j), de = T_JQD(j + 1);
             const int dc = de - ds;
             const device float* rec = rodRecords + uint(j) * ROD_CHAIN_REC_FLOATS;
 
             RodV6 dParTot = rv6_zero();
             if (parent >= 0) {
-                dParTot = (!FC_ROD_HAS_BRANCHES || parent == prevChild)
-                    ? prevDTot : rv6_load(bodyExtra + uint(parent) * ROD_BODY_EXTRA_FLOATS + 12u);
+                const int pJ = bodyJoint[parent];
+                const int pPos = FC_ROD_HAS_DFS_ORDER ? dfsPos[pJ] : pJ;
+                if (hasSlowVOutJoints) {
+                    dParTot = (!FC_ROD_HAS_BRANCHES || parent == prevChild)
+                        ? prevDTot : rv6_load(bodyExtra + uint(parent) * ROD_BODY_EXTRA_FLOATS + 12u);
+                } else if (pPos <= maxJ) {
+                    if (FC_ROD_SOLVE_USE_TG) {
+                        dParTot = rv6_sub(rv6_load(tgVExact + uint(parent - b0) * 6u),
+                                          rv6_load(bodyTwists + uint(parent) * 6u));
+                    } else {
+                        const uint eb = uint(parent) * ROD_BODY_EXTRA_FLOATS;
+                        dParTot = rv6_sub(rv6_load(bodyExtra + eb + 12u), rv6_load(bodyExtra + eb + 18u));
+                    }
+                } else {
+                    dParTot = (!FC_ROD_HAS_BRANCHES || parent == prevChild)
+                        ? prevDTot : rv6_load(bodyExtra + uint(parent) * ROD_BODY_EXTRA_FLOATS + 12u);
+                }
             }
 
             RodV6 dChildTot;
-            if (j <= maxJ) {
+            if (idx <= maxJ) {
                 if (FC_ROD_SOLVE_USE_TG) {
                     const uint lb = uint(child - b0) * 6u;
                     dChildTot = rv6_sub(rv6_load(tgVExact + lb), rv6_load(bodyTwists + uint(child) * 6u));
@@ -2824,6 +3838,8 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
                 }
             } else {
                 dChildTot = (parent >= 0) ? rm6_load_mulT_v6(rec + 0u, dParTot) : rv6_zero();
+                device float* cTw = bodyTwists + uint(child) * 6u;
+                rv6_store(cTw, rv6_add(rv6_load(cTw), dChildTot));
             }
             if (FC_ROD_HAS_BRANCHES && (bodyTopoFlags[child] & 2) != 0) {
                 rv6_store(bodyExtra + uint(child) * ROD_BODY_EXTRA_FLOATS + 12u, dChildTot);
@@ -2831,9 +3847,9 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
             prevChild = child;
             prevDTot = dChildTot;
 
-            if (dc > 0) {
+            if (dc > 0 && !(dc == 6 && !(FC_ROD_HAS_D6 && t == JOINT_D6) && P.massLoad == 0.0f)) {
                 RodV6 pTot = rv6_zero();
-                if (j <= maxJ) {
+                if (idx <= maxJ) {
                     if (FC_ROD_SOLVE_USE_TG && FC_ROD_SOLVE_TG_PTOTAL) {
                         pTot = rv6_load(tgPTotal + uint(child - b0) * 6u);
                     } else {
@@ -2845,14 +3861,46 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
                 for (int k = 0; k < dc; ++k) {
                     float dq = 0.0f;
                     if (parent >= 0) dq += rod_load_row_dot_v6(Qbase + uint(k) * 6u, dParTot);
-                    if (j <= maxJ) dq += rod_load_row_dot_v6(Wbase + uint(k) * 6u, pTot);
+                    if (idx <= maxJ) dq += rod_load_row_dot_v6(Wbase + uint(k) * 6u, pTot);
                     vOut[ds + k] += dq;
                 }
             }
         }
     }
 
-    // 3. Store contact-matched world-space warmstart impulses for next substep.
+    // 2b. Publish final solved COM twists from tgVExact -> bodyTwists in parallel (used directly by steel_rod_aba_integrate).
+    if (FC_ROD_SOLVE_USE_TG) {
+        if (FC_ROD_SOLVE_MULTI_SIMD) threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        else simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        for (int b = b0 + int(tidInWorld); b < b1; b += int(nThreadsInWorld)) {
+            int j = bodyJoint[b];
+            int a = jointArticulation[j];
+            int jPos = FC_ROD_HAS_DFS_ORDER ? dfsPos[j] : j;
+            if (artTouched[a] != 0 && (T_ARF(a) & 16) == 0 &&
+                !(P.sleepSkipConstraints != 0u && artAsleep[a] != 0u) &&
+                jPos <= artMaxActiveJ[a]) {
+                rv6_store(bodyTwists + uint(b) * 6u, rv6_load(tgVExact + uint(b - b0) * 6u));
+            }
+        }
+    }
+
+    // 3. Store contact-matched world-space warmstart impulses & per-body contact activity for next substep.
+    for (int b = b0 + int(tidInWorld); b < b1; b += int(nThreadsInWorld)) {
+        bodySplit[b].x = 0.0f;
+    }
+    if (FC_ROD_SOLVE_MULTI_SIMD) threadgroup_barrier(mem_flags::mem_device);
+    else simdgroup_barrier(mem_flags::mem_device);
+    if (tidInWorld == 0u) {
+        for (int i = 0; i < unitCount; ++i) {
+            uint uSlot = uint(i) * wCount + w;
+            RodContactUnit u = units[uSlot];
+            float lamN = max(u.solve.y, 0.0f);
+            if (lamN > 0.0f) {
+                if (u.bodies.x >= 0) bodySplit[u.bodies.x].x += lamN;
+                if (u.bodies.y >= 0) bodySplit[u.bodies.y].x += lamN;
+            }
+        }
+    }
     if (curWarmStep != 0u) {
         for (int i = int(tidInWorld); i < unitCount; i += int(nThreadsInWorld)) {
             uint uSlot = uint(i) * wCount + w;
@@ -2869,9 +3917,278 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
             warmEntries[uSlot].worldFric = float4(fWorld, 0.0f);
         }
         if (tidInWorld == 0u) {
-            warmCounts[w] = unitCount;
+            worldCounts[w].z = unitCount;
         }
     }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// Kernel 5: Parallel Per-Joint RodTree Position/Velocity Integration
+// ════════════════════════════════════════════════════════════════════════
+kernel void steel_rod_aba_integrate(constant Params& P [[buffer(0)]],
+                                    const device int* topo [[buffer(1)]],
+                                    const device XForm* jointXp [[buffer(2)]],
+                                    const device XForm* jointXc [[buffer(3)]],
+                                    const device float4* bodyCom [[buffer(4)]],
+                                    const device float* dofParams [[buffer(5)]],
+                                    const device int* artWorld [[buffer(6)]],
+                                    const device int* jointArticulation [[buffer(7)]],
+                                    const device XForm* bodyQ [[buffer(8)]],
+                                    const device float4* bodyComWorld [[buffer(9)]],
+                                    const device float* vOut [[buffer(10)]],
+                                    const device float* bodyTwists [[buffer(11)]],
+                                    const device float4* jointRotP [[buffer(12)]],
+                                    device float* q [[buffer(13)]],
+                                    device float* qd [[buffer(14)]],
+                                    const device int* rowCount [[buffer(15)]],
+                                    device atomic_uint* runDiagnostics [[buffer(16)]],
+                                    const device uint* artAsleep [[buffer(17)]],
+                                    const device CableJointGPU* cableJoints [[buffer(18)]],
+                                    device float4* cableState [[buffer(19)]],
+                                    uint j [[thread_position_in_grid]]) {
+    if (j >= P.jointCount)
+        return;
+    if (steel_sparse_aborted(P))
+        return;
+
+    const uint art = uint(jointArticulation[j]);
+    const uint world = uint(artWorld[art]);
+    const int jStart = T_AJS(art);
+    if (int(j) == jStart && (art == 0u || artWorld[art - 1u] != int(world))) {
+        uint emitted = uint(rowCount[world]);
+        uint demanded = uint(rowCount[P.worldCount + world]);
+        if (demanded > emitted && atomic_load_explicit(runDiagnostics + world * 4u, memory_order_relaxed) == 0u) {
+            atomic_store_explicit(runDiagnostics + world * 4u, demanded, memory_order_relaxed);
+            atomic_store_explicit(runDiagnostics + world * 4u + 1u, emitted, memory_order_relaxed);
+            atomic_store_explicit(runDiagnostics + world * 4u + 3u, P.stepIndex, memory_order_relaxed);
+        }
+    }
+
+#if STEEL_HAS_KINEMATIC_BODIES
+    const bool prescribed = (T_ARF(art) & 16) != 0;
+    if (prescribed)
+        return;
+#else
+    constexpr bool prescribed = false;
+#endif
+
+    const int ds = T_JQD(j), de = T_JQD(j + 1);
+    const int dc = de - ds;
+    if (artAsleep[art] != 0u) {
+        for (int d = ds; d < de; ++d)
+            qd[d] = 0.0f;
+        return;
+    }
+
+    const int t = T_JT(j);
+    const int parent = T_JP(j);
+    const int child = T_JC(j);
+    const int cs = T_JQS(j), ce = T_JQS(j + 1);
+    const float dt = P.dt;
+
+#if STEEL_HAS_CABLES
+    const bool isSpatialCable = (T_ARF(art) & 64) != 0;
+    const bool isInextCableArt = (T_ARF(art) & 128) != 0;
+    const uint carriedBase = 2u * P.jointCount;
+    const uint validBase = carriedBase + 4u * P.bodyCount;
+    if (isInextCableArt) {
+        const device float* cTw = bodyTwists + uint(child) * 6u;
+        cableState[carriedBase + 2u * uint(child)] = float4(cTw[0], cTw[1], cTw[2], 0.0f);
+        cableState[carriedBase + 2u * uint(child) + 1u] = float4(cTw[3], cTw[4], cTw[5], 0.0f);
+    }
+#endif
+
+    bool isKinChild = false;
+#if STEEL_HAS_KINEMATIC_BODIES
+    if (FC_ROD_HAS_FIXED_OR_KIN) {
+        isKinChild = (bodyCom[child].w != 0.0f);
+    }
+#endif
+
+    if (!isKinChild && t != JOINT_FIXED) {
+        if (FC_ROD_HAS_DC1 && (t == JOINT_PRISMATIC || t == JOINT_REVOLUTE)) {
+            float vel = vOut[ds];
+            q[cs] += vel * dt;
+            qd[ds] = vel;
+#if STEEL_HAS_GENERAL_JOINTS
+        } else if (FC_ROD_HAS_D6 && t == JOINT_D6) {
+            for (int d = ds; d < de; ++d) {
+                float vel = vOut[d];
+                q[cs + d - ds] += vel * dt;
+                qd[d] = vel;
+            }
+#endif
+        } else if (FC_ROD_HAS_DC3 && t == JOINT_BALL) {
+            float3 w = float3(vOut[ds], vOut[ds + 1], vOut[ds + 2]);
+            float4 r = steel_rotation_step(float4(q[cs], q[cs + 1], q[cs + 2], q[cs + 3]), w, dt);
+            q[cs] = r.x; q[cs + 1] = r.y; q[cs + 2] = r.z; q[cs + 3] = r.w;
+            qd[ds] = w.x; qd[ds + 1] = w.y; qd[ds + 2] = w.z;
+        } else if (t == JOINT_FREE) {
+            const bool isRoot = (parent < 0);
+            float3 v, w;
+            if (P.massLoad == 0.0f) {
+                const device float* cTw = bodyTwists + uint(child) * 6u;
+                float3 relLin = float3(cTw[0], cTw[1], cTw[2]);
+                float3 relAng = float3(cTw[3], cTw[4], cTw[5]);
+                if (parent >= 0) {
+                    const device float* pTw = bodyTwists + uint(parent) * 6u;
+                    float3 pLin = float3(pTw[0], pTw[1], pTw[2]);
+                    float3 pAng = float3(pTw[3], pTw[4], pTw[5]);
+                    float3 eOff = bodyComWorld[child].xyz - bodyComWorld[parent].xyz;
+                    relLin -= pLin + cross(pAng, eOff);
+                    relAng -= pAng;
+                }
+                float4 invRot = qconj(jointRotP[j]);
+                v = qrot(invRot, relLin);
+                w = qrot(invRot, relAng);
+            } else {
+                v = float3(vOut[ds], vOut[ds + 1], vOut[ds + 2]);
+                w = float3(vOut[ds + 3], vOut[ds + 4], vOut[ds + 5]);
+            }
+            float3 p = float3(q[cs], q[cs + 1], q[cs + 2]);
+            float4 r = float4(q[cs + 3], q[cs + 4], q[cs + 5], q[cs + 6]);
+            float3 rAc = xpoint(xinv(jointXc[j]), bodyCom[child].xyz);
+            float4 rNew = steel_rotation_step(r, w, dt);
+            if (isRoot) {
+                float3 xComNew = p + qrot(r, rAc) + v * dt;
+                p = xComNew - qrot(rNew, rAc);
+            } else {
+                p += (v - cross(w, qrot(r, rAc))) * dt;
+            }
+            q[cs] = p.x; q[cs + 1] = p.y; q[cs + 2] = p.z;
+            q[cs + 3] = rNew.x; q[cs + 4] = rNew.y; q[cs + 5] = rNew.z; q[cs + 6] = rNew.w;
+            float3 vStore = v, wStore = w;
+            if (isRoot && !prescribed) {
+                float4 material = bodyCom[P.bodyCount + child];
+                vStore *= max(1.0f - material.y * dt, 0.0f);
+                float angular = material.x >= 0.0f ? material.x : P.angularDamping;
+                wStore *= max(1.0f - angular * dt, 0.0f);
+            }
+            qd[ds] = vStore.x; qd[ds + 1] = vStore.y; qd[ds + 2] = vStore.z;
+            qd[ds + 3] = wStore.x; qd[ds + 4] = wStore.y; qd[ds + 5] = wStore.z;
+#if STEEL_HAS_CABLES
+        } else if (t == JOINT_CABLE) {
+            if (FC_ROD_HAS_DC3 && dc == 3) {
+                float3 w = float3(vOut[ds], vOut[ds + 1], vOut[ds + 2]);
+                float4 r = steel_rotation_step(float4(q[cs], q[cs + 1], q[cs + 2], q[cs + 3]), w, dt);
+                q[cs] = r.x; q[cs + 1] = r.y; q[cs + 2] = r.z; q[cs + 3] = r.w;
+                qd[ds] = w.x; qd[ds + 1] = w.y; qd[ds + 2] = w.z;
+            } else if (isSpatialCable) {
+                float4 frame = jointXp[j].q;
+                float3 vp = float3(0.0f), wp = float3(0.0f), parentArm = float3(0.0f);
+                float4 dp = float4(0.0f, 0.0f, 0.0f, 1.0f);
+                float3 parentShift = float3(0.0f);
+                if (parent >= 0) {
+                    frame = normalize(qmul(bodyQ[parent].q, frame));
+                    const device float* pTw = bodyTwists + uint(parent) * 6u;
+                    float4 invF = qconj(frame);
+                    vp = qrot(invF, float3(pTw[0], pTw[1], pTw[2]));
+                    wp = qrot(invF, float3(pTw[3], pTw[4], pTw[5]));
+                    parentArm = xpoint(xinv(jointXp[j]), bodyCom[parent].xyz);
+                    if (bodyCom[parent].w == 0.0f) {
+                        dp = rod_rotation_increment(wp, dt);
+                        parentShift = dt * vp - rod_rotation_displacement(dp, parentArm);
+                    }
+                }
+                const device float* cTw = bodyTwists + uint(child) * 6u;
+                float4 invFrame = qconj(frame);
+                float3 vc = qrot(invFrame, float3(cTw[0], cTw[1], cTw[2]));
+                float3 wc = qrot(invFrame, float3(cTw[3], cTw[4], cTw[5]));
+                float4 dcRot = rod_rotation_increment(wc, dt);
+                float3 x = float3(q[cs], q[cs + 1], q[cs + 2]);
+                float4 r = float4(q[cs + 3], q[cs + 4], q[cs + 5], q[cs + 6]);
+                float3 childArm = xpoint(xinv(jointXc[j]), bodyCom[child].xyz);
+                float3 childShift = dt * vc - rod_rotation_displacement(dcRot, qrot(r, childArm));
+                float4 invDp = qconj(dp);
+                float3 x1 = qrot(invDp, x + (childShift - parentShift));
+                float4 r1 = normalize(qmul(qmul(invDp, dcRot), r));
+                float3 separation = x1 + qrot(r1, childArm) - parentArm;
+                float3 linear = qrot(invDp, vc - vp) - cross(qrot(invDp, wp), separation);
+                float3 angular = qrot(invDp, wc - wp);
+                q[cs] = x1.x; q[cs + 1] = x1.y; q[cs + 2] = x1.z;
+                q[cs + 3] = r1.x; q[cs + 4] = r1.y; q[cs + 5] = r1.z; q[cs + 6] = r1.w;
+                qd[ds] = linear.x; qd[ds + 1] = linear.y; qd[ds + 2] = linear.z;
+                qd[ds + 3] = angular.x; qd[ds + 4] = angular.y; qd[ds + 5] = angular.z;
+            } else {
+                float3 v, w;
+                if (P.massLoad == 0.0f) {
+                    const device float* cTw = bodyTwists + uint(child) * 6u;
+                    float3 relLin = float3(cTw[0], cTw[1], cTw[2]);
+                    float3 relAng = float3(cTw[3], cTw[4], cTw[5]);
+                    if (parent >= 0) {
+                        const device float* pTw = bodyTwists + uint(parent) * 6u;
+                        float3 pLin = float3(pTw[0], pTw[1], pTw[2]);
+                        float3 pAng = float3(pTw[3], pTw[4], pTw[5]);
+                        float3 eOff = bodyComWorld[child].xyz - bodyComWorld[parent].xyz;
+                        relLin -= pLin + cross(pAng, eOff);
+                        relAng -= pAng;
+                    }
+                    float4 invRot = qconj(jointRotP[j]);
+                    v = qrot(invRot, relLin);
+                    w = qrot(invRot, relAng);
+                } else {
+                    v = float3(vOut[ds], vOut[ds + 1], vOut[ds + 2]);
+                    w = float3(vOut[ds + 3], vOut[ds + 4], vOut[ds + 5]);
+                }
+                float3 p = float3(q[cs], q[cs + 1], q[cs + 2]);
+                float4 r = float4(q[cs + 3], q[cs + 4], q[cs + 5], q[cs + 6]);
+                float3 rAc = xpoint(xinv(jointXc[j]), bodyCom[child].xyz);
+                float4 rNew = steel_rotation_step(r, w, dt);
+                p += (v - cross(w, qrot(r, rAc))) * dt;
+                q[cs] = p.x; q[cs + 1] = p.y; q[cs + 2] = p.z;
+                q[cs + 3] = rNew.x; q[cs + 4] = rNew.y; q[cs + 5] = rNew.z; q[cs + 6] = rNew.w;
+                qd[ds] = v.x; qd[ds + 1] = v.y; qd[ds + 2] = v.z;
+                qd[ds + 3] = w.x; qd[ds + 4] = w.y; qd[ds + 5] = w.z;
+            }
+#endif
+        }
+    }
+
+#if STEEL_HAS_CABLES
+    if (t == JOINT_CABLE) {
+        float limit = cableJoints[j].dahlParams.x;
+        float decay = cableJoints[j].dahlParams.y;
+        if (limit > 0.0f && decay > 0.0f) {
+            int qi = (dc == 3) ? cs : (cs + 3);
+            float4 qj = float4(q[qi], q[qi + 1], q[qi + 2], q[qi + 3]);
+            RodAngularMeasure ang = rod_angular_measure(qj);
+            RodAngularMeasure ref = rod_angular_measure(cableJoints[j].restQ);
+            float3 strain = rod_angle_delta(ang.alpha, ref.alpha);
+            float3 delta = rod_angle_delta(strain, cableState[2u * j].xyz);
+            float3 stress = float3(0.0f);
+            if (cableState[2u * j].w != 0.0f) {
+                int angBase = (dc == 3) ? ds : (ds + 3);
+                for (int i = 0; i < 3; ++i) {
+                    float k = dofParams[7u * P.dofCount + uint(angBase + i)];
+                    float bound = limit * k;
+                    if (bound > 0.0f) {
+                        float s = rod_advance_dahl_stress(cableState[2u * j + 1u][i], delta[i], bound, decay);
+                        stress[i] = clamp(s, -bound, bound);
+                    }
+                }
+            }
+            cableState[2u * j] = float4(strain, 1.0f);
+            cableState[2u * j + 1u] = float4(stress, 0.0f);
+        }
+    }
+    if (isInextCableArt) {
+        device float* expected = (device float*)(cableState + validBase + P.articulationCount);
+        const int totalCoords = T_JQS(P.jointCount);
+        for (int cc = cs; cc < ce; ++cc) expected[cc] = q[cc];
+        for (int dd = ds; dd < de; ++dd) expected[totalCoords + dd] = qd[dd];
+        if (int(j) == jStart) {
+            cableState[validBase + art] = float4(1.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+#endif
+
+    bool invalid = false;
+    for (int c = cs; c < ce; ++c)
+        invalid |= (as_type<uint>(q[c]) & 0x7f800000u) == 0x7f800000u;
+    for (int d = ds; d < de; ++d)
+        invalid |= (as_type<uint>(qd[d]) & 0x7f800000u) == 0x7f800000u;
+    if (invalid)
+        atomic_store_explicit(runDiagnostics + world * 4u + 2u, 1u, memory_order_relaxed);
 }
 
 #ifdef ROD_UNDEF_T_MACROS

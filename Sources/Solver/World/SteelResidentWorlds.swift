@@ -358,17 +358,21 @@ final class SteelResidentWorldOps {
             cableCarried += dahlFields
         }
         if let rodTree = solver.rodTree {
-            let rodWarmCounts = S(
-                name: "rod warm counts", buffer: rodTree.bWarmCounts, base: 0,
-                stride: 1, width: 1, linkFrameHistory: true)
+            let rodBodiesPerWorld = model.bodyCount / max(worlds, 1)
+            let rodWorldCounts = S(
+                name: "rod world counts", buffer: rodTree.bWorldCounts, base: 0,
+                stride: 4, width: 4, linkFrameHistory: true)
+            let rodBodySplit = S(
+                name: "rod body split", buffer: rodTree.bBodySplit, base: 0,
+                stride: rodBodiesPerWorld * 2, width: rodBodiesPerWorld * 2, linkFrameHistory: true)
             let rodWarmRecord = 12 // RodWarmEntry: 48 bytes = 12 uint32 words
             let rodWarmUnits = Int(rodTree.maxUnitsPerWorld)
             let rodWarmBank = S(
                 name: "rod warm bank", buffer: rodTree.bWarmBank, base: 0,
                 stride: rodWarmRecord, width: rodWarmUnits * rodWarmRecord,
                 record: rodWarmRecord, slotStride: worlds * rodWarmRecord, linkFrameHistory: true)
-            cableClear.append(rodWarmCounts)
-            cableCarried += [rodWarmCounts, rodWarmBank]
+            cableClear += [rodWorldCounts, rodBodySplit]
+            cableCarried += [rodWorldCounts, rodBodySplit, rodWarmBank]
         }
 
         var clearList = newtonHistory + [warmPairs, warmClosures, rowLambda, positionLambda, rearm] + sleeping + cableClear

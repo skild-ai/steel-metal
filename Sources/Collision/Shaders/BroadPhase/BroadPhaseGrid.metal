@@ -171,28 +171,35 @@ kernel void bp_rank_cells(device const uint* hashedIdx [[buffer(0)]],
     sortedItems[s + rank] = value;
 }
 
-// Every rule except the distance test. `shapeExclusionCount` is zero when
-// items are hierarchy proxies; their leaves are filtered on expansion.
-inline bool bpPairAllowed(thread const BroadphaseItem& a,
-                          thread const BroadphaseItem& b,
-                          uint itemA,
-                          uint itemB,
-                          device const float4* posLin,
-                          device const uint2* bodyExclusions,
-                          device const uint2* shapeExclusions,
-                          uint shapeExclusionCount,
-                          constant CollisionParams& P) {
+// Every cheap rule except the distance test and exclusion-list binary searches.
+inline bool bpPairAllowedCheap(thread const BroadphaseItem& a,
+                               thread const BroadphaseItem& b,
+                               device const float4* posLin,
+                               constant CollisionParams& P) {
     if (a.owner == b.owner)
         return false;
     if (posLin[a.owner].w <= 0.0f && posLin[b.owner].w <= 0.0f)
         return false;
     if (!bpGroupsCollide(a, b, P) || !bpWorldsMeet(a, b))
         return false;
-    if (bpPairListed(bodyExclusions, P.numExcludedBodyPairs, min(a.owner, b.owner), max(a.owner, b.owner)))
-        return false;
-    if (bpPairListed(shapeExclusions, shapeExclusionCount, min(itemA, itemB), max(itemA, itemB)))
-        return false;
     return true;
+}
+
+// Exclusion-list binary searches; run after the cheap sphere/plane overlap test.
+// `shapeExclusionCount` is zero when items are hierarchy proxies; their leaves are filtered on expansion.
+inline bool bpPairExcluded(thread const BroadphaseItem& a,
+                           thread const BroadphaseItem& b,
+                           uint itemA,
+                           uint itemB,
+                           device const uint2* bodyExclusions,
+                           device const uint2* shapeExclusions,
+                           uint shapeExclusionCount,
+                           constant CollisionParams& P) {
+    if (bpPairListed(bodyExclusions, P.numExcludedBodyPairs, min(a.owner, b.owner), max(a.owner, b.owner)))
+        return true;
+    if (bpPairListed(shapeExclusions, shapeExclusionCount, min(itemA, itemB), max(itemA, itemB)))
+        return true;
+    return false;
 }
 
 // One global against a producer: 1 and the pair written at `slot` when they may meet and their
@@ -218,7 +225,7 @@ inline uint bpGlobalPair(thread const BroadphaseItem& itemA,
                          uint slot,
                          device uint2* pairs) {
     BroadphaseItem itemB = items[b];
-    if (!bpPairAllowed(itemA, itemB, a, b, posLin, bodyExclusions, shapeExclusions, shapeExclusionCount, P))
+    if (!bpPairAllowedCheap(itemA, itemB, posLin, P))
         return 0u;
     float3 dp = pa - bpItemCenter(posLin, posAng, itemB);
     float r = bpPairRadius(itemA, itemB, P);
@@ -229,6 +236,8 @@ inline uint bpGlobalPair(thread const BroadphaseItem& itemA,
         const BroadphaseItem shape = first ? itemB : itemA;
         if (!bpWithinPlaneBound(shape, plane, first ? -dp : dp, posAng, P)) return 0u;
     } else if (dot(dp, dp) > r * r) return 0u;
+    if (bpPairExcluded(itemA, itemB, a, b, bodyExclusions, shapeExclusions, shapeExclusionCount, P))
+        return 0u;
     if (emit && slot < P.maxPairs)
         pairs[slot] = uint2(min(a, b), max(a, b));
     return 1u;
@@ -311,12 +320,14 @@ inline uint bpProcessProducer(device const float4* posLin,
                         if (b <= a)
                             continue;
                         BroadphaseItem itemB = items[b];
-                        if (!bpPairAllowed(itemA, itemB, a, b, posLin, bodyExclusions, shapeExclusions,
-                                           shapeExclusionCount, P))
+                        if (!bpPairAllowedCheap(itemA, itemB, posLin, P))
                             continue;
                         float3 dp = pa - bpItemCenter(posLin, posAng, itemB);
                         float r = bpPairRadius(itemA, itemB, P);
                         if (dot(dp, dp) > r * r)
+                            continue;
+                        if (bpPairExcluded(itemA, itemB, a, b, bodyExclusions, shapeExclusions,
+                                           shapeExclusionCount, P))
                             continue;
                         uint slot = outputBase + count;
                         if (emit && slot < P.maxPairs)
@@ -430,6 +441,10 @@ inline void bpWritePairCount(uint n, constant CollisionParams& P,
     dispatchArgs[6] = n;
     dispatchArgs[7] = 1;
     dispatchArgs[8] = 1;
+    // The solo primitive narrow phase uses 32 threads per threadgroup (16 KB TG SRAM).
+    dispatchArgs[9] = (n + 31u) / 32u;
+    dispatchArgs[10] = 1;
+    dispatchArgs[11] = 1;
 }
 
 // Compact one bounded batch in the grid's original order. Keep the live

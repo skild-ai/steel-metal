@@ -21,7 +21,6 @@ enum NewtonSceneFolderLoader {
             {
                 // Route exported cable scenes through serial propagation so SteelMetalRodTree engages.
                 description.solver.articulatedContactResponse = .propagation
-                description.solver.options.nesterovMomentum = false
                 if let interval = scene.solver.integer("propagation_interval"),
                    interval >= 1, interval <= Int(UInt32.max)
                 {

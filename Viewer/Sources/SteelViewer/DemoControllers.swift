@@ -59,6 +59,8 @@ final class CrankController: Controller {
         )
     }
 
+    var requiresPerSubstepState: Bool { false }
+
     func prepare(for layout: ControlLayout) throws {
         try layout.validate(dofs: [dof], for: "crank")
         guard (0..<layout.coordinatesPerWorld).contains(qIndex) else {
@@ -135,6 +137,8 @@ final class PlectonemeController: Controller {
             endpoints: endpoints
         )
     }
+
+    var requiresPerSubstepState: Bool { false }
 
     func prepare(for layout: ControlLayout) throws {
         try layout.validate(dofs: endpoints.map(\.dof), for: "plectoneme")

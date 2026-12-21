@@ -75,6 +75,8 @@ public final class BakedTargetPlayback: Controller {
         }
     }
 
+    public var requiresPerSubstepState: Bool { false }
+
     public func prepare(for layout: ControlLayout) throws {
         try layout.validate(dofs: dofs, for: "baked target playback")
     }

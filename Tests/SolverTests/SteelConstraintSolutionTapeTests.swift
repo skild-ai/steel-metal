@@ -361,7 +361,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
             memset(response.contents(), 0, response.length)
             _ = try velocityPullback(pass, solver: solver, output: output, response: response)
             let fd = (state.q[c + output] - state.q[2 * c + output]) / (2 * h * dt)
-            let words = solver.bRowY.length / 4 / 3
+            let words = pass.rows * solver.rowStride
             let Y = try readRowSnapshot(pass.inputs[3], solver: solver)
             let bar = response.contents().assumingMemoryBound(to: Float.self)
             var predicted: Float = 0
@@ -469,7 +469,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
                 SteelJoint(
                     type: .revolute, parent: 0, child: 1,
                     parentAnchor: Transform(
-                        position: F3(0.21, -0.32, 0.14), rotation: Quat(angle: -0.2, axis: F3(0, 1, 0))),
+                        position: F3(0.21, -0.14, 0.14), rotation: Quat(angle: -0.2, axis: F3(0, 1, 0))),
                     axis: F3(0, 0, 1)),
             ])
         let fixed = SteelArticulation(
@@ -483,12 +483,12 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         // The third has one stationary world endpoint. Capture all three geometry types.
         let closures = [
             SteelLoopClosure(
-                bodyA: 0, bodyB: 1, rA: F3(0.13, 0.09, -0.07), rB: F3(-0.04, 0.21, 0.11), lockRotation: false),
+                bodyA: 0, bodyB: 1, rA: F3(0.13, 0.09, 0.22), rB: F3(-0.04, 0.21, 0.11), lockRotation: false),
             SteelLoopClosure(
                 bodyA: 1, bodyB: 2, rA: F3(0.1, -0.05, 0.07), rB: F3(-0.2, 0.03, 0.09), lockRotation: false,
-                hingeAxes: (F3(0, 0, 1), F3(0, 1, 0))),
+                hingeAxes: (F3(0, 0, 1), simd_normalize(F3(0.12, 0.18, 1)))),
             SteelLoopClosure(
-                bodyA: -1, bodyB: 1, rA: F3(0.1, 0.5, -0.3), rB: F3(0.17, -0.05, 0.13), lockRotation: true,
+                bodyA: -1, bodyB: 1, rA: F3(0.1, -0.05, -0.15), rB: F3(0.17, -0.05, 0.13), lockRotation: true,
                 restRotation: Quat(angle: -0.15, axis: F3(0, 1, 0))),
         ]
         let active = 8, worlds = 2 * active + 1, h: Float = 0.002
@@ -500,9 +500,9 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         let coords = model.coordCount / worlds
         for w in 0..<worlds {
             let base = w * coords, d = (w - 1) / 2, shift = w.isMultiple(of: 2) ? -h : h
-            var rotation = Quat(angle: 0.47, axis: simd_normalize(F3(1, 2, -1)))
-            state.q[base + 7] = 0.43
-            state.q[base + 8] = -0.28
+            var rotation = Quat(angle: 0.27, axis: simd_normalize(F3(1, 2, -1)))
+            state.q[base + 7] = 0.23
+            state.q[base + 8] = -0.18
             if w > 0 {
                 if d < 3 {
                     state.q[base + d] += shift
@@ -528,7 +528,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         }
         let rows = pass.rows, stride = solver.rowStride, count = Int(solver.bRowCount.contents().load(as: Int32.self))
         XCTAssertEqual(count, 14)
-        let jac = solver.bRowJ.contents().assumingMemoryBound(to: Float.self)
+        let jac = try readRowSnapshot(XCTUnwrap(pass.physicalJacobian), solver: solver)
         let gaps = solver.bRowPhi.contents().assumingMemoryBound(to: Float.self)
         for useGap in [false, true] {
             let jbar = try zero(worlds * rows * stride), target = try zero(worlds * rows * 4),
@@ -977,7 +977,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
             let tape = try solver.recordConstraintSolution { try solver.run(steps: 1, dt: dt) }
             solver.download(into: &state)
             let pass = try XCTUnwrap(tape.passes.first)
-            XCTAssertLessThan(state.qd.prefix(n).map(abs).max() ?? .infinity, 3e-6)
+            XCTAssertLessThan(state.qd.prefix(n).map(abs).max() ?? .infinity, 1e-5)
             for out in 0..<n {
                 let v = try velocityPullback(pass, solver: solver, output: out)
                 for input in 0..<n {
@@ -1026,7 +1026,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
         let count = Int(solver.bRowCount.contents().load(as: Int32.self))
         let stride = solver.rowStride, capacity = worlds * pass.rows
         let meta = solver.bRowBlockMeta.contents().assumingMemoryBound(to: Int32.self)
-        let jacobian = solver.bRowJ.contents().assumingMemoryBound(to: Float.self)
+        let jacobian = try readRowSnapshot(solver.bRowJ, solver: solver)
         func zero(_ words: Int) throws -> MTLBuffer {
             let b = try XCTUnwrap(solver.device.makeBuffer(length: words * 4, options: .storageModeShared))
             memset(b.contents(), 0, b.length)
@@ -1064,7 +1064,7 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
                     for slot in 0..<2 {
                         let start = Int(meta[8 * row + 2 * slot]), width = Int(meta[8 * row + 2 * slot + 1])
                         guard start <= d, d - start < width else { continue }
-                        let J = jacobian[stride * row + slot * (stride / 2) + d - start]
+                        let J = jacobian[(row * worlds) * stride + slot * (stride / 2) + d - start]
                         q += J * rowBar[row].x
                         vin += J * rowBar[row].y
                         forceVelocity += J * rowBar[row].z

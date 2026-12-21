@@ -1641,6 +1641,494 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
 
 }
 
+#if (STEEL_SMALL_GROUP_MASS || STEEL_SPARSE_GROUP_MASS) && STEEL_DYNAMICS_JOINTS <= 64 && !STEEL_HAS_CABLES && !STEEL_HAS_JOINT_FRICTION_LOAD && !STEEL_HAS_GENERAL_JOINTS && !STEEL_HAS_CLOSURE_ROTORS && !STEEL_HAS_KINEMATIC_BODIES && !STEEL_PRESCALE_JOINT_VELOCITIES && !STEEL_OBSERVE && !STEEL_PARENT_WRENCH && !STEEL_DEVICE_DYNAMICS_SCRATCH
+// Threadgroup level-parallel dynamics for multi-link articulations <= 64 joints
+// whose mass matrix is factored by steel_sparse_mass_factor / steel_group_mass_factor.
+// Eliminates private stack spill (bodyV/bodyAacc/bias) and parallelizes independent
+// tree branches (e.g. Strandbeest's 8 legs) across 64 threads in on-chip TG SRAM.
+kernel void steel_dynamics_tg(constant Params& P [[buffer(0)]],
+                              const device int* topo [[buffer(1)]],
+                              const device float* dofParams [[buffer(2)]],
+                              const device XForm* jointXp [[buffer(3)]],
+                              const device XForm* jointXc [[buffer(4)]],
+                              const device float4* jointAxis [[buffer(5)]],
+                              const device float* bodyMass [[buffer(6)]],
+                              const device float4* bodyInertia [[buffer(7)]],
+                              const device float4* bodyCom [[buffer(8)]],
+                              const device float* ctrlIn [[buffer(9)]],
+                              const device float* q [[buffer(10)]],
+                              const device float* qd [[buffer(11)]],
+                              device XForm* bodyQ [[buffer(12)]],
+                              device float4* bodyComWorld [[buffer(13)]],
+                              device float4* artOrigin [[buffer(14)]],
+                              device float* jointS [[buffer(15)]],
+                              device CompositeInertia* bodyIsBuf [[buffer(16)]],
+                              device float* qdWork [[buffer(17)]],
+                              device float* vHat [[buffer(18)]],
+                              device float* Lbuf [[buffer(19)]],
+                              const device int* jointDepth [[buffer(20)]],
+                              const device float* bodyRadius [[buffer(21)]],
+                              device float* bodySpeed [[buffer(22)]],
+                              const device int* childCSR [[buffer(23)]],
+                              const device uint* articulationOrder [[buffer(24)]],
+                              const device int* articulationWorld [[buffer(26)]],
+                              const device float4* worldGravity [[buffer(27)]],
+                              uint group [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_threadgroup]]) {
+    (void)articulationWorld;
+    if (group >= P.articulationCount)
+        return;
+    const uint art = articulationOrder[group];
+    const int jStart = T_AJS(art);
+    const int jEnd = T_AJS(art + 1);
+    const int nJ = jEnd - jStart;
+    const int dofBase = T_ADS(art);
+    const int n = T_ADC(art);
+    const float dt = P.dt;
+    const float3 gravity = P.hasWorldGravity ? worldGravity[art].xyz : float3(P.gravityX, P.gravityY, P.gravityZ);
+    const float dampingTime = steel_drag_time(max(P.linearDamping, P.jointAngularDamping), dt);
+    const float angularRate = max(P.jointAngularDamping, 0.0f);
+    const float angularScale = 1.0f + dampingTime * angularRate;
+    const float linearScale = 1.0f + dampingTime * max(P.linearDamping, 0.0f);
+
+    // Fast path for single-joint articulations (e.g. free rigid blocks): lane 0 runs in registers.
+    if (nJ == 1) {
+        if (lane != 0u)
+            return;
+        for (int d = 0; d < n; d++) {
+            int g = dofBase + d;
+            qdWork[g] = S_QD(g);
+        }
+        if (!P.posesPublished)
+            steel_forward_poses(P, topo, jointXp, jointXc, jointAxis, bodyCom, q, bodyQ, bodyComWorld, art);
+        const int j = jStart;
+        const int child = T_JC(j);
+        const int t = T_JT(j);
+        const int ds = T_JQD(j);
+        const int de = T_JQD(j + 1);
+        const float3 origin = bodyComWorld[child].xyz;
+        artOrigin[art] = float4(origin, 0);
+
+        XForm xwpj = jointXp[j];
+        float3 anchorLocal = xwpj.p.xyz - origin;
+        float4 rot = xwpj.q;
+        float vj[6] = {0, 0, 0, 0, 0, 0};
+        if (t == JOINT_PRISMATIC) {
+            float3 axis = qrot(rot, jointAxis[j].xyz);
+            device float* S = jointS + ds * 6;
+            S[0] = axis.x; S[1] = axis.y; S[2] = axis.z; S[3] = 0; S[4] = 0; S[5] = 0;
+            for (int k = 0; k < 3; k++) vj[k] = axis[k] * qdWork[ds];
+        } else if (t == JOINT_REVOLUTE) {
+            float3 axis = qrot(rot, jointAxis[j].xyz);
+            float3 lin = cross(axis, -anchorLocal);
+            device float* S = jointS + ds * 6;
+            S[0] = lin.x; S[1] = lin.y; S[2] = lin.z; S[3] = axis.x; S[4] = axis.y; S[5] = axis.z;
+            for (int k = 0; k < 3; k++) { vj[k] = lin[k] * qdWork[ds]; vj[3 + k] = axis[k] * qdWork[ds]; }
+        } else if (t == JOINT_BALL) {
+            for (int a = 0; a < 3; a++) {
+                float3 axis = qrot(rot, float3(a == 0, a == 1, a == 2));
+                float3 lin = cross(axis, -anchorLocal);
+                device float* S = jointS + (ds + a) * 6;
+                S[0] = lin.x; S[1] = lin.y; S[2] = lin.z; S[3] = axis.x; S[4] = axis.y; S[5] = axis.z;
+                for (int k = 0; k < 3; k++) { vj[k] += lin[k] * qdWork[ds + a]; vj[3 + k] += axis[k] * qdWork[ds + a]; }
+            }
+        } else if (t == JOINT_FREE) {
+            for (int a = 0; a < 3; a++) {
+                float3 axis = qrot(rot, float3(a == 0, a == 1, a == 2));
+                device float* SL = jointS + (ds + a) * 6;
+                SL[0] = axis.x; SL[1] = axis.y; SL[2] = axis.z; SL[3] = 0; SL[4] = 0; SL[5] = 0;
+                device float* SA = jointS + (ds + 3 + a) * 6;
+                SA[0] = 0; SA[1] = 0; SA[2] = 0; SA[3] = axis.x; SA[4] = axis.y; SA[5] = axis.z;
+            }
+            float3 vl = qrot(rot, float3(qdWork[ds], qdWork[ds + 1], qdWork[ds + 2]));
+            float3 wl = qrot(rot, float3(qdWork[ds + 3], qdWork[ds + 4], qdWork[ds + 5]));
+            vj[0] = vl.x; vj[1] = vl.y; vj[2] = vl.z; vj[3] = wl.x; vj[4] = wl.y; vj[5] = wl.z;
+        }
+        float3 vl = float3(vj[0], vj[1], vj[2]), va = float3(vj[3], vj[4], vj[5]);
+        float3 aCom = float3(0), aAngular = float3(0);
+        if (t != JOINT_FREE) {
+            float3 childArm = qrot(bodyQ[child].q, bodyCom[child].xyz - jointXc[j].p.xyz);
+            aCom = cross(va, cross(va, childArm));
+        }
+        float4 rotation = bodyQ[child].q;
+        float3 principal = bodyInertia[child].xyz;
+        float m = bodyMass[child];
+        bodySpeed[child] = length(vl) + length(va) * bodyRadius[child];
+#if STEEL_PREDICT_CONTACTS
+        device packed_float3* motion = (device packed_float3*)(bodySpeed + P.bodyCount);
+        motion[2 * child] = packed_float3(vl);
+        motion[2 * child + 1] = packed_float3(va);
+#endif
+        float3 momentum = qrot(rotation, principal * qrot(qconj(rotation), va));
+        float3 torque = qrot(rotation, principal * qrot(qconj(rotation), aAngular)) + cross(va, momentum) + angularRate * momentum;
+        float drag = m * max(P.linearDamping, 0.0f);
+#if STEEL_HAS_SCALED_GRAVITY
+        float3 force = m * (aCom - gravity * bodyInertia[child].w) + drag * vl;
+#else
+        float3 force = m * (aCom - gravity) + drag * vl;
+#endif
+        if (P.hasBodyWrenches) {
+            const device packed_float3* wrench = (const device packed_float3*)(ctrlIn + 3 * P.dofCount + 6 * child);
+            force -= float3(wrench[0]);
+            torque -= float3(wrench[1]);
+        }
+        float3x3 R = float3x3(qrot(rotation, float3(1, 0, 0)), qrot(rotation, float3(0, 1, 0)), qrot(rotation, float3(0, 0, 1)));
+        bodyIsBuf[child].centerMass = float4(0, 0, 0, m * linearScale);
+        bodyIsBuf[child].rotational = float3x3(R[0] * (principal.x * angularScale), R[1] * (principal.y * angularScale),
+                                               R[2] * (principal.z * angularScale)) * transpose(R);
+
+        float tauLocal[6];
+        float driveK[6];
+        float3 childArm = qrot(rotation, bodyCom[child].xyz - jointXc[j].p.xyz);
+        for (int d = ds; d < de; ++d) {
+            const device float* S = jointS + d * 6;
+            float3 ang = float3(S[3], S[4], S[5]);
+            float3 lin = (t == JOINT_REVOLUTE || t == JOINT_BALL) ? cross(ang, childArm) : float3(S[0], S[1], S[2]);
+            tauLocal[d - dofBase] = -(dot(lin, force) + dot(ang, torque)) + S_TAU(d);
+            driveK[d - dofBase] = 0.0f;
+        }
+#if STEEL_HAS_PASSIVE_MATERIAL
+        if (P.usesPassiveMaterial) {
+            for (int d = 0; d < n; d++) {
+                float c = max(D_PC(dofBase + d), 0.0f);
+                driveK[d] = dt * c;
+                tauLocal[d] -= c * qd[dofBase + d];
+            }
+            if (de > ds && steel_scalar_dofs(t)) {
+                int cs = T_JQS(j);
+                for (int k = ds; k < steel_scalar_end(ds, de); ++k)
+                    tauLocal[k - dofBase] -= D_PK(k) * (S_Q(cs + k - ds) - dofParams[DOF_SPRING_REFERENCE * P.dofCount + k]);
+            }
+        }
+#endif
+        if (steel_scalar_dofs(t)) {
+            int cs = T_JQS(j);
+            for (int d = ds; d < steel_scalar_end(ds, de); ++d) {
+                float ke = D_KE(d), kd = D_KD(d);
+                float K = ke * dt * dt + kd * dt;
+                float cap = D_EFF(d);
+                if ((isfinite(cap) && cap >= 0) || K <= 0)
+                    continue;
+                float error = S_Q(cs + d - ds) - S_TP(d);
+                if (t == JOINT_REVOLUTE && cap >= 0)
+                    error -= 6.28318530718f * floor((error + 3.14159265359f) / 6.28318530718f);
+                driveK[d - dofBase] += K;
+                float effort = -(ke * (error + dt * qd[d]) + kd * (qd[d] - S_TV(d)));
+                tauLocal[d - dofBase] += cap < 0 && isfinite(cap) ? clamp(effort, cap, -cap) : effort;
+            }
+        }
+        device float* L = Lbuf + T_ALS(art);
+        if (P.refreshMass == 2 && (T_ARF(art) & 32) != 0) {
+            for (int d = 0; d < n; ++d) {
+                L[d * n + d] = D_ARM(dofBase + d) + driveK[d];
+                vHat[dofBase + d] = tauLocal[d];
+            }
+            return;
+        }
+        float H[36];
+        for (int i = 0; i < n * n; ++i) H[i] = 0.0f;
+        steel_assemble_joint_mass(P, topo, jointS, bodyIsBuf, j, dofBase, n, H);
+        for (int d = 0; d < n; d++) H[d * n + d] += D_ARM(dofBase + d) + driveK[d];
+        float factorScale[6];
+        for (int jc = 0; jc < n; jc++) factorScale[jc] = sqrt(max(H[jc * n + jc], 1.0e-30f));
+        for (int r = 0; r < n; r++) {
+            float invScaleR = 1.0f / factorScale[r];
+            for (int c = 0; c < r; c++) H[r * n + c] *= invScaleR / factorScale[c];
+            H[r * n + r] = 1.0f + P.massLoad;
+        }
+        constexpr float normalizedFloor = 1.0e-5f;
+        for (int k = n - 1; k >= 0; k--) {
+            float root = sqrt(max(H[k * n + k], normalizedFloor));
+            H[k * n + k] = root;
+            float invRoot = 1.0f / root;
+            for (int i = 0; i < k; i++) H[k * n + i] *= invRoot;
+            for (int i = 0; i < k; i++) {
+                float lki = H[k * n + i];
+                if (lki == 0) continue;
+                for (int c = 0; c <= i; c++) H[i * n + c] -= lki * H[k * n + c];
+            }
+        }
+        for (int r = 0; r < n; r++)
+            for (int c = 0; c <= r; c++) {
+                float v = H[r * n + c] * factorScale[c];
+                H[r * n + c] = v;
+                L[r * n + c] = v;
+            }
+        float x[6];
+        for (int d = 0; d < n; d++) x[d] = tauLocal[d];
+        for (int k = n - 1; k >= 0; k--) {
+            x[k] /= H[k * n + k];
+            for (int i = 0; i < k; i++) x[i] -= H[k * n + i] * x[k];
+        }
+        for (int k = 0; k < n; k++) {
+            float s = x[k];
+            for (int i = 0; i < k; i++) s -= H[k * n + i] * x[i];
+            x[k] = s / H[k * n + k];
+        }
+        for (int d = 0; d < n; d++) {
+            int g = dofBase + d;
+            vHat[g] = qdWork[g] + x[d] * dt;
+        }
+        if (n == 6 && (T_ARF(art) & 1)) {
+            const float3 inertia = bodyInertia[child].xyz;
+            const int d = dofBase + 3;
+            const float3 w(qdWork[d], qdWork[d + 1], qdWork[d + 2]);
+            const float3 predicted(vHat[d], vHat[d + 1], vHat[d + 2]);
+            if (bodyCom[child].w == 0 && any(inertia != inertia.xxx) && (any(w != 0) || any(predicted != 0))) {
+                const float4 frame = qmul(qconj(jointXp[jStart].q), bodyQ[child].q);
+                const float3x3 basis(qrot(frame, float3(1, 0, 0)), qrot(frame, float3(0, 1, 0)), qrot(frame, float3(0, 0, 1)));
+                const float3x3 effective = transpose(basis) * steel_free_angular_mass(L) * basis;
+                const float3x3 physical(float3(inertia.x, 0, 0), float3(0, inertia.y, 0), float3(0, 0, inertia.z));
+                const float3 omega = transpose(basis) * w;
+                const float3 kick = transpose(basis) * predicted + dt * (steel_gyro_inverse(effective) * cross(omega, inertia * omega));
+                const float3 corrected = basis * steel_gyroscopic_velocity(physical, effective, kick, dt);
+                for (int k = 0; k < 3; ++k) vHat[d + k] = corrected[k];
+            }
+        }
+        return;
+    }
+
+    // Multi-link articulation (nJ <= 64, grouped mass factor): level-parallel in TG SRAM.
+    threadgroup float bodyV[64][6];
+    threadgroup float bodyAacc[64][6];
+    threadgroup float bias[64][6];
+    threadgroup CompositeInertia tgInertia[64];
+    threadgroup float tauLocal[64];
+    threadgroup float driveK[64];
+    threadgroup float3 tgOrigin;
+
+    for (int d = int(lane); d < n; d += 64) {
+        int g = dofBase + d;
+        qdWork[g] = S_QD(g);
+    }
+    const int myJ = jStart + int(lane);
+    const int myDepth = myJ < jEnd ? jointDepth[myJ] : -1;
+    const int lastLevel = jointDepth[P.jointCount + art];
+
+    if (!P.posesPublished) {
+        for (int level = 0; level <= lastLevel; ++level) {
+            if (level == myDepth) {
+                int parent = T_JP(myJ);
+                int child = T_JC(myJ);
+                XForm xwpj = jointXp[myJ];
+                if (parent >= 0) xwpj = xmul(bodyQ[parent], xwpj);
+                XForm pose = steel_joint_pose(P, topo, xwpj, jointXc, jointAxis, q, myJ);
+                bodyQ[child] = pose;
+                bodyComWorld[child] = float4(xpoint(pose, bodyCom[child].xyz), 0);
+            }
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        }
+    }
+    if (lane == 0u) {
+        float3 o = bodyComWorld[T_JC(jStart)].xyz;
+        tgOrigin = o;
+        artOrigin[art] = float4(o, 0);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float3 origin = tgOrigin;
+
+    // 1. Level-parallel forward RNEA: S, v, a, bias, self-inertia.
+    for (int level = 0; level <= lastLevel; ++level) {
+        if (level == myDepth) {
+            const int parent = T_JP(myJ);
+            const int child = T_JC(myJ);
+            const int t = T_JT(myJ);
+            const int ds = T_JQD(myJ);
+            XForm xwpj = jointXp[myJ];
+            if (parent >= 0) xwpj = xmul(bodyQ[parent], xwpj);
+            float3 anchorLocal = xwpj.p.xyz - origin;
+            float4 rot = xwpj.q;
+            float vj[6] = {0, 0, 0, 0, 0, 0};
+            if (t == JOINT_PRISMATIC) {
+                float3 axis = qrot(rot, jointAxis[myJ].xyz);
+                device float* S = jointS + ds * 6;
+                S[0] = axis.x; S[1] = axis.y; S[2] = axis.z; S[3] = 0; S[4] = 0; S[5] = 0;
+                for (int k = 0; k < 3; k++) vj[k] = axis[k] * qdWork[ds];
+            } else if (t == JOINT_REVOLUTE) {
+                float3 axis = qrot(rot, jointAxis[myJ].xyz);
+                float3 lin = cross(axis, -anchorLocal);
+                device float* S = jointS + ds * 6;
+                S[0] = lin.x; S[1] = lin.y; S[2] = lin.z; S[3] = axis.x; S[4] = axis.y; S[5] = axis.z;
+                for (int k = 0; k < 3; k++) { vj[k] = lin[k] * qdWork[ds]; vj[3 + k] = axis[k] * qdWork[ds]; }
+            } else if (t == JOINT_BALL) {
+                for (int a = 0; a < 3; a++) {
+                    float3 axis = qrot(rot, float3(a == 0, a == 1, a == 2));
+                    float3 lin = cross(axis, -anchorLocal);
+                    device float* S = jointS + (ds + a) * 6;
+                    S[0] = lin.x; S[1] = lin.y; S[2] = lin.z; S[3] = axis.x; S[4] = axis.y; S[5] = axis.z;
+                    for (int k = 0; k < 3; k++) { vj[k] += lin[k] * qdWork[ds + a]; vj[3 + k] += axis[k] * qdWork[ds + a]; }
+                }
+            } else if (t == JOINT_FREE) {
+                for (int a = 0; a < 3; a++) {
+                    float3 axis = qrot(rot, float3(a == 0, a == 1, a == 2));
+                    device float* SL = jointS + (ds + a) * 6;
+                    SL[0] = axis.x; SL[1] = axis.y; SL[2] = axis.z; SL[3] = 0; SL[4] = 0; SL[5] = 0;
+                    device float* SA = jointS + (ds + 3 + a) * 6;
+                    SA[0] = 0; SA[1] = 0; SA[2] = 0; SA[3] = axis.x; SA[4] = axis.y; SA[5] = axis.z;
+                }
+                float3 vl0 = qrot(rot, float3(qdWork[ds], qdWork[ds + 1], qdWork[ds + 2]));
+                float3 wl0 = qrot(rot, float3(qdWork[ds + 3], qdWork[ds + 4], qdWork[ds + 5]));
+                vj[0] = vl0.x; vj[1] = vl0.y; vj[2] = vl0.z; vj[3] = wl0.x; vj[4] = wl0.y; vj[5] = wl0.z;
+            }
+            float vp[6] = {0, 0, 0, 0, 0, 0}, ap[6] = {0, 0, 0, 0, 0, 0};
+            if (parent >= 0) {
+                int lp = T_JA(myJ) - jStart;
+                for (int k = 0; k < 6; k++) { vp[k] = bodyV[lp][k]; ap[k] = bodyAacc[lp][k]; }
+            }
+            float v[6];
+            for (int k = 0; k < 6; k++) v[k] = vp[k] + vj[k];
+            float3 vl = float3(v[0], v[1], v[2]), va = float3(v[3], v[4], v[5]);
+            float3 jl = float3(vj[0], vj[1], vj[2]), ja = float3(vj[3], vj[4], vj[5]);
+            float3 wp = float3(vp[3], vp[4], vp[5]), alphaP = float3(ap[3], ap[4], ap[5]);
+            float3 linear, angular;
+            if (t == JOINT_FREE) {
+                if (parent < 0) {
+                    linear = 0; angular = 0;
+                } else {
+                    float3 pc = bodyComWorld[parent].xyz - origin;
+                    float3 cc = bodyComWorld[child].xyz - origin;
+                    float3 parentVelocity = float3(vp[0], vp[1], vp[2]) + cross(wp, pc);
+                    float3 parentSpatial = float3(ap[0], ap[1], ap[2]) - cross(alphaP, pc) - cross(wp, parentVelocity);
+                    angular = alphaP + cross(va, ja);
+                    linear = parentSpatial + cross(va, jl) + cross(vl, ja) + cross(angular, cc) + cross(va, vl + cross(va, cc));
+                }
+            } else {
+                float3 r = steel_child_com_offset(myJ, P, topo, jointXp, jointXc, jointAxis, bodyCom, q, bodyQ, bodyComWorld);
+                float3 childArm = qrot(bodyQ[child].q, bodyCom[child].xyz - jointXc[myJ].p.xyz);
+                float3 relative = t == JOINT_PRISMATIC ? jl : cross(ja, childArm);
+                linear = float3(ap[0], ap[1], ap[2]) + cross(alphaP, r) + cross(wp, cross(wp, r)) + 2 * cross(wp, relative)
+                         + cross(ja, cross(ja, childArm));
+                angular = alphaP + cross(wp, ja);
+            }
+            float3 comLocal = bodyComWorld[child].xyz - origin;
+            float4 rotation = bodyQ[child].q;
+            float3 principal = bodyInertia[child].xyz;
+            float m = bodyMass[child];
+            float3 vCom = vl + cross(va, comLocal);
+            bodySpeed[child] = length(vCom) + length(va) * bodyRadius[child];
+#if STEEL_PREDICT_CONTACTS
+            device packed_float3* motion = (device packed_float3*)(bodySpeed + P.bodyCount);
+            motion[2 * child] = packed_float3(vCom);
+            motion[2 * child + 1] = packed_float3(va);
+#endif
+            float3 momentum = qrot(rotation, principal * qrot(qconj(rotation), va));
+            float3 torque = qrot(rotation, principal * qrot(qconj(rotation), angular)) + cross(va, momentum) + angularRate * momentum;
+            float drag = m * max(P.linearDamping, 0.0f);
+#if STEEL_HAS_SCALED_GRAVITY
+            float3 force = m * (linear - gravity * bodyInertia[child].w) + drag * vCom;
+#else
+            float3 force = m * (linear - gravity) + drag * vCom;
+#endif
+            if (P.hasBodyWrenches) {
+                const device packed_float3* wrench = (const device packed_float3*)(ctrlIn + 3 * P.dofCount + 6 * child);
+                force -= float3(wrench[0]);
+                torque -= float3(wrench[1]);
+            }
+            float3x3 R = float3x3(qrot(rotation, float3(1, 0, 0)), qrot(rotation, float3(0, 1, 0)), qrot(rotation, float3(0, 0, 1)));
+            tgInertia[lane].centerMass = float4(comLocal, m * linearScale);
+            tgInertia[lane].rotational = float3x3(R[0] * (principal.x * angularScale), R[1] * (principal.y * angularScale),
+                                                  R[2] * (principal.z * angularScale)) * transpose(R);
+            for (int k = 0; k < 3; k++) {
+                bias[lane][k] = force[k];
+                bias[lane][3 + k] = torque[k];
+                bodyV[lane][k] = v[k];
+                bodyV[lane][3 + k] = v[3 + k];
+                bodyAacc[lane][k] = linear[k];
+                bodyAacc[lane][3 + k] = angular[k];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 2. Level-parallel backward RNEA + CRBA composite inertia (reusing dead bodyV as shifted child wrench).
+    const device int* childStart = childCSR;
+    const device int* childList = childCSR + (P.jointCount + 1);
+    for (int level = lastLevel; level >= 0; --level) {
+        if (level == myDepth) {
+            float3 force = float3(bias[lane][0], bias[lane][1], bias[lane][2]);
+            float3 torque = float3(bias[lane][3], bias[lane][4], bias[lane][5]);
+            CompositeInertia ci = tgInertia[lane];
+            const int c0 = childStart[myJ], c1 = childStart[myJ + 1];
+            for (int idx = c0; idx < c1; ++idx) {
+                const int cli = childList[idx] - jStart;
+                force += float3(bodyV[cli][0], bodyV[cli][1], bodyV[cli][2]);
+                torque += float3(bodyV[cli][3], bodyV[cli][4], bodyV[cli][5]);
+                ci = combineInertia(ci, tgInertia[cli]);
+            }
+            const int child = T_JC(myJ);
+            tgInertia[lane] = ci;
+            bodyIsBuf[child] = ci;
+            const int ds = T_JQD(myJ), de = T_JQD(myJ + 1), type = T_JT(myJ);
+            float3 childArm = qrot(bodyQ[child].q, bodyCom[child].xyz - jointXc[myJ].p.xyz);
+            float3 comLocal = bodyComWorld[child].xyz - origin;
+            for (int d = ds; d < de; ++d) {
+                const device float* S = jointS + d * 6;
+                float3 ang = float3(S[3], S[4], S[5]);
+                float3 lin = (type == JOINT_REVOLUTE || type == JOINT_BALL)
+                    ? cross(ang, childArm)
+                    : (type == JOINT_FREE ? float3(S[0], S[1], S[2]) + cross(ang, comLocal) : float3(S[0], S[1], S[2]));
+                tauLocal[d - dofBase] = -(dot(lin, force) + dot(ang, torque)) + S_TAU(d);
+            }
+            if (T_JP(myJ) >= 0) {
+                float3 shifted = torque + cross(steel_child_com_offset(myJ, P, topo, jointXp, jointXc, jointAxis, bodyCom, q, bodyQ, bodyComWorld), force);
+                for (int k = 0; k < 3; ++k) {
+                    bodyV[lane][k] = force[k];
+                    bodyV[lane][3 + k] = shifted[k];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 3. Passive material + implicit/explicit drives in parallel.
+    for (int d = int(lane); d < n; d += 64) {
+#if STEEL_HAS_PASSIVE_MATERIAL
+        if (P.usesPassiveMaterial) {
+            float c = max(D_PC(dofBase + d), 0.0f);
+            driveK[d] = dt * c;
+            tauLocal[d] -= c * qd[dofBase + d];
+        } else
+#endif
+        {
+            driveK[d] = 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (myJ < jEnd) {
+        const int t = T_JT(myJ);
+        const int ds = T_JQD(myJ), de = T_JQD(myJ + 1), cs = T_JQS(myJ);
+        if (steel_scalar_dofs(t)) {
+#if STEEL_HAS_PASSIVE_MATERIAL
+            if (P.usesPassiveMaterial && de > ds) {
+                for (int k = ds; k < steel_scalar_end(ds, de); ++k)
+                    tauLocal[k - dofBase] -= D_PK(k) * (S_Q(cs + k - ds) - dofParams[DOF_SPRING_REFERENCE * P.dofCount + k]);
+            }
+#endif
+            for (int d = ds; d < steel_scalar_end(ds, de); ++d) {
+                float ke = D_KE(d), kd = D_KD(d);
+                float K = ke * dt * dt + kd * dt;
+                float cap = D_EFF(d);
+                if ((isfinite(cap) && cap >= 0) || K <= 0)
+                    continue;
+                float error = S_Q(cs + d - ds) - S_TP(d);
+                if (t == JOINT_REVOLUTE && cap >= 0)
+                    error -= 6.28318530718f * floor((error + 3.14159265359f) / 6.28318530718f);
+                driveK[d - dofBase] += K;
+                float effort = -(ke * (error + dt * qd[d]) + kd * (qd[d] - S_TV(d)));
+                tauLocal[d - dofBase] += cap < 0 && isfinite(cap) ? clamp(effort, cap, -cap) : effort;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float* L = Lbuf + T_ALS(art);
+    for (int d = int(lane); d < n; d += 64) {
+        L[d * n + d] = D_ARM(dofBase + d) + driveK[d];
+        vHat[dofBase + d] = tauLocal[d];
+    }
+}
+#endif
+
 #if STEEL_DYNAMICS_DOFS > 64 || STEEL_SMALL_GROUP_MASS
 // One threadgroup factors one articulation. Small matrices are assembled here
 // in shared memory. Long chains enter with their lower triangle in device memory.
@@ -2034,12 +2522,12 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
                                  constant uint& publishFlags [[buffer(17)]],
                                  device float4* localPositions [[buffer(18)]],
                                  device float4* localRotations [[buffer(19)]],
-#if STEEL_SMALL_GROUP_MASS && STEEL_DYNAMICS_JOINTS <= 64
+#if (STEEL_SMALL_GROUP_MASS || STEEL_SPARSE_GROUP_MASS) && STEEL_DYNAMICS_JOINTS <= 64
                                  device const int* jointDepth [[buffer(20)]],
 #endif
                                  const device uint* artAsleep [[buffer(21)]],
                                  const device float* controls [[buffer(22)]],
-#if STEEL_SMALL_GROUP_MASS && STEEL_DYNAMICS_JOINTS <= 64
+#if (STEEL_SMALL_GROUP_MASS || STEEL_SPARSE_GROUP_MASS) && STEEL_DYNAMICS_JOINTS <= 64
                                  uint art [[threadgroup_position_in_grid]],
                                  uint lane [[thread_index_in_threadgroup]]) {
 #else
@@ -2071,7 +2559,7 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
         }
     }
     int start = T_AJS(art), end = T_AJS(art + 1);
-#if STEEL_SMALL_GROUP_MASS && STEEL_DYNAMICS_JOINTS <= 64
+#if (STEEL_SMALL_GROUP_MASS || STEEL_SPARSE_GROUP_MASS) && STEEL_DYNAMICS_JOINTS <= 64
     // Dependencies run from parent to child. Siblings can publish together.
     threadgroup XForm linkPose[64];
     threadgroup float3 linearAtOrigin[64], omega[64], rootOrigin;
@@ -2093,7 +2581,7 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
 #endif
         int parent = T_JP(j), child = T_JC(j), t = T_JT(j), ds = T_JQD(j);
         XForm frame = jointXp[j];
-#if STEEL_SMALL_GROUP_MASS && STEEL_DYNAMICS_JOINTS <= 64
+#if (STEEL_SMALL_GROUP_MASS || STEEL_SPARSE_GROUP_MASS) && STEEL_DYNAMICS_JOINTS <= 64
         if (parent >= 0)
             frame = xmul(linkPose[T_JA(j) - start], frame);
 #else
@@ -2104,7 +2592,7 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
         float3 com = xpoint(pose, bodyCom[child].xyz);
         bodyQ[child] = pose;
         bodyComWorld[child] = float4(com, 0);
-#if STEEL_SMALL_GROUP_MASS && STEEL_DYNAMICS_JOINTS <= 64
+#if (STEEL_SMALL_GROUP_MASS || STEEL_SPARSE_GROUP_MASS) && STEEL_DYNAMICS_JOINTS <= 64
         linkPose[lane] = pose;
         if (lane == 0) rootOrigin = com;
         float3 origin = lane == 0 ? com : rootOrigin;
@@ -2145,7 +2633,7 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
             continue;
         uint world = uint(child) / (P.bodyCount / P.worldCount);
         const float wPrev = positions[target].w;
-        const float wOut = wPrev == 0.0f ? 0.0f : (frozenForBroadphase ? -1.0f : 1.0f);
+        const float wOut = !cullSleeping ? wPrev : (wPrev == 0.0f ? 0.0f : (frozenForBroadphase ? -fabs(wPrev) : fabs(wPrev)));
         positions[target] = float4(pose.p.xyz + worldOrigins[world].xyz, wOut);
         rotations[target] = pose.q;
         linear[target] = float4(v + cross(w, pose.p.xyz - origin), 0);
@@ -3903,8 +4391,14 @@ inline int steel_closure_row_count(int rotationKind, float impedance) {
 #define BEGIN_ROW()                                                                                                    \
     {                                                                                                                  \
         device float* Jr = rowJ + steel_row_slot(w, uint(count), P.worldCount) * ROW_STRIDE;                           \
-        for (int d0 = 0; d0 < ROW_STRIDE; d0++)                                                                        \
-            Jr[d0] = 0;                                                                                                \
+        if ((ROW_STRIDE & 3) == 0) {                                                                                   \
+            device float4* Jr4 = (device float4*)Jr;                                                                   \
+            for (int d0 = 0; d0 < ROW_STRIDE / 4; d0++)                                                                \
+                Jr4[d0] = float4(0.0f);                                                                                \
+        } else {                                                                                                       \
+            for (int d0 = 0; d0 < ROW_STRIDE; d0++)                                                                    \
+                Jr[d0] = 0.0f;                                                                                         \
+        }                                                                                                              \
     }                                                                                                                  \
     BEGIN_ROW_HEADER()
 
@@ -4142,6 +4636,7 @@ inline void steel_write_closure_rows(int c,
         relB = pB;
         gapv = pA - pB;
     }
+    ulong nzMask0 = 0ull, nzMask1 = 0ull;
     for (int axis = 0; axis < 3; axis++) {
         BEGIN_ROW();
         int gi = w * MAX_ROWS + count;
@@ -4170,7 +4665,12 @@ inline void steel_write_closure_rows(int c,
                     float3 sl = float3(S[0], S[1], S[2]);
                     float3 sa2 = float3(S[3], S[4], S[5]);
                     float3 v = sl + cross(sa2, rel);
-                    Jb[d - artBase] += signs2[sd] * dot(dir, v);
+                    int ld = d - artBase;
+                    Jb[ld] += signs2[sd] * dot(dir, v);
+                    if (BLOCK_DOFS <= 64) {
+                        if (slot == 0) nzMask0 |= (1ull << uint(ld));
+                        else nzMask1 |= (1ull << uint(ld));
+                    }
                 }
                 jj = jointAncestor[jj];
             }
@@ -4234,7 +4734,12 @@ inline void steel_write_closure_rows(int c,
                     for (int d = ds; d < de; d++) {
                         const device float* S = jointS + d * 6;
                         float3 sa2 = float3(S[3], S[4], S[5]);
-                        Jb[d - artBase] += signs2[sd] * dot(dir, sa2);
+                        int ld = d - artBase;
+                        Jb[ld] += signs2[sd] * dot(dir, sa2);
+                        if (BLOCK_DOFS <= 64) {
+                            if (slot == 0) nzMask0 |= (1ull << uint(ld));
+                            else nzMask1 |= (1ull << uint(ld));
+                        }
                     }
                     jj = jointAncestor[jj];
                 }
@@ -4265,6 +4770,18 @@ inline void steel_write_closure_rows(int c,
     const int w0 = rowBlockMeta[g0 * 8 + 1];
     const int w1 = rowBlockMeta[g0 * 8 + 2] >= 0 ? rowBlockMeta[g0 * 8 + 3] : 0;
     constexpr float kClosurePhiMax = 0.5f;
+    // Helper macro: iterate only over touched DOF indices when BLOCK_DOFS <= 64.
+#define CLOS_FOR_EACH_DOF(SLOT, WIDTH, ...) \
+    if (BLOCK_DOFS <= 64) { \
+        ulong _mask = (SLOT) == 0 ? nzMask0 : nzMask1; \
+        while (_mask != 0ull) { \
+            int d = int(ctz(_mask)); \
+            _mask &= _mask - 1ull; \
+            __VA_ARGS__ \
+        } \
+    } else { \
+        for (int d = 0; d < (WIDTH); d++) { __VA_ARGS__ } \
+    }
     if (P.closureEigenbasis != 0u && activeCount > 0) {
         float rowNormSq[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         const int groupCount = activeCount == 6 ? 2 : 1;
@@ -4279,11 +4796,11 @@ inline void steel_write_closure_rows(int c,
                 device float* J0 = J + uint(b0) * rowStep + off;
                 device float* J1 = J + uint(b0 + 1) * rowStep + off;
                 device float* J2 = J + uint(b0 + 2) * rowStep + off;
-                for (int d = 0; d < width; d++) {
+                CLOS_FOR_EACH_DOF(slot, width, {
                     float x0 = J0[d], x1 = J1[d], x2 = J2[d];
                     g6[0] += x0 * x0; g6[1] += x1 * x1; g6[2] += x2 * x2;
                     g6[3] += x0 * x1; g6[4] += x0 * x2; g6[5] += x1 * x2;
-                }
+                })
             }
             float a_[3][3] = {{g6[0], g6[3], g6[4]}, {g6[3], g6[1], g6[5]}, {g6[4], g6[5], g6[2]}};
             float V_[3][3] = {{1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 0.f, 1.f}};
@@ -4321,12 +4838,12 @@ inline void steel_write_closure_rows(int c,
                 device float* J0 = J + uint(b0) * rowStep + off;
                 device float* J1 = J + uint(b0 + 1) * rowStep + off;
                 device float* J2 = J + uint(b0 + 2) * rowStep + off;
-                for (int d = 0; d < width; d++) {
+                CLOS_FOR_EACH_DOF(slot, width, {
                     float x0 = J0[d], x1 = J1[d], x2 = J2[d];
                     float y1 = E[1][0] * x0 + E[1][1] * x1 + E[1][2] * x2;
                     float y2 = E[2][0] * x0 + E[2][1] * x1 + E[2][2] * x2;
                     m11 += y1 * y1; m22 += y2 * y2; m12 += y1 * y2;
-                }
+                })
             }
             float th2 = (m12 == 0.f && m11 == m22) ? 0.f : 0.5f * atan2(2.f * m12, m11 - m22);
             float c2 = cos(th2), s2 = sin(th2);
@@ -4347,7 +4864,7 @@ inline void steel_write_closure_rows(int c,
                 device float* J0 = J + uint(b0) * rowStep + off;
                 device float* J1 = J + uint(b0 + 1) * rowStep + off;
                 device float* J2 = J + uint(b0 + 2) * rowStep + off;
-                for (int d = 0; d < width; d++) {
+                CLOS_FOR_EACH_DOF(slot, width, {
                     float x0 = J0[d], x1 = J1[d], x2 = J2[d];
                     float y0 = E[0][0] * x0 + E[0][1] * x1 + E[0][2] * x2;
                     float y1 = E[1][0] * x0 + E[1][1] * x1 + E[1][2] * x2;
@@ -4358,7 +4875,7 @@ inline void steel_write_closure_rows(int c,
                     n0 += y0 * y0;
                     n1 += y1 * y1;
                     n2 += y2 * y2;
-                }
+                })
             }
             rowNormSq[grp * 3 + 0] = n0;
             rowNormSq[grp * 3 + 1] = n1;
@@ -4384,12 +4901,12 @@ inline void steel_write_closure_rows(int c,
                     const int off = slot * BLOCK_DOFS;
                     device float* J3 = J + uint(b3) * rowStep + off;
                     device float* J4 = J + uint(b4) * rowStep + off;
-                    for (int d = 0; d < width; d++) {
+                    CLOS_FOR_EACH_DOF(slot, width, {
                         float r3 = J3[d], r4 = J4[d];
                         float x3 = pass == 0 ? r3 : (c1 * r3 + s1 * r4);
                         float x4 = pass == 0 ? r4 : (-s1 * r3 + c1 * r4);
                         h00 += x3 * x3; h11 += x4 * x4; h01 += x3 * x4;
-                    }
+                    })
                 }
                 if (h01 != 0.f || h00 != h11) th += 0.5f * atan2(2.f * h01, h00 - h11);
             }
@@ -4405,7 +4922,7 @@ inline void steel_write_closure_rows(int c,
                 const int off = slot * BLOCK_DOFS;
                 device float* J3 = J + uint(b3) * rowStep + off;
                 device float* J4 = J + uint(b4) * rowStep + off;
-                for (int d = 0; d < width; d++) {
+                CLOS_FOR_EACH_DOF(slot, width, {
                     float r3 = J3[d], r4 = J4[d];
                     float y3 = cs * r3 + sn * r4;
                     float y4 = -sn * r3 + cs * r4;
@@ -4413,7 +4930,7 @@ inline void steel_write_closure_rows(int c,
                     J4[d] = y4;
                     n3 += y3 * y3;
                     n4 += y4 * y4;
-                }
+                })
             }
             rowNormSq[3] = n3;
             rowNormSq[4] = n4;
@@ -4438,7 +4955,7 @@ inline void steel_write_closure_rows(int c,
                 const int width = slot == 0 ? w0 : w1;
                 if (width <= 0) continue;
                 device float* Jr = J + uint(rowIdx) * rowStep + slot * BLOCK_DOFS;
-                for (int d = 0; d < width; d++) normSq += Jr[d] * Jr[d];
+                CLOS_FOR_EACH_DOF(slot, width, { normSq += Jr[d] * Jr[d]; })
             }
             rowNormSq[r] = normSq;
         }
@@ -4460,7 +4977,7 @@ inline void steel_write_closure_rows(int c,
                     const int width = slot == 0 ? w0 : w1;
                     if (width <= 0) continue;
                     device float* Jr = J + uint(rowIdx) * rowStep + slot * BLOCK_DOFS;
-                    for (int d = 0; d < width; d++) Jr[d] *= inv;
+                    CLOS_FOR_EACH_DOF(slot, width, { Jr[d] *= inv; })
                 }
                 float sp = rowPhi[gi] * inv;
                 rowPhi[gi] = isfinite(sp) ? clamp(sp, -kClosurePhiMax, kClosurePhiMax) : sp;
@@ -4471,7 +4988,7 @@ inline void steel_write_closure_rows(int c,
                     const int width = slot == 0 ? w0 : w1;
                     if (width <= 0) continue;
                     device float* Jr = J + uint(rowIdx) * rowStep + slot * BLOCK_DOFS;
-                    for (int d = 0; d < width; d++) Jr[d] = 0.f;
+                    CLOS_FOR_EACH_DOF(slot, width, { Jr[d] = 0.f; })
                 }
                 rowPhi[gi] = 0.f;
                 rowTargetVel[gi] = 0.f;
@@ -4487,7 +5004,7 @@ inline void steel_write_closure_rows(int c,
                 const int width = slot == 0 ? w0 : w1;
                 if (width <= 0) continue;
                 device float* Jr = J + uint(rowIdx) * rowStep + slot * BLOCK_DOFS;
-                for (int d = 0; d < width; d++) normSq += Jr[d] * Jr[d];
+                CLOS_FOR_EACH_DOF(slot, width, { normSq += Jr[d] * Jr[d]; })
             }
             float p = rowPhi[gi];
             if (isfinite(normSq) && normSq > 1.0e-16f && isfinite(p)) {
@@ -4496,6 +5013,7 @@ inline void steel_write_closure_rows(int c,
             }
         }
     }
+#undef CLOS_FOR_EACH_DOF
 }
 
 kernel void steel_build_rows(constant Params& P [[buffer(0)]],
@@ -4709,8 +5227,12 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
         if (count + n > rowLimit)
             continue;
         closureRowStart[c].meta.y = count;
-        // For a single multi-loop world, reserve in the usual order but let
+        // For a single multi-loop world, reserve in the usual order and let
         // steel_fill_closure_rows populate the disjoint ranges in parallel.
+#if STEEL_DEFER_SINGLE_WORLD_CLOSURES
+        count += n;
+        continue;
+#else
         if (P.worldCount == 1 && closureWorldStart[1] > 1) {
             count += n;
             continue;
@@ -4723,6 +5245,7 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
                                  artOrigin, jointS, bodyJoint, rowJ, rowPhi, rowMu, rowRest, rowTargetVel, rowType,
                                  rowParent, closureRowStart[c]);
         count += n;
+#endif
     }
 
     // Contacts and velocity-limit rows are appended by steel_pair_scan /
@@ -6470,6 +6993,10 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
                            device float* rowContactFlags [[buffer(18)]],
                            const device float* vStart [[buffer(19)]],
                            device float* rowRhsU [[buffer(20)]],
+#if STEEL_HAS_CLOSURE_DIRECT && !STEEL_RECORD_PULLBACK
+                           const device ClosureRowInfo* closureInfo [[buffer(21)]],
+                           const device int* artClosureRep [[buffer(25)]],
+#endif
 #if STEEL_HAS_KINEMATIC_BODIES
                            const device int* articulationFlags [[buffer(22)]],
 #endif
@@ -6479,7 +7006,16 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
 #if STEEL_RECORD_PULLBACK && STEEL_FACTOR_ROWS
                            device float* physicalResponse [[buffer(24)]],
 #endif
-                           uint2 tid [[thread_position_in_grid]]) {
+                           uint2 tid [[thread_position_in_grid]],
+                           uint lid [[thread_index_in_threadgroup]]) {
+#if !STEEL_DEVICE_DYNAMICS_SCRATCH && STEEL_BLOCK_DOFS > 16 && STEEL_BLOCK_DOFS <= 64
+    threadgroup float tgY[32 * BLOCK_DOFS];
+    threadgroup float* yBuf = tgY + lid * BLOCK_DOFS;
+#if STEEL_HAS_CLOSURE_DIRECT && !STEEL_RECORD_PULLBACK && !STEEL_FACTOR_ROWS && !STEEL_COUPLED_MODE
+    threadgroup float tgYNext[32 * BLOCK_DOFS];
+    threadgroup float* yNext = tgYNext + lid * BLOCK_DOFS;
+#endif
+#endif
     uint i = tid.x;
     uint w = tid.y;
     if (w >= P.worldCount || i >= P.mappedMaxRows || (int)i >= rowCount[w])
@@ -6489,24 +7025,34 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
     const device float* J = rowJ + slotIdx * ROW_STRIDE;
     device float* Y = rowY + slotIdx * ROW_STRIDE;
 
+    const int rt = rowType[gi];
     float depenetration = P.maxDepenetrationVelocity;
-    if (rowType[gi] == ROW_CONTACT)
+    if (rt == ROW_CONTACT)
         depenetration = as_type<float>(rowBlockMeta[gi * 8 + 7]);
 
     float diag = P.cfm;
-    bool firstTangent = (rowType[gi] == ROW_FRICTION || rowType[gi] == ROW_ROLLING) && int(i) + 1 < rowCount[w]
-                        && rowType[gi + 1] == rowType[gi];
+    bool firstTangent = (rt == ROW_FRICTION || rt == ROW_ROLLING) && int(i) + 1 < rowCount[w]
+                        && rowType[gi + 1] == rt;
     float tangentCross = 0;
 #if STEEL_COUPLED_MODE
-    const bool coupledTangent = rowType[gi] == ROW_FRICTION;
+    const bool coupledTangent = rt == ROW_FRICTION;
     const int contactNormal = int(gi) - (firstTangent ? 1 : 2);
     float coupledCross = 0;
 #endif
-    bool classifySlip = rowType[gi] == ROW_FRICTION && int(i) >= 2 && rowType[gi - 1] == ROW_FRICTION
+    bool classifySlip = rt == ROW_FRICTION && int(i) >= 2 && rowType[gi - 1] == ROW_FRICTION
                         && rowRest[gi] > rowMuOut[gi] + 1e-6f && rowBlockMeta[gi * 8 + 6] == 0;
     float2 incomingSlip = 0;
-    bool canImpact = rowType[gi] == ROW_CONTACT || rowType[gi] == ROW_JOINT_LIMIT;
+    bool canImpact = rt == ROW_CONTACT || rt == ROW_JOINT_LIMIT;
     float incident = 0, initial = 0;
+#if STEEL_HAS_CLOSURE_DIRECT && !STEEL_RECORD_PULLBACK
+    const bool skipFactoredClosure = steel_closure_row(rt)
+        && (closureInfo[rowBlockMeta[gi * 8 + 5]].meta.z != 0);
+    const bool directSweepEligibleRow =
+        (rt == ROW_CONTACT || rt == ROW_FRICTION || rt == ROW_JOINT_LIMIT || rt == ROW_VELOCITY_LIMIT
+         || rt == ROW_JOINT_FRICTION || rt == ROW_ROLLING || rt == ROW_SPIN);
+#else
+    constexpr bool skipFactoredClosure = false;
+#endif
 #if STEEL_FACTOR_ROWS
     // A prescribed articulation has no factor entries: its fixed velocity enters the row
     // as a constant, as its dense J did against its unchanged velocity.
@@ -6529,6 +7075,8 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
         // response M^-1 J^T is y = L^-1 z.
 #if STEEL_DEVICE_DYNAMICS_SCRATCH
         device float* y = responseScratch + slotIdx * BLOCK_DOFS;
+#elif STEEL_BLOCK_DOFS > 16 && STEEL_BLOCK_DOFS <= 64
+        threadgroup float* y = yBuf;
 #else
         float y[BLOCK_DOFS];
 #endif
@@ -6570,6 +7118,64 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
                 incomingSlip.x += Jprev[k] * vsk;
             }
         }
+        if (skipFactoredClosure)
+            continue;
+#if STEEL_HAS_CLOSURE_DIRECT && !STEEL_RECORD_PULLBACK && !STEEL_FACTOR_ROWS && !STEEL_COUPLED_MODE
+        // ClosureDirect's sweep_rows overwrites Y[slot] and updates rowDiag by (newDot - oldDot).
+        // Zero Y[slot] (oldDot == 0) and skip the O(n^2) dense forward solve completely; for firstTangent
+        // compute exact tangentCross = (L^-T Jnext^T) . (L^-T J^T) via the sparse back-solve alone.
+        if (directSweepEligibleRow) {
+            const int repC = artClosureRep[art];
+            if (repC >= 0 && closureInfo[repC].meta.y >= 0 && closureInfo[repC].meta.z != 0) {
+                device float* Yslot = Y + slot * BLOCK_DOFS;
+                for (int k = 0; k < n; k++)
+                    Yslot[k] = 0.0f;
+                if (firstTangent && !prescribed) {
+                    const device float* Jnext =
+                        rowJ + steel_row_slot(gi + 1, P.worldCount) * ROW_STRIDE + slot * BLOCK_DOFS;
+#if !STEEL_DEVICE_DYNAMICS_SCRATCH && STEEL_BLOCK_DOFS > 16 && STEEL_BLOCK_DOFS <= 64
+                    for (int k = 0; k < n; k++)
+                        yNext[k] = Jnext[k];
+                    for (int r = n - 1; r >= 0; r--) {
+                        float yr = y[r];
+                        float yn = yNext[r];
+                        if (yr == 0.0f && yn == 0.0f)
+                            continue;
+                        const float lrr = L[r * n + r];
+                        yr /= lrr;
+                        yn /= lrr;
+                        y[r] = yr;
+                        yNext[r] = yn;
+                        tangentCross += yr * yn;
+                        for (int k = 0; k < r; k++) {
+                            float lrk = L[r * n + k];
+                            if (lrk != 0.0f) {
+                                y[k] -= lrk * yr;
+                                yNext[k] -= lrk * yn;
+                            }
+                        }
+                    }
+#else
+                    int firstNz = n;
+                    for (int r = n - 1; r >= 0; r--) {
+                        if (y[r] == 0.0f) continue;
+                        firstNz = r;
+                        const float yr = y[r] / L[r * n + r];
+                        y[r] = yr;
+                        for (int k = 0; k < r; k++) y[k] -= L[r * n + k] * yr;
+                    }
+                    for (int r = firstNz; r < n; r++) {
+                        float sv = y[r];
+                        for (int k = firstNz; k < r; k++) sv -= L[r * n + k] * y[k];
+                        y[r] = sv / L[r * n + r];
+                    }
+                    for (int k = 0; k < n; k++) tangentCross += Jnext[k] * y[k];
+#endif
+                }
+                continue;
+            }
+        }
+#endif
         int firstNz = n;
         for (int r = n - 1; r >= 0; r--) {
             if (y[r] == 0.0f)
@@ -6582,13 +7188,13 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
         }
 #if STEEL_FACTOR_ROWS
         // At most the two bodies' ancestor chains: the host sizes BLOCK_DOFS
-        // for them (SteelMetalSolver.rowBlockDofs).
+        // for them (SteelMetalSolver.rowBlockDofs). Keep the diagonal formula
+        // identical whether or not the pullback tape also records physical Y.
         for (int k = firstNz; k < n; k++) {
             const float zk = y[k];
             if (zk != 0.0f) {
                 entries[entryCount++] = float2(zk, as_type<float>(uint(start + k - worldBase)));
-                if (!needsPhysicalY)
-                    diag += zk * zk;
+                diag += zk * zk;
             }
         }
 #endif
@@ -6617,7 +7223,9 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
 #endif
                 if (yk == 0.0f)
                     continue;
+#if !STEEL_FACTOR_ROWS
                 diag += Jslot[k] * yk;
+#endif
                 if (firstTangent)
                     tangentCross += Jnext[k] * yk;
 #if STEEL_COUPLED_MODE
@@ -6627,7 +7235,7 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
             }
         }
     }
-    if (rowType[gi] == ROW_BILATERAL) {
+    if (rowType[gi] == ROW_BILATERAL && !skipFactoredClosure) {
         // Relative compliance + singular floor — see SteelOptions.
         float raw = max(diag - P.cfm, 0.0f);
         float frac = P.closureSingularDiag / (P.closureSingularDiag + raw);
@@ -6920,15 +7528,21 @@ inline float2 steel_entry(SteelRowMajor rows, int gi, int k) {
 }
 inline void steel_load_row_batch(thread float2* e, SteelRowMajor rows, int gi) {
     const device float2* base = (const device float2*)rows.row(uint(gi));
-    const device float4* base4 = (const device float4*)base;
+    if ((ROW_STRIDE & 3) == 0) {
+        const device float4* base4 = (const device float4*)base;
 #pragma unroll
-    for (int j = 0; j < ROW_BATCH / 2; j++) {
-        float4 pair = base4[j];
-        e[2 * j] = pair.xy;
-        e[2 * j + 1] = pair.zw;
+        for (int j = 0; j < ROW_BATCH / 2; j++) {
+            float4 pair = base4[j];
+            e[2 * j] = pair.xy;
+            e[2 * j + 1] = pair.zw;
+        }
+        if (ROW_BATCH & 1)
+            e[ROW_BATCH - 1] = base[ROW_BATCH - 1];
+    } else {
+#pragma unroll
+        for (int j = 0; j < ROW_BATCH; j++)
+            e[j] = base[j];
     }
-    if (ROW_BATCH & 1)
-        e[ROW_BATCH - 1] = base[ROW_BATCH - 1];
 }
 
 // World-minor rows (STEEL_MINOR_ROWS: one world a lane, factor rows). The
@@ -7116,6 +7730,7 @@ inline float steel_row_dot(int gi, RM meta, RJ J, int dofBase, uint lane, Veloci
         int base = meta[gi * 8 + slot * 2] - dofBase;
 #pragma unroll
         for (int offset = 0; offset < BLOCK_DOFS; offset += Lanes) {
+            if (offset >= width) break;
             int d = offset + int(lane);
             if (d < width)
                 partial += R[slot * BLOCK_DOFS + d] * v[base + d];
@@ -7159,6 +7774,7 @@ inline void steel_row_add(int gi, float impulse, RM meta, RY Y, int dofBase, uin
         int base = meta[gi * 8 + slot * 2] - dofBase;
 #pragma unroll
         for (int offset = 0; offset < BLOCK_DOFS; offset += Lanes) {
+            if (offset >= width) break;
             int d = offset + int(lane);
             if (d < width)
                 v[base + d] += R[slot * BLOCK_DOFS + d] * impulse;
@@ -7457,10 +8073,12 @@ inline float2 steel_solve_tangents(int first,
         const device float* y0 = rowY.row(uint(g0));
         const device float* y1 = rowY.row(uint(g1));
         for (int slot = 0; slot < 2; slot++) {
-            int base = rowBlockMeta[g0 * 8 + slot * 2 + 0] - dofBase;
             int width = rowBlockMeta[g0 * 8 + slot * 2 + 1];
+            if (width <= 0) continue;
+            int base = rowBlockMeta[g0 * 8 + slot * 2 + 0] - dofBase;
 #pragma unroll
             for (int offset = 0; offset < BLOCK_DOFS; offset += Lanes) {
+                if (offset >= width) break;
                 int d = offset + int(lane);
                 if (d < width) {
                     int k = slot * BLOCK_DOFS + d;
@@ -7529,10 +8147,43 @@ inline float2 steel_solve_tangents(int first,
         velocity[1] = steel_row_dot<Lanes>(g1, rowBlockMeta, rowJ, dofBase, lane, v);
     }
 #else
-    const device float* y0 = rowY.row(uint(g0));
-    const device float* y1 = rowY.row(uint(g1));
-    velocity[0] = steel_row_dot<Lanes>(g0, rowBlockMeta, rowJ, dofBase, lane, v);
-    velocity[1] = steel_row_dot<Lanes>(g1, rowBlockMeta, rowJ, dofBase, lane, v);
+    const int4 bm = ((const device int4*)rowBlockMeta)[g0 * 2];
+    const uint s0 = uint(first) * P.worldCount + w;
+    const uint s1 = s0 + P.worldCount;
+    const device float* j0 = rowJ.data + s0 * ROW_STRIDE;
+    const device float* j1 = rowJ.data + s1 * ROW_STRIDE;
+    const device float* y0 = rowY.data + s0 * ROW_STRIDE;
+    const device float* y1 = rowY.data + s1 * ROW_STRIDE;
+    float p0 = 0.0f, p1 = 0.0f;
+    if (bm.y > 0) {
+        int base = bm.x - dofBase;
+#pragma unroll
+        for (int offset = 0; offset < BLOCK_DOFS; offset += Lanes) {
+            if (offset >= bm.y) break;
+            int d = offset + int(lane);
+            if (d < bm.y) {
+                float vd = v[base + d];
+                p0 = fma(j0[d], vd, p0);
+                p1 = fma(j1[d], vd, p1);
+            }
+        }
+    }
+    if (bm.w > 0) {
+        int base = bm.z - dofBase;
+#pragma unroll
+        for (int offset = 0; offset < BLOCK_DOFS; offset += Lanes) {
+            if (offset >= bm.w) break;
+            int d = offset + int(lane);
+            if (d < bm.w) {
+                int k = BLOCK_DOFS + d;
+                float vd = v[base + d];
+                p0 = fma(j0[k], vd, p0);
+                p1 = fma(j1[k], vd, p1);
+            }
+        }
+    }
+    velocity[0] = steel_lane_sum<Lanes>(p0);
+    velocity[1] = steel_lane_sum<Lanes>(p1);
 #endif
     float k00 = rowDiag[g0], k11 = rowDiag[g1];
     float k01 = rowContactFlags[g0];
@@ -7641,26 +8292,38 @@ inline float2 steel_solve_tangents(int first,
             steel_row_add<Lanes>(g1, d1, rowBlockMeta, rowY, dofBase, lane, v);
         }
 #else
-        for (int slot = 0; slot < 2; slot++) {
-            int base = rowBlockMeta[g0 * 8 + slot * 2 + 0] - dofBase;
-            int width = rowBlockMeta[g0 * 8 + slot * 2 + 1];
+        if (bm.y > 0) {
+            int base = bm.x - dofBase;
 #pragma unroll
             for (int offset = 0; offset < BLOCK_DOFS; offset += Lanes) {
+                if (offset >= bm.y) break;
                 int d = offset + int(lane);
-                if (d < width) {
-                    int k = slot * BLOCK_DOFS + d;
-                    v[base + d] += y0[k] * d0 + y1[k] * d1;
+                if (d < bm.y)
+                    v[base + d] = fma(y1[d], d1, fma(y0[d], d0, v[base + d]));
+            }
+        }
+        if (bm.w > 0) {
+            int base = bm.z - dofBase;
+#pragma unroll
+            for (int offset = 0; offset < BLOCK_DOFS; offset += Lanes) {
+                if (offset >= bm.w) break;
+                int d = offset + int(lane);
+                if (d < bm.w) {
+                    int k = BLOCK_DOFS + d;
+                    v[base + d] = fma(y1[k], d1, fma(y0[k], d0, v[base + d]));
                 }
             }
         }
 #endif
     }
+#if STEEL_COLOR_GROUPS <= 1
     if (Lanes == 32) {
         if (d0 != 0 || d1 != 0)
             simdgroup_barrier(STEEL_SOLVE_FENCE);
     } else if (Lanes > 1) {
         simdgroup_barrier(STEEL_SOLVE_FENCE);
     }
+#endif
     return float2(d0, d1);
 }
 
@@ -7760,7 +8423,31 @@ inline void steel_solve_scalar_row(int i,
     }
     float residual = dotVal + rowRhs[gi];
 #else
-    float residual = steel_row_dot<Lanes>(int(gi), rowBlockMeta, rowJ, dofBase, lane, v) + rowRhs[gi];
+    const int4 bm = ((const device int4*)rowBlockMeta)[gi * 2];
+    const uint slotIdx = uint(i) * P.worldCount + w;
+    const device float* Jr = rowJ.data + slotIdx * ROW_STRIDE;
+    float partial = 0.0f;
+    if (bm.y > 0) {
+        int base = bm.x - dofBase;
+#pragma unroll
+        for (int offset = 0; offset < BLOCK_DOFS; offset += Lanes) {
+            if (offset >= bm.y) break;
+            int d = offset + int(lane);
+            if (d < bm.y)
+                partial = fma(Jr[d], v[base + d], partial);
+        }
+    }
+    if (bm.w > 0) {
+        int base = bm.z - dofBase;
+#pragma unroll
+        for (int offset = 0; offset < BLOCK_DOFS; offset += Lanes) {
+            if (offset >= bm.w) break;
+            int d = offset + int(lane);
+            if (d < bm.w)
+                partial = fma(Jr[BLOCK_DOFS + d], v[base + d], partial);
+        }
+    }
+    float residual = steel_lane_sum<Lanes>(partial) + rowRhs[gi];
 #endif
     float old = rowLambda[gi];
     if (t == ROW_DRIVE)
@@ -7876,15 +8563,37 @@ inline void steel_solve_scalar_row(int i,
             steel_row_add<Lanes>(int(gi), deltaImpulse, rowBlockMeta, rowY, dofBase, lane, v);
         }
 #else
-        steel_row_add<Lanes>(int(gi), deltaImpulse, rowBlockMeta, rowY, dofBase, lane, v);
+        const device float* Yr = rowY.data + slotIdx * ROW_STRIDE;
+        if (bm.y > 0) {
+            int base = bm.x - dofBase;
+#pragma unroll
+            for (int offset = 0; offset < BLOCK_DOFS; offset += Lanes) {
+                if (offset >= bm.y) break;
+                int d = offset + int(lane);
+                if (d < bm.y)
+                    v[base + d] = fma(Yr[d], deltaImpulse, v[base + d]);
+            }
+        }
+        if (bm.w > 0) {
+            int base = bm.z - dofBase;
+#pragma unroll
+            for (int offset = 0; offset < BLOCK_DOFS; offset += Lanes) {
+                if (offset >= bm.w) break;
+                int d = offset + int(lane);
+                if (d < bm.w)
+                    v[base + d] = fma(Yr[BLOCK_DOFS + d], deltaImpulse, v[base + d]);
+            }
+        }
 #endif
     }
+#if STEEL_COLOR_GROUPS <= 1
     if (Lanes == 32) {
         if (wrote)
             simdgroup_barrier(STEEL_SOLVE_FENCE);
     } else if (Lanes > 1) {
         simdgroup_barrier(STEEL_SOLVE_FENCE);
     }
+#endif
 }
 
 #if STEEL_COUPLED_MODE
@@ -8015,37 +8724,31 @@ inline bool steel_tangent_pair(int row, int worldBase, int count, const device i
 }
 
 #if STEEL_COLOR_GROUPS > 1
-static_assert(STEEL_COLOR_GROUPS <= 4, "48 floats of closure scratch support at most four workers");
-// Ordered greedy coloring of complete solve units. A factor-space row may
-// touch only part of a tree, but its immediate response can affect the whole
-// articulation. Hash collisions only add dependencies. A bounded window
-// limits the search even for long chains of mutually conflicting units.
-struct SteelColorPlan {
-    int after[32];
-    int fill[32];
-    int first;
-};
-
-inline void steel_plan_unit(thread SteelColorPlan& plan, thread int& count,
-                            device int2* colors, const device int* meta,
-                            const device int* dofArticulation, int2 unit) {
-    int a = meta[1] > 0 ? (dofArticulation[meta[0]] & 31) : -1;
-    int b = meta[3] > 0 ? (dofArticulation[meta[2]] & 31) : -1;
-    int color = max(plan.first, count - 32);
-    if (a >= 0) color = max(color, plan.after[a]);
-    if (b >= 0) color = max(color, plan.after[b]);
-    while (color < count && plan.fill[color & 31] == STEEL_COLOR_GROUPS) ++color;
+static_assert(STEEL_COLOR_GROUPS <= 8, "closure scratch supports at most eight workers");
+#define STEEL_CLOSURE_SCRATCH (STEEL_COLOR_GROUPS > 4 ? (12 * STEEL_COLOR_GROUPS) : 48)
+#else
+#define STEEL_CLOSURE_SCRATCH 48
+#endif
+#if STEEL_COLOR_GROUPS > 1
+// Ordered greedy coloring of complete solve units using per-world threadgroup SRAM
+// (1 SIMD group per world prefetches 256-row tiles in parallel; lane 0 colors straight from SRAM).
+inline void steel_plan_unit_ab(threadgroup int* after, threadgroup int* fill, thread int& first, thread int& count,
+                               device int2* colors, int a, int b, int2 unit) {
+    int color = max(first, count - 32);
+    if (a >= 0) color = max(color, after[a]);
+    if (b >= 0) color = max(color, after[b]);
+    while (color < count && fill[color & 31] == STEEL_COLOR_GROUPS) ++color;
     device int2* slots = colors + color * STEEL_COLOR_GROUPS;
     if (color == count) {
         ++count;
-        plan.fill[color & 31] = 0;
+        fill[color & 31] = 0;
         for (int j = 1; j < STEEL_COLOR_GROUPS; ++j) slots[j] = int2(-1, 0);
     }
-    slots[plan.fill[color & 31]++] = unit;
-    if (a >= 0) plan.after[a] = color + 1;
-    if (b >= 0) plan.after[b] = color + 1;
-    plan.first = max(plan.first, count - 32);
-    if (plan.fill[plan.first & 31] == STEEL_COLOR_GROUPS) ++plan.first;
+    slots[fill[color & 31]++] = unit;
+    if (a >= 0) after[a] = color + 1;
+    if (b >= 0) after[b] = color + 1;
+    first = max(first, count - 32);
+    if (fill[first & 31] == STEEL_COLOR_GROUPS) ++first;
 }
 #endif
 
@@ -8060,20 +8763,134 @@ kernel void steel_solve_plan(constant Params& P [[buffer(0)]],
 #if STEEL_COLOR_GROUPS > 1
                              const device int* dofArticulation [[buffer(8)]],
                              const device ClosureRowInfo* closureInfo [[buffer(9)]],
+                             uint tgid [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_threadgroup]]
+#else
+                             uint w [[thread_position_in_grid]]
 #endif
-                             uint w [[thread_position_in_grid]]) {
+                             ) {
+#if STEEL_COLOR_GROUPS > 1
+    const uint w = tgid;
+    if (w >= P.worldCount || steel_sparse_aborted(P))
+        return;
+    threadgroup int after[32];
+    threadgroup int fill[32];
+    threadgroup int4 tgRows[256]; // (unit.x, unit.y, (a & 0xFFFF) | (b << 16), stepAndFlags)
+    after[lane] = 0;
+    fill[lane] = 0;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int m = rowCount[w];
+    const uint worldBase = w * MAX_ROWS;
+    const float diagFloor = P.cfm * 4;
+    device int2* colors = units + w * MAX_ROWS * STEEL_COLOR_GROUPS;
+    int count = 0;
+    int planFirst = 0;
+    int bilStart = -1;
+    int bilEnd = 0;
+    int nextI = 0;
+
+    for (int tileBase = 0; tileBase < m; tileBase += 256) {
+        const int tileLen = min(256, m - tileBase);
+        for (int k = int(lane); k < tileLen; k += 32) {
+            const int i = tileBase + k;
+            const uint gi = worldBase + uint(i);
+            const int t = rowType[gi];
+            int ux = -1, uy = 0, step = 1;
+            int a = -1, b = -1;
+            if (steel_closure_row(t)) {
+                step = 0; // marks closure row
+            } else {
+                bool emit = false;
+#if STEEL_COUPLED_MODE
+                if (steel_coupled_point(i, m, gi, rowType, rowBlockMeta) && rowDiag[gi] > diagFloor) {
+                    ux = UNIT_CONTACT_CONE | (i << 3);
+                    uy = i;
+                    step = 3;
+                    emit = true;
+                } else
+#endif
+                if (t == ROW_DRIVE && P.velocityPass != 0) {
+                    step = 1;
+                } else if ((t == ROW_FRICTION || t == ROW_ROLLING) && i + 1 < m
+                           && steel_tangent_pair(gi, worldBase, m, rowType, rowParent, rowDiag, rowBlockMeta)) {
+                    int kind = t == ROW_FRICTION ? UNIT_TANGENTS : UNIT_ROLLING_TANGENTS;
+                    ux = kind | (i << 3);
+                    uy = rowParent[gi];
+                    step = 2;
+                    emit = true;
+                } else if (rowDiag[gi] > diagFloor) {
+                    ux = UNIT_SCALAR | (i << 3);
+                    uy = t;
+                    step = 1;
+                    emit = true;
+                }
+                if (emit) {
+                    const device int* meta = rowBlockMeta + gi * 8;
+                    a = meta[1] > 0 ? (dofArticulation[meta[0]] & 31) : -1;
+                    b = meta[3] > 0 ? (dofArticulation[meta[2]] & 31) : -1;
+                }
+            }
+            tgRows[k] = int4(ux, uy, (a & 0xFFFF) | ((b & 0xFFFF) << 16), step);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (lane == 0u) {
+            int k = max(0, nextI - tileBase);
+            while (k < tileLen) {
+                int4 r = tgRows[k];
+                int step = r.w;
+                if (step == 0) {
+                    int i = tileBase + k;
+                    if (bilStart < 0) {
+                        bilStart = i;
+                        int j = i + 1;
+                        while (j < m && steel_closure_row(rowType[worldBase + uint(j)]))
+                            j++;
+                        bilEnd = j;
+                    }
+                    nextI = bilEnd;
+                    k = nextI - tileBase;
+                    continue;
+                }
+                if (r.x >= 0) {
+                    int a = (r.z << 16) >> 16;
+                    int b = r.z >> 16;
+                    steel_plan_unit_ab(after, fill, planFirst, count, colors, a, b, int2(r.x, r.y));
+                }
+                k += step;
+                nextI = tileBase + k;
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lane == 0u) {
+        unitCount[w] = count;
+        planFirst = count;
+        if (bilStart >= 0) {
+            for (int i = bilStart; i < bilEnd;) {
+                uint gi = worldBase + uint(i);
+                int end = clamp(rowParent[gi], i + 1, bilEnd);
+                const device int* meta = rowBlockMeta + gi * 8;
+                int closure = meta[5];
+                if (!closureInfo[closure].meta.z) {
+                    int a = meta[1] > 0 ? (dofArticulation[meta[0]] & 31) : -1;
+                    int b = meta[3] > 0 ? (dofArticulation[meta[2]] & 31) : -1;
+                    steel_plan_unit_ab(after, fill, planFirst, count, colors, a, b, int2(i, end));
+                }
+                i = end;
+            }
+        }
+        unitCount[P.worldCount + 2 + w] = count;
+    }
+#else
     // An aborted sparse pass may not have materialized all row metadata.
     if (w >= P.worldCount || steel_sparse_aborted(P))
         return;
     const int m = rowCount[w];
     int bilEnd = 0;
     int count = 0;
-#if STEEL_COLOR_GROUPS > 1
-    int bilStart = 0;
-    SteelColorPlan plan = {};
-    device int2* colors = units + w * MAX_ROWS * STEEL_COLOR_GROUPS;
-#define STEEL_EMIT_UNIT(value) steel_plan_unit(plan, count, colors, rowBlockMeta + gi * 8, dofArticulation, value)
-#elif STEEL_MINOR_ROWS
+#if STEEL_MINOR_ROWS
 #define STEEL_EMIT_UNIT(value) units[uint(count++) * P.worldCount + w] = value
 #else
 #define STEEL_EMIT_UNIT(value) units[w * MAX_ROWS + uint(count++)] = value
@@ -8089,15 +8906,8 @@ kernel void steel_solve_plan(constant Params& P [[buffer(0)]],
                 while (j < m && steel_closure_row(rowType[worldBase + j]))
                     j++;
                 bilEnd = j;
-#if STEEL_COLOR_GROUPS > 1
-                bilStart = i;
-#endif
             }
-#if STEEL_COLOR_GROUPS > 1
-            i = bilEnd;
-#else
             i = clamp(rowParent[gi], i + 1, bilEnd);
-#endif
             continue;
         }
         // steel_solve_row's dispatch, row for row.
@@ -8126,21 +8936,8 @@ kernel void steel_solve_plan(constant Params& P [[buffer(0)]],
         i++;
     }
     unitCount[w] = count;
-#if STEEL_COLOR_GROUPS > 1
-    // Closure priority is a separate range. Never schedule a block already
-    // factored by the direct solver, even on a mixed direct/iterative model.
-    plan.first = count;
-    for (int i = bilStart; i < bilEnd;) {
-        uint gi = w * MAX_ROWS + i;
-        int end = clamp(rowParent[gi], i + 1, bilEnd);
-        int closure = rowBlockMeta[8 * gi + 5];
-        if (!closureInfo[closure].meta.z)
-            STEEL_EMIT_UNIT(int2(i, end));
-        i = end;
-    }
-    unitCount[P.worldCount + 2 + w] = count;
-#endif
 #undef STEEL_EMIT_UNIT
+#endif
 }
 
 #if STEEL_DRIVE_VELOCITY_LIMITS
@@ -8304,7 +9101,7 @@ inline void steel_gs_iterations(int m,
         for (int u = 0; u < unitCount; ++u) {
             // All workers visit every barrier, including empty slots. Publish
             // the preceding color's velocity, impulse and friction state.
-            threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+            threadgroup_barrier(STEEL_SOLVE_FENCE);
             int2 unit = units[(w * MAX_ROWS + u) * STEEL_COLOR_GROUPS + worker];
             if (unit.x < 0) continue;
             int kind = unit.x & 7, i = unit.x >> 3, parent = unit.y;
@@ -8379,7 +9176,7 @@ inline void steel_gs_iterations(int m,
             }
         }
 #endif
-        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        threadgroup_barrier(STEEL_SOLVE_FENCE);
 #endif
         relaxFriction |= reversed;
         previousPair = peakPair;
@@ -8590,13 +9387,24 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
     float closureScratch[12]; // Six residuals and six corrections.
 #else
     threadgroup float* v = sV + int(worldInTg) * nD;
-    threadgroup float* closureScratch = sClosure + int(worldInTg) * 48;
+    threadgroup float* closureScratch = sClosure + int(worldInTg) * STEEL_CLOSURE_SCRATCH;
 #endif
 #if STEEL_COLOR_GROUPS > 1
     const bool leader = simdInTg == 0;
+    const uint totalThreads = 32u * uint(STEEL_COLOR_GROUPS);
+    const uint tgTid = simdInTg * 32u + lane;
+    for (int d = int(tgTid); d < nD; d += int(totalThreads))
+        v[d] = vOut[dofBase + d];
+    threadgroup_barrier(STEEL_SOLVE_FENCE);
+#if STEEL_FACTOR_ROWS
+    if (leader) {
+        steel_factor_velocity<lanes>(true, v, dofBase, nD, lane, dofArticulation, artDofStart, artDofCount, artLStart,
+                                     Lbuf);
+    }
+    threadgroup_barrier(STEEL_SOLVE_FENCE);
+#endif
 #else
     constexpr bool leader = true;
-#endif
     if (leader) {
         for (int d = int(lane); d < nD; d += lanes)
             v[d] = vOut[dofBase + d];
@@ -8607,6 +9415,7 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
                                      Lbuf);
 #endif
     }
+#endif
 #if STEEL_FACTOR_ROWS
     // Rows in factor coordinates are their own response: J is Z.
     const device float* rowJ = rowY;
@@ -8643,11 +9452,17 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
     device float* lambdas = rowLambda;
 #else
     threadgroup float* worldLambdas = sLambda + int(worldInTg) * MAX_ROWS;
+#if STEEL_COLOR_GROUPS > 1
+    for (int i = int(tgTid); i < m; i += int(totalThreads))
+        worldLambdas[i] = rowLambda[w * MAX_ROWS + i];
+    threadgroup_barrier(STEEL_SOLVE_FENCE);
+#else
     if (leader) {
         for (int i = int(lane); i < m; i += lanes)
             worldLambdas[i] = rowLambda[w * MAX_ROWS + i];
         simdgroup_barrier(STEEL_SOLVE_FENCE);
     }
+#endif
     SteelWorldLambdas lambdas = {worldLambdas, w * MAX_ROWS};
 #endif
     const uint iterations = P.velocityPass
@@ -8691,6 +9506,39 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
     // Consume seeded impulses directly in the on-chip world velocity. A
     // separate warm-apply kernel would write these values to device memory
     // only for this kernel to gather them again.
+#if STEEL_COLOR_GROUPS > 1 && !STEEL_FACTOR_ROWS
+    if (P.velocityPass == 0 && P.positionPhase == 0) {
+        for (int i = 0; i < m; i++) {
+            uint gi = w * MAX_ROWS + uint(i);
+            float lambda = lambdas[gi];
+            if (lambda == 0.0f)
+                continue;
+            const int4 bm = ((const device int4*)rowBlockMeta)[gi * 2];
+            const device float* R = solveRows.data + (uint(i) * P.worldCount + w) * ROW_STRIDE;
+            if (bm.y > 0 && (uint(dofArticulation[bm.x]) % uint(STEEL_COLOR_GROUPS)) == simdInTg) {
+                int base = bm.x - dofBase;
+#pragma unroll
+                for (int offset = 0; offset < BLOCK_DOFS; offset += 32) {
+                    if (offset >= bm.y) break;
+                    int d = offset + int(lane);
+                    if (d < bm.y)
+                        v[base + d] = fma(R[d], lambda, v[base + d]);
+                }
+            }
+            if (bm.w > 0 && (uint(dofArticulation[bm.z]) % uint(STEEL_COLOR_GROUPS)) == simdInTg) {
+                int base = bm.z - dofBase;
+#pragma unroll
+                for (int offset = 0; offset < BLOCK_DOFS; offset += 32) {
+                    if (offset >= bm.w) break;
+                    int d = offset + int(lane);
+                    if (d < bm.w)
+                        v[base + d] = fma(R[BLOCK_DOFS + d], lambda, v[base + d]);
+                }
+            }
+        }
+        threadgroup_barrier(STEEL_SOLVE_FENCE);
+    }
+#else
     if (leader && P.velocityPass == 0 && P.positionPhase == 0) {
         for (int i = 0; i < m; i++) {
             uint gi = w * MAX_ROWS + i;
@@ -8706,12 +9554,17 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
         if (lanes > 1)
             simdgroup_barrier(STEEL_SOLVE_FENCE);
     }
+#endif
 #if STEEL_COLOR_GROUPS <= 1 && STEEL_SERIAL_WORLD_DOFS == 0
     int myBilStart = m, myBilEnd = 0;
     for (int i = int(lane); i < m; i += lanes) {
-        if (steel_closure_row(solveType[w * MAX_ROWS + i])) {
-            myBilStart = min(myBilStart, i);
-            myBilEnd = max(myBilEnd, i + 1);
+        uint gi = w * MAX_ROWS + i;
+        if (steel_closure_row(solveType[gi])) {
+            int c = solveMeta[gi * 8 + 5];
+            if (closureFactors[c * 36] >= 0.0f) {
+                myBilStart = min(myBilStart, i);
+                myBilEnd = max(myBilEnd, i + 1);
+            }
         }
     }
     const int bilStart = steel_lane_min<lanes>(myBilStart);
@@ -8749,6 +9602,19 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
 #endif
 #if STEEL_COLOR_GROUPS > 1
     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+#if !STEEL_FACTOR_ROWS
+#if !STEEL_DEVICE_SOLVE_LAMBDAS
+    for (int i = int(tgTid); i < m; i += int(totalThreads))
+        rowLambda[w * MAX_ROWS + i] = worldLambdas[i];
+#endif
+    for (int d = int(tgTid); d < nD; d += int(totalThreads))
+        vOut[dofBase + d] = v[d];
+#if STEEL_COUNT_RESIDENT
+    if (simd_is_first())
+        atomic_fetch_sub_explicit(resident, 1u, memory_order_relaxed);
+#endif
+    return;
+#else
     if (!leader) {
 #if STEEL_COUNT_RESIDENT
         if (simd_is_first())
@@ -8756,6 +9622,7 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
 #endif
         return;
     }
+#endif
 #endif
     // Scatter the solved velocity and impulses back.
     if (lanes > 1)

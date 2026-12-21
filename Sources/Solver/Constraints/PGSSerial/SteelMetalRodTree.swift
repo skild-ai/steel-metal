@@ -13,13 +13,16 @@ final class SteelMetalRodTree {
     let fk: MTLComputePipelineState
     let prep: MTLComputePipelineState
     let dynamics: MTLComputePipelineState
+    let chunksFwd: MTLComputePipelineState
     let collectContacts: MTLComputePipelineState
     let collectMimics: MTLComputePipelineState
     let response: MTLComputePipelineState
     let solve: MTLComputePipelineState
+    let integrate: MTLComputePipelineState
 
     let device: MTLDevice
-    let bRecords: MTLBuffer          // jointCount * 148 floats (B, L, W, Q, e)
+    let bRecords: MTLBuffer          // jointCount * 148 + totalChunks * 36 floats (B, L, W, Q, e; tail = chunkB)
+    let bChunkMeta: MTLBuffer        // packed chunk metadata (worldChunkStart, artChunkRange, chunkDescs, jointChunk)
     let bAbaAccum: MTLBuffer         // bodyCount * 48 floats
     let bBodyTwists: MTLBuffer       // bodyCount * 6 floats (v0 during solve)
     let bJointTau: MTLBuffer         // dofCount floats
@@ -31,34 +34,36 @@ final class SteelMetalRodTree {
     let bJointRotP: MTLBuffer        // jointCount * float4
     let bBodySelfInertia: MTLBuffer  // bodyCount * 2 float4 (m, Iw sym)
     let bBodyTopoFlags: MTLBuffer    // bodyCount * Int32 (bit0: needsBwdAccum, bit1: needsFwdSave)
-    let bJointShare: MTLBuffer       // jointCount ints
-    let bBodyContactMark: MTLBuffer  // bodyCount ints
+    let bJointShare: MTLBuffer       // jointCount floats (weighted split share)
+    let bBodyContactMark: MTLBuffer  // bodyCount uints (bit0=contact, bit1=closure/mimic, bits2..31=pen_q)
+    let bBodySplit: MTLBuffer        // bodyCount float2s (x=prev activity, y=urgency weight w_b)
     let bArtTouched: MTLBuffer       // articulationCount ints
     let bArtMaxActiveJ: MTLBuffer    // articulationCount ints
     let bArtWorldStart: MTLBuffer    // (worldCount + 1) ints
     let bUnits: MTLBuffer            // worldCount * maxUnitsPerWorld * 112 bytes
     let bUnitResp: MTLBuffer         // worldCount * maxUnitsPerWorld * 144 bytes (precomputed y = R * J)
+    let bUnitMomentum: MTLBuffer     // worldCount * maxUnitsPerWorld * 32 bytes (xPrev, yPrev float4)
     let bBodyUnitHead: MTLBuffer     // bodyCount ints (-1 = empty)
     let bUnitNext: MTLBuffer         // worldCount * maxUnitsPerWorld ints
     let bTwoBodyUnits: MTLBuffer     // worldCount * maxUnitsPerWorld ints
-    let bWorldTwoBodyCount: MTLBuffer // worldCount ints
+    let bWorldCounts: MTLBuffer      // worldCount int4s (x=twoBody, y=closureRows, z=warmCount, w=mimicRows)
     let bWorldBodyStart: MTLBuffer   // (worldCount + 1) ints
     let bClosureRows: MTLBuffer      // worldCount * maxClosureRowsPerWorld * 128 bytes
-    let bWorldClosureRowCount: MTLBuffer // worldCount ints
     let bWarmBank: MTLBuffer         // worldCount * maxUnitsPerWorld * 48 bytes (sparse-capable)
-    let bWarmCounts: MTLBuffer       // worldCount ints
     let bMimicSpecs: MTLBuffer       // enabled RodMimicSpec entries packed by world (32 bytes each)
     let bMimicWorldStart: MTLBuffer  // (worldCount + 1) ints
     let bMimicRows: MTLBuffer        // worldCount * maxMimicsPerWorld * 272 bytes
-    let bWorldMimicRowCount: MTLBuffer // worldCount ints
     let worldCount: Int
     let maxUnitsPerWorld: UInt32
     let maxClosureRowsPerWorld: UInt32
     let maxMimicsPerWorld: UInt32
     let hasClosures: Bool
     let hasMimics: Bool
+    let useChunks: Bool
+    let totalChunks: Int
     let solveSimdsPerWorld: UInt32
     let solveTGBytes: Int
+    let chunksFwdTGBytes: Int
 
     static func unsupportedRuntimeOptionReason(_ options: SteelOptions) -> String? {
         if options.velocityIterations > 0 {
@@ -191,16 +196,69 @@ final class SteelMetalRodTree {
             else if dc == 1 { hasDc1 = true }
         }
 
-        // Static per-body topology flags for register-forwarded ABA sweeps.
+        // Build per-articulation DFS pre-order traversal so BFS-interleaved trees (e.g. Y-junction)
+        // achieve contiguous branch chains for register-forwarded ABA sweeps and parallel chunking.
+        var dfsOrder = [Int32](repeating: 0, count: max(model.jointCount, 1))
+        var dfsPos = [Int32](repeating: 0, count: max(model.jointCount, 1))
+        var hasDfsOrder = false
+        for a in 0..<model.articulationCount {
+            let jStart = Int(model.articulationJointStart[a])
+            let jEnd = Int(model.articulationJointStart[a + 1])
+            let nJ = jEnd - jStart
+            if nJ <= 1 {
+                for j in jStart..<jEnd {
+                    dfsOrder[j] = Int32(j)
+                    dfsPos[j] = Int32(j)
+                }
+                continue
+            }
+            var childrenOfBody: [Int: [Int]] = [:]
+            var roots: [Int] = []
+            var inArtBodies = Set<Int>()
+            for j in jStart..<jEnd { inArtBodies.insert(Int(model.jointChild[j])) }
+            for j in jStart..<jEnd {
+                let p = Int(model.jointParent[j])
+                if p >= 0 && inArtBodies.contains(p) {
+                    childrenOfBody[p, default: []].append(j)
+                } else {
+                    roots.append(j)
+                }
+            }
+            var stack: [Int] = roots.reversed()
+            var outIdx = jStart
+            while let j = stack.popLast() {
+                dfsOrder[outIdx] = Int32(j)
+                dfsPos[j] = Int32(outIdx)
+                if j != outIdx { hasDfsOrder = true }
+                outIdx += 1
+                let child = Int(model.jointChild[j])
+                if let kids = childrenOfBody[child] {
+                    for k in kids.reversed() { stack.append(k) }
+                }
+            }
+            if outIdx != jEnd {
+                // Defensive fallback to original order if disconnected.
+                for j in jStart..<jEnd {
+                    dfsOrder[j] = Int32(j)
+                    dfsPos[j] = Int32(j)
+                }
+            }
+        }
+        if hasDfsOrder {
+            hasDfsOrder = (0..<model.jointCount).contains { Int(dfsOrder[$0]) != $0 }
+        }
+
+        // Static per-body topology flags for register-forwarded ABA sweeps (checked in DFS order).
         var topoFlags = [Int32](repeating: 0, count: max(model.bodyCount, 1))
         var hasBranches = false
         for a in 0..<model.articulationCount {
             let jStart = Int(model.articulationJointStart[a])
             let jEnd = Int(model.articulationJointStart[a + 1])
-            for j in jStart..<jEnd {
+            for idx in jStart..<jEnd {
+                let j = Int(dfsOrder[idx])
                 let parent = Int(model.jointParent[j])
                 if parent >= 0 {
-                    let adjacent = (j > jStart) && (parent == Int(model.jointChild[j - 1]))
+                    let adjacent = (idx > jStart) && (parent == Int(model.jointChild[Int(dfsOrder[idx - 1])]))
                     if !adjacent {
                         topoFlags[parent] |= 3
                         hasBranches = true
@@ -255,34 +313,142 @@ final class SteelMetalRodTree {
         self.maxMimicsPerWorld = UInt32(maxMimics)
         self.hasMimics = maxMimics > 0
 
-        // Zero-shuffle RodV6 solve runs 1 articulation per thread: 1 SIMD group handles up to 32 arts!
-        let neededSimds = max(1, min((Int(maxArtsPerWorld) + 31) / 32, 4))
-        self.solveSimdsPerWorld = UInt32(model.worldCount <= 64 ? neededSimds : 1)
-        let solveMultiSimd = self.solveSimdsPerWorld > 1
+        // Build tree chunk decomposition for articulations with >= 12 joints (chains AND branched trees).
+        var bodyChildCount = [Int32](repeating: 0, count: max(model.bodyCount, 1))
+        for j in 0..<model.jointCount {
+            let p = Int(model.jointParent[j])
+            if p >= 0 { bodyChildCount[p] += 1 }
+        }
+        var worldChunkStart = [Int32](repeating: 0, count: model.worldCount + 1)
+        var artChunkRange = [Int32](repeating: 0, count: max(model.articulationCount, 1) * 2)
+        var chunkDescs: [Int32] = [] // 4 ints per chunk: art, jLo, jHi, (parentLocal & 0xFFFF) | (hasChild << 16)
+        var jointChunk = [Int32](repeating: -1, count: max(model.jointCount, 1))
+        var maxChunksPerWorld = 0
+        var totalChunkCount = 0
+        for w in 0..<model.worldCount {
+            worldChunkStart[w] = Int32(totalChunkCount)
+            let a0 = Int(artWorldStart[w]), a1 = Int(artWorldStart[w + 1])
+            for a in a0..<a1 {
+                let jStart = Int(model.articulationJointStart[a])
+                let jEnd = Int(model.articulationJointStart[a + 1])
+                let nJ = jEnd - jStart
+                if nJ < 12 { continue }
+                let targetLen = nJ <= 128 ? 4 : 8
+                let c0 = totalChunkCount
+                var localChunks: [(jLo: Int, jHi: Int, parentLocal: Int, hasChild: Bool)] = []
+                var tailChunkOfBody: [Int: Int] = [:]
+                var curLo = jStart
+                for idx in jStart..<jEnd {
+                    let startNew: Bool
+                    if idx == curLo {
+                        startNew = false
+                    } else {
+                        let prevChild = Int(model.jointChild[Int(dfsOrder[idx - 1])])
+                        let p = Int(model.jointParent[Int(dfsOrder[idx])])
+                        startNew = (p != prevChild) || (bodyChildCount[prevChild] > 1) || (idx - curLo >= targetLen)
+                    }
+                    if startNew {
+                        let jHi = idx - 1
+                        let pBody = Int(model.jointParent[Int(dfsOrder[curLo])])
+                        let pLocal = pBody >= 0 ? (tailChunkOfBody[pBody] ?? -1) : -1
+                        if pLocal >= 0 { localChunks[pLocal].hasChild = true }
+                        let cIdx = localChunks.count
+                        localChunks.append((jLo: curLo, jHi: jHi, parentLocal: pLocal, hasChild: false))
+                        tailChunkOfBody[Int(model.jointChild[Int(dfsOrder[jHi])])] = cIdx
+                        curLo = idx
+                    }
+                }
+                let lastHi = jEnd - 1
+                let lastPBody = Int(model.jointParent[Int(dfsOrder[curLo])])
+                let lastPLocal = lastPBody >= 0 ? (tailChunkOfBody[lastPBody] ?? -1) : -1
+                if lastPLocal >= 0 { localChunks[lastPLocal].hasChild = true }
+                localChunks.append((jLo: curLo, jHi: lastHi, parentLocal: lastPLocal, hasChild: false))
+                if localChunks.count >= 2 && localChunks.count <= 128 && nJ >= localChunks.count * 3 {
+                    artChunkRange[a * 2 + 0] = Int32(c0)
+                    artChunkRange[a * 2 + 1] = Int32(localChunks.count)
+                    for (localIdx, ch) in localChunks.enumerated() {
+                        let globalC = c0 + localIdx
+                        let pf = (Int32(ch.parentLocal) & 0xFFFF) | (ch.hasChild ? 0x10000 : 0)
+                        chunkDescs.append(Int32(a))
+                        chunkDescs.append(Int32(ch.jLo))
+                        chunkDescs.append(Int32(ch.jHi))
+                        chunkDescs.append(pf)
+                        for ii in ch.jLo...ch.jHi {
+                            jointChunk[Int(dfsOrder[ii])] = Int32(globalC)
+                        }
+                    }
+                    totalChunkCount += localChunks.count
+                }
+            }
+            maxChunksPerWorld = max(maxChunksPerWorld, totalChunkCount - Int(worldChunkStart[w]))
+        }
+        worldChunkStart[model.worldCount] = Int32(totalChunkCount)
 
-        // Threadgroup scratch budget (Apple GPU max 32 KB):
+        // Threadgroup scratch budget (Apple GPU max 32 KB; reserve 512 B for static TG vars):
         //   Base: tgTwists(6) + tgImpulses(6) + tgVExact(6) = 18 floats/body (+6 if branches)
         //   Full: + tgPTotal(6) = 24 floats/body (+6 if branches) -> ZERO device RMW in PGS loop!
+        //   Chunks: + 12 floats/chunk (tgChunkA + tgChunkB) when tree chunk-scan is enabled.
         let maxB = Int(max(maxBodiesPerWorld, 1))
         let baseFloats = hasBranches ? 24 : 18
         let fullFloats = hasBranches ? 30 : 24
-        let fullTGBytes = ((maxB * fullFloats * fStride + 15) / 16) * 16
-        let baseTGBytes = ((maxB * baseFloats * fStride + 15) / 16) * 16
+        let tgLimit = device.maxThreadgroupMemoryLength - 512
+        let chunkFloats = maxChunksPerWorld * 12
+        let canUseChunks = totalChunkCount > 0 && maxChunksPerWorld <= 128
+            && (((maxB * baseFloats + chunkFloats) * fStride + 15) / 16) * 16 <= tgLimit
+        self.useChunks = canUseChunks
+        self.totalChunks = canUseChunks ? totalChunkCount : 0
+        self.chunksFwdTGBytes = max(((chunkFloats * fStride + 15) / 16) * 16, 16)
+
+        // 1 SIMD group handles up to 32 arts/chunks; scale up to 4 SIMD groups for larger single worlds.
+        let parallelWork = max(Int(maxArtsPerWorld), canUseChunks ? maxChunksPerWorld : 0)
+        let neededSimds = max(1, min((parallelWork + 31) / 32, 4))
+        self.solveSimdsPerWorld = UInt32(model.worldCount <= 64 ? neededSimds : 1)
+        let solveMultiSimd = self.solveSimdsPerWorld > 1
+
+        let chunkBytesPad = canUseChunks ? (((chunkFloats * fStride + 15) / 16) * 16) : 0
+        let fullTGBytes = ((maxB * fullFloats * fStride + 15) / 16) * 16 + chunkBytesPad
+        let baseTGBytes = ((maxB * baseFloats * fStride + 15) / 16) * 16 + chunkBytesPad
         let solveUseTG: Bool
         let solveTGPTotal: Bool
-        if fullTGBytes <= device.maxThreadgroupMemoryLength {
+        if fullTGBytes <= tgLimit {
             solveUseTG = true
             solveTGPTotal = true
             self.solveTGBytes = max(fullTGBytes, 16)
-        } else if baseTGBytes <= device.maxThreadgroupMemoryLength {
+        } else if baseTGBytes <= tgLimit {
             solveUseTG = true
             solveTGPTotal = false
             self.solveTGBytes = max(baseTGBytes, 16)
         } else {
             solveUseTG = false
             solveTGPTotal = false
-            self.solveTGBytes = 16
+            self.solveTGBytes = max(chunkBytesPad, 16)
         }
+
+        // Pack chunk & DFS metadata into one static Int32 buffer:
+        // [wOff, aOff, dOff, jOff, dfsOrderOff, dfsPosOff, ...arrays].
+        var chunkMetaInts: [Int32] = [0, 0, 0, 0, 0, 0]
+        if canUseChunks {
+            chunkMetaInts[0] = Int32(chunkMetaInts.count)
+            chunkMetaInts.append(contentsOf: worldChunkStart)
+            chunkMetaInts[1] = Int32(chunkMetaInts.count)
+            chunkMetaInts.append(contentsOf: artChunkRange)
+            chunkMetaInts[2] = Int32(chunkMetaInts.count)
+            chunkMetaInts.append(contentsOf: chunkDescs)
+            chunkMetaInts[3] = Int32(chunkMetaInts.count)
+            chunkMetaInts.append(contentsOf: jointChunk)
+        } else {
+            chunkMetaInts.append(contentsOf: [Int32](repeating: 0, count: 8))
+        }
+        if hasDfsOrder {
+            chunkMetaInts[4] = Int32(chunkMetaInts.count)
+            chunkMetaInts.append(contentsOf: dfsOrder)
+            chunkMetaInts[5] = Int32(chunkMetaInts.count)
+            chunkMetaInts.append(contentsOf: dfsPos)
+        }
+        bChunkMeta = device.makeBuffer(
+            bytes: chunkMetaInts,
+            length: chunkMetaInts.count * iStride,
+            options: .storageModeShared)!
 
         // Bind Metal function constants so the compiler dead-code-eliminates all unused paths!
         let fcv = MTLFunctionConstantValues()
@@ -296,6 +462,8 @@ final class SteelMetalRodTree {
         bVal = self.hasMimics; fcv.setConstantValue(&bVal, type: .bool, index: 7)
         bVal = solveTGPTotal; fcv.setConstantValue(&bVal, type: .bool, index: 8)
         bVal = hasBranches; fcv.setConstantValue(&bVal, type: .bool, index: 9)
+        bVal = canUseChunks; fcv.setConstantValue(&bVal, type: .bool, index: 10)
+        bVal = hasDfsOrder; fcv.setConstantValue(&bVal, type: .bool, index: 11)
 
         func pipe(_ name: String, specialized: Bool = false) throws -> MTLComputePipelineState {
             let fn: MTLFunction?
@@ -312,12 +480,14 @@ final class SteelMetalRodTree {
         fk = try pipe("steel_rod_aba_fk", specialized: true)
         prep = try pipe("steel_rod_aba_prep", specialized: true)
         dynamics = try pipe("steel_rod_aba_dynamics", specialized: true)
-        collectContacts = try pipe("steel_rod_aba_collect_contacts")
-        collectMimics = try pipe("steel_rod_aba_collect_mimics")
+        chunksFwd = try pipe("steel_rod_aba_chunks_fwd", specialized: true)
+        collectContacts = try pipe("steel_rod_aba_collect_contacts", specialized: true)
+        collectMimics = try pipe("steel_rod_aba_collect_mimics", specialized: true)
         response = try pipe("steel_rod_aba_response", specialized: true)
         solve = try pipe("steel_rod_aba_solve", specialized: true)
+        integrate = try pipe("steel_rod_aba_integrate", specialized: true)
 
-        bRecords = buf(model.jointCount * 148 * fStride)
+        bRecords = buf((model.jointCount * 148 + self.totalChunks * 36) * fStride)
         bAbaAccum = buf(model.bodyCount * 48 * fStride)
         bBodyTwists = buf(model.bodyCount * 2 * v4Stride)
         bJointTau = buf(model.dofCount * fStride)
@@ -332,20 +502,20 @@ final class SteelMetalRodTree {
             bytes: topoFlags,
             length: topoFlags.count * iStride,
             options: .storageModeShared)!
-        bJointShare = buf(model.jointCount * iStride)
+        bJointShare = buf(model.jointCount * fStride)
         bBodyContactMark = buf(model.bodyCount * iStride)
+        bBodySplit = buf(model.bodyCount * 2 * fStride)
         bArtTouched = buf(model.articulationCount * iStride)
         bArtMaxActiveJ = buf(model.articulationCount * iStride)
         bUnits = try makeRowBuffer(unitStride, "rodTree units")
         bUnitResp = try makeRowBuffer(unitRespStride, "rodTree unitResp")
+        bUnitMomentum = try makeRowBuffer(2 * v4Stride, "rodTree unitMomentum")
         bBodyUnitHead = buf(model.bodyCount * iStride)
         bUnitNext = try makeRowBuffer(iStride, "rodTree unitNext")
         bTwoBodyUnits = try makeRowBuffer(iStride, "rodTree twoBodyUnits")
-        bWorldTwoBodyCount = buf(model.worldCount * iStride)
+        bWorldCounts = buf(model.worldCount * 4 * iStride)
         bClosureRows = buf(model.worldCount * Int(self.maxClosureRowsPerWorld) * closRowStride)
-        bWorldClosureRowCount = buf(model.worldCount * iStride)
         bWarmBank = try makeRowBuffer(warmStride, "rodTree warm")
-        bWarmCounts = buf(model.worldCount * iStride)
 
         if flatMimics.isEmpty {
             bMimicSpecs = buf(MemoryLayout<RodMimicSpecHost>.stride)
@@ -361,7 +531,6 @@ final class SteelMetalRodTree {
             options: .storageModeShared)!
         let mimicRowStride = 17 * v4Stride // RodMimicRow: 1 int4 + 16 float4 = 272 bytes
         bMimicRows = buf(model.worldCount * maxMimics * mimicRowStride)
-        bWorldMimicRowCount = buf(model.worldCount * iStride)
 
         bArtWorldStart = device.makeBuffer(
             bytes: artWorldStart,
@@ -413,6 +582,7 @@ final class SteelMetalRodTree {
         enc.setBuffer(bJointRotP, offset: 0, index: 26)
         enc.setBuffer(bBodyTopoFlags, offset: 0, index: 27)
         enc.setBytes(&modeVal, length: MemoryLayout<UInt32>.stride, index: 28)
+        enc.setBuffer(bChunkMeta, offset: 0, index: 29)
         let artCount = max(solver.model.articulationCount, 1)
         let artTG = min(max(((artCount + 31) / 32) * 32, 32), 64)
         enc.dispatchThreadgroups(
@@ -457,7 +627,7 @@ final class SteelMetalRodTree {
             MTLSize(width: (jointCount + prepTG - 1) / prepTG, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: prepTG, height: 1, depth: 1))
 
-        // 1c. Per-articulation zero-shuffle RodM6 O(N) ABA factorization + forward vHat.
+        // 1c. Per-articulation zero-shuffle RodM6 Cholesky O(N) ABA factorization.
         enc.setComputePipelineState(dynamics)
         bindParams()
         enc.setBuffer(M("topo"), offset: 0, index: 1)
@@ -482,9 +652,34 @@ final class SteelMetalRodTree {
         enc.setBuffer(bBodyTopoFlags, offset: 0, index: 20)
         enc.setBuffer(solver.bArtAsleep, offset: 0, index: 21)
         enc.setBytes(&modeVal, length: MemoryLayout<UInt32>.stride, index: 22)
+        enc.setBuffer(bChunkMeta, offset: 0, index: 23)
         enc.dispatchThreadgroups(
             MTLSize(width: (artCount + artTG - 1) / artTG, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: artTG, height: 1, depth: 1))
+
+        // 1d. Parallel chunk transition products (chunkB) + tree chunk-scan forward vHat/bodyTwists.
+        if useChunks {
+            enc.setComputePipelineState(chunksFwd)
+            bindParams()
+            enc.setBuffer(M("topo"), offset: 0, index: 1)
+            enc.setBuffer(solver.bQdWork, offset: 0, index: 2)
+            enc.setBuffer(solver.bVHat, offset: 0, index: 3)
+            enc.setBuffer(solver.bVOut, offset: 0, index: 4)
+            enc.setBuffer(bRecords, offset: 0, index: 5)
+            enc.setBuffer(bAbaAccum, offset: 0, index: 6)
+            enc.setBuffer(bBodyTwists, offset: 0, index: 7)
+            enc.setBuffer(bJointTau, offset: 0, index: 8)
+            enc.setBuffer(bArtDynState, offset: 0, index: 9)
+            enc.setBuffer(solver.bArtAsleep, offset: 0, index: 10)
+            enc.setBuffer(bArtWorldStart, offset: 0, index: 11)
+            enc.setBuffer(bChunkMeta, offset: 0, index: 12)
+            enc.setBytes(&modeVal, length: MemoryLayout<UInt32>.stride, index: 13)
+            enc.setThreadgroupMemoryLength(chunksFwdTGBytes, index: 0)
+            let tgWidth = Int(solveSimdsPerWorld) * 32
+            enc.dispatchThreadgroups(
+                MTLSize(width: max(worldCount, 1), height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1))
+        }
     }
 
     func encodeDynamics(
@@ -496,14 +691,19 @@ final class SteelMetalRodTree {
     }
 
     func resetWarmStart() {
-        memset(bWarmCounts.contents(), 0, worldCount * MemoryLayout<Int32>.stride)
+        memset(bWorldCounts.contents(), 0, worldCount * MemoryLayout<SIMD4<Int32>>.stride)
+        memset(bBodySplit.contents(), 0, bBodySplit.length)
         memset(bArtDynState.contents(), 0, bArtDynState.length)
     }
 
     func resetWarmStart(world: Int) {
         guard world >= 0 && world < worldCount else { return }
-        let counts = bWarmCounts.contents().assumingMemoryBound(to: Int32.self)
-        counts[world] = 0
+        let counts = bWorldCounts.contents().assumingMemoryBound(to: SIMD4<Int32>.self)
+        counts[world].z = 0
+        let bodyStart = bWorldBodyStart.contents().assumingMemoryBound(to: Int32.self)
+        let b0 = Int(bodyStart[world]), b1 = Int(bodyStart[world + 1])
+        let split = bBodySplit.contents().assumingMemoryBound(to: SIMD2<Float>.self)
+        for b in b0..<b1 { split[b] = .zero }
         let artStart = bArtWorldStart.contents().assumingMemoryBound(to: Int32.self)
         let a0 = Int(artStart[world]), a1 = Int(artStart[world + 1])
         let dynSt = bArtDynState.contents().assumingMemoryBound(to: SIMD4<UInt32>.self)
@@ -553,15 +753,15 @@ final class SteelMetalRodTree {
         enc.setBuffer(bBodyUnitHead, offset: 0, index: 19)
         enc.setBuffer(bUnitNext, offset: 0, index: 20)
         enc.setBuffer(bTwoBodyUnits, offset: 0, index: 21)
-        enc.setBuffer(bWorldTwoBodyCount, offset: 0, index: 22)
+        enc.setBuffer(bWorldCounts, offset: 0, index: 22)
         enc.setBuffer(M("closures"), offset: 0, index: 23)
         enc.setBuffer(M("closureWorldStart"), offset: 0, index: 24)
         enc.setBuffer(solver.bBodyQ, offset: 0, index: 25)
         enc.setBuffer(bClosureRows, offset: 0, index: 26)
-        enc.setBuffer(bWorldClosureRowCount, offset: 0, index: 27)
-        enc.setBuffer(bWarmBank, offset: 0, index: 28)
-        enc.setBuffer(bWarmCounts, offset: 0, index: 29)
-        enc.setBuffer(bArtMaxActiveJ, offset: 0, index: 30)
+        enc.setBuffer(bWarmBank, offset: 0, index: 27)
+        enc.setBuffer(bArtMaxActiveJ, offset: 0, index: 28)
+        enc.setBuffer(bBodySplit, offset: 0, index: 29)
+        enc.setBuffer(bChunkMeta, offset: 0, index: 30)
         enc.dispatchThreadgroups(
             MTLSize(width: max(wCount, 1), height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: Self.collectThreadsPerTG, height: 1, depth: 1))
@@ -581,7 +781,7 @@ final class SteelMetalRodTree {
             enc.setBuffer(bMimicSpecs, offset: 0, index: 9)
             enc.setBuffer(bMimicWorldStart, offset: 0, index: 10)
             enc.setBuffer(bMimicRows, offset: 0, index: 11)
-            enc.setBuffer(bWorldMimicRowCount, offset: 0, index: 12)
+            enc.setBuffer(bWorldCounts, offset: 0, index: 12)
             enc.setBuffer(bJointShare, offset: 0, index: 13)
             enc.setBuffer(bBodyContactMark, offset: 0, index: 14)
             enc.setBuffer(bArtTouched, offset: 0, index: 15)
@@ -589,13 +789,15 @@ final class SteelMetalRodTree {
             enc.setBuffer(M("bodyJoint"), offset: 0, index: 17)
             var mimicCap = maxMimicsPerWorld
             enc.setBytes(&mimicCap, length: MemoryLayout<UInt32>.stride, index: 18)
+            enc.setBuffer(bBodySplit, offset: 0, index: 19)
+            enc.setBuffer(bChunkMeta, offset: 0, index: 20)
             let wTG = min(max(wCount, 1), 64)
             enc.dispatchThreadgroups(
                 MTLSize(width: (wCount + wTG - 1) / wTG, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: wTG, height: 1, depth: 1))
         }
 
-        // 2. O(N) body split responses (zero-shuffle RodM6, 1 thread per articulation).
+        // 2. O(N) body split responses (parallel tree chunk-scan per world when chunked, else 1 thread/art).
         enc.setComputePipelineState(response)
         bindParams()
         enc.setBuffer(M("topo"), offset: 0, index: 1)
@@ -605,11 +807,22 @@ final class SteelMetalRodTree {
         enc.setBuffer(bBodyRespSplit, offset: 0, index: 5)
         enc.setBuffer(bArtMaxActiveJ, offset: 0, index: 6)
         enc.setBuffer(solver.bArtAsleep, offset: 0, index: 7)
-        let artCount = max(solver.model.articulationCount, 1)
-        let respTG = min(max(((artCount + 31) / 32) * 32, 32), 64)
-        enc.dispatchThreadgroups(
-            MTLSize(width: (artCount + respTG - 1) / respTG, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: respTG, height: 1, depth: 1))
+        enc.setBuffer(bBodySplit, offset: 0, index: 8)
+        enc.setBuffer(bArtWorldStart, offset: 0, index: 9)
+        enc.setBuffer(bWorldBodyStart, offset: 0, index: 10)
+        enc.setBuffer(bChunkMeta, offset: 0, index: 11)
+        if useChunks {
+            let tgWidth = Int(solveSimdsPerWorld) * 32
+            enc.dispatchThreadgroups(
+                MTLSize(width: max(wCount, 1), height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1))
+        } else {
+            let artCount = max(solver.model.articulationCount, 1)
+            let respTG = min(max(((artCount + 31) / 32) * 32, 32), 64)
+            enc.dispatchThreadgroups(
+                MTLSize(width: (artCount + respTG - 1) / respTG, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: respTG, height: 1, depth: 1))
+        }
 
         // 3. Fused body-twist PGS + zero-shuffle RodV6 ABA tree propagation (1 TG/world).
         enc.setComputePipelineState(solve)
@@ -632,23 +845,59 @@ final class SteelMetalRodTree {
         enc.setBuffer(bBodyUnitHead, offset: 0, index: 13)
         enc.setBuffer(bUnitNext, offset: 0, index: 14)
         enc.setBuffer(bTwoBodyUnits, offset: 0, index: 15)
-        enc.setBuffer(bWorldTwoBodyCount, offset: 0, index: 16)
+        enc.setBuffer(bWorldCounts, offset: 0, index: 16)
         enc.setBuffer(bWorldBodyStart, offset: 0, index: 17)
         enc.setBuffer(bClosureRows, offset: 0, index: 18)
-        enc.setBuffer(bWorldClosureRowCount, offset: 0, index: 19)
-        enc.setBuffer(bWarmBank, offset: 0, index: 20)
-        enc.setBuffer(bWarmCounts, offset: 0, index: 21)
-        enc.setBuffer(bArtMaxActiveJ, offset: 0, index: 22)
-        enc.setBuffer(solver.bBodyComWorld, offset: 0, index: 23)
-        enc.setBuffer(bMimicRows, offset: 0, index: 24)
-        enc.setBuffer(bWorldMimicRowCount, offset: 0, index: 25)
-        enc.setBuffer(bUnitResp, offset: 0, index: 26)
-        enc.setBuffer(solver.bArtAsleep, offset: 0, index: 27)
-        enc.setBuffer(bBodyTopoFlags, offset: 0, index: 28)
+        enc.setBuffer(bWarmBank, offset: 0, index: 19)
+        enc.setBuffer(bArtMaxActiveJ, offset: 0, index: 20)
+        enc.setBuffer(solver.bBodyComWorld, offset: 0, index: 21)
+        enc.setBuffer(bMimicRows, offset: 0, index: 22)
+        enc.setBuffer(bUnitResp, offset: 0, index: 23)
+        enc.setBuffer(solver.bArtAsleep, offset: 0, index: 24)
+        enc.setBuffer(bBodyTopoFlags, offset: 0, index: 25)
+        enc.setBuffer(bBodySplit, offset: 0, index: 26)
+        enc.setBuffer(M("bodyJoint"), offset: 0, index: 27)
+        enc.setBuffer(M("jointArticulation"), offset: 0, index: 28)
+        enc.setBuffer(bUnitMomentum, offset: 0, index: 29)
+        enc.setBuffer(bChunkMeta, offset: 0, index: 30)
         enc.setThreadgroupMemoryLength(solveTGBytes, index: 0)
         let tgWidth = Int(solveSimdsPerWorld) * 32
         enc.dispatchThreadgroups(
             MTLSize(width: max(wCount, 1), height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: tgWidth, height: 1, depth: 1))
+    }
+
+    func encodeIntegrate(
+        encoder enc: MTLComputeCommandEncoder,
+        solver: SteelMetalSolver,
+        bindParams: () -> Void
+    ) {
+        let M = { (n: String) in solver.bModel[n]! }
+        enc.setComputePipelineState(integrate)
+        bindParams()
+        enc.setBuffer(M("topo"), offset: 0, index: 1)
+        enc.setBuffer(M("jointXp"), offset: 0, index: 2)
+        enc.setBuffer(M("jointXc"), offset: 0, index: 3)
+        enc.setBuffer(M("bodyCom"), offset: 0, index: 4)
+        enc.setBuffer(M("dofParams"), offset: 0, index: 5)
+        enc.setBuffer(M("artWorld"), offset: 0, index: 6)
+        enc.setBuffer(M("jointArticulation"), offset: 0, index: 7)
+        enc.setBuffer(solver.bBodyQ, offset: 0, index: 8)
+        enc.setBuffer(solver.bBodyComWorld, offset: 0, index: 9)
+        enc.setBuffer(solver.bVOut, offset: 0, index: 10)
+        enc.setBuffer(bBodyTwists, offset: 0, index: 11)
+        enc.setBuffer(bJointRotP, offset: 0, index: 12)
+        enc.setBuffer(solver.bQ, offset: 0, index: 13)
+        enc.setBuffer(solver.bQd, offset: 0, index: 14)
+        enc.setBuffer(solver.bRowCount, offset: 0, index: 15)
+        enc.setBuffer(solver.bRunDiagnostics, offset: 0, index: 16)
+        enc.setBuffer(solver.bArtAsleep, offset: 0, index: 17)
+        if let cj = solver.bCableJoints { enc.setBuffer(cj, offset: 0, index: 18) }
+        if let cs = solver.bCableState { enc.setBuffer(cs, offset: 0, index: 19) }
+        let jointCount = max(solver.model.jointCount, 1)
+        let intTG = min(max(((jointCount + 31) / 32) * 32, 32), 64)
+        enc.dispatchThreadgroups(
+            MTLSize(width: (jointCount + intTG - 1) / intTG, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: intTG, height: 1, depth: 1))
     }
 }

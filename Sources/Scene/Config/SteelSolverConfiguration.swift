@@ -138,7 +138,8 @@ extension SteelModel {
 
     /// Checks combinations of serial solver options whose row schedules are incompatible.
     public func serialOptionsUnsupportedReason(
-        _ options: SteelOptions, response: SteelArticulatedContactResponse
+        _ options: SteelOptions, response: SteelArticulatedContactResponse,
+        allowPropagationNesterov: Bool = false
     ) -> String? {
         if options.closureWarmStart && !closureBodyA.isEmpty && response != .immediate {
             return "closureWarmStart requires immediate response for models with closures"
@@ -175,7 +176,7 @@ extension SteelModel {
         if !options.contactWarmStartDecay.isFinite || options.contactWarmStartDecay < 0 {
             return "contact_warmstart_decay must be finite and nonnegative"
         }
-        if options.nesterovMomentum && response != .immediate {
+        if options.nesterovMomentum && response != .immediate && !allowPropagationNesterov {
             return "nesterov_momentum requires articulated_contact_response='immediate' in serial solve mode (use solve_mode='colored' with contact_response='propagation' or 'auto' for colored Nesterov)"
         }
         if options.observables.contains(.bodyParentForce) {
