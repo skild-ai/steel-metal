@@ -57,7 +57,7 @@ enum NewtonSceneFolderLoader {
     ) throws -> SimulationContent {
         var notes = notes
         let controlType = scene.document.control?["type"]?.stringValue
-        let knownControl = controlType == "drive_cycle" || controlType == "crank" || controlType == "plectoneme"
+        let knownControl = controlType == "drive_cycle" || controlType == "crank" || controlType == "plectoneme" || controlType == "jump_rope_policy"
         if let control = scene.document.control, control != .null, !knownControl {
             notes.append("the scene's demo controller (`control`) is not supported and does not run")
         }
@@ -78,6 +78,9 @@ enum NewtonSceneFolderLoader {
                 }
                 if controlType == "plectoneme" {
                     return try PlectonemeController.load(scene, compiled: compiled)
+                }
+                if controlType == "jump_rope_policy" {
+                    return try JumpRopePolicyController.load(scene, compiled: compiled)
                 }
                 return try BakedTargetPlayback(scene: scene, compiled: compiled)
             } : nil)

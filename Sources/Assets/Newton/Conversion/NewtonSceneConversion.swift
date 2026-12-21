@@ -540,44 +540,82 @@ struct NewtonSceneConverter {
             guard d.bodies.indices.contains(clamp.body) else { continue }
             handled.insert(clamp.body)
             let bq = pose(bodies.q[clamp.body])
-            let clampPose = ScenePose(position: clamp.pos.simd, rotation: quat(clamp.quat) ?? bq.rotation)
-            let twistSign = clamp.twistSign ?? 0
-            if abs(twistSign) > 0 {
-                let rotorIndex = d.bodies.count
-                var rotor = SceneDescription.Body(
-                    name: "rod_clamp_rotor_\(clamp.body)",
-                    mass: 1.0, inertia: [0.1, 0, 0, 0, 0.1, 0, 0, 0, 0.1])
-                rotor.world = d.bodies[clamp.body].world
-                rotor.affectedByGravity = false
-                rotor.visible = false
-                d.bodies.append(rotor)
-
-                var localAxis = SIMD3<Double>(0, 0, 1)
-                if let wa = clamp.twistAxis?.simd, simd_length(wa) > 1e-8 {
-                    localAxis = simd_normalize(clampPose.rotation.inverse.act(wa))
-                }
-                var dof = SceneDescription.Dof(axis: localAxis)
-                dof.armature = 1.0
-                dof.drive = SceneDescription.Drive(
-                    stiffness: 1e6, damping: 1e3, targetPosition: 0, targetVelocity: 0, maxForce: 1e9)
-                var rev = SceneDescription.Joint(
-                    name: "rod_clamp_twist_\(clamp.body)", kind: .revolute,
-                    parent: nil, child: rotorIndex, parentFrame: clampPose, childFrame: .identity, dofs: [dof])
-                rev.position = [0]
-                rev.velocity = [0]
-                d.joints.append(rev)
-
-                var weld = SceneDescription.Joint.fixed(
-                    "rod_clamp_weld_\(clamp.body)", parent: rotorIndex, child: clamp.body,
-                    parentFrame: .identity, childFrame: .identity)
-                weld.isLoopClosure = true
-                d.joints.append(weld)
+            let lockRot = clamp.lockRotation ?? true
+            if let ab = clamp.anchorBody, ab >= 0, d.bodies.indices.contains(ab) {
+                let parentQ = pose(bodies.q[ab])
+                let childCom = bodies.com[clamp.body].simd
+                let childComWorld = bq.position + bq.rotation.act(childCom)
+                let relPos = parentQ.rotation.inverse.act(childComWorld - parentQ.position)
+                let parentFrame = ScenePose(
+                    position: clamp.offset?.simd ?? relPos,
+                    rotation: quat(clamp.quat) ?? (parentQ.rotation.inverse * bq.rotation))
+                let childFrame = ScenePose(position: childCom, rotation: simd_quatd(ix: 0, iy: 0, iz: 0, r: 1))
+                let ballDofs = [
+                    SceneDescription.Dof(axis: SIMD3<Double>(1, 0, 0)),
+                    SceneDescription.Dof(axis: SIMD3<Double>(0, 1, 0)),
+                    SceneDescription.Dof(axis: SIMD3<Double>(0, 0, 1)),
+                ]
+                var closure = lockRot
+                    ? SceneDescription.Joint.fixed(
+                        "rod_clamp_\(clamp.body)", parent: ab, child: clamp.body,
+                        parentFrame: parentFrame, childFrame: childFrame)
+                    : SceneDescription.Joint(
+                        name: "rod_clamp_\(clamp.body)", kind: .ball,
+                        parent: ab, child: clamp.body,
+                        parentFrame: parentFrame, childFrame: childFrame, dofs: ballDofs)
+                closure.isLoopClosure = true
+                d.joints.append(closure)
             } else {
-                var weld = SceneDescription.Joint.fixed(
-                    "rod_clamp_\(clamp.body)", parent: nil, child: clamp.body,
-                    parentFrame: clampPose, childFrame: .identity)
-                weld.isLoopClosure = true
-                d.joints.append(weld)
+                let clampPose = ScenePose(position: clamp.pos?.simd ?? bq.position, rotation: quat(clamp.quat) ?? bq.rotation)
+                let twistSign = clamp.twistSign ?? 0
+                if abs(twistSign) > 0 {
+                    let rotorIndex = d.bodies.count
+                    var rotor = SceneDescription.Body(
+                        name: "rod_clamp_rotor_\(clamp.body)",
+                        mass: 1.0, inertia: [0.1, 0, 0, 0, 0.1, 0, 0, 0, 0.1])
+                    rotor.world = d.bodies[clamp.body].world
+                    rotor.affectedByGravity = false
+                    rotor.visible = false
+                    d.bodies.append(rotor)
+
+                    var localAxis = SIMD3<Double>(0, 0, 1)
+                    if let wa = clamp.twistAxis?.simd, simd_length(wa) > 1e-8 {
+                        localAxis = simd_normalize(clampPose.rotation.inverse.act(wa))
+                    }
+                    var dof = SceneDescription.Dof(axis: localAxis)
+                    dof.armature = 1.0
+                    dof.drive = SceneDescription.Drive(
+                        stiffness: 1e6, damping: 1e3, targetPosition: 0, targetVelocity: 0, maxForce: 1e9)
+                    var rev = SceneDescription.Joint(
+                        name: "rod_clamp_twist_\(clamp.body)", kind: .revolute,
+                        parent: nil, child: rotorIndex, parentFrame: clampPose, childFrame: .identity, dofs: [dof])
+                    rev.position = [0]
+                    rev.velocity = [0]
+                    d.joints.append(rev)
+
+                    var weld = SceneDescription.Joint.fixed(
+                        "rod_clamp_weld_\(clamp.body)", parent: rotorIndex, child: clamp.body,
+                        parentFrame: .identity, childFrame: .identity)
+                    weld.isLoopClosure = true
+                    d.joints.append(weld)
+                } else {
+                    let ballDofs = [
+                        SceneDescription.Dof(axis: SIMD3<Double>(1, 0, 0)),
+                        SceneDescription.Dof(axis: SIMD3<Double>(0, 1, 0)),
+                        SceneDescription.Dof(axis: SIMD3<Double>(0, 0, 1)),
+                    ]
+                    var closure = lockRot
+                        ? SceneDescription.Joint.fixed(
+                            "rod_clamp_\(clamp.body)", parent: nil, child: clamp.body,
+                            parentFrame: clampPose, childFrame: .identity)
+                        : SceneDescription.Joint(
+                            name: "rod_clamp_\(clamp.body)", kind: .ball,
+                            parent: nil, child: clamp.body,
+                            parentFrame: clampPose, childFrame: ScenePose(position: bodies.com[clamp.body].simd, rotation: simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)),
+                            dofs: ballDofs)
+                    closure.isLoopClosure = true
+                    d.joints.append(closure)
+                }
             }
             if let compliance = clamp.compliance, compliance.isFinite, compliance >= 0 {
                 d.solver.options.closureCompliance = min(d.solver.options.closureCompliance, Float(compliance))

@@ -237,7 +237,9 @@ func load() throws -> Workload {
         options: compiled.options, capacity: compiled.capacity,
         contacts: compiled.contacts,
         substeps: compiled.substeps, dt: Float(compiled.dt))
-    if !scene.targets.isEmpty {
+    if let jr = try JumpRopePolicyController.load(scene, compiled: compiled) {
+        workload.controller = jr
+    } else if !scene.targets.isEmpty {
         workload.controller = try BakedTargetPlayback(scene: scene, compiled: compiled)
         workload.pathFrames = scene.targets.frames
     }

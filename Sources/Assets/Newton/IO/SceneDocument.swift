@@ -104,17 +104,24 @@ public struct SceneRodAnchor: Codable, Equatable, Sendable {
     }
 }
 
-/// Optional rod-endpoint world clamp exported by `newton_export.py` (with optional counter-twist axis).
+/// Optional rod-endpoint world or moving-body clamp exported by `newton_export.py` (with optional swivel or counter-twist axis).
 public struct SceneRodClamp: Codable, Equatable, Sendable {
     public var body: Int
-    public var pos: SceneVec3
+    public var anchorBody: Int?
+    public var offset: SceneVec3?
+    public var pos: SceneVec3?
     public var quat: [Double]?
+    public var lockRotation: Bool?
     public var compliance: Double?
     public var twistAxis: SceneVec3?
     public var twistSign: Double?
 
     enum CodingKeys: String, CodingKey {
-        case body, pos, quat, compliance
+        case body
+        case anchorBody = "anchor_body"
+        case offset, pos, quat
+        case lockRotation = "lock_rotation"
+        case compliance
         case twistAxis = "twist_axis"
         case twistSign = "twist_sign"
     }
