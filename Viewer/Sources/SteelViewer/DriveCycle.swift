@@ -50,6 +50,8 @@ final class DriveCycle: Controller, Decodable {
         return cycle
     }
 
+    var requiresPerSubstepState: Bool { false }
+
     func prepare(for layout: ControlLayout) throws {
         try layout.validate(dofs: tracks.map(\.dof), for: "drive_cycle")
     }

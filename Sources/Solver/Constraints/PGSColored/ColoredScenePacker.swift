@@ -1035,6 +1035,9 @@ public enum ColoredScenePacker {
         let capacity = try capacities ?? Capacities(bodies: bodyCount, shapes: shapeCount,
             staticShapes: sparseFilters ? shapes.filter { $0.body < 0 }.count : 0, options: options)
         let maxContacts = capacity.contacts, maxUnits = capacity.units, palette = Capacity.colorWords * 32
+        let reductionHash = options.contactReductionPolicy.rawValue == 2
+            ? max(256, 1 << (Int.bitWidth - max(maxContacts * 2 - 1, 1).leadingZeroBitCount))
+            : 0
         let anchorRecords = anchorBeta > 0 ? maxContacts : capacity.anchorHash
         var scheduleOffsets: [(String, Int)] = []
         cursor = 0
@@ -1058,6 +1061,8 @@ public enum ColoredScenePacker {
             // The constraint families' cached contact requests (Prepare.metal,
             // reserve_contact_families), live only within the reservation.
             ("S_FREQ", options.constraintFamilies != nil ? maxContacts : 0),
+            // O(n) open-addressing hash table for body-pair contact reduction of large units (> 32 contacts).
+            ("S_RHT_FLAG", 1), ("S_RHT", reductionHash),
         ] {
             _ = reserve(name, words, in: &scheduleOffsets)
         }
@@ -1141,6 +1146,7 @@ public enum ColoredScenePacker {
             "PRESCRIBED_JOINTS": links.isEmpty ? 0 : 1,
             "DENSE_CONE": denseCone ? 1 : 0, "DCONE": Double(denseConeOffset),
             "MAXP": Double(capacity.pairs), "MAXC": Double(maxContacts), "MAXU": Double(maxUnits),
+            "RH": Double(reductionHash),
             "WH": Double(capacity.warmStartHash),
             "ROWS": Double(rowSize), "RSP": angular ? 24 : 12, "PO": Double(patchOffset),
             "FMO": Double(frictionModeOffset), "FMODE": Double(frictionMode),

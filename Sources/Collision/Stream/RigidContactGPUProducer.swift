@@ -113,6 +113,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     private let pairRecords, pairColliderHulls, pairHulls, pairHullBounds, pairHullEdges, pairVertices, pairPlanes,
         pairFaces, pairFaceVertices, pairEdges, pairVertAdjRanges, pairVertAdjNeighbors: MTLBuffer
     private let meshSDFBuffers: [MTLBuffer]
+    private let meshChunkScratch: MTLBuffer?
+    private let meshChunkMaxPairs: Int
+    private let meshChunkCount: Int
     private let hasConvexHulls: Bool
     private let hasPrimitiveColliders: Bool
     // Broad phase.
@@ -341,8 +344,28 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
                 grids,
                 try array(sdf.samples, "mesh SDF vertices, edges and triangles"),
             ]
+            let meshColliderCount = enabled.filter { scene.colliders[$0].meshSDF != nil }.count
+            if meshColliderCount >= 2 {
+                meshChunkCount = possiblePairs <= 4 ? 64 : (possiblePairs <= 16 ? 32 : 16)
+                meshChunkMaxPairs = min(possiblePairs, pairCapacity, meshChunkCount >= 64 ? 16 : 64)
+                let entries = 1 + meshChunkMaxPairs * meshChunkCount * collisionMaxContacts
+                let scratch = try buffer(entries * MemoryLayout<SIMD2<UInt32>>.stride, "mesh SDF chunk scratch")
+                scratch.contents().storeBytes(
+                    of: SIMD2<UInt32>(UInt32(meshChunkMaxPairs), UInt32(meshChunkCount)),
+                    as: SIMD2<UInt32>.self)
+                meshChunkScratch = scratch
+            } else {
+                meshChunkCount = 1
+                meshChunkMaxPairs = 0
+                let scratch = try buffer(MemoryLayout<SIMD2<UInt32>>.stride, "mesh SDF chunk scratch")
+                scratch.contents().storeBytes(of: SIMD2<UInt32>(0, 1), as: SIMD2<UInt32>.self)
+                meshChunkScratch = scratch
+            }
         } else {
             meshSDFBuffers = []
+            meshChunkScratch = nil
+            meshChunkMaxPairs = 0
+            meshChunkCount = 1
         }
 
         // Broad phase.
@@ -375,7 +398,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         scanMetadata = try buffer(8 * 4, "active pair scan metadata")
 
         counters = try buffer(CollisionCounters.total * 4, "counters")
-        dispatchArgs = try buffer(9 * 4, "dispatchArgs")
+        dispatchArgs = try buffer(12 * 4, "dispatchArgs")
         // A manifold for each pair with contacts, and each candidate's place among them.
         var localSparseContext: AnyObject? = nil
         var localSparseEntries: [(buffer: AnyObject, bytesPerPair: Int)] = []
@@ -807,7 +830,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
                 if let base = bytes.baseAddress { pairs.contents().copyMemory(from: base, byteCount: bytes.count) }
             }
             let n = UInt32(schedule.count)
-            fixedPairHeader = try array([n, n, (n + 63) / 64, 1, 1, (n + 1) / 2, 1, 1, n, 1, 1], "precomputed pair dispatch")
+            fixedPairHeader = try array([n, n, (n + 63) / 64, 1, 1, (n + 1) / 2, 1, 1, n, 1, 1, (n + 31) / 32, 1, 1], "precomputed pair dispatch")
         }
     }
 
@@ -1370,7 +1393,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         }
         if let fixedPairHeader {
             clear.copy(from: fixedPairHeader, sourceOffset: 0, to: counters, destinationOffset: 0, size: 8)
-            clear.copy(from: fixedPairHeader, sourceOffset: 8, to: dispatchArgs, destinationOffset: 0, size: 36)
+            clear.copy(from: fixedPairHeader, sourceOffset: 8, to: dispatchArgs, destinationOffset: 0, size: 48)
         }
         clear.endEncoding()
 
@@ -1550,7 +1573,7 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         }
         // Every pair but mesh SDF pairs: the shared pair narrow phase, one 32-thread threadgroup
         // per pair.
-        // Primitive-only pairs (no convex hulls, no mesh SDFs) run 1 thread per pair (64 pairs/threadgroup).
+        // Primitive-only pairs (no convex hulls, no mesh SDFs) run 1 thread per pair (32 pairs/threadgroup, 16 KB TG SRAM).
         if hasPrimitiveColliders {
             encoder.setComputePipelineState(library.pipeline(CollisionShaderLibrary.pairSoloKernel))
             bindNarrowPhase(encoder)
@@ -1563,8 +1586,8 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
                 [pairFaceVertices, pairEdges, pairVertAdjRanges, pairVertAdjNeighbors],
                 offsets: [0, 0, 0, 0], range: 24..<28)
             encoder.dispatchThreadgroups(
-                indirectBuffer: dispatchArgs, indirectBufferOffset: 0,
-                threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                indirectBuffer: dispatchArgs, indirectBufferOffset: 36,
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         }
         // Pairs involving a convex hull use one 32-thread SIMD group per pair.
         if hasConvexHulls {
@@ -1583,8 +1606,10 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         }
         if !meshSDFBuffers.isEmpty {
-            // One threadgroup per pair (indirect arguments at 24: the pair count), of up to eight SIMD
-            // groups that split the pair's candidates.
+            // Pass 1 (when mesh-mesh pairs can exist): split up to `meshChunkMaxPairs` pairs across
+            // `meshChunkCount` threadgroups each so single-pair scenes saturate the GPU.
+            // Pass 2: one threadgroup per pair (indirect arguments at 24) merges chunk winners or
+            // runs single-group queries for remaining/non-edge pairs.
             let mesh = library.pipeline("np_collide_mesh_sdf")
             encoder.setComputePipelineState(mesh)
             do {
@@ -1599,8 +1624,14 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
                 e.setBuffers([self.pairFaceVertices, self.pairEdges], offsets: [0, 0], range: 28..<30)
                 e.setBuffers(self.meshSDFBuffers.map { Optional($0) }, offsets: [0, 0, 0], range: 24..<27)
                 e.setBuffer(self.manifoldOverflow, offset: 0, index: 27)
+                e.setBuffer(self.meshChunkScratch, offset: 0, index: 30)
             }
             let threads = min(256, mesh.maxTotalThreadsPerThreadgroup / 32 * 32)
+            if meshChunkMaxPairs > 0 && meshChunkCount > 1 {
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: meshChunkMaxPairs, height: meshChunkCount, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+            }
             encoder.dispatchThreadgroups(
                 indirectBuffer: dispatchArgs, indirectBufferOffset: 24,
                 threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))

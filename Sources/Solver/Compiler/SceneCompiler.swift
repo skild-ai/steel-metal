@@ -268,12 +268,20 @@ struct CompileBuilder {
                 coordinateStarts: coordStarts, dofStarts: dofStarts, to: &model)
         }
         let response = d.solver.response(hasClosures: !model.closureBodyA.isEmpty)
+        let cablePropagation = response == .propagation && model.jointType.contains(SteelJointType.cable.rawValue)
         if d.solver.solveMode == .serial || response == .immediate,
-            let reason = model.serialOptionsUnsupportedReason(solverOptions, response: response)
+            let reason = model.serialOptionsUnsupportedReason(
+                solverOptions, response: response, allowPropagationNesterov: cablePropagation)
         {
             try report(.solverOption, "solver", reason)
-            if solverOptions.nesterovMomentum && response != .immediate {
+            if solverOptions.nesterovMomentum && response != .immediate && !cablePropagation {
                 solverOptions.nesterovMomentum = false
+            }
+            if solverOptions.propagationInterval < 1 || solverOptions.propagationInterval > Int(UInt32.max) {
+                solverOptions.propagationInterval = min(max(solverOptions.propagationInterval, 1), Int(UInt32.max))
+            }
+            if solverOptions.propagationInterval > 1 && response != .propagation {
+                solverOptions.propagationInterval = 1
             }
         }
         model.collisionExcluded = worlds[0].exclusions
@@ -331,10 +339,11 @@ struct CompileBuilder {
             }
         }
 
+        let hasMeshSDF = producerPlan?.colliders.contains(where: { $0.meshSDF != nil }) ?? false
         let capacity =
             producerPlan == nil
             ? Self.capacity(model: model, closuresPerWorld: worlds[0].closures.count)
-            : Self.producerCapacity(model: model, closuresPerWorld: worlds[0].closures.count)
+            : Self.producerCapacity(model: model, closuresPerWorld: worlds[0].closures.count, hasMeshSDF: hasMeshSDF)
         return CompiledScene(
             model: model, options: solverOptions, solveMode: d.solver.solveMode,
             articulatedContactResponse: response,

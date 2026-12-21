@@ -33,6 +33,8 @@ extension SceneDescription {
         public var maxAngularSpeed: Double?
         /// Cap on the speed at which contacts push this body out of penetration, m/s; nil uses the solver default.
         public var maxDepenetrationSpeed: Double?
+        /// Whether the viewer draws a fallback inertia box when the body carries no visuals or visible shapes.
+        public var visible = true
 
         public init(name: String, mass: Double, inertia: [Double], centerOfMass: SIMD3<Double> = .zero) {
             self.name = name

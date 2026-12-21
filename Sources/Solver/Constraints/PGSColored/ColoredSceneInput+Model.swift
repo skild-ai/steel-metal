@@ -267,6 +267,9 @@ extension ColoredSceneInput {
             throw ColoredSceneError.unsupported(
                 "closureWarmStart, closureDirectSolve and closureEigenbasis require contact_response='immediate'")
         }
+        if solver.propagationInterval != 1 {
+            throw ColoredSceneError.unsupported("propagation_interval > 1 is not supported in colored solve mode")
+        }
         if model.hasContactTorsion {
             try SteelContactTorsion.requireFixedNormal(solver)
         }

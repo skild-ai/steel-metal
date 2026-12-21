@@ -42,7 +42,7 @@ extension SteelCPUSolver {
         let nsolve = max(1, 1 + options.closureDirectRefinements)
         let responseRefinements = options.closureDirectResponseRefinements
         let pivotShift = options.closureDirectPivotShift
-        let pivotFloor = 1.0e-4 * min(1.0, eps / 1.0e-3)
+        let pivotFloor = options.effectiveClosureDirectPivotFloor
         let massLoad = max(options.massMatrixRelativeLoad, 0)
         let closurePairBase = contactPairWarmCapacity * SteelWarmLayout.rowsPerPair
         let skipSweep = previousStates != nil

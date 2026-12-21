@@ -81,6 +81,9 @@ public final class ArmKeyboardController {
 
     public var activeRig: ArmRig { rigs[activeRigIndex] }
 
+    /// Whether the user has engaged interactive arm control or is currently sending input.
+    public var isEngaged: Bool { active || !input.isZero }
+
     public var status: ArmControlStatus {
         let rig = activeRig
         return ArmControlStatus(

@@ -44,11 +44,49 @@ public struct SceneIndex {
             throw ViewerError.load("\(file.path): \(error.localizedDescription)")
         }
         do {
-            entries = try JSONDecoder().decode([Entry].self, from: data)
+            var decoded = try JSONDecoder().decode([Entry].self, from: data)
+            for i in decoded.indices where decoded[i].mode == nil {
+                if Self.prefersSerial(folder: self.directory.appendingPathComponent(decoded[i].name, isDirectory: true)) {
+                    decoded[i].mode = .serial
+                }
+            }
+            entries = decoded
         } catch {
             throw ViewerError.load("\(file.path) is not a list of scenes: \(error)")
         }
         if entries.isEmpty { throw ViewerError.load("\(file.path) lists no scenes") }
+    }
+
+    /// Probes a scene folder's `scene.json` to route cable scenes (for `SteelMetalRodTree`) and
+    /// `propagation_interval > 1` scenes to `.serial` when `index.json` leaves `mode` unset.
+    private static func prefersSerial(folder: URL) -> Bool {
+        struct Probe: Decodable {
+            struct Joints: Decodable { let type: [Int]? }
+            struct Solver: Decodable {
+                let solveMode: String?
+                let propagationInterval: Double?
+                enum CodingKeys: String, CodingKey {
+                    case solveMode = "solve_mode"
+                    case propagationInterval = "propagation_interval"
+                }
+            }
+            let joints: Joints?
+            let solver: Solver?
+        }
+        let file = folder.appendingPathComponent("scene.json")
+        guard let data = try? Data(contentsOf: file),
+              let probe = try? JSONDecoder().decode(Probe.self, from: data)
+        else { return false }
+        if let explicit = probe.solver?.solveMode {
+            return explicit == "serial"
+        }
+        if let interval = probe.solver?.propagationInterval, interval > 1 {
+            return true
+        }
+        if let types = probe.joints?.type, types.contains(7) {
+            return true
+        }
+        return false
     }
 
     public func folder(of entry: Entry) -> URL {

@@ -253,6 +253,12 @@ public final class ColoredSolver {
     /// The model tables last uploaded. Live edits write the uploaded tables in place and persist
     /// through any reset that loads the same tables.
     let meshSDFBuffers: [MTLBuffer]
+    private let meshChunkScratch: MTLBuffer?
+    private let meshChunkPipeline: MTLComputePipelineState?
+    private let meshChunkMaxPairs: Int
+    private let meshChunkCount: Int
+    private static let meshChunkSlots = 240
+    private static let meshChunkThreads = 256
     var uploadedMeshSDF: [ColoredPackedScene.MeshSDFBuffer] = []
     var uploadedModel: (floats: ColoredPackedScene.Contents?, words: ColoredPackedScene.Contents?)?
     let bodyTable: Int
@@ -360,6 +366,50 @@ public final class ColoredSolver {
         let shaders = ColoredShaders(constants: shaderConstants)
         func size(_ width: Int, _ height: Int = 1) -> MTLSize { MTLSize(width: width, height: height, depth: 1) }
         let shapes = try constant("NS")
+        if scene.constants["HAS_MESH_SDF"] == 1 {
+            let meshShapeCount: Int = {
+                guard let data = scene.buffers[.sceneFloats]?.initial,
+                      let shapeBase = scene.constants["SF_SHAPE"] else { return 0 }
+                let base = Int(shapeBase), stride = ColoredPackedScene.shapeStride
+                return data.withUnsafeBytes { raw in
+                    let records = raw.bindMemory(to: SIMD4<Float>.self)
+                    var count = 0
+                    for s in 0..<shapes where base + s * stride + 6 < records.count {
+                        if UInt32(records[base + s * stride + 6].x) == 11 { count += 1 }
+                    }
+                    return count
+                }
+            }()
+            let chunks = batchWorlds == 1 ? 64 : (batchWorlds <= 4 ? 16 : (batchWorlds <= 8 ? 8 : 1))
+            if meshShapeCount >= 2 && chunks > 1 {
+                let possiblePairs = max(1, shapes * (shapes - 1) / 2)
+                meshChunkMaxPairs = min(possiblePairs, scene.capacity.pairs, chunks >= 64 ? 16 : 32)
+                meshChunkCount = chunks
+                let entries = 1 + meshChunkMaxPairs * meshChunkCount * Self.meshChunkSlots
+                let scratch = try makeBuffer(entries * MemoryLayout<SIMD2<UInt32>>.stride, "mesh SDF chunk scratch")
+                let planeStride = Int(strides[ObjectIdentifier(scratch)]!)
+                for world in 0..<batchWorlds {
+                    (scratch.contents() + world * planeStride).storeBytes(
+                        of: SIMD2<UInt32>(UInt32(meshChunkMaxPairs), UInt32(meshChunkCount)),
+                        as: SIMD2<UInt32>.self)
+                }
+                meshChunkScratch = scratch
+            } else {
+                meshChunkMaxPairs = 0
+                meshChunkCount = 1
+                let scratch = try makeBuffer(MemoryLayout<SIMD2<UInt32>>.stride, "mesh SDF chunk scratch")
+                let planeStride = Int(strides[ObjectIdentifier(scratch)]!)
+                for world in 0..<batchWorlds {
+                    (scratch.contents() + world * planeStride).storeBytes(
+                        of: SIMD2<UInt32>(0, 1), as: SIMD2<UInt32>.self)
+                }
+                meshChunkScratch = scratch
+            }
+        } else {
+            meshChunkScratch = nil
+            meshChunkMaxPairs = 0
+            meshChunkCount = 1
+        }
         let collision = try ColoredContactDetection(
             rawPoints: buffers[.rawContacts]!, counters: buffers[.counters]!, pointCapacity: constant("MAXC"),
             shapes: shapes, gridLevels: constant("GRID_LEVELS"), usesCellMasks: scene.constants["PAIR_CELL_MASKS"] == 1)
@@ -442,12 +492,28 @@ public final class ColoredSolver {
         ]
         let stages = ColoredStage.stages(constants: scene.constants)
         // Every stage compiles at once: each library and pipeline builds in its own compiler process.
+        // For meshSDFContacts with chunking enabled, compile the stage library once and build both
+        // `narrow_phase` (Pass 2) and `mesh_sdf_chunks` (Pass 1) from that shared library.
         let plan = (collision.stages + solvePlan).filter { stages.compiled.contains($0.0) }
-        let built = try concurrentMap(plan.count) {
-            try Self.makePipeline(plan[$0].0, threads: plan[$0].3, shaders: shaders, device: device)
+        let needsMeshChunks = meshChunkMaxPairs > 0 && meshChunkCount > 1
+        let built = try concurrentMap(plan.count) { index -> (MTLComputePipelineState, MTLComputePipelineState?) in
+            let stage = plan[index].0
+            let threads = plan[index].3
+            if stage.usesMeshSDF && needsMeshChunks {
+                let lib = try shaders.library(stage, device: device)
+                let pair = try concurrentMap(2) { which -> MTLComputePipelineState in
+                    let kernelName = which == 0 ? stage.kernel : "mesh_sdf_chunks"
+                    let maxThreads = which == 0 ? threads.width * threads.height : Self.meshChunkThreads
+                    let label = which == 0 ? stage.rawValue : "meshSDFChunks"
+                    return try Self.makePipeline(stage, kernel: kernelName, in: lib, maxThreads: maxThreads, label: label, device: device)
+                }
+                return (pair[0], pair[1])
+            }
+            return (try Self.makePipeline(stage, threads: threads, shaders: shaders, device: device), nil)
         }
+        meshChunkPipeline = built.compactMap(\.1).first
         for (index, (stage, uses, groups, threads)) in plan.enumerated() {
-            let pipeline = built[index]
+            let pipeline = built[index].0
             if stage.usesMeshSDF, pipeline.threadExecutionWidth != 32 {
                 throw ColoredSolverError.scene("mesh SDF collision requires a 32-lane SIMD group")
             }
@@ -455,6 +521,7 @@ public final class ColoredSolver {
             bindings += collision.bindings(for: stage, motion: motion, grid: grid)
             if stage.usesMeshSDF {
                 bindings += meshSDFBuffers.enumerated().map { (index: 21 + $0.offset, buffer: $0.element) }
+                if let meshChunkScratch { bindings.append((index: 24, buffer: meshChunkScratch)) }
             }
             if stage == .solve || stage == .solveWide {
                 bindings += [
@@ -498,6 +565,20 @@ public final class ColoredSolver {
         readJointState(coordinates: &q, rates: &qd)
         initialCoordinates = q
         initialRates = qd
+    }
+
+    private static func makePipeline(_ stage: ColoredStage, kernel: String, in library: MTLLibrary,
+                                     maxThreads: Int, label: String,
+                                     device: MTLDevice) throws -> MTLComputePipelineState {
+        guard let fn = library.makeFunction(name: kernel) else {
+            throw ColoredShaderError.missingKernel(stage)
+        }
+        let descriptor = MTLComputePipelineDescriptor()
+        descriptor.computeFunction = fn
+        descriptor.maxTotalThreadsPerThreadgroup = maxThreads
+        descriptor.label = label
+        do { return try device.makeComputePipelineState(descriptor: descriptor, options: [], reflection: nil) }
+        catch { throw ColoredShaderError.compile(stage: stage, message: "\(error)") }
     }
 
     private static func makePipeline(_ stage: ColoredStage, threads: MTLSize, shaders: ColoredShaders,
@@ -1262,6 +1343,14 @@ public final class ColoredSolver {
         var groups = dispatch.groups
         // A threadgroup per candidate pair (the ordinary narrow phase and the mesh contacts pass).
         if dispatch.stage == .narrowPhase || dispatch.stage == .meshSDFContacts {
+            if dispatch.stage == .meshSDFContacts, let chunkPipeline = meshChunkPipeline,
+               meshChunkMaxPairs > 0 && meshChunkCount > 1 {
+                encoder.setComputePipelineState(chunkPipeline)
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: meshChunkMaxPairs, height: meshChunkCount, depth: batchWorlds),
+                    threadsPerThreadgroup: MTLSize(width: Self.meshChunkThreads, height: 1, depth: 1))
+                encoder.setComputePipelineState(dispatch.pipeline)
+            }
             groups = MTLSize(width: narrowGroups, height: 1, depth: 1)
         }
         if dispatch.stage == .buildManifolds {

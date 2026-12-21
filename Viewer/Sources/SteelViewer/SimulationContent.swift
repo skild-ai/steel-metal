@@ -64,7 +64,7 @@ public struct SimulationContent {
         switch source {
         case .model(let model):
             let solver = SteelCPUSolver(
-                model: model, options: options, capacity: SteelCapacity(maxRowsPerWorld: 64),
+                model: model, options: SteelOptions(), capacity: SteelCapacity(maxRowsPerWorld: 64),
                 contactStorage: .externalOnly)
             return solver.worldPoses(initialState)
         case .scene(let scene):

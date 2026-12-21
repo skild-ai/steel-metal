@@ -1472,4 +1472,73 @@ final class SteelClosureDirectTests: XCTestCase {
             }
         }
     }
+
+    func testClosureDirectPivotFloorControlsShiftedRefactorizationCPUAndMetal() throws {
+        // In a 3-DOF 4-bar linkage with 2 active planar closure rows, K = H + J_c^T W J_c has a 1-DOF
+        // unconstrained nullspace mode whose Schur-complement pivot ratio against diag(K) scales with
+        // closureDirectEps. With eps = 1e-3, the unconstrained pivot ratio sits well above 1e-5 and
+        // well below 5e-2, so varying closureDirectPivotFloor crosses the shift threshold cleanly on
+        // BOTH CPU and Metal.
+        let model = makeFourBarModel(worlds: 1, worldOffset: F3(0, 0, 1.0))
+        var initial = SteelState(model: model)
+        // Closed square pose: Gram matrix eigenvalues are well-separated (0.75 vs 0.25) so CPU/Metal eigenbases match.
+        initial.q = [-.pi / 2, .pi / 2, .pi / 2]
+        initial.appliedTau = [2.5, 0, 0]
+
+        var optsLow = SteelOptions()
+        optsLow.closureDirectSolve = true
+        optsLow.closureDirectEps = 1.0e-3
+        optsLow.closureDirectRefinements = 0 // single solve makes shifted K + shift*diag(K) unmistakably distinct
+        optsLow.closureDirectPivotShift = 0.2
+        optsLow.closureDirectPivotFloor = 1.0e-5
+        optsLow.iterations = 4
+
+        var optsHigh = optsLow
+        optsHigh.closureDirectPivotFloor = 0.05
+
+        let dt: Float = 1.0 / 240.0
+        let cpuLow = SteelCPUSolver(model: model, options: optsLow)
+        let cpuHigh = SteelCPUSolver(model: model, options: optsHigh)
+        var sCpuLow = initial
+        var sCpuHigh = initial
+        try cpuLow.stepChecked(&sCpuLow, dt: dt)
+        try cpuHigh.stepChecked(&sCpuHigh, dt: dt)
+
+        let cpuDiff = zip(sCpuLow.qd, sCpuHigh.qd).map { abs($0 - $1) }.max() ?? 0
+        XCTAssertGreaterThan(
+            cpuDiff, 1e-3,
+            "Raising closureDirectPivotFloor past the nullspace pivot ratio must trigger shifted refactorization on CPU")
+
+        if MTLCreateSystemDefaultDevice() != nil {
+            let gpuLow = try SteelMetalSolver(model: model, options: optsLow)
+            let gpuHigh = try SteelMetalSolver(model: model, options: optsHigh)
+            var sGpuLow = initial
+            var sGpuHigh = initial
+            gpuLow.upload(sGpuLow)
+            gpuHigh.upload(sGpuHigh)
+            try gpuLow.run(steps: 1, dt: dt)
+            try gpuHigh.run(steps: 1, dt: dt)
+            gpuLow.download(into: &sGpuLow)
+            gpuHigh.download(into: &sGpuHigh)
+
+            let gpuDiff = zip(sGpuLow.qd, sGpuHigh.qd).map { abs($0 - $1) }.max() ?? 0
+            XCTAssertGreaterThan(
+                gpuDiff, 1e-3,
+                "Raising closureDirectPivotFloor past the nullspace pivot ratio must trigger shifted refactorization on Metal")
+
+            for d in 0..<model.dofCount {
+                XCTAssertEqual(sGpuLow.qd[d], sCpuLow.qd[d], accuracy: 1e-4, "low floor CPU/Metal mismatch at dof \(d)")
+                XCTAssertEqual(sGpuHigh.qd[d], sCpuHigh.qd[d], accuracy: 1e-4, "high floor CPU/Metal mismatch at dof \(d)")
+            }
+
+            // Validation: floor >= shift and negative floor must be rejected.
+            var badEqual = optsLow
+            badEqual.closureDirectPivotFloor = badEqual.closureDirectPivotShift
+            XCTAssertThrowsError(try SteelMetalSolver(model: model, options: badEqual))
+
+            var badNeg = optsLow
+            badNeg.closureDirectPivotFloor = -1e-4
+            XCTAssertThrowsError(try SteelMetalSolver(model: model, options: badNeg))
+        }
+    }
 }

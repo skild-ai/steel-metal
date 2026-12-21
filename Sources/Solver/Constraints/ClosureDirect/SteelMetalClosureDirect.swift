@@ -120,6 +120,7 @@ final class SteelMetalClosureDirect {
     private let bPlanAsmRec: MTLBuffer
     private let bPlanVec2: MTLBuffer
     private let bInstanceClosures: MTLBuffer
+    private let bClosureOwner: MTLBuffer
     private let bWork: MTLBuffer
     private let bRowTrack: MTLBuffer
     private let bSweepArgs: MTLBuffer
@@ -127,7 +128,7 @@ final class SteelMetalClosureDirect {
 
     private let solveSimdGroupsPerTG: Int
     private let solveTGStrideFloats: Int
-    private let solveUseTG: Bool
+    private let solveUseTGFlags: UInt32
     private let solveTGBytes: Int
 
     private let reactSimdGroupsPerTG: Int
@@ -245,17 +246,24 @@ final class SteelMetalClosureDirect {
 
         // Pack per-instance descriptors and lay out compact float/int workspace.
         var instanceClosures: [Int32] = []
+        var closureOwner = [SIMD2<Int32>](
+            repeating: SIMD2<Int32>(-1, -1), count: max(modelPlan.isFactoredClosure.count, 1))
         var instanceDescs: [InstanceGPU] = []
         instanceDescs.reserveCapacity(modelPlan.instances.count)
         var workFloats = 0
         var trackInts = 0
 
-        for inst in modelPlan.instances {
+        for (instIdx, inst) in modelPlan.instances.enumerated() {
             let p = modelPlan.plans[inst.planIndex]
             let clOff = Int32(instanceClosures.count)
+            for (kl, c) in inst.closureIndices.enumerated() {
+                if c >= 0 && c < closureOwner.count {
+                    closureOwner[c] = SIMD2<Int32>(Int32(instIdx), Int32(kl))
+                }
+            }
             instanceClosures.append(contentsOf: inst.closureIndices.map(Int32.init))
             let rowTrackOff = Int32(trackInts)
-            trackInts += inst.closureIndices.count * 2
+            trackInts += inst.closureIndices.count * 2 + 1
 
             let haOff = Int32(workFloats); workFloats += p.n * p.naMax
             let lOff = Int32(workFloats); workFloats += p.nnz
@@ -295,6 +303,7 @@ final class SteelMetalClosureDirect {
         self.bPlanAsmRec = try upload(planAsmRec, label: "closure direct plan asm")
         self.bPlanVec2 = try upload(planVec2, label: "closure direct plan vec2")
         self.bInstanceClosures = try upload(instanceClosures, label: "closure direct instance closures")
+        self.bClosureOwner = try upload(closureOwner, label: "closure direct closure owner")
 
         let workBytes = max(workFloats * MemoryLayout<Float>.stride, 16)
         BufferLedger.record("closure direct workspace", bytes: workBytes)
@@ -314,34 +323,77 @@ final class SteelMetalClosureDirect {
         self.bSweepArgs = try upload(sweepInit, label: "closure direct sweep args")
 
         // Size on-chip threadgroup SRAM for hot per-instance working arrays:
-        // Ha (n*naMax) + L/artL (max(nnz, n*n)) + 5*n vectors.
+        // Ha (n*naMax) + L (nnz, or max(nnz, n*n) when artL staging fits) + 5*n vectors
+        // + optional scaledJ/sqrtW/Q closure staging (useTG bit 4) when it fits in 32 KB.
         // Cap multi-SIMD-group TG footprint at 16 KB so multiple TGs stay resident per core.
-        let tgMaxBytes = min(Int(device.maxThreadgroupMemoryLength), 28_672)
+        let tgMaxBytes = min(Int(device.maxThreadgroupMemoryLength), 32_768)
         let tgMultiBudgetBytes = min(tgMaxBytes, 16_384)
-        let maxSolveFloats = modelPlan.plans.map { p in
-            p.n * p.naMax + max(p.nnz, p.n * p.n) + 5 * p.n
+        let maxSolveFloatsFull = modelPlan.instances.map { inst -> Int in
+            let p = modelPlan.plans[inst.planIndex]
+            let base = p.n * p.naMax + max(p.n * p.n, p.nnz + 5 * p.n)
+            return base + inst.closureIndices.count * 6 * (p.maxSupport + 2)
         }.max() ?? 0
-        let solveStride = (maxSolveFloats + 3) & ~3
-        let solvePerInstBytes = solveStride * MemoryLayout<Float>.stride
-        if solvePerInstBytes > 0 && solvePerInstBytes * 4 <= tgMultiBudgetBytes {
+        let maxSolveFloatsStaged = modelPlan.plans.map { p in
+            p.n * p.naMax + max(p.n * p.n, p.nnz + 5 * p.n)
+        }.max() ?? 0
+        let maxSolveFloatsSparse = modelPlan.plans.map { p in
+            p.n * p.naMax + p.nnz + 5 * p.n
+        }.max() ?? 0
+        let solveStrideFull = (maxSolveFloatsFull + 3) & ~3
+        let solveStrideStaged = (maxSolveFloatsStaged + 3) & ~3
+        let solveStrideSparse = (maxSolveFloatsSparse + 3) & ~3
+        let fullBytes = solveStrideFull * MemoryLayout<Float>.stride
+        let stagedBytes = solveStrideStaged * MemoryLayout<Float>.stride
+        let sparseBytes = solveStrideSparse * MemoryLayout<Float>.stride
+        if fullBytes > 0 && fullBytes * 4 <= tgMultiBudgetBytes {
             self.solveSimdGroupsPerTG = 4
-            self.solveTGStrideFloats = solveStride
-            self.solveUseTG = true
-            self.solveTGBytes = solvePerInstBytes * 4
-        } else if solvePerInstBytes > 0 && solvePerInstBytes * 2 <= tgMultiBudgetBytes {
+            self.solveTGStrideFloats = solveStrideFull
+            self.solveUseTGFlags = 7 // TG SRAM + stage artL + stage scaledJ/sqrtW/Q
+            self.solveTGBytes = fullBytes * 4
+        } else if fullBytes > 0 && fullBytes * 2 <= tgMultiBudgetBytes {
             self.solveSimdGroupsPerTG = 2
-            self.solveTGStrideFloats = solveStride
-            self.solveUseTG = true
-            self.solveTGBytes = solvePerInstBytes * 2
-        } else if solvePerInstBytes > 0 && solvePerInstBytes <= tgMaxBytes {
+            self.solveTGStrideFloats = solveStrideFull
+            self.solveUseTGFlags = 7
+            self.solveTGBytes = fullBytes * 2
+        } else if fullBytes > 0 && fullBytes <= tgMaxBytes && modelPlan.instances.count <= 4 {
             self.solveSimdGroupsPerTG = 1
-            self.solveTGStrideFloats = solveStride
-            self.solveUseTG = true
-            self.solveTGBytes = solvePerInstBytes
+            self.solveTGStrideFloats = solveStrideFull
+            self.solveUseTGFlags = 7
+            self.solveTGBytes = fullBytes
+        } else if stagedBytes > 0 && stagedBytes * 4 <= tgMultiBudgetBytes {
+            self.solveSimdGroupsPerTG = 4
+            self.solveTGStrideFloats = solveStrideStaged
+            self.solveUseTGFlags = 3 // TG SRAM + stage artL in TG
+            self.solveTGBytes = stagedBytes * 4
+        } else if stagedBytes > 0 && stagedBytes * 2 <= tgMultiBudgetBytes {
+            self.solveSimdGroupsPerTG = 2
+            self.solveTGStrideFloats = solveStrideStaged
+            self.solveUseTGFlags = 3
+            self.solveTGBytes = stagedBytes * 2
+        } else if stagedBytes > 0 && stagedBytes <= tgMaxBytes {
+            self.solveSimdGroupsPerTG = 1
+            self.solveTGStrideFloats = solveStrideStaged
+            self.solveUseTGFlags = 3
+            self.solveTGBytes = stagedBytes
+        } else if sparseBytes > 0 && sparseBytes * 4 <= tgMultiBudgetBytes {
+            self.solveSimdGroupsPerTG = 4
+            self.solveTGStrideFloats = solveStrideSparse
+            self.solveUseTGFlags = 1 // TG SRAM, stream artL from L2
+            self.solveTGBytes = sparseBytes * 4
+        } else if sparseBytes > 0 && sparseBytes * 2 <= tgMultiBudgetBytes {
+            self.solveSimdGroupsPerTG = 2
+            self.solveTGStrideFloats = solveStrideSparse
+            self.solveUseTGFlags = 1
+            self.solveTGBytes = sparseBytes * 2
+        } else if sparseBytes > 0 && sparseBytes <= tgMaxBytes {
+            self.solveSimdGroupsPerTG = 1
+            self.solveTGStrideFloats = solveStrideSparse
+            self.solveUseTGFlags = 1
+            self.solveTGBytes = sparseBytes
         } else {
             self.solveSimdGroupsPerTG = 1
             self.solveTGStrideFloats = 0
-            self.solveUseTG = false
+            self.solveUseTGFlags = 0
             self.solveTGBytes = 16
         }
 
@@ -386,11 +438,11 @@ final class SteelMetalClosureDirect {
         options: SteelOptions,
         simdGroupsPerTG: Int,
         tgStrideFloats: Int,
-        useTG: Bool,
+        useTGFlags: UInt32,
         skipSweep: Bool = false
     ) -> ClosureDirectParamsGPU {
         let eps = options.closureDirectEps
-        let pivotFloor = 1.0e-4 * min(1.0, eps / 1.0e-3)
+        let pivotFloor = options.effectiveClosureDirectPivotFloor
         return ClosureDirectParamsGPU(
             eps: eps,
             pivotFloor: pivotFloor,
@@ -400,7 +452,7 @@ final class SteelMetalClosureDirect {
             instanceCount: UInt32(modelPlan.instances.count),
             simdGroupsPerTG: UInt32(simdGroupsPerTG),
             tgStride: UInt32(tgStrideFloats),
-            useTG: useTG ? 1 : 0,
+            useTG: useTGFlags,
             parallelSweep: skipSweep ? 2 : (useParallelSweep ? 1 : 0))
     }
 
@@ -415,7 +467,7 @@ final class SteelMetalClosureDirect {
             options: solver.options,
             simdGroupsPerTG: solveSimdGroupsPerTG,
             tgStrideFloats: solveTGStrideFloats,
-            useTG: solveUseTG,
+            useTGFlags: solveUseTGFlags,
             skipSweep: skipSweep)
         enc.setComputePipelineState(solvePipeline)
         enc.setBytes(&params, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
@@ -424,7 +476,7 @@ final class SteelMetalClosureDirect {
             bPlans, bInstances, bPlanInts, bPlanPairs, bPlanAsmRec, bPlanVec2, bInstanceClosures,
             solver.bModel["artLStart"]!, solver.bL, solver.bRowCount, solver.bRowType, solver.bRowBlockMeta,
             solver.bRowJ, solver.bRowY, solver.bRowDiag, rhs, solver.bRowLambda, solver.bVOut,
-            solver.bClosureFactors, bWork, bRowTrack, bSweepArgs,
+            solver.bClosureFactors, bWork, bRowTrack, bSweepArgs, bClosureOwner,
         ]
         for (i, b) in buffers.enumerated() {
             enc.setBuffer(b, offset: 0, index: i + 2)
@@ -449,7 +501,7 @@ final class SteelMetalClosureDirect {
             let sweepBuffers: [MTLBuffer] = [
                 bPlans, bInstances, bPlanInts, bPlanVec2,
                 solver.bRowCount, solver.bRowType, solver.bRowBlockMeta,
-                solver.bRowJ, solver.bRowY, solver.bRowDiag, bWork, bRowTrack,
+                solver.bRowJ, solver.bRowY, solver.bRowDiag, bWork, bRowTrack, bClosureOwner,
             ]
             for (i, b) in sweepBuffers.enumerated() {
                 enc.setBuffer(b, offset: 0, index: i + 2)
@@ -471,14 +523,14 @@ final class SteelMetalClosureDirect {
             options: solver.options,
             simdGroupsPerTG: reactSimdGroupsPerTG,
             tgStrideFloats: reactTGStrideFloats,
-            useTG: reactUseTG)
+            useTGFlags: reactUseTG ? 1 : 0)
         enc.setComputePipelineState(reactionPipeline)
         enc.setBytes(&params, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
         enc.setBytes(&cp, length: MemoryLayout<ClosureDirectParamsGPU>.stride, index: 1)
         let buffers: [MTLBuffer] = [
             bPlans, bInstances, bPlanInts,
             solver.bRowCount, solver.bRowType, solver.bRowBlockMeta,
-            solver.bRowLambda, solver.bVOut, bWork, bRowTrack, bSweepArgs,
+            solver.bRowLambda, solver.bVOut, bWork, bRowTrack, bSweepArgs, bClosureOwner,
         ]
         for (i, b) in buffers.enumerated() {
             enc.setBuffer(b, offset: 0, index: i + 2)

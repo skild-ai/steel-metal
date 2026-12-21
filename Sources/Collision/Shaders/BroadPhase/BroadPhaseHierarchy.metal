@@ -256,4 +256,8 @@ kernel void bp_finalize_hierarchy_pairs(device const uint* pairCounts [[buffer(0
     dispatchArgs[6] = n;
     dispatchArgs[7] = 1;
     dispatchArgs[8] = 1;
+    // The solo primitive narrow phase uses 32 threads per threadgroup (16 KB TG SRAM).
+    dispatchArgs[9] = (n + 31u) / 32u;
+    dispatchArgs[10] = 1;
+    dispatchArgs[11] = 1;
 }

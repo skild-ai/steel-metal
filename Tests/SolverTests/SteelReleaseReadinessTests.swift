@@ -409,7 +409,12 @@ final class SteelReleaseReadinessTests: XCTestCase {
         XCTAssertEqual(cpu.contactPairWarmCapacity, 64)
         XCTAssertEqual(metal.pairCount, 0)
         XCTAssertEqual(metal.warmPairCapacity, 64)
-        XCTAssertEqual(metal.bStaged.length, 64 * 8 * 64)
+        let expectedStagedBytes = 64 * 8 * 64
+        if metal.usesSparseTotalPairs {
+            XCTAssertEqual(metal.bStaged.length, ((expectedStagedBytes + 65535) / 65536) * 65536)
+        } else {
+            XCTAssertEqual(metal.bStaged.length, expectedStagedBytes)
+        }
         XCTAssertThrowsError(try metal.run(steps: 1, dt: 0.004))
 
         let small = try SteelSceneCompiler.compile(

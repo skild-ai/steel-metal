@@ -1189,62 +1189,72 @@ struct Solve {
             if (elliptic) {
                 // Articulated torsional and rolling friction: after the sliding pair, Steel's
                 // block over sliding, spin and rolling together.
-                // The block's response: the upper triangle, row by row, in four records.
-                const float4 h0 = rows[o + EO], h1 = rows[o + EO + 1u], h2 = rows[o + EO + 2u], h3 = rows[o + EO + 3u];
-                const float upper[15] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w,
-                                         h2.x, h2.y, h2.z, h2.w, h3.x, h3.y, h3.z};
-                Matrix5 H;
-                uint index = 0u;
-                for (uint x = 0; x < 5u; x++) {
-                    for (uint y = x; y < 5u; y++) {
-                        H.m[x * 5u + y] = upper[index];
-                        H.m[y * 5u + x] = upper[index];
-                        index++;
-                    }
-                }
-                const float3 vt = point_velocity(ta, fra, tb, frb);
-                const float3 wr = tb.angular - ta.angular;
                 const float4 angular = rows[o + row_angular + 2u];
-                const Vector5 g = {{dot(t1, vt), dot(t2, vt), dot(n, wr), dot(t1, wr), dot(t2, wr)}};
-                const Vector5 mu5 = {
-                    {r2.w, r2.w, rows[o + row_angular].x, rows[o + row_angular].y, rows[o + row_angular].y}};
-                const Vector5 old = {{lambda.y, lambda.z, angular.x, angular.y, angular.z}};
-                float multiplier = angular.w;
-                Spectrum5 spectrum;
-                if (spectral_block && pooled > 0) {
-                    // Five eigenvalues, then the eigenvectors, in eight records after the response.
-                    float packed[32];
-                    for (uint q = 0; q < 8u; q++) {
-                        const float4 record = rows[o + EO + 4u + q];
-                        packed[q * 4u] = record.x;
-                        packed[q * 4u + 1u] = record.y;
-                        packed[q * 4u + 2u] = record.z;
-                        packed[q * 4u + 3u] = record.w;
+                if (pooled > 0.0f || lambda.y != 0.0f || lambda.z != 0.0f || angular.x != 0.0f || angular.y != 0.0f
+                    || angular.z != 0.0f) {
+                    const Vector5 old = {{lambda.y, lambda.z, angular.x, angular.y, angular.z}};
+                    float multiplier = 0.0f;
+                    Vector5 solved = {};
+                    if (pooled > 0.0f) {
+                        // The block's response: the upper triangle, row by row, in four records.
+                        const float4 h0 = rows[o + EO], h1 = rows[o + EO + 1u], h2 = rows[o + EO + 2u],
+                                     h3 = rows[o + EO + 3u];
+                        const float upper[15] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w,
+                                                 h2.x, h2.y, h2.z, h2.w, h3.x, h3.y, h3.z};
+                        Matrix5 H;
+                        uint index = 0u;
+                        for (uint x = 0; x < 5u; x++) {
+                            for (uint y = x; y < 5u; y++) {
+                                H.m[x * 5u + y] = upper[index];
+                                H.m[y * 5u + x] = upper[index];
+                                index++;
+                            }
+                        }
+                        const float3 vt = point_velocity(ta, fra, tb, frb);
+                        const float3 wr = tb.angular - ta.angular;
+                        const Vector5 g = {{dot(t1, vt), dot(t2, vt), dot(n, wr), dot(t1, wr), dot(t2, wr)}};
+                        const Vector5 mu5 = {
+                            {r2.w, r2.w, rows[o + row_angular].x, rows[o + row_angular].y, rows[o + row_angular].y}};
+                        multiplier = angular.w;
+                        Spectrum5 spectrum;
+                        if (spectral_block) {
+                            // Five eigenvalues, then the eigenvectors, in eight records after the response.
+                            const float4 r0 = rows[o + EO + 4u], r1 = rows[o + EO + 5u], r2s = rows[o + EO + 6u],
+                                         r3 = rows[o + EO + 7u], r4 = rows[o + EO + 8u], r5 = rows[o + EO + 9u],
+                                         r6 = rows[o + EO + 10u], r7 = rows[o + EO + 11u];
+                            spectrum.values[0] = r0.x; spectrum.values[1] = r0.y; spectrum.values[2] = r0.z;
+                            spectrum.values[3] = r0.w; spectrum.values[4] = r1.x;
+                            spectrum.vectors[0] = r1.y;  spectrum.vectors[1] = r1.z;  spectrum.vectors[2] = r1.w;
+                            spectrum.vectors[3] = r2s.x; spectrum.vectors[4] = r2s.y; spectrum.vectors[5] = r2s.z;
+                            spectrum.vectors[6] = r2s.w; spectrum.vectors[7] = r3.x;  spectrum.vectors[8] = r3.y;
+                            spectrum.vectors[9] = r3.z;  spectrum.vectors[10] = r3.w; spectrum.vectors[11] = r4.x;
+                            spectrum.vectors[12] = r4.y; spectrum.vectors[13] = r4.z; spectrum.vectors[14] = r4.w;
+                            spectrum.vectors[15] = r5.x; spectrum.vectors[16] = r5.y; spectrum.vectors[17] = r5.z;
+                            spectrum.vectors[18] = r5.w; spectrum.vectors[19] = r6.x; spectrum.vectors[20] = r6.y;
+                            spectrum.vectors[21] = r6.z; spectrum.vectors[22] = r6.w; spectrum.vectors[23] = r7.x;
+                            spectrum.vectors[24] = r7.y;
+                        }
+                        solved = solve_angular_block(H, spectrum, g, mu5, old, pooled, params.relaxation, multiplier);
                     }
+                    float d[5] = {};
                     for (uint k = 0; k < 5u; k++) {
-                        spectrum.values[k] = packed[k];
+                        d[k] = solved.v[k] - old.v[k];
                     }
-                    for (uint k = 0; k < 25u; k++) {
-                        spectrum.vectors[k] = packed[5u + k];
-                    }
+                    apply(ta, tb, s, f, row, response_tangent1, d[0]);
+                    apply(ta, tb, s, f, row, response_tangent2, d[1]);
+                    apply(ta, tb, s, f, row, response_spin, d[2]);
+                    apply(ta, tb, s, f, row, response_roll1, d[3]);
+                    apply(ta, tb, s, f, row, response_roll2, d[4]);
+                    const float3 f = t1 * d[0] + t2 * d[1];
+                    const float3 torque = n * d[2] + t1 * d[3] + t2 * d[4];
+                    add_link_impulse(link_a, share_a, -f, -cross(fra, f) - torque);
+                    add_link_impulse(link_b, share_b, f, cross(frb, f) + torque);
+                    lambda.y = solved.v[0];
+                    lambda.z = solved.v[1];
+                    rows[o + row_angular + 2u] = float4(solved.v[2], solved.v[3], solved.v[4], multiplier);
+                } else if (angular.w != 0.0f) {
+                    rows[o + row_angular + 2u] = float4(0.0f);
                 }
-                const Vector5 solved = solve_angular_block(H, spectrum, g, mu5, old, pooled, params.relaxation, multiplier);
-                float d[5] = {};
-                for (uint k = 0; k < 5u; k++) {
-                    d[k] = solved.v[k] - old.v[k];
-                }
-                apply(ta, tb, s, f, row, response_tangent1, d[0]);
-                apply(ta, tb, s, f, row, response_tangent2, d[1]);
-                apply(ta, tb, s, f, row, response_spin, d[2]);
-                apply(ta, tb, s, f, row, response_roll1, d[3]);
-                apply(ta, tb, s, f, row, response_roll2, d[4]);
-                const float3 f = t1 * d[0] + t2 * d[1];
-                const float3 torque = n * d[2] + t1 * d[3] + t2 * d[4];
-                add_link_impulse(link_a, share_a, -f, -cross(fra, f) - torque);
-                add_link_impulse(link_b, share_b, f, cross(frb, f) + torque);
-                lambda.y = solved.v[0];
-                lambda.z = solved.v[1];
-                rows[o + row_angular + 2u] = float4(solved.v[2], solved.v[3], solved.v[4], multiplier);
             }
             rows[o + 6u] = lambda;
             if (ANG == 1u) {

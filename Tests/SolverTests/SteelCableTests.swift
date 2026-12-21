@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+import Metal
 import Scene
 @testable import Solver
 import XCTest
@@ -684,25 +685,29 @@ final class SteelCableTests: XCTestCase {
         )
         let compiled = try SceneCompiler.compile(desc)
 
-        // Construction with contactRegularization > 0 or velocityIterations > 0 falls back off RodTree.
+        // Construction with contactRegularization > 0 now uses RodTree natively.
         var regOpts = compiled.options
         regOpts.contactRegularization = 0.05
         let regSolver = try SteelMetalSolver(
             model: compiled.model, options: regOpts, articulatedContactResponse: .propagation)
-        XCTAssertNil(regSolver.rodTree, "contactRegularization > 0 should fall back to general solver")
+        XCTAssertNotNil(regSolver.rodTree, "contactRegularization > 0 should use RodTree fast path")
 
+        // Construction with velocityIterations > 0 still falls back off RodTree.
         var velOpts = compiled.options
         velOpts.velocityIterations = 2
         let velSolver = try SteelMetalSolver(
             model: compiled.model, options: velOpts, articulatedContactResponse: .propagation)
         XCTAssertNil(velSolver.rodTree, "velocityIterations > 0 should fall back to general solver")
 
-        // Mutating an active RodTree solver to an unsupported runtime option throws explicitly.
+        // Mutating an active RodTree solver to contactRegularization > 0 succeeds, while
+        // mutating to an unsupported runtime option (velocityIterations > 0) throws explicitly.
         let rodSolver = try SteelMetalSolver(
             model: compiled.model, options: compiled.options, articulatedContactResponse: .propagation)
         XCTAssertNotNil(rodSolver.rodTree)
         rodSolver.options.contactRegularization = 0.05
         rodSolver.upload(compiled.initialState)
+        XCTAssertNoThrow(try rodSolver.run(steps: 1, dt: 1.0 / 120.0))
+        rodSolver.options.velocityIterations = 2
         XCTAssertThrowsError(try rodSolver.run(steps: 1, dt: 1.0 / 120.0))
     }
 
@@ -1704,6 +1709,505 @@ final class SteelCableTests: XCTestCase {
         XCTAssertFalse(
             SteelMetalRodTree.isEligible(
                 model: staticRollModel, options: opts, response: .propagation, observables: []))
+    }
+
+    func testRodTreeContactRegularizationParity() throws {
+        // Two crossing cables dropping onto ground and each other: exercises both single-body
+        // (ground) and two-body (cable-cable) contacts, both loaded (phi <= 0) and speculative (phi > 0),
+        // with contactRegularization = 0.06 matching CPU propagation solver.
+        var desc = SceneDescription(name: "rod_contact_reg_parity")
+        desc.gravity = SIMD3(0, 0, -9.81)
+        desc.shapes.append(.ground(friction: 0.7))
+        desc.solver.articulatedContactResponse = .propagation
+        let mat = SceneDescription.CableMaterial(
+            stretchRigidity: 2e4, bendRigidity: 2.0, twistRigidity: 2.0,
+            stretchDamping: 0.5, bendDamping: 0.08, twistDamping: 0.08
+        )
+        let ptsA = (0...4).map { i in SIMD3<Double>((Double(i) - 2.0) * 0.08, 0.0, 0.014) }
+        let ptsB = (0...4).map { i in SIMD3<Double>(0.0, (Double(i) - 2.0) * 0.08, 0.048) }
+        _ = desc.addCable(name: "bottom", points: ptsA, pinStart: false, radius: 0.015, density: 1200, material: mat, friction: 0.7)
+        _ = desc.addCable(name: "top", points: ptsB, pinStart: false, radius: 0.015, density: 1200, material: mat, friction: 0.7)
+
+        let compiled = try SceneCompiler.compile(desc)
+        var opts = compiled.options
+        opts.iterations = 12
+        opts.contactRegularization = 0.06
+        opts.contactWarmStart = false
+        let dt: Float = 1.0 / 240.0
+
+        let gpu = try SteelMetalSolver(
+            model: compiled.model, options: opts, capacity: compiled.capacity,
+            articulatedContactResponse: .propagation)
+        XCTAssertNotNil(gpu.rodTree, "RodTree must accept contactRegularization = 0.06")
+        let cpu = SteelCPUSolver(
+            model: compiled.model, options: opts, capacity: compiled.capacity,
+            articulatedContactResponse: .propagation)
+
+        var sGpu = compiled.initialState
+        var sCpu = compiled.initialState
+        gpu.upload(sGpu, resetSolverHistory: true)
+        try gpu.run(steps: 40, dt: dt)
+        gpu.download(into: &sGpu)
+        for _ in 0..<40 {
+            try cpu.stepChecked(&sCpu, dt: dt)
+        }
+
+        XCTAssertTrue(sGpu.q.allSatisfy(\.isFinite) && sGpu.qd.allSatisfy(\.isFinite))
+        let gpuBodies = cpu.worldBodyStates(sGpu)
+        let cpuBodies = cpu.worldBodyStates(sCpu)
+        for b in 0..<gpuBodies.count {
+            let dp = simd_length(gpuBodies[b].pose.position - cpuBodies[b].pose.position)
+            XCTAssertLessThan(dp, 3e-3, "body \(b) position mismatch under contactRegularization=0.06: \(dp)")
+        }
+
+        // Verify contactRegularization actually softens resting contact compared to reg=0.
+        var hardOpts = opts
+        hardOpts.contactRegularization = 0
+        let gpuHard = try SteelMetalSolver(
+            model: compiled.model, options: hardOpts, capacity: compiled.capacity,
+            articulatedContactResponse: .propagation)
+        var sHard = compiled.initialState
+        gpuHard.upload(sHard, resetSolverHistory: true)
+        try gpuHard.run(steps: 40, dt: dt)
+        gpuHard.download(into: &sHard)
+        let maxDiff = zip(sGpu.q, sHard.q).map { abs($0 - $1) }.max() ?? 0
+        XCTAssertGreaterThan(maxDiff, 1e-5, "contactRegularization=0.06 should differ measurably from reg=0")
+    }
+
+    func testRodTreeSleepWakeOnImpactAndWrench() throws {
+        // Bottom cable settles and enters sleep on ground; a second free cable drops onto it
+        // from above and must wake the sleeping cable cleanly without losing the impact impulse.
+        var desc = SceneDescription(name: "rod_sleep_impact_wake")
+        desc.gravity = SIMD3(0, 0, -9.81)
+        desc.shapes.append(.ground(friction: 0.8))
+        desc.solver.articulatedContactResponse = .propagation
+        let mat = SceneDescription.CableMaterial(
+            stretchRigidity: 1e4, bendRigidity: 2.0, twistRigidity: 2.0,
+            stretchDamping: 2.0, bendDamping: 0.5, twistDamping: 0.5
+        )
+        let ptsBot = (0...3).map { i in SIMD3<Double>((Double(i) - 1.5) * 0.1, 0.0, 0.0155) }
+        let ptsTop = (0...3).map { i in SIMD3<Double>(0.0, (Double(i) - 1.5) * 0.1, 0.55) }
+        _ = desc.addCable(name: "bot", points: ptsBot, pinStart: false, radius: 0.015, density: 1200, material: mat, friction: 0.8)
+        _ = desc.addCable(name: "top", points: ptsTop, pinStart: false, radius: 0.015, density: 1200, material: mat, friction: 0.8)
+
+        let compiled = try SceneCompiler.compile(desc)
+        var opts = compiled.options
+        opts.contactRegularization = 0.06
+        opts.sleepEnabled = true
+        opts.sleepQuietTime = nil
+        opts.sleepSteps = 8
+        opts.sleepLinearSpeed = 0.05
+        opts.sleepAngularSpeed = 0.25
+        let dt: Float = 1.0 / 240.0
+
+        let gpu = try SteelMetalSolver(
+            model: compiled.model, options: opts, capacity: compiled.capacity,
+            articulatedContactResponse: .propagation)
+        XCTAssertNotNil(gpu.rodTree)
+        gpu.upload(compiled.initialState, resetSolverHistory: true)
+        let asleepPtr = gpu.bArtAsleep.contents().assumingMemoryBound(to: UInt32.self)
+
+        // Step while top cable is still falling: bottom cable should enter sleep while top stays awake.
+        try gpu.run(steps: 40, dt: dt)
+        XCTAssertEqual(asleepPtr[0], 1, "Bottom cable should enter sleep before top cable hits")
+        XCTAssertEqual(asleepPtr[1], 0, "Falling top cable must remain awake")
+
+        // Continue stepping until impact: top cable hits bottom cable and wakes it.
+        var wokeByImpact = false
+        for _ in 0..<80 {
+            try gpu.run(steps: 2, dt: dt)
+            if asleepPtr[0] == 0 {
+                wokeByImpact = true
+                break
+            }
+        }
+        XCTAssertTrue(wokeByImpact, "Falling cable impact must wake sleeping bottom cable cleanly")
+        var afterImpact = compiled.initialState
+        gpu.download(into: &afterImpact)
+        XCTAssertTrue(afterImpact.q.allSatisfy(\.isFinite) && afterImpact.qd.allSatisfy(\.isFinite))
+    }
+
+    func testRodTreeMultiTileCollectContactsAlternatingTilesParity() throws {
+        // Build 16 independent 2-segment cables (32 capsule bodies -> 32 ground + 480 body-body =
+        // 512 candidate pairs across 4 tiles of 128 pairs):
+        //   Tile 0 [0..<128]:   ground + body-body contacts (cables 0 & 1 crossing on ground)
+        //   Tile 1 [128..<256]: completely empty (zero contacts -> exercises empty-tile `continue`)
+        //   Tile 2 [256..<384]: contacts in all 4 SIMD groups (pairs (8,18)/(9,19), (10,20), (12,22), (13,23)/(14,24))
+        //   Tile 3 [384..<512]: contacts in pair (16,26)
+        // Verifies exact contact count, exact ascending (pair, slot) compaction order in RodTree.bUnits,
+        // and multi-step CPU/Metal parity (both cold and warm-started) across repeated steps.
+        let radius = 0.015
+        let segLen = 0.16
+        let mat = SceneDescription.CableMaterial(
+            stretchRigidity: 2e4, bendRigidity: 2.0, twistRigidity: 2.0,
+            stretchDamping: 0.5, bendDamping: 0.08, twistDamping: 0.08
+        )
+
+        var desc = SceneDescription(name: "rod_multi_tile_collect_regression")
+        desc.gravity = SIMD3(0, 0, -9.81)
+        desc.shapes.append(.ground(friction: 0.7))
+        desc.solver.articulatedContactResponse = .propagation
+
+        func addHorizontalCable(_ name: String, center: SIMD3<Double>, alongY: Bool) {
+            let half = segLen
+            let pts: [SIMD3<Double>] = alongY
+                ? [center + SIMD3(0, -half, 0), center, center + SIMD3(0, half, 0)]
+                : [center + SIMD3(-half, 0, 0), center, center + SIMD3(half, 0, 0)]
+            _ = desc.addCable(
+                name: name, points: pts, pinStart: false,
+                radius: radius, density: 1200, material: mat, friction: 0.7)
+        }
+
+        // Cables 0, 1 (bodies 0..3): touching ground and crossing each other -> Tile 0 contacts.
+        addHorizontalCable("c0", center: SIMD3(0.0, 0.0, 0.014), alongY: false)
+        addHorizontalCable("c1", center: SIMD3(0.0, 0.0, 0.042), alongY: true)
+
+        // Cables 2, 3 (bodies 4..7): isolated far away -> keep Tile 1 completely empty.
+        addHorizontalCable("c2", center: SIMD3(10.0, 0.0, 2.0), alongY: false)
+        addHorizontalCable("c3", center: SIMD3(12.0, 0.0, 2.0), alongY: false)
+
+        // Cables 4..8 (bodies 8..17): bottom members of mid-air crossing clusters at x = 20, 22, 24, 26, 28.
+        addHorizontalCable("c4", center: SIMD3(20.0, 0.0, 2.0), alongY: false)
+        addHorizontalCable("c5", center: SIMD3(22.0, 0.0, 2.0), alongY: false)
+        addHorizontalCable("c6", center: SIMD3(24.0, 0.0, 2.0), alongY: false)
+        addHorizontalCable("c7", center: SIMD3(26.0, 0.0, 2.0), alongY: false)
+        addHorizontalCable("c8", center: SIMD3(28.0, 0.0, 2.0), alongY: false)
+
+        // Cables 9..13 (bodies 18..27): top crossing partners for cables 4..8 (offset by 1.9*radius in Z
+        // so both segments engage immediately in Tile 2 SIMD groups 0, 1, 2, 3 and Tile 3).
+        let dz = 1.9 * radius
+        addHorizontalCable("c9", center: SIMD3(20.0, 0.0, 2.0 + dz), alongY: true)
+        addHorizontalCable("c10", center: SIMD3(22.0, 0.0, 2.0 + dz), alongY: true)
+        addHorizontalCable("c11", center: SIMD3(24.0, 0.0, 2.0 + dz), alongY: true)
+        addHorizontalCable("c12", center: SIMD3(26.0, 0.0, 2.0 + dz), alongY: true)
+        addHorizontalCable("c13", center: SIMD3(28.0, 0.0, 2.0 + dz), alongY: true)
+
+        // Cables 14, 15 (bodies 28..31): isolated far away.
+        addHorizontalCable("c14", center: SIMD3(32.0, 0.0, 2.0), alongY: false)
+        addHorizontalCable("c15", center: SIMD3(34.0, 0.0, 2.0), alongY: false)
+
+        let compiled = try SceneCompiler.compile(desc, options: SceneCompileOptions(contacts: .builtIn))
+        let dt: Float = 1.0 / 240.0
+
+        func readBufferBytes(_ buf: MTLBuffer, length: Int, device: MTLDevice, queue: MTLCommandQueue) throws -> Data {
+            let staging = try XCTUnwrap(device.makeBuffer(length: length, options: .storageModeShared))
+            let cmd = try XCTUnwrap(queue.makeCommandBuffer())
+            let blit = try XCTUnwrap(cmd.makeBlitCommandEncoder())
+            blit.copy(from: buf, sourceOffset: 0, to: staging, destinationOffset: 0, size: length)
+            blit.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            XCTAssertNil(cmd.error)
+            return Data(bytes: staging.contents(), count: length)
+        }
+
+        for warmStart in [false, true] {
+            var opts = compiled.options
+            opts.iterations = 12
+            opts.contactWarmStart = warmStart
+            opts.contactRegularization = 0.0
+
+            let cap = SteelCapacity(maxRowsPerWorld: 512, maxContactPairsPerWorld: 512)
+            let gpu = try SteelMetalSolver(
+                model: compiled.model, options: opts, capacity: cap,
+                articulatedContactResponse: .propagation)
+            let rodTree = try XCTUnwrap(gpu.rodTree, "Expected RodTree fast path for multi-tile cable scene")
+            XCTAssertGreaterThan(gpu.pairCount, 300, "Must exercise >= 3 tiles of 128 pairs")
+
+            let cpu = SteelCPUSolver(
+                model: compiled.model, options: opts, capacity: cap,
+                articulatedContactResponse: .propagation)
+
+            var sGpu = compiled.initialState
+            var sCpu = compiled.initialState
+            gpu.upload(sGpu, resetSolverHistory: true)
+
+            let pairBodyAPtr = gpu.bModel["pairBodyA"]!.contents().assumingMemoryBound(to: Int32.self)
+            let pairBodyBPtr = gpu.bModel["pairBodyB"]!.contents().assumingMemoryBound(to: Int32.self)
+            let pairCount = gpu.pairCount
+            let slotsPerPair = 8
+            let stagedBytesPerPair = 64 * slotsPerPair
+
+            // Check exact per-step contact compaction order across 12 steps (stresses alternating tiles + warm-start).
+            for step in 0..<12 {
+                try gpu.run(steps: 1, dt: dt)
+                try cpu.stepChecked(&sCpu, dt: dt)
+
+                let stagedData = try readBufferBytes(
+                    gpu.bStaged, length: pairCount * stagedBytesPerPair,
+                    device: gpu.device, queue: gpu.queue)
+                var expected: [(bodyA: Int32, bodyB: Int32, pairSlot: Int32)] = []
+                var tileCounts = [Int](repeating: 0, count: (pairCount + 127) / 128)
+                var tile2SimdCounts = [Int](repeating: 0, count: 4)
+
+                stagedData.withUnsafeBytes { raw in
+                    let floats = raw.bindMemory(to: Float.self)
+                    for pair in 0..<pairCount {
+                        let bA = pairBodyAPtr[pair]
+                        let bB = pairBodyBPtr[pair]
+                        let tile = pair / 128
+                        let simdGroup = (pair % 128) / 32
+                        for s in 0..<slotsPerPair {
+                            // StagedContact: pointA(4), pointB(4), normal(4 -> .w at +11), material(4)
+                            let normalW = floats[(pair * slotsPerPair + s) * 16 + 11]
+                            if normalW != 0 {
+                                expected.append((bA, bB, Int32(pair * slotsPerPair + s)))
+                                tileCounts[tile] += 1
+                                if tile == 2 {
+                                    tile2SimdCounts[simdGroup] += 1
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if step == 0 {
+                    XCTAssertGreaterThan(tileCounts[0], 0, "Tile 0 must have contacts")
+                    XCTAssertEqual(tileCounts[1], 0, "Tile 1 must be empty to exercise empty-tile continue")
+                    XCTAssertGreaterThan(tileCounts[2], 0, "Tile 2 must have contacts")
+                    XCTAssertGreaterThan(tileCounts[3], 0, "Tile 3 must have contacts")
+                    let populatedTile2Simds = tile2SimdCounts.filter { $0 > 0 }.count
+                    XCTAssertGreaterThanOrEqual(
+                        populatedTile2Simds, 3,
+                        "Tile 2 must span multiple SIMD groups, got \(tile2SimdCounts)")
+                }
+
+                let rcPtr = gpu.bRowCount.contents().assumingMemoryBound(to: Int32.self)
+                let emitted = Int(rcPtr[0])
+                let demanded = Int(rcPtr[1])
+                XCTAssertEqual(emitted, expected.count, "warm=\(warmStart) step=\(step): emitted contact count mismatch")
+                XCTAssertEqual(demanded, expected.count, "warm=\(warmStart) step=\(step): demanded contact count mismatch")
+
+                let unitStride = 112 // 7 * float4
+                let unitsData = try readBufferBytes(
+                    rodTree.bUnits, length: max(emitted, 1) * unitStride,
+                    device: gpu.device, queue: gpu.queue)
+                unitsData.withUnsafeBytes { raw in
+                    for idx in 0..<emitted {
+                        let bodies = raw.load(fromByteOffset: idx * unitStride, as: SIMD4<Int32>.self)
+                        XCTAssertEqual(
+                            bodies.x, expected[idx].bodyA,
+                            "warm=\(warmStart) step=\(step) unit \(idx): bodyA order mismatch")
+                        XCTAssertEqual(
+                            bodies.y, expected[idx].bodyB,
+                            "warm=\(warmStart) step=\(step) unit \(idx): bodyB order mismatch")
+                        XCTAssertEqual(
+                            bodies.z, expected[idx].pairSlot,
+                            "warm=\(warmStart) step=\(step) unit \(idx): pairSlot order mismatch")
+                    }
+                }
+            }
+
+            gpu.download(into: &sGpu)
+            XCTAssertTrue(sGpu.q.allSatisfy(\.isFinite) && sGpu.qd.allSatisfy(\.isFinite))
+            if !warmStart {
+                let gpuBodies = cpu.worldBodyStates(sGpu)
+                let cpuBodies = cpu.worldBodyStates(sCpu)
+                for b in 0..<gpuBodies.count {
+                    let dp = simd_length(gpuBodies[b].pose.position - cpuBodies[b].pose.position)
+                    XCTAssertLessThan(dp, 3e-3, "body \(b) position parity mismatch: \(dp)")
+                }
+            }
+        }
+    }
+
+    func testPropagationIntervalBehaviorAndParity() throws {
+        let dt: Float = 1.0 / 240.0
+
+        // Part A: RodTree path — multi-link cable dropping onto ground with propagationInterval = 1 vs 5.
+        do {
+            var desc = SceneDescription(name: "rod_prop_interval")
+            desc.gravity = SIMD3(0, 0, -9.81)
+            desc.shapes.append(.ground(friction: 0.7))
+            desc.solver.articulatedContactResponse = .propagation
+            let mat = SceneDescription.CableMaterial(
+                stretchRigidity: 2e4, bendRigidity: 2.0, twistRigidity: 2.0,
+                stretchDamping: 0.5, bendDamping: 0.08, twistDamping: 0.08
+            )
+            // Tilted cable so segments impact sequentially and share ancestor joints heavily.
+            let pts = (0...5).map { i in SIMD3<Double>(Double(i) * 0.08, 0.0, 0.014 + Double(i) * 0.002) }
+            _ = desc.addCable(name: "rod", points: pts, pinStart: false, radius: 0.015, density: 1200, material: mat, friction: 0.7)
+
+            let compiled = try SceneCompiler.compile(desc, options: SceneCompileOptions(contacts: .builtIn))
+            var opts1 = compiled.options
+            opts1.iterations = 6
+            opts1.propagationInterval = 1
+            var opts5 = opts1
+            opts5.propagationInterval = 5
+
+            let gpu1 = try SteelMetalSolver(
+                model: compiled.model, options: opts1, capacity: compiled.capacity,
+                articulatedContactResponse: .propagation)
+            let gpu5 = try SteelMetalSolver(
+                model: compiled.model, options: opts5, capacity: compiled.capacity,
+                articulatedContactResponse: .propagation)
+            XCTAssertNotNil(gpu1.rodTree)
+            XCTAssertNotNil(gpu5.rodTree)
+            let cpu5 = SteelCPUSolver(
+                model: compiled.model, options: opts5, capacity: compiled.capacity,
+                articulatedContactResponse: .propagation)
+
+            var sGpu1 = compiled.initialState
+            var sGpu5 = compiled.initialState
+            var sCpu5 = compiled.initialState
+            gpu1.upload(sGpu1, resetSolverHistory: true)
+            gpu5.upload(sGpu5, resetSolverHistory: true)
+            try gpu1.run(steps: 20, dt: dt)
+            try gpu5.run(steps: 20, dt: dt)
+            gpu1.download(into: &sGpu1)
+            gpu5.download(into: &sGpu5)
+            for _ in 0..<20 { try cpu5.stepChecked(&sCpu5, dt: dt) }
+
+            XCTAssertTrue(sGpu5.q.allSatisfy(\.isFinite) && sGpu5.qd.allSatisfy(\.isFinite))
+            let diff1vs5 = zip(sGpu1.qd, sGpu5.qd).map { abs($0 - $1) }.max() ?? 0
+            XCTAssertGreaterThan(diff1vs5, 1e-4, "RodTree propagationInterval=5 must differ from interval=1")
+
+            let gpuBodies = cpu5.worldBodyStates(sGpu5)
+            let cpuBodies = cpu5.worldBodyStates(sCpu5)
+            for b in 0..<gpuBodies.count {
+                let dp = simd_length(gpuBodies[b].pose.position - cpuBodies[b].pose.position)
+                XCTAssertLessThan(dp, 3e-3, "RodTree propagationInterval=5 CPU/Metal mismatch on body \(b): \(dp)")
+            }
+
+            // Validation: immediate response rejects propagationInterval > 1, and out-of-range values
+            // (< 1 or > UInt32.max, e.g. 4294967296) are rejected cleanly without trapping.
+            XCTAssertThrowsError(try SteelMetalSolver(
+                model: compiled.model, options: opts5, capacity: compiled.capacity,
+                articulatedContactResponse: .immediate))
+            for invalid in [0, Int(UInt32.max) + 1] {
+                var badOpts = opts1
+                badOpts.propagationInterval = invalid
+                XCTAssertThrowsError(try SteelMetalSolver(
+                    model: compiled.model, options: badOpts, capacity: compiled.capacity,
+                    articulatedContactResponse: .propagation), "expected rejection for propagationInterval=\(invalid)")
+            }
+            // Boundary UInt32.max executes cleanly without signed overflow in RodTree.metal.
+            var maxOpts = opts1
+            maxOpts.propagationInterval = Int(UInt32.max)
+            let gpuMax = try SteelMetalSolver(
+                model: compiled.model, options: maxOpts, capacity: compiled.capacity,
+                articulatedContactResponse: .propagation)
+            var sGpuMax = compiled.initialState
+            gpuMax.upload(sGpuMax, resetSolverHistory: true)
+            try gpuMax.run(steps: 5, dt: dt)
+            gpuMax.download(into: &sGpuMax)
+            XCTAssertTrue(sGpuMax.q.allSatisfy(\.isFinite), "RodTree propagationInterval=UInt32.max produced non-finite q")
+        }
+
+        // Part B: Non-RodTree Propagation.metal path — 4-link revolute chain hitting ground.
+        do {
+            let link = SteelBody(mass: 1.0, inertia: F3(repeating: 0.01), shape: .sphere(radius: 0.05), friction: 0.7)
+            let j0 = SteelJoint(type: .free, parent: -1, child: 0, parentAnchor: Transform(position: F3(0, 0, 0.048), rotation: Quat(real: 1, imag: .zero)))
+            let j1 = SteelJoint(type: .revolute, parent: 0, child: 1, parentAnchor: Transform(position: F3(0.15, 0, 0), rotation: Quat(real: 1, imag: .zero)), childAnchor: .identity, axis: F3(0, 1, 0))
+            let j2 = SteelJoint(type: .revolute, parent: 1, child: 2, parentAnchor: Transform(position: F3(0.15, 0, 0), rotation: Quat(real: 1, imag: .zero)), childAnchor: .identity, axis: F3(0, 1, 0))
+            let j3 = SteelJoint(type: .revolute, parent: 2, child: 3, parentAnchor: Transform(position: F3(0.15, 0, 0), rotation: Quat(real: 1, imag: .zero)), childAnchor: .identity, axis: F3(0, 1, 0))
+            let model = SteelModel(
+                articulations: [SteelArticulation(bodies: [link, link, link, link], joints: [j0, j1, j2, j3])],
+                worlds: 1, gravity: F3(0, 0, -9.81))
+
+            var opts1 = SteelOptions()
+            opts1.iterations = 6
+            opts1.propagationInterval = 1
+            var opts5 = opts1
+            opts5.propagationInterval = 5
+            let cap = SteelCapacity(maxRowsPerWorld: 128, maxContactPairsPerWorld: 32)
+
+            let gpu1 = try SteelMetalSolver(model: model, options: opts1, capacity: cap, articulatedContactResponse: .propagation)
+            let gpu5 = try SteelMetalSolver(model: model, options: opts5, capacity: cap, articulatedContactResponse: .propagation)
+            XCTAssertNil(gpu1.rodTree)
+            XCTAssertNil(gpu5.rodTree)
+            let cpu5 = SteelCPUSolver(model: model, options: opts5, capacity: cap, articulatedContactResponse: .propagation)
+
+            var sGpu1 = SteelState(model: model)
+            var sGpu5 = SteelState(model: model)
+            var sCpu5 = SteelState(model: model)
+            // Initial slight bend so links strike ground with coupled impulses across shared joints.
+            sGpu1.q[7] = -0.02; sGpu1.q[8] = 0.04; sGpu1.q[9] = -0.02
+            sGpu5.q = sGpu1.q; sCpu5.q = sGpu1.q
+
+            gpu1.upload(sGpu1, resetSolverHistory: true)
+            gpu5.upload(sGpu5, resetSolverHistory: true)
+            try gpu1.run(steps: 15, dt: dt)
+            try gpu5.run(steps: 15, dt: dt)
+            gpu1.download(into: &sGpu1)
+            gpu5.download(into: &sGpu5)
+            for _ in 0..<15 { try cpu5.stepChecked(&sCpu5, dt: dt) }
+
+            // Non-RodTree articulations always propagate every sweep (matching Newton, which defers
+            // propagation only on rod trees), so propagationInterval = 5 matches interval = 1 and CPU.
+            let diff1vs5 = zip(sGpu1.qd, sGpu5.qd).map { abs($0 - $1) }.max() ?? 0
+            XCTAssertLessThan(diff1vs5, 1e-6, "Non-RodTree Propagation.metal must propagate every sweep regardless of propagationInterval")
+
+            for i in sCpu5.q.indices {
+                XCTAssertEqual(sGpu5.q[i], sCpu5.q[i], accuracy: 5e-4, "Propagation.metal q[\(i)] parity mismatch")
+            }
+            for i in sCpu5.qd.indices {
+                XCTAssertEqual(sGpu5.qd[i], sCpu5.qd[i], accuracy: 5e-3, "Propagation.metal qd[\(i)] parity mismatch")
+            }
+        }
+    }
+
+    /// Regression test for deterministic RodTree warm-start seeding when multiple contact pairs share
+    /// the same `(localA, localB)` key (e.g. cable segments touching both the ground plane and a
+    /// flush static box, so both pairs map to `(-1, b)`). Repeated Metal GPU runs must produce
+    /// bit-identical trajectories and match CPU.
+    func testRodTreeWarmStartDeterministicUnderSharedBodyKeys() throws {
+        var desc = SceneDescription(name: "rod_warm_shared_keys")
+        desc.gravity = SIMD3(0, 0, -9.81)
+        desc.shapes.append(.ground(friction: 0.7))
+        // Add a second static box flush with the ground plane so every resting segment produces
+        // two distinct contact pairs sharing key (-1, b) in the same collect tile.
+        desc.shapes.append(SceneDescription.Shape(
+            name: "flush_box",
+            body: nil,
+            pose: ScenePose(position: SIMD3(0.2, 0.0, -0.05)),
+            geometry: .box(halfExtents: SIMD3(1.0, 1.0, 0.05)),
+            material: .init(friction: 0.7)))
+        desc.solver.articulatedContactResponse = .propagation
+        let mat = SceneDescription.CableMaterial(
+            stretchRigidity: 2e4, bendRigidity: 2.0, twistRigidity: 2.0,
+            stretchDamping: 0.5, bendDamping: 0.08, twistDamping: 0.08
+        )
+        let pts = (0...6).map { i in SIMD3<Double>(Double(i) * 0.07, 0.0, 0.014) }
+        _ = desc.addCable(name: "rod", points: pts, pinStart: false, radius: 0.015, density: 1200, material: mat, friction: 0.7)
+
+        let compiled = try SceneCompiler.compile(desc, options: SceneCompileOptions(contacts: .builtIn))
+        var opts = compiled.options
+        opts.iterations = 8
+        opts.contactWarmStart = true
+        opts.contactWarmStartDecay = 0.85
+
+        let dt: Float = 1.0 / 240.0
+        func runMetal() throws -> SteelState {
+            let gpu = try SteelMetalSolver(
+                model: compiled.model, options: opts, capacity: compiled.capacity,
+                articulatedContactResponse: .propagation)
+            XCTAssertNotNil(gpu.rodTree)
+            var s = compiled.initialState
+            gpu.upload(s, resetSolverHistory: true)
+            try gpu.run(steps: 25, dt: dt)
+            gpu.download(into: &s)
+            return s
+        }
+
+        let run1 = try runMetal()
+        let run2 = try runMetal()
+        let run3 = try runMetal()
+        XCTAssertEqual(run1.q, run2.q, "RodTree warm-start with shared (-1, b) keys must be bit-deterministic across runs")
+        XCTAssertEqual(run1.qd, run2.qd, "RodTree warm-start qd must be bit-deterministic across runs")
+        XCTAssertEqual(run1.q, run3.q, "RodTree warm-start q must be bit-deterministic across runs (3rd run)")
+
+        let cpu = SteelCPUSolver(
+            model: compiled.model, options: opts, capacity: compiled.capacity,
+            articulatedContactResponse: .propagation)
+        var sCpu = compiled.initialState
+        for _ in 0..<25 { try cpu.stepChecked(&sCpu, dt: dt) }
+        let gpuBodies = cpu.worldBodyStates(run1)
+        let cpuBodies = cpu.worldBodyStates(sCpu)
+        for b in 0..<gpuBodies.count {
+            let dp = simd_length(gpuBodies[b].pose.position - cpuBodies[b].pose.position)
+            XCTAssertLessThan(dp, 2e-3, "RodTree warm-start CPU/Metal mismatch on body \(b): \(dp)")
+        }
     }
 }
 

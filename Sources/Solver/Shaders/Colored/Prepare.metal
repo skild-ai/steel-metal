@@ -262,23 +262,18 @@ struct Prepare {
         return phi <= 1e-6f || phi + params.dt * normal_speed <= 1e-6f;
     }
 
-    // A bilateral dense block at offset o of art: `count` unclamped rows of J, their responses
-    // Y = H^-1 J^T, effective masses and right-hand sides.
-    void store_bilateral(uint o, uint articulation, thread const float* J, uint count, float3 rhs) {
+    // A bilateral dense block at offset o of art: `count` unclamped rows of J (already written at
+    // art + o + DHDR), their responses Y = H^-1 J^T, effective masses and right-hand sides.
+    void store_bilateral(uint o, uint articulation, uint count, float3 rhs) {
         device float* art = links.art;
         const uint4 info = links.articulation(articulation);
         for (uint r = 0; r < count; r++) {
-            float tau[NDA] = {};
-            float y[NDA] = {};
-            for (uint k = 0; k < info.w; k++) {
-                tau[k] = J[r * NDA + k];
-            }
-            links.solve_generalized(articulation, tau, y);
+            device float* Jr = art + o + DHDR + r * NDA;
+            device float* Yr = art + o + DHDR + 3u * NDA + r * NDA;
+            links.solve_generalized_device(articulation, Jr, Yr);
             float diagonal = 0;
             for (uint k = 0; k < info.w; k++) {
-                art[o + DHDR + r * NDA + k] = J[r * NDA + k];
-                art[o + DHDR + 3u * NDA + r * NDA + k] = y[k];
-                diagonal += J[r * NDA + k] * y[k];
+                diagonal += Jr[k] * Yr[k];
             }
             art[o + 5u + r] = diagonal > 1e-12f && diagonal + F_CFM > 0 ? 1.0f / (diagonal + F_CFM) : 0.0f;
         }
@@ -487,7 +482,8 @@ struct Prepare {
                 }
                 for (uint d = info.z; d < info.z + info.w; d++) {
                     const float4 drive = links.dof_drive(d);
-                    if (drive.y > 0 || drive.z > 0 || (links.dof_spring(d).x != 0 && links.link_type(uint(scene_f[SF_DOF + d * 5u + 1u].w)) != JT_CABLE) || art[A_JF + d] != 0) {
+                    const bool isCableDof = links.link_type(uint(scene_f[SF_DOF + d * 5u + 1u].w)) == JT_CABLE;
+                    if ((!isCableDof && (drive.y > 0 || drive.z > 0 || links.dof_spring(d).x != 0)) || art[A_JF + d] != 0) {
                         veto = true;
                     }
                 }
@@ -2096,6 +2092,7 @@ struct Prepare {
         }
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+#if MASS_INTERVAL > 1
         for (uint link = worker; link < NL; link += PWG) {
             if (atomic_load_explicit(&link_touched[uint(links.link_body(link))], memory_order_relaxed) == 0u) {
                 continue;
@@ -2110,6 +2107,26 @@ struct Prepare {
             }
             links.compute_response(link, sharing);
         }
+#else
+        const uint simd_id = worker / 32u;
+        const uint lane_id = worker & 31u;
+        if (NA <= PWG / 32u) {
+            if (simd_id < NA && lane_id < 6u) {
+                links.compute_articulation_responses_simd(simd_id, lane_id, 0u, joint_sharing);
+            }
+        } else {
+            const uint slot = lane_id / 6u;
+            if (slot < 5u) {
+                const uint r = lane_id - slot * 6u;
+                const uint base_lane = slot * 6u;
+                const uint stride = (PWG / 32u) * 5u;
+                for (uint a = simd_id * 5u + slot; a < NA; a += stride) {
+                    links.compute_articulation_responses_simd(a, r, base_lane, joint_sharing);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+#endif
         for (uint d = worker; d < ND; d += PWG) {
             const float4 limit = links.dof_limit(d), drive = links.dof_drive(d), passive = links.dof_passive(d);
             if (limit.z > 0.5f || passive.y > 0 || passive.z >= 0 || scene_f[SF_DOF + d * 5u + 3u].w > 0
@@ -2170,6 +2187,13 @@ struct Prepare {
                 }
                 store(&schedule[S_CORDER + unit_start(unit) + load(&schedule[S_CLOCAL + c])], c);
             }
+#if CONTACT_REDUCTION == 2
+            for (uint unit = first; unit < units; unit += stride) {
+                if (unit_size(unit) > 32u) {
+                    store(&schedule[S_RHT_FLAG], 1u);
+                }
+            }
+#endif
         } else if (pass == 1u) {
 #if CONTACT_REDUCTION == 2
             for (uint p = first; p < listed; p += stride) {
@@ -2177,6 +2201,13 @@ struct Prepare {
                 store(&schedule[S_RK0 + p], key.group.x);
                 store(&schedule[S_RK1 + p], key.group.y);
                 store(&schedule[S_RK2 + p], key.group.z);
+                rows[p] = float4(key.position.x, key.position.y, key.gap, as_type<float>(key.identity));
+            }
+            if (uint(RH) > 0u && load(&schedule[S_RHT_FLAG]) != 0u && listed > 0u) {
+                const uint rh = min(uint(RH), 1u << (32u - clz(max(listed * 2u, 255u))));
+                for (uint i = first; i < rh; i += stride) {
+                    store(&schedule[S_RHT + i], 0u);
+                }
             }
 #else
             for (uint p = first; p < listed; p += stride)
@@ -2187,29 +2218,70 @@ struct Prepare {
             }
 #if CONTACT_REDUCTION == 2
         } else if (pass == 2u) {
+            const bool use_rht = uint(RH) > 0u && load(&schedule[S_RHT_FLAG]) != 0u && listed > 0u;
+            const uint rh = use_rht ? min(uint(RH), 1u << (32u - clz(max(listed * 2u, 255u)))) : 0u;
             for (uint p = first; p < listed; p += stride) {
-                const uint start = unit_start(unit_containing(p, units));
+                const uint unit = unit_containing(p, units);
+                const uint start = unit_start(unit);
                 const uint k0 = load(&schedule[S_RK0 + p]), k1 = load(&schedule[S_RK1 + p]),
                            k2 = load(&schedule[S_RK2 + p]);
                 uint leader = p;
-                for (uint m = start; m < p; m++) {
-                    if (load(&schedule[S_RK2 + m]) == k2 && load(&schedule[S_RK0 + m]) == k0
-                        && load(&schedule[S_RK1 + m]) == k1) {
-                        leader = m;
-                        break;
+                bool found = false;
+                if (use_rht && unit_size(unit) > 32u) {
+                    uint h = (unit * 2654435761u) ^ (k0 * 2246822519u) ^ (k1 * 3266489917u) ^ (k2 * 668265263u);
+                    h ^= h >> 16u;
+                    h *= 0x85ebca6bu;
+                    h ^= h >> 13u;
+                    h *= 0xc2b2ae35u;
+                    h ^= h >> 16u;
+                    h &= (rh - 1u);
+                    uint probe = 0u;
+                    while (probe < 64u) {
+                        uint expected = 0u;
+                        if (atomic_compare_exchange_weak_explicit(&schedule[S_RHT + h], &expected, p + 1u,
+                                                                  memory_order_relaxed, memory_order_relaxed)) {
+                            leader = p;
+                            found = true;
+                            break;
+                        }
+                        if (expected == 0u) {
+                            continue;
+                        }
+                        const uint m = expected - 1u;
+                        if (unit_containing(m, units) == unit && load(&schedule[S_RK2 + m]) == k2
+                            && load(&schedule[S_RK0 + m]) == k0 && load(&schedule[S_RK1 + m]) == k1) {
+                            leader = m;
+                            found = true;
+                            break;
+                        }
+                        h = (h + 1u) & (rh - 1u);
+                        probe++;
+                    }
+                }
+                if (!found) {
+                    for (uint m = start; m < p; m++) {
+                        if (load(&schedule[S_RK2 + m]) == k2 && load(&schedule[S_RK0 + m]) == k0
+                            && load(&schedule[S_RK1 + m]) == k1) {
+                            leader = m;
+                            break;
+                        }
                     }
                 }
                 store(&schedule[S_LEAD + p], leader);
-                for (uint q = 0; q < 26u; q++) {
-                    store(&schedule[S_SLOT + p * 26u + q], 0u);
+                if (leader == p) {
+                    for (uint q = 0; q < 26u; q++) {
+                        store(&schedule[S_SLOT + p * 26u + q], 0u);
+                    }
                 }
             }
         } else if (pass <= 5u) {
             for (uint p = first; p < listed; p += stride) {
-                const ReductionKey key = reduction_key(load(&schedule[S_CORDER + p]));
+                const float4 rp = rows[p];
+                const ReductionKey key = {uint3(0u), rp.xy, rp.z, as_type<uint>(rp.w)};
                 const uint slots = S_SLOT + load(&schedule[S_LEAD + p]) * 26u;
+                const uint qmax = rp.z > 0.0f ? 7u : 13u;
                 bool wins = false;
-                for (uint q = 0; q < 13u; q++) {
+                for (uint q = 0; q < qmax; q++) {
                     const uint2 v = reduction_score(key, q);
                     if (v.y == 0u) {
                         continue;
@@ -2225,7 +2297,10 @@ struct Prepare {
                         atomic_fetch_max_explicit(&schedule[slots + q * 2u + 1u], v.y, memory_order_relaxed);
                         continue;
                     }
-                    wins = wins || v.y == load(&schedule[slots + q * 2u + 1u]);
+                    if (v.y == load(&schedule[slots + q * 2u + 1u])) {
+                        wins = true;
+                        break;
+                    }
                 }
                 if (pass == 5u) {
                     store(&schedule[S_LEAD + p], (wins || COMPL == 1u) ? 1u : 0u);
@@ -2868,7 +2943,7 @@ struct Prepare {
     // A contact between two links of one articulation: normal and friction over the articulation's
     // generalized coordinates at `slot`, and its torsion row at `torsion_slot` when it has one
     // (dense_torsion; regroup_contacts places them).
-    void build_dense_contact(uint c, uint slot, uint torsion_slot) {
+    void build_dense_contact(uint c, uint slot, uint torsion_slot, threadgroup float* tg_scratch) {
         device float* art = links.art;
         const Bodies table = bodies();
         const float4 c0 = contacts[c * 5u], c1 = contacts[c * 5u + 1u];
@@ -2887,29 +2962,31 @@ struct Prepare {
         const float3 t2 = cross(n, t1);
         const uint articulation = uint(table.articulation(a));
         const uint4 info = links.articulation(articulation);
-        float J[JDIM] = {};
+        const uint o = A_DENSE + slot * DPS;
+        device float* J = art + o + DHDR;
+        for (uint r = 0; r < 3u; r++) {
+            for (uint k = 0; k < info.w; k++) {
+                J[r * NDA + k] = 0.0f;
+            }
+        }
         links.add_point_jacobian(uint(table.link(b)), p, 1.0f, n, t1, t2, info.z, J);
         links.add_point_jacobian(uint(table.link(a)), p, -1.0f, n, t1, t2, info.z, J);
-        const uint o = A_DENSE + slot * DPS;
 #if OBSERVE
         art[o + DOBS] = float(c);
 #endif
         float K[9] = {};
         for (uint r = 0; r < 3u; r++) {
-            float tau[NDA] = {};
-            float y[NDA] = {};
-            for (uint k = 0; k < info.w; k++) {
-                tau[k] = J[r * NDA + k];
-            }
-            links.solve_generalized(articulation, tau, y);
-            for (uint k = 0; k < info.w; k++) {
-                art[o + DHDR + r * NDA + k] = J[r * NDA + k];
-                art[o + DHDR + 3u * NDA + r * NDA + k] = y[k];
+            device float* Jr = J + r * NDA;
+            device float* Yr = J + 3u * NDA + r * NDA;
+            if (tg_scratch != nullptr) {
+                links.solve_generalized_tg(articulation, Jr, Yr, tg_scratch);
+            } else {
+                links.solve_generalized_device(articulation, Jr, Yr);
             }
             for (uint s = 0; s < 3u; s++) {
                 float sum = 0;
                 for (uint k = 0; k < info.w; k++) {
-                    sum += J[s * NDA + k] * y[k];
+                    sum += J[s * NDA + k] * Yr[k];
                 }
                 K[s * 3u + r] = sum;
             }
@@ -2971,11 +3048,19 @@ struct Prepare {
         art[o + 22u] = rebounds ? 1e30f : phi;
         if (dense_torsion(c) && torsion_slot < MAXDENSE) {
             const uint to = A_DENSE + torsion_slot * DPS;
-            float Jt[2u * NDA] = {};
+            device float* Jt = art + to + DHDR;
+            device float* yt = art + to + DHDR + 3u * NDA;
+            for (uint k = 0; k < info.w; k++) {
+                Jt[k] = 0.0f;
+                Jt[NDA + k] = 0.0f;
+            }
             links.add_angular_jacobian(uint(table.link(b)), 1.0f, n, float3(0), info.z, Jt);
             links.add_angular_jacobian(uint(table.link(a)), -1.0f, n, float3(0), info.z, Jt);
-            float yt[NDA] = {};
-            links.solve_generalized(articulation, Jt, yt);
+            if (tg_scratch != nullptr) {
+                links.solve_generalized_tg(articulation, Jt, yt, tg_scratch);
+            } else {
+                links.solve_generalized_device(articulation, Jt, yt);
+            }
             float kt = 0.0f;
             for (uint k = 0; k < info.w; k++) {
                 kt += Jt[k] * yt[k];
@@ -2991,10 +3076,6 @@ struct Prepare {
                 art[to + 5u] = 1.0f / (kt + F_CFM);
                 art[to + 22u] = torsion_radius;
                 art[to + 23u] = float(slot);
-                for (uint k = 0; k < info.w; k++) {
-                    art[to + DHDR + k] = Jt[k];
-                    art[to + DHDR + 3u * NDA + k] = yt[k];
-                }
             }
         }
     }
@@ -3043,14 +3124,19 @@ struct Prepare {
             links.load3(links.block(child) + link_origin) + rotate(rotation_child, scene_f[SF_LOOP + i * 5u + 2u].xyz);
         const float3 midpoint = 0.5f * (anchor_parent + anchor_child);
         const uint4 info = links.articulation(articulation);
-        float J[JDIM] = {};
+        const uint row = A_DENSE + slot * DPS;
+        device float* J = links.art + row + DHDR;
+        for (uint r = 0; r < 3u; r++) {
+            for (uint k = 0; k < info.w; k++) {
+                J[r * NDA + k] = 0.0f;
+            }
+        }
         const float3 ex = float3(1, 0, 0), ey = float3(0, 1, 0), ez = float3(0, 0, 1);
         links.add_point_jacobian(child, midpoint, 1.0f, ex, ey, ez, info.z, J);
         if (parent >= 0) {
             links.add_point_jacobian(uint(parent), midpoint, -1.0f, ex, ey, ez, info.z, J);
         }
-        const uint row = A_DENSE + slot * DPS;
-        store_bilateral(row, articulation, J, 3u, params.beta * (anchor_child - anchor_parent) / params.dt);
+        store_bilateral(row, articulation, 3u, params.beta * (anchor_child - anchor_parent) / params.dt);
 #if OBSERVE
         links.art[row + DOBS] = -1.0f;
         links.art[row + DOBS + 1u] = parent >= 0 ? float(links.link_body(uint(parent))) : -1.0f;
@@ -3066,15 +3152,20 @@ struct Prepare {
             }
             e1 = normalize(e1);
             const float3 e2 = cross(axis_parent, e1);
-            float Ja[JDIM] = {};
+            const uint angular_row = A_DENSE + (slot + 1u) * DPS;
+            device float* Ja = links.art + angular_row + DHDR;
+            for (uint r = 0; r < 2u; r++) {
+                for (uint k = 0; k < info.w; k++) {
+                    Ja[r * NDA + k] = 0.0f;
+                }
+            }
             links.add_angular_jacobian(child, 1.0f, e1, e2, info.z, Ja);
             if (parent >= 0) {
                 links.add_angular_jacobian(uint(parent), -1.0f, e1, e2, info.z, Ja);
             }
             // The hinge holds a line and may align toward either axis direction.
             const float3 error = cross(axis_parent, axis_child) * (dot(axis_parent, axis_child) < 0 ? -1.0f : 1.0f);
-            const uint angular_row = A_DENSE + (slot + 1u) * DPS;
-            store_bilateral(angular_row, articulation, Ja, 2u,
+            store_bilateral(angular_row, articulation, 2u,
                             params.beta * float3(dot(e1, error), dot(e2, error), 0) / params.dt);
 #if OBSERVE
             links.art[angular_row + DOBS] = -2.0f;
@@ -3100,12 +3191,17 @@ struct Prepare {
             disable_bilateral(slot);
             return;
         }
-        float J[JDIM] = {};
+        const uint articulation = uint(M0.x);
+        const uint4 info = links.articulation(articulation);
+        const uint row = A_DENSE + slot * DPS;
+        device float* J = links.art + row + DHDR;
+        for (uint k = 0; k < info.w; k++) {
+            J[k] = 0.0f;
+        }
         J[uint(M0.y)] = 1.0f;
         J[uint(M0.z)] -= M0.w;
         const float phi = links.art[A_Q + uint(M1.x)] - M0.w * links.art[A_Q + uint(M1.y)] - M1.z;
-        const uint row = A_DENSE + slot * DPS;
-        store_bilateral(row, uint(M0.x), J, 1u, float3(params.beta * phi / params.dt, 0, 0));
+        store_bilateral(row, articulation, 1u, float3(params.beta * phi / params.dt, 0, 0));
 #if OBSERVE
         links.art[row + DOBS] = -3.0f; // Mimic is generalized work, reported through the inbound joints.
 #endif
@@ -3125,6 +3221,7 @@ struct Prepare {
         if (worker == 0u) {
             store(&schedule[S_META], units);
             store(&schedule[S_META + 2u], contact_count);
+            store(&schedule[S_RHT_FLAG], 0u);
         }
         unit_starts_from_sizes(worker, units);
     }
@@ -3727,7 +3824,7 @@ struct Prepare {
         threadgroup_barrier(mem_flags::mem_device);
     }
 #endif
-    void close(uint worker, Share share) {
+    void close(uint worker, Share share, threadgroup float* dense_scratch, uint dense_scratch_floats) {
         const uint units = load(&schedule[S_META]);
 #if FAMILY_STATUS
         reserve_contact_families(worker, units);
@@ -3742,29 +3839,74 @@ struct Prepare {
             store(&schedule[S_META + 3u], torsion_base + share.torsion_total);
         }
         threadgroup_barrier(mem_flags::mem_device);
-        for (uint c = share.first; c < share.end; c++) {
-            if (load(&schedule[S_CSLOT + c]) != class_dense || load(&schedule[S_CLOCAL + c]) == 0u) {
-                continue;
+        // Stage live dense contact records in S_SLOT (free after reduction/patches), then run up to
+        // (dense_scratch_floats / (6 * MAXLP)) dense contacts in parallel using on-chip SRAM
+        // (falling back to per-articulation device scratch only when 6 * MAXLP exceeds the budget).
+        const uint live_dense = min(share.dense_total, uint(MAXDENSE));
+        const Bodies table = bodies();
+        if (live_dense > 0u) {
+            for (uint c = share.first; c < share.end; c++) {
+                if (load(&schedule[S_CSLOT + c]) != class_dense || load(&schedule[S_CLOCAL + c]) == 0u) {
+                    continue;
+                }
+                const uint slot = share.dense_slot;
+                share.dense_slot++;
+                const bool torsion = dense_torsion(c);
+                if (slot < MAXDENSE) {
+                    const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
+                    store(&schedule[S_SLOT + slot * 3u], c);
+                    store(&schedule[S_SLOT + slot * 3u + 1u], torsion ? torsion_base + share.torsion_slot : 0xffffffffu);
+                    store(&schedule[S_SLOT + slot * 3u + 2u], uint(table.articulation(ids.a())));
+                }
+                share.torsion_slot += uint(torsion);
             }
-            const uint slot = share.dense_slot;
-            share.dense_slot++;
-            const bool torsion = dense_torsion(c);
-            if (slot < MAXDENSE) {
-                build_dense_contact(c, slot, torsion ? torsion_base + share.torsion_slot : 0xffffffffu);
-            }
-            share.torsion_slot += uint(torsion);
+            threadgroup_barrier(mem_flags::mem_device);
         }
-        for (uint i = worker; i < NLOOP; i += PWG) {
-            build_loop_closure(i, share.dense_total);
+        const uint slice_stride = 6u * uint(MAXLP);
+        const uint tg_workers = (slice_stride > 0u && dense_scratch_floats >= slice_stride)
+            ? min(uint(PWG), dense_scratch_floats / slice_stride) : 0u;
+        if (live_dense > 0u && tg_workers > 0u) {
+            if (worker < tg_workers) {
+                threadgroup float* my_scratch = dense_scratch + worker * slice_stride;
+                for (uint slot = worker; slot < live_dense; slot += tg_workers) {
+                    const uint c = load(&schedule[S_SLOT + slot * 3u]);
+                    const uint torsion_slot = load(&schedule[S_SLOT + slot * 3u + 1u]);
+                    build_dense_contact(c, slot, torsion_slot, my_scratch);
+                }
+            }
+        }
+        if ((live_dense > 0u && tg_workers == 0u) || NLOOP > 0u || NMIMIC > 0u) {
+            for (uint a = worker; a < NA; a += PWG) {
+                if (tg_workers == 0u) {
+                    for (uint slot = 0u; slot < live_dense; slot++) {
+                        if (load(&schedule[S_SLOT + slot * 3u + 2u]) == a) {
+                            const uint c = load(&schedule[S_SLOT + slot * 3u]);
+                            const uint torsion_slot = load(&schedule[S_SLOT + slot * 3u + 1u]);
+                            build_dense_contact(c, slot, torsion_slot, nullptr);
+                        }
+                    }
+                }
+#if NLOOP > 0
+                for (uint i = 0u; i < NLOOP; i++) {
+                    if (uint(scene_f[SF_LOOP + i * 5u].z) == a) {
+                        build_loop_closure(i, share.dense_total);
+                    }
+                }
+#endif
+#if NMIMIC > 0
+                for (uint i = 0u; i < NMIMIC; i++) {
+                    if (uint(scene_f[SF_MIMIC + i * 2u].x) == a) {
+                        build_mimic(i, share.dense_total + loop_rows + i);
+                    }
+                }
+#endif
+            }
         }
         for (uint i = worker; i < NPIN; i += PWG) {
             build_closure(i);
         }
-        for (uint i = worker; i < NMIMIC; i += PWG) {
-            build_mimic(i, share.dense_total + loop_rows + i);
-        }
     }
-    void run(uint worker) {
+    void run(uint worker, threadgroup float* dense_scratch, uint dense_scratch_floats) {
         const Share share = open(worker);
         build_rows(worker, PWG);
         if (PATCH == 1u) {
@@ -3783,7 +3925,7 @@ struct Prepare {
         }
         threadgroup_barrier(mem_flags::mem_device);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        close(worker, share);
+        close(worker, share, dense_scratch, dense_scratch_floats);
     }
 };
 
@@ -3847,6 +3989,12 @@ kernel void prepare(const device float4* scene_f [[buffer(0)]],
     threadgroup atomic_uint islands_changed;
     threadgroup uint unit_total;
     threadgroup atomic_uint shared_count;
+#if BIG || (PWG + NCOL + 2 + 32 + NBP + NLP) <= 3072
+    constexpr uint dense_tg_floats = 4096u;
+#else
+    constexpr uint dense_tg_floats = 1u;
+#endif
+    threadgroup float dense_scratch[dense_tg_floats];
     Prepare stage{scene_f,      scene_u,       poses,       twists,
                   counters,     contacts,      schedule,    rows,
                   responses,    warm,          stats,       Articulations{scene_f, scene_u, art, params},
@@ -3858,7 +4006,8 @@ kernel void prepare(const device float4* scene_f [[buffer(0)]],
         stage.open(thread_index);
     } else {
         stage.exact_colors = min(load(&schedule[S_META + 7u]), uint(NCOL));
-        stage.close(thread_index, stage.regroup_contacts(thread_index, min(load(&counters[1]), uint(MAXC))));
+        stage.close(thread_index, stage.regroup_contacts(thread_index, min(load(&counters[1]), uint(MAXC))),
+                    dense_scratch, dense_tg_floats);
     }
 }
 
@@ -3986,6 +4135,12 @@ kernel void prepare(const device float4* scene_f [[buffer(0)]],
     threadgroup atomic_uint islands_changed;
     threadgroup uint unit_total;
     threadgroup atomic_uint shared_count;
+#if BIG || (PWG + NCOL + 2 + 32 + NBP + NLP) <= 3072
+    constexpr uint dense_tg_floats = 4096u;
+#else
+    constexpr uint dense_tg_floats = 1u;
+#endif
+    threadgroup float dense_scratch[dense_tg_floats];
     Prepare stage{scene_f,      scene_u,       poses,       twists,
                   counters,     contacts,      schedule,    rows,
                   responses,    warm,          stats,       Articulations{scene_f, scene_u, art, params},
@@ -3993,7 +4148,7 @@ kernel void prepare(const device float4* scene_f [[buffer(0)]],
                   link_touched, joint_sharing, shared_word, islands_changed,
                   unit_total,   shared_count};
     stage.pins = pin_rows;
-    stage.run(thread_index);
+    stage.run(thread_index, dense_scratch, dense_tg_floats);
 }
 
 #endif

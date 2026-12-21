@@ -138,7 +138,8 @@ extension SteelModel {
 
     /// Checks combinations of serial solver options whose row schedules are incompatible.
     public func serialOptionsUnsupportedReason(
-        _ options: SteelOptions, response: SteelArticulatedContactResponse
+        _ options: SteelOptions, response: SteelArticulatedContactResponse,
+        allowPropagationNesterov: Bool = false
     ) -> String? {
         if options.closureWarmStart && !closureBodyA.isEmpty && response != .immediate {
             return "closureWarmStart requires immediate response for models with closures"
@@ -146,6 +147,15 @@ extension SteelModel {
         if let cap = options.speculativeContactGapMax, !cap.isFinite || cap < 0 { return "speculative_contact_gap_max must be finite and nonnegative" }
         if let reason = options.contactPreparationError { return reason }
         if options.massMatrixInterval < 1 { return "update_mass_matrix_interval must be >= 1" }
+        if options.propagationInterval < 1 || options.propagationInterval > Int(UInt32.max) {
+            return "propagation_interval must be in 1...\(UInt32.max)"
+        }
+        if options.propagationInterval > 1 && response != .propagation {
+            return "propagation_interval > 1 requires articulated_contact_response='propagation'"
+        }
+        if let floor = options.closureDirectPivotFloor, !floor.isFinite || floor < 0 {
+            return "closureDirectPivotFloor must be finite and nonnegative"
+        }
         if !contactShapeAngularFriction.isEmpty && (contactShapeAngularFriction.count != contactBodyOfShape.count
             || contactShapeAngularFriction.contains { !$0.x.isFinite || !$0.y.isFinite || $0.x < 0 || $0.y < 0 }) {
             return "external angular friction requires finite, nonnegative coefficients per shape"
@@ -166,7 +176,7 @@ extension SteelModel {
         if !options.contactWarmStartDecay.isFinite || options.contactWarmStartDecay < 0 {
             return "contact_warmstart_decay must be finite and nonnegative"
         }
-        if options.nesterovMomentum && response != .immediate {
+        if options.nesterovMomentum && response != .immediate && !allowPropagationNesterov {
             return "nesterov_momentum requires articulated_contact_response='immediate' in serial solve mode (use solve_mode='colored' with contact_response='propagation' or 'auto' for colored Nesterov)"
         }
         if options.observables.contains(.bodyParentForce) {
@@ -181,7 +191,7 @@ extension SteelModel {
             {
                 return "closureDirectRefinements and closureDirectResponseRefinements must be in 0...64"
             }
-            let pivotFloor = 1.0e-4 * min(Float(1.0), options.closureDirectEps / 1.0e-3)
+            let pivotFloor = options.effectiveClosureDirectPivotFloor
             if !options.closureDirectPivotShift.isFinite || options.closureDirectPivotShift <= pivotFloor {
                 return "closureDirectPivotShift (\(options.closureDirectPivotShift)) must be finite and greater than the pivot floor (\(pivotFloor))"
             }

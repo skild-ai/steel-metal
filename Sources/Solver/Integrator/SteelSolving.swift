@@ -53,6 +53,15 @@ public protocol SteelSolving: AnyObject {
     /// controls, and returns when they are done. A solver that detects contacts once a frame does
     /// so at the start of each; to the others a frame is only so many steps.
     func advance(frames: Int, substeps: Int, dt: Float) throws
+    /// Advances one frame of `substeps` solver steps of `dt` seconds each, calling `prepareStep`
+    /// before each substep to populate `state`'s controls. Solvers that support GPU staging submit
+    /// all substeps in one command buffer.
+    func advanceFrame(
+        substeps: Int, dt: Float, state: inout SteelState,
+        prepareStep: (_ step: Int, _ state: inout SteelState) -> Bool
+    ) throws
+    /// Whether `advanceFrame(substeps:dt:state:prepareStep:)` batches all substeps into one submission.
+    var supportsBatchedFrameControls: Bool { get }
     /// Copies the joint coordinates, the joint rates and the time into `state`; its controls are
     /// left alone.
     func download(into state: inout SteelState)
@@ -81,6 +90,22 @@ public protocol SteelSolving: AnyObject {
     var brokenClosureCount: Int { get }
     /// Where contacts come from, in words.
     var contactPath: String { get }
+}
+
+public extension SteelSolving {
+    var supportsBatchedFrameControls: Bool { false }
+
+    func advanceFrame(
+        substeps: Int, dt: Float, state: inout SteelState,
+        prepareStep: (_ step: Int, _ state: inout SteelState) -> Bool
+    ) throws {
+        for step in 0..<substeps {
+            if prepareStep(step, &state) {
+                try uploadControls(state)
+            }
+            try advance(frames: 1, substeps: 1, dt: dt)
+        }
+    }
 }
 
 /// Backend used to run a loaded scene.
@@ -312,6 +337,8 @@ private final class ResidentStepper: SteelSolving {
     /// The resident state has no time of its own.
     private var time: Double
     private(set) var peakRowDemand = 0
+    private var controlStaging: MTLBuffer?
+    private var stagedBodyWrenches = false
 
     init(
         model: SteelModel, state: SteelState, options: SteelOptions, capacity: SteelCapacity, contacts: RigidContactBinding?,
@@ -334,11 +361,74 @@ private final class ResidentStepper: SteelSolving {
     var worldCount: Int { model.worldCount }
     var bodiesPerWorld: Int { model.bodyCount / max(model.worldCount, 1) }
 
+    var supportsBatchedFrameControls: Bool { true }
+
     func advance(frames: Int, substeps: Int, dt: Float) throws {
         peakRowDemand = 0
         defer { peakRowDemand = solver.lastRunRowDemand.max() ?? 0 }
         try solver.run(steps: frames * substeps, dt: dt)
         time += Double(frames * substeps) * Double(dt)
+    }
+
+    func advanceFrame(
+        substeps: Int, dt: Float, state: inout SteelState,
+        prepareStep: (_ step: Int, _ state: inout SteelState) -> Bool
+    ) throws {
+        guard substeps > 0 else { return }
+        peakRowDemand = 0
+        defer { peakRowDemand = solver.lastRunRowDemand.max() ?? 0 }
+        let dofBytes = model.dofCount * MemoryLayout<Float>.stride
+        let hasWrenches = !state.bodyWrenches.isEmpty
+        let copyBytes =
+            hasWrenches
+            ? (model.dofCount * 3 + model.bodyCount * 6) * MemoryLayout<Float>.stride
+            : model.dofCount * 3 * MemoryLayout<Float>.stride
+        let strideBytes = ((max(copyBytes, 16) + 15) / 16) * 16
+        let totalBytes = substeps * strideBytes
+        if controlStaging == nil || controlStaging!.length < totalBytes {
+            guard let buf = solver.device.makeBuffer(length: totalBytes, options: .storageModeShared) else {
+                throw SteelMetalRunError.scratchAllocationFailed(name: "resident control staging", bytes: totalBytes)
+            }
+            controlStaging = buf
+        }
+        let staging = controlStaging!
+        let base = staging.contents()
+        for step in 0..<substeps {
+            _ = prepareStep(step, &state)
+            let dst = base + step * strideBytes
+            if dofBytes > 0 {
+                state.targetPos.withUnsafeBytes { raw in
+                    if let p = raw.baseAddress { dst.copyMemory(from: p, byteCount: dofBytes) }
+                }
+                state.targetVel.withUnsafeBytes { raw in
+                    if let p = raw.baseAddress { (dst + dofBytes).copyMemory(from: p, byteCount: dofBytes) }
+                }
+                state.appliedTau.withUnsafeBytes { raw in
+                    if let p = raw.baseAddress { (dst + 2 * dofBytes).copyMemory(from: p, byteCount: dofBytes) }
+                }
+            }
+            if hasWrenches {
+                let wrenchBytes = model.bodyCount * 6 * MemoryLayout<Float>.stride
+                state.bodyWrenches.withUnsafeBytes { raw in
+                    if let p = raw.baseAddress { (dst + 3 * dofBytes).copyMemory(from: p, byteCount: wrenchBytes) }
+                }
+            }
+        }
+        if hasWrenches != stagedBodyWrenches {
+            try solver.uploadControls(state)
+            stagedBodyWrenches = hasWrenches
+        }
+        try solver.runWithIdempotentInputCopy(steps: substeps, dt: dt) { command, residentState, step in
+            guard copyBytes > 0 else { return }
+            guard let blit = command.makeBlitCommandEncoder() else {
+                throw SteelMetalRunError.commandEncoderUnavailable
+            }
+            blit.copy(
+                from: staging, sourceOffset: step * strideBytes,
+                to: residentState.controls, destinationOffset: 0, size: copyBytes)
+            blit.endEncoding()
+        }
+        time += Double(substeps) * Double(dt)
     }
 
     func download(into state: inout SteelState) {
@@ -355,10 +445,12 @@ private final class ResidentStepper: SteelSolving {
 
     func uploadControls(_ state: SteelState) throws {
         try solver.uploadControls(state)
+        stagedBodyWrenches = !state.bodyWrenches.isEmpty
     }
 
     func upload(_ state: SteelState) throws {
         try solver.upload(state)
+        stagedBodyWrenches = !state.bodyWrenches.isEmpty
         time = state.time
     }
 

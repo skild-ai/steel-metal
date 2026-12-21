@@ -274,6 +274,59 @@ struct ColoredMeshPairs {
     }
 };
 
+static_assert(meshReductionSlots == 240u, "ColoredSolver mesh chunk scratch slot count");
+constant uint meshChunkMaxSimdGroups = meshMaxSimdGroups;
+
+// Pass 1 of mesh-mesh pairs: dedicated lightweight kernel without `rows[MESH_MANIFOLD_CAPACITY]`
+// (saves 9.6 KB TG memory) or triangle-convex / plane paths, so multiple threadgroups stay
+// resident per core and compile fast.
+kernel void mesh_sdf_chunks(device const float4* scene_f [[buffer(0)]],
+                            device const uint* scene_u [[buffer(1)]],
+                            device const float4* poses [[buffer(2)]],
+                            device const float4* twists [[buffer(3)]],
+                            device atomic_uint* counters [[buffer(4)]],
+                            device const uint2* pairs [[buffer(5)]],
+                            device float4* raw [[buffer(6)]],
+                            constant StepParams& params [[buffer(15)]],
+                            uint3 group [[threadgroup_position_in_grid]],
+                            uint3 grid [[threadgroups_per_grid]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint width [[threads_per_simdgroup]],
+                            uint simd_group [[simdgroup_index_in_threadgroup]],
+                            uint simd_groups [[simdgroups_per_threadgroup]],
+                            device const MeshSDFCollider* fields [[buffer(21)]],
+                            device const float* distances [[buffer(22)]],
+                            device const float4* samples [[buffer(23)]],
+                            device uint2* chunkScratch [[buffer(24)]],
+                            constant ulong* planeStrides [[buffer(20)]]) {
+    const ColoredMeshPairs adapter{ColoredPackedScene{
+        batch_const_plane(scene_f, planeStrides[0], group.z),
+        batch_const_plane(scene_u, planeStrides[1], group.z),
+        batch_const_plane(poses, planeStrides[2], group.z),
+        batch_const_plane(twists, planeStrides[3], group.z), params,
+        batch_const_plane(pairs, planeStrides[5], group.z),
+        batch_plane(counters, planeStrides[4], group.z),
+        batch_plane(raw, planeStrides[6], group.z)}};
+    chunkScratch = batch_plane(chunkScratch, planeStrides[24], group.z);
+    const uint pairCount = min(load(&adapter.scene.counters[0]), uint(MAXP));
+    const uint pair = group.x;
+    if (pair >= pairCount) return;
+    const uint2 shapes = adapter.scene.pair_shapes(pair);
+    if (!adapter.is_mesh(shapes.x) || !adapter.is_mesh(shapes.y)) return;
+    threadgroup atomic_uint bins[meshChunkMaxSimdGroups * meshReductionSlots];
+    threadgroup uint winners[2u * meshReductionSlots];
+    const MeshQueryData data = adapter.query_data(fields, distances, samples);
+    const uint groups = min(simd_groups, meshChunkMaxSimdGroups);
+    if (simd_group >= groups) return;
+    const bool swap = adapter.order_key(shapes.x) > adapter.order_key(shapes.y);
+    const uint sa = swap ? shapes.y : shapes.x, sb = swap ? shapes.x : shapes.y;
+    const MeshSDFPair query{adapter.shape_at(sa), adapter.shape_at(sb), adapter.scene.query_collider(sa),
+                            adapter.scene.query_collider(sb)};
+    meshPairEdgeChunk(query, adapter.candidate_threshold(sa, sb), adapter.surface_margin(sa, sb), data,
+                      adapter.scene, lane, width, simd_group, groups, group.y, grid.y, bins, winners,
+                      chunkScratch + 1u + (pair * grid.y + group.y) * meshReductionSlots);
+}
+
 kernel void narrow_phase(device const float4* scene_f [[buffer(0)]],
                          device const uint* scene_u [[buffer(1)]],
                          device const float4* poses [[buffer(2)]],
@@ -292,6 +345,7 @@ kernel void narrow_phase(device const float4* scene_f [[buffer(0)]],
                          device const MeshSDFCollider* fields [[buffer(21)]],
                          device const float* distances [[buffer(22)]],
                          device const float4* samples [[buffer(23)]],
+                         device uint2* chunkScratch [[buffer(24)]],
                          constant ulong* planeStrides [[buffer(20)]]) {
     const ColoredMeshPairs adapter{ColoredPackedScene{
         batch_const_plane(scene_f, planeStrides[0], group.z),
@@ -301,24 +355,33 @@ kernel void narrow_phase(device const float4* scene_f [[buffer(0)]],
         batch_const_plane(pairs, planeStrides[5], group.z),
         batch_plane(counters, planeStrides[4], group.z),
         batch_plane(raw, planeStrides[6], group.z)}};
+    chunkScratch = batch_plane(chunkScratch, planeStrides[24], group.z);
     const uint pairCount = min(load(&adapter.scene.counters[0]), uint(MAXP));
-    // One threadgroup per pair; its SIMD groups split the pair's candidates (MeshContacts.metal).
+    // One threadgroup per pair merges chunk winners from `mesh_sdf_chunks` or runs single-group mesh queries.
     threadgroup atomic_uint bins[meshMaxSimdGroups * meshReductionSlots];
     threadgroup uint winners[3u * meshReductionSlots];
     threadgroup MeshContactRow rows[MESH_MANIFOLD_CAPACITY];
     const MeshQueryData data = adapter.query_data(fields, distances, samples);
+    const uint groups = min(simd_groups, meshMaxSimdGroups);
+    const uint2 split = chunkScratch[0];
     for (uint pair = group.x; pair < pairCount; pair += params.narrow_groups) {
         const uint2 shapes = adapter.scene.pair_shapes(pair);
-        if (!adapter.is_mesh(shapes.x) && !adapter.is_mesh(shapes.y)) continue;
+        const bool meshA = adapter.is_mesh(shapes.x), meshB = adapter.is_mesh(shapes.y);
+        if (!meshA && !meshB) continue;
         // The lower geometry kind is shape A.
         const bool swap = adapter.order_key(shapes.x) > adapter.order_key(shapes.y);
         const uint sa = swap ? shapes.y : shapes.x, sb = swap ? shapes.x : shapes.y;
         const MeshSDFPair query{adapter.shape_at(sa), adapter.shape_at(sb), adapter.scene.query_collider(sa),
                                 adapter.scene.query_collider(sb)};
         MeshContactOutput found{rows, 0u, float3(0)};
-        meshPairContacts(query, adapter.candidate_threshold(sa, sb), adapter.surface_margin(sa, sb), data,
-                         adapter.scene, lane, width, simd_group, min(simd_groups, meshMaxSimdGroups), found, bins,
-                         winners);
+        if (meshA && meshB && pair < split.x && split.y > 1u) {
+            meshPairContactsFromChunks(query, adapter.candidate_threshold(sa, sb), adapter.surface_margin(sa, sb),
+                                       data, adapter.scene, lane, width, simd_group, groups, split.y,
+                                       chunkScratch + 1u + pair * split.y * meshReductionSlots, found, winners);
+        } else {
+            meshPairContacts(query, adapter.candidate_threshold(sa, sb), adapter.surface_margin(sa, sb), data,
+                             adapter.scene, lane, width, simd_group, groups, found, bins, winners);
+        }
         const uint seed = hash(sa * 7919u + sb * 104729u);
         for (uint i = thread_in_group.x; i < found.count; i += group_size.x) {
             const MeshContactRow row = rows[i];

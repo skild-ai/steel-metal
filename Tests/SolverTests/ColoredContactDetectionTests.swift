@@ -363,6 +363,74 @@ final class ColoredContactDetectionTests: XCTestCase {
         }
     }
 
+    func testReductionHashTablePreservesDistinctGridCellsAndEliminatesClusterInteriors() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        func compareHashVsLinear(_ input: ColoredSceneInput) throws -> (ColoredSolver, ColoredSolver) {
+            let packed = try ColoredScenePacker.pack(input)
+            XCTAssertGreaterThan(packed.constants["RH"] ?? 0, 0)
+            var linear = packed
+            linear.constants["RH"] = 0
+            let hashed = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+            let reference = try ColoredSolver(scene: linear, device: device, keepsGPUWarm: false)
+            hashed.detectsContactsEverySubstep = true
+            reference.detectsContactsEverySubstep = true
+            try compareFrame(hashed, reference)
+            return (hashed, reference)
+        }
+
+        // 1. 120 distinct packed cells centered around the body COM:
+        //    cx = -29 + 8*i (packed cx+32 = 3 + 8*i, i in 0..<8), cy = -8 + j (packed cy+32 = 24 + j, j in 0..<15).
+        //    Tests high-bit mixing of cy (bits 11..16) before masking by (rh - 1) against linear scan (RH = 0).
+        var gridInput = ColoredSceneInput(name: "reduction-grid-120")
+        gridInput.gravity = .zero
+        gridInput.substeps = 1
+        gridInput.options.contactReductionPolicy = .spatialExtremes
+        gridInput.options.bodyPairCellSize = 0.06
+        gridInput.options.maxContacts = 256
+        gridInput.bodies = [body(at: SIMD3(0, 0, 0.049))]
+        var plane = ColoredSceneInput.plane(friction: 0)
+        plane.group = 1
+        gridInput.shapes = [plane]
+        let cell = 0.06
+        for i in 0..<8 {
+            let cx = Double(-29 + 8 * i)
+            for j in 0..<15 {
+                let cy = Double(-8 + j)
+                var s = gridInput.sphere(body: 0, pose: .init(position: SIMD3((cx + 0.5) * cell, (cy + 0.5) * cell, 0)), radius: 0.05, friction: 0)
+                s.group = 1
+                gridInput.shapes.append(s)
+            }
+        }
+        let (gridSolver, gridRef) = try compareHashVsLinear(gridInput)
+        XCTAssertEqual(gridSolver.statistics.peakDetectedContacts, 120)
+        XCTAssertEqual(gridSolver.propagationContactColors().flatMap { $0 }.count, 120)
+        XCTAssertEqual(gridSolver.propagationContactColors(), gridRef.propagationContactColors())
+
+        // 2. 80 contacts sharing one spatial cell in a single large unit (> 64 contacts) to exercise
+        //    the hash-table probe path and verify a single canonical leader eliminates interior points.
+        var clusterInput = ColoredSceneInput(name: "reduction-cluster-80")
+        clusterInput.gravity = .zero
+        clusterInput.substeps = 1
+        clusterInput.options.contactReductionPolicy = .spatialExtremes
+        clusterInput.options.bodyPairCellSize = 1
+        clusterInput.options.maxContacts = 256
+        clusterInput.bodies = [body(at: SIMD3(0, 0, 0.049))]
+        clusterInput.shapes = [plane]
+        for k in 0..<80 {
+            let x = 0.001 + Double(k % 10) * 0.002
+            let y = 0.001 + Double(k / 10) * 0.002
+            var s = clusterInput.sphere(body: 0, pose: .init(position: SIMD3(x, y, 0)), radius: 0.05, friction: 0)
+            s.group = 1
+            clusterInput.shapes.append(s)
+        }
+        let (clusterSolver, clusterRef) = try compareHashVsLinear(clusterInput)
+        XCTAssertEqual(clusterSolver.statistics.peakDetectedContacts, 80)
+        let clusterSurvivors = clusterSolver.propagationContactColors().flatMap { $0 }.count
+        XCTAssertLessThanOrEqual(clusterSurvivors, 7)
+        XCTAssertGreaterThanOrEqual(clusterSurvivors, 4)
+        XCTAssertEqual(clusterSolver.propagationContactColors(), clusterRef.propagationContactColors())
+    }
+
     func testContactOrderAcrossTheLocalRefreshRunLimit() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let cutoff = ColoredStepCode.refreshRunsPerThread * ColoredStepCode.refreshThreads

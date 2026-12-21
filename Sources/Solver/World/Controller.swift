@@ -30,11 +30,17 @@ public protocol Controller: AnyObject {
 
     /// Writes the commands for the control step that starts at `time.time`.
     func control(_ time: ControlTime, state: ControlState, commands: ControlCommands)
+
+    /// Whether `control(_:state:commands:)` requires fresh GPU state between substeps of a single
+    /// frame. Returning `false` allows a driver to stage all substeps of a frame from the frame-start
+    /// state and submit the entire frame in one command buffer.
+    var requiresPerSubstepState: Bool { get }
 }
 
 extension Controller {
     /// Stateless controllers that drive any layout need no preparation.
     public func prepare(for layout: ControlLayout) throws {}
+    public var requiresPerSubstepState: Bool { true }
 }
 
 /// The shape of the arrays a controller reads and writes. Every array is world-major: element

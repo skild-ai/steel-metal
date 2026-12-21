@@ -258,7 +258,7 @@ public struct ColoredShaders {
         try function(stage, kernel: stage.kernel, device: device)
     }
 
-    func function(_ stage: ColoredStage, kernel: String, device: MTLDevice) throws -> MTLFunction {
+    func library(_ stage: ColoredStage, device: MTLDevice) throws -> MTLLibrary {
         let options = MTLCompileOptions()
         options.languageVersion = .version3_1
         // Fast math is always on for this backend.
@@ -274,19 +274,21 @@ public struct ColoredShaders {
         }
         options.preprocessorMacros?["MESH_SDF_PASS"] = (stage.usesMeshSDF ? "1u" : "0u") as NSString
         options.preprocessorMacros?["BUILD_MANIFOLDS"] = (stage == .buildManifolds ? "1u" : "0u") as NSString
-        // The packed narrow phase keeps the historical colored GJK contract (SupportMapping.metal).
+        // The packed narrow phase keeps the historical colored GJK contract (SupportMapping.metal),
+        // leaving NPC_COLD as __attribute__((noinline)) so binaries and compile times stay compact.
         if !stage.usesMeshSDF {
             options.preprocessorMacros?["NPC_GJK_PROVEN_SEPARATION"] = "0" as NSString
-            // Inlined as before: a called recovery routine rounds differently under fast math.
-            options.preprocessorMacros?["NPC_COLD"] = "inline" as NSString
         }
-        let library: MTLLibrary
         do {
-            library = try device.makeLibrary(source: source(of: stage), options: options)
+            return try device.makeLibrary(source: source(of: stage), options: options)
         } catch {
             throw ColoredShaderError.compile(stage: stage, message: "\(error)")
         }
-        guard let function = library.makeFunction(name: kernel) else {
+    }
+
+    func function(_ stage: ColoredStage, kernel: String, device: MTLDevice) throws -> MTLFunction {
+        let lib = try library(stage, device: device)
+        guard let function = lib.makeFunction(name: kernel) else {
             throw ColoredShaderError.missingKernel(stage)
         }
         return function

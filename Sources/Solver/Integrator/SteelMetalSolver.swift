@@ -6,6 +6,7 @@ import Metal
 import simd
 import Scene
 import Collision
+import Utils
 
 /// A valid Steel model that exceeds a fixed Metal kernel resource limit.
 /// Such a model may require `SteelCPUSolver`; runtime/compilation
@@ -142,7 +143,7 @@ public final class SteelMetalSolver {
     /// Positive for private one-lane worlds, zero for cooperative worlds.
     let serialWorldDofs: Int
     private let cooperativeLambdaBytes: Int
-    private static let closureScratchBytes = 48 * MemoryLayout<Float>.stride
+    private let closureScratchBytes: Int
 
     private static func alignedFloatBytes(_ count: Int) -> Int {
         (count * MemoryLayout<Float>.stride + 15) / 16 * 16
@@ -183,6 +184,7 @@ public final class SteelMetalSolver {
     let publishPrescribedMotion: MTLComputePipelineState?
     let publishLinkRotations: MTLComputePipelineState
     let dynamics: MTLComputePipelineState
+    let dynamicsTG: MTLComputePipelineState?
     struct MassFactorDispatch {
         let pipeline: MTLComputePipelineState
         var count: Int
@@ -625,6 +627,7 @@ public final class SteelMetalSolver {
         var contactWarmStart: UInt32 = 1
         var convergenceEpsilon: Float = 0
         var closureEigenbasis: UInt32 = 0
+        var propagationInterval: UInt32 = 1
     }
 
     struct XFormGPU {
@@ -649,7 +652,7 @@ public final class SteelMetalSolver {
     var bRunDiagnostics: MTLBuffer
     /// The integrator skips articulations marked asleep.
     let bArtAsleep, bSleepState, bSleepQuietPose: MTLBuffer
-    let updateSleep: MTLComputePipelineState
+    let updateSleep, updateSleepTG: MTLComputePipelineState
     private var hadSleepEnabled = false
     var bClosureRowStart, bClosureFactors: MTLBuffer
     var bMomentumHistory: MTLBuffer?
@@ -820,7 +823,9 @@ public final class SteelMetalSolver {
         {
             throw SteelConfigurationError.unsupported(reason)
         }
-        if let reason = model.serialOptionsUnsupportedReason(options, response: articulatedContactResponse) {
+        if let reason = model.serialOptionsUnsupportedReason(
+            options, response: articulatedContactResponse, allowPropagationNesterov: rodTreeEligible)
+        {
             throw SteelConfigurationError.unsupported(reason)
         }
         if rodTree != nil, let reason = SteelMetalRodTree.unsupportedRuntimeOptionReason(options) {
@@ -907,24 +912,27 @@ public final class SteelMetalSolver {
         }
         // Measurement override (Documentation/Modes.md): STEEL_WORLD_LANES = 8, 16 or 32.
         let worldDofs = model.dofCount / max(model.worldCount, 1)
-        let perWorldBase = Self.alignedFloatBytes(worldDofs) + Self.closureScratchBytes
+        let defaultClosureScratchBytes = 48 * MemoryLayout<Float>.stride
+        let defaultPerWorldBase = Self.alignedFloatBytes(worldDofs) + defaultClosureScratchBytes
         if let requested = ProcessInfo.processInfo.environment["STEEL_WORLD_LANES"] {
             guard let lanes = Int(requested), [8, 16, 32].contains(lanes) else {
                 preconditionFailure("STEEL_WORLD_LANES must be 8, 16 or 32, not \(requested)")
             }
             // Use a full SIMD group if the requested worlds cannot share one group's velocity scratch.
-            worldLanes = perWorldBase * (32 / lanes) <= dev.maxThreadgroupMemoryLength ? lanes : 32
+            worldLanes = defaultPerWorldBase * (32 / lanes) <= dev.maxThreadgroupMemoryLength ? lanes : 32
         } else {
             worldLanes = 32
         }
         // Independent immediate updates share one world's on-chip velocity. Keep
         // the existing batch packing and single-articulation specializations.
-        // Each worker needs 12 closure scratch floats. The shader also
-        // uses this storage for per-world reductions between phases.
-        let maxWorkers = Self.closureScratchBytes / (12 * MemoryLayout<Float>.stride)
+        // Each worker needs 12 closure scratch floats. Small batches with many
+        // articulations use up to 8 SIMD groups (256 threads) per world.
+        let maxWorkers = model.worldCount <= 16 ? 8 : 4
         let width = min(maxWorkers, model.articulationCount / max(1, model.worldCount))
         colorGroups = configuration.solveMode == .colored && serialWorldDofs == 0 && worldLanes == 32
             ? max(1, width) : 1
+        closureScratchBytes = max(48, 12 * colorGroups) * MemoryLayout<Float>.stride
+        let perWorldBase = Self.alignedFloatBytes(worldDofs) + closureScratchBytes
         let remaining = dev.maxThreadgroupMemoryLength / (32 / worldLanes) - perWorldBase
         let cachedRowLimit = max(remaining / 16, 0) * 4
         cooperativeLambdaBytes = capacity.maxRowsPerWorld <= cachedRowLimit
@@ -964,7 +972,7 @@ public final class SteelMetalSolver {
         // The serial kernel declares this threadgroup argument even when
         // no closure row is active. Metal validation requires its binding.
         let worldDofLimit = max(
-            (dev.maxThreadgroupMemoryLength - Self.closureScratchBytes)
+            (dev.maxThreadgroupMemoryLength - closureScratchBytes)
                 / MemoryLayout<Float>.stride,
             0)
         guard articulatedContactResponse == .propagation || worldDofs <= worldDofLimit else {
@@ -1043,6 +1051,15 @@ public final class SteelMetalSolver {
         var compileObservations: (() throws -> MTLLibrary)?
         var compileConstraintPullback: ((Bool) throws -> MTLLibrary)?
         let warmClosures = options.closureWarmStart && !model.closureBodyA.isEmpty
+        let deferSingleWorldClosures = model.worldCount == 1 && model.closureBodyA.count > 1
+        let groupedSet = Set(groupedArticulations)
+        let allMultiLinkGrouped = (0..<model.articulationCount).allSatisfy { a in
+            (model.articulationJointStart[a + 1] - model.articulationJointStart[a]) <= 1
+                || groupedSet.contains(UInt32(a))
+        }
+        let useDynamicsTG = assemblesMassInThreadgroup && dynamicsJoints <= 64 && allMultiLinkGrouped
+            && !hasCables && !hasJointFrictionLoad && !hasGeneralJoints && !hasClosureRotors
+            && !supportsPrescription && !hasVelocityLimits && observables.isEmpty && !largeDynamics
         let library = try Self.makeLibrary(
             device: dev, maxRows: capacity.maxRowsPerWorld,
             blockDofs: dynamicsBlockDofs, serialWorldDofs: dynamicsWorldDofs,
@@ -1060,6 +1077,7 @@ public final class SteelMetalSolver {
             hasPassiveMaterial: hasCompiledPassiveMaterial,
             hasPropagation: articulatedContactResponse == .propagation, hasAdhesion: adhesive, hasArticulatedTorsion: torsion,
             hasClosureDirect: closureDirectPlan != nil,
+            deferSingleWorldClosures: deferSingleWorldClosures,
             hasShapeAngularFriction: shapeAngular, hasCompoundPatches: compounds, predictsContacts: options.speculativeContactGapMax != nil,
             hasVelocityLimits: hasVelocityLimits, hasLimitedDrive: hasCompiledLimitedDrive, observables: observables,
             coupledFrictionMode: options.frictionModel.coupledMode, factorRows: factorRows,
@@ -1067,35 +1085,79 @@ public final class SteelMetalSolver {
             longestFactorRow: longestFactorRow, capture: { compileObservations = $0 }, captureConstraintPullback: { compileConstraintPullback = $0 })
         self.makeConstraintPullbackLibrary = compileConstraintPullback
         observationLibrary = observables.isEmpty ? compileObservations : nil
-        func pipeline(_ name: String) throws -> MTLComputePipelineState {
-            try dev.makeLabeledPipeline(library.makeFunction(name: name)!)
+        // Compile every required compute pipeline in parallel across CPU cores so warm and cold
+        // startup overlap XPC/compiler work instead of serializing ~35-45 pipeline creations.
+        var pipelineNames: [String] = [
+            "steel_device_contact_params", "steel_publish_motion", "steel_update_sleep", "steel_update_sleep_tg",
+            "steel_publish_link_rotations", "steel_dynamics",
+            "steel_contacts", "steel_contacts_capture_local", "steel_contacts_refresh",
+            "steel_contacts_gate", "steel_external_contacts",
+            "steel_reduce_primitive_manifold", "steel_reduce_support_polygon",
+            "steel_reduce_contacts", "steel_build_rows",
+            "steel_pair_count", "steel_pair_scan",
+            "steel_friction_patch_fill", "steel_friction_patch_finish",
+            "steel_response", "steel_row_dispatch_args", "steel_prepare_closures",
+            "steel_velocity_rhs", "steel_gs_solve", "steel_solve_plan",
+            "steel_copy_dofs", "steel_integrate",
+            "steel_warm_seed", "steel_warm_clear_active_history", "steel_warm_store",
+            "steel_fill_zero", "steel_fill_zero_unless_grown",
+        ]
+        if useDynamicsTG { pipelineNames.append("steel_dynamics_tg") }
+        if !model.kinematicRotations.isEmpty { pipelineNames.append("steel_publish_prescribed_motion") }
+        if observables.contains(.bodyParentForce) { pipelineNames.append("steel_parent_wrenches") }
+        let groupedMassName = sparseMassPlan == nil ? "steel_group_mass_factor" : "steel_sparse_mass_factor"
+        if !groupedArticulations.isEmpty { pipelineNames.append(groupedMassName) }
+        if options.speculativeContactGapMax != nil { pipelineNames.append("steel_predict_contacts") }
+        if model.worldCount == 1 && model.closureBodyA.count > 1 { pipelineNames.append("steel_fill_closure_rows") }
+        if torsion { pipelineNames.append("steel_articulated_torsion") }
+        if compounds {
+            pipelineNames += ["steel_compound_order", "steel_compound_build", "steel_compound_link", "steel_compound_save"]
         }
-        deviceContactParams = try pipeline("steel_device_contact_params")
-        publishMotion = try pipeline("steel_publish_motion")
-        updateSleep = try pipeline("steel_update_sleep")
-        publishPrescribedMotion = model.kinematicRotations.isEmpty ? nil : try pipeline("steel_publish_prescribed_motion")
-        publishLinkRotations = try pipeline("steel_publish_link_rotations")
-        dynamics = try pipeline("steel_dynamics")
-        parentWrenches = observables.contains(.bodyParentForce) ? try pipeline("steel_parent_wrenches") : nil
-        groupedMassFactor = groupedArticulations.isEmpty ? nil : try MassFactorDispatch(
-            pipeline: pipeline(sparseMassPlan == nil ? "steel_group_mass_factor" : "steel_sparse_mass_factor"),
+        if options.contactWarmStart {
+            pipelineNames += ["steel_newton_warm_store", "steel_newton_warm_seed"]
+        }
+        if serialWorldDofs > 0 && factorRows {
+            pipelineNames += ["steel_pack_rows", "steel_unpack_impulses"]
+        }
+        if warmClosures { pipelineNames.append("steel_store_closure_loads") }
+        if hasBreakableClosures { pipelineNames.append("steel_fracture_closures") }
+        let builtPipelines = try concurrentMap(pipelineNames.count) { index -> MTLComputePipelineState in
+            let name = pipelineNames[index]
+            if name == "steel_reduce_contacts" {
+                return try Self.reductionPipeline(device: dev, library: library)
+            }
+            return try dev.makeLabeledPipeline(library.makeFunction(name: name)!)
+        }
+        let pipelineMap = Dictionary(uniqueKeysWithValues: zip(pipelineNames, builtPipelines))
+        func pipeline(_ name: String) -> MTLComputePipelineState { pipelineMap[name]! }
+        deviceContactParams = pipeline("steel_device_contact_params")
+        publishMotion = pipeline("steel_publish_motion")
+        updateSleep = pipeline("steel_update_sleep")
+        updateSleepTG = pipeline("steel_update_sleep_tg")
+        publishPrescribedMotion = model.kinematicRotations.isEmpty ? nil : pipeline("steel_publish_prescribed_motion")
+        publishLinkRotations = pipeline("steel_publish_link_rotations")
+        dynamics = pipeline("steel_dynamics")
+        dynamicsTG = useDynamicsTG ? pipeline("steel_dynamics_tg") : nil
+        parentWrenches = observables.contains(.bodyParentForce) ? pipeline("steel_parent_wrenches") : nil
+        groupedMassFactor = groupedArticulations.isEmpty ? nil : MassFactorDispatch(
+            pipeline: pipeline(groupedMassName),
             count: groupedArticulations.count, sparseWarps: sparseMassPlan?.warpsPerGroup ?? 0)
-        contacts = try pipeline("steel_contacts")
-        contactsCaptureLocal = try pipeline("steel_contacts_capture_local")
-        contactsRefresh = try pipeline("steel_contacts_refresh")
-        contactsGate = try pipeline("steel_contacts_gate")
-        externalContacts = try pipeline("steel_external_contacts")
-        reducePrimitiveManifold = try pipeline("steel_reduce_primitive_manifold")
-        reduceSupportPolygon = try pipeline("steel_reduce_support_polygon")
-        predictContactsKernel = options.speculativeContactGapMax == nil ? nil : try pipeline("steel_predict_contacts")
+        contacts = pipeline("steel_contacts")
+        contactsCaptureLocal = pipeline("steel_contacts_capture_local")
+        contactsRefresh = pipeline("steel_contacts_refresh")
+        contactsGate = pipeline("steel_contacts_gate")
+        externalContacts = pipeline("steel_external_contacts")
+        reducePrimitiveManifold = pipeline("steel_reduce_primitive_manifold")
+        reduceSupportPolygon = pipeline("steel_reduce_support_polygon")
+        predictContactsKernel = options.speculativeContactGapMax == nil ? nil : pipeline("steel_predict_contacts")
         reductionLibrary = library
-        reduceContacts = try Self.reductionPipeline(device: dev, library: library)
-        buildRows = try pipeline("steel_build_rows")
+        reduceContacts = pipeline("steel_reduce_contacts")
+        buildRows = pipeline("steel_build_rows")
         fillClosureRows = model.worldCount == 1 && model.closureBodyA.count > 1
-            ? try pipeline("steel_fill_closure_rows") : nil
-        pairCountK = try pipeline("steel_pair_count")
-        pairScanK = try pipeline("steel_pair_scan")
-        articulatedTorsionK = torsion ? try pipeline("steel_articulated_torsion") : nil
+            ? pipeline("steel_fill_closure_rows") : nil
+        pairCountK = pipeline("steel_pair_count")
+        pairScanK = pipeline("steel_pair_scan")
+        articulatedTorsionK = torsion ? pipeline("steel_articulated_torsion") : nil
         var localSparseContext: AnyObject? = nil
         var localSparseEntries: [(buffer: AnyObject, bytesPerRow: Int)] = []
         var localSparsePairSlotEntries: [(buffer: AnyObject, bytesPerSlot: Int)] = []
@@ -1165,15 +1227,15 @@ public final class SteelMetalSolver {
         } else {
             compoundPatches = nil
         }
-        frictionPatchFillK = try pipeline("steel_friction_patch_fill")
-        newtonWarmStore = options.contactWarmStart ? try pipeline("steel_newton_warm_store") : nil
-        newtonWarmSeed = options.contactWarmStart ? try pipeline("steel_newton_warm_seed") : nil
-        frictionPatchFinishK = try pipeline("steel_friction_patch_finish")
-        response = try pipeline("steel_response")
-        rowDispatchArgs = try pipeline("steel_row_dispatch_args")
-        prepareClosures = try pipeline("steel_prepare_closures")
-        velocityRhs = try pipeline("steel_velocity_rhs")
-        gsSolve = try pipeline("steel_gs_solve")
+        frictionPatchFillK = pipeline("steel_friction_patch_fill")
+        newtonWarmStore = options.contactWarmStart ? pipeline("steel_newton_warm_store") : nil
+        newtonWarmSeed = options.contactWarmStart ? pipeline("steel_newton_warm_seed") : nil
+        frictionPatchFinishK = pipeline("steel_friction_patch_finish")
+        response = pipeline("steel_response")
+        rowDispatchArgs = pipeline("steel_row_dispatch_args")
+        prepareClosures = pipeline("steel_prepare_closures")
+        velocityRhs = pipeline("steel_velocity_rhs")
+        gsSolve = pipeline("steel_gs_solve")
         if colorGroups > 1 {
             guard gsSolve.threadExecutionWidth == 32,
                 gsSolve.maxTotalThreadsPerThreadgroup >= 32 * colorGroups,
@@ -1183,23 +1245,20 @@ public final class SteelMetalSolver {
                     "colored immediate requires \(colorGroups) 32-lane SIMD groups and one world's scratch per threadgroup")
             }
         }
-        solvePlan = try pipeline("steel_solve_plan")
+        solvePlan = pipeline("steel_solve_plan")
         if serialWorldDofs > 0 && factorRows {
-            packRows = try pipeline("steel_pack_rows")
-            unpackImpulses = try pipeline("steel_unpack_impulses")
+            packRows = pipeline("steel_pack_rows")
+            unpackImpulses = pipeline("steel_unpack_impulses")
         }
-        copyDofs = try pipeline("steel_copy_dofs")
-        integrate = try pipeline("steel_integrate")
-        warmSeed = try pipeline("steel_warm_seed")
-        warmClearActiveHistory = try pipeline(
-            "steel_warm_clear_active_history")
-        warmStoreK = try pipeline("steel_warm_store")
-        storeClosureLoads = warmClosures ? try pipeline("steel_store_closure_loads") : nil
-        fractureK =
-            hasBreakableClosures
-            ? try pipeline("steel_fracture_closures") : nil
-        fillZero = try pipeline("steel_fill_zero")
-        fillZeroUnlessGrown = try pipeline("steel_fill_zero_unless_grown")
+        copyDofs = pipeline("steel_copy_dofs")
+        integrate = pipeline("steel_integrate")
+        warmSeed = pipeline("steel_warm_seed")
+        warmClearActiveHistory = pipeline("steel_warm_clear_active_history")
+        warmStoreK = pipeline("steel_warm_store")
+        storeClosureLoads = warmClosures ? pipeline("steel_store_closure_loads") : nil
+        fractureK = hasBreakableClosures ? pipeline("steel_fracture_closures") : nil
+        fillZero = pipeline("steel_fill_zero")
+        fillZeroUnlessGrown = pipeline("steel_fill_zero_unless_grown")
 
         func makeBuf<T>(_ data: [T], line: Int = #line) -> MTLBuffer {
             let byteCount = data.count * MemoryLayout<T>.stride
@@ -1235,7 +1294,6 @@ public final class SteelMetalSolver {
         bModel["worldGravity"] = gravityState.usesAuthored
             ? makeBuf(gravityByArticulation.map { SIMD4($0, 0) })
             : makeZeros(count: model.articulationCount, stride: MemoryLayout<SIMD4<Float>>.stride)
-        let groupedSet = Set(groupedArticulations)
         let rootFlags = model.articulationRootIsFree.enumerated().map {
             let a = $0.offset
             let spatialCable: Int32 = hasCables && model.articulationIsSpatialCable(a) ? 64 : 0
@@ -1376,16 +1434,38 @@ public final class SteelMetalSolver {
         }.map { UInt32($0) }
         if assemblesMassInThreadgroup && dynamicsJoints <= 64 {
             var depth = [Int32](repeating: 0, count: model.jointCount + model.articulationCount)
+            var childBuckets = [[Int32]](repeating: [], count: model.jointCount)
             for art in 0..<model.articulationCount {
                 let start = Int(model.articulationJointStart[art])
-                for j in start..<Int(model.articulationJointStart[art + 1]) where j != start {
+                let end = Int(model.articulationJointStart[art + 1])
+                for j in start..<end where j != start {
                     let parent = Int(model.jointAncestor[j])
                     // Even disjoint roots use the first link's COM as the motion origin.
                     depth[j] = parent < start ? 1 : depth[parent] + 1
                     depth[model.jointCount + art] = max(depth[model.jointCount + art], depth[j])
                 }
+                // Populate children in descending joint order so parallel backward RNEA/CRBA
+                // matches serial accumulation order identically.
+                for j in stride(from: end - 1, through: start, by: -1) {
+                    let parent = Int(model.jointAncestor[j])
+                    if parent >= start && parent < end {
+                        childBuckets[parent].append(Int32(j))
+                    }
+                }
             }
             bModel["publishJointDepth"] = makeBuf(depth)
+            var childCSR: [Int32] = []
+            childCSR.reserveCapacity(model.jointCount * 2 + 1)
+            var offset: Int32 = 0
+            for j in 0..<model.jointCount {
+                childCSR.append(offset)
+                offset += Int32(childBuckets[j].count)
+            }
+            childCSR.append(offset)
+            for j in 0..<model.jointCount {
+                childCSR.append(contentsOf: childBuckets[j])
+            }
+            bModel["dynamicsChildCSR"] = makeBuf(childCSR)
         }
         bModel["articulationOrder"] = makeBuf(articulationOrder)
         artLStartHost = lStart.map(Int.init)
@@ -1948,6 +2028,13 @@ public final class SteelMetalSolver {
             closureDirect = try SteelMetalClosureDirect(
                 device: dev, library: library, modelPlan: closureDirectPlan,
                 maxRowsPerWorld: capacity.maxRowsPerWorld, options: options)
+            var artClosureRep = [Int32](repeating: -1, count: max(model.articulationCount, 1))
+            for inst in closureDirectPlan.instances {
+                if let rep = inst.closureIndices.first, inst.articulation >= 0, inst.articulation < artClosureRep.count {
+                    artClosureRep[inst.articulation] = Int32(rep)
+                }
+            }
+            bModel["artClosureRep"] = makeBuf(artClosureRep)
         }
         sparseContextStorage = localSparseContext
         sparseRowEntries = localSparseEntries
@@ -1995,7 +2082,7 @@ public final class SteelMetalSolver {
         hasKinematicRotation: Bool = false,
         hasPassiveMaterial: Bool = false,
         hasPropagation: Bool = false,
-        hasAdhesion: Bool = false, hasArticulatedTorsion: Bool = false, hasClosureDirect: Bool = false, hasShapeAngularFriction: Bool = false, hasCompoundPatches: Bool = false, predictsContacts: Bool = false,
+        hasAdhesion: Bool = false, hasArticulatedTorsion: Bool = false, hasClosureDirect: Bool = false, deferSingleWorldClosures: Bool = false, hasShapeAngularFriction: Bool = false, hasCompoundPatches: Bool = false, predictsContacts: Bool = false,
         hasVelocityLimits: Bool = false, hasLimitedDrive: Bool = false, observables: SteelObservables = [],
         coupledFrictionMode: UInt32 = 0,
         factorRows: Bool = false,
@@ -2038,6 +2125,8 @@ public final class SteelMetalSolver {
             + "#define STEEL_HAS_KINEMATIC_BODIES \(hasKinematicBodies ? 1 : 0)\n"
             + "#define STEEL_SERIAL_WORLD_DOFS \(serialWorldDofs)\n"
             + "#define STEEL_DEVICE_SOLVE_LAMBDAS \(deviceSolveLambdas ? 1 : 0)\n"
+            + "#define STEEL_HAS_CLOSURE_DIRECT \(hasClosureDirect ? 1 : 0)\n"
+            + "#define STEEL_DEFER_SINGLE_WORLD_CLOSURES \(deferSingleWorldClosures ? 1 : 0)\n"
             + "#define STEEL_WARM_CLOSURES \(warmClosures ? 1 : 0)\n"
             + "#define STEEL_HAS_BREAKABLE_CLOSURES "
             + (hasBreakableClosures ? "1\n" : "0\n")
@@ -2230,7 +2319,8 @@ public final class SteelMetalSolver {
             budget.closureIterationsPerIteration)
         p.closureEigenbasis = (options.closureEigenbasis || options.closureDirectSolve) ? 1 : 0
         p.propagation = articulatedContactResponse == .propagation ? 1 : 0
-        p.nesterovMomentum = p.propagation == 0 && options.nesterovMomentum ? 1 : 0
+        p.propagationInterval = UInt32(clamping: max(options.propagationInterval, 1))
+        p.nesterovMomentum = (p.propagation == 0 || rodTree != nil) && options.nesterovMomentum ? 1 : 0
         p.massLoad = max(options.massMatrixRelativeLoad, 0)
         p.impactTargets = options.impactModel == .analyticTargets ? 1 : 0
         p.limitGap = options.jointLimitActivationGap
@@ -3141,13 +3231,15 @@ public final class SteelMetalSolver {
         if options.frictionModel.coupledMode != compiledCoupledFrictionMode {
             throw SteelConfigurationError.unsupported("the coupled friction mode is selected at solver construction")
         }
-        if let reason = model.serialOptionsUnsupportedReason(options, response: articulatedContactResponse) {
+        if let reason = model.serialOptionsUnsupportedReason(
+            options, response: articulatedContactResponse, allowPropagationNesterov: rodTree != nil)
+        {
             throw SteelConfigurationError.unsupported(reason)
         }
         if rodTree != nil, let reason = SteelMetalRodTree.unsupportedRuntimeOptionReason(options) {
             throw SteelConfigurationError.unsupported(reason)
         }
-        if options.nesterovMomentum && bMomentumHistory == nil {
+        if options.nesterovMomentum && bMomentumHistory == nil && rodTree == nil {
             throw SteelConfigurationError.unsupported("nesterov_momentum must be enabled at solver construction")
         }
         guard articulatedContactResponse == .immediate else { return }
@@ -3712,7 +3804,18 @@ public final class SteelMetalSolver {
             enc.setBuffer(bBodyQ, offset: 0, index: 28)
             enc.setBuffer(M("bodyInertia"), offset: 0, index: 29)
             enc.setBuffer(M("bodyMass"), offset: 0, index: 30)
-            dispatch(enc, updateSleep, threads: model.worldCount)
+            let perWorldArt = model.worldCount > 0 ? model.articulationCount / model.worldCount : 0
+            let perWorldPairs = model.worldCount > 0 ? activePairCount / model.worldCount : 0
+            if perWorldPairs >= 64 || perWorldArt >= 16 || model.worldCount <= 16
+                || (devicePairCount != nil && model.worldCount <= 64) {
+                let tg = min(128, updateSleepTG.maxTotalThreadsPerThreadgroup)
+                enc.setComputePipelineState(updateSleepTG)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: model.worldCount, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: tg, height: 1, depth: 1))
+            } else {
+                dispatch(enc, updateSleep, threads: model.worldCount)
+            }
             hadSleepEnabled = options.sleepEnabled
         }
 
@@ -3732,36 +3835,7 @@ public final class SteelMetalSolver {
                 pairBodyA: pairBodyA, pairBodyB: pairBodyB, worldPairStart: worldPairStart,
                 bindParams: bindPositionParameters)
             try splitStage("Steel integrate")
-            bindPositionParameters()
-            enc.setBuffer(M("artJointStart"), offset: 0, index: 1)
-            enc.setBuffer(M("artDofStart"), offset: 0, index: 2)
-            enc.setBuffer(M("artRootIsFree"), offset: 0, index: 3)
-            enc.setBuffer(M("jointType"), offset: 0, index: 4)
-            enc.setBuffer(M("jointParent"), offset: 0, index: 5)
-            enc.setBuffer(M("jointChild"), offset: 0, index: 6)
-            enc.setBuffer(M("jointQStart"), offset: 0, index: 7)
-            enc.setBuffer(M("jointQdStart"), offset: 0, index: 8)
-            enc.setBuffer(M("jointXc"), offset: 0, index: 9)
-            enc.setBuffer(M("bodyCom"), offset: 0, index: 10)
-            enc.setBuffer(bVOut, offset: 0, index: 11)
-            enc.setBuffer(bQ, offset: 0, index: 12)
-            enc.setBuffer(bQd, offset: 0, index: 13)
-            enc.setBuffer(bVOut, offset: 0, index: 14)
-            enc.setBuffer(M("artWorld"), offset: 0, index: 15)
-            enc.setBuffer(bRowCount, offset: 0, index: 16)
-            enc.setBuffer(bRunDiagnostics, offset: 0, index: 17)
-            enc.setBuffer(M("bodyInertia"), offset: 0, index: 18)
-            enc.setBuffer(M("dofParams"), offset: 0, index: 19)
-            enc.setBuffer(M("jointXp"), offset: 0, index: 20)
-            enc.setBuffer(bBodyQ, offset: 0, index: 21)
-            enc.setBuffer(bBodyComWorld, offset: 0, index: 22)
-            enc.setBuffer(bArtOrigin, offset: 0, index: 23)
-            enc.setBuffer(bJointS, offset: 0, index: 24)
-            enc.setBuffer(M("jointAncestor"), offset: 0, index: 25)
-            if let bCableJoints { enc.setBuffer(bCableJoints, offset: 0, index: 26) }
-            if let bCableState { enc.setBuffer(bCableState, offset: 0, index: 27) }
-            enc.setBuffer(bArtAsleep, offset: 0, index: 30)
-            dispatch(enc, integrate, threads: model.articulationCount)
+            rodTree.encodeIntegrate(encoder: enc, solver: self, bindParams: bindPositionParameters)
             if debugGroups { enc.popDebugGroup() }
             return enc
         }
@@ -3826,7 +3900,16 @@ public final class SteelMetalSolver {
         }
         if reused < dynamicsCount {
             enc.setBuffer(order, offset: reused * MemoryLayout<UInt32>.stride, index: 24)
-            dispatch(enc, dynamics, threads: dynamicsCount - reused, threadgroup: dynamicsSingleThreadgroup ? 1 : 0)
+            if let dynamicsTG, !partialRefresh, p.refreshMass == 2 {
+                enc.setBuffer(M("publishJointDepth"), offset: 0, index: 20)
+                enc.setBuffer(M("dynamicsChildCSR"), offset: 0, index: 23)
+                enc.setComputePipelineState(dynamicsTG)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: dynamicsCount, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+            } else {
+                dispatch(enc, dynamics, threads: dynamicsCount - reused, threadgroup: dynamicsSingleThreadgroup ? 1 : 0)
+            }
         }
         if runGroupFactor, groupedCount > 0, let massFactor {
             enc.setBuffer(groupedOrder, offset: 0, index: 24)
@@ -4052,6 +4135,10 @@ public final class SteelMetalSolver {
         enc.setBuffer(bRowSolveAux, offset: 0, index: 18)
         enc.setBuffer(bQdWork, offset: 0, index: 19)
         enc.setBuffer(bRowRhsU, offset: 0, index: 20)
+        if closureDirect != nil {
+            enc.setBuffer(bClosureRowStart, offset: 0, index: 21)
+            enc.setBuffer(M("artClosureRep"), offset: 0, index: 25)
+        }
         enc.setBuffer(M("artRootIsFree"), offset: 0, index: 22)
         if let scratch = bModel["largeResponseScratch"] { enc.setBuffer(scratch, offset: 0, index: 23) }
         let targetSlopes: MTLBuffer?
@@ -4161,8 +4248,12 @@ public final class SteelMetalSolver {
             if colorGroups > 1 {
                 enc.setBuffer(M("dofArticulation"), offset: 0, index: 8)
                 enc.setBuffer(bClosureRowStart, offset: 0, index: 9)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: model.worldCount, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            } else {
+                dispatch(enc, solvePlan, threads: model.worldCount)
             }
-            dispatch(enc, solvePlan, threads: model.worldCount)
             try pass?.captureRHS(rhs, solver: self, encoder: enc)
             enc.setBytes(&pp, length: MemoryLayout<Params>.stride, index: 0)
             if let packRows {
@@ -4240,7 +4331,7 @@ public final class SteelMetalSolver {
             let perWorldBytes = Self.alignedFloatBytes(worldDofs)
             if colorGroups > 1 {
                 enc.setThreadgroupMemoryLength(perWorldBytes, index: 0)
-                enc.setThreadgroupMemoryLength(Self.closureScratchBytes, index: 1)
+                enc.setThreadgroupMemoryLength(closureScratchBytes, index: 1)
                 if cooperativeLambdaBytes > 0 {
                     enc.setThreadgroupMemoryLength(cooperativeLambdaBytes, index: 2)
                 }
@@ -4249,14 +4340,14 @@ public final class SteelMetalSolver {
                     threadsPerThreadgroup: MTLSize(width: 32 * colorGroups, height: 1, depth: 1))
                 return
             }
-            let perWorldScratch = perWorldBytes + Self.closureScratchBytes + cooperativeLambdaBytes
+            let perWorldScratch = perWorldBytes + closureScratchBytes + cooperativeLambdaBytes
             let worldsPerSimd = 32 / worldLanes
             let availableTG = max(device.maxThreadgroupMemoryLength - gsSolve.staticThreadgroupMemoryLength, 0)
             let simdGroups = max(1, min(4, availableTG / max(perWorldScratch * worldsPerSimd, 1)))
             let worldsPerTg = min(simdGroups * worldsPerSimd, max(1, availableTG / max(perWorldScratch, 1)))
             enc.setThreadgroupMemoryLength(worldsPerTg * perWorldBytes, index: 0)
             enc.setThreadgroupMemoryLength(
-                worldsPerTg * Self.closureScratchBytes, index: 1)
+                worldsPerTg * closureScratchBytes, index: 1)
             if cooperativeLambdaBytes > 0 {
                 enc.setThreadgroupMemoryLength(worldsPerTg * cooperativeLambdaBytes, index: 2)
             }

@@ -26,7 +26,10 @@ extension SteelScene {
     var requiresImmediateClosures: Bool {
         let metal = document.metalSolver
         let warmStart = metal?["closureWarmStart"]?.boolValue ?? solver.bool("closure_warmstart") ?? false
-        let requiresImmediate = warmStart || metal?["closureDirectSolve"]?.boolValue == true
+        let directLoop = metal?["closureDirectSolve"]?.boolValue
+            ?? solver.bool("direct_loop_closure")
+            ?? (solver.string("closure_direct_factor") == "sparse")
+        let requiresImmediate = warmStart || directLoop
             || metal?["closureEigenbasis"]?.boolValue == true
         return requiresImmediate && joints.articulation.contains { $0 < 0 }
     }
@@ -141,6 +144,9 @@ enum SteelDefaults {
         "torsional_rolling_friction_cone": .string("elliptic"),
         "torsional_rolling_friction_creep_speed": .number(0.0),
         "contact_warmstart_scale": .number(1.0),
+        "direct_loop_closure": .bool(false),
+        "closure_rank_floor": .number(1e-4),
+        "propagation_interval": .number(1),
     ]
 
     static func matches(_ value: JSONValue, _ def: Value) -> Bool {
@@ -192,9 +198,11 @@ extension SceneCompiler {
         if solver.newtonSelectors.mode == "colored", scene.coloredResponse == .immediate {
             solver.raw["articulated_contact_response"] = .string("immediate")
         }
+        let hasCables = scene.joints.type.contains(SceneJointType.cable.rawValue)
         var settings = try solverSettings(
             solver, iterations: scene.document.iterations, dt: dt,
-            acceptsColoredSolveMode: acceptsColoredSolveMode, report: report)
+            acceptsColoredSolveMode: acceptsColoredSolveMode,
+            allowPropagationSleep: hasCables, report: report)
         try scene.validateTorsionDevice(propagation: settings.articulatedContactResponse == "propagation")
         if let overrides = scene.document.metalSolver {
             settings.options = try SceneFolderSolver.applying(overrides, to: settings.options)
@@ -204,6 +212,7 @@ extension SceneCompiler {
 
     static func solverSettings(
         _ solver: SceneSolverOptions, iterations: Int, dt: Double, acceptsColoredSolveMode: Bool = false,
+        allowPropagationSleep: Bool = false,
         report: (SceneCompileIssue) throws -> Void
     ) throws -> CompiledSolverSettings {
         let raw = solver.raw
@@ -303,8 +312,19 @@ extension SceneCompiler {
             o.constraintFamilies = try SteelConstraintFamilyLimits(articulation: limit(0, fallback: 32)!,
                 freeBody: limit(1, fallback: 512)!, propagation: propagation)
         }
+        if let propInterval = raw["propagation_interval"], !propInterval.isNull {
+            if let interval = solver.integer("propagation_interval"),
+               interval >= 1, interval <= Int(UInt32.max) {
+                o.propagationInterval = interval
+                if interval > 1 && (colored || response != "propagation") {
+                    try reject("propagation_interval", "propagation_interval > 1 requires serial propagation response")
+                }
+            } else {
+                try reject("propagation_interval", "requires a positive integer in 1...\(UInt32.max)")
+            }
+        }
         try applyArticulatedContactResponse(response, to: &o, report: report)
-        if !colored && response == "propagation" && o.sleepEnabled {
+        if !colored && response == "propagation" && o.sleepEnabled && !allowPropagationSleep {
             try reject("enable_sleeping", "sleeping with propagation requires the colored solver")
             o.sleepEnabled = false
         }
@@ -364,6 +384,28 @@ extension SceneCompiler {
         o.restitutionCombine = try combine("restitution_combine")
         o.contactWarmStart = bool("contact_warmstart") ?? false
         o.closureWarmStart = bool("closure_warmstart") ?? false
+        if let rawDirectFactor = raw["closure_direct_factor"], !rawDirectFactor.isNull {
+            switch rawDirectFactor.stringValue {
+            case "sparse": o.closureDirectSolve = true
+            case "none": o.closureDirectSolve = false
+            default: try reject("closure_direct_factor", "expected \"sparse\" or \"none\"")
+            }
+        }
+        if let rawDirect = raw["direct_loop_closure"], !rawDirect.isNull {
+            if let flag = rawDirect.boolValue {
+                o.closureDirectSolve = flag
+            } else {
+                try reject("direct_loop_closure", "expected a boolean")
+            }
+        }
+        if let rawPivotFloor = raw["closure_direct_pivot_floor"] ?? raw["closure_rank_floor"], !rawPivotFloor.isNull {
+            let key = raw["closure_direct_pivot_floor"] != nil ? "closure_direct_pivot_floor" : "closure_rank_floor"
+            if let floor = rawPivotFloor.doubleValue, floor.isFinite, floor >= 0 {
+                o.closureDirectPivotFloor = Float(floor)
+            } else {
+                try reject(key, "must be finite and nonnegative")
+            }
+        }
         o.contactWarmStartDecay = Float(number("contact_warmstart_decay") ?? 1)
         if !o.contactWarmStartDecay.isFinite || o.contactWarmStartDecay < 0 {
             try reject("contact_warmstart_decay", "expected a finite nonnegative scale")
@@ -401,7 +443,9 @@ extension SceneCompiler {
             "articulated_contact_response", "contact_response", "drive_mode", "enable_joint_limits",
             "enable_joint_velocity_limits", "enable_restitution", "friction_mode", "friction_anchor_beta",
             "friction_combine", "restitution_combine", "contact_warmstart", "contact_warmstart_decay",
-            "closure_warmstart", "contact_torsion_device", "contact_compliance", "enable_joint_friction", "nesterov_momentum",
+            "closure_warmstart", "direct_loop_closure", "closure_direct_factor",
+            "closure_rank_floor", "closure_direct_pivot_floor", "propagation_interval",
+            "contact_torsion_device", "contact_compliance", "enable_joint_friction", "nesterov_momentum",
         ]
         for key in raw.keys.sorted() where !mapped.contains(key) && !SteelDefaults.nonPhysical.contains(key) {
             guard let def = SteelDefaults.values[key] else {

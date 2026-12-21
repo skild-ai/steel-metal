@@ -70,7 +70,7 @@ public final class SimulationSession {
     /// Forward kinematics of the model, for the spring of those solvers.
     private lazy var kinematics: SteelCPUSolver? = content.model.map {
         SteelCPUSolver(
-            model: $0, options: content.options, capacity: SteelCapacity(maxRowsPerWorld: 64),
+            model: $0, options: SteelOptions(), capacity: SteelCapacity(maxRowsPerWorld: 64),
             contactStorage: .externalOnly)
     }
     /// The session's own copy of the body poses, for `bodyPoses()`.
@@ -274,46 +274,69 @@ public final class SimulationSession {
         // session turns it into joint forces every substep.
         let pulledBySolver = solver.setPull(
             spring.map { SteelPull(body: $0.body, localPoint: $0.localAnchor, target: $0.target) })
-        while done < substeps {
-            // An advance runs up to the next substep where the host acts: every one while the
-            // session pulls a body, the controller's period while one runs, else the whole frame.
-            let count =
-                spring != nil && !pulledBySolver
-                ? 1
-                : (content.controller != nil || armController != nil)
-                    ? content.controlSubsteps - done % content.controlSubsteps
-                    : substeps - done
-            var controlsChanged = removeSpringForces()
-            if done % content.controlSubsteps == 0 {
-                let controlPeriod = Double(content.controlSubsteps) * Double(solverDt)
-                if let controller = content.controller {
-                    controller.control(
-                        ControlTime(
-                            time: state.time, step: controlStep,
-                            period: controlPeriod),
-                        state: &state, layout: layout)
-                    controlStep += 1
-                    controlsChanged = true
+        let armActive = armController?.isEngaged == true
+        let canBatch =
+            substeps > 1
+            && (spring == nil || pulledBySolver)
+            && !armActive
+            && solver.supportsBatchedFrameControls
+            && (content.controller == nil || !content.controller!.requiresPerSubstepState)
+        if canBatch {
+            let removedSpring = removeSpringForces()
+            if let controller = content.controller {
+                try advanceBatchedFrame(
+                    substeps: substeps, dt: solverDt, controller: controller,
+                    controlSubsteps: content.controlSubsteps, initialControlsChanged: removedSpring)
+            } else {
+                if removedSpring {
+                    do { try solver.uploadControls(state) } catch { throw stop("frame \(frame): \(error)") }
                 }
-                if let armController, let kinematics,
-                    armController.apply(dt: Float(controlPeriod), state: &state, kinematics: kinematics)
-                {
-                    controlsChanged = true
-                }
+                try advance(substeps: substeps, dt: solverDt)
             }
-            if !pulledBySolver { controlsChanged = try applySpringForces() || controlsChanged }
-            do {
-                if controlsChanged { try solver.uploadControls(state) }
-            } catch {
-                throw stop("frame \(frame): \(error)")
-            }
-            try advance(substeps: count, dt: solverDt)
-            if let gpu = solver.lastGPUTime { gpuSeconds = (gpuSeconds ?? 0) + gpu }
-            done += count
-            // The state comes back to the host after every advance: the controller and the spring
-            // read it, and row-capacity regrowth restarts from it. It is a copy of q and qd from
-            // shared memory (measured at 0.01 ms per frame).
+            if let gpu = solver.lastGPUTime { gpuSeconds = gpu }
             solver.download(into: &state)
+        } else {
+            while done < substeps {
+                // An advance runs up to the next substep where the host acts: every one while the
+                // session pulls a body, the controller's period while one runs, else the whole frame.
+                let count =
+                    spring != nil && !pulledBySolver
+                    ? 1
+                    : (content.controller != nil || armActive)
+                        ? content.controlSubsteps - done % content.controlSubsteps
+                        : substeps - done
+                var controlsChanged = removeSpringForces()
+                if done % content.controlSubsteps == 0 {
+                    let controlPeriod = Double(content.controlSubsteps) * Double(solverDt)
+                    if let controller = content.controller {
+                        controller.control(
+                            ControlTime(
+                                time: state.time, step: controlStep,
+                                period: controlPeriod),
+                            state: &state, layout: layout)
+                        controlStep += 1
+                        controlsChanged = true
+                    }
+                    if let armController, let kinematics,
+                        armController.apply(dt: Float(controlPeriod), state: &state, kinematics: kinematics)
+                    {
+                        controlsChanged = true
+                    }
+                }
+                if !pulledBySolver { controlsChanged = try applySpringForces() || controlsChanged }
+                do {
+                    if controlsChanged { try solver.uploadControls(state) }
+                } catch {
+                    throw stop("frame \(frame): \(error)")
+                }
+                try advance(substeps: count, dt: solverDt)
+                if let gpu = solver.lastGPUTime { gpuSeconds = (gpuSeconds ?? 0) + gpu }
+                done += count
+                // The state comes back to the host after every advance: the controller and the spring
+                // read it, and row-capacity regrowth restarts from it. It is a copy of q and qd from
+                // shared memory (measured at 0.01 ms per frame).
+                solver.download(into: &state)
+            }
         }
         frame += 1
         let wall = clock.now - start
@@ -321,6 +344,52 @@ public final class SimulationSession {
             wallSeconds: Double(wall.components.seconds) + Double(wall.components.attoseconds) * 1e-18,
             substeps: substeps, simulatedSeconds: Double(content.frameDt),
             gpuSeconds: gpuSeconds)
+    }
+
+    private func advanceBatchedFrame(
+        substeps: Int, dt: Float, controller: Controller, controlSubsteps: Int,
+        initialControlsChanged: Bool
+    ) throws {
+        let savedControlStep = controlStep
+        let savedTargetPos = state.targetPos
+        let savedTargetVel = state.targetVel
+        let savedAppliedTau = state.appliedTau
+        let savedBodyWrenches = state.bodyWrenches
+        let baseTime = state.time
+        let controlPeriod = Double(controlSubsteps) * Double(dt)
+        for _ in 0..<8 {
+            controlStep = savedControlStep
+            state.targetPos = savedTargetPos
+            state.targetVel = savedTargetVel
+            state.appliedTau = savedAppliedTau
+            state.bodyWrenches = savedBodyWrenches
+            do {
+                try solver.advanceFrame(substeps: substeps, dt: dt, state: &state) { step, stepState in
+                    if step % controlSubsteps == 0 {
+                        controller.control(
+                            ControlTime(
+                                time: baseTime + Double(step) * Double(dt),
+                                step: controlStep,
+                                period: controlPeriod),
+                            state: &stepState, layout: layout)
+                        controlStep += 1
+                        return true
+                    }
+                    return step == 0 && initialControlsChanged
+                }
+                return
+            } catch {
+                guard let next = capacity.grown(for: error) else {
+                    throw stop("frame \(frame): \(error)")
+                }
+                capacity = next
+                let replacement = try content.makeSolver(settings: settings, state: state, capacity: capacity)
+                try restoreFriction(on: replacement)
+                solver = replacement
+                statistics.rowCapacityRegrowths += 1
+            }
+        }
+        throw stop("frame \(frame): row capacity still exceeded at \(capacity.maxRowsPerWorld) rows per world")
     }
 
     /// Takes the spring's last forces out of the applied forces; true when there were any.

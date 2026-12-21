@@ -160,8 +160,8 @@ inline void npFinalizePairManifold(thread const SerialPairScene& found, thread c
                       colliderFriction, P, nullptr, portalSlot);
 }
 
-// One thread per pair (64 threads/threadgroup) for primitive-only pairs (no convex hulls, no mesh SDFs).
-// Avoids wasting 31/32 lanes of a SIMD group on plane/sphere/capsule/box/curved pairs.
+// One thread per pair (32 threads/threadgroup) for primitive-only pairs (no convex hulls, no mesh SDFs).
+// Halves TG SRAM footprint to 16 KB (2+ threadgroups resident per GPU core) and avoids wasting 31/32 lanes.
 kernel void np_collide_pairs_solo(
     device const float4* posLin [[buffer(0)]], device const float4* posAng [[buffer(1)]],
     device const float4* velLin [[buffer(2)]], device const float4* velAng [[buffer(3)]],
@@ -179,8 +179,8 @@ kernel void np_collide_pairs_solo(
     device const uint* faceVertices [[buffer(24)]], device const uint4* edges [[buffer(25)]],
     device const uint2* vertAdjRanges [[buffer(26)]], device const uint* vertAdjNeighbors [[buffer(27)]],
     uint gid [[thread_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup NPContact solo_contacts[64 * MAX_CONTACTS];
-    threadgroup float3 solo_normals[64 * MAX_CONTACTS];
+    threadgroup NPContact solo_contacts[32 * MAX_CONTACTS];
+    threadgroup float3 solo_normals[32 * MAX_CONTACTS];
     const uint pairCount = min(atomic_load_explicit(&counters[CTR_PAIRS], memory_order_relaxed), P.maxPairs);
     if (gid >= pairCount) return;
     const uint2 pair = pairs[gid];

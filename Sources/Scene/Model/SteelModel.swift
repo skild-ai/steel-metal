@@ -875,8 +875,20 @@ public struct SteelOptions: Sendable, Codable {
     /// Construction-time option on Metal (determines workspace sizing).
     public var closureDirectResponseRefinements: Int = 1
     /// Relative diagonal shift added to `K` when a near-singular pose hits the Cholesky pivot floor.
-    /// Must exceed the pivot floor `1e-4 * min(1, closureDirectEps / 1e-3)` (Newton default `1e-3`).
+    /// Must exceed the effective pivot floor (default `1e-4 * min(1, closureDirectEps / 1e-3)`, Newton default `1e-3`).
     public var closureDirectPivotShift: Float = 1.0e-3
+    /// Optional relative Cholesky pivot floor override for direct loop-closure factorization
+    /// (Newton `closure_direct_pivot_floor`, steel-webgpu `closure_rank_floor`). When `nil`,
+    /// defaults to `1e-4 * min(1, closureDirectEps / 1e-3)`.
+    public var closureDirectPivotFloor: Float? = nil
+    /// Effective relative pivot floor used by direct loop-closure factorization.
+    public var effectiveClosureDirectPivotFloor: Float {
+        closureDirectPivotFloor ?? (1.0e-4 * min(Float(1.0), closureDirectEps / 1.0e-3))
+    }
+    /// Iterations between tree propagations on the RodTree path under
+    /// `articulated_contact_response="propagation"` (Newton `propagation_interval`; 1 = propagate
+    /// every iteration). Non-rod articulations and free bodies always propagate after each sweep.
+    public var propagationInterval: Int = 1
     /// Speculative contact margin [m]. Rows are built when the gap is below
     /// this PLUS the distance the pair can close this step
     /// (contactSpeculativeScale · dt · (speed_a + speed_b)), so resting
