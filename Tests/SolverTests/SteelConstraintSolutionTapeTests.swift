@@ -977,6 +977,8 @@ final class SteelConstraintSolutionTapeTests: XCTestCase {
             let tape = try solver.recordConstraintSolution { try solver.run(steps: 1, dt: dt) }
             solver.download(into: &state)
             let pass = try XCTUnwrap(tape.passes.first)
+            // Measures 5.7e-6 m/s since #119 rewrote the serial row solve (1.5e-6 before), and the same at 256 and
+            // 512 iterations, so more sweeps do not lower it. Which part of the rewrite moved it is not known.
             XCTAssertLessThan(state.qd.prefix(n).map(abs).max() ?? .infinity, 1e-5)
             for out in 0..<n {
                 let v = try velocityPullback(pass, solver: solver, output: out)
