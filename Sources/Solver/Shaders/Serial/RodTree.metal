@@ -42,6 +42,7 @@ constant bool FC_ROD_SOLVE_TG_PTOTAL [[function_constant(8)]];
 constant bool FC_ROD_HAS_BRANCHES [[function_constant(9)]];
 constant bool FC_ROD_USE_CHUNKS [[function_constant(10)]];
 constant bool FC_ROD_HAS_DFS_ORDER [[function_constant(11)]];
+constant bool FC_ROD_HAS_NON_ROD_ARTS [[function_constant(12)]]; // articulations without a cable joint
 
 #ifndef T_AJS
 #define T_AJS(i) topo[(i)]
@@ -3032,11 +3033,12 @@ inline void rod_solve_aba_prop_v6(int a0, int a1, int b0, uint tidInWorld, uint 
                                   const device int* artTouched, const device int* artMaxActiveJ,
                                   const device uint* artAsleep, const device int* bodyTopoFlags,
                                   const device int* artChunkRange, const device int* dfsOrder,
-                                  bool skipChunked, bool doBarrier,
+                                  bool skipChunked, bool skipRods, bool doBarrier,
                                   TwistPtr twists, ImpPtr impulses, VExactPtr vExact,
                                   PTotalPtr pTotal, ExtraPtr extra) {
     for (int a = a0 + int(tidInWorld); a < a1; a += int(nThreadsInWorld)) {
         if (skipChunked && artChunkRange[a * 2 + 1] >= 2) continue;
+        if (skipRods && (T_ARF(a) & 256) != 0) continue;
         if (artTouched[a] == 0 || (T_ARF(a) & 16) != 0) continue;
         if (P.sleepSkipConstraints != 0u && artAsleep[a] != 0u) continue;
 
@@ -3156,7 +3158,7 @@ inline void rod_solve_aba_prop_chunked(uint w, int a0, int a1, int b0, uint tidI
     if (wChunkCount <= 0) {
         rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
                               artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
-                              artChunkRange, dfsOrder, false, true, twists, impulses, vExact, pTotal, extra);
+                              artChunkRange, dfsOrder, false, false, true, twists, impulses, vExact, pTotal, extra);
         return;
     }
     const device float* chunkB = rodRecords + uint(P.jointCount) * ROD_CHAIN_REC_FLOATS;
@@ -3355,7 +3357,7 @@ inline void rod_solve_aba_prop_chunked(uint w, int a0, int a1, int b0, uint tidI
     }
     rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
                           artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
-                          artChunkRange, dfsOrder, true, false, twists, impulses, vExact, pTotal, extra);
+                          artChunkRange, dfsOrder, true, false, false, twists, impulses, vExact, pTotal, extra);
     rod_solve_barrier();
 }
 
@@ -3824,18 +3826,39 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
                 if (FC_ROD_SOLVE_TG_PTOTAL) {
                     rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
                                           artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
-                                          artChunkRange, dfsOrder, false, true,
+                                          artChunkRange, dfsOrder, false, false, true,
                                           tgTwists, tgImpulses, tgVExact, tgPTotal, tgExtra);
                 } else {
                     rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
                                           artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
-                                          artChunkRange, dfsOrder, false, true,
+                                          artChunkRange, dfsOrder, false, false, true,
                                           tgTwists, tgImpulses, tgVExact, bodyExtra, tgExtra);
                 }
             } else {
                 rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
                                       artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
-                                      artChunkRange, dfsOrder, false, true,
+                                      artChunkRange, dfsOrder, false, false, true,
+                                      bodyTwists, bodyImpulses, bodyExtra, bodyExtra, bodyExtra);
+            }
+        } else if (FC_ROD_HAS_NON_ROD_ARTS) {
+            // propagation_interval defers only the articulations that hold a rod (as Newton does): arms,
+            // grippers and free bodies propagate after every sweep.
+            if (FC_ROD_SOLVE_USE_TG) {
+                if (FC_ROD_SOLVE_TG_PTOTAL) {
+                    rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
+                                          artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
+                                          artChunkRange, dfsOrder, false, true, true,
+                                          tgTwists, tgImpulses, tgVExact, tgPTotal, tgExtra);
+                } else {
+                    rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
+                                          artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
+                                          artChunkRange, dfsOrder, false, true, true,
+                                          tgTwists, tgImpulses, tgVExact, bodyExtra, tgExtra);
+                }
+            } else {
+                rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
+                                      artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
+                                      artChunkRange, dfsOrder, false, true, true,
                                       bodyTwists, bodyImpulses, bodyExtra, bodyExtra, bodyExtra);
             }
         }

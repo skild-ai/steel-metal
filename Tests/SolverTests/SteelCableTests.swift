@@ -2147,6 +2147,130 @@ final class SteelCableTests: XCTestCase {
         }
     }
 
+    /// Inside a RodTree model `propagationInterval` defers only the articulations that hold a cable: an arm
+    /// beside the cable takes the same steps at any interval, on Metal and on the CPU.
+    func testPropagationIntervalDefersOnlyRodsInMixedRodTreeModel() throws {
+        var desc = SceneDescription(name: "rod_and_arm_prop_interval")
+        desc.gravity = SIMD3(0, 0, -9.81)
+        desc.shapes.append(.ground(friction: 0.7))
+        desc.solver.articulatedContactResponse = .propagation
+        let mat = SceneDescription.CableMaterial(
+            stretchRigidity: 2e4, bendRigidity: 2.0, twistRigidity: 2.0,
+            stretchDamping: 0.5, bendDamping: 0.08, twistDamping: 0.08)
+        let pts = (0...5).map { i in SIMD3<Double>(Double(i) * 0.08, 0.0, 0.014 + Double(i) * 0.002) }
+        _ = desc.addCable(name: "rod", points: pts, pinStart: false, radius: 0.015, density: 1200, material: mat, friction: 0.7)
+        // A four-link chain whose spheres all strike the ground, well clear of the cable.
+        var chain: [Int] = []
+        for i in 0..<4 {
+            let body = desc.bodies.count
+            desc.bodies.append(.init(name: "link\(i)", mass: 1, inertia: [0.01, 0, 0, 0, 0.01, 0, 0, 0, 0.01]))
+            desc.shapes.append(SceneDescription.Shape(
+                name: "sphere\(i)", body: body, geometry: .sphere(radius: 0.05), material: .init(friction: 0.7)))
+            var joint = SceneDescription.Joint(
+                name: "hinge\(i)", kind: .revolute, parent: chain.last, child: body,
+                parentFrame: .init(position: i == 0 ? SIMD3(0, 1, 0.052) : SIMD3(0.15, 0, 0)),
+                childFrame: .init(position: i == 0 ? SIMD3(-0.15, 0, 0) : .zero))
+            joint.dofs[0].axis = SIMD3(0, 1, 0)
+            desc.joints.append(joint)
+            chain.append(body)
+        }
+
+        let compiled = try SceneCompiler.compile(desc, options: SceneCompileOptions(contacts: .builtIn))
+        let model = compiled.model
+        let arm = try XCTUnwrap((0..<model.articulationCount).first { !model.articulationHoldsCable($0) })
+        let armDofs = Int(model.articulationDofStart[arm])..<Int(model.articulationDofStart[arm] + model.articulationDofCount[arm])
+        XCTAssertEqual(armDofs.count, 4)
+        let rodDofs = (0..<model.dofCount).filter { !armDofs.contains($0) }
+        let dt: Float = 1.0 / 240.0, steps = 20
+
+        func run(interval: Int, metal: Bool) throws -> [[Float]] {
+            var options = compiled.options
+            options.iterations = 6
+            options.propagationInterval = interval
+            var state = compiled.initialState
+            var trace: [[Float]] = []
+            if metal {
+                let gpu = try SteelMetalSolver(
+                    model: model, options: options, capacity: compiled.capacity, articulatedContactResponse: .propagation)
+                XCTAssertNotNil(gpu.rodTree)
+                gpu.upload(state, resetSolverHistory: true)
+                for _ in 0..<steps {
+                    try gpu.run(steps: 1, dt: dt)
+                    gpu.download(into: &state)
+                    trace.append(state.qd)
+                }
+            } else {
+                let cpu = SteelCPUSolver(
+                    model: model, options: options, capacity: compiled.capacity, articulatedContactResponse: .propagation)
+                for _ in 0..<steps {
+                    try cpu.stepChecked(&state, dt: dt)
+                    trace.append(state.qd)
+                }
+            }
+            return trace
+        }
+        func difference(_ a: [[Float]], _ b: [[Float]], _ dofs: some Sequence<Int>) -> Float {
+            let dofs = Array(dofs)
+            return zip(a, b).flatMap { x, y in dofs.map { abs(x[$0] - y[$0]) } }.max() ?? 0
+        }
+        for metal in [true, false] {
+            let every = try run(interval: 1, metal: metal), deferred = try run(interval: 5, metal: metal)
+            XCTAssertTrue(deferred.joined().allSatisfy(\.isFinite))
+            XCTAssertGreaterThan(every.flatMap { q in armDofs.map { abs(q[$0]) } }.max() ?? 0, 0.01, "the arm must move")
+            XCTAssertLessThan(difference(every, deferred, armDofs), 1e-6, "arm deferred, metal=\(metal)")
+            XCTAssertGreaterThan(difference(every, deferred, rodDofs), 1e-4, "cable not deferred, metal=\(metal)")
+        }
+    }
+
+    /// A free box resting on the cable shares contact rows with it, so at an interval above one only the box's
+    /// side of each row propagates every sweep. Metal and the CPU must agree on that split.
+    func testPropagationIntervalWithBodyRestingOnRodMatchesCPU() throws {
+        var desc = SceneDescription(name: "box_on_rod_prop_interval")
+        desc.gravity = SIMD3(0, 0, -9.81)
+        desc.shapes.append(.ground(friction: 0.7))
+        desc.solver.articulatedContactResponse = .propagation
+        let mat = SceneDescription.CableMaterial(
+            stretchRigidity: 2e4, bendRigidity: 2.0, twistRigidity: 2.0,
+            stretchDamping: 0.5, bendDamping: 0.08, twistDamping: 0.08)
+        let pts = (0...5).map { i in SIMD3<Double>(Double(i) * 0.08, 0.0, 0.0149) }
+        _ = desc.addCable(name: "rod", points: pts, pinStart: false, radius: 0.015, density: 1200, material: mat, friction: 0.7)
+        let box = desc.bodies.count
+        desc.bodies.append(.init(name: "box", mass: 0.2, inertia: [2e-4, 0, 0, 0, 2e-4, 0, 0, 0, 2e-4]))
+        desc.shapes.append(SceneDescription.Shape(
+            name: "box", body: box, geometry: .box(halfExtents: SIMD3(0.06, 0.05, 0.02)), material: .init(friction: 0.7)))
+        desc.joints.append(SceneDescription.Joint(
+            name: "box_free", kind: .free, parent: nil, child: box,
+            parentFrame: .init(position: SIMD3(0.2, 0, 0.0498)), childFrame: .identity))
+
+        let compiled = try SceneCompiler.compile(desc, options: SceneCompileOptions(contacts: .builtIn))
+        let dt: Float = 1.0 / 240.0
+        for interval in [1, 5] {
+            var options = compiled.options
+            options.iterations = 10
+            options.propagationInterval = interval
+            let gpu = try SteelMetalSolver(
+                model: compiled.model, options: options, capacity: compiled.capacity, articulatedContactResponse: .propagation)
+            XCTAssertNotNil(gpu.rodTree)
+            let cpu = SteelCPUSolver(
+                model: compiled.model, options: options, capacity: compiled.capacity, articulatedContactResponse: .propagation)
+            var sGpu = compiled.initialState, sCpu = compiled.initialState
+            gpu.upload(sGpu, resetSolverHistory: true)
+            try gpu.run(steps: 20, dt: dt)
+            gpu.download(into: &sGpu)
+            for _ in 0..<20 { try cpu.stepChecked(&sCpu, dt: dt) }
+            let gpuBodies = cpu.worldBodyStates(sGpu), cpuBodies = cpu.worldBodyStates(sCpu)
+            XCTAssertTrue(sGpu.q.allSatisfy(\.isFinite) && sGpu.qd.allSatisfy(\.isFinite))
+            var worst: Float = 0
+            for b in gpuBodies.indices {
+                worst = max(worst, simd_length(gpuBodies[b].pose.position - cpuBodies[b].pose.position))
+            }
+            XCTAssertLessThan(worst, 3e-3, "interval \(interval): CPU/Metal position mismatch")
+            // Free fall over these steps would drop the box 34 mm, through the cable.
+            let heights = gpuBodies.map(\.pose.position.z)
+            XCTAssertGreaterThan(heights.max() ?? 0, 0.045, "interval \(interval): the box must rest on the cable")
+        }
+    }
+
     /// Regression test for deterministic RodTree warm-start seeding when multiple contact pairs share
     /// the same `(localA, localB)` key (e.g. cable segments touching both the ground plane and a
     /// flush static box, so both pairs map to `(-1, b)`). Repeated Metal GPU runs must produce

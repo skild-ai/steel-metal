@@ -2770,14 +2770,19 @@ extension SteelCPUSolver {
                     // per-body velocity copies with the split response, then the
                     // exact response of this sweep's impulse change for every
                     // propagation row (the tree propagation), then velocity limits.
-                    var startLambda = [Float](repeating: 0, count: m)
                     let bodies = propagationBodies[w]
-                    // Newton defers propagation only on rod-tree workloads; non-rod articulations
-                    // and free bodies always propagate after every sweep.
+                    // Newton defers propagation only on the articulations that hold a rod; other
+                    // articulations and free bodies propagate after every sweep, on RodTree models too.
                     let deferPropagation = SteelMetalRodTree.isEligible(
                         model: model, options: options, response: articulatedContactResponse,
                         observables: options.observables)
                     let propInterval = deferPropagation ? max(options.propagationInterval, 1) : 1
+                    let deferredBody = bodies.map { body in
+                        propInterval > 1 && model.articulationHoldsCable(Int(model.jointArticulation[jointOfBody(body)]))
+                    }
+                    let deferred = Set(zip(bodies, deferredBody).filter(\.1).map { Int32($0.0) })
+                    // Impulse each row's side (slot) had at its articulation's last propagation.
+                    var startLambda = [SIMD2<Float>](repeating: .zero, count: m)
                     var needPropReset = true
                     for iter in 0..<iterations {
                         var i = 0
@@ -2788,18 +2793,19 @@ extension SteelCPUSolver {
                             }
                             i = solveRow(i)
                         }
-                        if needPropReset {
-                            if let pv {
-                                for body in bodies {
-                                    let art = Int(model.jointArticulation[jointOfBody(body)])
-                                    let base = Int(model.articulationDofStart[art])
-                                    let width = Int(model.articulationDofCount[art])
-                                    let copy = pv + body * blockDofs
-                                    for k in 0..<width { copy[k] = v[base + k] }
-                                }
+                        if let pv {
+                            for (index, body) in bodies.enumerated() where needPropReset || !deferredBody[index] {
+                                let art = Int(model.jointArticulation[jointOfBody(body)])
+                                let base = Int(model.articulationDofStart[art])
+                                let width = Int(model.articulationDofCount[art])
+                                let copy = pv + body * blockDofs
+                                for k in 0..<width { copy[k] = v[base + k] }
                             }
-                            for row in 0..<m where r.isPropagation[row] { startLambda[row] = r.lambda[row] }
-                            needPropReset = false
+                        }
+                        for row in 0..<m where r.isPropagation[row] {
+                            for slot in 0..<2 where needPropReset || !deferred.contains(r.slotBody[row][slot]) {
+                                startLambda[row][slot] = r.lambda[row]
+                            }
                         }
                         propagating = true
                         i = 0
@@ -2812,12 +2818,17 @@ extension SteelCPUSolver {
                         }
                         propagating = false
                         let doPropagate = ((iter + 1) % propInterval == 0) || (iter + 1 == iterations)
-                        if doPropagate {
-                            for row in 0..<m where r.isPropagation[row] {
-                                applyRow(row, delta: r.lambda[row] - startLambda[row])
+                        for row in 0..<m where r.isPropagation[row] {
+                            for slot in 0..<2 where doPropagate || !deferred.contains(r.slotBody[row][slot]) {
+                                let width = Int(r.blockWidth[row][slot])
+                                let delta = r.lambda[row] - startLambda[row][slot]
+                                guard width > 0, delta != 0 else { continue }
+                                let start = Int(r.blockStart[row][slot])
+                                let rb = row * rowStride + slot * blockDofs
+                                for k in 0..<width { v[start + k] += r.Y[rb + k] * delta }
                             }
-                            needPropReset = true
                         }
+                        needPropReset = doPropagate
                         for row in 0..<m where r.type[row] == .velocityLimit { _ = solveRow(row) }
                         clampDrivenSpeeds()
                     }
