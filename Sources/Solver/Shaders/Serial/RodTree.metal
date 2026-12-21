@@ -2702,7 +2702,7 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
     //    Single inlined copy of Step 2 keeps binary size < 16 KB!
     const bool hasWarm = (curWarmStep != 0u && P.warmDecay > 0.0f && unitCount > 0);
     const int iters = int(max(P.iterations, 1u));
-    const int propInterval = int(max(P.propagationInterval, 1u));
+    const uint propInterval = max(P.propagationInterval, 1u);
 
     for (int iter = hasWarm ? -1 : 0; iter < iters; ++iter) {
         if (iter < 0) {
@@ -2770,7 +2770,7 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
         // Step 2: Zero-shuffle 1-thread-per-articulation RodV6 ABA propagation!
         // Always propagate warm-start realization (iter < 0), every propInterval-th sweep,
         // and the final iteration; intermediate sweeps accumulate into impulses/twists.
-        const bool doPropagate = (iter < 0) || (((iter + 1) % propInterval) == 0) || (iter + 1 == iters);
+        const bool doPropagate = (iter < 0) || ((uint(iter + 1) % propInterval) == 0u) || (iter + 1 == iters);
         if (doPropagate) {
             if (FC_ROD_SOLVE_USE_TG) {
                 if (FC_ROD_SOLVE_TG_PTOTAL) {

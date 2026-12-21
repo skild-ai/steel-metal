@@ -2271,7 +2271,7 @@ public final class SteelMetalSolver {
             budget.closureIterationsPerIteration)
         p.closureEigenbasis = (options.closureEigenbasis || options.closureDirectSolve) ? 1 : 0
         p.propagation = articulatedContactResponse == .propagation ? 1 : 0
-        p.propagationInterval = UInt32(max(options.propagationInterval, 1))
+        p.propagationInterval = UInt32(clamping: max(options.propagationInterval, 1))
         p.nesterovMomentum = p.propagation == 0 && options.nesterovMomentum ? 1 : 0
         p.massLoad = max(options.massMatrixRelativeLoad, 0)
         p.impactTargets = options.impactModel == .analyticTargets ? 1 : 0

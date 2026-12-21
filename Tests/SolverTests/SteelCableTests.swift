@@ -2069,15 +2069,29 @@ final class SteelCableTests: XCTestCase {
                 XCTAssertLessThan(dp, 3e-3, "RodTree propagationInterval=5 CPU/Metal mismatch on body \(b): \(dp)")
             }
 
-            // Validation: immediate response rejects propagationInterval > 1, and interval < 1 is rejected.
+            // Validation: immediate response rejects propagationInterval > 1, and out-of-range values
+            // (< 1 or > UInt32.max, e.g. 4294967296) are rejected cleanly without trapping.
             XCTAssertThrowsError(try SteelMetalSolver(
                 model: compiled.model, options: opts5, capacity: compiled.capacity,
                 articulatedContactResponse: .immediate))
-            var badOpts = opts1
-            badOpts.propagationInterval = 0
-            XCTAssertThrowsError(try SteelMetalSolver(
-                model: compiled.model, options: badOpts, capacity: compiled.capacity,
-                articulatedContactResponse: .propagation))
+            for invalid in [0, Int(UInt32.max) + 1] {
+                var badOpts = opts1
+                badOpts.propagationInterval = invalid
+                XCTAssertThrowsError(try SteelMetalSolver(
+                    model: compiled.model, options: badOpts, capacity: compiled.capacity,
+                    articulatedContactResponse: .propagation), "expected rejection for propagationInterval=\(invalid)")
+            }
+            // Boundary UInt32.max executes cleanly without signed overflow in RodTree.metal.
+            var maxOpts = opts1
+            maxOpts.propagationInterval = Int(UInt32.max)
+            let gpuMax = try SteelMetalSolver(
+                model: compiled.model, options: maxOpts, capacity: compiled.capacity,
+                articulatedContactResponse: .propagation)
+            var sGpuMax = compiled.initialState
+            gpuMax.upload(sGpuMax, resetSolverHistory: true)
+            try gpuMax.run(steps: 5, dt: dt)
+            gpuMax.download(into: &sGpuMax)
+            XCTAssertTrue(sGpuMax.q.allSatisfy(\.isFinite), "RodTree propagationInterval=UInt32.max produced non-finite q")
         }
 
         // Part B: Non-RodTree Propagation.metal path — 4-link revolute chain hitting ground.

@@ -275,6 +275,9 @@ struct CompileBuilder {
             if solverOptions.nesterovMomentum && response != .immediate {
                 solverOptions.nesterovMomentum = false
             }
+            if solverOptions.propagationInterval < 1 || solverOptions.propagationInterval > Int(UInt32.max) {
+                solverOptions.propagationInterval = min(max(solverOptions.propagationInterval, 1), Int(UInt32.max))
+            }
             if solverOptions.propagationInterval > 1 && response != .propagation {
                 solverOptions.propagationInterval = 1
             }

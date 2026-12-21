@@ -311,13 +311,14 @@ extension SceneCompiler {
                 freeBody: limit(1, fallback: 512)!, propagation: propagation)
         }
         if let propInterval = raw["propagation_interval"], !propInterval.isNull {
-            if let interval = solver.integer("propagation_interval"), interval >= 1 {
+            if let interval = solver.integer("propagation_interval"),
+               interval >= 1, interval <= Int(UInt32.max) {
                 o.propagationInterval = interval
                 if interval > 1 && (colored || response != "propagation") {
                     try reject("propagation_interval", "propagation_interval > 1 requires serial propagation response")
                 }
             } else {
-                try reject("propagation_interval", "requires a positive integer")
+                try reject("propagation_interval", "requires a positive integer in 1...\(UInt32.max)")
             }
         }
         try applyArticulatedContactResponse(response, to: &o, report: report)

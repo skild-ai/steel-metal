@@ -282,17 +282,25 @@ final class SceneFolderSolverTests: XCTestCase {
         XCTAssertEqual(floor5.effectiveClosureDirectPivotFloor, 0.0005, accuracy: 1e-8)
         XCTAssertNotEqual(try snapshot(floor1), try snapshot(floor5))
 
-        // 3. Reject unsupported propagation_interval combinations & invalid values.
+        // 3. Reject unsupported propagation_interval combinations & invalid values (including UInt32 overflow).
         for bad: [String: JSONValue] in [
             ["articulated_contact_response": .string("immediate"), "propagation_interval": .number(3)],
             ["articulated_contact_response": .string("propagation"), "propagation_interval": .number(0)],
             ["articulated_contact_response": .string("propagation"), "propagation_interval": .number(-1)],
+            ["articulated_contact_response": .string("propagation"), "propagation_interval": .number(4_294_967_296)],
             ["direct_loop_closure": .bool(true), "closure_rank_floor": .number(-0.0001)],
             ["direct_loop_closure": .bool(true), "closure_rank_floor": .number(0.005)], // >= default pivotShift (1e-3)
         ] {
             let loaded = try loadWithSolver(bad)
             XCTAssertThrowsError(try SceneCompiler.compile(loaded), "expected rejection for \(bad)")
         }
+
+        // Upper boundary UInt32.max (4294967295) is accepted cleanly in serial propagation.
+        let propMax = try SceneCompiler.compile(loadWithSolver([
+            "articulated_contact_response": .string("propagation"),
+            "propagation_interval": .number(4_294_967_295),
+        ])).options
+        XCTAssertEqual(propMax.propagationInterval, Int(UInt32.max))
 
         // Colored mode accepts propagation_interval=1 and rejects propagation_interval=3 and non-default closure_rank_floor.
         let coloredOk = try loadWithSolver([
