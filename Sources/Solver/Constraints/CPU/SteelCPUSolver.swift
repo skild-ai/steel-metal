@@ -1097,7 +1097,7 @@ public final class SteelCPUSolver {
                 let coordinate = state.q[cs + d - ds]
                 tau[d] -= model.passiveStiffness[d] * (coordinate - model.springReference[d])
                 let ke = model.targetKe[d], kd = model.targetKd[d]
-                let K = ke * dt * dt + kd * dt
+                var K = ke * dt * dt + kd * dt
                 let cap = model.effortLimit[d]
                 let augmented = model.clampsExplicitDriveEffort[d]
                 guard (augmented || !cap.isFinite), K > 0 else { continue }
@@ -1106,9 +1106,15 @@ public final class SteelCPUSolver {
                     let twoPi = 2 * Float.pi
                     error -= twoPi * ((error + .pi) / twoPi).rounded(.down)
                 }
+                var effort = -(ke * (error + dt * qdWork[d]) + kd * (qdWork[d] - state.targetVel[d]))
+                if augmented && cap.isFinite {
+                    if options.scaleSaturatedDrives && abs(effort) > cap {
+                        K *= cap / abs(effort)
+                    }
+                    effort = max(-cap, min(cap, effort))
+                }
                 driveK[d] += K
-                let effort = -(ke * (error + dt * qdWork[d]) + kd * (qdWork[d] - state.targetVel[d]))
-                tau[d] += augmented && cap.isFinite ? max(-cap, min(cap, effort)) : effort
+                tau[d] += effort
             }
         }
     }

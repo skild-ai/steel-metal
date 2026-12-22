@@ -2185,7 +2185,12 @@ extension SteelCPUSolver {
                     if phi < 0 {
                         // Clamp the recovery bias: a late-detected deep
                         // penetration must not convert into a launch.
-                        let recovery = options.beta * phi / dt
+                        let rowBeta = contact
+                            ? options.resolvedContactImpedance(
+                                dt: dt, iterations: options.iterations,
+                                velocityIterations: options.velocityIterations).contactBeta
+                            : options.beta
+                        let recovery = rowBeta * phi / dt
                         rhs += contact ? max(recovery, -r.depenetration[i]) : recovery
                     } else {
                         let scale = steelBias && contact ? options.contactSpeculativeScale : 1
@@ -2434,7 +2439,9 @@ extension SteelCPUSolver {
                 }
 
                 let singularDiag = options.cfm * 4
-                let contactRegularization = options.sanitizedContactRegularization
+                let contactRegularization = options.resolvedContactImpedance(
+                    dt: dt, iterations: options.iterations,
+                    velocityIterations: options.velocityIterations).regularization
 
                 // The normal row remains Gauss-Seidel ordered. Once it has updated
                 // velocity, solve both tangents in the full response metric. This

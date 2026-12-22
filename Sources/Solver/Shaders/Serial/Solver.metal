@@ -232,6 +232,8 @@ struct Params {
     float convergenceEpsilon;
     uint closureEigenbasis;
     uint propagationInterval;
+    float contactBeta;
+    uint scaleDrives;
 };
 
 inline bool steel_sparse_aborted(constant Params& P) {
@@ -1314,9 +1316,15 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
                 float error = S_Q(cs + d - ds) - S_TP(d);
                 if (t == JOINT_REVOLUTE && cap >= 0)
                     error -= 6.28318530718f * floor((error + 3.14159265359f) / 6.28318530718f);
-                driveK[d - dofBase] += K;
                 float effort = -(ke * (error + dt * incomingRate[d]) + kd * (incomingRate[d] - S_TV(d)));
-                tauLocal[d - dofBase] += cap < 0 && isfinite(cap) ? clamp(effort, cap, -cap) : effort;
+                if (cap < 0 && isfinite(cap)) {
+                    float lim = -cap;
+                    if (P.scaleDrives != 0 && fabs(effort) > lim)
+                        K *= lim / fabs(effort);
+                    effort = clamp(effort, -lim, lim);
+                }
+                driveK[d - dofBase] += K;
+                tauLocal[d - dofBase] += effort;
             }
         }
     }
@@ -1812,9 +1820,15 @@ kernel void steel_dynamics_tg(constant Params& P [[buffer(0)]],
                 float error = S_Q(cs + d - ds) - S_TP(d);
                 if (t == JOINT_REVOLUTE && cap >= 0)
                     error -= 6.28318530718f * floor((error + 3.14159265359f) / 6.28318530718f);
-                driveK[d - dofBase] += K;
                 float effort = -(ke * (error + dt * qd[d]) + kd * (qd[d] - S_TV(d)));
-                tauLocal[d - dofBase] += cap < 0 && isfinite(cap) ? clamp(effort, cap, -cap) : effort;
+                if (cap < 0 && isfinite(cap)) {
+                    float lim = -cap;
+                    if (P.scaleDrives != 0 && fabs(effort) > lim)
+                        K *= lim / fabs(effort);
+                    effort = clamp(effort, -lim, lim);
+                }
+                driveK[d - dofBase] += K;
+                tauLocal[d - dofBase] += effort;
             }
         }
         device float* L = Lbuf + T_ALS(art);
@@ -2113,9 +2127,15 @@ kernel void steel_dynamics_tg(constant Params& P [[buffer(0)]],
                 float error = S_Q(cs + d - ds) - S_TP(d);
                 if (t == JOINT_REVOLUTE && cap >= 0)
                     error -= 6.28318530718f * floor((error + 3.14159265359f) / 6.28318530718f);
-                driveK[d - dofBase] += K;
                 float effort = -(ke * (error + dt * qd[d]) + kd * (qd[d] - S_TV(d)));
-                tauLocal[d - dofBase] += cap < 0 && isfinite(cap) ? clamp(effort, cap, -cap) : effort;
+                if (cap < 0 && isfinite(cap)) {
+                    float lim = -cap;
+                    if (P.scaleDrives != 0 && fabs(effort) > lim)
+                        K *= lim / fabs(effort);
+                    effort = clamp(effort, -lim, lim);
+                }
+                driveK[d - dofBase] += K;
+                tauLocal[d - dofBase] += effort;
             }
         }
     }
@@ -6823,9 +6843,10 @@ inline SteelRowTargets steel_row_targets(constant Params& P, int t, float phi, f
         if (t == ROW_CONTACT && phi > END_GAP_SLOP)
             contactFlags |= CONTACT_INVALID_HISTORY;
         if (phi < 0) {
-            float recovery = P.beta * phi / P.dt;
+            float rowBeta = t == ROW_CONTACT ? P.contactBeta : P.beta;
+            float recovery = rowBeta * phi / P.dt;
             rhs += t == ROW_CONTACT ? max(recovery, -depenetration) : recovery;
-            dp.x = t != ROW_CONTACT || recovery > -depenetration ? P.beta / P.dt : 0;
+            dp.x = t != ROW_CONTACT || recovery > -depenetration ? rowBeta / P.dt : 0;
         } else {
             float scale = P.impactTargets == 0 && t == ROW_CONTACT ? P.contactSpecScale : 1.0f;
             rhs += scale * phi / P.dt;

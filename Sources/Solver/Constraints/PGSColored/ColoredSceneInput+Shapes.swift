@@ -119,6 +119,10 @@ extension ColoredSceneInput.Options {
             ColoredSceneInput.CombineRule(rawValue: Int(solver.restitutionCombine.rawValue)) ?? .average
         restitutionSpeedThreshold = Double(solver.restitutionVelocityThreshold)
         regularization = Double(solver.contactRegularization)
+        contactHertz = solver.contactHertz.map(Double.init)
+        contactDampingRatio = Double(solver.contactDampingRatio)
+        scaleSaturatedDrives = solver.scaleSaturatedDrives
+        contactSurfaceNormalVelocity = solver.contactSurfaceNormalVelocity
         warmStart = solver.contactWarmStart
         warmStartDecay = Double(solver.contactWarmStartDecay)
         convergenceEpsilon = Double(solver.convergenceEpsilon)

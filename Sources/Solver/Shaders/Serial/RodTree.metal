@@ -1806,7 +1806,7 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
 
                 float rhsN = 0.0f;
                 if (phi < 0.0f) {
-                    float recovery = (-P.beta * phi) / P.dt;
+                    float recovery = (-P.contactBeta * phi) / P.dt;
                     rhsN = min(recovery, P.maxDepenetrationVelocity);
                 } else if (phi > 0.0f) {
                     float scale = (P.impactTargets == 0) ? P.contactSpecScale : 1.0f;

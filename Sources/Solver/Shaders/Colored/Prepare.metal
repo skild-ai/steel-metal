@@ -2392,7 +2392,7 @@ struct Prepare {
     // speed; a speculative approach for a gap.
     float contact_bias(float phi, int a, int b) const {
         if (phi < 0) {
-            return max(params.beta * phi / params.dt, -bodies().depenetration_cap(a, b));
+            return max(params.contact_beta * phi / params.dt, -bodies().depenetration_cap(a, b));
         }
         return params.speculative_scale * phi / params.dt;
     }

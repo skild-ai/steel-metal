@@ -412,9 +412,30 @@ extension SceneCompiler {
         }
 
         let driveMode = string("drive_mode") ?? "augmented"
-        if driveMode != "augmented" && driveMode != "rows" {
+        if driveMode != "augmented" && driveMode != "scaled" && driveMode != "rows" {
             try reject("drive_mode", "unknown drive mode \"\(driveMode)\"")
         }
+        if driveMode == "scaled" {
+            if o.massMatrixInterval != 1 {
+                try reject("drive_mode", "drive_mode=\"scaled\" requires update_mass_matrix_interval=1")
+            }
+            o.scaleSaturatedDrives = true
+        }
+        if let rawHertz = raw["contact_hertz"], !rawHertz.isNull {
+            if let h = rawHertz.doubleValue, h.isFinite, h >= 0 {
+                o.contactHertz = h > 0 ? Float(h) : nil
+            } else {
+                try reject("contact_hertz", "must be finite and nonnegative")
+            }
+        }
+        if let rawDamp = raw["contact_damping_ratio"], !rawDamp.isNull {
+            if let d = rawDamp.doubleValue, d.isFinite, d >= 0 {
+                o.contactDampingRatio = Float(d)
+            } else {
+                try reject("contact_damping_ratio", "must be finite and nonnegative")
+            }
+        }
+        o.contactSurfaceNormalVelocity = bool("contact_surface_normal_velocity") ?? false
         if driveMode == "rows" {
             // Steel: drive rows act inside the solve, so every finite limit keeps its row.
             o.jointLimitActivationGap = .infinity
@@ -435,7 +456,8 @@ extension SceneCompiler {
             "speculative_contact_gap_max",
             "body_pair_reduction", "body_pair_cell_size",
             "fuse_joint_velocity_limits", "joint_limit_activation_gap", "contact_gap_gate",
-            "iterations", "velocity_iterations", "contact_regularization", "baumgarte", "cfm",
+            "iterations", "velocity_iterations", "contact_regularization", "contact_hertz", "contact_damping_ratio",
+            "contact_surface_normal_velocity", "baumgarte", "cfm",
             "relaxation", "restitution_velocity_threshold", "contact_speculative_scale",
             "velocity_limit_activation_fraction", "deterministic", "propagation_color_order",
             "update_mass_matrix_interval", "enable_sleeping",

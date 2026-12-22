@@ -36,7 +36,7 @@ private struct StepParameters {
     var restitutionSpeed: Float = 0
     var speculativeScale: Float = 1
     var contactGap: Float = 0
-    var _pad0: Float = 0
+    var contactBeta: Float = 0.2
     var activeVelocityDrives: UInt32 = 0
     var freeSpeedLimits: UInt32 = 0
     var convergenceEpsilon: Float = 0
@@ -47,6 +47,7 @@ private struct StepParameters {
         dt = common.dt
         iterations = common.iterations
         baumgarte = common.baumgarte
+        contactBeta = common.contactBeta
         maxDepenetration = common.maxDepenetration
         gravity = SIMD4(common.gravity, gravityMode)
         warmStartScale = common.warmStartScale

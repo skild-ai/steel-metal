@@ -628,6 +628,8 @@ public final class SteelMetalSolver {
         var convergenceEpsilon: Float = 0
         var closureEigenbasis: UInt32 = 0
         var propagationInterval: UInt32 = 1
+        var contactBeta: Float = 0.2
+        var scaleDrives: UInt32 = 0
     }
 
     struct XFormGPU {
@@ -2305,6 +2307,8 @@ public final class SteelMetalSolver {
         p.prescalesJointVelocities = prescalesJointVelocities ? 1 : 0
         p.clampsDrivenVelocities = clampsDrivenVelocities ? 1 : 0
         p.beta = common.baumgarte
+        p.contactBeta = common.contactBeta
+        p.scaleDrives = options.scaleSaturatedDrives ? 1 : 0
         p.cfm = options.cfm
         p.omega = common.relaxation
         p.angularDamping = max(options.angularDamping, 0)

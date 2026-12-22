@@ -65,7 +65,7 @@ struct StepParams {
     float4 pick_local;     // grab point in the body's centre-of-mass frame, w = body index
     float4 pick_target;    // world target, w = 1 while dragging
     uint color_step;       // absolute substep within this episode
-    float relaxation, restitution_speed, speculative_scale, contact_gap, _pad0;
+    float relaxation, restitution_speed, speculative_scale, contact_gap, contact_beta;
     uint active_velocity_drives;
     uint free_speed_limits;
     float convergence_epsilon;

@@ -13,6 +13,7 @@ struct SteelCommonStepParameters {
     var dt: Float
     var iterations: UInt32
     var baumgarte: Float
+    var contactBeta: Float
     var maxDepenetration: Float
     var gravity: SIMD3<Float>
     var warmStartScale: Float
@@ -29,15 +30,27 @@ struct SteelCommonStepParameters {
         regularization: Float,
         gravity: SIMD3<Float>,
         options: SteelOptions,
-        maxDepenetration: Float? = nil
+        maxDepenetration: Float? = nil,
+        substeps: Int = 1
     ) {
         self.dt = dt
         self.iterations = UInt32(iterations)
         self.baumgarte = options.beta
+        if let hertz = options.contactHertz, hertz.isFinite, hertz > 0 {
+            let resolved = options.resolvedContactImpedance(
+                dt: dt,
+                iterations: iterations,
+                velocityIterations: options.velocityIterations,
+                substeps: substeps)
+            self.contactBeta = resolved.contactBeta
+            self.regularization = resolved.regularization
+        } else {
+            self.contactBeta = options.beta
+            self.regularization = regularization
+        }
         self.maxDepenetration = maxDepenetration ?? options.maxDepenetrationVelocity
         self.gravity = gravity
         self.warmStartScale = options.contactWarmStart ? options.contactWarmStartDecay : 0
-        self.regularization = regularization
         self.relaxation = options.omega
         self.restitutionSpeed = options.restitutionVelocityThreshold
         self.speculativeScale = options.contactSpeculativeScale
