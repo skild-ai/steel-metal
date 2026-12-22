@@ -138,10 +138,23 @@ public enum ColoredStage: String, CaseIterable, Sendable {
 /// kernel to do, how a sweep is written as a word, and the threadgroup sizes. They are defined
 /// here only; the kernels get them as constants, under the names in `macros`.
 enum ColoredStepCode {
-    /// Threads of the solve's threadgroup, of the loops that run over many threadgroups, of the
-    /// refresh stage's one threadgroup and of the grid's prefix sum.
+    /// The most threads of the solve's threadgroup, of the loops that run over many threadgroups,
+    /// of the refresh stage's one threadgroup and of the grid's prefix sum.
     static let solveThreads = 256
     static let wideThreads = 256, refreshThreads = 1024, gridOffsetThreads = 1024
+    /// The threads of the stages that give each world one threadgroup, as shader constants. A
+    /// thread without work still waits at every barrier and takes room another world could use,
+    /// so small scenes run on fewer, and so do worlds that share the GPU, while one thread still
+    /// covers each articulation. A world alone on the GPU gains from threads sooner. Results do
+    /// not depend on these.
+    static func groupSizes(bodies: Int = 0, articulations: Int = 0, batched: Bool = false) -> [String: Double] {
+        let small = bodies <= (batched ? 128 : 64)
+        let threads = small ? 128 : batched && articulations <= 256 ? 256 : 1024
+        return [
+            "PWG": Double(threads), "refresh_threads": Double(threads), "offset_threads": Double(threads),
+            "solve_threads": small ? 64 : 256,
+        ]
+    }
     /// Contact-order runs one refresh worker can keep in registers.
     static let refreshRunsPerThread = 2
     /// Passes of the body-pair reduction.
@@ -266,7 +279,7 @@ public struct ColoredShaders {
         options.preprocessorMacros = constants.reduce(into: [String: NSObject]()) { macros, constant in
             macros[constant.key] =
                 (constant.key.hasPrefix("F_") ? "\(Float(constant.value))f" : "\(UInt32(constant.value))u") as NSString
-        }.merging(ColoredStepCode.macros.mapValues { "\($0)u" as NSString }) { _, code in code }
+        }.merging(ColoredStepCode.macros.mapValues { "\($0)u" as NSString }) { sized, _ in sized }
         if stage.usesMeshSDF {
             // Curved shapes meet mesh triangles through SupportMapping's triangle kind.
             options.preprocessorMacros?["HAS_CURVED"] = "1u" as NSString

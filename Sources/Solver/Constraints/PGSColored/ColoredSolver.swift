@@ -269,11 +269,12 @@ public final class ColoredSolver {
     public init(scene: ColoredPackedScene, device: MTLDevice, keepsGPUWarm: Bool = true, batchWorlds: Int = 1) throws {
         precondition(MemoryLayout<StepParameters>.stride == 160, "StepParameters must match StepParams in Common.metal")
         var scene = scene
-        // A smaller scan covers these articulations while leaving room for other worlds.
-        if batchWorlds > 1, scene.constants["WIDE"] == 0,
-            let articulations = scene.constants["NA"], articulations <= 256
-        {
-            scene.constants["PWG"] = 256
+        // A sequenced scene's stages keep the full sizes; its host counts groups with them.
+        if scene.constants["WIDE"] == 0 {
+            let sizes = Code.groupSizes(
+                bodies: Int(scene.constants["NB"] ?? 0), articulations: Int(scene.constants["NA"] ?? 0),
+                batched: batchWorlds > 1)
+            scene.constants.merge(sizes) { _, sized in sized }
         }
 
         guard batchWorlds > 0 else {
@@ -410,9 +411,11 @@ public final class ColoredSolver {
             meshChunkMaxPairs = 0
             meshChunkCount = 1
         }
+        func threads(_ name: String) -> Int { Int(scene.constants[name] ?? Double(Code.macros[name]!)) }
         let collision = try ColoredContactDetection(
             rawPoints: buffers[.rawContacts]!, counters: buffers[.counters]!, pointCapacity: constant("MAXC"),
-            shapes: shapes, gridLevels: constant("GRID_LEVELS"), usesCellMasks: scene.constants["PAIR_CELL_MASKS"] == 1)
+            shapes: shapes, gridLevels: constant("GRID_LEVELS"), usesCellMasks: scene.constants["PAIR_CELL_MASKS"] == 1,
+            offsetThreads: threads("offset_threads"))
         let contacts = collision.manifolds.capacity
         // The sorted list is complete before reduction. Its old raw buffer can hold the
         // current keys and survivor flags.
@@ -449,7 +452,7 @@ public final class ColoredSolver {
             (
                 .contactRefresh,
                 [(0, .sceneFloats), (2, .poses), (4, .counters), (6, .contacts), (7, .schedule), (11, .statistics)],
-                size(1), size(Code.refreshThreads)
+                size(1), size(threads("refresh_threads"))
             ),
             (
                 .contactRefreshWide,
@@ -479,7 +482,7 @@ public final class ColoredSolver {
                     (0, .sceneFloats), (1, .sceneWords), (2, .poses), (3, .twists), (4, .counters), (7, .schedule),
                     (8, .rows), (9, .warmStart), (10, .articulations), (11, .statistics),
                 ],
-                size(1), size(Code.solveThreads)
+                size(1), size(threads("solve_threads"))
             ),
             (
                 .solveWide,

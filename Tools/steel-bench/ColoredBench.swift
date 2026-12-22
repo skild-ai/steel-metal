@@ -273,6 +273,8 @@ func runColoredBench(
                     format: "    wall %.2f ms per frame over %d frames, %.0f world-frames per second",
                     wall * 1000 / Double(frames), frames, Double(worlds * frames) / wall))
             print(String(format: "wall_mean_ms=%.6f", wall * 1000 / Double(frames)))
+            // Other GPU clients only ever add time, so the fast end is the steadiest to compare.
+            print(String(format: "gpu_p10_ms=%.6f", times[times.count / 10]))
             if runsTask, let task {
                 var passed = 0, lifted = 0, worstError: Float = 0, leastRise = Float.infinity
                 for (copy, position) in trackedPositions().enumerated() {

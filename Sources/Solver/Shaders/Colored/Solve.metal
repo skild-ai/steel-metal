@@ -2448,19 +2448,20 @@ struct Solve {
     // colliding key arrived first, but nothing reads a slot by position: the next substep finds a
     // key by probing for its identity (ContactHistoryTable::find). Every key finds a slot: the
     // rows that keep a warm start are contact rows, ordinary or dense (bilateral and torsion rows
-    // keep none), so there are at most MAXC of them, and the table has 2 MAXC slots. Duplicates of
-    // one identity share its slot, and the winner that writes the values is chosen by rank, then
-    // row: neither depends on arrival.
+    // keep none), so there are no more of them than contacts, and the table has twice as many
+    // slots. Duplicates of one identity share its slot, and the winner that writes the values is
+    // chosen by rank, then row: neither depends on arrival.
     void claim_warm_slots(uint first, uint stride, uint contact_rows) {
         const uint dense = min(atomic_load_explicit(&schedule[S_META + 3u], memory_order_relaxed), uint(MAXDENSE));
+        const ContactHistoryTable table = contact_history(warm, 1u - params.parity);
         for (uint i = first; i < contact_rows + dense; i += stride) {
             atomic_store_explicit(&schedule[S_WSLOT + i], 0xffffffffu, memory_order_relaxed);
             if (!writes_history(i, contact_rows)) {
                 continue;
             }
             const uint row = i < contact_rows ? i : MAXC + i - contact_rows;
-            const uint h = contact_history(warm).claim(1u - params.parity, row);
-            if (h < WH) {
+            const uint h = table.claim(0u, row);
+            if (h < table.capacity) {
                 uint previous = 0u;
                 while (!atomic_compare_exchange_weak_explicit(&schedule[S_WWIN + h], &previous, i + 1u,
                                                               memory_order_relaxed, memory_order_relaxed)) {

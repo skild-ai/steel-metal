@@ -433,7 +433,8 @@ final class ColoredContactDetectionTests: XCTestCase {
 
     func testContactOrderAcrossTheLocalRefreshRunLimit() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let cutoff = ColoredStepCode.refreshRunsPerThread * ColoredStepCode.refreshThreads
+        let threads = try XCTUnwrap(ColoredStepCode.groupSizes(bodies: 2)["refresh_threads"])
+        let cutoff = ColoredStepCode.refreshRunsPerThread * Int(threads)
         for extra in 0...1 {
             var input = ColoredSceneInput(name: "contact-order boundary")
             input.gravity = .zero

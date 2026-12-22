@@ -515,7 +515,8 @@ final class SceneDescriptionCompileTests: XCTestCase {
     /// Replays a step whose warm-start history keeps one support's cached impulse
     /// and drops the opposing one. The ordinary solver does not discard cached
     /// impulses, and a pin pressed into a sleeve of analytic boxes is thrown out
-    /// too. The mesh pair must recover from that history no worse than the boxes.
+    /// too. Over every choice of the support that is kept, the mesh pair must recover
+    /// from that history no worse than the boxes.
     func testFittedPinRecoversFromAnUnbalancedCachedImpulseLikeBoxes() throws {
         let mesh = try replayUnbalancedImpulse(boxes: false), boxes = try replayUnbalancedImpulse(boxes: true)
         XCTAssertLessThan(mesh.displacement, 1.25 * boxes.displacement)
@@ -523,7 +524,22 @@ final class SceneDescriptionCompileTests: XCTestCase {
         XCTAssertLessThan(mesh.angular, 1.5 * boxes.angular)
     }
 
+    /// The largest motion over the choices of the kept support.
     private func replayUnbalancedImpulse(boxes: Bool) throws -> (displacement: Float, linear: Float, angular: Float) {
+        var worst: (displacement: Float, linear: Float, angular: Float) = (0, 0, 0), kept = 0
+        while let motion = try replayUnbalancedImpulse(boxes: boxes, keeping: kept) {
+            worst = (max(worst.displacement, motion.displacement), max(worst.linear, motion.linear),
+                     max(worst.angular, motion.angular))
+            kept += 1
+        }
+        XCTAssertGreaterThanOrEqual(kept, 4)
+        return worst
+    }
+
+    /// The motion when only the `kept`-th cached impulse survives, or nil past the last one.
+    private func replayUnbalancedImpulse(
+        boxes: Bool, keeping kept: Int
+    ) throws -> (displacement: Float, linear: Float, angular: Float)? {
         let sleeve = try squareSleeve()
         let pin = try boxField(F3(0.0302, 0.0302, 0.12))
         let half = SIMD3<Double>(0.0151, 0.0151, 0.06)
@@ -560,17 +576,16 @@ final class SceneDescriptionCompileTests: XCTestCase {
         let contactRows = 0..<solver.contactForces().count
         // Keep the previous step's feature identity but remove its opposing support.
         // The single remaining entry carries normal pressure and axial friction.
-        var injected = false
-        for index in 0..<(2 * capacity) where history[index] != 0 {
+        let entries = (0..<(2 * capacity)).filter { history[$0] != 0 }
+        let supports = entries.filter { contactRows.contains(Int(history[$0]) - 1) }
+        guard kept < supports.count else { return nil }
+        for index in entries {
             let value = history + 2 * capacity + 4 * index
-            let use = !injected && contactRows.contains(Int(history[index]) - 1)
-            value[0] = use ? Float(10).bitPattern : 0
+            value[0] = index == supports[kept] ? Float(10).bitPattern : 0
             value[1] = 0
             value[2] = 0
-            value[3] = use ? Float(6).bitPattern : 0
-            injected = injected || use
+            value[3] = index == supports[kept] ? Float(6).bitPattern : 0
         }
-        XCTAssertTrue(injected)
         // Replay the same configuration and zero velocity with that surviving entry.
         initialPoses.copyBytes(to: poseBuffer.contents().assumingMemoryBound(to: UInt8.self), count: poseBuffer.length)
         initialTwists.copyBytes(to: twistBuffer.contents().assumingMemoryBound(to: UInt8.self), count: twistBuffer.length)

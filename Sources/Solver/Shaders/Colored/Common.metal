@@ -126,8 +126,24 @@ constant uint AV = AK + 2u * AH;
 inline uint patch_record(uint generation, uint row) { return AV + (generation * AVCOUNT + row) * AVN; }
 enum : uint { patch_valid = 1u, patch_used = 2u, patch_present = 4u, patch_flags = 7u, patch_row_shift = 3u, patch_multi = 1u << 31 };
 inline uint patch_owner(float4 metadata) { return as_type<uint>(metadata.x) & ~patch_multi; }
-inline ContactHistoryTable contact_history(device atomic_uint* warm) {
-    return ContactHistoryTable{warm, warm + AV + 2u * AVCOUNT * AVN, WH, MAXC + MAXDENSE};
+// A substep hashes its contacts and its pairs into as many slots as its contacts need, not as many
+// as the scene has room for, and clears only those: a generation's slot count is stored with it.
+constant uint HISTORY_IDENTITIES = AV + 2u * AVCOUNT * AVN;
+constant uint HISTORY_SLOTS = HISTORY_IDENTITIES + 6u * (MAXC + MAXDENSE);
+inline uint history_slots_for(uint contacts) {
+    uint slots = 64u;
+    while (slots < 2u * contacts) slots *= 2u;
+    return slots;
+}
+inline uint history_slots(device atomic_uint* warm, uint generation, uint capacity) {
+    // A generation nothing has written yet has no slots; one empty slot reads the same.
+    return clamp(atomic_load_explicit(warm + HISTORY_SLOTS + generation, memory_order_relaxed), 1u, capacity);
+}
+// One generation of the contacts' impulses, as a table of its own (its generation 0).
+inline ContactHistoryTable contact_history(device atomic_uint* warm, uint generation) {
+    const uint rows = MAXC + MAXDENSE;
+    return ContactHistoryTable{warm + generation * WH, warm + HISTORY_IDENTITIES + 3u * generation * rows,
+                               history_slots(warm, generation, WH), rows};
 }
 
 // The body table: eight float4 per body.
