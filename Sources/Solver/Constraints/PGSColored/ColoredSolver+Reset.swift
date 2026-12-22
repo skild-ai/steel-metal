@@ -124,7 +124,7 @@ extension ColoredSolver: SteelMaskedResettableSolver {
     }
 
     private func validateResetLayout(_ packed: ColoredPackedScene) throws {
-        let layoutIndependent = Set(["F_GRID_X", "F_GRID_Y", "F_GRID_Z", "PWG"])
+        let layoutIndependent = Set(["F_GRID_X", "F_GRID_Y", "F_GRID_Z"]).union(ColoredStepCode.groupSizes().keys)
         guard packed.constants.filter({ !layoutIndependent.contains($0.key) }) == scene.constants.filter({ !layoutIndependent.contains($0.key) }),
               packed.meshSDFBuffers.map(\.size) == scene.meshSDFBuffers.map(\.size),
               packed.buffers.allSatisfy({ scene.buffers[$0.key]?.size == $0.value.size })

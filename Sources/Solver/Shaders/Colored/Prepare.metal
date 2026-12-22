@@ -728,8 +728,9 @@ struct Prepare {
     }
 
     uint2 previous_patch(uint pair) const {
-        uint h = hash(pair) % AH;
-        for (uint probe = 0; probe < AH; ++probe, h = (h + 1u) % AH) {
+        const uint slots = history_slots(warm, params.parity, AH);
+        uint h = hash(pair) % slots;
+        for (uint probe = 0; probe < slots; ++probe, h = (h + 1u) % slots) {
             const uint entry = warm_word(AK + params.parity * AH + h);
             if (!entry) break;
             const uint vo = patch_record(params.parity, entry - 1u);
@@ -739,12 +740,13 @@ struct Prepare {
     }
 
     void publish_patch(uint pair, uint first) {
-        uint h = hash(pair) % AH;
-        for (uint probe = 0; probe < AH;) {
+        const uint slots = history_slots(warm, 1u - params.parity, AH);
+        uint h = hash(pair) % slots;
+        for (uint probe = 0; probe < slots;) {
             uint empty = 0;
             if (atomic_compare_exchange_weak_explicit(warm + AK + (1u - params.parity) * AH + h,
                     &empty, first + 1u, memory_order_relaxed, memory_order_relaxed)) return;
-            if (empty != 0u) { ++probe; h = (h + 1u) % AH; }
+            if (empty != 0u) { ++probe; h = (h + 1u) % slots; }
         }
     }
 
@@ -1765,9 +1767,9 @@ struct Prepare {
         return 1.0f / (1.0f + params.regularization);
     }
 
-    // What every substep starts from. The half of the warm-start and anchor tables it writes is
-    // as large as the scene's capacities, not its contacts, so a scene of thousands of bodies
-    // clears it over many threadgroups (prepare_wide) and this threadgroup leaves it alone.
+    // What every substep starts from. A scene of thousands of bodies clears the half of the
+    // warm-start and anchor tables it writes over many threadgroups (prepare_wide), and this
+    // threadgroup leaves it alone.
     void clear_tables(uint worker) {
         if (WIDE == 0u) {
             clear_warm_tables(worker, PWG);
@@ -1780,14 +1782,18 @@ struct Prepare {
         }
     }
     void clear_warm_tables(uint first, uint stride) {
-        const uint warm_base = (1u - params.parity) * WH;
-        for (uint i = first; i < WH; i += stride) {
+        const uint generation = 1u - params.parity, warm_base = generation * WH;
+        const uint slots = history_slots_for(min(load(&counters[1]), uint(MAXC)));
+        if (first == 0u) {
+            atomic_store_explicit(&warm[HISTORY_SLOTS + generation], slots, memory_order_relaxed);
+        }
+        for (uint i = first; i < min(slots, uint(WH)); i += stride) {
             atomic_store_explicit(&warm[warm_base + i], 0u, memory_order_relaxed);
             store(&schedule[S_WWIN + i], 0u);
         }
         if (PATCH == 1u) {
-            for (uint i = first; i < AH; i += stride) {
-                atomic_store_explicit(&warm[AK + (1u - params.parity) * AH + i], 0u, memory_order_relaxed);
+            for (uint i = first; i < min(slots, uint(AH)); i += stride) {
+                atomic_store_explicit(&warm[AK + generation * AH + i], 0u, memory_order_relaxed);
             }
         }
     }
@@ -2381,10 +2387,10 @@ struct Prepare {
     // The warm-start impulse of a contact from the previous substep's table: (normal, world friction).
     float4 warm_start(uint contact, uint row) const {
         const ContactIdentity id = ManifoldContactIDs::from_storage(contacts[5u * contact + 2u]).identity();
-        const ContactHistoryTable table = contact_history(warm);
-        table.identify(1u - params.parity, row, id);
-        const uint h = table.find(params.parity, id);
-        if (h == WH) return float4(0);
+        contact_history(warm, 1u - params.parity).identify(0u, row, id);
+        const ContactHistoryTable previous = contact_history(warm, params.parity);
+        const uint h = previous.find(0u, id);
+        if (h == previous.capacity) return float4(0);
         const uint vo = 2u * WH + (params.parity * WH + h) * 4u;
         return float4(as_type<float>(warm_word(vo)), warm_vector(vo + 1u)) * params.warm_scale;
     }

@@ -12,7 +12,8 @@ struct ColoredContactDetection {
     let manifolds: SteelMetalManifolds<MTLBuffer>
     let stages: [ColoredStagePlan]
 
-    init(rawPoints: MTLBuffer, counters: MTLBuffer, pointCapacity: Int, shapes: Int, gridLevels: Int, usesCellMasks: Bool) {
+    init(rawPoints: MTLBuffer, counters: MTLBuffer, pointCapacity: Int, shapes: Int, gridLevels: Int, usesCellMasks: Bool,
+         offsetThreads: Int = ColoredStepCode.gridOffsetThreads) {
         // Counter word 1 is the raw point demand, including overflow.
         manifolds = SteelMetalManifolds(
             records: rawPoints, capacity: pointCapacity,
@@ -27,7 +28,7 @@ struct ColoredContactDetection {
         stages = [
             (.shapePoses, [(0, .sceneFloats), (2, .poses)], size(shapeGroups), size(64)),
             (.gridCount, [(0, .sceneFloats), (2, .poses), (4, .counters)], size(shapeGroups), size(64)),
-            (.gridOffsets, [(4, .counters)], size(1), size(ColoredStepCode.gridOffsetThreads)),
+            (.gridOffsets, [(4, .counters)], size(1), size(offsetThreads)),
             (.gridFill, [(4, .counters)], size(shapeGroups), size(64)),
             // Each row covers a shape's peers in the bit table, or a grid level on the bucket path.
             (

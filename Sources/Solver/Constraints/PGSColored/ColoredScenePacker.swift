@@ -52,7 +52,10 @@ public enum ColoredScenePacker {
         )
 
         /// The capacities for a scene of this size, with whatever its `solver` block sets.
-        init(bodies: Int, shapes: Int, staticShapes: Int = 0, options: ColoredSceneInput.Options) throws {
+        /// A convex pair makes at most eight contacts; a mesh SDF pair (`hasMeshSDF`) can make many more.
+        init(
+            bodies: Int, shapes: Int, staticShapes: Int = 0, hasMeshSDF: Bool = false, options: ColoredSceneInput.Options
+        ) throws {
             func powerOfTwo(atLeast count: Int, from floor: Int) -> Int {
                 var size = floor
                 while size < count { size *= 2 }
@@ -73,9 +76,10 @@ public enum ColoredScenePacker {
                 or: everyPair <= 4 << 20 ? everyPair : powerOfTwo(atLeast: 512 * shapes, from: 16384))
             // The contact sort works in blocks of 1024, and the hash tables are twice a capacity.
             contacts = powerOfTwo(
-                atLeast: try setting(options.maxContacts, Self.sceneKeys.contacts, or: min(32 * shapes, 8 * everyPair)), from: 8192)
+                atLeast: try setting(options.maxContacts, Self.sceneKeys.contacts, or: min(32 * shapes, 8 * everyPair)),
+                from: hasMeshSDF ? 8192 : 1024)
             units = powerOfTwo(
-                atLeast: try setting(options.maxBodyPairs, Self.sceneKeys.units, or: 16 * bodies), from: 2048)
+                atLeast: try setting(options.maxBodyPairs, Self.sceneKeys.units, or: 16 * bodies), from: 256)
             articulationRows = try setting(
                 options.maxArticulationRows, Self.sceneKeys.articulationRows, or: Capacity.articulationRows)
         }
@@ -1033,7 +1037,7 @@ public enum ColoredScenePacker {
             shapeDiagonals: boundedShapes.map { hullDiagonals[$0.hull] + 2 * $0.gap }, bodyPoses: bodyPoses,
             bodyCount: bodyCount, shapeCount: shapeCount)
         let capacity = try capacities ?? Capacities(bodies: bodyCount, shapes: shapeCount,
-            staticShapes: sparseFilters ? shapes.filter { $0.body < 0 }.count : 0, options: options)
+            staticShapes: sparseFilters ? shapes.filter { $0.body < 0 }.count : 0, hasMeshSDF: hasMeshSDF, options: options)
         let maxContacts = capacity.contacts, maxUnits = capacity.units, palette = Capacity.colorWords * 32
         let reductionHash = options.contactReductionPolicy.rawValue == 2
             ? max(256, 1 << (Int.bitWidth - max(maxContacts * 2 - 1, 1).leadingZeroBitCount))
@@ -1327,7 +1331,7 @@ public enum ColoredScenePacker {
             // Row records, then the slot table (three records per scheduled row).
             .rows: contents(maxContacts * (rowSize + 3) * 16, [UInt32]?.none),
             // Contact impulses, then friction anchors.
-            .warmStart: contents((capacity.warmStartHash * 10 + 2 * (capacity.anchorHash + anchorRecords * anchorWords) + 6 * (maxContacts + capacity.articulationRows)) * 4, [UInt32]?.none),
+            .warmStart: contents((capacity.warmStartHash * 10 + 2 * (capacity.anchorHash + anchorRecords * anchorWords) + 6 * (maxContacts + capacity.articulationRows) + 2) * 4, [UInt32]?.none),
             .articulations: contents(articulationFloats * 4, articulationState),
             .statistics: contents(64, [UInt32]?.none),
             .sortScratch: contents(maxContacts * 16, [UInt32]?.none),
