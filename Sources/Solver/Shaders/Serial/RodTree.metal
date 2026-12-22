@@ -42,6 +42,7 @@ constant bool FC_ROD_SOLVE_TG_PTOTAL [[function_constant(8)]];
 constant bool FC_ROD_HAS_BRANCHES [[function_constant(9)]];
 constant bool FC_ROD_USE_CHUNKS [[function_constant(10)]];
 constant bool FC_ROD_HAS_DFS_ORDER [[function_constant(11)]];
+constant bool FC_ROD_HAS_NON_ROD_ARTS [[function_constant(12)]]; // articulations without a cable joint
 
 #ifndef T_AJS
 #define T_AJS(i) topo[(i)]
@@ -1779,6 +1780,11 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
             const uint warmBucket = rod_warm_hash(localA, localB);
             const int warmHeadBucket = (useWarm && prevWarmCount > 0)
                 ? atomic_load_explicit(&tgWarmHead[warmBucket], memory_order_relaxed) : -1;
+            // Count claiming pairs, not contacts: one thread claims all of a pair's slots in order, so
+            // only distinct pairs sharing a bucket contend.
+            if (warmHeadBucket >= 0) {
+                atomic_fetch_add_explicit(&tgWarmBucketCount[warmBucket], 1u, memory_order_relaxed);
+            }
 
             uint outIdx = myOutBase;
             while (slotMask != 0u && outIdx < activeUnitsCap) {
@@ -1813,7 +1819,6 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
                     // Defer warm-start claim to the deterministic post-scan phase; stash worldPos
                     // in u.solve.xyz and mark u.solve.w = 1.0f so bucket-contended pairs claim in
                     // exact ascending (pair, slot) order.
-                    atomic_fetch_add_explicit(&tgWarmBucketCount[warmBucket], 1u, memory_order_relaxed);
                     seed = float4(worldPos, 1.0f);
                 }
 
@@ -1860,20 +1865,29 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
     const uint count = min(totalDemanded, activeUnitsCap);
 
     // 2b. Deterministic warm-start seed assignment:
-    //     - Uncontended hash buckets (tgWarmBucketCount[h] == 1) claim in parallel with zero races.
+    //     - Hash buckets with one claiming pair (tgWarmBucketCount[h] == 1) claim in parallel with zero
+    //       races: the thread holding the pair's first unit claims for every slot of the pair in order.
     //     - Contended hash buckets (tgWarmBucketCount[h] > 1, e.g. shared (-1, b) static pairs or
     //       multi-shape bodies) claim in exact ascending unit order (pair, slot), matching serial scan.
     if (useWarm && prevWarmCount > 0 && count > 0u) {
         for (uint ui = tid; ui < count; ui += ROD_COLLECT_TG_SIZE) {
-            RodContactUnit u = units[ui * P.worldCount + w];
-            if (u.solve.w == 0.0f) continue;
-            const int localA = (u.bodies.x >= 0) ? (u.bodies.x - b0) : -1;
-            const int localB = (u.bodies.y >= 0) ? (u.bodies.y - b0) : -1;
+            // Only a pair's first unit goes on. The others read `bodies` alone: the pair's thread writes
+            // their `solve`.
+            const int4 bodies = units[ui * P.worldCount + w].bodies;
+            const int pair = bodies.z / SLOTS_PER_PAIR;
+            if (ui > 0u && units[(ui - 1u) * P.worldCount + w].bodies.z / SLOTS_PER_PAIR == pair) continue;
+            if (units[ui * P.worldCount + w].solve.w == 0.0f) continue;
+            const int localA = (bodies.x >= 0) ? (bodies.x - b0) : -1;
+            const int localB = (bodies.y >= 0) ? (bodies.y - b0) : -1;
             const uint h = rod_warm_hash(localA, localB);
             if (atomic_load_explicit(&tgWarmBucketCount[h], memory_order_relaxed) == 1u) {
                 const int headK = atomic_load_explicit(&tgWarmHead[h], memory_order_relaxed);
-                units[ui * P.worldCount + w].solve = rod_claim_warm_seed(
-                    headK, localA, localB, u.solve.xyz, u.tangent1.xyz, u.tangent2.xyz, u.rB.w, w, P, warmEntries);
+                for (uint k = ui; k < count; ++k) {
+                    if (units[k * P.worldCount + w].bodies.z / SLOTS_PER_PAIR != pair) break;
+                    const RodContactUnit u = units[k * P.worldCount + w];
+                    units[k * P.worldCount + w].solve = rod_claim_warm_seed(
+                        headK, localA, localB, u.solve.xyz, u.tangent1.xyz, u.tangent2.xyz, u.rB.w, w, P, warmEntries);
+                }
             } else {
                 atomic_store_explicit(&tgAnyContended, 1u, memory_order_relaxed);
             }
@@ -3019,11 +3033,12 @@ inline void rod_solve_aba_prop_v6(int a0, int a1, int b0, uint tidInWorld, uint 
                                   const device int* artTouched, const device int* artMaxActiveJ,
                                   const device uint* artAsleep, const device int* bodyTopoFlags,
                                   const device int* artChunkRange, const device int* dfsOrder,
-                                  bool skipChunked, bool doBarrier,
+                                  bool skipChunked, bool skipRods, bool doBarrier,
                                   TwistPtr twists, ImpPtr impulses, VExactPtr vExact,
                                   PTotalPtr pTotal, ExtraPtr extra) {
     for (int a = a0 + int(tidInWorld); a < a1; a += int(nThreadsInWorld)) {
         if (skipChunked && artChunkRange[a * 2 + 1] >= 2) continue;
+        if (skipRods && (T_ARF(a) & 256) != 0) continue;
         if (artTouched[a] == 0 || (T_ARF(a) & 16) != 0) continue;
         if (P.sleepSkipConstraints != 0u && artAsleep[a] != 0u) continue;
 
@@ -3143,7 +3158,7 @@ inline void rod_solve_aba_prop_chunked(uint w, int a0, int a1, int b0, uint tidI
     if (wChunkCount <= 0) {
         rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
                               artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
-                              artChunkRange, dfsOrder, false, true, twists, impulses, vExact, pTotal, extra);
+                              artChunkRange, dfsOrder, false, false, true, twists, impulses, vExact, pTotal, extra);
         return;
     }
     const device float* chunkB = rodRecords + uint(P.jointCount) * ROD_CHAIN_REC_FLOATS;
@@ -3342,7 +3357,7 @@ inline void rod_solve_aba_prop_chunked(uint w, int a0, int a1, int b0, uint tidI
     }
     rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
                           artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
-                          artChunkRange, dfsOrder, true, false, twists, impulses, vExact, pTotal, extra);
+                          artChunkRange, dfsOrder, true, false, false, twists, impulses, vExact, pTotal, extra);
     rod_solve_barrier();
 }
 
@@ -3811,18 +3826,39 @@ kernel void steel_rod_aba_solve(constant Params& P [[buffer(0)]],
                 if (FC_ROD_SOLVE_TG_PTOTAL) {
                     rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
                                           artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
-                                          artChunkRange, dfsOrder, false, true,
+                                          artChunkRange, dfsOrder, false, false, true,
                                           tgTwists, tgImpulses, tgVExact, tgPTotal, tgExtra);
                 } else {
                     rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
                                           artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
-                                          artChunkRange, dfsOrder, false, true,
+                                          artChunkRange, dfsOrder, false, false, true,
                                           tgTwists, tgImpulses, tgVExact, bodyExtra, tgExtra);
                 }
             } else {
                 rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
                                       artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
-                                      artChunkRange, dfsOrder, false, true,
+                                      artChunkRange, dfsOrder, false, false, true,
+                                      bodyTwists, bodyImpulses, bodyExtra, bodyExtra, bodyExtra);
+            }
+        } else if (FC_ROD_HAS_NON_ROD_ARTS) {
+            // propagation_interval defers only the articulations that hold a rod (as Newton does): arms,
+            // grippers and free bodies propagate after every sweep.
+            if (FC_ROD_SOLVE_USE_TG) {
+                if (FC_ROD_SOLVE_TG_PTOTAL) {
+                    rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
+                                          artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
+                                          artChunkRange, dfsOrder, false, true, true,
+                                          tgTwists, tgImpulses, tgVExact, tgPTotal, tgExtra);
+                } else {
+                    rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
+                                          artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
+                                          artChunkRange, dfsOrder, false, true, true,
+                                          tgTwists, tgImpulses, tgVExact, bodyExtra, tgExtra);
+                }
+            } else {
+                rod_solve_aba_prop_v6(a0, a1, b0, tidInWorld, nThreadsInWorld, P, topo, rodRecords,
+                                      artTouched, artMaxActiveJ, artAsleep, bodyTopoFlags,
+                                      artChunkRange, dfsOrder, false, true, true,
                                       bodyTwists, bodyImpulses, bodyExtra, bodyExtra, bodyExtra);
             }
         }

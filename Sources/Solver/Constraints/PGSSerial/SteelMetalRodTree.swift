@@ -464,6 +464,8 @@ final class SteelMetalRodTree {
         bVal = hasBranches; fcv.setConstantValue(&bVal, type: .bool, index: 9)
         bVal = canUseChunks; fcv.setConstantValue(&bVal, type: .bool, index: 10)
         bVal = hasDfsOrder; fcv.setConstantValue(&bVal, type: .bool, index: 11)
+        bVal = (0..<model.articulationCount).contains { !model.articulationHoldsCable($0) }
+        fcv.setConstantValue(&bVal, type: .bool, index: 12)
 
         func pipe(_ name: String, specialized: Bool = false) throws -> MTLComputePipelineState {
             let fn: MTLFunction?

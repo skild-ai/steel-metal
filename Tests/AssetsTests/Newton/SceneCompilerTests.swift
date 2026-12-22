@@ -1141,6 +1141,18 @@ final class SceneCompilerTests: XCTestCase {
         let compiled = try SceneCompiler.compile(desc, options: SceneCompileOptions(lenient: true))
         XCTAssertEqual(compiled.options.propagationInterval, 2)
 
+        // A 1e5 kg cable body is light only when an anchor or clamp holds it: body 5 is clamped, body 3 loses its anchor.
+        var heavyJSON = makeCableSceneJSON(explicitRestQ: false)
+        Self.edit(&heavyJSON, "bodies") { $0["mass"] = [1.0, 0.05, 0.05, 2e5, 0.0, 2e5] }
+        heavyJSON["rod_anchors"] = [["body": 1, "anchor_body": -1, "pos": [0.0, 0, 1], "quat": [0.0, 0, 0, 1]]]
+        let heavy = try SteelScene.load(
+            json: JSONSerialization.data(withJSONObject: heavyJSON), bin: Data(), folder: URL(fileURLWithPath: "/tmp"))
+        let (heavyDesc, _) = try NewtonSceneConversion.description(of: heavy, lenient: true)
+        XCTAssertEqual(heavyDesc.bodies[3].mass, 2e5)
+        XCTAssertEqual(heavyDesc.bodies[3].inertia[0], 1e-4)
+        XCTAssertEqual(heavyDesc.bodies[4].mass, 0.05, accuracy: 1e-9)
+        XCTAssertEqual(heavyDesc.bodies[5].mass, 0.05, accuracy: 1e-9)
+
         // Case 2: explicit rest_q -> preserved instead of overwritten by initial rotation.
         let dataExplicit = try JSONSerialization.data(withJSONObject: makeCableSceneJSON(explicitRestQ: true))
         let sceneExplicit = try SteelScene.load(json: dataExplicit, bin: Data(), folder: URL(fileURLWithPath: "/tmp"))

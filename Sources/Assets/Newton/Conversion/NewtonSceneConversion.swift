@@ -483,14 +483,6 @@ struct NewtonSceneConverter {
         let avgIx = dynCount > 0 ? ixSum / Double(dynCount) : 1e-5
         let avgIy = dynCount > 0 ? iySum / Double(dynCount) : 1e-5
         let avgIz = dynCount > 0 ? izSum / Double(dynCount) : 1e-5
-        for b in cableBodies where d.bodies.indices.contains(b) {
-            let m = d.bodies[b].mass
-            if m <= 0 || m >= 1e5 {
-                d.bodies[b].mass = avgMass
-                d.bodies[b].inertia = [avgIx, 0, 0, 0, avgIy, 0, 0, 0, avgIz]
-            }
-        }
-
         var handled = Set<Int>()
         for anchor in doc.rodAnchors ?? [] {
             guard d.bodies.indices.contains(anchor.body),
@@ -621,6 +613,16 @@ struct NewtonSceneConverter {
                 d.solver.options.closureCompliance = min(d.solver.options.closureCompliance, Float(compliance))
             }
             d.solver.options.closureMaxRecoveryVelocity = max(d.solver.options.closureMaxRecoveryVelocity, 40.0)
+        }
+
+        // A held body carries the cable's average mass in place of an exporter's pin sentinel (zero, or 1e5 kg
+        // and more): zero-mass bodies are all held, by name here or by the pin below. A heavy body that nothing
+        // holds keeps its authored mass.
+        for b in cableBodies where d.bodies.indices.contains(b) {
+            let m = d.bodies[b].mass
+            guard m <= 0 || (m >= 1e5 && handled.contains(b)) else { continue }
+            d.bodies[b].mass = avgMass
+            d.bodies[b].inertia = [avgIx, 0, 0, 0, avgIy, 0, 0, 0, avgIz]
         }
 
         // Pin any remaining VBD-style zero-mass cable bodies (e.g. Y-junction suspended tip) to the world.

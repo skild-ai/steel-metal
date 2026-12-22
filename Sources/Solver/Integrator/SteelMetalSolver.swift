@@ -1298,7 +1298,10 @@ public final class SteelMetalSolver {
             let a = $0.offset
             let spatialCable: Int32 = hasCables && model.articulationIsSpatialCable(a) ? 64 : 0
             let inextCable: Int32 = hasCables && model.articulationIsInextensibleCable(a) ? 128 : 0
+            // RodTree only: the articulation holds a cable joint, so `propagationInterval` defers it.
+            let rodTreeCable: Int32 = useRodTree && model.articulationHoldsCable(a) ? 256 : 0
             return $0.element | (prescribed[a] ? 16 : 0) | (groupedSet.contains(UInt32(a)) ? 32 : 0) | spatialCable | inextCable
+                | rodTreeCable
         }
         bModel["artRootIsFree"] = makeBuf(rootFlags)
         if hasCables {

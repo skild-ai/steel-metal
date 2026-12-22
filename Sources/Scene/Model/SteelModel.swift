@@ -1315,6 +1315,12 @@ public struct SteelModel: Sendable {
         jointType[j] == SteelJointType.cable.rawValue && (jointQdStart[j + 1] - jointQdStart[j]) == 6
     }
 
+    /// True when the articulation holds any cable joint, whatever its other joints are.
+    public func articulationHoldsCable(_ art: Int) -> Bool {
+        (Int(articulationJointStart[art])..<Int(articulationJointStart[art + 1]))
+            .contains { jointType[$0] == SteelJointType.cable.rawValue }
+    }
+
     /// Per-articulation flag: pure full-spatial cable tree (only FREE and 6-DOF CABLE joints, at least one CABLE).
     public func articulationIsSpatialCable(_ art: Int) -> Bool {
         let j0 = Int(articulationJointStart[art])
