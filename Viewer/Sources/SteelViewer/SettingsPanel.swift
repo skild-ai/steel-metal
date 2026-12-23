@@ -103,24 +103,37 @@ struct SettingsPanel: View {
                 Text(String(format: "%.2fx", model.settings.gravityScale)).monospacedDigit().frame(
                     width: 44, alignment: .trailing)
             }
-            let maxReg = max(Double(SimulationSettings.regularizationRange.upperBound),
-                             Double(model.content.options.contactRegularization))
+            let maxHertz = max(Double(SimulationSettings.contactHertzRange.upperBound),
+                               Double(model.content.options.contactHertz ?? 0))
             HStack {
-                Text("Regularization")
+                Text("Contact Hz")
                 Slider(
                     value: Binding(
-                        get: {
-                            let clamped = min(max(Double(model.settings.contactRegularization), 0), maxReg)
-                            return (clamped / maxReg).squareRoot()
-                        },
-                        set: { t in
-                            let raw = t * t * maxReg
-                            let quantized = (raw * 1000).rounded() / 1000
-                            model.change { $0.contactRegularization = Float(quantized) }
+                        get: { min(max(Double(model.settings.contactHertz), 0), maxHertz) },
+                        set: { value in
+                            let quantized = value.rounded()
+                            model.change { $0.contactHertz = Float(quantized) }
                         }),
-                    in: 0...1)
-                Text(String(format: "%.3f", model.settings.contactRegularization)).monospacedDigit().frame(
-                    width: 44, alignment: .trailing)
+                    in: 0...maxHertz)
+                Text(model.settings.contactHertz > 0 ? String(format: "%.0f", model.settings.contactHertz) : "rigid")
+                    .monospacedDigit().frame(width: 44, alignment: .trailing)
+            }
+            if model.settings.contactHertz > 0 {
+                let maxDamping = max(Double(SimulationSettings.contactDampingRatioRange.upperBound),
+                                     Double(model.content.options.contactDampingRatio))
+                HStack {
+                    Text("Contact damping")
+                    Slider(
+                        value: Binding(
+                            get: { min(max(Double(model.settings.contactDampingRatio), 0), maxDamping) },
+                            set: { value in
+                                let quantized = (value * 20).rounded() / 20
+                                model.change { $0.contactDampingRatio = Float(quantized) }
+                            }),
+                        in: 0...maxDamping)
+                    Text(String(format: "%.2f", model.settings.contactDampingRatio)).monospacedDigit().frame(
+                        width: 44, alignment: .trailing)
+                }
             }
             if let error = model.settingsError {
                 Text("Couldn’t apply settings: \(error)").font(.caption).foregroundStyle(.red)

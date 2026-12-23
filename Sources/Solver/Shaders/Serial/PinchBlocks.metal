@@ -409,7 +409,7 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
                     const bool hardTarget = (rowSolveAux[gr] & CONTACT_HARD_TARGET) != 0u;
                     wRowId[rowCursor] = r;
                     // Match steel_solve_row & Newton's ImmediateBlock: g * max(diag - cfm, 0), 0 on hard targets.
-                    wCreg[rowCursor] = hardTarget ? 0.0f : (P.contactRegularization * max(rowDiag[gr] - P.cfm, 0.0f));
+                    wCreg[rowCursor] = hardTarget ? 0.0f : (P.contactImpedance * max(rowDiag[gr] - P.cfm, 0.0f));
                     wMu[rowCursor] = (t1 >= 0 && t2 >= 0) ? max(rowMu[rowBase + uint(t1)], 0.0f) : 0.0f;
                     wPatchMask[rowCursor] = 1ull << uint(nLocal);
                     rowCursor++;

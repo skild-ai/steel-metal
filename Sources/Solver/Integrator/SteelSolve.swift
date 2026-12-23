@@ -2167,6 +2167,9 @@ extension SteelCPUSolver {
 
     func computeRhs(dt: Float) {
         let steelBias = options.impactModel == .steelBias
+        let contactBeta = options.resolvedContactImpedance(
+            dt: dt, iterations: options.iterations, velocityIterations: options.velocityIterations
+        ).contactBeta
         for w in 0..<model.worldCount {
             let r = rows[w]
             for i in 0..<r.count {
@@ -2185,7 +2188,8 @@ extension SteelCPUSolver {
                     if phi < 0 {
                         // Clamp the recovery bias: a late-detected deep
                         // penetration must not convert into a launch.
-                        let recovery = options.beta * phi / dt
+                        let rowBeta = contact ? contactBeta : options.beta
+                        let recovery = rowBeta * phi / dt
                         rhs += contact ? max(recovery, -r.depenetration[i]) : recovery
                     } else {
                         let scale = steelBias && contact ? options.contactSpeculativeScale : 1
@@ -2434,7 +2438,9 @@ extension SteelCPUSolver {
                 }
 
                 let singularDiag = options.cfm * 4
-                let contactRegularization = options.sanitizedContactRegularization
+                let contactImpedance = options.resolvedContactImpedance(
+                    dt: dt, iterations: options.iterations,
+                    velocityIterations: options.velocityIterations).contactImpedance
 
                 // The normal row remains Gauss-Seidel ordered. Once it has updated
                 // velocity, solve both tangents in the full response metric. This
@@ -2666,7 +2672,7 @@ extension SteelCPUSolver {
                         // Position pass only: the relax pass must stay hard or
                         // high velocity-iteration counts bleed normal impulses
                         // and stacks collapse.
-                        let g = contactRegularization
+                        let g = contactImpedance
                         if g > 0, !unbiased,
                             r.contactFlags[i] & Self.contactHardTarget == 0
                         {

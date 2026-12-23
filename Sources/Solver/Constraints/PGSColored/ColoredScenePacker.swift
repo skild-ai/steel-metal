@@ -177,7 +177,7 @@ public enum ColoredScenePacker {
             "F_GRID_Z", "PAIR_CELL_MASKS", "PACK_MANIFOLDS", "REDUCE_RUNS", "ADHESION", "ADHO", "DADH",
             "MASS_INTERVAL", "A_MASS_DT", "A_MASS_AXES", "A_MASS_ARM", "A_MASS_DIAG",
             "REFRESH_SPHERE_PLANE", "HAS_PREDICT_CONTACTS", "F_PREDICT_CAP", "HAS_LOCAL_GRAVITY", "SF_LOCAL_GRAVITY", "HAS_FREE_ARMATURE", "SF_FREE_ARMATURE", "HAS_CURVED", "CURVED_QUERY_STATUS", "GLOBAL_CONTACT_WORLDS", "SU_CONTACT_WORLD", "FAMILY_STATUS", "FAMILY_WORLDS", "FAMILY_FLAGS", "SU_FAMILY_OWNER", "FAMILY_RESPONDS_GLOBAL", "FAMILY_PROP", "FAMILY_A", "FAMILY_F", "FAMILY_P", "OBSERVE", "OBS_CONTACT", "DOBS", 
-            "DENSE_CONE", "DCONE", "CLIP_AUGMENTED_DRIVE", "STABLE_ABA", "PINCH_BLOCKS", "TRACK_CONVERGENCE",
+            "DENSE_CONE", "DCONE", "CLIP_AUGMENTED_DRIVE", "DRIVE_SCALED", "STABLE_ABA", "PINCH_BLOCKS", "TRACK_CONVERGENCE",
             // Closures between bodies; a scene without any adds nothing to the tables.
             "NPIN", "NPINCOL", "PINR", "F_PIN_GAMMA", "SF_PIN", "SU_PINCOL", "PIN_HINGES", "SF_PIN_AXIS",
         ],
@@ -741,9 +741,16 @@ public enum ColoredScenePacker {
         guard shapes.allSatisfy({ $0.adhesion >= 0 && $0.adhesion <= maxAdhesion }) else {
             throw ColoredSceneError.unsupported("shape adhesion must be finite and non-negative [N]")
         }
-        if adhesive && (options.sleeping || options.compliance || options.regularization > 0
+        let hasContactHertz = (options.contactHertz ?? 0) > 0
+        if options.contactSurfaceNormalVelocity {
+            throw ColoredSceneError.unsupported("contact_surface_normal_velocity is not supported: steel-metal has no surface-velocity input buffer")
+        }
+        if options.scaleSaturatedDrives && options.massMatrixInterval > 1 {
+            throw ColoredSceneError.unsupported("scaleSaturatedDrives (drive_mode=\"scaled\") requires massMatrixInterval == 1")
+        }
+        if adhesive && (options.sleeping || options.compliance || hasContactHertz
                         || torsion) {
-            throw ColoredSceneError.unsupported("adhesion requires sleeping, contact compliance, regularization and torsion patches to be disabled")
+            throw ColoredSceneError.unsupported("adhesion requires sleeping, contact compliance, contact_hertz and torsion patches to be disabled")
         }
         let materialKeys = shapes.map { shape in
             var key = shape.authoredMaterial ?? ColoredMaterialKey(
@@ -999,12 +1006,12 @@ public enum ColoredScenePacker {
         let denseCone = options.frictionMode == .bisection || options.frictionMode == .bisectionDeSaxce
         let angularShape = shapes.contains { $0.contactDimension >= 4 && ($0.torsionalFriction > 0 || $0.rollingFriction > 0) }
         let angular = angularArticulated || angularShape
-        if compliance && (iterations <= 0 || options.velocityIterations != 0 || options.regularization != 0) {
-            throw ColoredSceneError.unsupported("contact_compliance requires positive iterations, zero velocity iterations and zero regularization")
+        if compliance && (iterations <= 0 || options.velocityIterations != 0 || hasContactHertz) {
+            throw ColoredSceneError.unsupported("contact_compliance requires positive iterations, zero velocity iterations and no contact_hertz")
         }
         if coupled {
-            if compliance || options.regularization != 0 {
-                throw ColoredSceneError.unsupported("coupled friction requires rigid contacts with zero regularization")
+            if compliance || hasContactHertz {
+                throw ColoredSceneError.unsupported("coupled friction requires rigid contacts with no contact_hertz")
             }
             if angular || torsion {
                 throw ColoredSceneError.unsupported("torsional and rolling friction require fixed-normal friction")
@@ -1190,6 +1197,7 @@ public enum ColoredScenePacker {
 
             "PER_DOF_DRIVE_MODE": dofs.contains { $0.driveAsRow != nil } ? 1 : 0,
             "CLIP_AUGMENTED_DRIVE": dofs.contains { $0.clampsExplicitDriveEffort } ? 1 : 0,
+            "DRIVE_SCALED": options.scaleSaturatedDrives ? 1 : 0,
             "FRICTION_COMBINE": Double(options.frictionCombine.rawValue),
             "RESTITUTION_COMBINE": Double(options.restitutionCombine.rawValue),
             // The widest joint, the deepest root path and the largest articulation size the
@@ -1338,8 +1346,7 @@ public enum ColoredScenePacker {
             baumgarte: Float(options.baumgarte), maxDepenetration: 2,
             warmStartScale: Float(warmStart * options.warmStartDecay),
             targetFrames: UInt32(targetFrames), drivenDofs: UInt32(drivenDofs),
-            integralCount: UInt32(input.bakedTargets?.integralCount ?? 0),
-            regularization: compliance ? 0 : Float(options.regularization))
+            integralCount: UInt32(input.bakedTargets?.integralCount ?? 0))
         var packed = ColoredPackedScene(
             name: input.name, constants: constants, buffers: buffers, framesPerSecond: input.framesPerSecond,
             gravity: SIMD3<Float>(input.gravity), substeps: substeps, iterations: iterations, settings: settings,
@@ -1413,7 +1420,12 @@ public enum ColoredScenePacker {
             if let twist = body.passthroughTwist { packed.passthroughTwists[b] = twist }
         }
         packed.runtimeOptions.constraintFamilies = options.constraintFamilies
+        packed.runtimeOptions.velocityIterations = Int(options.velocityIterations)
         packed.runtimeOptions.beta = Float(options.baumgarte)
+        packed.runtimeOptions.contactHertz = options.contactHertz.map(Float.init)
+        packed.runtimeOptions.contactDampingRatio = Float(options.contactDampingRatio)
+        packed.runtimeOptions.scaleSaturatedDrives = options.scaleSaturatedDrives
+        packed.runtimeOptions.contactSurfaceNormalVelocity = options.contactSurfaceNormalVelocity
         packed.runtimeOptions.omega = Float(options.relaxation)
         packed.runtimeOptions.contactWarmStart = options.warmStart
         packed.runtimeOptions.contactWarmStartDecay = Float(options.warmStartDecay)

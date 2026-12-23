@@ -272,4 +272,16 @@ final class SceneFolderWriterTests: XCTestCase {
         // Series stiffness 500 N/m under 9.81 N weight (~0.0196 m) must settle noticeably below rigid z = 0.1.
         XCTAssertLessThan(compliantZ, rigidZ - 0.01, "expected compliant indentation from scene.json ke/kd")
     }
+
+    func testWriterEmitsScaledDriveModeWhenScaleSaturatedDrivesIsTrue() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var scene = SceneDescription(name: "Scaled drive export")
+        scene.bodies = [.box(name: "base", mass: 1, halfExtents: SIMD3(repeating: 0.1))]
+        scene.joints = [.free("root", child: 0, pose: .identity)]
+        scene.solver.options.scaleSaturatedDrives = true
+        try SceneFolderWriter.write(scene, to: dir)
+        let loaded = try SteelScene.load(from: dir)
+        XCTAssertEqual(loaded.solver.raw["drive_mode"]?.stringValue, "scaled")
+    }
 }

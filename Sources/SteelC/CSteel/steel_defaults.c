@@ -60,7 +60,8 @@ void steel_sim_desc_init(steel_sim_desc* desc) {
     desc->sleep_linear_speed = NAN;
     desc->sleep_angular_speed = NAN;
     desc->sleep_quiet_time = NAN;
-    desc->contact_regularization = NAN;
+    desc->contact_hertz = NAN;
+    desc->contact_damping_ratio = NAN;
     desc->contact_warmstart = -1;
     desc->contact_warmstart_decay = NAN;
     desc->contact_compliance = -1;

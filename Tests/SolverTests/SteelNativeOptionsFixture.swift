@@ -6,7 +6,7 @@ import Scene
 extension SteelOptions {
     /// steel-metal's option values from before the defaults became Newton SolverSteel's,
     /// for tests that exercise those features (analytic impact targets, patch wrenches,
-    /// warm starts, contact regularization). The integration is semi-implicit Euler either way.
+    /// warm starts). The integration is semi-implicit Euler either way.
     static var steelNative: SteelOptions {
         var o = SteelOptions()
         o.massMatrixRelativeLoad = 1.0e-5
@@ -18,7 +18,6 @@ extension SteelOptions {
         o.jointLimitActivationGap = .infinity
         o.jointLimitActivationSpeedScale = 0
         o.beta = 0.1
-        o.contactRegularization = 0.01
         o.fuseJointVelocityLimits = false
         o.contactSpeculativeScale = 1.5
         o.velocityLimitActivationFraction = 0.9

@@ -58,7 +58,6 @@ final class SteelKinematicRotationTests: XCTestCase {
         var o = SteelOptions()
         o.iterations = 8
         o.velocityIterations = 2
-        o.contactRegularization = 0
         o.angularDamping = 0
         var state = initial ?? SteelState(model: model)
         if backend == "cpu" {

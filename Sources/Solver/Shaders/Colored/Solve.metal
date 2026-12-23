@@ -1709,7 +1709,7 @@ struct Solve {
 #if FAMILY_STATUS
             && (load(counters + family_dofs + d) & family_drive)
 #endif
-            && links.dof_drives_as_row(d) && (drive.y > 0 || drive.z > 0);
+            && links.dof_drives_as_row(d) && links.dof_has_positive_drive(d);
         // Drives as rows: Steel's drive row, cold-started each step, with no relaxation.
         if (driven && !(velocity_pass && params.active_velocity_drives == 0u)) {
             const float q = art[A_Q + links.link_coordinate(link) + r];

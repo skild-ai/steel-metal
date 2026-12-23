@@ -384,7 +384,7 @@ final class SteelSystemTests: XCTestCase {
         // Two identical active rows reduce to λ₁ + λ₂ = 1. Ordered hard PGS
         // accepts the first extreme [1, 0]. A small zero-centered diagonal
         // term selects the balanced solution with a predictable load bias.
-        func solve(strength: Float, hardTarget: Bool = false) -> SIMD2<Float> {
+        func solve(contactHertz: Float?, hardTarget: Bool = false) -> (SIMD2<Float>, Float) {
             let model = SteelModel(
                 articulations: [
                     Self.freeSphere(
@@ -393,7 +393,7 @@ final class SteelSystemTests: XCTestCase {
                 ],
                 worlds: 1, gravity: .zero)
             var options = SteelOptions()
-            options.contactRegularization = strength
+            options.contactHertz = contactHertz
             options.closureExtraIterations = 0
             let solver = SteelCPUSolver(model: model, options: options)
             let rows = solver.rows[0]
@@ -415,15 +415,19 @@ final class SteelSystemTests: XCTestCase {
                 world: 0, iterations: 128,
                 closureIterationsPerIteration: 0,
                 unbiased: false, resetLambda: false, dt: 1.0 / 60)
-            return SIMD2(rows.lambda[0], rows.lambda[1])
+            let g = options.resolvedContactImpedance(
+                dt: 1.0 / 60, iterations: options.iterations,
+                velocityIterations: options.velocityIterations).contactImpedance
+            return (SIMD2(rows.lambda[0], rows.lambda[1]), g)
         }
 
-        let hard = solve(strength: 0)
+        let (hard, hardG) = solve(contactHertz: nil)
+        XCTAssertEqual(hardG, 0)
         XCTAssertEqual(hard.x + hard.y, 1, accuracy: 1e-6)
         XCTAssertGreaterThan(abs(hard.x - hard.y), 0.99)
 
-        let gamma: Float = 0.2
-        let compliant = solve(strength: gamma)
+        let (compliant, gamma) = solve(contactHertz: 15.0)
+        XCTAssertGreaterThan(gamma, 0)
         let regularizedEach = 1 / (2 + gamma)
         XCTAssertEqual(compliant.x, regularizedEach, accuracy: 1e-5)
         XCTAssertEqual(compliant.y, regularizedEach, accuracy: 1e-5)
@@ -433,8 +437,8 @@ final class SteelSystemTests: XCTestCase {
         XCTAssertLessThan(abs(compliant.x - compliant.y), 1e-5)
 
         // Speculative and restitution rows carry an exact velocity target;
-        // even an exaggerated proximal strength must leave those rows hard.
-        let exactTarget = solve(strength: gamma, hardTarget: true)
+        // even a soft contactHertz must leave those rows hard.
+        let (exactTarget, _) = solve(contactHertz: 15.0, hardTarget: true)
         XCTAssertEqual(exactTarget.x + exactTarget.y, 1, accuracy: 1e-6)
         XCTAssertGreaterThan(abs(exactTarget.x - exactTarget.y), 0.99)
     }
@@ -495,16 +499,21 @@ final class SteelSystemTests: XCTestCase {
                 | SteelCPUSolver.contactInvalidHistory | SteelCPUSolver.contactImpact)
     }
 
-    func testContactRegularizationIsBounded() {
+    func testContactImpedanceIsBounded() {
         var options = SteelOptions()
-        options.contactRegularization = -.infinity
-        XCTAssertEqual(options.sanitizedContactRegularization, 0)
+        options.contactHertz = -.infinity
+        XCTAssertEqual(options.resolvedContactImpedance(dt: 1.0 / 240, iterations: 12, velocityIterations: 0).contactImpedance, 0)
 
-        options.contactRegularization = .nan
-        XCTAssertEqual(options.sanitizedContactRegularization, 0)
+        options.contactHertz = .nan
+        XCTAssertEqual(options.resolvedContactImpedance(dt: 1.0 / 240, iterations: 12, velocityIterations: 0).contactImpedance, 0)
 
-        options.contactRegularization = 0.25
-        XCTAssertEqual(options.sanitizedContactRegularization, 0.25)
+        options.contactHertz = 0
+        XCTAssertEqual(options.resolvedContactImpedance(dt: 1.0 / 240, iterations: 12, velocityIterations: 0).contactImpedance, 0)
+
+        options.contactHertz = 30.0
+        let resolved = options.resolvedContactImpedance(dt: 1.0 / 240, iterations: 12, velocityIterations: 0)
+        XCTAssertGreaterThan(resolved.contactImpedance, 0)
+        XCTAssertGreaterThan(resolved.contactBeta, 0)
     }
 
     func testCPUConstraintFamilyDropsWholeContactsAndKeepsStickyStatus() throws {

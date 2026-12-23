@@ -95,6 +95,9 @@
  * friction_anchor_beta, contact_friction_position_iterations,
  * contact_friction_gap_max, free_rigid_torsional_friction and
  * free_rigid_rolling_friction from steel_sim_desc.
+ *
+ * Version 13 (from 12): replaced contact_regularization with contact_hertz
+ * and contact_damping_ratio in steel_sim_desc (184 bytes on 64-bit Apple platforms).
  * Recompile C clients and check steel_abi_version() before initializing any descriptors.
  */
 #ifndef STEEL_H
@@ -108,7 +111,7 @@ extern "C" {
 #endif
 
 /* See the version history above. */
-#define STEEL_ABI_VERSION 12u
+#define STEEL_ABI_VERSION 13u
 
 typedef int32_t steel_status;
 enum {
@@ -424,7 +427,8 @@ typedef struct steel_sim_desc {
     uint32_t sleep_steps; /* 0 inherits the preset. A positive count overrides its quiet time. */
     float sleep_linear_speed, sleep_angular_speed;
     float sleep_quiet_time;       /* seconds, NaN inherits. Mutually exclusive with positive sleep_steps. */
-    float contact_regularization; /* NaN inherits; otherwise finite, >= 0 */
+    float contact_hertz;          /* NaN inherits; otherwise finite, >= 0 (0 disables) */
+    float contact_damping_ratio;  /* NaN inherits; otherwise finite, >= 0 */
     int32_t contact_warmstart;
     float contact_warmstart_decay; /* NaN inherits */
     int32_t contact_compliance;

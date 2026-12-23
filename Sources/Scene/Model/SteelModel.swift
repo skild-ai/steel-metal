@@ -907,11 +907,18 @@ public struct SteelOptions: Sendable, Codable {
     /// After manual CPU pose edits call `invalidateMassMatrix()` or
     /// `resetHistory()`; Metal state uploads invalidate automatically.
     public var massMatrixInterval: Int = 1
-    /// Relative zero-centered normal-contact regularization. The position pass
-    /// adds `γ·raw·λ`, biasing the load distribution in redundant
-    /// contact networks; zero recovers hard PGS. The velocity pass stays hard.
-    /// Positive values change the converged load distribution.
-    public var contactRegularization: Float = 0
+    /// Frequency-based normal contact impedance [Hz] (Newton `contact_hertz`, PR #6127).
+    /// When positive, computes mass-independent, timestep- and iteration-bounded `(contactBeta, contactImpedance)`
+    /// on closed contact normal rows (`phi <= 0`). When `nil` or `<= 0`, contacts are rigid.
+    public var contactHertz: Float? = nil
+    /// Damping ratio for `contactHertz` (Newton `contact_damping_ratio`; `1.0` = critically damped).
+    public var contactDampingRatio: Float = 1.0
+    /// Include mesh / contact surface velocity in the normal approach and restitution target
+    /// (Newton `contact_surface_normal_velocity`, PR #6127).
+    public var contactSurfaceNormalVelocity: Bool = false
+    /// Reduce implicit augmented drive stiffness proportionally when a finite effort limit
+    /// saturates (Newton `drive_mode="scaled"`, PR #6127). Requires `massMatrixInterval == 1`.
+    public var scaleSaturatedDrives: Bool = false
     /// Early-exit threshold on the maximum velocity change (linear m/s or angular rad/s)
     /// across a full PGS sweep. When positive, a sweep whose maximum velocity update is
     /// at most `convergenceEpsilon` stops the remaining iterations of that pass. Zero
@@ -1599,10 +1606,43 @@ public struct SteelModel: Sendable {
 }
 
 extension SteelOptions {
-    /// One deterministic policy shared by CPU and Metal, including live UI
-    /// values. A non-finite or negative strength disables the term.
-    package var sanitizedContactRegularization: Float {
-        contactRegularization.isFinite ? max(contactRegularization, 0) : 0
+    /// Newton PR #6127 `_frequency_weights`: mass-independent contact frequency & damping ratio.
+    /// Returns `(contactBeta, contactImpedance)` for closed contact normal rows (`phi <= 0`).
+    /// When `contactHertz` is `nil` or non-positive, contacts are rigid: `(beta, 0)`.
+    package func resolvedContactImpedance(
+        dt: Float, iterations: Int, velocityIterations: Int, substeps: Int = 1
+    ) -> (contactBeta: Float, contactImpedance: Float) {
+        guard let hertz = contactHertz, hertz.isFinite, hertz > 0, dt.isFinite, dt > 0, iterations > 0 else {
+            return (beta, 0)
+        }
+        let d = Double(dt)
+        let h = Double(hertz)
+        let subs = Double(max(substeps, 1))
+        let iters = Double(iterations)
+        let relax = Double(max(velocityIterations, 0))
+        let damping = 2.0 * Double(contactDampingRatio.isFinite ? max(contactDampingRatio, 0) : 1.0)
+        var lo = 0.0
+        var hi = min(Double.pi, 4.0 * Double.pi / subs, 2.0 * Double.pi * h * d)
+        var x = hi
+        for _ in 0..<55 {
+            let a = x * (damping + x)
+            let retained = pow(a / (1.0 + a), iters)
+            if x * x * retained <= a * (1.0 - retained) + relax {
+                lo = x
+                if lo == hi { break }
+            } else {
+                hi = x
+            }
+            x = 0.5 * (lo + hi)
+        }
+        if lo <= 0.0 {
+            return (0, 0)
+        }
+        let a = lo * (damping + lo)
+        let effBeta = lo / (damping + lo)
+        // w = a / (1 + a) = 1 / (1 + g)  ==>  g = 1 / a
+        let effReg = 1.0 / a
+        return (Float(effBeta), Float(effReg))
     }
 }
 

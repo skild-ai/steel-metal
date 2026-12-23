@@ -321,8 +321,13 @@ extension ColoredSceneInput.Options {
             value("joint_limit_activation_gap") == nil ? nil : try number("joint_limit_activation_gap", or: 0)
         if let mode = value("drive_mode") {
             switch mode.stringValue {
-            case "augmented": driveRows = false
-            case "rows": driveRows = true
+            case "augmented": driveRows = false; scaleSaturatedDrives = false
+            case "scaled":
+                guard massMatrixInterval == 1 else {
+                    throw ColoredSceneError.unsupported("solver.drive_mode = \"scaled\" requires update_mass_matrix_interval = 1")
+                }
+                driveRows = false; scaleSaturatedDrives = true
+            case "rows": driveRows = true; scaleSaturatedDrives = false
             default: throw ColoredSceneError.unsupported("solver.drive_mode = \(mode)")
             }
         }
@@ -368,7 +373,36 @@ extension ColoredSceneInput.Options {
         if compliance && value("friction_anchor_beta") == nil && (rawFrictionMode == nil || rawFrictionMode == "fixed_normal") {
             frictionMode = .point
         }
-        regularization = try number("contact_regularization", or: 0)
+        if let rawHertz = solver.raw["contact_hertz"], !rawHertz.isNull {
+            let h = try number("contact_hertz", or: 0)
+            guard h.isFinite && h >= 0 else {
+                throw ColoredSceneError.unsupported("contact_hertz must be finite and non-negative")
+            }
+            contactHertz = h > 0 ? h : nil
+        }
+        if let rawDamp = solver.raw["contact_damping_ratio"], !rawDamp.isNull {
+            guard contactHertz != nil else {
+                throw ColoredSceneError.unsupported("contact_damping_ratio requires contact_hertz > 0")
+            }
+            let d = try number("contact_damping_ratio", or: 1.0)
+            guard d.isFinite && d >= 0 else {
+                throw ColoredSceneError.unsupported("contact_damping_ratio must be finite and non-negative")
+            }
+            contactDampingRatio = d
+        }
+        if let rawReg = solver.raw["contact_regularization"], !rawReg.isNull {
+            if solver.raw["contact_hertz"].map({ !$0.isNull }) == true {
+                throw ColoredSceneError.unsupported("solver.contact_regularization cannot be combined with contact_hertz")
+            }
+            let reg = try number("contact_regularization", or: 0)
+            guard reg == 0 else {
+                throw ColoredSceneError.unsupported("solver.contact_regularization was removed; use contact_hertz and contact_damping_ratio instead")
+            }
+        }
+        if isOn("contact_surface_normal_velocity") {
+            throw ColoredSceneError.unsupported("solver.contact_surface_normal_velocity is not supported: steel-metal has no surface-velocity input buffer")
+        }
+        contactSurfaceNormalVelocity = false
         warmStart = isOn("contact_warmstart")
         warmStartDecay = try number("contact_warmstart_decay", or: 1)
         baumgarte = try number("baumgarte", or: 0.2)
@@ -427,7 +461,8 @@ extension ColoredSceneInput.Options {
             "drive_mode", "velocity_drive_mode",
             "friction_mode", "friction_combine", "restitution_combine", "friction_anchor_beta",
             "enable_torsional_rolling_friction", "enable_restitution", "restitution_velocity_threshold",
-            "contact_compliance", "contact_regularization", "contact_warmstart", "contact_warmstart_decay",
+            "contact_compliance", "contact_hertz", "contact_damping_ratio",
+            "contact_regularization", "contact_surface_normal_velocity", "contact_warmstart", "contact_warmstart_decay",
             "closure_warmstart", // checked against the topology before packing
             "baumgarte", "cfm", "relaxation", "contact_speculative_scale", "contact_gap_gate",
             "speculative_contact_gap_max", "contact_matching", "contact_matching_pos_threshold",

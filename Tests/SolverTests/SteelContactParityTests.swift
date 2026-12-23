@@ -175,9 +175,9 @@ final class SteelContactParityTests: XCTestCase {
             name: "incompatible contact laws", model: model, state: state,
             options: SteelOptions(), frameDuration: Double(dt), substeps: 1)
         colored.options.frictionMode = .bisection
-        colored.options.regularization = 0.02
+        colored.options.contactHertz = 30.0
         XCTAssertThrowsError(try ColoredScenePacker.pack(colored)) {
-            XCTAssertTrue(String(describing: $0).contains("zero regularization"))
+            XCTAssertTrue(String(describing: $0).contains("contact_hertz"))
         }
     }
 

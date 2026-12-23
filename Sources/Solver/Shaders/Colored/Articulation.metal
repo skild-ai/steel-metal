@@ -294,10 +294,13 @@ struct Articulations {
 #endif
         return DRIVE_ROWS == 1u;
     }
+    bool dof_has_positive_drive(uint dof) const {
+        const float4 drive = dof_drive(dof);
+        return (drive.y > 0 || drive.z > 0) && (params.dt * params.dt * drive.y + params.dt * drive.z) > 0.0f;
+    }
     // A dof whose velocity limit rides the fused drive clamp.
     bool dof_is_fused(uint dof) const {
-        const float4 drive = dof_drive(dof);
-        return dof_drives_as_row(dof) && FUSE_VLIM == 1u && (drive.y > 0 || drive.z > 0);
+        return dof_drives_as_row(dof) && FUSE_VLIM == 1u && dof_has_positive_drive(dof);
     }
 
     // Articulation record: first link, link count, first dof, dof count.
@@ -608,7 +611,7 @@ struct Articulations {
         const uint d = link_dof(link) + r;
         const float dt = params.dt;
         const float4 drive = dof_drive(d);
-        const float damping = dof_passive(d).x;
+        const float damping = max(dof_passive(d).x, 0.0f);
         augmentation = drive.x + dt * damping;
         float tau = -damping * art[A_QD + d] + art[A_JF + d];
         // Free-root input effort is conjugate to the COM velocity. The floating tree
@@ -625,34 +628,47 @@ struct Articulations {
         if (spring.x != 0) {
             tau += spring.x * (spring.y - art[A_Q + link_coordinate(link) + r]);
         }
-        if (!dof_drives_as_row(d) && (drive.y > 0 || drive.z > 0)) {
+        const float drive_diag = drive.y * dt * dt + drive.z * dt;
+        if (!dof_drives_as_row(d) && (drive.y > 0 || drive.z > 0) && drive_diag > 0.0f) {
             const float q = art[A_Q + link_coordinate(link) + r], qd = art[A_QD + d];
             const float error = art[A_TGT + d] - q;
             const float target_rate = art[A_TGTV + d];
-#if CLIP_AUGMENTED_DRIVE
+#if DRIVE_SCALED
+            {
+                float effort = drive.y * (error - dt * qd) + drive.z * (target_rate - qd);
+                float scaled_diag = drive_diag;
+                if (drive.w > 0.0f && abs(effort) > drive.w) {
+                    scaled_diag *= drive.w / abs(effort);
+                    effort = clamp(effort, -drive.w, drive.w);
+                }
+                augmentation += scaled_diag;
+                tau += effort;
+            }
+#elif CLIP_AUGMENTED_DRIVE
             if (scene_f[SF_DOF + d * 5u + 4u].w > 0.5f) {
-                const float augment = drive.y * dt * dt + drive.z * dt;
-                augmentation += augment;
+                augmentation += drive_diag;
                 const float effort = drive.y * (error - dt * qd) + drive.z * (target_rate - qd);
                 tau += clamp(effort, -drive.w, drive.w);
             } else
 #endif
+#if !DRIVE_SCALED
             {
                 // Saturate on the torque the implicit step applies (through this dof's effective
                 // inertia m), not the explicit PD torque: a stiff gain on a light joint overstates
                 // it, and the drive would chatter between the effort bounds.
                 const float m = max(inertia + augmentation, 1e-9f);
                 const float next_rate = (m * qd + dt * (drive.y * error + drive.z * target_rate))
-                                        / (m + dt * drive.z + dt * dt * drive.y);
+                                        / (m + drive_diag);
                 const float implicit_torque =
                     drive.y * (error - dt * next_rate) + drive.z * (target_rate - next_rate);
                 if (abs(implicit_torque) <= drive.w || drive.w <= 0) {
-                    augmentation += dt * dt * drive.y + dt * drive.z;
+                    augmentation += drive_diag;
                     tau += drive.y * error - dt * drive.y * qd + drive.z * (target_rate - qd);
                 } else {
                     tau += clamp(implicit_torque, -drive.w, drive.w);
                 }
             }
+#endif
         }
         return tau;
     }

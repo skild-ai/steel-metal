@@ -587,7 +587,7 @@ public final class SteelMetalSolver {
         var closureExtraIters: UInt32 = 0
         var contactSpecScale: Float = 1.5
         var refreshMass: UInt32 = 1
-        var contactRegularization: Float = 0
+        var contactImpedance: Float = 0
         var groundContactGap: Float = -1
         var groundFriction: Float = 0.8
         var groundRestitution: Float = 0
@@ -628,6 +628,8 @@ public final class SteelMetalSolver {
         var convergenceEpsilon: Float = 0
         var closureEigenbasis: UInt32 = 0
         var propagationInterval: UInt32 = 1
+        var contactBeta: Float = 0.2
+        var scaleDrives: UInt32 = 0
     }
 
     struct XFormGPU {
@@ -2285,7 +2287,6 @@ public final class SteelMetalSolver {
         let common = SteelCommonStepParameters(
             dt: dt,
             iterations: budget.positionIterations,
-            regularization: options.sanitizedContactRegularization,
             gravity: gravity,
             options: options)
         p.worldCount = UInt32(model.worldCount)
@@ -2305,6 +2306,8 @@ public final class SteelMetalSolver {
         p.prescalesJointVelocities = prescalesJointVelocities ? 1 : 0
         p.clampsDrivenVelocities = clampsDrivenVelocities ? 1 : 0
         p.beta = common.baumgarte
+        p.contactBeta = common.contactBeta
+        p.scaleDrives = options.scaleSaturatedDrives ? 1 : 0
         p.cfm = options.cfm
         p.omega = common.relaxation
         p.angularDamping = max(options.angularDamping, 0)
@@ -2337,7 +2340,7 @@ public final class SteelMetalSolver {
         p.groundTorsional = model.groundAngularFriction.x
         p.groundAdhesion = model.groundAdhesion
         p.groundRolling = model.groundAngularFriction.y
-        p.contactRegularization = common.regularization
+        p.contactImpedance = common.contactImpedance
         p.contactMargin = options.contactMargin
         p.contactGapGate = options.contactGapGate
         p.predictiveMax = options.speculativeContactGapMax ?? -1

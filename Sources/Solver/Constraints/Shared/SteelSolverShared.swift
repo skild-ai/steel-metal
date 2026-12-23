@@ -13,10 +13,11 @@ struct SteelCommonStepParameters {
     var dt: Float
     var iterations: UInt32
     var baumgarte: Float
+    var contactBeta: Float
     var maxDepenetration: Float
     var gravity: SIMD3<Float>
     var warmStartScale: Float
-    var regularization: Float
+    var contactImpedance: Float
     var relaxation: Float
     var restitutionSpeed: Float
     var speculativeScale: Float
@@ -26,18 +27,24 @@ struct SteelCommonStepParameters {
     init(
         dt: Float,
         iterations: Int,
-        regularization: Float,
         gravity: SIMD3<Float>,
         options: SteelOptions,
-        maxDepenetration: Float? = nil
+        maxDepenetration: Float? = nil,
+        substeps: Int = 1
     ) {
         self.dt = dt
         self.iterations = UInt32(iterations)
         self.baumgarte = options.beta
+        let resolved = options.resolvedContactImpedance(
+            dt: dt,
+            iterations: iterations,
+            velocityIterations: options.velocityIterations,
+            substeps: substeps)
+        self.contactBeta = resolved.contactBeta
+        self.contactImpedance = resolved.contactImpedance
         self.maxDepenetration = maxDepenetration ?? options.maxDepenetrationVelocity
         self.gravity = gravity
         self.warmStartScale = options.contactWarmStart ? options.contactWarmStartDecay : 0
-        self.regularization = regularization
         self.relaxation = options.omega
         self.restitutionSpeed = options.restitutionVelocityThreshold
         self.speculativeScale = options.contactSpeculativeScale
@@ -87,7 +94,7 @@ struct SteelGravityState {
     }
 }
 
-/// Shared runtime tuning (iterations, contact regularization, and gravity) across solver backends.
+/// Shared runtime tuning (iterations and gravity) across solver backends.
 ///
 /// Each solver backend provides only its synchronization and device-buffer write hooks; validation,
 /// no-op short-circuits, and changed-world detection live here once.
@@ -95,8 +102,6 @@ protocol SteelRuntimeConfigurableSolver: AnyObject {
     var runtimeWorldCount: Int { get }
     var runtimeIterations: Int { get set }
     var iterationsAreAdjustable: Bool { get }
-    var runtimeRegularization: Float { get set }
-    var regularizationIsAdjustable: Bool { get }
     var gravityState: SteelGravityState { get set }
 
     func prepareForRuntimeChange() throws
@@ -107,7 +112,6 @@ protocol SteelRuntimeConfigurableSolver: AnyObject {
 
 extension SteelRuntimeConfigurableSolver {
     var iterationsAreAdjustable: Bool { true }
-    var regularizationIsAdjustable: Bool { true }
     func prepareForUniformGravityChange() {}
     func makeLockedOptionError(_ message: String) -> Error {
         SteelConfigurationError.unsupported(message)
@@ -123,18 +127,6 @@ extension SteelRuntimeConfigurableSolver {
         }
         try prepareForRuntimeChange()
         runtimeIterations = count
-    }
-
-    func setRuntimeRegularization(_ value: Float) throws {
-        guard value.isFinite, value >= 0 else {
-            throw SteelConfigurationError.unsupported("contact regularization must be finite and nonnegative")
-        }
-        guard value != runtimeRegularization else { return }
-        guard value == 0 || regularizationIsAdjustable else {
-            throw makeLockedOptionError("contact regularization requires compliance, adhesion, and coupled friction to be off")
-        }
-        try prepareForRuntimeChange()
-        runtimeRegularization = value
     }
 
     func setRuntimeWorldGravity(_ vectors: [SIMD3<Float>]) throws {
@@ -157,10 +149,6 @@ extension SteelCPUSolver: SteelRuntimeConfigurableSolver {
         get { options.iterations }
         set { options.iterations = newValue }
     }
-    var runtimeRegularization: Float {
-        get { options.contactRegularization }
-        set { options.contactRegularization = newValue }
-    }
     func prepareForRuntimeChange() throws {}
     func applyGravityChange(changedWorlds: [Int]) {
         let overrides = gravityState.worldOverrides
@@ -173,10 +161,6 @@ extension SteelMetalSolver: SteelRuntimeConfigurableSolver {
     var runtimeIterations: Int {
         get { options.iterations }
         set { options.iterations = newValue }
-    }
-    var runtimeRegularization: Float {
-        get { options.contactRegularization }
-        set { options.contactRegularization = newValue }
     }
     func prepareForRuntimeChange() throws {}
     func applyGravityChange(changedWorlds: [Int]) {
@@ -211,13 +195,6 @@ extension SteelResidentSolver: SteelRuntimeConfigurableSolver {
         set {
             options.iterations = newValue
             solver.options.iterations = newValue
-        }
-    }
-    var runtimeRegularization: Float {
-        get { options.contactRegularization }
-        set {
-            options.contactRegularization = newValue
-            solver.options.contactRegularization = newValue
         }
     }
     var gravityState: SteelGravityState {

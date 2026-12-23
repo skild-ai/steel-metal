@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .errors import raise_for_status
 
-ABI_VERSION = 12
+ABI_VERSION = 13
 
 
 class BackwardRecordFlag(IntFlag):
@@ -176,7 +176,8 @@ class SimDesc(ctypes.Structure):
         ("sleep_linear_speed", ctypes.c_float),
         ("sleep_angular_speed", ctypes.c_float),
         ("sleep_quiet_time", ctypes.c_float),
-        ("contact_regularization", ctypes.c_float),
+        ("contact_hertz", ctypes.c_float),
+        ("contact_damping_ratio", ctypes.c_float),
         ("contact_warmstart", ctypes.c_int32),
         ("contact_warmstart_decay", ctypes.c_float),
         ("contact_compliance", ctypes.c_int32),

@@ -30,8 +30,10 @@ public struct SimulationSettings: Equatable, Sendable {
     public var preset: Preset
     /// Multiplies the model's gravity (0 turns it off).
     public var gravityScale: Float
-    /// Contact regularization (0 = hard contacts).
-    public var contactRegularization: Float
+    /// Contact impedance frequency in Hz (0 = rigid contacts).
+    public var contactHertz: Float
+    /// Contact impedance damping ratio (1 = critically damped).
+    public var contactDampingRatio: Float
 
     /// The content's own settings, in the mode it was loaded for, on `backend`.
     public init(content: SimulationContent, backend: SteelBackend) {
@@ -43,13 +45,14 @@ public struct SimulationSettings: Equatable, Sendable {
         articulatedContactResponse = content.articulatedContactResponse
         preset = .loaded
         gravityScale = 1
-        contactRegularization = content.options.contactRegularization
+        contactHertz = content.options.contactHertz ?? 0
+        contactDampingRatio = content.options.contactDampingRatio
     }
 
     public init(
         substeps: Int, iterations: Int, velocityIterations: Int, mode: SteelSolveMode = .serial, backend: SteelBackend,
         articulatedContactResponse: SteelArticulatedContactResponse, preset: Preset = .loaded, gravityScale: Float = 1,
-        contactRegularization: Float = 0
+        contactHertz: Float = 0, contactDampingRatio: Float = 1
     ) {
         self.substeps = substeps
         self.iterations = iterations
@@ -59,7 +62,8 @@ public struct SimulationSettings: Equatable, Sendable {
         self.articulatedContactResponse = articulatedContactResponse
         self.preset = preset
         self.gravityScale = gravityScale
-        self.contactRegularization = contactRegularization
+        self.contactHertz = contactHertz
+        self.contactDampingRatio = contactDampingRatio
     }
 
     /// What steps the scene, for the status line.
@@ -69,7 +73,8 @@ public struct SimulationSettings: Equatable, Sendable {
     public static let velocityIterationRange = 0...32
     public static let substepRange = 1...32
     public static let gravityScales: ClosedRange<Float> = 0...2
-    public static let regularizationRange: ClosedRange<Float> = 0...1
+    public static let contactHertzRange: ClosedRange<Float> = 0...100
+    public static let contactDampingRatioRange: ClosedRange<Float> = 0...2
 
     /// The substep counts the content allows: multiples of its control period, up to 32.
     public static func substepChoices(controlSubsteps: Int) -> [Int] {
@@ -82,12 +87,13 @@ public struct SimulationSettings: Equatable, Sendable {
             || preset != old.preset || gravityScale != old.gravityScale
     }
 
-    /// The solver options: the preset's, with these iteration counts and regularization.
+    /// The solver options: the preset's, with these iteration counts and contact impedance settings.
     public func options(loaded: SteelOptions) -> SteelOptions {
         var options = preset == .defaults ? SteelOptions() : loaded
         options.iterations = iterations
         options.velocityIterations = velocityIterations
-        options.contactRegularization = contactRegularization
+        options.contactHertz = contactHertz > 0 ? contactHertz : nil
+        options.contactDampingRatio = contactDampingRatio
         return options
     }
 
@@ -112,8 +118,11 @@ public struct SimulationSettings: Equatable, Sendable {
         guard gravityScale.isFinite, Self.gravityScales.contains(gravityScale) else {
             throw ViewerError.invalidArgument("gravity scale must be in \(Self.gravityScales)")
         }
-        guard contactRegularization.isFinite, contactRegularization >= 0 else {
-            throw ViewerError.invalidArgument("contact regularization must be finite and nonnegative")
+        guard contactHertz.isFinite, contactHertz >= 0 else {
+            throw ViewerError.invalidArgument("contact Hertz must be finite and nonnegative")
+        }
+        guard contactDampingRatio.isFinite, contactDampingRatio >= 0 else {
+            throw ViewerError.invalidArgument("contact damping ratio must be finite and nonnegative")
         }
     }
 }

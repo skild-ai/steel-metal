@@ -137,7 +137,7 @@ final class SteelMetalSolverTests: XCTestCase {
         var options = SteelOptions()
         options.iterations = 4
         options.velocityIterations = 2
-        options.contactRegularization = 0.5
+        options.contactHertz = 30.0
         let capacity = SteelCapacity(maxRowsPerWorld: 64)
 
         let cpu = SteelCPUSolver(
@@ -195,13 +195,13 @@ final class SteelMetalSolverTests: XCTestCase {
     func testExactContactTargetsBypassRegularizationOnMetal() throws {
         func run(
             _ model: SteelModel, initial: SteelState,
-            regularization: Float,
+            contactHertz: Float?,
             metal: Bool
         ) throws -> SteelState {
             var options = SteelOptions()
             options.iterations = 1
             options.velocityIterations = 0
-            options.contactRegularization = regularization
+            options.contactHertz = contactHertz
             var state = initial
             if metal {
                 let solver = try SteelMetalSolver(
@@ -229,7 +229,7 @@ final class SteelMetalSolverTests: XCTestCase {
         speculativeInitial.qd[2] = -1
         let speculativeHard = try run(
             speculativeModel, initial: speculativeInitial,
-            regularization: 0, metal: false)
+            contactHertz: nil, metal: false)
 
         // Restitution likewise owns an exact rebound target.
         var bounceModel = SteelModel(
@@ -243,18 +243,18 @@ final class SteelMetalSolverTests: XCTestCase {
         bounceInitial.qd[2] = -1
         let bounceHard = try run(
             bounceModel, initial: bounceInitial,
-            regularization: 0, metal: false)
+            contactHertz: nil, metal: false)
 
         let speculative = try run(
             speculativeModel, initial: speculativeInitial,
-            regularization: 1, metal: true)
+            contactHertz: 30.0, metal: true)
         XCTAssertEqual(
             speculative.qd[2], speculativeHard.qd[2],
             accuracy: 2e-5, "speculative")
 
         let bounce = try run(
             bounceModel, initial: bounceInitial,
-            regularization: 1, metal: true)
+            contactHertz: 30.0, metal: true)
         XCTAssertEqual(
             bounce.qd[2], bounceHard.qd[2],
             accuracy: 2e-5, "restitution")
@@ -270,7 +270,7 @@ final class SteelMetalSolverTests: XCTestCase {
         var options = SteelOptions()
         options.iterations = 4
         options.velocityIterations = 0
-        options.contactRegularization = 1
+        options.contactHertz = 30.0
         let dt: Float = 0.002
 
         let cpu = SteelCPUSolver(model: model, options: options)

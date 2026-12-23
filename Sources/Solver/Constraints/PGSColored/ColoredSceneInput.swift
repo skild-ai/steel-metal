@@ -280,7 +280,10 @@ public struct ColoredSceneInput: Sendable {
                 }
             }
         }
-        public var regularization = 0.0
+        public var contactHertz: Double? = nil
+        public var contactDampingRatio = 1.0
+        public var scaleSaturatedDrives = false
+        public var contactSurfaceNormalVelocity = false
         public var warmStart = false
         public var warmStartDecay = 1.0
         public var baumgarte = 0.2, cfm = 1e-6, relaxation = 1.0

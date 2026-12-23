@@ -24,7 +24,7 @@
 //   early reject, TG warm-start hash table, deterministic compaction, and O(N) parallel subtree sum.
 // - Zero-shuffle `RodM6` active-subtree-pruned `steel_rod_aba_response`.
 // - Zero-shuffle `RodV6` threadgroup-cached `steel_rod_aba_solve` with precomputed contact/closure/
-//   mimic response vectors `y = R * J`, exact `contactRegularization`, TG-cached `vExact` & `pTotal`,
+//   mimic response vectors `y = R * J`, exact `contactImpedance`, TG-cached `vExact` & `pTotal`,
 //   and deferred single-pass `vOut` reconstruction (`W * p_total + Q * d_total`).
 
 #if STEEL_HAS_ROD_TREE
@@ -1806,7 +1806,7 @@ kernel void steel_rod_aba_collect_contacts(constant Params& P [[buffer(0)]],
 
                 float rhsN = 0.0f;
                 if (phi < 0.0f) {
-                    float recovery = (-P.beta * phi) / P.dt;
+                    float recovery = (-P.contactBeta * phi) / P.dt;
                     rhsN = min(recovery, P.maxDepenetrationVelocity);
                 } else if (phi > 0.0f) {
                     float scale = (P.impactTargets == 0) ? P.contactSpecScale : 1.0f;
@@ -2685,7 +2685,7 @@ inline void rod_solve_step1_single_t(int b0, int b1, uint tidInWorld, uint nThre
                                      const device int* bodyUnitHead, const device int* unitNext,
                                      device RodContactUnit* units, const device RodUnitResp* unitResp,
                                      TwistPtr twists, ImpPtr impulses) {
-    const float reg = P.contactRegularization;
+    const float reg = P.contactImpedance;
     const float cfm = P.cfm;
     const float omega = P.omega;
     for (int b = b0 + int(tidInWorld); b < b1; b += int(nThreadsInWorld)) {
@@ -2783,7 +2783,7 @@ template <typename TwistPtr, typename ImpPtr>
 inline void rod_solve_two_unit_t(int i, int b0, uint w, uint wCount, constant Params& P,
                                  device RodContactUnit* units, const device RodUnitResp* unitResp,
                                  TwistPtr twists, ImpPtr impulses) {
-    const float reg = P.contactRegularization;
+    const float reg = P.contactImpedance;
     const float cfm = P.cfm;
     const float omega = P.omega;
     uint uSlot = uint(i) * wCount + w;

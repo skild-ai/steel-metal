@@ -101,7 +101,6 @@ enum SteelDefaults {
         "enable_bilateral_preelimination": .bool(false),
         "bilateral_preelimination_include_mimics": .bool(true),
         "friction_anchor_beta": .number(0.2),
-        "contact_regularization": .number(0.0),
         "velocity_iterations": .number(0),
         "velocity_drive_mode": .string("freeze"),
         "row_schedule": .string("interleaved"),
@@ -244,7 +243,6 @@ extension SceneCompiler {
         o.fuseJointVelocityLimits = bool("fuse_joint_velocity_limits") ?? true
         o.velocityIterations = solver.integer("velocity_iterations") ?? 0
         // Defaults that differ between Newton Steel and Steel: always written.
-        o.contactRegularization = Float(number("contact_regularization") ?? 0)  // Steel 0.01
         o.beta = Float(number("baumgarte") ?? 0.2)  // Steel 0.1
         o.cfm = Float(number("cfm") ?? 1e-6)
         o.omega = Float(number("relaxation") ?? 1)
@@ -412,9 +410,44 @@ extension SceneCompiler {
         }
 
         let driveMode = string("drive_mode") ?? "augmented"
-        if driveMode != "augmented" && driveMode != "rows" {
+        if driveMode != "augmented" && driveMode != "scaled" && driveMode != "rows" {
             try reject("drive_mode", "unknown drive mode \"\(driveMode)\"")
         }
+        if driveMode == "scaled" {
+            if o.massMatrixInterval != 1 {
+                try reject("drive_mode", "drive_mode=\"scaled\" requires update_mass_matrix_interval=1")
+            }
+            o.scaleSaturatedDrives = true
+        }
+        if let rawHertz = raw["contact_hertz"], !rawHertz.isNull {
+            if let h = rawHertz.doubleValue, h.isFinite, h >= 0 {
+                o.contactHertz = h > 0 ? Float(h) : nil
+            } else {
+                try reject("contact_hertz", "must be finite and nonnegative")
+            }
+        }
+        if let rawDamp = raw["contact_damping_ratio"], !rawDamp.isNull {
+            if o.contactHertz == nil {
+                try reject("contact_damping_ratio", "requires contact_hertz > 0")
+            } else if let d = rawDamp.doubleValue, d.isFinite, d >= 0 {
+                o.contactDampingRatio = Float(d)
+            } else {
+                try reject("contact_damping_ratio", "must be finite and nonnegative")
+            }
+        }
+        if let rawReg = raw["contact_regularization"], !rawReg.isNull {
+            if raw["contact_hertz"].map({ !$0.isNull }) == true {
+                try reject("contact_regularization", "cannot combine legacy contact_regularization with contact_hertz")
+            } else if let reg = rawReg.doubleValue, reg == 0 {
+                // Legacy scenes with contact_regularization: 0.0 map cleanly to rigid contacts.
+            } else {
+                try reject("contact_regularization", "contact_regularization was removed; use contact_hertz and contact_damping_ratio instead")
+            }
+        }
+        if bool("contact_surface_normal_velocity") == true {
+            try reject("contact_surface_normal_velocity", "not supported: steel-metal has no surface-velocity input buffer")
+        }
+        o.contactSurfaceNormalVelocity = false
         if driveMode == "rows" {
             // Steel: drive rows act inside the solve, so every finite limit keeps its row.
             o.jointLimitActivationGap = .infinity
@@ -435,7 +468,8 @@ extension SceneCompiler {
             "speculative_contact_gap_max",
             "body_pair_reduction", "body_pair_cell_size",
             "fuse_joint_velocity_limits", "joint_limit_activation_gap", "contact_gap_gate",
-            "iterations", "velocity_iterations", "contact_regularization", "baumgarte", "cfm",
+            "iterations", "velocity_iterations", "contact_hertz", "contact_damping_ratio",
+            "contact_regularization", "contact_surface_normal_velocity", "baumgarte", "cfm",
             "relaxation", "restitution_velocity_threshold", "contact_speculative_scale",
             "velocity_limit_activation_fraction", "deterministic", "propagation_color_order",
             "update_mass_matrix_interval", "enable_sleeping",

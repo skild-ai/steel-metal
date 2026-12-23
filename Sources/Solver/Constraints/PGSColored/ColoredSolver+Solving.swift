@@ -117,13 +117,25 @@ extension ColoredSolver: SteelSolving {
         return true
     }
 
-    /// Change the iteration count and contact regularization for adjustable scenes.
+    /// Change the iteration count and runtime contact impedance options for adjustable scenes.
     public func setOptions(_ options: SteelOptions) -> Bool {
         if options.closureWarmStart && (scene.constants["NPIN"] ?? 0) > 0 { return false }
+        if options.contactSurfaceNormalVelocity { return false }
         guard options.velocityIterations == Int(scene.constants["VELITERS"] ?? 0) else { return false }
+        guard options.scaleSaturatedDrives == runtimeOptions.scaleSaturatedDrives else { return false }
+        let hertz = options.contactHertz ?? 0
+        guard hertz.isFinite, hertz >= 0,
+              options.contactDampingRatio.isFinite, options.contactDampingRatio >= 0 else { return false }
+        if hertz > 0 {
+            let hasCompliance = (scene.constants["COMPL"] ?? 0) != 0
+            let hasAdhesion = (scene.constants["ADHESION"] ?? 0) != 0
+            let hasCoupledFriction = (scene.constants["FMODE"] ?? 0) != 0
+            if hasCompliance || hasAdhesion || hasCoupledFriction { return false }
+        }
         do {
             try setIterations(options.iterations)
-            try setRegularization(options.contactRegularization)
+            runtimeOptions.contactHertz = options.contactHertz
+            runtimeOptions.contactDampingRatio = options.contactDampingRatio
             return true
         } catch { return false }
     }

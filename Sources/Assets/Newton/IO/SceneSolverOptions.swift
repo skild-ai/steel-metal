@@ -32,7 +32,7 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
         "substeps": .integer, "iterations": .integer, "velocity_iterations": .integer,
         "enable_joint_limits": .bool, "enable_joint_friction": .bool, "enable_joint_velocity_limits": .bool,
         "fuse_joint_velocity_limits": .bool,
-        "contact_regularization": .number, "contact_compliance": .bool, "enable_restitution": .bool,
+        "contact_hertz": .number, "contact_damping_ratio": .number, "contact_compliance": .bool, "enable_restitution": .bool,
         "restitution_velocity_threshold": .number, "friction_anchor_beta": .number,
         "contact_warmstart": .bool, "contact_warmstart_decay": .number, "closure_warmstart": .bool,
         "friction_mode": .string, "drive_mode": .string, "velocity_drive_mode": .string,
@@ -59,7 +59,7 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
         public static let enableJointLimits = false
         public static let enableJointFriction = false
         public static let enableJointVelocityLimits = false
-        public static let contactRegularization = 0.0
+        public static let contactDampingRatio = 1.0
         public static let frictionAnchorBeta = 0.2
         public static let contactWarmstart = false
         public static let enableRestitution = true
@@ -89,7 +89,8 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
     public var enableJointLimits: Bool? { bool("enable_joint_limits") }
     public var enableJointFriction: Bool? { bool("enable_joint_friction") }
     public var enableJointVelocityLimits: Bool? { bool("enable_joint_velocity_limits") }
-    public var contactRegularization: Double? { number("contact_regularization") }
+    public var contactHertz: Double? { number("contact_hertz") }
+    public var contactDampingRatio: Double? { number("contact_damping_ratio") }
     public var contactCompliance: Bool? { bool("contact_compliance") }
     public var enableRestitution: Bool? { bool("enable_restitution") }
     public var restitutionVelocityThreshold: Double? { number("restitution_velocity_threshold") }
@@ -126,7 +127,7 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
     }
 
     private static let nullable: Set<String> = [
-        "contact_gap_gate", "joint_limit_activation_gap",
+        "contact_hertz", "contact_gap_gate", "joint_limit_activation_gap",
         "speculative_contact_gap_max", "body_pair_cell_size", "friction_anchor_beta",
         "articulation_constraint_max", "free_body_constraint_max", "propagation_constraint_max",
         "propagation_color_order", "sleep_motion_threshold",

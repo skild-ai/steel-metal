@@ -18,20 +18,17 @@ final class SteelPerformanceTests: XCTestCase {
             let name: String
             let position: Int
             let velocity: Int
-            let gamma: Float
+            let hertz: Float?
             let beta: Float
         }
-        let hw: Float = .pi / 4  // dimensionless substep angular frequency
         let budgets = [
-            Budget(name: "baseline", position: 12, velocity: 0, gamma: 0.0125, beta: 0.1),
-            Budget(name: "six", position: 6, velocity: 0, gamma: 0.0125, beta: 0.1),
-            Budget(name: "six-plus-two", position: 6, velocity: 2, gamma: 0.0125, beta: 0.1),
-            Budget(name: "four-plus-two", position: 4, velocity: 2, gamma: 0.0125, beta: 0.1),
-            Budget(name: "soft-six-plus-two", position: 6, velocity: 2, gamma: 0.025, beta: 0.1),
-            Budget(name: "soft-four-plus-two", position: 4, velocity: 2, gamma: 0.05, beta: 0.1),
-            Budget(
-                name: "oscillator", position: 4, velocity: 2,
-                gamma: 1 / (hw * (2 + hw)), beta: hw / (2 + hw)),
+            Budget(name: "baseline", position: 12, velocity: 0, hertz: nil, beta: 0.1),
+            Budget(name: "six", position: 6, velocity: 0, hertz: nil, beta: 0.1),
+            Budget(name: "six-plus-two", position: 6, velocity: 2, hertz: nil, beta: 0.1),
+            Budget(name: "four-plus-two", position: 4, velocity: 2, hertz: nil, beta: 0.1),
+            Budget(name: "soft-six-plus-two", position: 6, velocity: 2, hertz: 60, beta: 0.1),
+            Budget(name: "soft-four-plus-two", position: 4, velocity: 2, hertz: 30, beta: 0.1),
+            Budget(name: "oscillator", position: 4, velocity: 2, hertz: 15, beta: 0.1),
         ]
         for dt: Float in [0.004, 1.0 / 60.0] {
             for payload: Float in [1, 50] {
@@ -50,7 +47,7 @@ final class SteelPerformanceTests: XCTestCase {
                     var options = SteelOptions()
                     options.iterations = budget.position
                     options.velocityIterations = budget.velocity
-                    options.contactRegularization = budget.gamma
+                    options.contactHertz = budget.hertz
                     options.beta = budget.beta
                     let solver = SteelCPUSolver(
                         model: model, options: options,
@@ -243,7 +240,6 @@ final class SteelPerformanceTests: XCTestCase {
         try skipUnlessPerformanceReady()
         let worlds = Int(env["STEEL_CONTACT_LOAD_WORLDS"] ?? "1")!
         var o = SteelOptions()
-        o.contactRegularization = 0
         o.angularDamping = 0
         o.iterations = Int(env["STEEL_CONTACT_LOAD_ITERATIONS"] ?? "12")!
         o.velocityIterations = 1

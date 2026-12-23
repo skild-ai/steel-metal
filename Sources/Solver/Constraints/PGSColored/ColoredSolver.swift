@@ -24,7 +24,7 @@ private struct StepParameters {
     var targetFrames: UInt32 = 0
     var drivenDofs: UInt32 = 0
     var integralCount: UInt32 = 0
-    var regularization: Float = 0
+    var contactImpedance: Float = 0
     var detectionSlack: Float = 0
     var narrowGroups: UInt32 = 0
     /// The grabbed point in its body's frame, with the body index in w.
@@ -36,7 +36,7 @@ private struct StepParameters {
     var restitutionSpeed: Float = 0
     var speculativeScale: Float = 1
     var contactGap: Float = 0
-    var _pad0: Float = 0
+    var contactBeta: Float = 0.2
     var activeVelocityDrives: UInt32 = 0
     var freeSpeedLimits: UInt32 = 0
     var convergenceEpsilon: Float = 0
@@ -47,10 +47,11 @@ private struct StepParameters {
         dt = common.dt
         iterations = common.iterations
         baumgarte = common.baumgarte
+        contactBeta = common.contactBeta
         maxDepenetration = common.maxDepenetration
         gravity = SIMD4(common.gravity, gravityMode)
         warmStartScale = common.warmStartScale
-        regularization = common.regularization
+        contactImpedance = common.contactImpedance
         relaxation = common.relaxation
         restitutionSpeed = common.restitutionSpeed
         speculativeScale = common.speculativeScale
@@ -97,16 +98,11 @@ public final class ColoredSolver {
     private typealias Code = ColoredStepCode
     public let scene: ColoredPackedScene
     private let hasFreeSpeedLimits: Bool
-    private let runtimeOptions: SteelOptions
+    var runtimeOptions: SteelOptions
 
     /// Change the iteration count of a scene whose kernels do not compile it.
     public func setIterations(_ count: Int) throws {
         try setRuntimeIterations(count)
-    }
-
-    /// Change the contact regularization of a scene whose kernels allow nonzero regularization.
-    public func setRegularization(_ value: Float) throws {
-        try setRuntimeRegularization(value)
     }
 
     /// Current active status of optional solver features and any option/topology downgrades.
@@ -144,8 +140,6 @@ public final class ColoredSolver {
     }
     /// Solver iterations per substep. Starts at the scene's.
     var iterations: Int
-    /// Contact regularization. Starts at the scene's.
-    var regularization: Float
     /// Gravity. Starts at the scene's.
     var gravity: SIMD3<Float> {
         get { gravityState.uniform }
@@ -177,12 +171,6 @@ public final class ColoredSolver {
     /// Whether the iteration count can change: a scene that starts friction at a fixed iteration
     /// compiles that iteration into its kernels.
     var iterationsAreAdjustable: Bool { true }
-    /// Whether nonzero contact regularization is compatible with this scene's compiled kernels.
-    var regularizationIsAdjustable: Bool {
-        (scene.constants["COMPL"] ?? 0) == 0
-            && (scene.constants["ADHESION"] ?? 0) == 0
-            && (scene.constants["FMODE"] ?? 0) == 0
-    }
 
     struct Dispatch {
         let stage: ColoredStage
@@ -289,12 +277,17 @@ public final class ColoredSolver {
             FileHandle.standardError.write(Data(warning.utf8))
         }
         runtimeOptions = scene.runtimeOptions
+        if runtimeOptions.contactSurfaceNormalVelocity {
+            throw SteelConfigurationError.unsupported("contact_surface_normal_velocity is not supported: steel-metal has no surface-velocity input buffer")
+        }
+        if runtimeOptions.scaleSaturatedDrives && Int(scene.constants["MASS_INTERVAL"] ?? 1) > 1 {
+            throw SteelConfigurationError.unsupported("scaleSaturatedDrives (drive_mode=\"scaled\") requires massMatrixInterval == 1")
+        }
         globalContactWorlds = Int(scene.constants["GLOBAL_CONTACT_WORLDS"] ?? 0)
         self.device = device
         substeps = scene.substeps
         frameDuration = 1 / scene.framesPerSecond
         iterations = scene.iterations
-        regularization = scene.settings.regularization
         gravityState = SteelGravityState(
             uniform: scene.gravity,
             usesAuthored: scene.constants["HAS_LOCAL_GRAVITY"] == 1)
@@ -1416,10 +1409,10 @@ public final class ColoredSolver {
         let common = SteelCommonStepParameters(
             dt: Float(frameDuration / Double(substeps)),
             iterations: iterations,
-            regularization: regularization,
             gravity: gravity,
             options: runtimeOptions,
-            maxDepenetration: scene.settings.maxDepenetration)
+            maxDepenetration: scene.settings.maxDepenetration,
+            substeps: substeps)
         var block = StepParameters(common: common, gravityMode: gravityState.modeWord)
         block.substep = UInt32(substep)
         block.substeps = UInt32(substeps)
@@ -1451,10 +1444,6 @@ extension ColoredSolver: SteelRuntimeConfigurableSolver {
     var runtimeIterations: Int {
         get { iterations }
         set { iterations = newValue }
-    }
-    var runtimeRegularization: Float {
-        get { regularization }
-        set { regularization = newValue }
     }
     func prepareForRuntimeChange() throws {
         waitUntilIdle()
