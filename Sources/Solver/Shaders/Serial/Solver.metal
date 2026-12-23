@@ -740,7 +740,8 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
     // Articulations largest first (SteelMetalSolver.articulationOrder): a SIMD
     // group then runs articulations of one shape, not a 35-dof robot beside
     // two 6-dof boxes waiting on it.
-    const uint art = articulationOrder[orderIndex];
+    const uint rawOrder = articulationOrder[orderIndex];
+    const uint art = rawOrder & 0x7fffffffu;
 #if STEEL_OBSERVE
     const int observedWorld = articulationWorld[art];
     if (art == 0u || articulationWorld[art - 1u] != observedWorld)
@@ -750,6 +751,14 @@ kernel void steel_dynamics(constant Params& P [[buffer(0)]],
     const int jEnd = T_AJS(art + 1);
     const int dofBase = T_ADS(art);
     const int n = T_ADC(art);
+    if ((rawOrder & 0x80000000u) != 0u) {
+        artOrigin[art].w = -1.0f;
+        for (int d = 0; d < n; d++) {
+            qdWork[dofBase + d] = 0.0f;
+            vHat[dofBase + d] = 0.0f;
+        }
+        return;
+    }
     const float dt = P.dt;
     const float3 gravity = P.hasWorldGravity ? worldGravity[art].xyz : float3(P.gravityX, P.gravityY, P.gravityZ);
     // Common theta gives H+theta*C even when linear/body rates differ.
@@ -1686,12 +1695,21 @@ kernel void steel_dynamics_tg(constant Params& P [[buffer(0)]],
     (void)articulationWorld;
     if (group >= P.articulationCount)
         return;
-    const uint art = articulationOrder[group];
+    const uint rawOrder = articulationOrder[group];
+    const uint art = rawOrder & 0x7fffffffu;
     const int jStart = T_AJS(art);
     const int jEnd = T_AJS(art + 1);
     const int nJ = jEnd - jStart;
     const int dofBase = T_ADS(art);
     const int n = T_ADC(art);
+    if ((rawOrder & 0x80000000u) != 0u) {
+        if (lane == 0u) artOrigin[art].w = -1.0f;
+        for (int d = int(lane); d < n; d += 32) {
+            qdWork[dofBase + d] = 0.0f;
+            vHat[dofBase + d] = 0.0f;
+        }
+        return;
+    }
     const float dt = P.dt;
     const float3 gravity = P.hasWorldGravity ? worldGravity[art].xyz : float3(P.gravityX, P.gravityY, P.gravityZ);
     const float dampingTime = steel_drag_time(max(P.linearDamping, P.jointAngularDamping), dt);
@@ -2172,7 +2190,9 @@ kernel void steel_group_mass_factor(constant Params& P [[buffer(0)]],
                                   uint group [[threadgroup_position_in_grid]],
                                   uint lane [[thread_index_in_threadgroup]],
                                   uint threads [[threads_per_threadgroup]]) {
-    const uint art = groupedArticulations[group];
+    const uint rawArt = groupedArticulations[group];
+    if ((rawArt & 0x80000000u) != 0u) return;
+    const uint art = rawArt & 0x7fffffffu;
     const int n = T_ADC(art), base = T_ADS(art);
     device float* L = factors + T_ALS(art);
 #if STEEL_SMALL_GROUP_MASS
@@ -2363,7 +2383,9 @@ kernel void steel_sparse_mass_factor(constant Params& P [[buffer(0)]],
     const device int* levelEntryStart = levelCols + n;
     const device int* levelEntries = levelEntryStart + (levelCount + 1);
 
-    const uint art = groupedArticulations[globalGroup];
+    const uint rawArt = groupedArticulations[globalGroup];
+    if ((rawArt & 0x80000000u) != 0u) return;
+    const uint art = rawArt & 0x7fffffffu;
     const int base = T_ADS(art);
     const int jStart = T_AJS(art);
     device float* L = factors + T_ALS(art);
@@ -2547,6 +2569,7 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
 #endif
                                  const device uint* artAsleep [[buffer(21)]],
                                  const device float* controls [[buffer(22)]],
+                                 const device uint* bodyActive [[buffer(23)]],
 #if (STEEL_SMALL_GROUP_MASS || STEEL_SPARSE_GROUP_MASS) && STEEL_DYNAMICS_JOINTS <= 64
                                  uint art [[threadgroup_position_in_grid]],
                                  uint lane [[thread_index_in_threadgroup]]) {
@@ -2554,6 +2577,9 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
                                  uint art [[thread_position_in_grid]]) {
 #endif
     if (art >= P.articulationCount)
+        return;
+    const int rootJ = T_AJS(art);
+    if (rootJ < T_AJS(art + 1) && bodyActive[T_JC(rootJ)] == 0u)
         return;
     const bool publishLocal = (publishFlags & 1u) != 0u;
     const bool cullSleeping = (publishFlags & 2u) != 0u;
@@ -3155,17 +3181,22 @@ kernel void steel_update_sleep(
     const uint perWorld = p.articulationCount / p.worldCount;
     const uint first = world * perWorld, end = first + perWorld;
     for (uint art = first; art < end; ++art) {
-        const bool wasAsleep = asleep[art] != 0;
+        const bool inactive = origin[art].w < -0.5f;
+        const bool wasAsleep = !inactive && asleep[art] != 0;
         const uint previous = state[art].z;
         // Frozen contacts can disappear from detection. Keep the last sleeping
         // component connected and supported until something wakes it.
         const bool keepParent = wasAsleep && previous >= first && previous <= art;
         state[art].zw = uint2(keepParent ? previous : art, wasAsleep ? sleep_supported : sleep_previously_awake);
+        if (inactive) {
+            state[art].xy = uint2(0u);
+            asleep[art] = 0u;
+        }
     }
     if (timing.x == 0) {
         for (uint art = first; art < end; ++art) {
             state[art] = uint4(0);
-            asleep[art] = 0;
+            asleep[art] = 0u;
             for (int j = jointStart[art]; j < jointStart[art + 1]; ++j) {
                 quietPose[child[j]].p = float4(0.0f);
                 quietPose[child[j]].q = float4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -3187,6 +3218,8 @@ kernel void steel_update_sleep(
     // Gather support and wake vetoes at the island roots before aging any member.
     const float motionThresholdSq = thresholds.w;
     for (uint art = first; art < end; ++art) {
+        if (origin[art].w < -0.5f)
+            continue;
         const uint artFlags = steel_sleep_check_art_flags(
             p, art, velocity, controls, dofStart, nodes, state, thresholds,
             jointStart, child, ancestor, jointDofStart, motionAxis, com, origin,
@@ -3196,6 +3229,10 @@ kernel void steel_update_sleep(
         state[steel_sleep_root(state, art)].w |= flags;
     }
     for (uint art = first; art < end; ++art) {
+        if (origin[art].w < -0.5f) {
+            state[art].x = 0u;
+            continue;
+        }
         const uint root = steel_sleep_root(state, art);
         const float age = sleep_initial_age(as_type<float>(state[art].x), asleep[art] != 0, state[root].w);
         const float next = sleep_advance_age(age, timing.x, timing.y, state[root].w);
@@ -3215,7 +3252,7 @@ kernel void steel_update_sleep(
     for (uint art = first; art < end; ++art) {
         const uint root = steel_sleep_root(state, art);
         state[art].z = root;
-        asleep[art] = sleep_is_ready(state[root].w) ? 1 : 0;
+        asleep[art] = (origin[art].w < -0.5f) ? 0u : (sleep_is_ready(state[root].w) ? 1u : 0u);
     }
     if (p.sleepSkipConstraints) {
         for (int pair = firstPair; pair < endPair; ++pair) {
@@ -3276,15 +3313,20 @@ kernel void steel_update_sleep_tg(
     const uint perWorld = p.articulationCount / p.worldCount;
     const uint first = world * perWorld, end = first + perWorld;
     for (uint art = first + tid; art < end; art += tgSize) {
-        const bool wasAsleep = asleep[art] != 0;
+        const bool inactive = origin[art].w < -0.5f;
+        const bool wasAsleep = !inactive && asleep[art] != 0;
         const uint previous = state[art].z;
         const bool keepParent = wasAsleep && previous >= first && previous <= art;
         state[art].zw = uint2(keepParent ? previous : art, wasAsleep ? sleep_supported : sleep_previously_awake);
+        if (inactive) {
+            state[art].xy = uint2(0u);
+            asleep[art] = 0u;
+        }
     }
     if (timing.x == 0) {
         for (uint art = first + tid; art < end; art += tgSize) {
             state[art] = uint4(0);
-            asleep[art] = 0;
+            asleep[art] = 0u;
             for (int j = jointStart[art]; j < jointStart[art + 1]; ++j) {
                 quietPose[child[j]].p = float4(0.0f);
                 quietPose[child[j]].q = float4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -3350,6 +3392,8 @@ kernel void steel_update_sleep_tg(
     // Parallel per-articulation quietness check with O(N) chain twist accumulator.
     const float motionThresholdSq = thresholds.w;
     for (uint art = first + tid; art < end; art += tgSize) {
+        if (origin[art].w < -0.5f)
+            continue;
         const uint artFlags = steel_sleep_check_art_flags(
             p, art, velocity, controls, dofStart, nodes, state, thresholds,
             jointStart, child, ancestor, jointDofStart, motionAxis, com, origin,
@@ -3371,6 +3415,10 @@ kernel void steel_update_sleep_tg(
 
     // Parallel age advance & quietPose update (reads state[root].w read-only).
     for (uint art = first + tid; art < end; art += tgSize) {
+        if (origin[art].w < -0.5f) {
+            state[art].x = 0u;
+            continue;
+        }
         const uint root = state[art].z;
         const float age = sleep_initial_age(as_type<float>(state[art].x), asleep[art] != 0, state[root].w);
         const float next = sleep_advance_age(age, timing.x, timing.y, state[root].w);
@@ -3389,14 +3437,14 @@ kernel void steel_update_sleep_tg(
 
     if (tid == 0) {
         for (uint art = first; art < end; ++art) {
-            if (as_type<float>(state[art].x) < timing.y)
+            if (origin[art].w >= -0.5f && as_type<float>(state[art].x) < timing.y)
                 state[state[art].z].w |= sleep_pending;
         }
     }
     threadgroup_barrier(mem_flags::mem_device);
 
     for (uint art = first + tid; art < end; art += tgSize) {
-        asleep[art] = sleep_is_ready(state[state[art].z].w) ? 1 : 0;
+        asleep[art] = (origin[art].w < -0.5f) ? 0u : (sleep_is_ready(state[state[art].z].w) ? 1u : 0u);
     }
     threadgroup_barrier(mem_flags::mem_device);
 
@@ -3485,6 +3533,7 @@ kernel void steel_external_contacts(constant Params& P [[buffer(0)]],
                                     // every substep after their witnesses move (steel_contacts_gate, refresh),
                                     // as Newton gates each step's rows against the current poses.
                                     constant float& stagingGapGate [[buffer(22)]],
+                                    const device uint* bodyActive [[buffer(23)]],
                                     uint pair [[thread_position_in_grid]]) {
     if (pair >= P.pairCount || (P.mappedTotalPairs > 0 && pair >= P.mappedTotalPairs))
         return;
@@ -3500,6 +3549,8 @@ kernel void steel_external_contacts(constant Params& P [[buffer(0)]],
         return; // inactive slot in a device-owned world range
     int bodyA = pairBodyA[pair];
     int bodyB = pairBodyB[pair];
+    if ((bodyA >= 0 && bodyActive[bodyA] == 0u) || (bodyB >= 0 && bodyActive[bodyB] == 0u))
+        return;
     int count = min(pairContactCount[sourcePair], SLOTS_PER_PAIR);
 #if STEEL_SHAPE_ANGULAR
     // A producer manifold is keyed by its two shape IDs.
@@ -3915,6 +3966,7 @@ kernel void steel_contacts(constant Params& P [[buffer(0)]],
                            device int* observationMeta [[buffer(18)]],
 #endif
                            const device uint* bodyResponds [[buffer(19)]],
+                           const device uint* bodyActive [[buffer(20)]],
                            uint pair [[thread_position_in_grid]]) {
     if (pair >= P.pairCount)
         return;
@@ -3937,6 +3989,10 @@ kernel void steel_contacts(constant Params& P [[buffer(0)]],
     // close this step, so stacks build minimal rows and fast bodies still
     // get caught before tunneling (see SteelOptions.contactMargin).
     // Native detection uses gap < margin. Include a contact exactly at Newton's gate.
+    if (bodyActive[a] == 0u || (bRaw >= 0 && bodyActive[bRaw] == 0u)) {
+        for (uint k = 0; k < SLOTS_PER_PAIR; ++k) out[k].normal.w = 0;
+        return;
+    }
     if (P.hasPrescribedMotion && bodyResponds[a] == 0 && (bRaw < 0 || bodyResponds[bRaw] == 0)) {
         for (uint k = 0; k < SLOTS_PER_PAIR; ++k) out[k].normal.w = 0;
         return;
@@ -5091,6 +5147,8 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
         if (count >= rowLimit)
             continue;
         int4 dofs = mimics[mimicRange.x + 2 * k];
+        if (dofs.w >= 0 && (artOrigin[dofs.z].w < -0.5f || artOrigin[dofs.w].w < -0.5f))
+            continue;
         if (dofs.w < 0) {
             BEGIN_ROW();
             rowType[w * MAX_ROWS + count] = ROW_MIMIC;
@@ -5123,6 +5181,8 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
             continue;
         int ds = jointQdStart[j], cs = jointQStart[j];
         int art = jointArticulation[j];
+        if (artOrigin[art].w < -0.5f)
+            continue;
         int artBase = artDofStart[art];
         int artWidth = artDofCount[art];
         int de = steel_scalar_end(ds, jointQdStart[j + 1]);
@@ -5162,6 +5222,8 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
             continue;
         int ds = jointQdStart[j], cs = jointQStart[j];
         int art = jointArticulation[j];
+        if (artOrigin[art].w < -0.5f)
+            continue;
         int artBase = artDofStart[art];
         for (int d = ds; d < steel_scalar_end(ds, jointQdStart[j + 1]); ++d) {
             float cap = dofParams[3 * P.dofCount + d];
@@ -5199,6 +5261,8 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
         if (!steel_scalar_dofs(t) && t != JOINT_BALL)
             continue;
         int art = jointArticulation[j];
+        if (artOrigin[art].w < -0.5f)
+            continue;
         int artBase = artDofStart[art];
         for (int d = jointQdStart[j]; d < jointQdStart[j + 1]; d++) {
             float friction = dofParams[DOF_JOINT_FRICTION * P.dofCount + d];
@@ -5234,6 +5298,12 @@ kernel void steel_build_rows(constant Params& P [[buffer(0)]],
             continue;
         if (closures[c].hingeAxisA.w != 0)
             continue;
+        {
+            const int cbA = closures[c].meta.x, cbB = closures[c].meta.y;
+            if ((cbA >= 0 && artOrigin[jointArticulation[bodyJoint[cbA]]].w < -0.5f)
+                || (cbB >= 0 && artOrigin[jointArticulation[bodyJoint[cbB]]].w < -0.5f))
+                continue;
+        }
 #if STEEL_HAS_BREAKABLE_CLOSURES
         if (closures[c].fracture.x >= 0 && closures[c].fracture.z != 0)
             continue;
@@ -9988,10 +10058,18 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
                             const device CableJointGPU* cableJoints [[buffer(26)]],
                             device float4* cableState [[buffer(27)]],
 #endif
+                            const device uint* bodyActive [[buffer(28)]],
                             const device uint* artAsleep [[buffer(30)]],
                             uint art [[thread_position_in_grid]]) {
     if (art >= P.articulationCount)
         return;
+    const int rootJ = artJointStart[art];
+    if (rootJ < artJointStart[art + 1] && bodyActive[jointChild[rootJ]] == 0u) {
+        int ds = artDofStart[art], de = artDofStart[art + 1];
+        for (int d = ds; d < de; ++d)
+            qd[d] = 0;
+        return;
+    }
     // If sparse mapped row capacity overflowed below the virtual MAX_ROWS cap,
     // abort integration before mutating state so the host can map pages and replay.
     if (steel_sparse_aborted(P))
@@ -10322,8 +10400,12 @@ kernel void steel_parent_wrenches(constant Params& P [[buffer(0)]],
                                   const device uint* artAsleep [[buffer(16)]],
                                   device float4* bodies [[buffer(17)]],
                                   device float* parentForce [[buffer(18)]],
+                                  const device uint* bodyActive [[buffer(19)]],
                                   uint art [[thread_position_in_grid]]) {
     if (art >= P.articulationCount)
+        return;
+    const int rootJ = artJointStart[art];
+    if (rootJ < artJointStart[art + 1] && bodyActive[jointChild[rootJ]] == 0u)
         return;
     // A sleeping articulation keeps the wrenches it last published, as Newton freezes them.
     if (artAsleep[art] != 0)

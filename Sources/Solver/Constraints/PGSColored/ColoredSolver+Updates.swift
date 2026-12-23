@@ -267,6 +267,23 @@ extension ColoredSolver {
     }
 
     private func invalidateContactHistory(_ edit: SteelEditedContactHistory, batch: Int) {
+        let pointSources = scene.contactShapeSources
+        invalidateContactHistory(batch: batch, clearAllPoints: edit.source == nil) { shapeA, shapeB in
+            edit.affects(shapeA, shapeB, sources: pointSources)
+        }
+    }
+
+    private func invalidateContactHistory(bodies changedBodies: Set<Int>, batch: Int) {
+        let shapeBodies = scene.shapeBodies
+        invalidateContactHistory(batch: batch) { shapeA, shapeB in
+            let bodyA = shapeBodies.indices.contains(shapeA) ? shapeBodies[shapeA] : -1
+            let bodyB = shapeBodies.indices.contains(shapeB) ? shapeBodies[shapeB] : -1
+            return (bodyA >= 0 && changedBodies.contains(bodyA))
+                || (bodyB >= 0 && changedBodies.contains(bodyB))
+        }
+    }
+
+    private func invalidateContactHistory(batch: Int, clearAllPoints: Bool = false, affects: (Int, Int) -> Bool) {
         let warm = worldContents(buffers[.warmStart]!, batch).assumingMemoryBound(to: UInt32.self)
         let points = scene.capacity.warmStartHash, anchors = scene.capacity.anchorHash
         let rows = scene.capacity.contacts + scene.capacity.articulationRows
@@ -274,9 +291,7 @@ extension ColoredSolver {
         let words = observationConstant("AVN")
         let records = observationConstant("AVCOUNT")
         let identities = anchorValues + 2 * records * words
-        // Point keys store collision leaves; compare them by authored shape.
-        let pointSources = scene.contactShapeSources
-        if edit.source == nil {
+        if clearAllPoints {
             memset(warm + 2 * points, 0, 8 * points * 4)
         } else {
             for g in 0..<2 {
@@ -285,7 +300,7 @@ extension ColoredSolver {
                     let address = generation + slot, entry = Int(key)
                     guard entry <= rows else { return }
                     let id = identities + 3 * (g * rows + entry - 1)
-                    if edit.affects(Int(warm[id]), Int(warm[id + 1]), sources: pointSources) {
+                    if affects(Int(warm[id]), Int(warm[id + 1])) {
                         // Clearing a hash key would break the probe chain of unrelated points.
                         memset(warm + 2 * points + 4 * address, 0, 16)
                     }
@@ -298,9 +313,193 @@ extension ColoredSolver {
         for slot in 0..<(2 * records) {
             let record = anchorValues + slot * words
             guard (warm[record + 1] & 4) != 0,
-                  edit.affects(Int(warm[record + 20]), Int(warm[record + 21]), sources: scene.contactShapeSources)
+                  affects(Int(warm[record + 20]), Int(warm[record + 21]))
             else { continue }
             memset(warm + record + 8, 0, 3 * 4)
+        }
+    }
+
+    // MARK: - Runtime Activation (Newton PR #6127)
+
+    private static let bodyInactiveFlagBit: UInt32 = 8
+
+    /// Number of model/authored articulations (including standalone free-body articulations),
+    /// matching `SteelModel.articulationCount`.
+    public var articulationCount: Int { scene.articulationBodies.count }
+
+    /// Per-body runtime active mask in `world`.
+    public func bodyActive(world: Int = 0) -> [Bool] {
+        precondition((0..<batchWorlds).contains(world), "world index out of range")
+        let records = sceneFloatRecords(world)
+        return (0..<scene.bodyCount).map { body in
+            (UInt32(records[bodyTable + body * 8 + 7].w) & Self.bodyInactiveFlagBit) == 0
+        }
+    }
+
+    /// Per-articulation runtime active mask in `world`, indexed identically to `SteelModel`.
+    public func articulationActive(world: Int = 0) -> [Bool] {
+        precondition((0..<batchWorlds).contains(world), "world index out of range")
+        let records = sceneFloatRecords(world)
+        return scene.articulationBodies.map { bodies in
+            bodies.contains { body in
+                (UInt32(records[bodyTable + body * 8 + 7].w) & Self.bodyInactiveFlagBit) == 0
+            }
+        }
+    }
+
+    /// Place a standalone free body at a new world frame pose (and optional COM twist) without
+    /// rebuilding pipelines. Throws `SteelConfigurationError.unsupported` for articulated links,
+    /// whose poses are determined by joint coordinates.
+    public func setBodyPose(
+        _ body: Int,
+        position: SIMD3<Float>,
+        rotation: Quat,
+        twist: SteelBodyTwist? = nil,
+        world: Int = 0
+    ) throws {
+        precondition((0..<scene.bodyCount).contains(body), "body index outside scene")
+        precondition((0..<batchWorlds).contains(world), "world index out of range")
+        let records = sceneFloatRecords(world)
+        guard Int(records[bodyTable + body * 8].z) < 0 else {
+            throw SteelConfigurationError.unsupported(
+                "setBodyPose only supports standalone free bodies; articulated link poses are determined by joint coordinates")
+        }
+        waitUntilIdle()
+        let q = rotation.normalized
+        let com = position + q.act(centreOfMass(body, world: world))
+        let pose = worldContents(poses, world).assumingMemoryBound(to: SIMD4<Float>.self)
+        pose[body * 2] = SIMD4(com, 0)
+        pose[body * 2 + 1] = q.vector
+        if let twist {
+            let vel = worldContents(buffers[.twists]!, world).assumingMemoryBound(to: SIMD4<Float>.self)
+            vel[body * 2] = SIMD4(twist.linear, 0)
+            vel[body * 2 + 1] = SIMD4(twist.angular, 0)
+        }
+        let counters = worldContents(buffers[.counters]!, world).assumingMemoryBound(to: UInt32.self)
+        counters[3] = 1
+    }
+
+    private func validateRuntimeActivitySupported() throws {
+        if (scene.constants["NLOOP"] ?? 0) > 0 || (scene.constants["NPIN"] ?? 0) > 0 {
+            throw SteelConfigurationError.unsupported(
+                "runtime articulation/body activation is not supported on models with loop closures")
+        }
+        if (scene.constants["NMIMIC"] ?? 0) > 0 {
+            throw SteelConfigurationError.unsupported(
+                "runtime articulation/body activation is not supported on models with mimic constraints")
+        }
+    }
+
+    /// Activate or deactivate a single standalone free body at runtime without rebuilding Metal
+    /// pipelines or resizing GPU buffers. Throws `SteelConfigurationError.unsupported` if `body`
+    /// belongs to a multi-link or non-free articulation; use `setArticulationActive(_:active:world:)`.
+    public func setBodyActive(_ body: Int, active: Bool, world: Int? = nil) throws {
+        try validateRuntimeActivitySupported()
+        guard (0..<scene.bodyCount).contains(body) else {
+            throw ColoredSolverError.scene("invalid body index \(body) for setBodyActive")
+        }
+        let records = sceneFloatRecords(world ?? 0)
+        guard Int(records[bodyTable + body * 8].z) < 0 else {
+            throw SteelConfigurationError.unsupported(
+                "setBodyActive only supports standalone free bodies; use setArticulationActive for articulated links")
+        }
+        try applyBodyActivityUpdates([(body, active)], world: world)
+    }
+
+    /// Activate or deactivate all bodies in a single articulation at runtime, using the exact same
+    /// model articulation index as CPU and Serial Metal.
+    public func setArticulationActive(_ index: Int, active: Bool, world: Int? = nil) throws {
+        try validateRuntimeActivitySupported()
+        guard scene.articulationBodies.indices.contains(index) else {
+            throw ColoredSolverError.scene("invalid articulation index \(index) for setArticulationActive")
+        }
+        let updates = scene.articulationBodies[index].map { ($0, active) }
+        try applyBodyActivityUpdates(updates, world: world)
+    }
+
+    /// Activate or deactivate articulations using a boolean mask indexed identically to `SteelModel`.
+    public func setArticulationActivity(_ active: [Bool], world: Int? = nil) throws {
+        try validateRuntimeActivitySupported()
+        let count = scene.articulationBodies.count
+        guard active.count == count else {
+            throw ColoredSolverError.scene(
+                "setArticulationActivity requires \(count) entries, got \(active.count)")
+        }
+        var updates: [(Int, Bool)] = []
+        updates.reserveCapacity(scene.bodyCount)
+        for (art, bodies) in scene.articulationBodies.enumerated() {
+            let want = active[art]
+            for body in bodies {
+                updates.append((body, want))
+            }
+        }
+        try applyBodyActivityUpdates(updates, world: world)
+    }
+
+    private func applyBodyActivityUpdates(_ updates: [(Int, Bool)], world: Int?) throws {
+        let affected = try steelResolveEditWorlds(
+            world,
+            worldCount: batchWorlds,
+            errorFactory: { ColoredSolverError.scene($0) },
+            message: "invalid world for runtime activation update")
+        waitUntilIdle()
+        if world != nil { try separateSceneFloatPlanes() }
+        var changedBodies = Set<Int>()
+        var deactivatedBodies = Set<Int>()
+        for plane in perWorldSceneFloats ? affected : [0] {
+            let records = sceneFloatRecords(plane)
+            for (body, active) in updates {
+                let idx = bodyTable + body * 8 + 7
+                let oldFlags = UInt32(records[idx].w)
+                let newFlags = active ? (oldFlags & ~Self.bodyInactiveFlagBit) : (oldFlags | Self.bodyInactiveFlagBit)
+                if newFlags != oldFlags {
+                    records[idx].w = Float(newFlags)
+                    changedBodies.insert(body)
+                    if !active {
+                        deactivatedBodies.insert(body)
+                    }
+                }
+            }
+        }
+        guard !changedBodies.isEmpty else { return }
+        for batch in affected {
+            let records = sceneFloatRecords(batch)
+            // Zero twists immediately for newly deactivated bodies.
+            if !deactivatedBodies.isEmpty {
+                let vel = worldContents(buffers[.twists]!, batch).assumingMemoryBound(to: SIMD4<Float>.self)
+                for body in deactivatedBodies {
+                    vel[body * 2] = .zero
+                    vel[body * 2 + 1] = .zero
+                }
+            }
+            // Force broadphase re-detection on the next step so contacts are cleanly rebuilt/removed.
+            let counters = worldContents(buffers[.counters]!, batch).assumingMemoryBound(to: UInt32.self)
+            counters[3] = 1
+            // Invalidate mass refresh schedule for affected packed articulations.
+            if let offset = scene.constants["A_MASS_DT"] {
+                let art = worldContents(buffers[.articulations]!, batch).assumingMemoryBound(to: Float.self)
+                let na = Int(scene.constants["NA"] ?? 0)
+                for body in changedBodies {
+                    let articulation = Int(records[bodyTable + body * 8].z)
+                    if articulation >= 0 && articulation < na {
+                        art[Int(offset) + articulation] = 0
+                    }
+                }
+            }
+            // Clear stale warm-start and friction patch history ONLY for pairs touching changed bodies.
+            invalidateContactHistory(bodies: changedBodies, batch: batch)
+            // Wake sleep nodes for any changed bodies.
+            if scene.constants["SLEEP"] == 1 {
+                let art = worldContents(buffers[.articulations]!, batch).assumingMemoryBound(to: Float.self)
+                let sleep = observationConstant("A_SLP")
+                for body in changedBodies {
+                    let articulation = Int(records[bodyTable + body * 8].z)
+                    let node = articulation >= 0 ? scene.bodyCount + articulation : body
+                    art[sleep + node * 4] = 0
+                    art[sleep + node * 4 + 1] = 0
+                    art[sleep + node * 4 + 3] = 1
+                }
+            }
         }
     }
 }

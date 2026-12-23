@@ -121,6 +121,9 @@ public struct ColoredPackedScene: Sendable {
     public var capacity: ColoredScenePacker.Capacities
     /// Where the input's joint coordinates and dofs are in the step's own numbering.
     var jointLayout = JointLayout()
+    /// Bodies belonging to each model/authored articulation index (including standalone free-body
+    /// articulations), matching `SteelModel`'s articulation numbering.
+    public internal(set) var articulationBodies: [[Int]] = []
     /// Global articulation indices with shapes that can meet responsive bodies outside world zero.
     public internal(set) var unsolvableGlobalArticulations: [Int] = []
     var contactShapeSources: [Int] = []

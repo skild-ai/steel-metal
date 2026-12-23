@@ -343,6 +343,9 @@ public final class SteelCPUSolver {
     var bodyHasResponseDof: [Bool]
     var kinematicArticulations: [Bool]
     var prescribedDofs: [Int]
+    /// Runtime activation masks (Newton PR #6127). Default all true.
+    public internal(set) var articulationActive: [Bool]
+    public internal(set) var bodyActive: [Bool]
 
     var rows: [Rows]
     var positionLambdaSnapshot: [[Float]]
@@ -575,6 +578,8 @@ public final class SteelCPUSolver {
         }
         bodyHasResponseDof = model.bodyHasResponseDof
         kinematicArticulations = model.kinematicArticulations
+        articulationActive = Array(repeating: true, count: model.articulationCount)
+        bodyActive = Array(repeating: true, count: model.bodyCount)
         prescribedDofs = (0..<model.jointCount).filter(model.jointIsPrescribed).flatMap {
             Int(model.jointQdStart[$0])..<Int(model.jointQdStart[$0 + 1])
         }
@@ -771,7 +776,7 @@ public final class SteelCPUSolver {
     // ════════════════════════════════════════════════════════════════════
 
     func forwardKinematics(_ state: SteelState) {
-        for art in 0..<model.articulationCount {
+        for art in 0..<model.articulationCount where articulationActive[art] {
             forwardKinematics(state, art: art)
         }
     }
@@ -786,7 +791,7 @@ public final class SteelCPUSolver {
     // ════════════════════════════════════════════════════════════════════
 
     func inverseDynamics(_ state: SteelState, dt: Float = 0) {
-        for art in 0..<model.articulationCount {
+        for art in 0..<model.articulationCount where articulationActive[art] {
             inverseDynamics(state, dt: dt, art: art)
         }
     }
@@ -959,7 +964,7 @@ public final class SteelCPUSolver {
     }
 
     func computeTau(_ state: SteelState, dt: Float) {
-        for art in 0..<model.articulationCount {
+        for art in 0..<model.articulationCount where articulationActive[art] {
             computeTau(state, dt: dt, art: art)
         }
     }
@@ -1124,7 +1129,7 @@ public final class SteelCPUSolver {
     // ════════════════════════════════════════════════════════════════════
 
     func massMatrix(worlds: Set<Int>? = nil) {
-        for art in 0..<model.articulationCount where worlds?.contains(Int(model.articulationWorld[art])) ?? true {
+        for art in 0..<model.articulationCount where articulationActive[art] && (worlds?.contains(Int(model.articulationWorld[art])) ?? true) {
             massMatrix(art: art)
         }
     }
@@ -1198,7 +1203,7 @@ public final class SteelCPUSolver {
     // ════════════════════════════════════════════════════════════════════
 
     func factorize(worlds: Set<Int>? = nil) {
-        for art in 0..<model.articulationCount {
+        for art in 0..<model.articulationCount where articulationActive[art] {
             if let worlds, !worlds.contains(Int(model.articulationWorld[art])) { continue }
             choleskyInPlace(
                 from: H[art], into: &L[art], scale: &factorScale,
@@ -1274,13 +1279,21 @@ public final class SteelCPUSolver {
 
     func predictor(_ state: SteelState, dt: Float) {
         for art in 0..<model.articulationCount {
-            solveInPlace(
-                art: art, &tau,
-                base: Int(model.articulationDofStart[art]))
+            let base = Int(model.articulationDofStart[art])
+            let n = Int(model.articulationDofCount[art])
+            if !articulationActive[art] {
+                for d in 0..<n {
+                    tau[base + d] = 0
+                    qdWork[base + d] = 0
+                    vHat[base + d] = 0
+                }
+                continue
+            }
+            solveInPlace(art: art, &tau, base: base)
+            for d in 0..<n { vHat[base + d] = qdWork[base + d] + tau[base + d] * dt }
         }
-        for d in 0..<model.dofCount { vHat[d] = qdWork[d] + tau[d] * dt }
-        for d in prescribedDofs { vHat[d] = qdWork[d] }
-        for art in 0..<model.articulationCount where !kinematicArticulations[art] {
+        for d in prescribedDofs where articulationActive[articulationOfDof[d]] { vHat[d] = qdWork[d] }
+        for art in 0..<model.articulationCount where articulationActive[art] && !kinematicArticulations[art] {
             let j = Int(model.articulationJointStart[art])
             guard model.articulationRootIsFree[art] != 0, model.articulationJointStart[art + 1] == j + 1 else { continue }
             let body = Int(model.jointChild[j]), principal = model.bodyInertia[body]
@@ -1307,7 +1320,7 @@ public final class SteelCPUSolver {
     /// predictor. External contact impulses and dry joint-friction impulses
     /// enter only after this recursive wrench evaluation.
     func evaluateJointFrictionLoads(_ state: SteelState) {
-        for art in frictionLoadArticulations {
+        for art in frictionLoadArticulations where articulationActive[art] {
             let origin = articulationOrigin[art]
             let start = Int(model.articulationJointStart[art]), end = Int(model.articulationJointStart[art + 1])
             for j in start..<end {

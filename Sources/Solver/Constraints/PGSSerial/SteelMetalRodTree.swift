@@ -585,6 +585,7 @@ final class SteelMetalRodTree {
         enc.setBuffer(bBodyTopoFlags, offset: 0, index: 27)
         enc.setBytes(&modeVal, length: MemoryLayout<UInt32>.stride, index: 28)
         enc.setBuffer(bChunkMeta, offset: 0, index: 29)
+        enc.setBuffer(solver.bBodyActive, offset: 0, index: 30)
         let artCount = max(solver.model.articulationCount, 1)
         let artTG = min(max(((artCount + 31) / 32) * 32, 32), 64)
         enc.dispatchThreadgroups(
@@ -896,6 +897,7 @@ final class SteelMetalRodTree {
         enc.setBuffer(solver.bArtAsleep, offset: 0, index: 17)
         if let cj = solver.bCableJoints { enc.setBuffer(cj, offset: 0, index: 18) }
         if let cs = solver.bCableState { enc.setBuffer(cs, offset: 0, index: 19) }
+        enc.setBuffer(solver.bBodyActive, offset: 0, index: 20)
         let jointCount = max(solver.model.jointCount, 1)
         let intTG = min(max(((jointCount + 31) / 32) * 32, 32), 64)
         enc.dispatchThreadgroups(

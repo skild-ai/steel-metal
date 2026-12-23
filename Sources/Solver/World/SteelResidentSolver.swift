@@ -1429,6 +1429,20 @@ public final class SteelResidentSolver {
         return solver.bodyAwake
     }
 
+    /// Activate or deactivate articulations at runtime without rebuilding pipelines.
+    public func setArticulationActivity(_ active: [Bool]) throws {
+        try checkUsable("articulation activity update")
+        try synchronize()
+        try solver.setArticulationActivity(active)
+    }
+
+    /// Activate or deactivate a single body at runtime without rebuilding pipelines.
+    public func setBodyActive(_ body: Int, active: Bool) throws {
+        try checkUsable("body activity update")
+        try synchronize()
+        try solver.setBodyActive(body, active: active)
+    }
+
     public var sleepingArticulationCount: Int { solver.sleepingArticulationCount }
 
     /// Closures broken so far (all worlds).

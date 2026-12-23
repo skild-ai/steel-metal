@@ -1390,6 +1390,21 @@ public enum ColoredScenePacker {
                     parentFrame: joint.parentFrame, childFrame: joint.childFrame))
         }
         packed.jointLayout.freeRoots = freeRoots
+        var authoredArticulationBodies: [Int: [Int]] = [:]
+        var ownedBodies = Set<Int>()
+        for articulation in articulationOrder where articulation >= 0 {
+            let bodies = jointsOf[articulation]!.map { joints[$0].child }
+            authoredArticulationBodies[articulation] = bodies
+            ownedBodies.formUnion(bodies)
+        }
+        var modelArticulations: [[Int]] = []
+        if let maxArt = authoredArticulationBodies.keys.max() {
+            modelArticulations = (0...maxArt).map { authoredArticulationBodies[$0] ?? [] }
+        }
+        for body in 0..<bodyCount where !ownedBodies.contains(body) {
+            modelArticulations.append([body])
+        }
+        packed.articulationBodies = modelArticulations
         var extensibleCables: [ColoredPackedScene.ExtensibleCable] = []
         for link in links where link.type == JointType.cable {
             let joint = joints[link.joint]

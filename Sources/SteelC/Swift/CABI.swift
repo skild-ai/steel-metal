@@ -363,6 +363,28 @@ public func steelSimGetBodyAwake(_ sim: OpaquePointer?, _ out: UnsafeMutablePoin
     }
 }
 
+@_cdecl("steel_sim_set_articulation_activity")
+public func steelSimSetArticulationActivity(
+    _ sim: OpaquePointer?, _ active: UnsafePointer<UInt8>?, _ count: UInt64
+) -> steel_status {
+    steelCall {
+        let simulation = try unbox(sim, SteelSimulation.self)
+        guard let active else { throw SteelCError.invalid("active mask is null") }
+        let flags = (0..<Int(count)).map { active[$0] != 0 }
+        try simulation.setArticulationActivity(flags)
+    }
+}
+
+@_cdecl("steel_sim_set_body_active")
+public func steelSimSetBodyActive(
+    _ sim: OpaquePointer?, _ body: UInt32, _ active: UInt8
+) -> steel_status {
+    steelCall {
+        let simulation = try unbox(sim, SteelSimulation.self)
+        try simulation.setBodyActive(Int(body), active: active != 0)
+    }
+}
+
 @_cdecl("steel_sim_get_world_status")
 public func steelSimGetWorldStatus(
     _ sim: OpaquePointer?, _ out: UnsafeMutablePointer<UInt8>?,

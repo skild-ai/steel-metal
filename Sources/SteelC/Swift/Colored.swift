@@ -216,6 +216,16 @@ final class SteelColoredSimulation {
     func contactForces() -> [SteelContactForce] { solver.contactForces() }
     var bodyAwake: [Bool] { status.indices.flatMap { solver.bodyAwake(world: $0) } }
 
+    func setArticulationActivity(_ active: [Bool], model: SteelModel) throws {
+        let worlds = max(model.worldCount, 1)
+        let artsPerWorld = model.articulationCount / worlds
+        for world in 0..<worlds {
+            let start = world * artsPerWorld
+            let slice = Array(active[start..<(start + artsPerWorld)])
+            try solver.setArticulationActivity(slice, world: world)
+        }
+    }
+
     func setState(q: [Float], qd: [Float], dt: Float) throws {
         var next = resetState
         next.q = q
