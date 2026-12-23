@@ -2383,6 +2383,11 @@ struct Solve {
                 const uint ukey = atomic_load_explicit(&schedule[S_UKEY + unit_of_row(idx)], memory_order_relaxed);
                 const int a = int(ukey & 0xffffu) - 1, b = int(ukey >> 16) - 1;
                 const Twist ta = twist(a), tb = twist(b);
+                if (PATCH == 1u && EXTRA == 1u && rows[o + PO].w == 2.0f) {
+                    const float3 fra = rows[o + PO].xyz, frb = rows[o + PO + 1u].xyz;
+                    const float3 vrel_f = (tb.linear + cross(tb.angular, frb)) - (ta.linear + cross(ta.angular, fra));
+                    rows[o + PO + 2u].xyz = friction_anchor::tangent(rows[o + PO + 2u].xyz + params.dt * vrel_f, n);
+                }
                 const float vrel_n = dot(n, (tb.linear + cross(tb.angular, rb)) - (ta.linear + cross(ta.angular, ra)));
                 const float phi = rows[o + 6u].w + params.dt * vrel_n;
                 bool rebounds = false;
@@ -2399,8 +2404,9 @@ struct Solve {
                 if (!rebounds) {
                     rows[o + 6u].w = phi;
                     const float cap = min(params.max_depenetration, table.depenetration_cap(a, b));
-                    rows[o + 1u].w = phi > 0.0f ? params.speculative_scale * phi / params.dt : max(params.beta * phi / params.dt, -cap);
-                    rows[o + 5u].w = (phi > 0.0f || params.regularization <= 0.0f) ? 1.0f : 1.0f / (1.0f + params.regularization);
+                    rows[o + 1u].w = phi > 0.0f
+                        ? params.speculative_scale * phi / params.dt
+                        : max(params.contact_beta * phi / params.dt, -cap);
                 }
             }
             const uint dense = min(atomic_load_explicit(&schedule[S_META + 3u], memory_order_relaxed), uint(MAXDENSE));
@@ -2433,8 +2439,7 @@ struct Solve {
                     const float cap = min(params.max_depenetration, art[o + 25u]);
                     art[o + 4u] = phi > 0.0f
                         ? params.speculative_scale * phi / params.dt
-                        : max(params.beta * phi / params.dt, -cap);
-                    art[o + 24u] = (phi > 0.0f || params.regularization <= 0.0f) ? 1.0f : 1.0f / (1.0f + params.regularization);
+                        : max(params.contact_beta * phi / params.dt, -cap);
                 }
             }
             threadgroup_barrier(mem_flags::mem_device);
@@ -2788,7 +2793,14 @@ struct Solve {
                     values_buffer[previous + 9u],
                     values_buffer[previous + 10u]));
             }
-            const float3 values[6] = {local, rotate_inverse(qa, carried.xyz), stored_impulse, rotate_inverse(qa, n),
+            float3 anchor_error = carried.xyz;
+            if (role == 2.0f && params.amort.y > 1u) {
+                const float3 location = (a >= 0 ? poses[P_PREV + uint(a) * 2u].xyz : float3(0)) + fra;
+                const float3 block_motion = anchor_motion(poses, b, location) - anchor_motion(poses, a, location);
+                anchor_error = friction_anchor::tangent(
+                    carried.xyz + params.dt * friction_anchor::tangent(slip, n) - block_motion, n);
+            }
+            const float3 values[6] = {local, rotate_inverse(qa, anchor_error), stored_impulse, rotate_inverse(qa, n),
                                       surface_a, surface_b};
             const uint vo = patch_record(1u - params.parity, i);
             const uint sa = values_buffer[vo + 20u];

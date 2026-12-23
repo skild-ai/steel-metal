@@ -685,4 +685,99 @@ final class SteelColoredMassIntervalTests: XCTestCase {
             }
         }
     }
+
+    func testPrepareIntervalPatchFrictionSlopeHoldsWithoutOverPulling() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available")
+        }
+        let slopeRad = Float(20.0 * Double.pi / 180.0)
+        let gravity = F3(9.81 * sin(slopeRad), 0, -9.81 * cos(slopeRad))
+        let half = F3(0.1, 0.1, 0.05)
+        let body = SteelBody(mass: 1.0, inertia: F3(0.004, 0.004, 0.006), shape: .box(half), friction: 0.7)
+        let art = SteelArticulation(bodies: [body], joints: [SteelJoint(type: .free, parent: -1, child: 0)])
+        var model = SteelModel(articulations: [art], worlds: 1, gravity: gravity)
+        model.groundEnabled = true
+        model.groundFriction = 0.7
+
+        var initial = SteelState(model: model)
+        initial.q[2] = half.z
+
+        var options = SteelOptions()
+        options.frictionModel = .patch
+        options.contactWarmStart = true
+        options.iterations = 12
+        options.velocityIterations = 0
+
+        let input = try ColoredSceneInput(name: "patch slope", model: model, state: initial,
+                                          options: options, frameDuration: 1.0 / 60.0, substeps: 4)
+        let packed = try ColoredScenePacker.pack(input)
+        XCTAssertEqual(packed.constants["PATCH"], 1)
+        XCTAssertEqual(packed.constants["F_ANCHOR_BETA"] ?? 0, 0.2, accuracy: 1e-6)
+        let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+
+        var xByCadence: [(Int, Int, Float)] = []
+        for (nCol, nPrep) in [(4, 1), (4, 2), (4, 4)] {
+            solver.collisionInterval = nCol
+            solver.prepareInterval = nPrep
+            try solver.upload(initial)
+            try solver.advance(frames: 60, substeps: 4, dt: 1.0 / 240.0)
+            var out = initial
+            solver.download(into: &out)
+            XCTAssertTrue(out.q.allSatisfy(\.isFinite) && out.qd.allSatisfy(\.isFinite))
+            XCTAssertLessThan(abs(out.q[0]), 2e-3,
+                              "patch slope (\(nCol),\(nPrep)) drifted/over-pulled: x=\(out.q[0])")
+            XCTAssertLessThan(abs(out.qd[0]), 5e-3,
+                              "patch slope (\(nCol),\(nPrep)) failed to hold at rest: vx=\(out.qd[0])")
+            xByCadence.append((nCol, nPrep, out.q[0]))
+        }
+        let refX = xByCadence[0].2
+        for (nCol, nPrep, x) in xByCadence.dropFirst() {
+            XCTAssertEqual(x, refX, accuracy: 1e-3,
+                           "patch slope (\(nCol),\(nPrep)) x=\(x) diverged from (4,1) ref=\(refX)")
+        }
+    }
+
+    func testPrepareIntervalContactHertzRestingDepthMatches() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available")
+        }
+        let half = F3(0.1, 0.1, 0.1)
+        let body = SteelBody(mass: 1.0, inertia: F3(repeating: 1.0 * 0.04 / 6.0), shape: .box(half))
+        let art = SteelArticulation(bodies: [body], joints: [SteelJoint(type: .free, parent: -1, child: 0)])
+        var model = SteelModel(articulations: [art], worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        model.groundFriction = 0.6
+
+        var initial = SteelState(model: model)
+        initial.q[2] = 0.105
+
+        var options = SteelOptions()
+        options.iterations = 12
+        options.velocityIterations = 0
+        options.contactHertz = 30.0
+        options.contactDampingRatio = 1.0
+
+        let input = try ColoredSceneInput(name: "hertz cadence", model: model, state: initial,
+                                          options: options, frameDuration: 1.0 / 60.0, substeps: 4)
+        let packed = try ColoredScenePacker.pack(input)
+        let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+
+        func settledDepth(nCol: Int, nPrep: Int) throws -> Float {
+            solver.collisionInterval = nCol
+            solver.prepareInterval = nPrep
+            try solver.upload(initial)
+            try solver.advance(frames: 60, substeps: 4, dt: 1.0 / 240.0)
+            var out = initial
+            solver.download(into: &out)
+            XCTAssertTrue(out.q.allSatisfy(\.isFinite) && out.qd.allSatisfy(\.isFinite))
+            return half.z - out.q[2]
+        }
+
+        let depthRef = try settledDepth(nCol: 4, nPrep: 1)
+        let depthFrozen = try settledDepth(nCol: 4, nPrep: 4)
+        XCTAssertGreaterThan(depthRef, 100e-6, "Hertz (4,1) must produce soft settling (> 100 um)")
+        XCTAssertGreaterThan(depthFrozen, 100e-6, "Hertz (4,4) must produce soft settling (> 100 um)")
+        XCTAssertEqual(depthFrozen, depthRef, accuracy: 25e-6,
+                       "Hertz resting depth (4,4)=\(depthFrozen) must match (4,1)=\(depthRef)")
+    }
 }
