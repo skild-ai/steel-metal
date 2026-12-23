@@ -609,7 +609,7 @@ struct Articulations {
 
     float joint_effort(uint link, uint r, float inertia, thread float& augmentation) const {
         const uint d = link_dof(link) + r;
-        const float dt = params.dt;
+        const float dt = params.dt * float(max(params.amort.y, 1u));
         const float4 drive = dof_drive(d);
         const float damping = max(dof_passive(d).x, 0.0f);
         augmentation = drive.x + dt * damping;
@@ -695,7 +695,7 @@ struct Articulations {
     // from (A_QDH).
     void factor(uint a, float3 gravity) {
         const uint4 info = articulation(a);
-        const float dt = params.dt;
+        const float dt = params.dt * float(max(params.amort.y, 1u));
         const Bodies body_table = bodies();
 
         // Outward: link velocities, velocity-product accelerations, isolated inertias and bias forces.
@@ -783,7 +783,8 @@ struct Articulations {
         }
 
 #if MASS_INTERVAL > 1
-        if (art[A_MASS_DT + a] == dt && params.color_step % MASS_INTERVAL != 0u) {
+        const uint last_mass_step = as_type<uint>(art[A_MASS_STEP + a]);
+        if (art[A_MASS_DT + a] == dt && (params.color_step - last_mass_step) < uint(MASS_INTERVAL)) {
             // RNEA at qdd = 0 forms the current gravitational, velocity and applied
             // generalized forces. Apply the stored joint-space inverse to this RHS.
             float tau[NDA], qdd[NDA];
@@ -851,6 +852,7 @@ struct Articulations {
             return;
         }
         art[A_MASS_DT + a] = dt;
+        art[A_MASS_STEP + a] = as_type<float>(params.color_step);
         for (uint k = 0; k < info.y; k++) {
             const uint link = info.x + k;
             store3(A_MASS_ARM + 3u * link, arm_from_parent(link));

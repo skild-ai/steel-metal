@@ -123,7 +123,7 @@ public enum ColoredScenePacker {
     /// Records (float4) of a closure's row in the solver's own buffer (Prepare.metal, build_closure).
     static let closureRecords = 42
     /// Floats of a dense row's header.
-    private static let denseHeader = 25
+    private static let denseHeader = 27
 
     private struct Dof {
         var armature, stiffness, damping, effort, lower, upper: Double
@@ -175,7 +175,7 @@ public enum ColoredScenePacker {
         constants: [
             "NBATCH", "BIG", "WIDE", "RSP", "SPARSE_FILTERS", "NATIVE_FILTER_GROUPS", "GRID_BUCKETS", "GRID_LEVELS", "F_GRID_CELL", "F_GRID_X", "F_GRID_Y",
             "F_GRID_Z", "PAIR_CELL_MASKS", "PACK_MANIFOLDS", "REDUCE_RUNS", "ADHESION", "ADHO", "DADH",
-            "MASS_INTERVAL", "A_MASS_DT", "A_MASS_AXES", "A_MASS_ARM", "A_MASS_DIAG",
+            "MASS_INTERVAL", "PREP_INTERVAL", "A_MASS_DT", "A_MASS_STEP", "A_MASS_AXES", "A_MASS_ARM", "A_MASS_DIAG", "A_VMEAN", "A_DQ_FROZEN",
             "REFRESH_SPHERE_PLANE", "HAS_PREDICT_CONTACTS", "F_PREDICT_CAP", "HAS_LOCAL_GRAVITY", "SF_LOCAL_GRAVITY", "HAS_FREE_ARMATURE", "SF_FREE_ARMATURE", "HAS_CURVED", "CURVED_QUERY_STATUS", "GLOBAL_CONTACT_WORLDS", "SU_CONTACT_WORLD", "FAMILY_STATUS", "FAMILY_WORLDS", "FAMILY_FLAGS", "SU_FAMILY_OWNER", "FAMILY_RESPONDS_GLOBAL", "FAMILY_PROP", "FAMILY_A", "FAMILY_F", "FAMILY_P", "OBSERVE", "OBS_CONTACT", "DOBS", 
             "DENSE_CONE", "DCONE", "CLIP_AUGMENTED_DRIVE", "DRIVE_SCALED", "STABLE_ABA", "PINCH_BLOCKS", "TRACK_CONVERGENCE",
             // Closures between bodies; a scene without any adds nothing to the tables.
@@ -1058,7 +1058,7 @@ public enum ColoredScenePacker {
             ("S_PCOL", maxContacts), ("S_PORD", maxContacts),
             ("S_UTC", maxUnits), ("S_UTP", maxUnits), ("S_UF", bodyCount + articulationCount),
             ("S_UFF", bodyCount + articulationCount),
-            ("S_RCON", maxContacts), ("S_WWIN", capacity.warmStartHash),
+            ("S_RCON", maxContacts), ("S_RREST", maxContacts), ("S_RSPRING", maxContacts), ("S_WWIN", capacity.warmStartHash),
             ("S_WSLOT", maxContacts + capacity.articulationRows),
             // Batches (see Prepare.metal, "Colors"): the bodies shared in
             // some batch, the rows each body has per batch, and the
@@ -1094,7 +1094,7 @@ public enum ColoredScenePacker {
             ("A_LIM", 2 * dofCount), ("A_DRV", dofCount), ("A_JFL", dofCount), ("A_JF", dofCount),
             ("A_BF", bodyCount * 8), ("A_SLP", (bodyCount + articulationCount) * 4),
             ("A_FRIC", dofCount), ("A_HINV", dofCount), ("A_LINK", max(linkCount, 1) * linkBlock),
-            ("A_SNAP", bodyCount * 8 + dofCount), ("A_VLG", dofCount + bodyCount * 6),
+            ("A_SNAP", bodyCount * 8 + dofCount), ("A_VMEAN", bodyCount * 8 + dofCount), ("A_DQ_FROZEN", dofCount), ("A_VLG", dofCount + bodyCount * 6),
             ("A_AVL", articulationCount), ("A_LG", dofCount), ("A_RL", dofCount), ("A_RLN", articulationCount),
             ("A_ULOAD", anchorBeta > 0 ? maxUnits : 0),
             ("A_DENSE", capacity.articulationRows * denseRowSize),
@@ -1104,6 +1104,7 @@ public enum ColoredScenePacker {
         }
         if options.massMatrixInterval > 1 {
             _ = reserve("A_MASS_DT", articulationCount, in: &articulationOffsets)
+            _ = reserve("A_MASS_STEP", articulationCount, in: &articulationOffsets)
             _ = reserve("A_MASS_AXES", dofCount * 6, in: &articulationOffsets)
             _ = reserve("A_MASS_ARM", linkCount * 3, in: &articulationOffsets)
             _ = reserve("A_MASS_DIAG", dofCount, in: &articulationOffsets)
@@ -1284,6 +1285,7 @@ public enum ColoredScenePacker {
         let hasCurved = shapes.contains { $0.curvedScale != nil }
         let curvedQueryStatus = 16 + (checksGlobal ? globalWorlds + 1 : 0)
         constants["MASS_INTERVAL"] = Double(options.massMatrixInterval)
+        constants["PREP_INTERVAL"] = Double(options.prepareInterval)
         constants["HAS_LOCAL_GRAVITY"] = hasLocalGravity ? 1 : 0
         constants["HAS_FREE_ARMATURE"] = hasFreeArmature ? 1 : 0
         constants["HAS_CURVED"] = hasCurved ? 1 : 0

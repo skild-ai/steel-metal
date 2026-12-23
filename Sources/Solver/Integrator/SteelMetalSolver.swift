@@ -833,6 +833,12 @@ public final class SteelMetalSolver {
         if rodTree != nil, let reason = SteelMetalRodTree.unsupportedRuntimeOptionReason(options) {
             throw SteelConfigurationError.unsupported(reason)
         }
+        if options.prepareInterval <= 0 {
+            throw SteelConfigurationError.unsupported("prepareInterval (\(options.prepareInterval)) must be positive")
+        }
+        if options.prepareInterval > 1 {
+            throw SteelConfigurationError.unsupported("prepareInterval > 1 is only supported by ColoredSolver")
+        }
         let prescribed = model.kinematicArticulations
         let hasKinematicBodies = model.bodyMotionParameters.contains { $0.w != 0 }
         hasPrescribedMotion = hasKinematicBodies
@@ -3244,6 +3250,12 @@ public final class SteelMetalSolver {
         }
         if rodTree != nil, let reason = SteelMetalRodTree.unsupportedRuntimeOptionReason(options) {
             throw SteelConfigurationError.unsupported(reason)
+        }
+        if options.prepareInterval <= 0 {
+            throw SteelConfigurationError.unsupported("prepareInterval (\(options.prepareInterval)) must be positive")
+        }
+        if options.prepareInterval > 1 {
+            throw SteelConfigurationError.unsupported("prepareInterval > 1 is only supported by ColoredSolver")
         }
         if options.nesterovMomentum && bMomentumHistory == nil && rodTree == nil {
             throw SteelConfigurationError.unsupported("nesterov_momentum must be enabled at solver construction")

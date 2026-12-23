@@ -1712,7 +1712,7 @@ struct Solve {
             && links.dof_drives_as_row(d) && links.dof_has_positive_drive(d);
         // Drives as rows: Steel's drive row, cold-started each step, with no relaxation.
         if (driven && !(velocity_pass && params.active_velocity_drives == 0u)) {
-            const float q = art[A_Q + links.link_coordinate(link) + r];
+            const float q = art[A_Q + links.link_coordinate(link) + r] + art[A_DQ_FROZEN + d];
             const float advanced = velocity_pass ? dt * art[A_SNAP + NB * 8u + d] : 0.0f;
             const float ca = dt * (dt * drive.y + drive.z);
             const float x = 1.0f / (1.0f + ca * inverse_inertia);
@@ -1745,7 +1745,7 @@ struct Solve {
             }
         }
         if (joint_rows && art[A_LG + d] > 0.5f && diagonal > 0) {
-            const float q = art[A_Q + links.link_coordinate(link) + r];
+            const float q = art[A_Q + links.link_coordinate(link) + r] + art[A_DQ_FROZEN + d];
             for (uint side = 0; side < 2u; side++) {
 #if FAMILY_STATUS
                 if (!(load(counters + family_dofs + d) & (1u << side))) continue;
@@ -2332,8 +2332,13 @@ struct Solve {
         device float* art = links.art;
         const Bodies table = bodies();
         load_schedule(worker);
+        const bool prep_first = (params.amort.x == 0u) || ((params.amort.x & 4u) != 0u);
+        const bool prep_frozen = (params.amort.x & 16u) != 0u;
         for (uint i = worker; i < ND; i += solve_threads) {
-            joint_rate[i] = art[A_QDH + i];
+            joint_rate[i] = prep_frozen ? art[A_QD + i] : art[A_QDH + i];
+            if (prep_first) {
+                art[A_DQ_FROZEN + i] = 0.0f;
+            }
         }
         for (uint d = worker; d < ND; d += solve_threads) {
             build_joint_response(d);
@@ -2351,6 +2356,97 @@ struct Solve {
                     joint_rate[d] = 0;
                 }
             }
+        }
+        // Frozen-prepare micro-step: advance contact gaps linearly with the preceding micro-step's
+        // twists (gap += dt * (J * v)) before applying this micro-step's free-body external loads.
+        if (WIDE == 0u && prep_frozen) {
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint b = worker; b < NB; b += solve_threads) {
+                if (table.kind(int(b)) == body_free) {
+                    body_twist[b * 2u] = twists[b * 2u];
+                    body_twist[b * 2u + 1u] = twists[b * 2u + 1u];
+                }
+            }
+            begin_links(worker);
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint contact_rows = min(atomic_load_explicit(&schedule[S_USTART + shared_pair.x], memory_order_relaxed), uint(MAXC));
+            for (uint idx = worker; idx < contact_rows; idx += solve_threads) {
+                const uint o = idx * ROWS;
+                if (rows[o].w <= 0.0f) continue;
+                if (rows[o + 6u].w >= 1e29f) {
+                    rows[o + 1u].w = 0.0f;
+                    continue;
+                }
+                const float3 n = rows[o].xyz, ra = rows[o + 3u].xyz, rb = rows[o + 4u].xyz;
+                const uint ukey = atomic_load_explicit(&schedule[S_UKEY + unit_of_row(idx)], memory_order_relaxed);
+                const int a = int(ukey & 0xffffu) - 1, b = int(ukey >> 16) - 1;
+                const Twist ta = twist(a), tb = twist(b);
+                if (PATCH == 1u && EXTRA == 1u && rows[o + PO].w == 2.0f) {
+                    const float3 fra = rows[o + PO].xyz, frb = rows[o + PO + 1u].xyz;
+                    const float3 vrel_f = (tb.linear + cross(tb.angular, frb)) - (ta.linear + cross(ta.angular, fra));
+                    rows[o + PO + 2u].xyz = friction_anchor::tangent(rows[o + PO + 2u].xyz + params.dt * vrel_f, n);
+                }
+                const float vrel_n = dot(n, (tb.linear + cross(tb.angular, rb)) - (ta.linear + cross(ta.angular, ra)));
+                const float phi = rows[o + 6u].w + params.dt * vrel_n;
+                bool rebounds = false;
+                if (REST == 1u) {
+                    const float restitution = as_type<float>(atomic_load_explicit(&schedule[S_RREST + idx], memory_order_relaxed));
+                    if (restitution > 0.0f && vrel_n < -params.restitution_speed
+                        && (phi <= 1e-6f || phi + params.dt * vrel_n <= 1e-6f)) {
+                        rebounds = true;
+                        rows[o + 1u].w = restitution * vrel_n;
+                        rows[o + 5u].w = 1.0f;
+                        rows[o + 6u].w = 1e30f;
+                    }
+                }
+                if (!rebounds) {
+                    rows[o + 6u].w = phi;
+                    const float w_spring = as_type<float>(atomic_load_explicit(&schedule[S_RSPRING + idx], memory_order_relaxed));
+                    rows[o + 5u].w = (phi > 0.0f) ? 1.0f : w_spring;
+                    const float cap = min(params.max_depenetration, table.depenetration_cap(a, b));
+                    rows[o + 1u].w = phi > 0.0f
+                        ? params.speculative_scale * phi / params.dt
+                        : max(params.contact_beta * phi / params.dt, -cap);
+                }
+            }
+            const uint dense = min(atomic_load_explicit(&schedule[S_META + 3u], memory_order_relaxed), uint(MAXDENSE));
+            for (uint i = worker; i < dense; i += solve_threads) {
+                const uint o = A_DENSE + i * DPS;
+                if (abs(art[o + 21u]) > 0.5f || art[o + 5u] <= 0.0f) continue;
+                if (art[o + 22u] >= 1e29f) {
+                    art[o + 4u] = 0.0f;
+                    continue;
+                }
+                const uint4 info = links.articulation(uint(art[o]));
+                float vrel_n = 0.0f;
+                for (uint k = 0; k < info.w; k++) {
+                    vrel_n += art[o + DHDR + k] * joint_rate[info.z + k];
+                }
+                const float phi = art[o + 22u] + params.dt * vrel_n;
+                bool rebounds = false;
+                if (REST == 1u) {
+                    const float restitution = art[o + 23u];
+                    if (restitution > 0.0f && vrel_n < -params.restitution_speed
+                        && (phi <= 1e-6f || phi + params.dt * vrel_n <= 1e-6f)) {
+                        rebounds = true;
+                        art[o + 4u] = restitution * vrel_n;
+                        art[o + 24u] = 1.0f;
+                        art[o + 22u] = 1e30f;
+                    }
+                }
+                if (!rebounds) {
+                    art[o + 22u] = phi;
+                    art[o + 24u] = (phi > 0.0f) ? 1.0f : art[o + 26u];
+                    const float cap = min(params.max_depenetration, art[o + 25u]);
+                    art[o + 4u] = phi > 0.0f
+                        ? params.speculative_scale * phi / params.dt
+                        : max(params.contact_beta * phi / params.dt, -cap);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         // A solve the host sequences runs these two loops over many threadgroups (solve_wide).
         if (WIDE == 0u) {
@@ -2510,7 +2606,9 @@ struct Solve {
     // Every `stride`-th body from `first`: a free body's new twist and pose.
     void integrate_bodies(uint first, uint stride) {
         const Bodies table = bodies();
-        const float dt = params.dt;
+        const uint block_len = max(params.amort.y, 1u);
+        const float dt = params.dt * float(block_len);
+        const bool use_vmean = block_len > 1u;
         for (uint b = first; b < NB; b += stride) {
             if (table.kind(int(b)) != body_free) {
                 continue;
@@ -2528,6 +2626,10 @@ struct Solve {
                 v = s.linear;
                 w = s.angular;
             }
+            if (use_vmean) {
+                v = links.load3(A_VMEAN + b * 8u);
+                w = links.load3(A_VMEAN + b * 8u + 4u);
+            }
             if (links.node_asleep(int(b))) {
                 twists[b * 2u] = float4(0);
                 twists[b * 2u + 1u] = float4(0);
@@ -2541,13 +2643,17 @@ struct Solve {
     void integrate_joints(uint worker) {
         device float* art = links.art;
         const Bodies table = bodies();
-        const float dt = params.dt;
+        const uint block_len = max(params.amort.y, 1u);
+        const float dt = params.dt * float(block_len);
+        const bool use_vmean = block_len > 1u;
         for (uint i = worker; i < ND; i += solve_threads) {
 #if PRESCRIBED_JOINTS
             if ((table.flags(links.link_body(uint(links.dof_limit(i).w))) & 1u) != 0u) continue;
 #endif
             art[A_QD + i] = joint_rate[i];
-            if (VELITERS > 0u) {
+            if (use_vmean) {
+                joint_rate[i] = art[A_VMEAN + NB * 8u + i];
+            } else if (VELITERS > 0u) {
                 joint_rate[i] = art[A_SNAP + NB * 8u + i];
             }
         }
@@ -2690,7 +2796,14 @@ struct Solve {
                     values_buffer[previous + 9u],
                     values_buffer[previous + 10u]));
             }
-            const float3 values[6] = {local, rotate_inverse(qa, carried.xyz), stored_impulse, rotate_inverse(qa, n),
+            float3 anchor_error = carried.xyz;
+            if (role == 2.0f && params.amort.y > 1u) {
+                const float3 location = (a >= 0 ? poses[P_PREV + uint(a) * 2u].xyz : float3(0)) + fra;
+                const float3 block_motion = anchor_motion(poses, b, location) - anchor_motion(poses, a, location);
+                anchor_error = friction_anchor::tangent(
+                    carried.xyz + params.dt * friction_anchor::tangent(slip, n) - block_motion, n);
+            }
+            const float3 values[6] = {local, rotate_inverse(qa, anchor_error), stored_impulse, rotate_inverse(qa, n),
                                       surface_a, surface_b};
             const uint vo = patch_record(1u - params.parity, i);
             const uint sa = values_buffer[vo + 20u];
@@ -2738,8 +2851,10 @@ struct Solve {
     }
     // Whether the next substep detects contacts, and what that detection starts from.
     void request_detection(uint worker) {
-        const bool detect = params.detection_slack < 0 || params.substep + 1u == params.substeps
-                            || load(&counters[3]) != 0u;
+        const uint col_int = max(params.amort.z, 1u);
+        const uint next_sub = params.substep + 1u;
+        const bool detect = params.detection_slack < 0 || next_sub >= params.substeps
+                            || (next_sub % col_int == 0u) || load(&counters[3]) != 0u;
         if (detect) {
             for (uint b = worker; b < NB; b += solve_threads) {
                 motion[2u * NB + b * 2u] = body_twist[b * 2u];
@@ -2825,7 +2940,8 @@ struct Solve {
 #if PINCH_BLOCKS
         solve_pinch_blocks(worker, units);
 #endif
-        if (VELITERS > 0u) {
+        const bool prep_last = (params.amort.x == 0u) || ((params.amort.x & 8u) != 0u);
+        if (VELITERS > 0u && prep_last) {
             enter_velocity_pass(worker, units);
             velocity_pass = true;
             for (uint it = 0; it < VELITERS; it++) {
@@ -3237,6 +3353,53 @@ struct Solve {
     // After the last sweep: the warm-start tables, integration, and what the next substep and
     // the host read.
     void finish(uint worker, uint units) {
+        const bool prep_first = (params.amort.x == 0u) || ((params.amort.x & 4u) != 0u);
+        const bool prep_last = (params.amort.x == 0u) || ((params.amort.x & 8u) != 0u);
+        const uint block_len = max(params.amort.y, 1u);
+        if (block_len > 1u) {
+            const float inv_k = 1.0f / float(block_len);
+            const Bodies table = bodies();
+            for (uint b = worker; b < NB; b += solve_threads) {
+                if (table.kind(int(b)) != body_free) continue;
+                const uint vo = A_VMEAN + b * 8u;
+                float3 bv = body_twist[b * 2u].xyz, bw = body_twist[b * 2u + 1u].xyz;
+                if (VELITERS > 0u && prep_last) {
+                    const Twist s = start_twist(int(b));
+                    bv = s.linear;
+                    bw = s.angular;
+                }
+                const float3 v = bv * inv_k;
+                const float3 w = bw * inv_k;
+                if (prep_first) {
+                    links.store3(vo, v);
+                    links.store3(vo + 4u, w);
+                } else {
+                    links.store3(vo, links.load3(vo) + v);
+                    links.store3(vo + 4u, links.load3(vo + 4u) + w);
+                }
+            }
+            for (uint i = worker; i < ND; i += solve_threads) {
+                const uint qdo = A_VMEAN + NB * 8u + i;
+                const float qd_pos = (VELITERS > 0u && prep_last) ? links.art[A_SNAP + NB * 8u + i] : joint_rate[i];
+                const float term = qd_pos * inv_k;
+                links.art[qdo] = prep_first ? term : (links.art[qdo] + term);
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (!prep_last) {
+            const Bodies table = bodies();
+            for (uint b = worker; b < NB; b += solve_threads) {
+                if (table.kind(int(b)) != body_free) continue;
+                twists[b * 2u] = body_twist[b * 2u];
+                twists[b * 2u + 1u] = body_twist[b * 2u + 1u];
+            }
+            for (uint i = worker; i < ND; i += solve_threads) {
+                links.art[A_QD + i] = joint_rate[i];
+                links.art[A_DQ_FROZEN + i] += params.dt * joint_rate[i];
+            }
+            return;
+        }
         // The final sweep already synchronized TG state. Preserve the original art
         // buffer contents, publishing with the existing barrier after warm claims.
         if (unit_cache_active) {

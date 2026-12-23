@@ -98,6 +98,7 @@ extension ColoredSceneInput.Options {
         momentum = solver.nesterovMomentum
         observables = solver.observables
         massMatrixInterval = solver.massMatrixInterval
+        prepareInterval = solver.prepareInterval
         constraintFamilies = solver.constraintFamilies
         fusedVelocityLimits = solver.fuseJointVelocityLimits
         velocityLimitActivationFraction = Double(solver.velocityLimitActivationFraction)

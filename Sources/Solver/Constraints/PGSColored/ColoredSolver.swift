@@ -40,6 +40,7 @@ private struct StepParameters {
     var activeVelocityDrives: UInt32 = 0
     var freeSpeedLimits: UInt32 = 0
     var convergenceEpsilon: Float = 0
+    var amort = SIMD4<UInt32>()
 
     init() {}
 
@@ -120,6 +121,9 @@ public final class ColoredSolver {
         if runtimeOptions.pinchBlocks && !pinchActive, let reason = pinchReason {
             downgrades.append("pinchBlocks: \(reason)")
         }
+        if prepareInterval > 1, let reason = prepareIntervalFallbackReason {
+            downgrades.append("prepareInterval: clamped to 1 (\(reason))")
+        }
         return SteelSolverActiveFeatures(
             pinchBlocks: .init(active: pinchActive, disabledReason: pinchReason),
             downgrades: downgrades
@@ -168,6 +172,86 @@ public final class ColoredSolver {
     /// contacts for the current poses even after an unexpected impact or change in motion.
     /// Takes precedence over adaptive detection slack.
     public var detectsContactsEverySubstep = false
+    /// Explicit collision detection cadence (`N_col`): run broad/narrow/coloring every `K` substeps.
+    /// When `nil`, defaults to `1` if `detectsContactsEverySubstep` is true, else `substeps` (once per frame).
+    public var collisionInterval: Int?
+    /// Relinearization / `prepare` cadence (`N_prep`): freeze prepare across this many micro-steps of `dt`
+    /// with linear gap advance, split free-body loads, and mean-velocity integration once per block.
+    /// Explicit invalid values or unsupported features throw `SteelConfigurationError.unsupported`.
+    public var prepareInterval: Int = 1
+    /// Reason why `prepareInterval > 1` is unsupported on this scene, or `nil` if allowed.
+    public var prepareIntervalFallbackReason: String? {
+        Self.fallbackReason(
+            scene: scene, contactGapGate: runtimeOptions.contactGapGate,
+            detectionSlack: detectionSlack, globalContactWorlds: globalContactWorlds)
+    }
+    private static func fallbackReason(
+        scene: ColoredPackedScene, contactGapGate: Float,
+        detectionSlack: Float?, globalContactWorlds: Int
+    ) -> String? {
+        if (scene.constants["WIDE"] ?? 0) != 0 { return "wide sequenced solve" }
+        if (scene.constants["COMPL"] ?? 0) != 0 { return "contactCompliance" }
+        if (scene.constants["TORS"] ?? 0) != 0 { return "torsion friction" }
+        if (scene.constants["ADHESION"] ?? 0) != 0 { return "contact adhesion" }
+        if (scene.constants["NPIN"] ?? 0) != 0 { return "closure constraints" }
+        if (scene.constants["NLOOP"] ?? 0) > 0 { return "loop joints" }
+        if (scene.constants["NMIMIC"] ?? 0) > 0 { return "mimic joints" }
+        if (scene.constants["FMODE"] ?? 0) != 0 { return "coupled friction mode" }
+        if (scene.constants["PINCH_BLOCKS"] ?? 0) != 0 { return "pinchBlocks" }
+        if (scene.constants["HAS_CABLE"] ?? 0) != 0 || (scene.constants["HAS_CABLE_DAHL"] ?? 0) != 0 { return "cables" }
+        if contactGapGate.isFinite && contactGapGate < 1e20 { return "finite contactGapGate" }
+        if (detectionSlack ?? 0) > 0 { return "adaptive detectionSlack" }
+        if globalContactWorlds > 0 { return "globalContactWorlds" }
+        return nil
+    }
+    /// Validates `prepareInterval` and `collisionInterval` against `frameSubsteps` (defaulting to `substeps`), guardrails, and each other.
+    public func validateAmortizationIntervals(frameSubsteps: Int? = nil) throws {
+        let targetSubsteps = frameSubsteps ?? substeps
+        try Self.validateAmortizationIntervals(
+            prepareInterval: prepareInterval, collisionInterval: collisionInterval,
+            effectiveCollisionInterval: effectiveCollisionInterval(forSubsteps: targetSubsteps),
+            substeps: targetSubsteps,
+            fallbackReason: prepareIntervalFallbackReason)
+    }
+    private static func validateAmortizationIntervals(
+        prepareInterval: Int, collisionInterval: Int?,
+        effectiveCollisionInterval: Int, substeps: Int,
+        fallbackReason: String?
+    ) throws {
+        if prepareInterval <= 0 || prepareInterval > substeps {
+            throw SteelConfigurationError.unsupported(
+                "prepareInterval (\(prepareInterval)) must be in 1...\(substeps)")
+        }
+        if let col = collisionInterval, col <= 0 || col > substeps {
+            throw SteelConfigurationError.unsupported(
+                "collisionInterval (\(col)) must be in 1...\(substeps)")
+        }
+        if prepareInterval > 1, let reason = fallbackReason {
+            throw SteelConfigurationError.unsupported(
+                "prepareInterval > 1 is unsupported with \(reason)")
+        }
+        if prepareInterval > effectiveCollisionInterval {
+            throw SteelConfigurationError.unsupported(
+                "prepareInterval (\(prepareInterval)) cannot exceed effectiveCollisionInterval (\(effectiveCollisionInterval))")
+        }
+    }
+    /// Effective collision cadence (`N_col`) after applying `detectsContactsEverySubstep` and clamping to `[1, targetSubsteps]`.
+    private func effectiveCollisionInterval(forSubsteps targetSubsteps: Int) -> Int {
+        if globalContactWorlds > 0 || detectsContactsEverySubstep || (detectionSlack ?? 0) > 0 { return 1 }
+        if let explicit = collisionInterval { return min(max(explicit, 1), targetSubsteps) }
+        return targetSubsteps
+    }
+    /// Effective collision cadence (`N_col`) after applying `detectsContactsEverySubstep` and clamping to `[1, substeps]`.
+    public var effectiveCollisionInterval: Int {
+        effectiveCollisionInterval(forSubsteps: substeps)
+    }
+    /// Effective prepare cadence (`N_prep`) after applying safety guardrails and clamping to `effectiveCollisionInterval`.
+    public var effectivePrepareInterval: Int {
+        let requested = max(prepareInterval, 1)
+        guard requested > 1 else { return 1 }
+        if prepareIntervalFallbackReason != nil { return 1 }
+        return min(requested, effectiveCollisionInterval)
+    }
     /// Whether the iteration count can change: a scene that starts friction at a fixed iteration
     /// compiles that iteration into its kernels.
     var iterationsAreAdjustable: Bool { true }
@@ -231,6 +315,7 @@ public final class ColoredSolver {
     let inFlight = DispatchSemaphore(value: ColoredSolver.framesInFlight)
     var stateBridge: ColoredStateBridge?
     var substepCount = 0
+    var prepBlockCount = 0
     var hadBodyWrenches = false
     private(set) var initialCoordinates: [Float] = []
     private(set) var initialRates: [Float] = []
@@ -255,7 +340,7 @@ public final class ColoredSolver {
     /// - Parameter keepsGPUWarm: hold the GPU at its working clock between frames (see
     ///   `GPUKeepWarm`). Without it a frame paced at display rate takes about three times longer.
     public init(scene: ColoredPackedScene, device: MTLDevice, keepsGPUWarm: Bool = true, batchWorlds: Int = 1) throws {
-        precondition(MemoryLayout<StepParameters>.stride == 160, "StepParameters must match StepParams in Common.metal")
+        precondition(MemoryLayout<StepParameters>.stride == 176, "StepParameters must match StepParams in Common.metal")
         var scene = scene
         // A smaller scan covers these articulations while leaving room for other worlds.
         if batchWorlds > 1, scene.constants["WIDE"] == 0,
@@ -286,11 +371,20 @@ public final class ColoredSolver {
         globalContactWorlds = Int(scene.constants["GLOBAL_CONTACT_WORLDS"] ?? 0)
         self.device = device
         substeps = scene.substeps
+        prepareInterval = Int(scene.constants["PREP_INTERVAL"] ?? 1)
         frameDuration = 1 / scene.framesPerSecond
         iterations = scene.iterations
         gravityState = SteelGravityState(
             uniform: scene.gravity,
             usesAuthored: scene.constants["HAS_LOCAL_GRAVITY"] == 1)
+        let initEffectiveCollision = globalContactWorlds > 0 ? 1 : substeps
+        let initFallbackReason = Self.fallbackReason(
+            scene: scene, contactGapGate: runtimeOptions.contactGapGate,
+            detectionSlack: nil, globalContactWorlds: globalContactWorlds)
+        try Self.validateAmortizationIntervals(
+            prepareInterval: prepareInterval, collisionInterval: nil,
+            effectiveCollisionInterval: initEffectiveCollision, substeps: substeps,
+            fallbackReason: initFallbackReason)
         guard let queue = device.makeCommandQueue() else { throw ColoredSolverError.device("no command queue") }
         self.queue = queue
         queue.label = "steel colored step"
@@ -1004,6 +1098,7 @@ public final class ColoredSolver {
     func encodeSubstep(
         _ substep: Int, parameterBuffer: MTLBuffer, parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder
     ) {
+        let sched = substepAmortization(substep)
         writeParameters(slot: slot, substep: substep, into: parameterBuffer)
         substepCount += 1
         encoder.pushDebugGroup("substep \(substep + 1) of \(substeps)")
@@ -1011,6 +1106,7 @@ public final class ColoredSolver {
             encode(dispatch, substep: substep, parameterBuffer: parameterBuffer, parameterSlot: slot, into: encoder)
         }
         encoder.popDebugGroup()
+        if sched.prepLast { prepBlockCount += 1 }
     }
 
     /// Encodes and commits one frame; returns without waiting for the GPU. Blocks only when the
@@ -1022,6 +1118,7 @@ public final class ColoredSolver {
     /// frame itself.
     @discardableResult
     public func step() throws -> MTLCommandBuffer {
+        try validateAmortizationIntervals()
         inFlight.wait()
         do { try checkStepCapacity() } catch {
             inFlight.signal()
@@ -1072,12 +1169,14 @@ public final class ColoredSolver {
     }
 
     public func stepProfiled() throws -> [ColoredStage: Double] {
+        try validateAmortizationIntervals()
         waitUntilIdle()
         try checkStepCapacity()
         var seconds: [ColoredStage: Double] = [:]
         chooseDispatchSizes()
         let block = frame % (Self.framesInFlight + 1)
         for substep in 0..<substeps {
+            let sched = substepAmortization(substep)
             let slot = block * ColoredScenePacker.Capacity.substeps + substep
             writeParameters(slot: slot, substep: substep)
             substepCount += 1
@@ -1094,6 +1193,7 @@ public final class ColoredSolver {
                 if let error = commands.error { throw error }
                 seconds[dispatch.stage, default: 0] += commands.gpuEndTime - commands.gpuStartTime
             }
+            if sched.prepLast { prepBlockCount += 1 }
         }
         recordObservationClock()
         frame += 1
@@ -1103,10 +1203,39 @@ public final class ColoredSolver {
         return seconds
     }
 
-    /// Per-frame detection dispatches only in the first substep. Adaptive detection dispatches
-    /// throughout the frame and skips work unless the solve requested it.
+    private func substepAmortization(_ substep: Int) -> (
+        doCollision: Bool, doPrepare: Bool, prepFirst: Bool, prepLast: Bool, prepFrozen: Bool,
+        blockLen: Int, colInterval: Int
+    ) {
+        let nCol = effectiveCollisionInterval
+        let nPrep = effectivePrepareInterval
+        let doCollision = (substep % nCol == 0) || globalContactWorlds > 0 || detectsContactsEverySubstep || (detectionSlack ?? 0) > 0
+        let doPrepare = doCollision || (substep % nPrep == 0)
+        let blockStart = max((substep / nCol) * nCol, (substep / nPrep) * nPrep)
+        let nextBoundary = min(substeps, (substep / nCol + 1) * nCol, (substep / nPrep + 1) * nPrep)
+        let blockLen = max(nextBoundary - blockStart, 1)
+        let prepFirst = substep == blockStart
+        let prepLast = substep == nextBoundary - 1
+        let prepFrozen = !prepFirst
+        return (doCollision, doPrepare, prepFirst, prepLast, prepFrozen, blockLen, nCol)
+    }
+
+    /// Per-frame or interval detection dispatches on `substep % N_col == 0`.
+    /// Frozen-prepare micro-steps (`N_prep > 1`) skip contact refresh/update and prepare stages.
     private func runs(_ stage: ColoredStage, inSubstep substep: Int) -> Bool {
-        substep == 0 || globalContactWorlds > 0 || detectsContactsEverySubstep || (detectionSlack ?? 0) > 0 || !stage.detectsContacts
+        let s = substepAmortization(substep)
+        if stage.detectsContacts { return s.doCollision }
+        if !s.doPrepare {
+            switch stage {
+            case .contactRefresh, .contactRefreshWide, .contactUpdate, .prepare, .prepareWide:
+                return false
+            case .solve, .solveWide:
+                return true
+            default:
+                return false
+            }
+        }
+        return true
     }
 
     /// Sizes the dispatches whose work the host cannot know while encoding, from the last frame
@@ -1412,12 +1541,15 @@ public final class ColoredSolver {
             gravity: gravity,
             options: runtimeOptions,
             maxDepenetration: scene.settings.maxDepenetration,
-            substeps: substeps)
+            substeps: effectiveCollisionInterval)
         var block = StepParameters(common: common, gravityMode: gravityState.modeWord)
+        let sched = substepAmortization(substep)
+        let prepFlags: UInt32 = (sched.doCollision ? 1 : 0) | 2 | (sched.prepFirst ? 4 : 0) | (sched.prepLast ? 8 : 0) | (sched.prepFrozen ? 16 : 0)
         block.substep = UInt32(substep)
         block.substeps = UInt32(substeps)
-        block.parity = UInt32(substepCount % 2)
+        block.parity = UInt32(prepBlockCount % 2)
         block.colorStep = UInt32(truncatingIfNeeded: substepCount)
+        block.amort = SIMD4<UInt32>(prepFlags, UInt32(sched.blockLen), UInt32(sched.colInterval), 0)
         block.phase = Float(phase)
         block.frameDt = Float(frameDuration)
         block.freeSpeedLimits = hasFreeSpeedLimits ? 1 : 0

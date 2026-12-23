@@ -69,6 +69,7 @@ struct StepParams {
     uint active_velocity_drives;
     uint free_speed_limits;
     float convergence_epsilon;
+    uint4 amort;           // x: prep_flags (bit0 reschedule, bit1 refresh_mass, bit2 prep_first, bit3 prep_last, bit4 prep_frozen), y: prep_block_len, z: col_interval, w: 0
 };
 
 static inline float3 world_gravity(constant StepParams& params, const device float4* poses,

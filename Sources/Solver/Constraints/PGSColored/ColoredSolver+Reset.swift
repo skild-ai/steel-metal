@@ -95,6 +95,7 @@ extension ColoredSolver: SteelMaskedResettableSolver {
         time = 0
         lastAdvanceGPUSeconds = nil
         substepCount = 0
+        prepBlockCount = 0
         phase = 0
         pick = nil
     }
@@ -163,7 +164,10 @@ extension ColoredSolver: SteelMaskedResettableSolver {
         }
         if source != nil { invalidateForceObservations(worlds: planes) }
         resetConstraintFlags(mask: mask.rawMask)
-        if !explicitMask { substepCount = 0 }
+        if !explicitMask {
+            substepCount = 0
+            prepBlockCount = 0
+        }
     }
 
     /// Copy the selected bodies' poses and twists and their articulations' coordinates and rates.
