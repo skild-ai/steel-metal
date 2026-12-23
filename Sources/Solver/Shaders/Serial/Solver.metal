@@ -2569,6 +2569,7 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
 #endif
                                  const device uint* artAsleep [[buffer(21)]],
                                  const device float* controls [[buffer(22)]],
+                                 const device uint* bodyActive [[buffer(23)]],
 #if (STEEL_SMALL_GROUP_MASS || STEEL_SPARSE_GROUP_MASS) && STEEL_DYNAMICS_JOINTS <= 64
                                  uint art [[threadgroup_position_in_grid]],
                                  uint lane [[thread_index_in_threadgroup]]) {
@@ -2577,7 +2578,8 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
 #endif
     if (art >= P.articulationCount)
         return;
-    if ((artAsleep[art] & 2u) != 0u)
+    const int rootJ = T_AJS(art);
+    if (rootJ < T_AJS(art + 1) && bodyActive[T_JC(rootJ)] == 0u)
         return;
     const bool publishLocal = (publishFlags & 1u) != 0u;
     const bool cullSleeping = (publishFlags & 2u) != 0u;
@@ -3179,17 +3181,22 @@ kernel void steel_update_sleep(
     const uint perWorld = p.articulationCount / p.worldCount;
     const uint first = world * perWorld, end = first + perWorld;
     for (uint art = first; art < end; ++art) {
-        const bool wasAsleep = asleep[art] != 0;
+        const bool inactive = origin[art].w < -0.5f;
+        const bool wasAsleep = !inactive && asleep[art] != 0;
         const uint previous = state[art].z;
         // Frozen contacts can disappear from detection. Keep the last sleeping
         // component connected and supported until something wakes it.
         const bool keepParent = wasAsleep && previous >= first && previous <= art;
         state[art].zw = uint2(keepParent ? previous : art, wasAsleep ? sleep_supported : sleep_previously_awake);
+        if (inactive) {
+            state[art].xy = uint2(0u);
+            asleep[art] = 0u;
+        }
     }
     if (timing.x == 0) {
         for (uint art = first; art < end; ++art) {
             state[art] = uint4(0);
-            asleep[art] = asleep[art] & 2u;
+            asleep[art] = 0u;
             for (int j = jointStart[art]; j < jointStart[art + 1]; ++j) {
                 quietPose[child[j]].p = float4(0.0f);
                 quietPose[child[j]].q = float4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -3211,6 +3218,8 @@ kernel void steel_update_sleep(
     // Gather support and wake vetoes at the island roots before aging any member.
     const float motionThresholdSq = thresholds.w;
     for (uint art = first; art < end; ++art) {
+        if (origin[art].w < -0.5f)
+            continue;
         const uint artFlags = steel_sleep_check_art_flags(
             p, art, velocity, controls, dofStart, nodes, state, thresholds,
             jointStart, child, ancestor, jointDofStart, motionAxis, com, origin,
@@ -3220,6 +3229,10 @@ kernel void steel_update_sleep(
         state[steel_sleep_root(state, art)].w |= flags;
     }
     for (uint art = first; art < end; ++art) {
+        if (origin[art].w < -0.5f) {
+            state[art].x = 0u;
+            continue;
+        }
         const uint root = steel_sleep_root(state, art);
         const float age = sleep_initial_age(as_type<float>(state[art].x), asleep[art] != 0, state[root].w);
         const float next = sleep_advance_age(age, timing.x, timing.y, state[root].w);
@@ -3239,8 +3252,7 @@ kernel void steel_update_sleep(
     for (uint art = first; art < end; ++art) {
         const uint root = steel_sleep_root(state, art);
         state[art].z = root;
-        const uint inactiveBit = asleep[art] & 2u;
-        asleep[art] = inactiveBit != 0u ? inactiveBit : (sleep_is_ready(state[root].w) ? 1u : 0u);
+        asleep[art] = (origin[art].w < -0.5f) ? 0u : (sleep_is_ready(state[root].w) ? 1u : 0u);
     }
     if (p.sleepSkipConstraints) {
         for (int pair = firstPair; pair < endPair; ++pair) {
@@ -3301,15 +3313,20 @@ kernel void steel_update_sleep_tg(
     const uint perWorld = p.articulationCount / p.worldCount;
     const uint first = world * perWorld, end = first + perWorld;
     for (uint art = first + tid; art < end; art += tgSize) {
-        const bool wasAsleep = asleep[art] != 0;
+        const bool inactive = origin[art].w < -0.5f;
+        const bool wasAsleep = !inactive && asleep[art] != 0;
         const uint previous = state[art].z;
         const bool keepParent = wasAsleep && previous >= first && previous <= art;
         state[art].zw = uint2(keepParent ? previous : art, wasAsleep ? sleep_supported : sleep_previously_awake);
+        if (inactive) {
+            state[art].xy = uint2(0u);
+            asleep[art] = 0u;
+        }
     }
     if (timing.x == 0) {
         for (uint art = first + tid; art < end; art += tgSize) {
             state[art] = uint4(0);
-            asleep[art] = asleep[art] & 2u;
+            asleep[art] = 0u;
             for (int j = jointStart[art]; j < jointStart[art + 1]; ++j) {
                 quietPose[child[j]].p = float4(0.0f);
                 quietPose[child[j]].q = float4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -3375,6 +3392,8 @@ kernel void steel_update_sleep_tg(
     // Parallel per-articulation quietness check with O(N) chain twist accumulator.
     const float motionThresholdSq = thresholds.w;
     for (uint art = first + tid; art < end; art += tgSize) {
+        if (origin[art].w < -0.5f)
+            continue;
         const uint artFlags = steel_sleep_check_art_flags(
             p, art, velocity, controls, dofStart, nodes, state, thresholds,
             jointStart, child, ancestor, jointDofStart, motionAxis, com, origin,
@@ -3396,6 +3415,10 @@ kernel void steel_update_sleep_tg(
 
     // Parallel age advance & quietPose update (reads state[root].w read-only).
     for (uint art = first + tid; art < end; art += tgSize) {
+        if (origin[art].w < -0.5f) {
+            state[art].x = 0u;
+            continue;
+        }
         const uint root = state[art].z;
         const float age = sleep_initial_age(as_type<float>(state[art].x), asleep[art] != 0, state[root].w);
         const float next = sleep_advance_age(age, timing.x, timing.y, state[root].w);
@@ -3414,15 +3437,14 @@ kernel void steel_update_sleep_tg(
 
     if (tid == 0) {
         for (uint art = first; art < end; ++art) {
-            if (as_type<float>(state[art].x) < timing.y)
+            if (origin[art].w >= -0.5f && as_type<float>(state[art].x) < timing.y)
                 state[state[art].z].w |= sleep_pending;
         }
     }
     threadgroup_barrier(mem_flags::mem_device);
 
     for (uint art = first + tid; art < end; art += tgSize) {
-        const uint inactiveBit = asleep[art] & 2u;
-        asleep[art] = inactiveBit != 0u ? inactiveBit : (sleep_is_ready(state[state[art].z].w) ? 1u : 0u);
+        asleep[art] = (origin[art].w < -0.5f) ? 0u : (sleep_is_ready(state[state[art].z].w) ? 1u : 0u);
     }
     threadgroup_barrier(mem_flags::mem_device);
 
@@ -10036,11 +10058,13 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
                             const device CableJointGPU* cableJoints [[buffer(26)]],
                             device float4* cableState [[buffer(27)]],
 #endif
+                            const device uint* bodyActive [[buffer(28)]],
                             const device uint* artAsleep [[buffer(30)]],
                             uint art [[thread_position_in_grid]]) {
     if (art >= P.articulationCount)
         return;
-    if ((artAsleep[art] & 2u) != 0u) {
+    const int rootJ = artJointStart[art];
+    if (rootJ < artJointStart[art + 1] && bodyActive[jointChild[rootJ]] == 0u) {
         int ds = artDofStart[art], de = artDofStart[art + 1];
         for (int d = ds; d < de; ++d)
             qd[d] = 0;
@@ -10376,10 +10400,12 @@ kernel void steel_parent_wrenches(constant Params& P [[buffer(0)]],
                                   const device uint* artAsleep [[buffer(16)]],
                                   device float4* bodies [[buffer(17)]],
                                   device float* parentForce [[buffer(18)]],
+                                  const device uint* bodyActive [[buffer(19)]],
                                   uint art [[thread_position_in_grid]]) {
     if (art >= P.articulationCount)
         return;
-    if ((artAsleep[art] & 2u) != 0u)
+    const int rootJ = artJointStart[art];
+    if (rootJ < artJointStart[art + 1] && bodyActive[jointChild[rootJ]] == 0u)
         return;
     // A sleeping articulation keeps the wrenches it last published, as Newton freezes them.
     if (artAsleep[art] != 0)

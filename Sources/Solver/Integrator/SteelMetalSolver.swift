@@ -652,7 +652,7 @@ public final class SteelMetalSolver {
     var bClosureMotion: MTLBuffer?
     var constraintAccounting: MTLBuffer?
     var bRunDiagnostics: MTLBuffer
-    /// The integrator skips articulations marked asleep (bit 0) or inactive (bit 1).
+    /// The integrator skips articulations marked asleep.
     let bArtAsleep, bSleepState, bSleepQuietPose: MTLBuffer
     /// Per-body runtime activation mask (1 = active, 0 = inactive).
     let bBodyActive: MTLBuffer
@@ -4548,6 +4548,7 @@ public final class SteelMetalSolver {
                 if let bCableJoints { enc.setBuffer(bCableJoints, offset: 0, index: 26) }
                 if let bCableState { enc.setBuffer(bCableState, offset: 0, index: 27) }
             }
+            enc.setBuffer(bBodyActive, offset: 0, index: 28)
             enc.setBuffer(bArtAsleep, offset: 0, index: 30)
             dispatch(enc, integrate, threads: model.articulationCount)
         }
@@ -4640,7 +4641,7 @@ public final class SteelMetalSolver {
             let buffers = [
                 M("artJointStart"), M("jointParent"), M("jointChild"), M("jointQdStart"), bJointS, bQdWork, bVOut,
                 M("bodyInertia"), bArtOrigin, M("artWorld"), M("jointArticulation"), bRowCount, bRowType, bRowLambda,
-                bRowBlockMeta, bArtAsleep, bParentWrenchBodies, bBodyParentForce,
+                bRowBlockMeta, bArtAsleep, bParentWrenchBodies, bBodyParentForce, bBodyActive,
             ]
             for (index, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 1) }
             dispatch(enc, parentWrenches, threads: model.articulationCount)

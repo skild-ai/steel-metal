@@ -379,10 +379,22 @@ extension ColoredSolver {
         counters[3] = 1
     }
 
+    private func validateRuntimeActivitySupported() throws {
+        if (scene.constants["NLOOP"] ?? 0) > 0 || (scene.constants["NPIN"] ?? 0) > 0 {
+            throw SteelConfigurationError.unsupported(
+                "runtime articulation/body activation is not supported on models with loop closures")
+        }
+        if (scene.constants["NMIMIC"] ?? 0) > 0 {
+            throw SteelConfigurationError.unsupported(
+                "runtime articulation/body activation is not supported on models with mimic constraints")
+        }
+    }
+
     /// Activate or deactivate a single standalone free body at runtime without rebuilding Metal
     /// pipelines or resizing GPU buffers. Throws `SteelConfigurationError.unsupported` if `body`
     /// belongs to a multi-link or non-free articulation; use `setArticulationActive(_:active:world:)`.
     public func setBodyActive(_ body: Int, active: Bool, world: Int? = nil) throws {
+        try validateRuntimeActivitySupported()
         guard (0..<scene.bodyCount).contains(body) else {
             throw ColoredSolverError.scene("invalid body index \(body) for setBodyActive")
         }
@@ -397,6 +409,7 @@ extension ColoredSolver {
     /// Activate or deactivate all bodies in a single articulation at runtime, using the exact same
     /// model articulation index as CPU and Serial Metal.
     public func setArticulationActive(_ index: Int, active: Bool, world: Int? = nil) throws {
+        try validateRuntimeActivitySupported()
         guard scene.articulationBodies.indices.contains(index) else {
             throw ColoredSolverError.scene("invalid articulation index \(index) for setArticulationActive")
         }
@@ -406,6 +419,7 @@ extension ColoredSolver {
 
     /// Activate or deactivate articulations using a boolean mask indexed identically to `SteelModel`.
     public func setArticulationActivity(_ active: [Bool], world: Int? = nil) throws {
+        try validateRuntimeActivitySupported()
         let count = scene.articulationBodies.count
         guard active.count == count else {
             throw ColoredSolverError.scene(

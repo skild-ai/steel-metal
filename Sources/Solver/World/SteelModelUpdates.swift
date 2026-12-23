@@ -690,23 +690,54 @@ extension SteelMetalSolver {
     }
 
     private func invalidateContactHistory(_ edit: SteelEditedContactHistory, worlds: Set<Int>) {
-        invalidateCompoundPatchHistory(edit, worlds: worlds)
+        let sources = model.contactShapeSources
+        invalidateContactHistory(worlds: worlds, affectsShapes: { _, a, b in
+            edit.affects(a, b, sources: sources)
+        }, affectsBuiltInBodies: { a, b in
+            edit.affects(model.builtInShapeID(body: a), model.builtInShapeID(body: b))
+        })
+    }
+
+    func invalidateContactHistory(bodies changedBodies: Set<Int>) {
+        guard !changedBodies.isEmpty else { return }
+        let worlds = Set(changedBodies.map { Int(model.bodyWorld[$0]) })
+        let bodiesPerWorld = model.bodyCount / max(model.worldCount, 1)
+        let bodyOfShape = model.contactBodyOfShape
+        func shapeTouchesChanged(_ shape: Int, world: Int) -> Bool {
+            guard shape >= 0, bodyOfShape.indices.contains(shape) else { return false }
+            let local = bodyOfShape[shape]
+            guard local >= 0 else { return false }
+            return changedBodies.contains(Int(local) + world * bodiesPerWorld)
+        }
+        invalidateContactHistory(worlds: worlds, affectsShapes: { world, shapeA, shapeB in
+            shapeTouchesChanged(shapeA, world: world) || shapeTouchesChanged(shapeB, world: world)
+        }, affectsBuiltInBodies: { bodyA, bodyB in
+            changedBodies.contains(bodyA) || (bodyB >= 0 && changedBodies.contains(bodyB))
+        })
+    }
+
+    private func invalidateContactHistory(
+        worlds: Set<Int>,
+        affectsShapes: (Int, Int, Int) -> Bool,
+        affectsBuiltInBodies: (Int, Int) -> Bool
+    ) {
+        invalidateCompoundPatchHistory(worlds: worlds, affects: affectsShapes)
         if let residentContactPreparation {
-            residentContactPreparation.invalidateContactHistory(edit, worlds: worlds)
+            residentContactPreparation.invalidateContactHistory(worlds: worlds, affects: affectsShapes)
             return
         }
         if lastRunUsedExternalContacts == true || contactStorage == .externalOnly {
             for (key, id) in externalPairIdentities where worlds.contains(Int(key.world))
-                && edit.affects(Int(key.shapeA), Int(key.shapeB), sources: model.contactShapeSources) {
+                && affectsShapes(Int(key.world), Int(key.shapeA), Int(key.shapeB)) {
                 invalidateContactHistory(pair: Int(id))
             }
-        } else {
-            let starts = bModel["worldPairStart"]!.contents().assumingMemoryBound(to: Int32.self)
-            let a = bModel["pairBodyA"]!.contents().assumingMemoryBound(to: Int32.self)
-            let b = bModel["pairBodyB"]!.contents().assumingMemoryBound(to: Int32.self)
+        } else if pairCount > 0, let startsBuf = bModel["worldPairStart"],
+                  let pairABuf = bModel["pairBodyA"], let pairBBuf = bModel["pairBodyB"] {
+            let starts = startsBuf.contents().assumingMemoryBound(to: Int32.self)
+            let a = pairABuf.contents().assumingMemoryBound(to: Int32.self)
+            let b = pairBBuf.contents().assumingMemoryBound(to: Int32.self)
             for w in worlds {
-                for id in Int(starts[w])..<Int(starts[w + 1]) where
-                    edit.affects(model.builtInShapeID(body: Int(a[id])), model.builtInShapeID(body: Int(b[id]))) {
+                for id in Int(starts[w])..<Int(starts[w + 1]) where affectsBuiltInBodies(Int(a[id]), Int(b[id])) {
                     invalidateContactHistory(pair: id)
                 }
             }
@@ -778,7 +809,7 @@ extension SteelMetalSolver {
         }
     }
 
-    private func invalidateCompoundPatchHistory(_ edit: SteelEditedContactHistory, worlds: Set<Int>) {
+    private func invalidateCompoundPatchHistory(worlds: Set<Int>, affects: (Int, Int, Int) -> Bool) {
         guard let saved = compoundPatches?.history else { return }
         let stride = CompoundPatches.savedStride, count = capacity.maxContactPairsPerWorld
         if saved.storageMode == .private {
@@ -803,7 +834,7 @@ extension SteelMetalSolver {
                 for i in 0..<min(Int(header[2].z), activeSlots) {
                     let pair = base + i * step
                     let record = pair.assumingMemoryBound(to: SIMD4<Int32>.self)
-                    guard edit.affects(Int(record[0].z), Int(record[0].w), sources: model.contactShapeSources) else { continue }
+                    guard affects(w, Int(record[0].z), Int(record[0].w)) else { continue }
                     invalidateNewtonAnchors(pair + 48)
                     modified = true
                 }
@@ -823,7 +854,7 @@ extension SteelMetalSolver {
             for i in 0..<min(Int(header[2].z), count) {
                 let pair = base + i * stride
                 let record = pair.assumingMemoryBound(to: SIMD4<Int32>.self)
-                guard edit.affects(Int(record[0].z), Int(record[0].w), sources: model.contactShapeSources) else { continue }
+                guard affects(w, Int(record[0].z), Int(record[0].w)) else { continue }
                 invalidateNewtonAnchors(pair + 48)
             }
         }

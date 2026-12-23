@@ -91,7 +91,7 @@ final class RuntimeActivationTests: XCTestCase {
         setFreeBox(&state, model: model, art: 1, pos: F3(0, 0, 1.2))
 
         // Deactivate Box 0: it should stay frozen AND Box 1 should fall right through it to the ground (z ~ 0.25).
-        solver.setArticulationActivity([false, true])
+        try solver.setArticulationActivity([false, true])
         XCTAssertEqual(solver.articulationActive, [false, true])
         XCTAssertEqual(solver.bodyActive, [false, true])
 
@@ -106,7 +106,7 @@ final class RuntimeActivationTests: XCTestCase {
 
         // Now reactivate Box 0 at a new pose z = 2.0 with downward velocity -1.0, well separated in x.
         setFreeBox(&state, model: model, art: 0, pos: F3(2.0, 0, 2.0), vel: F3(0, 0, -1.0))
-        solver.setArticulationActive(0, active: true)
+        try solver.setArticulationActive(0, active: true)
         XCTAssertTrue(solver.articulationActive[0])
         XCTAssertTrue(solver.bodyActive[0])
 
@@ -131,7 +131,7 @@ final class RuntimeActivationTests: XCTestCase {
         setFreeBox(&state, model: model, art: 1, pos: F3(0, 0, 1.2))
         solver.upload(state)
 
-        solver.setArticulationActivity([false, true])
+        try solver.setArticulationActivity([false, true])
         XCTAssertEqual(solver.articulationActive, [false, true])
         XCTAssertEqual(solver.bodyActive, [false, true])
 
@@ -147,7 +147,7 @@ final class RuntimeActivationTests: XCTestCase {
         // Reactivate Box 0 at a new pose/twist without rebuilding pipelines or resizing buffers.
         setFreeBox(&state, model: model, art: 0, pos: F3(2.0, 0, 2.0), vel: F3(0, 0, -1.0))
         solver.upload(state)
-        solver.setArticulationActive(0, active: true)
+        try solver.setArticulationActive(0, active: true)
 
         try solver.run(steps: 100, dt: dt)
         solver.download(into: &state)
@@ -277,7 +277,7 @@ final class RuntimeActivationTests: XCTestCase {
         let solver = try SteelMetalSolver(model: model, options: SteelOptions())
         var state = SteelState(model: model)
         pool.releaseAll()
-        solver.setArticulationActivity(pool.activeMask)
+        try solver.setArticulationActivity(pool.activeMask)
         solver.upload(state)
 
         for wave in 0..<3 {
@@ -290,7 +290,7 @@ final class RuntimeActivationTests: XCTestCase {
                 model: model
             )
             solver.upload(state)
-            solver.setArticulationActive(slot, active: true)
+            try solver.setArticulationActive(slot, active: true)
             try solver.run(steps: 40, dt: dt)
             solver.download(into: &state)
             // The spawned box fell significantly from z = 1.5.
@@ -298,7 +298,7 @@ final class RuntimeActivationTests: XCTestCase {
 
             // Recycle the slot back to inactive.
             XCTAssertTrue(pool.release(slot: slot))
-            solver.setArticulationActive(slot, active: false)
+            try solver.setArticulationActive(slot, active: false)
             let zAfterRelease = freeBoxZ(state, model: model, art: slot)
             try solver.run(steps: 10, dt: dt)
             solver.download(into: &state)
@@ -376,7 +376,7 @@ final class RuntimeActivationTests: XCTestCase {
             var state = initial
             for _ in 0..<80 { try cpu.stepChecked(&state, dt: dt) }
             XCTAssertEqual(freeBoxZ(state, model: model, art: 1), 0.3, accuracy: 0.01)
-            cpu.setArticulationActive(0, active: false)
+            try cpu.setArticulationActive(0, active: false)
             for _ in 0..<80 { try cpu.stepChecked(&state, dt: dt) }
             XCTAssertEqual(freeBoxZ(state, model: model, art: 1), 0.1, accuracy: 0.015)
         }
@@ -391,7 +391,7 @@ final class RuntimeActivationTests: XCTestCase {
             gpu.download(into: &state)
             XCTAssertEqual(freeBoxZ(state, model: model, art: 1), 0.3, accuracy: 0.01)
 
-            gpu.setArticulationActive(0, active: false)
+            try gpu.setArticulationActive(0, active: false)
             try gpu.run(steps: 120, dt: dt)
             gpu.download(into: &state)
             XCTAssertEqual(freeBoxZ(state, model: model, art: 1), 0.1, accuracy: 0.015)
@@ -456,11 +456,11 @@ final class RuntimeActivationTests: XCTestCase {
         // 1. CPU
         var cpuState = initial
         let cpu = SteelCPUSolver(model: model, options: options)
-        cpu.setArticulationActive(0, active: false)
+        try cpu.setArticulationActive(0, active: false)
         for _ in 0..<20 { try cpu.stepChecked(&cpuState, dt: stepDt) }
         XCTAssertEqual(freeBoxVz(cpuState, model: model, art: 0), 0.0, accuracy: 1e-6)
         XCTAssertEqual(freeBoxZ(cpuState, model: model, art: 0), 5.0, accuracy: 1e-6)
-        cpu.setArticulationActive(0, active: true)
+        try cpu.setArticulationActive(0, active: true)
         for _ in 0..<24 { try cpu.stepChecked(&cpuState, dt: stepDt) }
         let cpuZ = freeBoxZ(cpuState, model: model, art: 0)
         let cpuVz = freeBoxVz(cpuState, model: model, art: 0)
@@ -471,7 +471,7 @@ final class RuntimeActivationTests: XCTestCase {
         var gpuState = initial
         let gpu = try SteelMetalSolver(model: model, options: options)
         gpu.upload(gpuState)
-        gpu.setArticulationActive(0, active: false)
+        try gpu.setArticulationActive(0, active: false)
         // Velocity should already be zero immediately upon deactivation.
         gpu.download(into: &gpuState)
         XCTAssertEqual(freeBoxVz(gpuState, model: model, art: 0), 0.0, accuracy: 1e-6)
@@ -482,7 +482,7 @@ final class RuntimeActivationTests: XCTestCase {
         gpu.download(into: &gpuState)
         XCTAssertEqual(freeBoxVz(gpuState, model: model, art: 0), 0.0, accuracy: 1e-6)
         XCTAssertEqual(freeBoxZ(gpuState, model: model, art: 0), 5.0, accuracy: 1e-6)
-        gpu.setArticulationActive(0, active: true)
+        try gpu.setArticulationActive(0, active: true)
         try gpu.run(steps: 24, dt: stepDt)
         gpu.download(into: &gpuState)
         let gpuZ = freeBoxZ(gpuState, model: model, art: 0)
@@ -758,5 +758,183 @@ final class RuntimeActivationTests: XCTestCase {
         XCTAssertLessThan(freeBoxZ(state, model: model, art: 0), 1.8)
         XCTAssertEqual(state.q[Int(model.jointQStart[pJ0])], 0.5, accuracy: 1e-5)
         XCTAssertEqual(freeBoxZ(state, model: model, art: 2), frozenZ2, accuracy: 1e-5)
+    }
+
+    /// Review items #1 & #5: Inactive flag must stay out of `bArtAsleep` on Serial Metal:
+    /// 1. Deactivating X -> `snapshot()` -> reactivating X -> `restore()` must NOT freeze X.
+    /// 2. `sleepingArticulationCount` and `bodyAwake` must NOT miscount inactive articulations as asleep.
+    func testResidentSnapshotRestoreAndSleepingCountWithInactiveArticulation() throws {
+        let model = twoBoxesModel()
+        var options = SteelOptions()
+        options.iterations = 12
+        options.velocityIterations = 0
+        options.sleepEnabled = true
+        options.sleepQuietTime = 0.15
+
+        var initial = SteelState(model: model)
+        setFreeBox(&initial, model: model, art: 0, pos: F3(0, 0, 2.0))
+        setFreeBox(&initial, model: model, art: 1, pos: F3(2.0, 0, 0.25))
+
+        let resident = try SteelResidentSolver(model: model, initialState: initial, options: options)
+
+        // Deactivate box 0 (in the air at z = 2.0); keep box 1 resting on the ground.
+        try resident.setArticulationActivity([false, true])
+        XCTAssertEqual(resident.sleepingArticulationCount, 0, "inactive articulation must not be counted as asleep")
+        XCTAssertEqual(try resident.bodyAwake(), [true, true])
+
+        // Step long enough for active box 1 to fall asleep on the ground.
+        try resident.run(steps: 120, dt: dt)
+        XCTAssertEqual(resident.sleepingArticulationCount, 1, "only active box 1 should be asleep, not inactive box 0")
+        XCTAssertEqual(try resident.bodyAwake(), [true, false])
+
+        // Capture a snapshot while box 0 is inactive.
+        let snap = try resident.snapshot()
+
+        // Reactivate box 0, then restore the snapshot taken while box 0 was inactive.
+        try resident.setArticulationActivity([true, true])
+        try resident.restore(snap)
+
+        // Box 0 must still be active and fall normally under gravity from z = 2.0!
+        try resident.run(steps: 40, dt: dt)
+        var state = initial
+        try resident.download(into: &state)
+        XCTAssertLessThan(
+            freeBoxZ(state, model: model, art: 0),
+            1.5,
+            "restoring a snapshot taken while X was inactive must not freeze reactivated X"
+        )
+    }
+
+    /// Review item #3: Runtime activation must throw `SteelConfigurationError.unsupported`
+    /// on models with mimic constraints or loop closures across CPU, Serial Metal, and Colored Metal.
+    func testRejectsRuntimeActivityWithMimicOrLoopClosure() throws {
+        func assertUnsupported(_ block: () throws -> Void, _ message: String) {
+            XCTAssertThrowsError(try block(), message) { error in
+                guard case SteelConfigurationError.unsupported = error else {
+                    XCTFail("expected SteelConfigurationError.unsupported (\(message)), got \(error)")
+                    return
+                }
+            }
+        }
+
+        // 1. Model with a mimic constraint (2-link pendulum + standalone free box).
+        do {
+            let linkBody = SteelBody(
+                mass: 1.0,
+                inertia: F3(0.05, 0.05, 0.05),
+                shape: .box(F3(0.1, 0.1, 0.3)),
+                friction: 0.5,
+                restitution: 0.0
+            )
+            let freeBody = SteelBody(
+                mass: 1.0,
+                inertia: F3(repeating: 0.05),
+                shape: .box(F3(0.15, 0.15, 0.15)),
+                friction: 0.5,
+                restitution: 0.0
+            )
+            let pendulum = SteelArticulation(
+                bodies: [linkBody, linkBody],
+                joints: [
+                    SteelJoint(
+                        type: .revolute, parent: -1, child: 0,
+                        parentAnchor: Transform(position: F3(0, 0, 2.0), rotation: identity),
+                        childAnchor: Transform(position: F3(0, 0, 0.35), rotation: identity),
+                        axis: F3(0, 1, 0)
+                    ),
+                    SteelJoint(
+                        type: .revolute, parent: 0, child: 1,
+                        parentAnchor: Transform(position: F3(0, 0, -0.35), rotation: identity),
+                        childAnchor: Transform(position: F3(0, 0, 0.35), rotation: identity),
+                        axis: F3(0, 1, 0)
+                    ),
+                ]
+            )
+            let freeArt = SteelArticulation(bodies: [freeBody], joints: [.init(type: .free, parent: -1, child: 0)])
+            var model = SteelModel(articulations: [pendulum, freeArt], worlds: 1, gravity: F3(0, 0, -9.81))
+            model.groundEnabled = true
+            model.mimicConstraints = [
+                SteelMimicConstraint(followerDof: 1, leaderDof: 0, followerCoordinate: 1, leaderCoordinate: 0, offset: 0, scale: 1)
+            ]
+            var initial = SteelState(model: model)
+            setFreeBox(&initial, model: model, art: 1, pos: F3(2.0, 0, 1.0))
+
+            let options = SteelOptions()
+            let cpu = SteelCPUSolver(model: model, options: options)
+            assertUnsupported({ try cpu.setArticulationActivity([true, false]) }, "CPU mimic setArticulationActivity")
+            assertUnsupported({ try cpu.setArticulationActive(1, active: false) }, "CPU mimic setArticulationActive")
+            assertUnsupported({ try cpu.setBodyActive(2, active: false) }, "CPU mimic setBodyActive")
+
+            let gpu = try SteelMetalSolver(model: model, options: options)
+            assertUnsupported({ try gpu.setArticulationActivity([true, false]) }, "Serial mimic setArticulationActivity")
+            assertUnsupported({ try gpu.setArticulationActive(1, active: false) }, "Serial mimic setArticulationActive")
+            assertUnsupported({ try gpu.setBodyActive(2, active: false) }, "Serial mimic setBodyActive")
+
+            let input = try ColoredSceneInput(
+                name: "mimic-reject-runtime-activity",
+                model: model,
+                state: initial,
+                options: options,
+                frameDuration: Double(dt),
+                substeps: 1
+            )
+            let packed = try ColoredScenePacker.pack(input)
+            let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+            let colored = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false, batchWorlds: 1)
+            assertUnsupported({ try colored.setArticulationActivity([true, false]) }, "Colored mimic setArticulationActivity")
+            assertUnsupported({ try colored.setArticulationActive(1, active: false) }, "Colored mimic setArticulationActive")
+            assertUnsupported({ try colored.setBodyActive(2, active: false) }, "Colored mimic setBodyActive")
+        }
+
+        // 2. Model with a loop closure (pinned rope + standalone free box).
+        do {
+            var scene = PhysicsScene(name: "closure-reject-runtime-activity")
+            let b0 = scene.addBody(size: F3(0.4, 0.08, 0.08), density: 300, friction: 0.5, position: F3(-0.2, 0, 2.0))
+            let b1 = scene.addBody(size: F3(0.4, 0.08, 0.08), density: 300, friction: 0.5, position: F3(0.2, 0, 2.0))
+            scene.addJoint(SceneJoint(bodyA: -1, bodyB: b0, rA: F3(-0.4, 0, 2.0), rB: F3(-0.2, 0, 0)))
+            scene.addJoint(SceneJoint(bodyA: b0, bodyB: b1, rA: F3(0.2, 0, 0), rB: F3(-0.2, 0, 0)))
+            // Loop closure pinning the far end to the world.
+            scene.addJoint(SceneJoint(bodyA: -1, bodyB: b1, rA: F3(0.4, 0, 2.0), rB: F3(0.2, 0, 0)))
+            // Also add a standalone free body.
+            _ = scene.addBody(size: F3(0.3, 0.3, 0.3), density: 500, friction: 0.5, position: F3(2.0, 0, 1.0))
+
+            let compiled = try SteelSceneCompiler.compile(from: scene)
+            let model = compiled.model
+            let initial = compiled.initialState
+            XCTAssertFalse(model.closureBodyA.isEmpty)
+            let freeArtIndex = try XCTUnwrap((0..<model.articulationCount).first { art in
+                let j0 = Int(model.articulationJointStart[art])
+                let j1 = Int(model.articulationJointStart[art + 1])
+                return j1 - j0 == 1 && model.jointType[j0] == SteelJointType.free.rawValue
+            })
+            let freeBodyIndex = Int(model.jointChild[Int(model.articulationJointStart[freeArtIndex])])
+            let mask = Array(repeating: true, count: model.articulationCount)
+
+            let options = SteelOptions()
+            let cpu = SteelCPUSolver(model: model, options: options)
+            assertUnsupported({ try cpu.setArticulationActivity(mask) }, "CPU closure setArticulationActivity")
+            assertUnsupported({ try cpu.setArticulationActive(freeArtIndex, active: false) }, "CPU closure setArticulationActive")
+            assertUnsupported({ try cpu.setBodyActive(freeBodyIndex, active: false) }, "CPU closure setBodyActive")
+
+            let gpu = try SteelMetalSolver(model: model, options: options)
+            assertUnsupported({ try gpu.setArticulationActivity(mask) }, "Serial closure setArticulationActivity")
+            assertUnsupported({ try gpu.setArticulationActive(freeArtIndex, active: false) }, "Serial closure setArticulationActive")
+            assertUnsupported({ try gpu.setBodyActive(freeBodyIndex, active: false) }, "Serial closure setBodyActive")
+
+            let input = try ColoredSceneInput(
+                name: "closure-reject-runtime-activity",
+                model: model,
+                state: initial,
+                options: options,
+                frameDuration: Double(dt),
+                substeps: 1
+            )
+            let packed = try ColoredScenePacker.pack(input)
+            let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+            let colored = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false, batchWorlds: 1)
+            assertUnsupported({ try colored.setArticulationActivity(mask) }, "Colored closure setArticulationActivity")
+            assertUnsupported({ try colored.setArticulationActive(freeArtIndex, active: false) }, "Colored closure setArticulationActive")
+            assertUnsupported({ try colored.setBodyActive(freeBodyIndex, active: false) }, "Colored closure setBodyActive")
+        }
     }
 }

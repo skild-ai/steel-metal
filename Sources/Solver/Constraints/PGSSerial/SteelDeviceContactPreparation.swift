@@ -53,18 +53,25 @@ final class SteelDeviceContactPreparation {
     private var producerHeader: MTLBuffer?
 
     func invalidateContactHistory(_ edit: SteelEditedContactHistory, worlds: Set<Int>) {
+        let sources = solver.model.contactShapeSources
+        invalidateContactHistory(worlds: worlds) { _, a, b in
+            edit.affects(a, b, sources: sources)
+        }
+    }
+
+    func invalidateContactHistory(worlds: Set<Int>, affects: (Int, Int, Int) -> Bool) {
         let keys = keys.contents().assumingMemoryBound(to: SIMD2<Int32>.self)
         let live = occupied.contents().assumingMemoryBound(to: UInt32.self)
-        let stride = Int(parameters.capacity), sources = solver.model.contactShapeSources
+        let stride = Int(parameters.capacity)
+        let shapeCount = max(1, Int(parameters.shapes))
         for w in worlds {
             let base = w * stride
             forEachOccupiedContactSlot(live + base, count: stride) { slot, _ in
                 let id = base + slot
                 let key = keys[id]
-                let shapeCount = max(1, Int(parameters.shapes))
                 let a = key.x >= 0 ? Int(key.x) % shapeCount : Int(key.x)
                 let b = key.y >= 0 ? Int(key.y) % shapeCount : Int(key.y)
-                guard edit.affects(a, b, sources: sources) else { return }
+                guard affects(w, a, b) else { return }
                 solver.invalidateContactHistory(pair: id)
             }
         }

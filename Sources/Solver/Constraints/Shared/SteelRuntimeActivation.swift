@@ -145,10 +145,22 @@ public struct SteelTemplatePool: Sendable {
 // MARK: - SteelCPUSolver Runtime Activation
 
 extension SteelCPUSolver {
+    private func validateRuntimeActivitySupported() throws {
+        if !model.closureBodyA.isEmpty {
+            throw SteelConfigurationError.unsupported(
+                "runtime articulation/body activation is not supported on models with loop closures")
+        }
+        if !model.mimicConstraints.isEmpty {
+            throw SteelConfigurationError.unsupported(
+                "runtime articulation/body activation is not supported on models with mimic constraints")
+        }
+    }
+
     /// Activate or deactivate articulations at runtime without rebuilding topology.
     /// Inactive articulations skip broadphase/narrowphase, FK/ID/factorization/solve,
     /// and integration (pose frozen, velocity zeroed).
-    public func setArticulationActivity(_ active: [Bool]) {
+    public func setArticulationActivity(_ active: [Bool]) throws {
+        try validateRuntimeActivitySupported()
         precondition(
             active.count == model.articulationCount,
             "setArticulationActivity requires one Bool per articulation (\(model.articulationCount)), got \(active.count)")
@@ -178,7 +190,8 @@ extension SteelCPUSolver {
     }
 
     /// Activate or deactivate a single articulation at runtime.
-    public func setArticulationActive(_ index: Int, active: Bool) {
+    public func setArticulationActive(_ index: Int, active: Bool) throws {
+        try validateRuntimeActivitySupported()
         precondition(
             (0..<model.articulationCount).contains(index),
             "articulation index \(index) out of range 0..<\(model.articulationCount)")
@@ -208,6 +221,7 @@ extension SteelCPUSolver {
     /// Throws `SteelConfigurationError.unsupported` if `body` belongs to a multi-link
     /// or non-free articulation; use `setArticulationActive(_:active:)` for articulated links.
     public func setBodyActive(_ body: Int, active: Bool) throws {
+        try validateRuntimeActivitySupported()
         precondition(
             (0..<model.bodyCount).contains(body),
             "body index \(body) out of range 0..<\(model.bodyCount)")
@@ -259,6 +273,29 @@ extension SteelCPUSolver {
                 }
             }
         }
+        // Clear stale external pair warm starts involving affected bodies.
+        if !externalPairIdentity.isEmpty && !model.contactBodyOfShape.isEmpty {
+            let bodiesPerWorld = model.bodyCount / max(model.worldCount, 1)
+            let bodyOfShape = model.contactBodyOfShape
+            func shapeTouches(_ shape: Int32, world: Int) -> Bool {
+                let s = Int(shape)
+                guard s >= 0, bodyOfShape.indices.contains(s) else { return false }
+                let local = bodyOfShape[s]
+                return local >= 0 && changedBodies.contains(Int(local) + world * bodiesPerWorld)
+            }
+            for (key, id) in externalPairIdentity {
+                let w = Int(key.world)
+                if shapeTouches(key.shapeA, world: w) || shapeTouches(key.shapeB, world: w) {
+                    let base = id * SteelWarmLayout.rowsPerPair
+                    for k in 0..<SteelWarmLayout.rowsPerPair where base + k < warmLambda.count {
+                        warmLambda[base + k] = 0
+                    }
+                    if id < externalFeatureSlots.count {
+                        externalFeatureSlots[id] = SteelContactFeatureSlots()
+                    }
+                }
+            }
+        }
         // Clear friction patch history involving affected bodies.
         if !frictionPatchHistory.isEmpty {
             frictionPatchHistory = frictionPatchHistory.filter { key, _ in
@@ -271,10 +308,22 @@ extension SteelCPUSolver {
 // MARK: - SteelMetalSolver Runtime Activation
 
 extension SteelMetalSolver {
+    private func validateRuntimeActivitySupported() throws {
+        if !model.closureBodyA.isEmpty {
+            throw SteelConfigurationError.unsupported(
+                "runtime articulation/body activation is not supported on models with loop closures")
+        }
+        if !model.mimicConstraints.isEmpty {
+            throw SteelConfigurationError.unsupported(
+                "runtime articulation/body activation is not supported on models with mimic constraints")
+        }
+    }
+
     /// Activate or deactivate articulations at runtime without rebuilding Metal pipelines
     /// or resizing GPU buffers. Inactive articulations skip broadphase/narrowphase,
     /// FK/factorization/solve, and integration (pose frozen, velocity zeroed).
-    public func setArticulationActivity(_ active: [Bool]) {
+    public func setArticulationActivity(_ active: [Bool]) throws {
+        try validateRuntimeActivitySupported()
         precondition(
             active.count == model.articulationCount,
             "setArticulationActivity requires one Bool per articulation (\(model.articulationCount)), got \(active.count)")
@@ -300,7 +349,8 @@ extension SteelMetalSolver {
     }
 
     /// Activate or deactivate a single articulation at runtime.
-    public func setArticulationActive(_ index: Int, active: Bool) {
+    public func setArticulationActive(_ index: Int, active: Bool) throws {
+        try validateRuntimeActivitySupported()
         precondition(
             (0..<model.articulationCount).contains(index),
             "articulation index \(index) out of range 0..<\(model.articulationCount)")
@@ -326,6 +376,7 @@ extension SteelMetalSolver {
     /// Throws `SteelConfigurationError.unsupported` if `body` belongs to a multi-link
     /// or non-free articulation; use `setArticulationActive(_:active:)` for articulated links.
     public func setBodyActive(_ body: Int, active: Bool) throws {
+        try validateRuntimeActivitySupported()
         precondition(
             (0..<model.bodyCount).contains(body),
             "body index \(body) out of range 0..<\(model.bodyCount)")
@@ -379,7 +430,7 @@ extension SteelMetalSolver {
             for art in changedArts {
                 let active = articulationActive[art]
                 if active {
-                    // Clean wake: clear both sleep bit (1) and inactive bit (2), reset quiet age/poses.
+                    // Clean wake: clear sleep flag and reset quiet age/poses.
                     asleepPtr[art] = 0
                     sleepStatePtr[art].x = 0
                     sleepStatePtr[art].y = options.sleepEnabled ? max(sleepStatePtr[art].y, 8) : 0
@@ -388,7 +439,10 @@ extension SteelMetalSolver {
                         quietPoses[2 * Int(model.jointChild[j])] = .zero
                     }
                 } else {
-                    asleepPtr[art] = 2
+                    // Keep inactive state out of bArtAsleep so snapshots and sleep queries never
+                    // misclassify inactive articulations as asleep.
+                    asleepPtr[art] = 0
+                    sleepStatePtr[art].x = 0
                     originPtr[art].w = -1
                     deactivatedWorlds.insert(Int(model.articulationWorld[art]))
                     // Immediately zero velocity of deactivated articulation DOFs.
@@ -407,8 +461,7 @@ extension SteelMetalSolver {
                 for art in 0..<model.articulationCount {
                     guard articulationActive[art],
                           deactivatedWorlds.contains(Int(model.articulationWorld[art])) else { continue }
-                    // Clear sleep bit 0 while preserving inactive bit 1.
-                    asleepPtr[art] &= ~UInt32(1)
+                    asleepPtr[art] = 0
                     sleepStatePtr[art].x = 0
                     sleepStatePtr[art].y = options.sleepEnabled ? max(sleepStatePtr[art].y, 8) : 0
                     for j in Int(model.articulationJointStart[art])..<Int(model.articulationJointStart[art + 1]) {
@@ -436,36 +489,10 @@ extension SteelMetalSolver {
             }
             invalidateMassMatrix()
         }
-        // 3. Clear stale warm-start & friction patch history for pairs touching changed bodies.
+        // 3. Clear stale warm-start & friction patch history across all pair sources
+        //    (built-in, external, resident, compound, private/sparse) for pairs touching changed bodies.
         if !changedBodies.isEmpty {
-            if pairCount > 0, let bPairA = bModel["pairBodyA"], let bPairB = bModel["pairBodyB"] {
-                let pairA = bPairA.contents().assumingMemoryBound(to: Int32.self)
-                let pairB = bPairB.contents().assumingMemoryBound(to: Int32.self)
-                let warmIsShared = bWarmStore.storageMode != .private
-                let warmCount = bWarmStore.length / MemoryLayout<Float>.stride
-                let patchStride = Self.frictionPatchPairStride
-                let patchIsShared = bFrictionPatches.storageMode != .private
-                let patchLimit = bFrictionPatches.length
-                for pair in 0..<pairCount {
-                    let a = Int(pairA[pair])
-                    let b = Int(pairB[pair])
-                    if changedBodies.contains(a) || (b >= 0 && changedBodies.contains(b)) {
-                        if warmIsShared {
-                            let warmPtr = bWarmStore.contents().assumingMemoryBound(to: Float.self)
-                            let base = pair * SteelWarmLayout.rowsPerPair
-                            for k in 0..<SteelWarmLayout.rowsPerPair where base + k < warmCount {
-                                warmPtr[base + k] = 0
-                            }
-                        }
-                        if patchIsShared {
-                            let patchOffset = pair * patchStride
-                            if patchOffset + patchStride <= patchLimit {
-                                memset(bFrictionPatches.contents() + patchOffset, 0, patchStride)
-                            }
-                        }
-                    }
-                }
-            }
+            invalidateContactHistory(bodies: changedBodies)
         }
     }
 }

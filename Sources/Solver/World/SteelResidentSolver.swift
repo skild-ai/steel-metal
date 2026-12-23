@@ -1433,7 +1433,7 @@ public final class SteelResidentSolver {
     public func setArticulationActivity(_ active: [Bool]) throws {
         try checkUsable("articulation activity update")
         try synchronize()
-        solver.setArticulationActivity(active)
+        try solver.setArticulationActivity(active)
     }
 
     /// Activate or deactivate a single body at runtime without rebuilding pipelines.
