@@ -551,6 +551,9 @@ extension ColoredSolver {
         }
         try steelValidateTimeStep(dt)
 
+        let intervalSize = frameSubsteps ?? count
+        try validateAmortizationIntervals(frameSubsteps: intervalSize)
+
         guard let parameterBuffer = device.makeBuffer(
             length: count * parameterStride, options: .storageModeShared)
         else {
@@ -559,13 +562,13 @@ extension ColoredSolver {
         parameterBuffer.label = "colored encoded parameters"
 
         let savedSubstepCount = substepCount
+        let savedPrepBlockCount = prepBlockCount
         let savedFrame = frame
         let savedPhase = phase
         let savedTime = time
         let savedSubsteps = substeps
         let savedFrameDuration = frameDuration
 
-        let intervalSize = frameSubsteps ?? count
         let maxFrame = ColoredScenePacker.Capacity.substeps
         var frames: [Int] = []
         var remainingTotal = count
@@ -627,6 +630,7 @@ extension ColoredSolver {
             recordObservationClock()
         } catch {
             substepCount = savedSubstepCount
+            prepBlockCount = savedPrepBlockCount
             frame = savedFrame
             phase = savedPhase
             time = savedTime

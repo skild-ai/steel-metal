@@ -204,11 +204,13 @@ public final class ColoredSolver {
         if globalContactWorlds > 0 { return "globalContactWorlds" }
         return nil
     }
-    /// Validates `prepareInterval` and `collisionInterval` against `substeps`, guardrails, and each other.
-    public func validateAmortizationIntervals() throws {
+    /// Validates `prepareInterval` and `collisionInterval` against `frameSubsteps` (defaulting to `substeps`), guardrails, and each other.
+    public func validateAmortizationIntervals(frameSubsteps: Int? = nil) throws {
+        let targetSubsteps = frameSubsteps ?? substeps
         try Self.validateAmortizationIntervals(
             prepareInterval: prepareInterval, collisionInterval: collisionInterval,
-            effectiveCollisionInterval: effectiveCollisionInterval, substeps: substeps,
+            effectiveCollisionInterval: effectiveCollisionInterval(forSubsteps: targetSubsteps),
+            substeps: targetSubsteps,
             fallbackReason: prepareIntervalFallbackReason)
     }
     private static func validateAmortizationIntervals(
@@ -233,11 +235,15 @@ public final class ColoredSolver {
                 "prepareInterval (\(prepareInterval)) cannot exceed effectiveCollisionInterval (\(effectiveCollisionInterval))")
         }
     }
+    /// Effective collision cadence (`N_col`) after applying `detectsContactsEverySubstep` and clamping to `[1, targetSubsteps]`.
+    private func effectiveCollisionInterval(forSubsteps targetSubsteps: Int) -> Int {
+        if globalContactWorlds > 0 || detectsContactsEverySubstep || (detectionSlack ?? 0) > 0 { return 1 }
+        if let explicit = collisionInterval { return min(max(explicit, 1), targetSubsteps) }
+        return targetSubsteps
+    }
     /// Effective collision cadence (`N_col`) after applying `detectsContactsEverySubstep` and clamping to `[1, substeps]`.
     public var effectiveCollisionInterval: Int {
-        if globalContactWorlds > 0 || detectsContactsEverySubstep || (detectionSlack ?? 0) > 0 { return 1 }
-        if let explicit = collisionInterval { return min(max(explicit, 1), substeps) }
-        return substeps
+        effectiveCollisionInterval(forSubsteps: substeps)
     }
     /// Effective prepare cadence (`N_prep`) after applying safety guardrails and clamping to `effectiveCollisionInterval`.
     public var effectivePrepareInterval: Int {
@@ -1535,7 +1541,7 @@ public final class ColoredSolver {
             gravity: gravity,
             options: runtimeOptions,
             maxDepenetration: scene.settings.maxDepenetration,
-            substeps: substeps)
+            substeps: effectiveCollisionInterval)
         var block = StepParameters(common: common, gravityMode: gravityState.modeWord)
         let sched = substepAmortization(substep)
         let prepFlags: UInt32 = (sched.doCollision ? 1 : 0) | 2 | (sched.prepFirst ? 4 : 0) | (sched.prepLast ? 8 : 0) | (sched.prepFrozen ? 16 : 0)

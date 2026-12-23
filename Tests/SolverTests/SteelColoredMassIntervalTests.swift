@@ -780,4 +780,321 @@ final class SteelColoredMassIntervalTests: XCTestCase {
         XCTAssertEqual(depthFrozen, depthRef, accuracy: 25e-6,
                        "Hertz resting depth (4,4)=\(depthFrozen) must match (4,1)=\(depthRef)")
     }
+
+    func testEncodeStepRollbackRestoresPrepBlockCount() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available")
+        }
+        struct CallbackAbort: Error {}
+        let body = SteelBody(mass: 1, inertia: F3(repeating: 0.01), shape: .sphere(radius: 0.1))
+        let tree = SteelArticulation(bodies: [body], joints: [.init(type: .free, parent: -1, child: 0)])
+        let model = SteelModel(articulations: [tree], worlds: 1)
+        var initial = SteelState(model: model)
+        initial.q[2] = 0.12
+
+        var options = SteelOptions()
+        options.iterations = 8
+        options.prepareInterval = 2
+        let dt: Float = 1.0 / 240.0
+        let input = try ColoredSceneInput(
+            name: "encode rollback", model: model, state: initial,
+            options: options, frameDuration: Double(4 * dt), substeps: 4)
+        let packed = try ColoredScenePacker.pack(input)
+        let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+        solver.collisionInterval = 4
+        let refSolver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+        refSolver.collisionInterval = 4
+
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let abortedCmd = try XCTUnwrap(queue.makeCommandBuffer())
+        XCTAssertThrowsError(try solver.encodeStep(
+            into: abortedCmd, substeps: 4, dt: dt, frameSubsteps: 4,
+            afterSubstep: { _, index in
+                if index == 2 { throw CallbackAbort() }
+            })) { error in
+            XCTAssertTrue(error is CallbackAbort)
+        }
+        XCTAssertEqual(solver.substepCount, 0, "aborted encodeStep must roll back substepCount")
+        XCTAssertEqual(solver.prepBlockCount, 0, "aborted encodeStep must roll back prepBlockCount")
+
+        // Subsequent valid encodeStep must match a fresh solver (history parity did not flip).
+        let validCmd = try XCTUnwrap(queue.makeCommandBuffer())
+        try solver.encodeStep(into: validCmd, substeps: 8, dt: dt, frameSubsteps: 4)
+        validCmd.commit()
+        validCmd.waitUntilCompleted()
+        XCTAssertNil(validCmd.error)
+        try refSolver.advance(frames: 2, substeps: 4, dt: dt)
+
+        var out = initial, ref = initial
+        solver.download(into: &out)
+        refSolver.download(into: &ref)
+        for i in ref.q.indices {
+            XCTAssertEqual(out.q[i], ref.q[i], accuracy: 1e-6)
+        }
+        for i in ref.qd.indices {
+            XCTAssertEqual(out.qd[i], ref.qd[i], accuracy: 1e-6)
+        }
+    }
+
+    func testEncodeStepValidatesAmortizationIntervals() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available")
+        }
+        let body = SteelBody(mass: 1, inertia: F3(repeating: 0.01), shape: .sphere(radius: 0.1))
+        let tree = SteelArticulation(bodies: [body], joints: [.init(type: .free, parent: -1, child: 0)])
+        let model = SteelModel(articulations: [tree], worlds: 1)
+        var initial = SteelState(model: model)
+        initial.q[2] = 0.2
+
+        let dt: Float = 1.0 / 240.0
+        let input = try ColoredSceneInput(
+            name: "encode validate", model: model, state: initial,
+            options: SteelOptions(), frameDuration: Double(4 * dt), substeps: 4)
+        let packed = try ColoredScenePacker.pack(input)
+        let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+
+        func assertUnsupported(_ label: String, _ block: () throws -> Void) {
+            XCTAssertThrowsError(try block(), label) { error in
+                guard case SteelConfigurationError.unsupported = error else {
+                    XCTFail("\(label): expected SteelConfigurationError.unsupported, got \(error)")
+                    return
+                }
+            }
+        }
+
+        solver.prepareInterval = 5
+        assertUnsupported("prepareInterval > frameSubsteps") {
+            let cmd = try XCTUnwrap(queue.makeCommandBuffer())
+            try solver.encodeStep(into: cmd, substeps: 4, dt: dt, frameSubsteps: 4)
+        }
+
+        solver.prepareInterval = 0
+        assertUnsupported("prepareInterval <= 0") {
+            let cmd = try XCTUnwrap(queue.makeCommandBuffer())
+            try solver.encodeStep(into: cmd, substeps: 4, dt: dt, frameSubsteps: 4)
+        }
+
+        solver.prepareInterval = 4
+        solver.collisionInterval = 2
+        assertUnsupported("prepareInterval > collisionInterval") {
+            let cmd = try XCTUnwrap(queue.makeCommandBuffer())
+            try solver.encodeStep(into: cmd, substeps: 4, dt: dt, frameSubsteps: 4)
+        }
+
+        solver.prepareInterval = 2
+        solver.collisionInterval = 6
+        assertUnsupported("collisionInterval > frameSubsteps") {
+            let cmd = try XCTUnwrap(queue.makeCommandBuffer())
+            try solver.encodeStep(into: cmd, substeps: 4, dt: dt, frameSubsteps: 4)
+        }
+
+        // Valid intervals with a short trailing chunk (10 = 4 + 4 + 2) must validate against
+        // full frameSubsteps (4) and succeed.
+        solver.collisionInterval = 4
+        solver.prepareInterval = 4
+        let cmd = try XCTUnwrap(queue.makeCommandBuffer())
+        try solver.encodeStep(into: cmd, substeps: 10, dt: dt, frameSubsteps: 4)
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        XCTAssertNil(cmd.error)
+    }
+
+    func testFrozenContactHertzWeightFollowsPhiSign() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available")
+        }
+        let radius: Float = 0.1
+        let body = SteelBody(mass: 1.0, inertia: F3(repeating: 0.004), shape: .sphere(radius: radius), friction: 0.5)
+        let art = SteelArticulation(bodies: [body], joints: [SteelJoint(type: .free, parent: -1, child: 0)])
+        var model = SteelModel(articulations: [art], worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        model.groundFriction = 0.5
+
+        let dt: Float = 1.0 / 240.0
+        var hertzOptions = SteelOptions()
+        hertzOptions.iterations = 12
+        hertzOptions.velocityIterations = 0
+        hertzOptions.contactHertz = 30.0
+        hertzOptions.contactDampingRatio = 1.0
+
+        var rigidOptions = hertzOptions
+        rigidOptions.contactHertz = nil
+
+        // Case 1: Speculative contact (phi > 0 at substep 0) closes into phi <= 0 inside a frozen block.
+        var closingInit = SteelState(model: model)
+        closingInit.q[2] = radius + 0.002
+        closingInit.qd[2] = -2.0
+
+        func runClosing(_ options: SteelOptions, nCol: Int, nPrep: Int) throws -> SteelState {
+            var opts = options
+            opts.prepareInterval = nPrep
+            let input = try ColoredSceneInput(
+                name: "hertz closing", model: model, state: closingInit,
+                options: opts, frameDuration: Double(4 * dt), substeps: 4)
+            let packed = try ColoredScenePacker.pack(input)
+            let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+            solver.collisionInterval = nCol
+            try solver.advance(frames: 1, substeps: 4, dt: dt)
+            var out = closingInit
+            solver.download(into: &out)
+            return out
+        }
+
+        let closingRef = try runClosing(hertzOptions, nCol: 4, nPrep: 1)
+        let closingFrozen = try runClosing(hertzOptions, nCol: 4, nPrep: 4)
+        let closingRigid = try runClosing(rigidOptions, nCol: 4, nPrep: 4)
+
+        let penRef = radius - closingRef.q[2]
+        let penFrozen = radius - closingFrozen.q[2]
+        let penRigid = radius - closingRigid.q[2]
+        XCTAssertGreaterThan(penRef, 0, "Hertz (4,1) closing contact must penetrate softly")
+        XCTAssertGreaterThan(penFrozen, penRigid + 5e-4,
+                             "Hertz (4,4) closing contact must use spring weight, not rigid 1.0 (frozen=\(penFrozen), rigid=\(penRigid))")
+        XCTAssertEqual(penFrozen, penRef, accuracy: 5e-4,
+                       "Hertz (4,4) closing penetration must match (4,1) (frozen=\(penFrozen), ref=\(penRef))")
+
+        // Case 2: Loaded contact (phi <= 0 at substep 0) opens into phi > 0 inside a frozen block.
+        var openingInit = SteelState(model: model)
+        openingInit.q[2] = radius - 0.001
+        openingInit.qd[2] = 2.0
+
+        func runOpening(nCol: Int, nPrep: Int) throws -> SteelState {
+            var opts = hertzOptions
+            opts.prepareInterval = nPrep
+            let input = try ColoredSceneInput(
+                name: "hertz opening", model: model, state: openingInit,
+                options: opts, frameDuration: Double(4 * dt), substeps: 4)
+            let packed = try ColoredScenePacker.pack(input)
+            let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+            solver.collisionInterval = nCol
+            try solver.advance(frames: 1, substeps: 4, dt: dt)
+            var out = openingInit
+            solver.download(into: &out)
+            return out
+        }
+
+        let openingRef = try runOpening(nCol: 4, nPrep: 1)
+        let openingFrozen = try runOpening(nCol: 4, nPrep: 4)
+        XCTAssertGreaterThan(openingFrozen.q[2], radius, "Opening contact must separate above ground")
+        XCTAssertEqual(openingFrozen.q[2], openingRef.q[2], accuracy: 5e-4)
+        XCTAssertEqual(openingFrozen.qd[2], openingRef.qd[2], accuracy: 5e-2)
+    }
+
+    func testMassMatrixIntervalCountsElapsedSubstepsWithPrepareInterval() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available")
+        }
+        // Unit-mass slider on a hinge: angular inertia is exactly 2 + r^2.
+        let base = SteelBody(mass: 1, inertia: F3(repeating: 1))
+        let slider = SteelBody(mass: 1, inertia: F3(repeating: 1))
+        let arm = SteelArticulation(bodies: [base, slider], joints: [
+            SteelJoint(type: .revolute, parent: -1, child: 0),
+            SteelJoint(type: .prismatic, parent: 0, child: 1, axis: F3(1, 0, 0)),
+        ])
+        var model = SteelModel(articulations: [arm], worlds: 1, gravity: .zero)
+        model.groundEnabled = false
+
+        var state = SteelState(model: model)
+        state.q[1] = 1.0
+        state.qd[1] = radialRate
+
+        var options = SteelOptions()
+        options.massMatrixInterval = 3
+        options.prepareInterval = 2
+        options.velocityIterations = 0
+
+        // 4 substeps per frame: prepares happen at substeps 0, 2, 4, 6, 8, 10.
+        // With massMatrixInterval = 3, elapsed substeps since last factor trigger
+        // refactors at substeps 0, 4 (elapsed 4 >= 3), 8 (elapsed 4 >= 3) — NOT 0, 6, 12.
+        let input = try ColoredSceneInput(
+            name: "mass interval elapsed", model: model, state: state,
+            options: options, frameDuration: Double(4 * dt), substeps: 4)
+        let packed = try ColoredScenePacker.pack(input)
+        let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+        solver.collisionInterval = 4
+
+        // Frame 0 (substeps 0..3): no torque; slider moves from r=1.0 to r=1.4.
+        try solver.advance(frames: 1, substeps: 4, dt: dt)
+        solver.download(into: &state)
+        let r4 = state.q[1]
+        XCTAssertEqual(r4, 1.0 + 4 * dt * radialRate, accuracy: 1e-5)
+
+        // Frame 1 (substeps 4..7): apply torque = 3. Substep 4 refactors at r4, substep 6 reuses I(r4).
+        let torque: Float = 3.0
+        state.appliedTau = [torque, 0]
+        try solver.uploadControls(state)
+        try solver.advance(frames: 1, substeps: 4, dt: dt)
+        solver.download(into: &state)
+        let qdAfterFrame1 = state.qd[0]
+        let expectedI4 = 2.0 + r4 * r4
+        // Note: Articulation.metal integrates over dt_block = 2*dt at substep 4 (factor at r4) and
+        // substep 6 (reuse I(r4)), so total delta qd over the 4 substeps uses I(r4) for both blocks.
+        // Wait: Coriolis term -2*r*rdot*omega acts on omega once omega != 0 in the second block, so
+        // compare directly against the exact 2-block step using I4 (and verify it does NOT match I0=3).
+        let r6 = r4 + 2 * dt * radialRate
+        let omegaMid = torque * (2 * dt) / expectedI4
+        let coriolis = -2 * r6 * radialRate * omegaMid
+        let expectedAfterFrame1 = omegaMid + (torque + coriolis) * (2 * dt) / expectedI4
+        XCTAssertEqual(qdAfterFrame1, expectedAfterFrame1, accuracy: 1e-4,
+                       "Substep 4 must refactor at r4 (I=\(expectedI4)) and substep 6 must reuse I(r4)")
+
+        // Frame 2 (substeps 8..11): substep 8 refactors at r8, substep 10 reuses I(r8).
+        let r8 = state.q[1]
+        XCTAssertEqual(r8, 1.0 + 8 * dt * radialRate, accuracy: 1e-4)
+        let expectedI8 = 2.0 + r8 * r8
+        try solver.advance(frames: 1, substeps: 4, dt: dt)
+        solver.download(into: &state)
+        let qdAfterFrame2 = state.qd[0]
+        let coriolis8 = -2 * r8 * radialRate * qdAfterFrame1
+        let omegaMid2 = qdAfterFrame1 + (torque + coriolis8) * (2 * dt) / expectedI8
+        let r10 = r8 + 2 * dt * radialRate
+        let coriolis10 = -2 * r10 * radialRate * omegaMid2
+        let expectedAfterFrame2 = omegaMid2 + (torque + coriolis10) * (2 * dt) / expectedI8
+        XCTAssertEqual(qdAfterFrame2, expectedAfterFrame2, accuracy: 2e-4,
+                       "Substep 8 must refactor at r8 (I=\(expectedI8)) and substep 10 must reuse I(r8)")
+    }
+
+    func testPrepareIntervalFreeBodyExternalForceReachesGround() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device available")
+        }
+        let half = F3(0.1, 0.1, 0.1)
+        let body = SteelBody(mass: 1.0, inertia: F3(repeating: 1.0 * 0.04 / 6.0), shape: .box(half), friction: 0.5)
+        let art = SteelArticulation(bodies: [body], joints: [SteelJoint(type: .free, parent: -1, child: 0)])
+        // Zero gravity so only the external body wrench accelerates the box into the ground.
+        var model = SteelModel(articulations: [art], worlds: 1, gravity: .zero)
+        model.groundEnabled = true
+        model.groundFriction = 0.5
+
+        var initial = SteelState(model: model)
+        initial.q[2] = half.z + 0.008 // gap = 8 mm > default contact gap
+        initial.bodyWrenches = [0, 0, -200.0, 0, 0, 0]
+
+        let dt: Float = 1.0 / 240.0
+        func runBox(nCol: Int, nPrep: Int) throws -> Float {
+            var options = SteelOptions()
+            options.iterations = 12
+            options.velocityIterations = 0
+            options.prepareInterval = nPrep
+            let input = try ColoredSceneInput(
+                name: "free wrench reach", model: model, state: initial,
+                options: options, frameDuration: Double(4 * dt), substeps: 4)
+            let packed = try ColoredScenePacker.pack(input)
+            let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+            solver.collisionInterval = nCol
+            try solver.advance(frames: 4, substeps: 4, dt: dt)
+            var out = initial
+            solver.download(into: &out)
+            XCTAssertTrue(out.q.allSatisfy(\.isFinite) && out.qd.allSatisfy(\.isFinite))
+            return out.q[2]
+        }
+
+        let zRef = try runBox(nCol: 4, nPrep: 1)
+        let zFrozen = try runBox(nCol: 4, nPrep: 4)
+        XCTAssertGreaterThan(zFrozen, half.z - 5e-3,
+                             "Free box pushed by external wrench at (4,4) must not tunnel through ground (z=\(zFrozen))")
+        XCTAssertEqual(zFrozen, zRef, accuracy: 3e-3,
+                       "Free box pushed by external wrench (4,4)=\(zFrozen) must match (4,1)=\(zRef)")
+    }
 }

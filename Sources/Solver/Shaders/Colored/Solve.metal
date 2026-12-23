@@ -2403,6 +2403,8 @@ struct Solve {
                 }
                 if (!rebounds) {
                     rows[o + 6u].w = phi;
+                    const float w_spring = as_type<float>(atomic_load_explicit(&schedule[S_RSPRING + idx], memory_order_relaxed));
+                    rows[o + 5u].w = (phi > 0.0f) ? 1.0f : w_spring;
                     const float cap = min(params.max_depenetration, table.depenetration_cap(a, b));
                     rows[o + 1u].w = phi > 0.0f
                         ? params.speculative_scale * phi / params.dt
@@ -2436,6 +2438,7 @@ struct Solve {
                 }
                 if (!rebounds) {
                     art[o + 22u] = phi;
+                    art[o + 24u] = (phi > 0.0f) ? 1.0f : art[o + 26u];
                     const float cap = min(params.max_depenetration, art[o + 25u]);
                     art[o + 4u] = phi > 0.0f
                         ? params.speculative_scale * phi / params.dt

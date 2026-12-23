@@ -255,12 +255,71 @@ struct Prepare {
 
     Twist predicted_twist(int body) const {
         if (body < 0) return Twist{float3(0), float3(0)};
-        const uint kind = bodies().kind(body);
+        const Bodies table = bodies();
+        const uint kind = table.kind(body);
         if (kind == body_free) {
-            return Twist{twists[uint(body) * 2u].xyz, twists[uint(body) * 2u + 1u].xyz};
+            const uint b = uint(body);
+            float3 v = twists[b * 2u].xyz;
+            float3 w = twists[b * 2u + 1u].xyz;
+            const uint flags = table.flags(body);
+            const bool asleep = SLEEP && links.art[A_SLP + b * 4u + 1u] > 0.5f;
+            const float dt_block = params.dt * float(max(params.amort.y, 1u));
+            const float3 grav = (!asleep && flags == 0u) ? world_gravity(params, poses, scene_f, body) : float3(0);
+            const float3 force = links.load3(A_BF + b * 8u);
+            const float3 moment = links.load3(A_BF + b * 8u + 4u);
+            if ((flags & 1u) == 0u) {
+                const float4 q = poses[P_BODY + b * 2u + 1u];
+                const float3x3 R = rotation_matrix(q);
+#if HAS_FREE_ARMATURE
+                const FreeRotor rotor = free_rotor(table, body);
+                if (rotor.active) {
+                    const float3x3 L = rotor_inverse_mass(table, body, rotor);
+                    const float3x3 A = rotor_inverse_inertia(table, body, R, rotor);
+                    const float3 transport = cross(w, v);
+                    const float3 F = force + table.mass(body) * (grav - transport);
+                    v += dt_block * (L * F + transport);
+                    w += dt_block * (A * moment);
+                } else
+#endif
+                {
+                    v += grav * dt_block;
+                    if (any(force != float3(0)) || any(moment != float3(0))) {
+                        v += force * table.inverse_mass(body) * dt_block;
+                        w += R * (table.inverse_inertia(body) * (transpose(R) * moment)) * dt_block;
+                    }
+                }
+                if (params.pick_target.w > 0.5f && uint(params.pick_local.w) == b) {
+                    const float3 c = poses[P_BODY + b * 2u].xyz;
+                    float3x3 inverse_inertia = R * table.inverse_inertia(body) * transpose(R);
+                    float3x3 inverse_mass = float3x3(table.inverse_mass(body));
+#if HAS_FREE_ARMATURE
+                    if (rotor.active) {
+                        inverse_mass = rotor_inverse_mass(table, body, rotor);
+                        inverse_inertia = rotor_inverse_inertia(table, body, R, rotor);
+                    }
+#endif
+                    const float3 r = rotate(q, params.pick_local.xyz);
+                    const float wn = 2.0f * 3.14159265f * 5.0f;
+                    float3 dv = (wn * wn * (params.pick_target.xyz - (c + r)) - 2.0f * wn * (v + cross(w, r))) * dt_block;
+                    const float limit = 60.0f * dt_block;
+                    if (length(dv) > limit) {
+                        dv *= limit / length(dv);
+                    }
+                    const float3x3 S = skew(r);
+                    const float3x3 K = inverse_mass - S * inverse_inertia * S;
+                    const float3 c0 = cross(K[1], K[2]), c1 = cross(K[2], K[0]), c2 = cross(K[0], K[1]);
+                    const float det = dot(K[0], c0);
+                    if (abs(det) > 1e-12f) {
+                        const float3 j = transpose(float3x3(c0, c1, c2)) * dv / det;
+                        v += inverse_mass * j;
+                        w += inverse_inertia * cross(r, j);
+                    }
+                }
+            }
+            return Twist{v, w};
         }
         if (kind == body_link) {
-            const uint o = links.block(uint(bodies().link(body))) + link_acceleration;
+            const uint o = links.block(uint(table.link(body))) + link_acceleration;
             return Twist{links.load3(o + 3u), links.load3(o)};
         }
         return Twist{float3(0), float3(0)};
@@ -2562,6 +2621,7 @@ struct Prepare {
             rows[o + 5u] = float4(0);
             rows[o + 6u] = float4(0, 0, 0, phi);
             store(&schedule[S_RREST + row], 0u);
+            store(&schedule[S_RSPRING + row], as_type<uint>(1.0f));
 #if ADHESION
             rows[o + ADHO] = float4(0);
 #endif
@@ -2670,19 +2730,22 @@ struct Prepare {
         rows[o + 4u] = float4(rb, float(key >> 16));
         // Steel regularizes a split row against its unsplit diagonal, so the split changes the
         // step and not the fixed point: w' = w d / (w d + (1 - w) d_unsplit).
-        float weight = row_weight(phi);
-        if (weight < 1.0f
+        const bool need_spring = (phi <= 0.0f) || (params.amort.y > 1u);
+        float w_spring = need_spring ? row_weight(0.0f) : 1.0f;
+        if (w_spring < 1.0f
             && ((a >= 0 && table.kind(a) == body_link) || (b >= 0 && table.kind(b) == body_link))) {
             const Twist ua = respond_unsplit(a, -n, -cross(ra, n)), ub = respond_unsplit(b, n, cross(rb, n));
             const float unsplit =
                 dot(-n, ua.linear) + dot(-cross(ra, n), ua.angular) + dot(n, ub.linear) + dot(cross(rb, n), ub.angular);
             if (unsplit > 0 && K[0] != unsplit) {
-                weight = weight * K[0] / (weight * K[0] + (1.0f - weight) * unsplit);
+                w_spring = w_spring * K[0] / (w_spring * K[0] + (1.0f - w_spring) * unsplit);
             }
         }
+        const float weight = (phi > 0.0f) ? 1.0f : w_spring;
         rows[o + 5u] = float4(k11 / det, -k01 / det, k00 / det, rebounds ? 1.0f : weight);
         rows[o + 6u] = float4(ln, lt, rebounds ? 1e30f : phi);
         store(&schedule[S_RREST + row], REST == 1u ? as_type<uint>(restitution) : 0u);
+        store(&schedule[S_RSPRING + row], as_type<uint>(w_spring));
         if (ANG == 1u) {
             build_angular_rows(o, c, a, b, fa, fb, directions, Ma, Mb);
         }
@@ -3163,9 +3226,11 @@ struct Prepare {
         links.store3(o + 18u, n);
         art[o + 21u] = 0;
         art[o + 23u] = REST == 1u ? restitution : 0.0f;
-        art[o + 24u] = rebounds ? 1.0f : row_weight(phi);
+        const float w_spring = row_weight(0.0f);
+        art[o + 24u] = rebounds ? 1.0f : (phi > 0.0f ? 1.0f : w_spring);
         art[o + 22u] = rebounds ? 1e30f : phi;
         art[o + 25u] = table.depenetration_cap(a, b);
+        art[o + 26u] = w_spring;
         if (dense_torsion(c) && torsion_slot < MAXDENSE) {
             const uint to = A_DENSE + torsion_slot * DPS;
             device float* Jt = art + to + DHDR;
