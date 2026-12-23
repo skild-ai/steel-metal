@@ -739,11 +739,18 @@ struct Prepare {
     }
 
     void publish_patch(uint pair, uint first) {
+        const uint gen = 1u - params.parity;
         uint h = hash(pair) % AH;
         for (uint probe = 0; probe < AH;) {
             uint empty = 0;
-            if (atomic_compare_exchange_weak_explicit(warm + AK + (1u - params.parity) * AH + h,
-                    &empty, first + 1u, memory_order_relaxed, memory_order_relaxed)) return;
+            if (atomic_compare_exchange_weak_explicit(warm + AK + gen * AH + h,
+                    &empty, first + 1u, memory_order_relaxed, memory_order_relaxed)) {
+                const uint idx = fetch_add(&schedule[S_AH_COUNT + gen], 1u);
+                if (idx < uint(MAXU)) {
+                    store(&schedule[S_AH_SLOTS + gen * uint(MAXU) + idx], h);
+                }
+                return;
+            }
             if (empty != 0u) { ++probe; h = (h + 1u) % AH; }
         }
     }
@@ -1739,10 +1746,28 @@ struct Prepare {
 
     // Run cooperative patch building for any large body-pair unit (n > large_patch_threshold).
     static constant uint large_patch_threshold = 64u;
-    void build_large_patches(uint worker, uint units, uint row_total, bool only_batched) {
-        for (uint unit = 0u; unit < units; ++unit) {
+    void list_patch_units(uint worker, uint units) {
+        for (uint unit = worker; unit < units; unit += PWG) {
             const uint n = min(unit_size(unit), MAXC - min(unit_start(unit), uint(MAXC)));
-            if (n <= large_patch_threshold) continue;
+            if (n == 0u) continue;
+#if !WIDE
+            if (n > large_patch_threshold) {
+                const uint idx = fetch_add(&schedule[S_PATCH_COUNT + 1u], 1u);
+                if (idx < uint(MAXU)) store(&schedule[S_PATCH_LARGE + idx], unit);
+            } else {
+                const uint idx = fetch_add(&schedule[S_PATCH_COUNT], 1u);
+                if (idx < uint(MAXU)) store(&schedule[S_PATCH_ACTIVE + idx], unit);
+            }
+#else
+            const uint idx = fetch_add(&schedule[S_PATCH_COUNT], 1u);
+            if (idx < uint(MAXU)) store(&schedule[S_PATCH_ACTIVE + idx], unit);
+#endif
+        }
+    }
+    void build_large_patches(uint worker, uint units, uint row_total, bool only_batched) {
+        const uint large_count = min(load(&schedule[S_PATCH_COUNT + 1u]), uint(MAXU));
+        for (uint idx = 0u; idx < large_count; ++idx) {
+            const uint unit = load(&schedule[S_PATCH_LARGE + idx]);
             if (only_batched && (load(&schedule[S_UTP + unit]) >= row_total
                                  || load(&schedule[S_UTC + unit]) <= exact_colors)) {
                 continue;
@@ -1771,23 +1796,60 @@ struct Prepare {
     void clear_tables(uint worker) {
         if (WIDE == 0u) {
             clear_warm_tables(worker, PWG);
+            threadgroup_barrier(mem_flags::mem_device);
         }
         for (uint i = worker; i < NBP; i += PWG) {
             atomic_store_explicit(&link_touched[i], 0u, memory_order_relaxed);
         }
         if (worker == 0u) {
+            const uint write_gen = 1u - params.parity;
             store(&schedule[S_META + 3u], 0u);
+            store(&schedule[S_WH_COUNT + write_gen], 0u);
+            if (PATCH == 1u) {
+                store(&schedule[S_AH_COUNT + write_gen], 0u);
+                store(&schedule[S_PATCH_COUNT], 0u);
+                store(&schedule[S_PATCH_COUNT + 1u], 0u);
+            }
         }
     }
     void clear_warm_tables(uint first, uint stride) {
-        const uint warm_base = (1u - params.parity) * WH;
-        for (uint i = first; i < WH; i += stride) {
-            atomic_store_explicit(&warm[warm_base + i], 0u, memory_order_relaxed);
-            store(&schedule[S_WWIN + i], 0u);
+        const uint write_gen = 1u - params.parity;
+        const uint read_gen = params.parity;
+        const uint warm_base = write_gen * WH;
+        const uint wh_cap = uint(MAXC) + uint(MAXDENSE);
+        const uint wh_write = load(&schedule[S_WH_COUNT + write_gen]);
+        if (wh_write <= wh_cap) {
+            for (uint i = first; i < wh_write; i += stride) {
+                const uint h = load(&schedule[S_WH_SLOTS + write_gen * wh_cap + i]);
+                atomic_store_explicit(&warm[warm_base + h], 0u, memory_order_relaxed);
+            }
+        } else {
+            for (uint i = first; i < WH; i += stride) {
+                atomic_store_explicit(&warm[warm_base + i], 0u, memory_order_relaxed);
+            }
+        }
+        const uint wh_prev = load(&schedule[S_WH_COUNT + read_gen]);
+        if (wh_prev <= wh_cap) {
+            for (uint i = first; i < wh_prev; i += stride) {
+                const uint h = load(&schedule[S_WH_SLOTS + read_gen * wh_cap + i]);
+                store(&schedule[S_WWIN + h], 0u);
+            }
+        } else {
+            for (uint i = first; i < WH; i += stride) {
+                store(&schedule[S_WWIN + i], 0u);
+            }
         }
         if (PATCH == 1u) {
-            for (uint i = first; i < AH; i += stride) {
-                atomic_store_explicit(&warm[AK + (1u - params.parity) * AH + i], 0u, memory_order_relaxed);
+            const uint ah_write = load(&schedule[S_AH_COUNT + write_gen]);
+            if (ah_write <= uint(MAXU)) {
+                for (uint i = first; i < ah_write; i += stride) {
+                    const uint h = load(&schedule[S_AH_SLOTS + write_gen * uint(MAXU) + i]);
+                    atomic_store_explicit(&warm[AK + write_gen * AH + h], 0u, memory_order_relaxed);
+                }
+            } else {
+                for (uint i = first; i < AH; i += stride) {
+                    atomic_store_explicit(&warm[AK + write_gen * AH + i], 0u, memory_order_relaxed);
+                }
             }
         }
     }
@@ -3296,6 +3358,9 @@ struct Prepare {
             count_batches(worker, row_total);
         }
         place_tail(worker, row_total);
+        if (PATCH == 1u) {
+            list_patch_units(worker, units);
+        }
         return share;
     }
     // The links a closure holds answer it, so they need their responses like the links a contact
@@ -3489,16 +3554,14 @@ struct Prepare {
     }
     // Every `stride`-th unit from `first`: its torsion row, or its friction patches.
     void build_unit_rows(uint first, uint stride, bool patches) {
-        const uint units = load(&schedule[S_META]);
-        for (uint unit = first; unit < units; unit += stride) {
-            if (patches) {
-#if !WIDE
-                const uint n = min(unit_size(unit), MAXC - min(unit_start(unit), uint(MAXC)));
-                if (n <= large_patch_threshold) build_patch(unit);
-#else
-                build_patch(unit);
-#endif
-            } else {
+        if (patches) {
+            const uint active = min(load(&schedule[S_PATCH_COUNT]), uint(MAXU));
+            for (uint idx = first; idx < active; idx += stride) {
+                build_patch(load(&schedule[S_PATCH_ACTIVE + idx]));
+            }
+        } else {
+            const uint units = load(&schedule[S_META]);
+            for (uint unit = first; unit < units; unit += stride) {
                 build_torsion(unit);
             }
         }

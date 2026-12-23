@@ -2474,7 +2474,9 @@ struct Solve {
     }
     void store_warm_values(uint first, uint stride, uint contact_rows) {
         const uint dense = min(atomic_load_explicit(&schedule[S_META + 3u], memory_order_relaxed), uint(MAXDENSE));
-        const uint base = (1u - params.parity) * WH;
+        const uint gen = 1u - params.parity;
+        const uint base = gen * WH;
+        const uint wh_cap = uint(MAXC) + uint(MAXDENSE);
         for (uint i = first; i < contact_rows + dense; i += stride) {
             if (!writes_history(i, contact_rows)) {
                 continue;
@@ -2482,6 +2484,10 @@ struct Solve {
             const uint h = atomic_load_explicit(&schedule[S_WSLOT + i], memory_order_relaxed);
             if (h >= WH || atomic_load_explicit(&schedule[S_WWIN + h], memory_order_relaxed) != i + 1u) {
                 continue;
+            }
+            const uint idx = atomic_fetch_add_explicit(&schedule[S_WH_COUNT + gen], 1u, memory_order_relaxed);
+            if (idx < wh_cap) {
+                atomic_store_explicit(&schedule[S_WH_SLOTS + gen * wh_cap + idx], h, memory_order_relaxed);
             }
             const float4 v = warm_value(i, contact_rows);
             const uint vo = 2u * WH + (base + h) * 4u;

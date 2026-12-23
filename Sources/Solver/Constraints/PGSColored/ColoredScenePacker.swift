@@ -1063,6 +1063,11 @@ public enum ColoredScenePacker {
             ("S_FREQ", options.constraintFamilies != nil ? maxContacts : 0),
             // O(n) open-addressing hash table for body-pair contact reduction of large units (> 32 contacts).
             ("S_RHT_FLAG", 1), ("S_RHT", reductionHash),
+            // Active-extent tracking for warm-start and friction-anchor hash tables, plus compact
+            // active body-pair unit lists for friction-patch build (Newton PR #6127).
+            ("S_WH_COUNT", 2), ("S_WH_SLOTS", (maxContacts + capacity.articulationRows) * 2),
+            ("S_AH_COUNT", 2), ("S_AH_SLOTS", maxUnits * 2),
+            ("S_PATCH_COUNT", 2), ("S_PATCH_ACTIVE", maxUnits), ("S_PATCH_LARGE", maxUnits),
         ] {
             _ = reserve(name, words, in: &scheduleOffsets)
         }
