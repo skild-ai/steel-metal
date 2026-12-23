@@ -2332,8 +2332,9 @@ struct Solve {
         device float* art = links.art;
         const Bodies table = bodies();
         load_schedule(worker);
+        const bool prep_frozen = (params.amort.x & 16u) != 0u;
         for (uint i = worker; i < ND; i += solve_threads) {
-            joint_rate[i] = art[A_QDH + i];
+            joint_rate[i] = prep_frozen ? art[A_QD + i] : art[A_QDH + i];
         }
         for (uint d = worker; d < ND; d += solve_threads) {
             build_joint_response(d);
@@ -2351,6 +2352,35 @@ struct Solve {
                     joint_rate[d] = 0;
                 }
             }
+        }
+        // Frozen-prepare micro-step: advance contact gaps linearly with the preceding micro-step's
+        // twists (gap += dt * (J * v)) before applying this micro-step's free-body external loads.
+        if (WIDE == 0u && prep_frozen) {
+            for (uint b = worker; b < NB; b += solve_threads) {
+                if (table.kind(int(b)) == body_free) {
+                    body_twist[b * 2u] = twists[b * 2u];
+                    body_twist[b * 2u + 1u] = twists[b * 2u + 1u];
+                }
+            }
+            begin_links(worker);
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint contact_rows = min(atomic_load_explicit(&schedule[S_USTART + shared_pair.x], memory_order_relaxed), uint(MAXC));
+            for (uint idx = worker; idx < contact_rows; idx += solve_threads) {
+                const uint o = idx * ROWS;
+                if (rows[o].w <= 0.0f) continue;
+                const float3 n = rows[o].xyz, ra = rows[o + 3u].xyz, rb = rows[o + 4u].xyz;
+                const uint ukey = atomic_load_explicit(&schedule[S_UKEY + unit_of_row(idx)], memory_order_relaxed);
+                const int a = int(ukey & 0xffffu) - 1, b = int(ukey >> 16) - 1;
+                const Twist ta = twist(a), tb = twist(b);
+                const float vrel_n = dot(n, (tb.linear + cross(tb.angular, rb)) - (ta.linear + cross(ta.angular, ra)));
+                const float phi = rows[o + 6u].w + params.dt * vrel_n;
+                rows[o + 6u].w = phi;
+                const float cap = min(params.max_depenetration, table.depenetration_cap(a, b));
+                rows[o + 1u].w = phi > 0.0f ? params.speculative_scale * phi / params.dt : max(params.beta * phi / params.dt, -cap);
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         // A solve the host sequences runs these two loops over many threadgroups (solve_wide).
         if (WIDE == 0u) {
@@ -2510,7 +2540,9 @@ struct Solve {
     // Every `stride`-th body from `first`: a free body's new twist and pose.
     void integrate_bodies(uint first, uint stride) {
         const Bodies table = bodies();
-        const float dt = params.dt;
+        const uint block_len = max(params.amort.y, 1u);
+        const float dt = params.dt * float(block_len);
+        const bool use_vmean = block_len > 1u;
         for (uint b = first; b < NB; b += stride) {
             if (table.kind(int(b)) != body_free) {
                 continue;
@@ -2528,6 +2560,10 @@ struct Solve {
                 v = s.linear;
                 w = s.angular;
             }
+            if (use_vmean) {
+                v = links.load3(A_VMEAN + b * 8u);
+                w = links.load3(A_VMEAN + b * 8u + 4u);
+            }
             if (links.node_asleep(int(b))) {
                 twists[b * 2u] = float4(0);
                 twists[b * 2u + 1u] = float4(0);
@@ -2541,13 +2577,17 @@ struct Solve {
     void integrate_joints(uint worker) {
         device float* art = links.art;
         const Bodies table = bodies();
-        const float dt = params.dt;
+        const uint block_len = max(params.amort.y, 1u);
+        const float dt = params.dt * float(block_len);
+        const bool use_vmean = block_len > 1u;
         for (uint i = worker; i < ND; i += solve_threads) {
 #if PRESCRIBED_JOINTS
             if ((table.flags(links.link_body(uint(links.dof_limit(i).w))) & 1u) != 0u) continue;
 #endif
             art[A_QD + i] = joint_rate[i];
-            if (VELITERS > 0u) {
+            if (use_vmean) {
+                joint_rate[i] = art[A_VMEAN + NB * 8u + i];
+            } else if (VELITERS > 0u) {
                 joint_rate[i] = art[A_SNAP + NB * 8u + i];
             }
         }
@@ -2738,8 +2778,10 @@ struct Solve {
     }
     // Whether the next substep detects contacts, and what that detection starts from.
     void request_detection(uint worker) {
-        const bool detect = params.detection_slack < 0 || params.substep + 1u == params.substeps
-                            || load(&counters[3]) != 0u;
+        const uint col_int = max(params.amort.z, 1u);
+        const uint next_sub = params.substep + 1u;
+        const bool detect = params.detection_slack < 0 || next_sub >= params.substeps
+                            || (next_sub % col_int == 0u) || load(&counters[3]) != 0u;
         if (detect) {
             for (uint b = worker; b < NB; b += solve_threads) {
                 motion[2u * NB + b * 2u] = body_twist[b * 2u];
@@ -2825,7 +2867,8 @@ struct Solve {
 #if PINCH_BLOCKS
         solve_pinch_blocks(worker, units);
 #endif
-        if (VELITERS > 0u) {
+        const bool prep_last = (params.amort.x == 0u) || ((params.amort.x & 8u) != 0u);
+        if (VELITERS > 0u && prep_last) {
             enter_velocity_pass(worker, units);
             velocity_pass = true;
             for (uint it = 0; it < VELITERS; it++) {
@@ -3237,6 +3280,52 @@ struct Solve {
     // After the last sweep: the warm-start tables, integration, and what the next substep and
     // the host read.
     void finish(uint worker, uint units) {
+        const bool prep_first = (params.amort.x == 0u) || ((params.amort.x & 4u) != 0u);
+        const bool prep_last = (params.amort.x == 0u) || ((params.amort.x & 8u) != 0u);
+        const uint block_len = max(params.amort.y, 1u);
+        if (block_len > 1u) {
+            const float inv_k = 1.0f / float(block_len);
+            const Bodies table = bodies();
+            for (uint b = worker; b < NB; b += solve_threads) {
+                if (table.kind(int(b)) != body_free) continue;
+                const uint vo = A_VMEAN + b * 8u;
+                float3 bv = body_twist[b * 2u].xyz, bw = body_twist[b * 2u + 1u].xyz;
+                if (VELITERS > 0u && prep_last) {
+                    const Twist s = start_twist(int(b));
+                    bv = s.linear;
+                    bw = s.angular;
+                }
+                const float3 v = bv * inv_k;
+                const float3 w = bw * inv_k;
+                if (prep_first) {
+                    links.store3(vo, v);
+                    links.store3(vo + 4u, w);
+                } else {
+                    links.store3(vo, links.load3(vo) + v);
+                    links.store3(vo + 4u, links.load3(vo + 4u) + w);
+                }
+            }
+            for (uint i = worker; i < ND; i += solve_threads) {
+                const uint qdo = A_VMEAN + NB * 8u + i;
+                const float qd_pos = (VELITERS > 0u && prep_last) ? links.art[A_SNAP + NB * 8u + i] : joint_rate[i];
+                const float term = qd_pos * inv_k;
+                links.art[qdo] = prep_first ? term : (links.art[qdo] + term);
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (!prep_last) {
+            const Bodies table = bodies();
+            for (uint b = worker; b < NB; b += solve_threads) {
+                if (table.kind(int(b)) != body_free) continue;
+                twists[b * 2u] = body_twist[b * 2u];
+                twists[b * 2u + 1u] = body_twist[b * 2u + 1u];
+            }
+            for (uint i = worker; i < ND; i += solve_threads) {
+                links.art[A_QD + i] = joint_rate[i];
+            }
+            return;
+        }
         // The final sweep already synchronized TG state. Preserve the original art
         // buffer contents, publishing with the existing barrier after warm claims.
         if (unit_cache_active) {

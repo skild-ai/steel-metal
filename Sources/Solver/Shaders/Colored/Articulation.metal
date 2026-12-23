@@ -609,7 +609,7 @@ struct Articulations {
 
     float joint_effort(uint link, uint r, float inertia, thread float& augmentation) const {
         const uint d = link_dof(link) + r;
-        const float dt = params.dt;
+        const float dt = params.dt * float(max(params.amort.y, 1u));
         const float4 drive = dof_drive(d);
         const float damping = max(dof_passive(d).x, 0.0f);
         augmentation = drive.x + dt * damping;
@@ -695,7 +695,7 @@ struct Articulations {
     // from (A_QDH).
     void factor(uint a, float3 gravity) {
         const uint4 info = articulation(a);
-        const float dt = params.dt;
+        const float dt = params.dt * float(max(params.amort.y, 1u));
         const Bodies body_table = bodies();
 
         // Outward: link velocities, velocity-product accelerations, isolated inertias and bias forces.

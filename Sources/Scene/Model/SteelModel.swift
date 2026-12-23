@@ -907,6 +907,12 @@ public struct SteelOptions: Sendable, Codable {
     /// After manual CPU pose edits call `invalidateMassMatrix()` or
     /// `resetHistory()`; Metal state uploads invalidate automatically.
     public var massMatrixInterval: Int = 1
+    /// Relinearization / `prepare` cadence (`N_prep`): freeze contact Jacobians,
+    /// effective masses, and articulation responses across this many micro-steps
+    /// of `dt`, advancing gaps linearly (`gap += dt * (J · v)`), splitting
+    /// free-body external loads per micro-step, and integrating `q` once per
+    /// block from the accumulated mean velocity. 1 = prepare every substep.
+    public var prepareInterval: Int = 1
     /// Frequency-based normal contact impedance [Hz] (Newton `contact_hertz`, PR #6127).
     /// When positive, computes mass-independent, timestep- and iteration-bounded `(contactBeta, contactImpedance)`
     /// on closed contact normal rows (`phi <= 0`). When `nil` or `<= 0`, contacts are rigid.

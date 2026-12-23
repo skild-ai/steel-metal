@@ -40,6 +40,7 @@ private struct StepParameters {
     var activeVelocityDrives: UInt32 = 0
     var freeSpeedLimits: UInt32 = 0
     var convergenceEpsilon: Float = 0
+    var amort = SIMD4<UInt32>()
 
     init() {}
 
@@ -168,6 +169,35 @@ public final class ColoredSolver {
     /// contacts for the current poses even after an unexpected impact or change in motion.
     /// Takes precedence over adaptive detection slack.
     public var detectsContactsEverySubstep = false
+    /// Explicit collision detection cadence (`N_col`): run broad/narrow/coloring every `K` substeps.
+    /// When `nil`, defaults to `1` if `detectsContactsEverySubstep` is true, else `substeps` (once per frame).
+    public var collisionInterval: Int?
+    /// Relinearization / `prepare` cadence (`N_prep`): freeze prepare across this many micro-steps of `dt`
+    /// with linear gap advance, split free-body loads, and mean-velocity integration once per block.
+    /// Automatically falls back to `1` when compliance, torsion, adhesion, closures, pinch blocks, or wide solve are active.
+    public var prepareInterval: Int = 1
+    /// Effective collision cadence (`N_col`) after applying `detectsContactsEverySubstep` and clamping to `[1, substeps]`.
+    public var effectiveCollisionInterval: Int {
+        if globalContactWorlds > 0 || detectsContactsEverySubstep || (detectionSlack ?? 0) > 0 { return 1 }
+        if let explicit = collisionInterval { return min(max(explicit, 1), substeps) }
+        return substeps
+    }
+    /// Effective prepare cadence (`N_prep`) after applying safety guardrails and clamping to `effectiveCollisionInterval`.
+    public var effectivePrepareInterval: Int {
+        let requested = max(prepareInterval, 1)
+        guard requested > 1 else { return 1 }
+        let unsafe = (scene.constants["WIDE"] ?? 0) != 0
+            || (scene.constants["COMPL"] ?? 0) != 0
+            || (scene.constants["TORS"] ?? 0) != 0
+            || (scene.constants["ADHESION"] ?? 0) != 0
+            || (scene.constants["NPIN"] ?? 0) != 0
+            || (scene.constants["FMODE"] ?? 0) != 0
+            || (scene.constants["PINCH_BLOCKS"] ?? 0) != 0
+            || (detectionSlack ?? 0) > 0
+            || globalContactWorlds > 0
+        if unsafe { return 1 }
+        return min(requested, effectiveCollisionInterval)
+    }
     /// Whether the iteration count can change: a scene that starts friction at a fixed iteration
     /// compiles that iteration into its kernels.
     var iterationsAreAdjustable: Bool { true }
@@ -231,6 +261,7 @@ public final class ColoredSolver {
     let inFlight = DispatchSemaphore(value: ColoredSolver.framesInFlight)
     var stateBridge: ColoredStateBridge?
     var substepCount = 0
+    var prepBlockCount = 0
     var hadBodyWrenches = false
     private(set) var initialCoordinates: [Float] = []
     private(set) var initialRates: [Float] = []
@@ -255,7 +286,7 @@ public final class ColoredSolver {
     /// - Parameter keepsGPUWarm: hold the GPU at its working clock between frames (see
     ///   `GPUKeepWarm`). Without it a frame paced at display rate takes about three times longer.
     public init(scene: ColoredPackedScene, device: MTLDevice, keepsGPUWarm: Bool = true, batchWorlds: Int = 1) throws {
-        precondition(MemoryLayout<StepParameters>.stride == 160, "StepParameters must match StepParams in Common.metal")
+        precondition(MemoryLayout<StepParameters>.stride == 176, "StepParameters must match StepParams in Common.metal")
         var scene = scene
         // A smaller scan covers these articulations while leaving room for other worlds.
         if batchWorlds > 1, scene.constants["WIDE"] == 0,
@@ -286,6 +317,7 @@ public final class ColoredSolver {
         globalContactWorlds = Int(scene.constants["GLOBAL_CONTACT_WORLDS"] ?? 0)
         self.device = device
         substeps = scene.substeps
+        prepareInterval = max(Int(scene.constants["PREP_INTERVAL"] ?? 1), 1)
         frameDuration = 1 / scene.framesPerSecond
         iterations = scene.iterations
         gravityState = SteelGravityState(
@@ -1004,6 +1036,7 @@ public final class ColoredSolver {
     func encodeSubstep(
         _ substep: Int, parameterBuffer: MTLBuffer, parameterSlot slot: Int, into encoder: MTLComputeCommandEncoder
     ) {
+        let sched = substepAmortization(substep)
         writeParameters(slot: slot, substep: substep, into: parameterBuffer)
         substepCount += 1
         encoder.pushDebugGroup("substep \(substep + 1) of \(substeps)")
@@ -1011,6 +1044,7 @@ public final class ColoredSolver {
             encode(dispatch, substep: substep, parameterBuffer: parameterBuffer, parameterSlot: slot, into: encoder)
         }
         encoder.popDebugGroup()
+        if sched.prepLast { prepBlockCount += 1 }
     }
 
     /// Encodes and commits one frame; returns without waiting for the GPU. Blocks only when the
@@ -1078,6 +1112,7 @@ public final class ColoredSolver {
         chooseDispatchSizes()
         let block = frame % (Self.framesInFlight + 1)
         for substep in 0..<substeps {
+            let sched = substepAmortization(substep)
             let slot = block * ColoredScenePacker.Capacity.substeps + substep
             writeParameters(slot: slot, substep: substep)
             substepCount += 1
@@ -1094,6 +1129,7 @@ public final class ColoredSolver {
                 if let error = commands.error { throw error }
                 seconds[dispatch.stage, default: 0] += commands.gpuEndTime - commands.gpuStartTime
             }
+            if sched.prepLast { prepBlockCount += 1 }
         }
         recordObservationClock()
         frame += 1
@@ -1103,10 +1139,39 @@ public final class ColoredSolver {
         return seconds
     }
 
-    /// Per-frame detection dispatches only in the first substep. Adaptive detection dispatches
-    /// throughout the frame and skips work unless the solve requested it.
+    private func substepAmortization(_ substep: Int) -> (
+        doCollision: Bool, doPrepare: Bool, prepFirst: Bool, prepLast: Bool, prepFrozen: Bool,
+        blockLen: Int, colInterval: Int
+    ) {
+        let nCol = effectiveCollisionInterval
+        let nPrep = effectivePrepareInterval
+        let doCollision = (substep % nCol == 0) || globalContactWorlds > 0 || detectsContactsEverySubstep || (detectionSlack ?? 0) > 0
+        let doPrepare = doCollision || (substep % nPrep == 0)
+        let blockStart = max((substep / nCol) * nCol, (substep / nPrep) * nPrep)
+        let nextBoundary = min(substeps, (substep / nCol + 1) * nCol, (substep / nPrep + 1) * nPrep)
+        let blockLen = max(nextBoundary - blockStart, 1)
+        let prepFirst = substep == blockStart
+        let prepLast = substep == nextBoundary - 1
+        let prepFrozen = !prepFirst
+        return (doCollision, doPrepare, prepFirst, prepLast, prepFrozen, blockLen, nCol)
+    }
+
+    /// Per-frame or interval detection dispatches on `substep % N_col == 0`.
+    /// Frozen-prepare micro-steps (`N_prep > 1`) skip contact refresh/update and prepare stages.
     private func runs(_ stage: ColoredStage, inSubstep substep: Int) -> Bool {
-        substep == 0 || globalContactWorlds > 0 || detectsContactsEverySubstep || (detectionSlack ?? 0) > 0 || !stage.detectsContacts
+        let s = substepAmortization(substep)
+        if stage.detectsContacts { return s.doCollision }
+        if !s.doPrepare {
+            switch stage {
+            case .contactRefresh, .contactRefreshWide, .contactUpdate, .prepare, .prepareWide:
+                return false
+            case .solve, .solveWide:
+                return true
+            default:
+                return false
+            }
+        }
+        return true
     }
 
     /// Sizes the dispatches whose work the host cannot know while encoding, from the last frame
@@ -1414,10 +1479,13 @@ public final class ColoredSolver {
             maxDepenetration: scene.settings.maxDepenetration,
             substeps: substeps)
         var block = StepParameters(common: common, gravityMode: gravityState.modeWord)
+        let sched = substepAmortization(substep)
+        let prepFlags: UInt32 = (sched.doCollision ? 1 : 0) | 2 | (sched.prepFirst ? 4 : 0) | (sched.prepLast ? 8 : 0) | (sched.prepFrozen ? 16 : 0)
         block.substep = UInt32(substep)
         block.substeps = UInt32(substeps)
-        block.parity = UInt32(substepCount % 2)
+        block.parity = UInt32(prepBlockCount % 2)
         block.colorStep = UInt32(truncatingIfNeeded: substepCount)
+        block.amort = SIMD4<UInt32>(prepFlags, UInt32(sched.blockLen), UInt32(sched.colInterval), 0)
         block.phase = Float(phase)
         block.frameDt = Float(frameDuration)
         block.freeSpeedLimits = hasFreeSpeedLimits ? 1 : 0

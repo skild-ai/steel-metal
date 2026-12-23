@@ -31,6 +31,10 @@ let coloredUsage = """
       --no-keep-warm          let the GPU clock down between paced frames, to measure what that costs
       --contacts-every-substep
                               rebuild collision candidates at every substep
+      --collision-interval <n>
+                              detect contacts every n substeps (N_col; default: once per frame)
+      --mass-interval <n>     refresh articulation mass matrix every n substeps (N_mass; default: 1)
+      --prepare-interval <n>  freeze prepare across n micro-steps with linear gap advance (N_prep; default: 1)
       --detection-slack <x>   detect contacts again within a frame when a body strays x bounding
                               radii from its assumed path (default: once per frame only)
       --convergence-epsilon <x>
@@ -58,6 +62,9 @@ func runColoredBench(
     var sleepQuietTime: Double?
     var forceSleep = false
     var detectsContactsEverySubstep = false
+    var collisionInterval: Int?
+    var massInterval: Int?
+    var prepareInterval: Int?
     var worlds = 1, spacing: Double?, runsTask = false, instances = 0
     var tracked: (body: Int, path: String)?
     while !arguments.isEmpty {
@@ -94,6 +101,15 @@ func runColoredBench(
             tracked = (body, value())
         case "--no-keep-warm": keepWarm = false
         case "--contacts-every-substep": detectsContactsEverySubstep = true
+        case "--collision-interval":
+            guard let n = Int(value()), n >= 1 else { fail("--collision-interval must be >= 1") }
+            collisionInterval = n
+        case "--mass-interval":
+            guard let n = Int(value()), n >= 1 else { fail("--mass-interval must be >= 1") }
+            massInterval = n
+        case "--prepare-interval":
+            guard let n = Int(value()), n >= 1 else { fail("--prepare-interval must be >= 1") }
+            prepareInterval = n
         case "--detection-slack":
             guard let slack = Float(value()), slack.isFinite, slack > 0 else { fail("--detection-slack needs a positive number") }
             detectionSlack = slack
@@ -142,6 +158,8 @@ func runColoredBench(
             for issue in input.issues { FileHandle.standardError.write(Data("note: \(issue)\n".utf8)) }
             if let reduction { input.options.contactReductionPolicy = reduction }
             if let convergenceEpsilon { input.options.convergenceEpsilon = Double(convergenceEpsilon) }
+            if let massInterval { input.options.massMatrixInterval = massInterval }
+            if let prepareInterval { input.options.prepareInterval = prepareInterval }
             if forceSleep { input.options.sleeping = true }
             if let sleepMotionThreshold {
                 input.options.sleeping = true
@@ -159,6 +177,8 @@ func runColoredBench(
                     let solver = try ColoredSolver(scene: scene, device: device, keepsGPUWarm: false)
                     solver.detectionSlack = detectionSlack
                     solver.detectsContactsEverySubstep = detectsContactsEverySubstep
+                    solver.collisionInterval = collisionInterval
+                    if let prepareInterval { solver.prepareInterval = prepareInterval }
                     return solver
                 }
                 reportMemory()
@@ -192,6 +212,8 @@ func runColoredBench(
             reportMemory()
             solver.detectionSlack = detectionSlack
             solver.detectsContactsEverySubstep = detectsContactsEverySubstep
+            solver.collisionInterval = collisionInterval
+            if let prepareInterval { solver.prepareInterval = prepareInterval }
             var times: [Double] = [], track = Data()
             // The scene's task: where the tracked body of each copy starts, how high it gets.
             let document = source.document

@@ -508,7 +508,7 @@ struct Prepare {
             const uint root = load(&schedule[S_UF + n]);
             const uint flags = load(&schedule[S_UFF + root]);
             const float oldAge = sleep_initial_age(art[A_SLP + n * 4u], art[A_SLP + n * 4u + 1u] > 0.5f, flags);
-            const float age = sleep_advance_age(oldAge, params.dt, F_SLEEP_TIME, flags);
+            const float age = sleep_advance_age(oldAge, params.dt * float(max(params.amort.y, 1u)), F_SLEEP_TIME, flags);
             art[A_SLP + n * 4u] = age;
 #if SLEEP_MOTION
             if (n < NB) {

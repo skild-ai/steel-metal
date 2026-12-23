@@ -163,4 +163,53 @@ final class SteelColoredMassIntervalTests: XCTestCase {
         let radius: Float = 1 + dt * radialRate
         XCTAssertEqual(state.qd[0], dt * 3 / (4 + radius * radius), accuracy: 2e-5)
     }
+
+    func testUnifiedThreeLevelCadenceFreeBodyRestingAndGuardrails() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let box = SteelBody(mass: 1, inertia: F3(repeating: 0.1), shape: .box(F3(repeating: 0.1)), friction: 0.5)
+        var model = SteelModel(articulations: [SteelArticulation(bodies: [box], joints: [SteelJoint(type: .free, parent: -1, child: 0)])],
+                               worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        var initial = SteelState(model: model)
+        initial.q[2] = 0.25 // drop from 0.25m onto ground (resting COM z = 0.10m)
+
+        func runBox(collisionInterval: Int?, prepareInterval: Int) throws -> Float {
+            var options = SteelOptions()
+            options.prepareInterval = prepareInterval
+            options.iterations = 8
+            options.velocityIterations = 0
+            let input = try ColoredSceneInput(name: "box drop", model: model, state: initial, options: options,
+                                              frameDuration: 1.0 / 60.0, substeps: 4)
+            let packed = try ColoredScenePacker.pack(input)
+            let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+            solver.collisionInterval = collisionInterval
+            XCTAssertEqual(solver.effectiveCollisionInterval, collisionInterval ?? 4)
+            XCTAssertEqual(solver.effectivePrepareInterval, min(prepareInterval, solver.effectiveCollisionInterval))
+            try solver.advance(frames: 45, substeps: 4, dt: 1.0 / 240.0)
+            var out = initial
+            solver.download(into: &out)
+            XCTAssertTrue(out.q.allSatisfy { $0.isFinite })
+            XCTAssertTrue(out.qd.allSatisfy { $0.isFinite })
+            return out.q[2]
+        }
+
+        let zRef = try runBox(collisionInterval: 4, prepareInterval: 1)
+        let zPrep2 = try runBox(collisionInterval: 4, prepareInterval: 2)
+        let zPrep4 = try runBox(collisionInterval: 4, prepareInterval: 4)
+        let zCol2 = try runBox(collisionInterval: 2, prepareInterval: 2)
+        XCTAssertEqual(zRef, 0.1, accuracy: 0.015)
+        XCTAssertEqual(zPrep2, zRef, accuracy: 0.01)
+        XCTAssertEqual(zPrep4, zRef, accuracy: 0.015)
+        XCTAssertEqual(zCol2, zRef, accuracy: 0.01)
+
+        // Guardrail: contact compliance automatically falls back effectivePrepareInterval to 1.
+        var complOptions = SteelOptions()
+        complOptions.prepareInterval = 4
+        complOptions.contactCompliance = true
+        let complInput = try ColoredSceneInput(name: "box compl", model: model, state: initial, options: complOptions,
+                                               frameDuration: 1.0 / 60.0, substeps: 4)
+        let complPacked = try ColoredScenePacker.pack(complInput)
+        let complSolver = try ColoredSolver(scene: complPacked, device: device, keepsGPUWarm: false)
+        XCTAssertEqual(complSolver.effectivePrepareInterval, 1)
+    }
 }
