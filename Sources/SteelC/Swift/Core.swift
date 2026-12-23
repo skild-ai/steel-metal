@@ -1431,6 +1431,34 @@ final class SteelSimulation {
         }
     }
 
+    func setArticulationActivity(_ active: [Bool]) throws {
+        guard active.count == model.articulationCount else {
+            throw SteelCError.invalid(
+                "articulation activity mask has \(active.count) entries, expected \(model.articulationCount)")
+        }
+        switch backend {
+        case .serial(let serial, _):
+            try serial.setArticulationActivity(active)
+        case .colored(let colored):
+            try colored.setArticulationActivity(active, model: model)
+        }
+    }
+
+    func setBodyActive(_ body: Int, active: Bool) throws {
+        guard (0..<model.bodyCount).contains(body) else {
+            throw SteelCError.invalid("body index \(body) out of range 0..<\(model.bodyCount)")
+        }
+        switch backend {
+        case .serial(let serial, _):
+            try serial.setBodyActive(body, active: active)
+        case .colored(let colored):
+            let perWorld = max(linksPerWorld, 1)
+            let world = body / perWorld
+            let localBody = body % perWorld
+            try colored.solver.setBodyActive(localBody, active: active, world: world)
+        }
+    }
+
     func setContactRefreshSubsteps(_ count: Int) throws {
         guard count >= 1 else { throw SteelCError.invalid("contact refresh interval must be positive") }
         guard colored == nil else { throw Self.unsupportedColored("external contact refresh interval") }

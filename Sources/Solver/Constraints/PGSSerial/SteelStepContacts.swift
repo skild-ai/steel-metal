@@ -177,6 +177,7 @@ extension SteelMetalSolver {
             // Reused contacts stage ungated; the gate follows capture and each refresh.
             var stagingGate = detectionInterval > 1 && bStagedLocal != nil ? Float.infinity : options.contactGapGate
             encoder.setBytes(&stagingGate, length: MemoryLayout<Float>.stride, index: 22)
+            bind([bBodyActive], from: 23)
             dispatchPairs(externalContacts)
             predict(records.points)
             if options.contactReductionPolicy == .supportPolygon {
@@ -207,7 +208,7 @@ extension SteelMetalSolver {
                 bind([bodyAdhesion, staticAdhesion], from: 16)
             }
             if hasObservedRows { bind([bRowBlockMeta], from: 18) }
-            bind([modelBuffer("bodyResponds")], from: 19)
+            bind([modelBuffer("bodyResponds"), bBodyActive], from: 19)
             dispatchPairs(contacts)
             predict(nil)
             if options.contactReductionPolicy == .spatialExtremes {

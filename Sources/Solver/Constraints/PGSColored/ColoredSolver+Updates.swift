@@ -303,4 +303,167 @@ extension ColoredSolver {
             memset(warm + record + 8, 0, 3 * 4)
         }
     }
+
+    // MARK: - Runtime Activation (Newton PR #6127)
+
+    private static let bodyInactiveFlagBit: UInt32 = 8
+
+    /// Number of packed multi-link articulations (`NA`). Free-body-only scenes have `0`.
+    public var articulationCount: Int { Int(scene.constants["NA"] ?? 0) }
+
+    /// Per-body runtime active mask in `world`.
+    public func bodyActive(world: Int = 0) -> [Bool] {
+        precondition((0..<batchWorlds).contains(world), "world index out of range")
+        let records = sceneFloatRecords(world)
+        return (0..<scene.bodyCount).map { body in
+            (UInt32(records[bodyTable + body * 8 + 7].w) & Self.bodyInactiveFlagBit) == 0
+        }
+    }
+
+    /// Per-articulation runtime active mask in `world`.
+    /// When `articulationCount == 0` (all free bodies), returns per-body active flags.
+    public func articulationActive(world: Int = 0) -> [Bool] {
+        let na = articulationCount
+        guard na > 0 else { return bodyActive(world: world) }
+        precondition((0..<batchWorlds).contains(world), "world index out of range")
+        let records = sceneFloatRecords(world)
+        var result = Array(repeating: false, count: na)
+        for body in 0..<scene.bodyCount {
+            let art = Int(records[bodyTable + body * 8].z)
+            if art >= 0 && art < na && (UInt32(records[bodyTable + body * 8 + 7].w) & Self.bodyInactiveFlagBit) == 0 {
+                result[art] = true
+            }
+        }
+        return result
+    }
+
+    /// Place a free body at a new world frame pose (and optional COM twist) without rebuilding pipelines.
+    public func setBodyPose(
+        _ body: Int,
+        position: SIMD3<Float>,
+        rotation: Quat,
+        twist: SteelBodyTwist? = nil,
+        world: Int = 0
+    ) {
+        precondition((0..<scene.bodyCount).contains(body), "body index outside scene")
+        precondition((0..<batchWorlds).contains(world), "world index out of range")
+        waitUntilIdle()
+        let q = rotation.normalized
+        let com = position + q.act(centreOfMass(body, world: world))
+        let pose = worldContents(poses, world).assumingMemoryBound(to: SIMD4<Float>.self)
+        pose[body * 2] = SIMD4(com, 0)
+        pose[body * 2 + 1] = q.vector
+        if let twist {
+            let vel = worldContents(buffers[.twists]!, world).assumingMemoryBound(to: SIMD4<Float>.self)
+            vel[body * 2] = SIMD4(twist.linear, 0)
+            vel[body * 2 + 1] = SIMD4(twist.angular, 0)
+        }
+        let counters = worldContents(buffers[.counters]!, world).assumingMemoryBound(to: UInt32.self)
+        counters[3] = 1
+    }
+
+    /// Activate or deactivate a single body at runtime without rebuilding Metal pipelines
+    /// or resizing GPU buffers.
+    public func setBodyActive(_ body: Int, active: Bool, world: Int? = nil) throws {
+        guard (0..<scene.bodyCount).contains(body) else {
+            throw ColoredSolverError.scene("invalid body index \(body) for setBodyActive")
+        }
+        try applyBodyActivityUpdates([(body, active)], world: world)
+    }
+
+    /// Activate or deactivate all bodies in a single articulation at runtime.
+    /// In free-body-only scenes (`articulationCount == 0`), `index` addresses body `index`.
+    public func setArticulationActive(_ index: Int, active: Bool, world: Int? = nil) throws {
+        let na = articulationCount
+        if na == 0 {
+            try setBodyActive(index, active: active, world: world)
+            return
+        }
+        guard (0..<na).contains(index) else {
+            throw ColoredSolverError.scene("invalid articulation index \(index) for setArticulationActive")
+        }
+        let records = sceneFloatRecords(world ?? 0)
+        var updates: [(Int, Bool)] = []
+        for body in 0..<scene.bodyCount where Int(records[bodyTable + body * 8].z) == index {
+            updates.append((body, active))
+        }
+        try applyBodyActivityUpdates(updates, world: world)
+    }
+
+    /// Activate or deactivate articulations using a boolean mask.
+    /// Accepts `articulationCount` entries when `articulationCount > 0`, or `scene.bodyCount`
+    /// entries for free-body-only scenes (`articulationCount == 0`).
+    public func setArticulationActivity(_ active: [Bool], world: Int? = nil) throws {
+        let na = articulationCount
+        if na == 0 {
+            guard active.count == scene.bodyCount else {
+                throw ColoredSolverError.scene(
+                    "setArticulationActivity requires \(scene.bodyCount) entries, got \(active.count)")
+            }
+            try applyBodyActivityUpdates(active.enumerated().map { ($0.offset, $0.element) }, world: world)
+            return
+        }
+        guard active.count == na else {
+            throw ColoredSolverError.scene(
+                "setArticulationActivity requires \(na) entries, got \(active.count)")
+        }
+        let records = sceneFloatRecords(world ?? 0)
+        var updates: [(Int, Bool)] = []
+        for body in 0..<scene.bodyCount {
+            let art = Int(records[bodyTable + body * 8].z)
+            if art >= 0 && art < na {
+                updates.append((body, active[art]))
+            }
+        }
+        try applyBodyActivityUpdates(updates, world: world)
+    }
+
+    private func applyBodyActivityUpdates(_ updates: [(Int, Bool)], world: Int?) throws {
+        let affected = try steelResolveEditWorlds(
+            world,
+            worldCount: batchWorlds,
+            errorFactory: { ColoredSolverError.scene($0) },
+            message: "invalid world for runtime activation update")
+        waitUntilIdle()
+        if world != nil { try separateSceneFloatPlanes() }
+        var changedBodies = Set<Int>()
+        for plane in perWorldSceneFloats ? affected : [0] {
+            let records = sceneFloatRecords(plane)
+            for (body, active) in updates {
+                let idx = bodyTable + body * 8 + 7
+                let oldFlags = UInt32(records[idx].w)
+                let newFlags = active ? (oldFlags & ~Self.bodyInactiveFlagBit) : (oldFlags | Self.bodyInactiveFlagBit)
+                if newFlags != oldFlags {
+                    records[idx].w = Float(newFlags)
+                    changedBodies.insert(body)
+                }
+            }
+        }
+        guard !changedBodies.isEmpty else { return }
+        for batch in affected {
+            // Force broadphase re-detection on the next step so contacts are cleanly rebuilt/removed.
+            let counters = worldContents(buffers[.counters]!, batch).assumingMemoryBound(to: UInt32.self)
+            counters[3] = 1
+            // Invalidate mass refresh schedule.
+            if let offset = scene.constants["A_MASS_DT"] {
+                let art = worldContents(buffers[.articulations]!, batch).assumingMemoryBound(to: Float.self)
+                memset(art + Int(offset), 0, Int(scene.constants["NA"] ?? 0) * MemoryLayout<Float>.stride)
+            }
+            // Clear stale warm-start and friction patch history for changed bodies.
+            invalidateContactHistory(SteelEditedContactHistory(source: nil), batch: batch)
+            // Wake sleep nodes for any changed bodies.
+            if scene.constants["SLEEP"] == 1 {
+                let records = sceneFloatRecords(batch)
+                let art = worldContents(buffers[.articulations]!, batch).assumingMemoryBound(to: Float.self)
+                let sleep = observationConstant("A_SLP")
+                for body in changedBodies {
+                    let articulation = Int(records[bodyTable + body * 8].z)
+                    let node = articulation >= 0 ? scene.bodyCount + articulation : body
+                    art[sleep + node * 4] = 0
+                    art[sleep + node * 4 + 1] = 0
+                    art[sleep + node * 4 + 3] = 1
+                }
+            }
+        }
+    }
 }

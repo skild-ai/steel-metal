@@ -602,6 +602,9 @@ struct Prepare {
         return ids.words.x;
     }
     bool pair_asleep(int a, int b) const {
+        if (bodies().is_inactive(a) || bodies().is_inactive(b)) {
+            return true;
+        }
         if (SLEEP == 0u) {
             return false;
         }
@@ -1892,6 +1895,13 @@ struct Prepare {
     void prepare_articulation(uint a) {
         device float* art = links.art;
         const uint4 info = links.articulation(a);
+        if (info.y > 0u && bodies().is_inactive(links.link_body(info.x))) {
+            for (uint k = 0; k < info.w; k++) {
+                art[A_QD + info.z + k] = 0.0f;
+                art[A_QDH + info.z + k] = 0.0f;
+            }
+            return;
+        }
         if (VLIM_ON == 1u) {
             // Scale the scalar dof velocities so the most exceeded limit is met. Driven dofs are
             // left to the fused clamp when drives are rows.

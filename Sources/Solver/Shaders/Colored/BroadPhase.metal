@@ -247,6 +247,9 @@ struct BroadPhase {
         if (body_i == body_j) {
             return;
         }
+        if (bodies.is_inactive(body_i) || bodies.is_inactive(body_j)) {
+            return;
+        }
         if (bodies.is_fixed(body_i) && bodies.is_fixed(body_j)) {
             return;
         }

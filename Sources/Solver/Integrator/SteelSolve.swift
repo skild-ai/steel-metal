@@ -73,6 +73,7 @@ extension SteelCPUSolver {
             }
             let a = Int(pairBodyA[pair])
             let bRaw = Int(pairBodyB[pair])
+            guard bodyActive[a], (bRaw < 0 || bodyActive[bRaw]) else { continue }
             guard steelContactCanRespond(a, bRaw, bodyHasResponseDof) else { continue }
             let identityBase = pair * 8
             let world = Int(model.bodyWorld[a])
@@ -263,6 +264,8 @@ extension SteelCPUSolver {
                 }
             }
             guard
+                (bodyA < 0 || bodyActive[bodyA]),
+                (bodyB < 0 || bodyActive[bodyB]),
                 steelContactCanRespond(
                     bodyA, bodyB, bodyHasResponseDof)
             else {
@@ -1287,6 +1290,7 @@ extension SteelCPUSolver {
             let follower = mimic.followerDof
             let leader = mimic.leaderDof
             let a = articulationOfDof[follower], b = articulationOfDof[leader]
+            guard articulationActive[a] && articulationActive[b] else { continue }
             let world = Int(model.articulationWorld[a])
             let aStart = Int(model.articulationDofStart[a]), bStart = Int(model.articulationDofStart[b])
             let bSlot = a == b ? 0 : 1
@@ -1309,6 +1313,7 @@ extension SteelCPUSolver {
             guard type.hasScalarCoordinates else { continue }
             let ds = Int(model.jointQdStart[j]), cs = Int(model.jointQStart[j])
             let art = Int(model.jointArticulation[j])
+            guard articulationActive[art] else { continue }
             let w = Int(model.articulationWorld[art])
             let artBase = Int(model.articulationDofStart[art])
             let artWidth = model.articulationDofCount[art]
@@ -1342,6 +1347,8 @@ extension SteelCPUSolver {
         for j in 0..<model.jointCount {
             let type = SteelJointType(rawValue: model.jointType[j])!
             guard type.hasScalarCoordinates else { continue }
+            let art = Int(model.jointArticulation[j])
+            guard articulationActive[art] else { continue }
             let ds = Int(model.jointQdStart[j]), cs = Int(model.jointQStart[j])
             for d in ds..<Int(model.jointQdStart[j + 1]) {
                 let cap = model.effortLimit[d]
@@ -1380,6 +1387,7 @@ extension SteelCPUSolver {
             let type = SteelJointType(rawValue: model.jointType[j])!
             guard type.hasScalarCoordinates || type == .ball else { continue }
             let art = Int(model.jointArticulation[j])
+            guard articulationActive[art] else { continue }
             let world = Int(model.articulationWorld[art])
             let base = Int(model.articulationDofStart[art])
             for d in Int(model.jointQdStart[j])..<Int(model.jointQdStart[j + 1]) {
@@ -1417,6 +1425,7 @@ extension SteelCPUSolver {
                 guard !closureBroken[c], model.closureIsInitiallyEnabled(c) else { continue }
                 let bodyA = Int(model.closureBodyA[c])
                 let bodyB = Int(model.closureBodyB[c])
+                guard (bodyA < 0 || bodyActive[bodyA]) && (bodyB < 0 || bodyActive[bodyB]) else { continue }
                 if options.closureWarmStart {
                     for a in 0..<6 {
                         var direction = F3.zero
@@ -1885,6 +1894,7 @@ extension SteelCPUSolver {
             let ds = Int(model.jointQdStart[j])
             let de = Int(model.jointQdStart[j + 1])
             let art = Int(model.jointArticulation[j])
+            guard articulationActive[art] else { continue }
             let w = Int(model.articulationWorld[art])
             let artBase = Int(model.articulationDofStart[art])
             let artWidth = Int(model.articulationDofCount[art])

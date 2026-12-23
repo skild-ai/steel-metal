@@ -265,6 +265,7 @@ struct Bodies {
         return body < 0 ? 1e30f : scene_f[SF_PATCH_RADIUS + (NS + uint(body)) / 4u][(NS + uint(body)) % 4u];
     }
     uint flags(int body) const { return body < 0 ? 0u : uint(scene_f[record(body) + 7].w); }
+    bool is_inactive(int body) const { return body >= 0 && (flags(body) & 8u) != 0u; }
     // Angular damping, linear speed cap, angular speed cap, depenetration speed cap (< 0: none).
     float4 limits(int body) const {
         const uint o = record(body);

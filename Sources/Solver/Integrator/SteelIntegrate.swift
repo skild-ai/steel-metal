@@ -74,8 +74,13 @@ extension SteelCPUSolver {
         }
 
         for j in 0..<model.jointCount {
-            let type = SteelJointType(rawValue: model.jointType[j])!
+            let art = Int(model.jointArticulation[j])
             let ds = Int(model.jointQdStart[j])
+            if !articulationActive[art] {
+                for d in ds..<Int(model.jointQdStart[j + 1]) { state.qd[d] = 0 }
+                continue
+            }
+            let type = SteelJointType(rawValue: model.jointType[j])!
             let cs = Int(model.jointQStart[j])
             if model.jointIsPrescribed(j) { continue }
             switch type {
@@ -333,7 +338,7 @@ extension SteelCPUSolver {
         guard !speedLimitedArticulations.isEmpty else { return }
         let fused = options.fuseJointVelocityLimits && options.velocityLimitActivationFraction.isFinite
             && closureDirectPlan == nil
-        for art in speedLimitedArticulations {
+        for art in speedLimitedArticulations where articulationActive[art] {
             let joints = Int(model.articulationJointStart[art])..<Int(model.articulationJointStart[art + 1])
             func eligible(_ d: Int) -> Bool {
                 !(fused && !model.clampsExplicitDriveEffort[d] && model.effortLimit[d].isFinite

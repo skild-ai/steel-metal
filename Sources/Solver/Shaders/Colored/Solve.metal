@@ -2517,6 +2517,11 @@ struct Solve {
             }
             float3 v = body_twist[b * 2u].xyz, w = body_twist[b * 2u + 1u].xyz;
             const uint flags = table.flags(int(b));
+            if ((flags & 8u) != 0u) {
+                twists[b * 2u] = float4(0);
+                twists[b * 2u + 1u] = float4(0);
+                continue;
+            }
             const bool kinematic = (flags & 1u) != 0u;
             if (kinematic && (flags & 4u) == 0u) continue;
             const float damping = kinematic ? 1.0f : max(1.0f - table.limits(int(b)).x * dt, 0.0f);
@@ -2543,8 +2548,13 @@ struct Solve {
         const Bodies table = bodies();
         const float dt = params.dt;
         for (uint i = worker; i < ND; i += solve_threads) {
+            const uint linkFlags = table.flags(links.link_body(uint(links.dof_limit(i).w)));
+            if ((linkFlags & 8u) != 0u) {
+                art[A_QD + i] = 0.0f;
+                continue;
+            }
 #if PRESCRIBED_JOINTS
-            if ((table.flags(links.link_body(uint(links.dof_limit(i).w))) & 1u) != 0u) continue;
+            if ((linkFlags & 1u) != 0u) continue;
 #endif
             art[A_QD + i] = joint_rate[i];
             if (VELITERS > 0u) {
@@ -2576,6 +2586,9 @@ struct Solve {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint a = worker; a < NA; a += solve_threads) {
             const uint4 info = links.articulation(a);
+            if (info.y > 0u && table.is_inactive(links.link_body(info.x))) {
+                continue;
+            }
             for (uint k = 0; k < info.y; k++) {
                 const uint link = info.x + k;
                 const uint qs = A_Q + links.link_coordinate(link), d = links.link_dof(link);

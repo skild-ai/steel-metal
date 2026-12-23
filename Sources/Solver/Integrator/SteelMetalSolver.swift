@@ -652,8 +652,12 @@ public final class SteelMetalSolver {
     var bClosureMotion: MTLBuffer?
     var constraintAccounting: MTLBuffer?
     var bRunDiagnostics: MTLBuffer
-    /// The integrator skips articulations marked asleep.
+    /// The integrator skips articulations marked asleep (bit 0) or inactive (bit 1).
     let bArtAsleep, bSleepState, bSleepQuietPose: MTLBuffer
+    /// Per-body runtime activation mask (1 = active, 0 = inactive).
+    let bBodyActive: MTLBuffer
+    public internal(set) var articulationActive: [Bool]
+    public internal(set) var bodyActive: [Bool]
     let updateSleep, updateSleepTG: MTLComputePipelineState
     private var hadSleepEnabled = false
     var bClosureRowStart, bClosureFactors: MTLBuffer
@@ -1731,6 +1735,9 @@ public final class SteelMetalSolver {
         bArtAsleep = makeZeros(count: max(model.articulationCount, 1), stride: 4)
         bSleepState = makeZeros(count: max(model.articulationCount, 1), stride: 16)
         bSleepQuietPose = makeZeros(count: max(model.bodyCount, 1), stride: 32)
+        bBodyActive = makeBuf(Array(repeating: UInt32(1), count: max(model.bodyCount, 1)))
+        articulationActive = Array(repeating: true, count: model.articulationCount)
+        bodyActive = Array(repeating: true, count: model.bodyCount)
         bModel["sleepNodes"] = makeBuf(model.sleepNodes)
         let pairWorkCapacity = max(warmPairCapacity, 1)
         let pairRowEntries = pairWorkCapacity * (capacity.constraintFamilies == nil ? 1 : 2)

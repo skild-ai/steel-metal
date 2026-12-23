@@ -38,6 +38,9 @@ inline Twist free_body_velocity(uint b, device const float4* twists, device cons
     // disabled and sleeping bodies.
     const bool asleep = SLEEP && art[A_SLP + b * 4u + 1u] > 0.5f;
     const uint flags = table.flags(int(b));
+    if ((flags & 8u) != 0u) {
+        return Twist{float3(0), float3(0)};
+    }
 #if HAS_FREE_ARMATURE
     const FreeRotor rotor = free_rotor(table, int(b));
 #endif
