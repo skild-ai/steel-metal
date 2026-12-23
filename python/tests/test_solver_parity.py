@@ -22,7 +22,7 @@ def test_contact_supports_the_tip_of_a_160_joint_chain(mode):
         for i in range(depth)
     ])
     with sm.Sim(model, 1, solve_mode=mode, dt=dt,
-                contact_regularization=0.,
+                contact_hertz=0.,
                 observables=("contact_f",)) as sim:
         sim.step(4)
         # The freely extending joints let every other body fall. The ground
@@ -89,7 +89,7 @@ def test_python_contact_law_and_tensile_force(law):
     model = sm.Model(gravity=(0, 0, .5), ground=sm.Ground(adhesion=2.0))
     model.add_articulation([sm.Link(joint="free", shape=sm.Sphere(.1), inertia=(.1, .1, .1),
                                     parent_anchor=sm.Pose(position=(0, 0, .1)))])
-    with sm.Sim(model, 1, dt=.005, friction_law=law, contact_regularization=0) as sim:
+    with sm.Sim(model, 1, dt=.005, friction_law=law, contact_hertz=0) as sim:
         for _ in range(40):
             sim.step(1)
         assert abs(float(sim.body_position.numpy()[0, 0, 2]) - .1) < .001
@@ -554,7 +554,7 @@ def test_contact_observation_balances_weight(mode):
         sm.Link(joint="free", mass=2, inertia=(.1, .1, .1), shape=sm.Sphere(.1),
                 parent_anchor=sm.Pose(position=(0, 0, .1)))])
     with sm.Sim(model, 1, solve_mode=mode, observables=["contact_f"],
-                contact_regularization=0, dt=1/240) as sim:
+                contact_hertz=0, dt=1/240) as sim:
         sim.step(4)
         contacts = sim.contact_forces
         assert len(contacts) > 0
@@ -987,13 +987,19 @@ def test_live_joint_friction(mode):
 
 
 @pytest.mark.parametrize("option", [
-    "contact_regularization", "sleep_quiet_time", "contact_warmstart_decay",
+    "contact_hertz", "contact_damping_ratio", "sleep_quiet_time", "contact_warmstart_decay",
     "mass_matrix_relative_load",
 ])
 def test_negative_one_float_override_is_rejected(option):
     model = sm.Model().add_articulation([sm.Link(joint="free", shape=sm.Sphere(.05))])
     with pytest.raises(sm.InvalidArgumentError):
         sm.Sim(model, 1, **{option: -1.0})
+
+
+def test_contact_regularization_is_rejected():
+    model = sm.Model().add_articulation([sm.Link(joint="free", shape=sm.Sphere(.05))])
+    with pytest.raises(sm.InvalidArgumentError, match="contact_regularization"):
+        sm.Sim(model, 1, contact_regularization=0.0)
 
 
 def test_bool_rejected_for_integer_solver_options():

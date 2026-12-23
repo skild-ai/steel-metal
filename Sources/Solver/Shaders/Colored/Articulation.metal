@@ -294,10 +294,13 @@ struct Articulations {
 #endif
         return DRIVE_ROWS == 1u;
     }
+    bool dof_has_positive_drive(uint dof) const {
+        const float4 drive = dof_drive(dof);
+        return (drive.y > 0 || drive.z > 0) && (params.dt * params.dt * drive.y + params.dt * drive.z) > 0.0f;
+    }
     // A dof whose velocity limit rides the fused drive clamp.
     bool dof_is_fused(uint dof) const {
-        const float4 drive = dof_drive(dof);
-        return dof_drives_as_row(dof) && FUSE_VLIM == 1u && (drive.y > 0 || drive.z > 0);
+        return dof_drives_as_row(dof) && FUSE_VLIM == 1u && dof_has_positive_drive(dof);
     }
 
     // Articulation record: first link, link count, first dof, dof count.

@@ -742,6 +742,12 @@ public enum ColoredScenePacker {
             throw ColoredSceneError.unsupported("shape adhesion must be finite and non-negative [N]")
         }
         let hasContactHertz = (options.contactHertz ?? 0) > 0
+        if options.contactSurfaceNormalVelocity {
+            throw ColoredSceneError.unsupported("contact_surface_normal_velocity is not supported: steel-metal has no surface-velocity input buffer")
+        }
+        if options.scaleSaturatedDrives && options.massMatrixInterval > 1 {
+            throw ColoredSceneError.unsupported("scaleSaturatedDrives (drive_mode=\"scaled\") requires massMatrixInterval == 1")
+        }
         if adhesive && (options.sleeping || options.compliance || hasContactHertz
                         || torsion) {
             throw ColoredSceneError.unsupported("adhesion requires sleeping, contact compliance, contact_hertz and torsion patches to be disabled")

@@ -147,6 +147,12 @@ extension SteelModel {
         if let cap = options.speculativeContactGapMax, !cap.isFinite || cap < 0 { return "speculative_contact_gap_max must be finite and nonnegative" }
         if let reason = options.contactPreparationError { return reason }
         if options.massMatrixInterval < 1 { return "update_mass_matrix_interval must be >= 1" }
+        if options.scaleSaturatedDrives && options.massMatrixInterval > 1 {
+            return "scaleSaturatedDrives (drive_mode=\"scaled\") requires massMatrixInterval == 1"
+        }
+        if options.contactSurfaceNormalVelocity {
+            return "contact_surface_normal_velocity is not supported: steel-metal has no surface-velocity input buffer"
+        }
         if options.propagationInterval < 1 || options.propagationInterval > Int(UInt32.max) {
             return "propagation_interval must be in 1...\(UInt32.max)"
         }

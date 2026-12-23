@@ -1879,9 +1879,8 @@ struct Prepare {
                 }
             }
             art[A_LG + d] = on ? 1.0f : 0.0f;
-            const float4 drive = links.dof_drive(d);
             const bool row =
-                on || links.dof_passive(d).y > 0 || JFL == 1u || (links.dof_drives_as_row(d) && (drive.y > 0 || drive.z > 0));
+                on || links.dof_passive(d).y > 0 || JFL == 1u || (links.dof_drives_as_row(d) && links.dof_has_positive_drive(d));
             if (row && (links.dof_is_scalar(d) || links.link_type(uint(limit.w)) == JT_BALL || on)) {
                 art[A_RL + info.z + listed] = float(d);
                 listed++;
@@ -2128,9 +2127,9 @@ struct Prepare {
         threadgroup_barrier(mem_flags::mem_device);
 #endif
         for (uint d = worker; d < ND; d += PWG) {
-            const float4 limit = links.dof_limit(d), drive = links.dof_drive(d), passive = links.dof_passive(d);
+            const float4 limit = links.dof_limit(d), passive = links.dof_passive(d);
             if (limit.z > 0.5f || passive.y > 0 || passive.z >= 0 || scene_f[SF_DOF + d * 5u + 3u].w > 0
-                || (links.dof_drives_as_row(d) && (drive.y > 0 || drive.z > 0))) {
+                || (links.dof_drives_as_row(d) && links.dof_has_positive_drive(d))) {
                 const uint link = uint(limit.w);
                 art[A_HINV + d] = links.inverse_inertia_diagonal(link, d - links.link_dof(link));
             }
@@ -3563,8 +3562,7 @@ struct Prepare {
                 return active ? request(0u, 1u) : 0u;
             }
             if (k == 2u) {
-                const float4 drive = links.dof_drive(d);
-                return links.dof_drives_as_row(d) && (drive.y > 0 || drive.z > 0) ? request(0u, 1u) : 0u;
+                return links.dof_drives_as_row(d) && links.dof_has_positive_drive(d) ? request(0u, 1u) : 0u;
             }
             const float friction = links.dof_passive(d).y + (JFL ? links.art[A_JFL + d] : 0.0f);
             return (links.dof_is_scalar(d) || kind == JT_BALL) && friction > 0 ? request(0u, 1u) : 0u;

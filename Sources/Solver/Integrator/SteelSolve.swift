@@ -2167,6 +2167,9 @@ extension SteelCPUSolver {
 
     func computeRhs(dt: Float) {
         let steelBias = options.impactModel == .steelBias
+        let contactBeta = options.resolvedContactImpedance(
+            dt: dt, iterations: options.iterations, velocityIterations: options.velocityIterations
+        ).contactBeta
         for w in 0..<model.worldCount {
             let r = rows[w]
             for i in 0..<r.count {
@@ -2185,11 +2188,7 @@ extension SteelCPUSolver {
                     if phi < 0 {
                         // Clamp the recovery bias: a late-detected deep
                         // penetration must not convert into a launch.
-                        let rowBeta = contact
-                            ? options.resolvedContactImpedance(
-                                dt: dt, iterations: options.iterations,
-                                velocityIterations: options.velocityIterations).contactBeta
-                            : options.beta
+                        let rowBeta = contact ? contactBeta : options.beta
                         let recovery = rowBeta * phi / dt
                         rhs += contact ? max(recovery, -r.depenetration[i]) : recovery
                     } else {

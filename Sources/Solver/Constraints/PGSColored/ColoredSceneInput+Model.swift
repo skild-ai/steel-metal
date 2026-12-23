@@ -30,6 +30,12 @@ extension ColoredSceneInput {
         if let reason = model.mimicUnsupportedReason() ?? model.passiveMaterialUnsupportedReason() {
             throw ColoredSceneError.unsupported(reason)
         }
+        if solver.contactSurfaceNormalVelocity {
+            throw ColoredSceneError.unsupported("contact_surface_normal_velocity is not supported: steel-metal has no surface-velocity input buffer")
+        }
+        if solver.scaleSaturatedDrives && solver.massMatrixInterval > 1 {
+            throw ColoredSceneError.unsupported("scaleSaturatedDrives (drive_mode=\"scaled\") requires massMatrixInterval == 1")
+        }
         try state.validateInput(for: model)
         self.init(name: name)
         sharedBodies = model.bodyCount

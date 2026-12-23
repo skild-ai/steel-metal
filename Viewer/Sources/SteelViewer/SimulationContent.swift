@@ -145,7 +145,8 @@ public struct SimulationContent {
         options = SteelOptions()
         options.iterations = scene.iterations
         options.velocityIterations = Int(scene.options.velocityIterations)
-        options.contactRegularization = scene.options.compliance ? 0 : Float(scene.options.regularization)
+        options.contactHertz = scene.options.compliance ? nil : scene.options.contactHertz.map(Float.init)
+        options.contactDampingRatio = Float(scene.options.contactDampingRatio)
         capacity = SteelCapacity()
         frameDt = Float(1 / scene.framesPerSecond)
         substeps = scene.substeps
@@ -230,7 +231,7 @@ public struct SimulationContent {
                 solver.detectsContactsEverySubstep = detectsContactsEverySubstep
                 guard solver.setOptions(settings.options(loaded: options)) else {
                     throw ViewerError.invalidArgument(
-                        "\(name) cannot apply those solver options in colored mode (velocity iterations, delayed friction start, or regularization with compliance/adhesion/coupled friction)"
+                        "\(name) cannot apply those solver options in colored mode (velocity iterations, delayed friction start, or Hertz contact impedance with compliance/adhesion/coupled friction)"
                     )
                 }
                 _ = solver.setGravity(gravity * settings.gravityScale)

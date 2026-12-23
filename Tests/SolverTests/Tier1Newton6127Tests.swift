@@ -35,7 +35,7 @@ final class Tier1Newton6127Tests: XCTestCase {
         XCTAssertLessThan(imp.contactBeta, 1.0)
         XCTAssertGreaterThan(imp.contactImpedance, 0.0)
 
-        func settledHeightCPU(mass: Float) -> Float {
+        func settledDepthCPU(mass: Float) -> Float {
             let (model, initState) = makeSingleBoxModel(mass: mass, height: 0.105)
             var o = SteelOptions()
             o.iterations = 12
@@ -46,28 +46,104 @@ final class Tier1Newton6127Tests: XCTestCase {
             for _ in 0..<240 {
                 solver.step(&state, dt: 1.0 / 240.0)
             }
-            return state.q[2]
+            return 0.1 - state.q[2]
         }
 
-        let zLight = settledHeightCPU(mass: 1.0)
-        let zHeavy = settledHeightCPU(mass: 100.0)
-        XCTAssertEqual(zLight, zHeavy, accuracy: 5e-4, "contact_hertz settling must be mass-independent")
-        XCTAssertGreaterThan(zLight, 0.095, "box must remain supported above ground")
-        XCTAssertLessThan(zLight, 0.102, "box must settle near contact surface")
-
-        // Verify Serial Metal agrees with CPU on 100 kg box.
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let (model, initState) = makeSingleBoxModel(mass: 100.0, height: 0.105)
-        var o = SteelOptions()
-        o.iterations = 12
-        o.contactHertz = 30.0
-        o.contactDampingRatio = 1.0
-        let metal = try SteelMetalSolver(model: model, options: o, device: device)
-        var st = initState
-        metal.upload(st)
-        try metal.run(steps: 240, dt: 1.0 / 240.0)
-        metal.download(into: &st)
-        XCTAssertEqual(st.q[2], zHeavy, accuracy: 1e-3, "Serial Metal contactHertz must match CPU")
+        func settledDepthSerialMetal(mass: Float) throws -> Float {
+            let (model, initState) = makeSingleBoxModel(mass: mass, height: 0.105)
+            var o = SteelOptions()
+            o.iterations = 12
+            o.contactHertz = 30.0
+            o.contactDampingRatio = 1.0
+            let metal = try SteelMetalSolver(model: model, options: o, device: device)
+            var st = initState
+            metal.upload(st)
+            try metal.run(steps: 240, dt: 1.0 / 240.0)
+            metal.download(into: &st)
+            return 0.1 - st.q[2]
+        }
+
+        func settledDepthColoredMetal(mass: Float) throws -> Float {
+            let (model, initState) = makeSingleBoxModel(mass: mass, height: 0.105)
+            var o = SteelOptions()
+            o.iterations = 12
+            o.contactHertz = 30.0
+            o.contactDampingRatio = 1.0
+            let input = try ColoredSceneInput(
+                name: "Hertz box", model: model, state: initState, options: o,
+                frameDuration: 1.0 / 240.0, substeps: 1)
+            let packed = try ColoredScenePacker.pack(input)
+            let colored = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+            for _ in 0..<240 {
+                let cmd = try colored.step()
+                cmd.waitUntilCompleted()
+                if let error = cmd.error { throw error }
+            }
+            var q = initState.q, qd = initState.qd
+            colored.readJointState(coordinates: &q, rates: &qd)
+            return 0.1 - q[2]
+        }
+
+        let depthCPULight = settledDepthCPU(mass: 1.0)
+        let depthCPUHeavy = settledDepthCPU(mass: 100.0)
+        XCTAssertGreaterThan(depthCPULight, 100e-6, "CPU Hertz contact must produce nonzero soft settling (> 100 um)")
+        XCTAssertGreaterThan(depthCPUHeavy, 100e-6, "CPU Hertz contact must produce nonzero soft settling (> 100 um)")
+        XCTAssertEqual(depthCPULight, depthCPUHeavy, accuracy: 15e-6, "CPU contact_hertz settling must be mass-independent within 15 um")
+
+        let depthSerialLight = try settledDepthSerialMetal(mass: 1.0)
+        let depthSerialHeavy = try settledDepthSerialMetal(mass: 100.0)
+        XCTAssertGreaterThan(depthSerialLight, 100e-6, "Serial Metal Hertz contact must settle > 100 um")
+        XCTAssertEqual(depthSerialLight, depthSerialHeavy, accuracy: 15e-6, "Serial Metal contact_hertz settling must be mass-independent within 15 um")
+        XCTAssertEqual(depthSerialHeavy, depthCPUHeavy, accuracy: 15e-6, "Serial Metal contact_hertz must match CPU within 15 um")
+
+        let depthColoredLight = try settledDepthColoredMetal(mass: 1.0)
+        let depthColoredHeavy = try settledDepthColoredMetal(mass: 100.0)
+        XCTAssertGreaterThan(depthColoredLight, 100e-6, "Colored Metal Hertz contact must settle > 100 um")
+        XCTAssertEqual(depthColoredLight, depthColoredHeavy, accuracy: 15e-6, "Colored Metal contact_hertz settling must be mass-independent within 15 um")
+        XCTAssertEqual(depthColoredHeavy, depthCPUHeavy, accuracy: 15e-6, "Colored Metal contact_hertz must match CPU within 15 um")
+    }
+
+    /// Runtime `ColoredSolver.setOptions` must apply `contactHertz` + `contactDampingRatio` live
+    /// and reject incompatible option updates instead of silently ignoring them.
+    func testColoredSetOptionsUpdatesContactHertzLive() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let (model, initState) = makeSingleBoxModel(mass: 1.0, height: 0.105)
+        var rigidOpts = SteelOptions()
+        rigidOpts.iterations = 12
+        rigidOpts.contactHertz = nil
+        let input = try ColoredSceneInput(
+            name: "Hertz live", model: model, state: initState, options: rigidOpts,
+            frameDuration: 1.0 / 240.0, substeps: 1)
+        let packed = try ColoredScenePacker.pack(input)
+        let colored = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+
+        for _ in 0..<240 {
+            let cmd = try colored.step()
+            cmd.waitUntilCompleted()
+            if let error = cmd.error { throw error }
+        }
+        var q = initState.q, qd = initState.qd
+        colored.readJointState(coordinates: &q, rates: &qd)
+        let rigidDepth = 0.1 - q[2]
+        XCTAssertLessThan(rigidDepth, 50e-6, "rigid contacts should settle near zero penetration")
+
+        var softOpts = rigidOpts
+        softOpts.contactHertz = 30.0
+        softOpts.contactDampingRatio = 1.0
+        XCTAssertTrue(colored.setOptions(softOpts), "ColoredSolver.setOptions should accept contactHertz update")
+        for _ in 0..<240 {
+            let cmd = try colored.step()
+            cmd.waitUntilCompleted()
+            if let error = cmd.error { throw error }
+        }
+        colored.readJointState(coordinates: &q, rates: &qd)
+        let softDepth = 0.1 - q[2]
+        XCTAssertGreaterThan(softDepth, 100e-6, "live contactHertz update must visibly soften resting depth")
+
+        var badSurf = softOpts
+        badSurf.contactSurfaceNormalVelocity = true
+        XCTAssertFalse(colored.setOptions(badSurf), "ColoredSolver.setOptions must reject contactSurfaceNormalVelocity")
     }
 
     /// #1 + #6: `drive_mode="scaled"` scales the implicit drive diagonal proportionally when
@@ -133,15 +209,87 @@ final class Tier1Newton6127Tests: XCTestCase {
         colored.readJointState(coordinates: &coloredQ, rates: &coloredQd)
         XCTAssertEqual(coloredQd[0], expectedQd, accuracy: 1e-4, "Colored Metal scaled drive mismatch")
 
-        // Nonpositive stiffness guard: negative ke with zero kd must be ignored.
-        var badModel = model
-        badModel.targetKe[0] = -100.0
-        badModel.targetKd[0] = 0.0
-        let cpuBad = SteelCPUSolver(model: badModel, options: opts)
-        var stBad = SteelState(model: badModel)
-        stBad.qd[0] = 1.0
-        cpuBad.step(&stBad, dt: dt)
-        XCTAssertEqual(stBad.qd[0], 1.0, accuracy: 1e-4, "nonpositive drive stiffness must be ignored")
+        // Nonpositive stiffness guard: ke=100, kd=-10 on a 10g slider (dt=0.01 -> driveK = 0.01 - 0.10 = -0.09 <= 0)
+        // must be ignored across CPU, Serial Metal, and Colored Metal (both augmented and drive-row paths).
+        let lightBody = SteelBody(mass: 0.01, inertia: F3(repeating: 0.01), shape: .none)
+        let lightArt = SteelArticulation(bodies: [lightBody, lightBody], joints: [root, slider])
+        for clampExplicit in [true, false] {
+            var badModel = SteelModel(articulations: [lightArt], worlds: 1, gravity: .zero)
+            badModel.groundEnabled = false
+            badModel.targetKe[0] = 100.0
+            badModel.targetKd[0] = -10.0
+            badModel.effortLimit[0] = 5.0
+            badModel.clampsExplicitDriveEffort[0] = clampExplicit
+
+            var badOpts = SteelOptions()
+            badOpts.iterations = 4
+            var stBadInit = SteelState(model: badModel)
+            stBadInit.qd[0] = 1.0
+
+            let cpuBad = SteelCPUSolver(model: badModel, options: badOpts)
+            var stCPU = stBadInit
+            cpuBad.step(&stCPU, dt: dt)
+            XCTAssertEqual(stCPU.qd[0], 1.0, accuracy: 1e-4, "CPU nonpositive drive must be ignored (clampExplicit=\(clampExplicit))")
+
+            let serialBad = try SteelMetalSolver(model: badModel, options: badOpts, device: device)
+            var stSer = stBadInit
+            serialBad.upload(stSer)
+            try serialBad.run(steps: 1, dt: dt)
+            serialBad.download(into: &stSer)
+            XCTAssertEqual(stSer.qd[0], 1.0, accuracy: 1e-4, "Serial Metal nonpositive drive must be ignored (clampExplicit=\(clampExplicit))")
+
+            let badInput = try ColoredSceneInput(
+                name: "Nonpositive drive", model: badModel, state: stBadInit, options: badOpts,
+                frameDuration: Double(dt), substeps: 1)
+            let badPacked = try ColoredScenePacker.pack(badInput)
+            let badColored = try ColoredSolver(scene: badPacked, device: device, keepsGPUWarm: false)
+            let badCmd = try badColored.step()
+            badCmd.waitUntilCompleted()
+            if let error = badCmd.error { throw error }
+            var cq = stBadInit.q, cqd = stBadInit.qd
+            badColored.readJointState(coordinates: &cq, rates: &cqd)
+            XCTAssertEqual(cqd[0], 1.0, accuracy: 1e-4, "Colored Metal nonpositive drive must be ignored (clampExplicit=\(clampExplicit))")
+        }
+    }
+
+    /// Swift API validation: `contactSurfaceNormalVelocity == true` and
+    /// `scaleSaturatedDrives == true && massMatrixInterval > 1` are rejected across CPU, Serial, and Colored.
+    func testSwiftAPIRejectsUnsupportedTier1Options() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let (model, initState) = makeSingleBoxModel(mass: 1.0, height: 0.15)
+
+        var surfOpts = SteelOptions()
+        surfOpts.contactSurfaceNormalVelocity = true
+        XCTAssertThrowsError(try SteelCPUSolver(model: model, options: surfOpts, configuration: .init())) { err in
+            guard case SteelConfigurationError.unsupported = err else {
+                return XCTFail("Expected SteelConfigurationError.unsupported, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(try SteelMetalSolver(model: model, options: surfOpts, device: device)) { err in
+            guard case SteelConfigurationError.unsupported = err else {
+                return XCTFail("Expected SteelConfigurationError.unsupported, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(try ColoredSceneInput(
+            name: "SurfVel", model: model, state: initState, options: surfOpts,
+            frameDuration: 1.0 / 240.0, substeps: 1))
+
+        var scaledBadOpts = SteelOptions()
+        scaledBadOpts.scaleSaturatedDrives = true
+        scaledBadOpts.massMatrixInterval = 2
+        XCTAssertThrowsError(try SteelCPUSolver(model: model, options: scaledBadOpts, configuration: .init())) { err in
+            guard case SteelConfigurationError.unsupported = err else {
+                return XCTFail("Expected SteelConfigurationError.unsupported, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(try SteelMetalSolver(model: model, options: scaledBadOpts, device: device)) { err in
+            guard case SteelConfigurationError.unsupported = err else {
+                return XCTFail("Expected SteelConfigurationError.unsupported, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(try ColoredSceneInput(
+            name: "ScaledBad", model: model, state: initState, options: scaledBadOpts,
+            frameDuration: 1.0 / 240.0, substeps: 1))
     }
 
     /// #3: Sleeping + `contactWarmStart` work together on Metal without rejecting or exploding on wake.

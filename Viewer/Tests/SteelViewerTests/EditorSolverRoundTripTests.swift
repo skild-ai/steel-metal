@@ -101,7 +101,7 @@ final class EditorSolverRoundTripTests: XCTestCase {
         XCTAssertThrowsError(try JSONDecoder().decode(EditorSolverSettings.self, from: unsupported))
         options.removeValue(forKey: "integrator")
         var bad = original
-        bad.options.contactRegularization = .nan
+        bad.options.contactHertz = .nan
         XCTAssertThrowsError(try JSONEncoder().encode(EditorSolverSettings(value: bad)))
         options["constraintFamilies"] = ["articulation": -1, "freeBody": 4]
         raw["options"] = options

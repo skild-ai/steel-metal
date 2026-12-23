@@ -95,6 +95,9 @@
  * friction_anchor_beta, contact_friction_position_iterations,
  * contact_friction_gap_max, free_rigid_torsional_friction and
  * free_rigid_rolling_friction from steel_sim_desc.
+ *
+ * Version 13 (from 12): replaced contact_regularization with contact_hertz
+ * and contact_damping_ratio in steel_sim_desc (184 bytes on 64-bit Apple platforms).
  * Recompile C clients and check steel_abi_version() before initializing any descriptors.
  */
 #ifndef STEEL_H
@@ -108,7 +111,7 @@ extern "C" {
 #endif
 
 /* See the version history above. */
-#define STEEL_ABI_VERSION 12u
+#define STEEL_ABI_VERSION 13u
 
 typedef int32_t steel_status;
 enum {

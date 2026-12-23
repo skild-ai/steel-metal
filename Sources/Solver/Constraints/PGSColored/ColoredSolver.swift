@@ -98,7 +98,7 @@ public final class ColoredSolver {
     private typealias Code = ColoredStepCode
     public let scene: ColoredPackedScene
     private let hasFreeSpeedLimits: Bool
-    private let runtimeOptions: SteelOptions
+    var runtimeOptions: SteelOptions
 
     /// Change the iteration count of a scene whose kernels do not compile it.
     public func setIterations(_ count: Int) throws {
@@ -277,6 +277,12 @@ public final class ColoredSolver {
             FileHandle.standardError.write(Data(warning.utf8))
         }
         runtimeOptions = scene.runtimeOptions
+        if runtimeOptions.contactSurfaceNormalVelocity {
+            throw SteelConfigurationError.unsupported("contact_surface_normal_velocity is not supported: steel-metal has no surface-velocity input buffer")
+        }
+        if runtimeOptions.scaleSaturatedDrives && Int(scene.constants["MASS_INTERVAL"] ?? 1) > 1 {
+            throw SteelConfigurationError.unsupported("scaleSaturatedDrives (drive_mode=\"scaled\") requires massMatrixInterval == 1")
+        }
         globalContactWorlds = Int(scene.constants["GLOBAL_CONTACT_WORLDS"] ?? 0)
         self.device = device
         substeps = scene.substeps
