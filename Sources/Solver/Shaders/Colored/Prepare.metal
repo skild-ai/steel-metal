@@ -1936,7 +1936,8 @@ struct Prepare {
                 const uint link = uint(limit.w), cs = A_Q + links.link_coordinate(link);
                 {
                     const float q = art[cs + d - links.link_dof(link)];
-                    const float gap = F_JL_GAP + F_JL_SPEED * params.dt * abs(art[A_QD + d]);
+                    const float dt_block = params.dt * float(max(params.amort.y, 1u));
+                    const float gap = F_JL_GAP + F_JL_SPEED * dt_block * abs(art[A_QD + d]);
                     on = q <= limit.x + gap || q >= limit.y - gap;
                 }
             }
@@ -2422,7 +2423,25 @@ struct Prepare {
 #if FAMILY_STATUS
         if (load(counters + FAMILY_STATUS + contact) != 0u) return false;
 #endif
-        return contacts[contact * 5u].w <= contacts[MAXC * 5u + contact].z;
+        const float phi = contacts[contact * 5u].w;
+        const float margin = contacts[MAXC * 5u + contact].z;
+        if (phi <= margin) return true;
+        if (params.amort.y <= 1u || margin < -1e10f) return false;
+        const auto ids = ManifoldContactIDs::from_storage(contacts[contact * 5u + 2u]);
+        const int a = ids.a(), b = ids.b();
+        const float3 p = contacts[contact * 5u].xyz, n = contacts[contact * 5u + 1u].xyz;
+        const float half_gap = 0.5f * phi;
+        float3 ca = float3(0), cb = float3(0);
+        if (a >= 0) ca = poses[P_BODY + uint(a) * 2u].xyz;
+        if (b >= 0) cb = poses[P_BODY + uint(b) * 2u].xyz;
+        const Twist ta = start_twist(a), tb = start_twist(b);
+        const float vrel_n = dot(n, (tb.linear + cross(tb.angular, p + n * half_gap - cb))
+                                  - (ta.linear + cross(ta.angular, p - n * half_gap - ca)));
+        const float dt_block = params.dt * float(params.amort.y);
+        const float g = max(length(world_gravity(params, poses, scene_f, a)),
+                            length(world_gravity(params, poses, scene_f, b)));
+        const float reach = max(-vrel_n, 0.0f) * dt_block + 0.5f * g * dt_block * dt_block;
+        return phi <= margin + reach;
     }
 
     float pull_impulse(ManifoldContactIDs ids) const {
@@ -3342,6 +3361,10 @@ struct Prepare {
         for (uint a = worker; a < NA; a += PWG) {
             prepare_articulation(a);
         }
+        if (params.amort.y > 1u) {
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
         if (params.free_speed_limits) {
             gate_free_body_limits(worker);
         }
@@ -3619,7 +3642,8 @@ struct Prepare {
                 float q = links.art[ci + d - links.link_dof(link)];
                 float qd = abs(links.art[A_QD + d]);
                 bool radial = false;
-                const float gap = F_JL_GAP + F_JL_SPEED * params.dt * qd;
+                const float dt_block = params.dt * float(max(params.amort.y, 1u));
+                const float gap = F_JL_GAP + F_JL_SPEED * dt_block * qd;
                 const bool active = k == 0u ? ((radial ? limit.x > 0 : limit.x > -1e10f) && q <= limit.x + gap)
                                             : (limit.y < 1e10f && (!radial || limit.y >= 0) && q >= limit.y - gap);
                 return active ? request(0u, 1u) : 0u;

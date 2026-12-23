@@ -197,10 +197,10 @@ final class SteelColoredMassIntervalTests: XCTestCase {
         let zPrep2 = try runBox(collisionInterval: 4, prepareInterval: 2)
         let zPrep4 = try runBox(collisionInterval: 4, prepareInterval: 4)
         let zCol2 = try runBox(collisionInterval: 2, prepareInterval: 2)
-        XCTAssertEqual(zRef, 0.1, accuracy: 0.015)
-        XCTAssertEqual(zPrep2, zRef, accuracy: 0.01)
-        XCTAssertEqual(zPrep4, zRef, accuracy: 0.015)
-        XCTAssertEqual(zCol2, zRef, accuracy: 0.01)
+        XCTAssertEqual(zRef, 0.1, accuracy: 0.002)
+        XCTAssertEqual(zPrep2, zRef, accuracy: 0.002)
+        XCTAssertEqual(zPrep4, zRef, accuracy: 0.002)
+        XCTAssertEqual(zCol2, zRef, accuracy: 0.002)
 
         // Guardrail: contact compliance automatically falls back effectivePrepareInterval to 1.
         var complOptions = SteelOptions()
@@ -211,5 +211,228 @@ final class SteelColoredMassIntervalTests: XCTestCase {
         let complPacked = try ColoredScenePacker.pack(complInput)
         let complSolver = try ColoredSolver(scene: complPacked, device: device, keepsGPUWarm: false)
         XCTAssertEqual(complSolver.effectivePrepareInterval, 1)
+        XCTAssertNotNil(complSolver.prepareIntervalFallbackReason)
+
+        // Guardrail: finite contactGapGate automatically falls back effectivePrepareInterval to 1.
+        var gateOptions = SteelOptions()
+        gateOptions.prepareInterval = 4
+        gateOptions.contactGapGate = 0.005
+        let gateInput = try ColoredSceneInput(name: "box gate", model: model, state: initial, options: gateOptions,
+                                              frameDuration: 1.0 / 60.0, substeps: 4)
+        let gatePacked = try ColoredScenePacker.pack(gateInput)
+        let gateSolver = try ColoredSolver(scene: gatePacked, device: device, keepsGPUWarm: false)
+        XCTAssertEqual(gateSolver.effectivePrepareInterval, 1)
+        XCTAssertEqual(gateSolver.prepareIntervalFallbackReason, "finite contactGapGate")
+    }
+
+    func testFrozenPrepareJointLimitAndRowDriveNoOvershoot() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        // 1 kg slider moving at 5 m/s towards an upper limit at 0.21 m.
+        let body = SteelBody(mass: 1, inertia: F3(repeating: 0.1))
+        var joint = SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(1, 0, 0))
+        joint.limitUpper = 0.21
+        var model = SteelModel(articulations: [SteelArticulation(bodies: [body], joints: [joint])],
+                               worlds: 1, gravity: .zero)
+        model.groundEnabled = false
+        var initial = SteelState(model: model)
+        initial.q[0] = 0.0
+        initial.qd[0] = 5.0
+
+        for nPrep in [1, 2, 4] {
+            var options = SteelOptions()
+            options.prepareInterval = nPrep
+            options.iterations = 8
+            options.velocityIterations = 0
+            let input = try ColoredSceneInput(name: "slider limit \(nPrep)", model: model, state: initial, options: options,
+                                              frameDuration: 1.0 / 60.0, substeps: 4)
+            let packed = try ColoredScenePacker.pack(input)
+            let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+            solver.collisionInterval = 4
+            XCTAssertEqual(solver.effectivePrepareInterval, nPrep)
+            var maxQ: Float = -Float.infinity
+            var out = initial
+            for _ in 0..<10 {
+                try solver.advance(frames: 1, substeps: 4, dt: 1.0 / 240.0)
+                solver.download(into: &out)
+                maxQ = max(maxQ, out.q[0])
+            }
+            XCTAssertLessThanOrEqual(maxQ, 0.212, "N_prep=\(nPrep) overshot limit 0.21 m (maxQ=\(maxQ))")
+            XCTAssertEqual(out.q[0], 0.21, accuracy: 0.002, "N_prep=\(nPrep) did not stop cleanly at 0.21 m")
+            XCTAssertEqual(out.qd[0], 0.0, accuracy: 0.05, "N_prep=\(nPrep) retained speed \(out.qd[0]) after limit")
+        }
+
+        // Row-mode drive towards target 0.20 m: frozen micro-steps must not overshoot.
+        var drivenJoint = SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(1, 0, 0))
+        drivenJoint.targetKe = 2000
+        drivenJoint.targetKd = 100
+        drivenJoint.effortLimit = 500
+        var driveModel = SteelModel(articulations: [SteelArticulation(bodies: [body], joints: [drivenJoint])],
+                                    worlds: 1, gravity: .zero)
+        driveModel.groundEnabled = false
+        var driveInit = SteelState(model: driveModel)
+        driveInit.q[0] = 0.0
+        driveInit.qd[0] = 0.0
+        driveInit.targetPos[0] = 0.20
+
+        func runRowDrive(nPrep: Int) throws -> (finalQ: Float, maxQ: Float) {
+            var options = SteelOptions()
+            options.prepareInterval = nPrep
+            options.iterations = 8
+            options.velocityIterations = 0
+            let input = try ColoredSceneInput(name: "row drive \(nPrep)", model: driveModel, state: driveInit, options: options,
+                                              frameDuration: 1.0 / 60.0, substeps: 4)
+            let packed = try ColoredScenePacker.pack(input)
+            let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+            solver.collisionInterval = 4
+            var maxQ: Float = -Float.infinity
+            var out = driveInit
+            for _ in 0..<25 {
+                try solver.advance(frames: 1, substeps: 4, dt: 1.0 / 240.0)
+                solver.download(into: &out)
+                maxQ = max(maxQ, out.q[0])
+            }
+            return (out.q[0], maxQ)
+        }
+
+        let driveRef = try runRowDrive(nPrep: 1)
+        let drivePrep4 = try runRowDrive(nPrep: 4)
+        XCTAssertEqual(drivePrep4.finalQ, driveRef.finalQ, accuracy: 0.003)
+        XCTAssertLessThanOrEqual(drivePrep4.maxQ, driveRef.maxQ + 0.005)
+    }
+
+    func testFrozenPrepareBouncingBallNoSinking() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let radius: Float = 0.05
+        var ball = SteelBody(mass: 1, inertia: F3(repeating: 0.01), shape: .sphere(radius: radius), friction: 0.3)
+        ball.restitution = 0.8
+        var model = SteelModel(articulations: [SteelArticulation(bodies: [ball], joints: [SteelJoint(type: .free, parent: -1, child: 0)])],
+                               worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        model.groundRestitution = 0.8
+        var initial = SteelState(model: model)
+        initial.q[2] = 0.6
+
+        func runBounce(nPrep: Int) throws -> (minZ: Float, peakAfterBounce: Float) {
+            var options = SteelOptions()
+            options.prepareInterval = nPrep
+            options.iterations = 8
+            options.velocityIterations = 0
+            let input = try ColoredSceneInput(name: "bounce \(nPrep)", model: model, state: initial, options: options,
+                                              frameDuration: 1.0 / 60.0, substeps: 4)
+            let packed = try ColoredScenePacker.pack(input)
+            let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+            solver.collisionInterval = 4
+            var minZ: Float = Float.infinity
+            var peakAfterBounce: Float = 0
+            var bounced = false
+            var out = initial
+            for _ in 0..<60 {
+                try solver.advance(frames: 1, substeps: 4, dt: 1.0 / 240.0)
+                solver.download(into: &out)
+                minZ = min(minZ, out.q[2])
+                if out.qd[2] > 0.5 { bounced = true }
+                if bounced { peakAfterBounce = max(peakAfterBounce, out.q[2]) }
+            }
+            return (minZ, peakAfterBounce)
+        }
+
+        let ref = try runBounce(nPrep: 1)
+        for nPrep in [2, 4] {
+            let res = try runBounce(nPrep: nPrep)
+            XCTAssertGreaterThanOrEqual(res.minZ, radius - 0.003, "N_prep=\(nPrep) ball sank to minZ=\(res.minZ)")
+            XCTAssertEqual(res.minZ, ref.minZ, accuracy: 0.003, "N_prep=\(nPrep) minZ diverged from ref=\(ref.minZ)")
+            XCTAssertGreaterThan(res.peakAfterBounce, 0.30, "N_prep=\(nPrep) lost bounce (peak=\(res.peakAfterBounce))")
+        }
+    }
+
+    func testFrozenPrepareArticulatedSliderSphereDropNoSinking() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let radius: Float = 0.05
+        let sphere = SteelBody(mass: 1, inertia: F3(repeating: 0.01), shape: .sphere(radius: radius), friction: 0.5)
+        let slider = SteelJoint(type: .prismatic, parent: -1, child: 0, axis: F3(0, 0, 1))
+        var model = SteelModel(articulations: [SteelArticulation(bodies: [sphere], joints: [slider])],
+                               worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        var initial = SteelState(model: model)
+        initial.q[0] = 0.3 + radius
+
+        func runSliderDrop(nPrep: Int) throws -> (minZ: Float, finalZ: Float) {
+            var options = SteelOptions()
+            options.prepareInterval = nPrep
+            options.iterations = 8
+            options.velocityIterations = 0
+            let input = try ColoredSceneInput(name: "slider sphere \(nPrep)", model: model, state: initial, options: options,
+                                              frameDuration: 1.0 / 60.0, substeps: 4)
+            let packed = try ColoredScenePacker.pack(input)
+            let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+            solver.collisionInterval = 4
+            var minZ: Float = Float.infinity
+            var out = initial
+            for _ in 0..<45 {
+                try solver.advance(frames: 1, substeps: 4, dt: 1.0 / 240.0)
+                solver.download(into: &out)
+                minZ = min(minZ, out.q[0])
+            }
+            return (minZ, out.q[0])
+        }
+
+        let ref = try runSliderDrop(nPrep: 1)
+        let prep4 = try runSliderDrop(nPrep: 4)
+        XCTAssertGreaterThanOrEqual(prep4.minZ, radius - 0.005, "N_prep=4 slider sphere sank to minZ=\(prep4.minZ)")
+        XCTAssertEqual(prep4.minZ, ref.minZ, accuracy: 0.005)
+        XCTAssertEqual(prep4.finalZ, radius, accuracy: 0.003)
+
+        // Same-articulation dense contact (A_DENSE): fixed base + slider sphere dropping 0.3 m onto the base.
+        let base = SteelBody(mass: 10, inertia: F3(repeating: 1), shape: .box(F3(0.5, 0.5, 0.05)), friction: 0.5)
+        let denseArt = SteelArticulation(bodies: [base, sphere], joints: [
+            SteelJoint(type: .fixed, parent: -1, child: 0),
+            SteelJoint(type: .prismatic, parent: 0, child: 1, axis: F3(0, 0, 1))
+        ])
+        var denseModel = SteelModel(articulations: [denseArt], worlds: 1, gravity: F3(0, 0, -9.81))
+        denseModel.groundEnabled = false
+        var denseInit = SteelState(model: denseModel)
+        denseInit.q[0] = 0.05 + radius + 0.30 // 0.30 m above top of base (z = 0.05)
+
+        func runDenseDrop(nPrep: Int) throws -> (minZ: Float, finalZ: Float) {
+            var options = SteelOptions()
+            options.prepareInterval = nPrep
+            options.iterations = 8
+            options.velocityIterations = 0
+            let input = try ColoredSceneInput(name: "dense slider \(nPrep)", model: denseModel, state: denseInit, options: options,
+                                              frameDuration: 1.0 / 60.0, substeps: 4)
+            let packed = try ColoredScenePacker.pack(input)
+            let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false)
+            solver.collisionInterval = 4
+            var minZ: Float = Float.infinity
+            var out = denseInit
+            for _ in 0..<45 {
+                try solver.advance(frames: 1, substeps: 4, dt: 1.0 / 240.0)
+                solver.download(into: &out)
+                minZ = min(minZ, out.q[0])
+            }
+            return (minZ, out.q[0])
+        }
+
+        let denseRef = try runDenseDrop(nPrep: 1)
+        let densePrep4 = try runDenseDrop(nPrep: 4)
+        let restingZ: Float = 0.05 + radius
+        XCTAssertGreaterThanOrEqual(densePrep4.minZ, restingZ - 0.005, "N_prep=4 dense slider sank to minZ=\(densePrep4.minZ)")
+        XCTAssertEqual(densePrep4.minZ, denseRef.minZ, accuracy: 0.005)
+        XCTAssertEqual(densePrep4.finalZ, restingZ, accuracy: 0.003)
+    }
+
+    func testSteelMetalSolverRejectsPrepareIntervalGreaterThanOne() throws {
+        let box = SteelBody(mass: 1, inertia: F3(repeating: 0.1), shape: .box(F3(repeating: 0.1)))
+        var model = SteelModel(articulations: [SteelArticulation(bodies: [box], joints: [SteelJoint(type: .free, parent: -1, child: 0)])],
+                               worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        var options = SteelOptions()
+        options.prepareInterval = 4
+        XCTAssertThrowsError(try SteelMetalSolver(model: model, options: options)) { error in
+            guard case SteelConfigurationError.unsupported = error else {
+                XCTFail("expected SteelConfigurationError.unsupported, got \(error)")
+                return
+            }
+        }
     }
 }

@@ -121,6 +121,9 @@ public final class ColoredSolver {
         if runtimeOptions.pinchBlocks && !pinchActive, let reason = pinchReason {
             downgrades.append("pinchBlocks: \(reason)")
         }
+        if prepareInterval > 1, let reason = prepareIntervalFallbackReason {
+            downgrades.append("prepareInterval: clamped to 1 (\(reason))")
+        }
         return SteelSolverActiveFeatures(
             pinchBlocks: .init(active: pinchActive, disabledReason: pinchReason),
             downgrades: downgrades
@@ -174,8 +177,31 @@ public final class ColoredSolver {
     public var collisionInterval: Int?
     /// Relinearization / `prepare` cadence (`N_prep`): freeze prepare across this many micro-steps of `dt`
     /// with linear gap advance, split free-body loads, and mean-velocity integration once per block.
-    /// Automatically falls back to `1` when compliance, torsion, adhesion, closures, pinch blocks, or wide solve are active.
-    public var prepareInterval: Int = 1
+    /// Automatically falls back to `1` when compliance, torsion, adhesion, closures, pinch blocks,
+    /// cables, finite `contactGapGate`, adaptive `detectionSlack`, global contact worlds, or wide solve are active.
+    public var prepareInterval: Int = 1 {
+        didSet {
+            if prepareInterval > 1, let reason = prepareIntervalFallbackReason {
+                let warning = "Steel: ColoredSolver prepareInterval=\(prepareInterval) clamped to 1 (\(reason)).\n"
+                FileHandle.standardError.write(Data(warning.utf8))
+            }
+        }
+    }
+    /// Reason why `prepareInterval > 1` is clamped to `1` by a safety guardrail, or `nil` if allowed.
+    public var prepareIntervalFallbackReason: String? {
+        if (scene.constants["WIDE"] ?? 0) != 0 { return "wide sequenced solve" }
+        if (scene.constants["COMPL"] ?? 0) != 0 { return "contactCompliance" }
+        if (scene.constants["TORS"] ?? 0) != 0 { return "torsion friction" }
+        if (scene.constants["ADHESION"] ?? 0) != 0 { return "contact adhesion" }
+        if (scene.constants["NPIN"] ?? 0) != 0 { return "closure constraints" }
+        if (scene.constants["FMODE"] ?? 0) != 0 { return "coupled friction mode" }
+        if (scene.constants["PINCH_BLOCKS"] ?? 0) != 0 { return "pinchBlocks" }
+        if (scene.constants["HAS_CABLE"] ?? 0) != 0 || (scene.constants["HAS_CABLE_DAHL"] ?? 0) != 0 { return "cables" }
+        if runtimeOptions.contactGapGate.isFinite && runtimeOptions.contactGapGate < 1e20 { return "finite contactGapGate" }
+        if (detectionSlack ?? 0) > 0 { return "adaptive detectionSlack" }
+        if globalContactWorlds > 0 { return "globalContactWorlds" }
+        return nil
+    }
     /// Effective collision cadence (`N_col`) after applying `detectsContactsEverySubstep` and clamping to `[1, substeps]`.
     public var effectiveCollisionInterval: Int {
         if globalContactWorlds > 0 || detectsContactsEverySubstep || (detectionSlack ?? 0) > 0 { return 1 }
@@ -186,16 +212,7 @@ public final class ColoredSolver {
     public var effectivePrepareInterval: Int {
         let requested = max(prepareInterval, 1)
         guard requested > 1 else { return 1 }
-        let unsafe = (scene.constants["WIDE"] ?? 0) != 0
-            || (scene.constants["COMPL"] ?? 0) != 0
-            || (scene.constants["TORS"] ?? 0) != 0
-            || (scene.constants["ADHESION"] ?? 0) != 0
-            || (scene.constants["NPIN"] ?? 0) != 0
-            || (scene.constants["FMODE"] ?? 0) != 0
-            || (scene.constants["PINCH_BLOCKS"] ?? 0) != 0
-            || (detectionSlack ?? 0) > 0
-            || globalContactWorlds > 0
-        if unsafe { return 1 }
+        if prepareIntervalFallbackReason != nil { return 1 }
         return min(requested, effectiveCollisionInterval)
     }
     /// Whether the iteration count can change: a scene that starts friction at a fixed iteration
@@ -590,6 +607,10 @@ public final class ColoredSolver {
         readJointState(coordinates: &q, rates: &qd)
         initialCoordinates = q
         initialRates = qd
+        if prepareInterval > 1, let reason = prepareIntervalFallbackReason {
+            let warning = "Steel: ColoredSolver prepareInterval=\(prepareInterval) clamped to 1 (\(reason)).\n"
+            FileHandle.standardError.write(Data(warning.utf8))
+        }
     }
 
     private static func makePipeline(_ stage: ColoredStage, kernel: String, in library: MTLLibrary,

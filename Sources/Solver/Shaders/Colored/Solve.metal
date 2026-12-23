@@ -1712,7 +1712,7 @@ struct Solve {
             && links.dof_drives_as_row(d) && links.dof_has_positive_drive(d);
         // Drives as rows: Steel's drive row, cold-started each step, with no relaxation.
         if (driven && !(velocity_pass && params.active_velocity_drives == 0u)) {
-            const float q = art[A_Q + links.link_coordinate(link) + r];
+            const float q = art[A_Q + links.link_coordinate(link) + r] + art[A_DQ_FROZEN + d];
             const float advanced = velocity_pass ? dt * art[A_SNAP + NB * 8u + d] : 0.0f;
             const float ca = dt * (dt * drive.y + drive.z);
             const float x = 1.0f / (1.0f + ca * inverse_inertia);
@@ -1745,7 +1745,7 @@ struct Solve {
             }
         }
         if (joint_rows && art[A_LG + d] > 0.5f && diagonal > 0) {
-            const float q = art[A_Q + links.link_coordinate(link) + r];
+            const float q = art[A_Q + links.link_coordinate(link) + r] + art[A_DQ_FROZEN + d];
             for (uint side = 0; side < 2u; side++) {
 #if FAMILY_STATUS
                 if (!(load(counters + family_dofs + d) & (1u << side))) continue;
@@ -2332,9 +2332,13 @@ struct Solve {
         device float* art = links.art;
         const Bodies table = bodies();
         load_schedule(worker);
+        const bool prep_first = (params.amort.x == 0u) || ((params.amort.x & 4u) != 0u);
         const bool prep_frozen = (params.amort.x & 16u) != 0u;
         for (uint i = worker; i < ND; i += solve_threads) {
             joint_rate[i] = prep_frozen ? art[A_QD + i] : art[A_QDH + i];
+            if (prep_first) {
+                art[A_DQ_FROZEN + i] = 0.0f;
+            }
         }
         for (uint d = worker; d < ND; d += solve_threads) {
             build_joint_response(d);
@@ -2356,6 +2360,8 @@ struct Solve {
         // Frozen-prepare micro-step: advance contact gaps linearly with the preceding micro-step's
         // twists (gap += dt * (J * v)) before applying this micro-step's free-body external loads.
         if (WIDE == 0u && prep_frozen) {
+            threadgroup_barrier(mem_flags::mem_device);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint b = worker; b < NB; b += solve_threads) {
                 if (table.kind(int(b)) == body_free) {
                     body_twist[b * 2u] = twists[b * 2u];
@@ -2369,6 +2375,10 @@ struct Solve {
             for (uint idx = worker; idx < contact_rows; idx += solve_threads) {
                 const uint o = idx * ROWS;
                 if (rows[o].w <= 0.0f) continue;
+                if (rows[o + 6u].w >= 1e29f) {
+                    rows[o + 1u].w = 0.0f;
+                    continue;
+                }
                 const float3 n = rows[o].xyz, ra = rows[o + 3u].xyz, rb = rows[o + 4u].xyz;
                 const uint ukey = atomic_load_explicit(&schedule[S_UKEY + unit_of_row(idx)], memory_order_relaxed);
                 const int a = int(ukey & 0xffffu) - 1, b = int(ukey >> 16) - 1;
@@ -2378,6 +2388,27 @@ struct Solve {
                 rows[o + 6u].w = phi;
                 const float cap = min(params.max_depenetration, table.depenetration_cap(a, b));
                 rows[o + 1u].w = phi > 0.0f ? params.speculative_scale * phi / params.dt : max(params.beta * phi / params.dt, -cap);
+                rows[o + 5u].w = (phi > 0.0f || params.regularization <= 0.0f) ? 1.0f : 1.0f / (1.0f + params.regularization);
+            }
+            const uint dense = min(atomic_load_explicit(&schedule[S_META + 3u], memory_order_relaxed), uint(MAXDENSE));
+            for (uint i = worker; i < dense; i += solve_threads) {
+                const uint o = A_DENSE + i * DPS;
+                if (abs(art[o + 21u]) > 0.5f || art[o + 5u] <= 0.0f) continue;
+                if (art[o + 22u] >= 1e29f) {
+                    art[o + 4u] = 0.0f;
+                    continue;
+                }
+                const uint4 info = links.articulation(uint(art[o]));
+                float vrel_n = 0.0f;
+                for (uint k = 0; k < info.w; k++) {
+                    vrel_n += art[o + DHDR + k] * joint_rate[info.z + k];
+                }
+                const float phi = art[o + 22u] + params.dt * vrel_n;
+                art[o + 22u] = phi;
+                art[o + 4u] = phi > 0.0f
+                    ? params.speculative_scale * phi / params.dt
+                    : max(params.beta * phi / params.dt, -params.max_depenetration);
+                art[o + 24u] = (phi > 0.0f || params.regularization <= 0.0f) ? 1.0f : 1.0f / (1.0f + params.regularization);
             }
             threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3323,6 +3354,7 @@ struct Solve {
             }
             for (uint i = worker; i < ND; i += solve_threads) {
                 links.art[A_QD + i] = joint_rate[i];
+                links.art[A_DQ_FROZEN + i] += params.dt * joint_rate[i];
             }
             return;
         }
