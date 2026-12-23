@@ -195,6 +195,74 @@ final class SteelFrictionAnchorHistoryTests: XCTestCase {
                       "a rejected contact still matches the preceding geometric support")
     }
 
+    func testCompactPatchListingAndActiveExtentTrackingParityUnderLargeCapacity() throws {
+        let m = model(), dt: Float = 1 / 240
+        var initial = SteelState(model: m)
+        initial.q[2] = 0.05
+        initial.qd[0] = 0.25
+        initial.qd[5] = 2.0
+        var opts = settings
+        opts.sleepEnabled = true
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let input = try ColoredSceneInput(name: "large-cap low-contact", model: m, state: initial, options: opts,
+                                          frameDuration: Double(dt), substeps: 1)
+        let smallScene = try ColoredScenePacker.pack(input)
+        var largeCaps = ColoredScenePacker.Capacities.reference
+        largeCaps.contacts = 16384
+        largeCaps.units = 4096
+        let largeScene = try ColoredScenePacker.pack(input, capacities: largeCaps, sequenced: nil)
+
+        let smallSolver = try ColoredSolver(scene: smallScene, device: device, keepsGPUWarm: false)
+        let largeSolver = try ColoredSolver(scene: largeScene, device: device, keepsGPUWarm: false)
+        smallSolver.detectsContactsEverySubstep = true
+        largeSolver.detectsContactsEverySubstep = true
+
+        func stepBoth(_ count: Int) throws -> Double {
+            var largeGpuSeconds = 0.0
+            for _ in 0..<count {
+                let c1 = try smallSolver.step()
+                let c2 = try largeSolver.step()
+                c1.waitUntilCompleted()
+                c2.waitUntilCompleted()
+                if let e = c1.error { throw e }
+                if let e = c2.error { throw e }
+                largeGpuSeconds += c2.gpuEndTime - c2.gpuStartTime
+            }
+            return largeGpuSeconds
+        }
+
+        // Sliding -> settling -> sticking -> sleeping
+        _ = try stepBoth(20)
+        let fSmallMid = smallSolver.bodyFrame(0), fLargeMid = largeSolver.bodyFrame(0)
+        XCTAssertLessThan(simd_distance(fSmallMid.position, fLargeMid.position), 1e-5)
+        XCTAssertLessThan(simd_distance(fSmallMid.orientation, fLargeMid.orientation), 1e-5)
+
+        let gpuSec = try stepBoth(120)
+        let fSmallEnd = smallSolver.bodyFrame(0), fLargeEnd = largeSolver.bodyFrame(0)
+        XCTAssertLessThan(simd_distance(fSmallEnd.position, fLargeEnd.position), 1e-5)
+        XCTAssertLessThan(simd_distance(fSmallEnd.orientation, fLargeEnd.orientation), 1e-5)
+
+        // Verify active-extent counters stay tiny compared to WH=32768 / AH=8192 / MAXU=4096.
+        let sched = largeSolver.buffers[.schedule]!.contents().assumingMemoryBound(to: UInt32.self)
+        let ahOff = Int(largeScene.constants["S_AH_COUNT"]!)
+        let whOff = Int(largeScene.constants["S_WH_COUNT"]!)
+        let patchOff = Int(largeScene.constants["S_PATCH_COUNT"]!)
+        XCTAssertLessThanOrEqual(max(sched[ahOff], sched[ahOff + 1]), 4)
+        XCTAssertLessThanOrEqual(max(sched[whOff], sched[whOff + 1]), 16)
+        XCTAssertLessThanOrEqual(sched[patchOff], 4)
+        XCTAssertEqual(sched[patchOff + 1], 0)
+
+        // Verify reset clears history & extent counters cleanly and repeats bit-for-bit.
+        smallSolver.reset()
+        largeSolver.reset()
+        _ = try stepBoth(20)
+        let fLargeReset = largeSolver.bodyFrame(0)
+        XCTAssertEqual(fLargeReset.position, fLargeMid.position)
+        XCTAssertEqual(fLargeReset.orientation, fLargeMid.orientation)
+        print(String(format: "Large-capacity (WH=32768, AH=8192) low-contact GPU: %.3f ms/step over 120 steps",
+                     gpuSec * 1000.0 / 120.0))
+    }
+
     private static let serialFixture = """
     kernel void set_anchor_case(device Params& p [[buffer(0)]], device FrictionPatchPair& h [[buffer(1)]],
         device int* meta [[buffer(3)]], device float* jacobian [[buffer(4)]], device float* mu [[buffer(5)]],

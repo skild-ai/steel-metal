@@ -215,6 +215,13 @@ extension ColoredSolver: SteelMaskedResettableSolver {
     /// factors. `fractures` also clears the closures' broken state.
     private func clearHistory(plane: Int, fractures: Bool) {
         memset(worldContents(frictionHistory, plane), 0, buffers[.warmStart]!.length / batchWorlds)
+        let sched = worldContents(buffers[.schedule]!, plane).assumingMemoryBound(to: UInt32.self)
+        if let wwin = scene.constants["S_WWIN"], let wh = scene.constants["WH"] {
+            memset(sched + Int(wwin), 0, Int(wh) * 4)
+        }
+        for key in ["S_WH_COUNT", "S_AH_COUNT", "S_PATCH_COUNT"] {
+            if let offset = scene.constants[key] { memset(sched + Int(offset), 0, 8) }
+        }
         // Closure rows carry warm-start impulses and, once fractured, the broken state.
         if let pins = scene.constants["NPIN"], pins > 0 {
             let rows = worldContents(closureRows, plane).assumingMemoryBound(to: SIMD4<Float>.self)
