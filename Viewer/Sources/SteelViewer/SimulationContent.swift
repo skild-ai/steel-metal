@@ -147,6 +147,7 @@ public struct SimulationContent {
         options.velocityIterations = Int(scene.options.velocityIterations)
         options.contactHertz = scene.options.compliance ? nil : scene.options.contactHertz.map(Float.init)
         options.contactDampingRatio = Float(scene.options.contactDampingRatio)
+        options.scaleSaturatedDrives = scene.options.scaleSaturatedDrives
         capacity = SteelCapacity()
         frameDt = Float(1 / scene.framesPerSecond)
         substeps = scene.substeps

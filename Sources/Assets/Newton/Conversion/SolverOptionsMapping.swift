@@ -427,7 +427,9 @@ extension SceneCompiler {
             }
         }
         if let rawDamp = raw["contact_damping_ratio"], !rawDamp.isNull {
-            if let d = rawDamp.doubleValue, d.isFinite, d >= 0 {
+            if o.contactHertz == nil {
+                try reject("contact_damping_ratio", "requires contact_hertz > 0")
+            } else if let d = rawDamp.doubleValue, d.isFinite, d >= 0 {
                 o.contactDampingRatio = Float(d)
             } else {
                 try reject("contact_damping_ratio", "must be finite and nonnegative")

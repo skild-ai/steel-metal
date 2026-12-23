@@ -122,6 +122,7 @@ extension ColoredSolver: SteelSolving {
         if options.closureWarmStart && (scene.constants["NPIN"] ?? 0) > 0 { return false }
         if options.contactSurfaceNormalVelocity { return false }
         guard options.velocityIterations == Int(scene.constants["VELITERS"] ?? 0) else { return false }
+        guard options.scaleSaturatedDrives == runtimeOptions.scaleSaturatedDrives else { return false }
         let hertz = options.contactHertz ?? 0
         guard hertz.isFinite, hertz >= 0,
               options.contactDampingRatio.isFinite, options.contactDampingRatio >= 0 else { return false }

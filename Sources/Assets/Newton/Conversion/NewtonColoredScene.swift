@@ -381,6 +381,9 @@ extension ColoredSceneInput.Options {
             contactHertz = h > 0 ? h : nil
         }
         if let rawDamp = solver.raw["contact_damping_ratio"], !rawDamp.isNull {
+            guard contactHertz != nil else {
+                throw ColoredSceneError.unsupported("contact_damping_ratio requires contact_hertz > 0")
+            }
             let d = try number("contact_damping_ratio", or: 1.0)
             guard d.isFinite && d >= 0 else {
                 throw ColoredSceneError.unsupported("contact_damping_ratio must be finite and non-negative")

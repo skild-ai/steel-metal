@@ -58,20 +58,19 @@ public enum SceneFolderWriter {
             options["contact_hertz"] = .number(Double(hertz))
             options["contact_damping_ratio"] = .number(Double(authored.contactDampingRatio))
         }
-        if authored.scaleSaturatedDrives {
-            options["drive_mode"] = .string("scaled")
-        } else {
-            let drives = scene.joints.flatMap(\.dofs).compactMap(\.drive)
-            // A finite force bound chooses a constraint row unless the drive clamps explicit effort only.
-            let bounded = drives.filter { $0.maxForce != nil }
-            if let first = bounded.first {
-                guard bounded.allSatisfy({ $0.clampsExplicitEffort == first.clampsExplicitEffort }),
-                    first.clampsExplicitEffort || drives.count == bounded.count
-                else {
-                    throw SteelSceneError.invalid("joints", "a folder has one drive mode for all joints")
-                }
-                options["drive_mode"] = .string(first.clampsExplicitEffort ? "augmented" : "rows")
+        let drives = scene.joints.flatMap(\.dofs).compactMap(\.drive)
+        // A finite force bound chooses a constraint row unless the drive clamps explicit effort only.
+        let bounded = drives.filter { $0.maxForce != nil }
+        if let first = bounded.first {
+            guard bounded.allSatisfy({ $0.clampsExplicitEffort == first.clampsExplicitEffort }),
+                first.clampsExplicitEffort || drives.count == bounded.count
+            else {
+                throw SteelSceneError.invalid("joints", "a folder has one drive mode for all joints")
             }
+            let augmentedMode = authored.scaleSaturatedDrives ? "scaled" : "augmented"
+            options["drive_mode"] = .string(first.clampsExplicitEffort ? augmentedMode : "rows")
+        } else if authored.scaleSaturatedDrives {
+            options["drive_mode"] = .string("scaled")
         }
         let portable = SceneSolverOptions(raw: options)
         let fps = 1 / scene.timing.frameDuration

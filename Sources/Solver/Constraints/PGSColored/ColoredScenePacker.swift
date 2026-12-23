@@ -1420,6 +1420,7 @@ public enum ColoredScenePacker {
             if let twist = body.passthroughTwist { packed.passthroughTwists[b] = twist }
         }
         packed.runtimeOptions.constraintFamilies = options.constraintFamilies
+        packed.runtimeOptions.velocityIterations = Int(options.velocityIterations)
         packed.runtimeOptions.beta = Float(options.baumgarte)
         packed.runtimeOptions.contactHertz = options.contactHertz.map(Float.init)
         packed.runtimeOptions.contactDampingRatio = Float(options.contactDampingRatio)
