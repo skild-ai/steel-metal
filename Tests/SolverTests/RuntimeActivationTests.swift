@@ -937,4 +937,148 @@ final class RuntimeActivationTests: XCTestCase {
             assertUnsupported({ try colored.setBodyActive(freeBodyIndex, active: false) }, "Colored closure setBodyActive")
         }
     }
+
+    /// Regression test for Serial Metal's `SteelMetalRodTree` cable fast path:
+    /// a deactivated free box in a cable scene must remain frozen (not fall through the ground),
+    /// keep `sleepingArticulationCount` / `bodyAwake` accurate, and fall normally when reactivated.
+    /// Also verifies deactivating/reactivating the cable articulation itself and rejecting `setBodyActive` on cable links.
+    func testSerialMetalRodTreeCableSceneRuntimeActivation() throws {
+        // Build a 3-segment cable articulation (RodTree eligible) + a standalone free box.
+        let segLen: Float = 0.25
+        let segRadius: Float = 0.03
+        let segBody = SteelBody(
+            mass: 0.2,
+            inertia: F3(1e-3, 1e-3, 1e-3),
+            com: .zero,
+            shape: .capsule(radius: segRadius, halfLength: segLen * 0.5),
+            friction: 0.5,
+            restitution: 0.0
+        )
+        var j0 = SteelJoint(
+            type: .cable, parent: -1, child: 0,
+            parentAnchor: Transform(position: F3(-1.5, 0, 1.5), rotation: identity),
+            childAnchor: Transform(position: F3(-segLen * 0.5, 0, 0), rotation: identity)
+        )
+        j0.cableInextensible = true
+        j0.cableStiffness = [0, 0, 0, 2.0, 2.0, 2.0]
+        j0.cableDamping = [0, 0, 0, 0.05, 0.05, 0.05]
+
+        var j1 = SteelJoint(
+            type: .cable, parent: 0, child: 1,
+            parentAnchor: Transform(position: F3(segLen * 0.5, 0, 0), rotation: identity),
+            childAnchor: Transform(position: F3(-segLen * 0.5, 0, 0), rotation: identity)
+        )
+        j1.cableInextensible = true
+        j1.cableStiffness = [0, 0, 0, 2.0, 2.0, 2.0]
+        j1.cableDamping = [0, 0, 0, 0.05, 0.05, 0.05]
+
+        var j2 = SteelJoint(
+            type: .cable, parent: 1, child: 2,
+            parentAnchor: Transform(position: F3(segLen * 0.5, 0, 0), rotation: identity),
+            childAnchor: Transform(position: F3(-segLen * 0.5, 0, 0), rotation: identity)
+        )
+        j2.cableInextensible = true
+        j2.cableStiffness = [0, 0, 0, 2.0, 2.0, 2.0]
+        j2.cableDamping = [0, 0, 0, 0.05, 0.05, 0.05]
+
+        let cableArt = SteelArticulation(bodies: [segBody, segBody, segBody], joints: [j0, j1, j2])
+
+        let boxHalf = F3(0.25, 0.25, 0.25)
+        let boxBody = SteelBody(
+            mass: 1.0,
+            inertia: F3(repeating: 1.0 / 6.0 * (0.5 * 0.5 + 0.5 * 0.5)),
+            shape: .box(boxHalf),
+            friction: 0.5,
+            restitution: 0.0
+        )
+        let boxArt = SteelArticulation(bodies: [boxBody], joints: [.init(type: .free, parent: -1, child: 0)])
+
+        var model = SteelModel(articulations: [cableArt, boxArt], worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        model.groundFriction = 0.5
+
+        var options = SteelOptions()
+        options.iterations = 12
+        options.velocityIterations = 0
+        options.sleepEnabled = true
+        options.sleepQuietTime = nil
+        options.sleepSteps = 10
+        options.sleepLinearSpeed = 0.05
+        options.sleepAngularSpeed = 0.05
+
+        let solver = try SteelMetalSolver(
+            model: model, options: options, articulatedContactResponse: .propagation)
+        XCTAssertNotNil(solver.rodTree, "Cable + free box propagation scene must engage SteelMetalRodTree")
+
+        let boxArtIndex = 1
+        let boxBodyIndex = Int(model.jointChild[Int(model.articulationJointStart[boxArtIndex])])
+        XCTAssertEqual(boxBodyIndex, 3)
+
+        // setBodyActive must reject a cable link (multi-link non-free articulation).
+        XCTAssertThrowsError(try solver.setBodyActive(0, active: false)) { error in
+            guard case SteelConfigurationError.unsupported = error else {
+                XCTFail("expected SteelConfigurationError.unsupported for cable link, got \(error)")
+                return
+            }
+        }
+
+        // Place the free box resting on the ground at z = 0.25.
+        var state = SteelState(model: model)
+        setFreeBox(&state, model: model, art: boxArtIndex, pos: F3(1.5, 0, 0.25))
+        solver.upload(state)
+
+        // Deactivate the free box and step under gravity.
+        try solver.setBodyActive(boxBodyIndex, active: false)
+        XCTAssertEqual(solver.articulationActive, [true, false])
+        XCTAssertEqual(solver.bodyActive, [true, true, true, false])
+
+        try solver.run(steps: 60, dt: dt)
+        solver.download(into: &state)
+
+        // 1. Free box must remain frozen at z = 0.25 with zero velocity (must NOT fall through the ground!).
+        XCTAssertEqual(freeBoxZ(state, model: model, art: boxArtIndex), 0.25, accuracy: 1e-6)
+        XCTAssertEqual(freeBoxVz(state, model: model, art: boxArtIndex), 0.0, accuracy: 1e-6)
+
+        // 2. Inactive free box must NOT be misclassified as asleep by steel_update_sleep.
+        let awake = solver.bodyAwake
+        XCTAssertTrue(awake[boxBodyIndex], "inactive box must not be marked asleep (artOrigin.w = -1 sentinel)")
+        let expectedSleeping = awake[0] ? 0 : 1
+        XCTAssertEqual(solver.sleepingArticulationCount, expectedSleeping)
+
+        // 3. Cable articulation should have swung under gravity while the box was inactive.
+        let cableQStart = Int(model.jointQStart[Int(model.articulationJointStart[0])])
+        let cableRootQuatAfterSwing = SIMD4<Float>(
+            state.q[cableQStart], state.q[cableQStart + 1], state.q[cableQStart + 2], state.q[cableQStart + 3]
+        )
+        XCTAssertGreaterThan(
+            simd_length(cableRootQuatAfterSwing - SIMD4<Float>(0, 0, 0, 1)),
+            1e-3,
+            "active cable must continue simulating while free box is inactive"
+        )
+
+        // 4. Reactivate the free box at z = 1.2 and verify it falls and lands on the ground (z ~ 0.25).
+        setFreeBox(&state, model: model, art: boxArtIndex, pos: F3(1.5, 0, 1.2))
+        solver.upload(state)
+        try solver.setBodyActive(boxBodyIndex, active: true)
+        XCTAssertEqual(solver.articulationActive, [true, true])
+
+        try solver.run(steps: 100, dt: dt)
+        solver.download(into: &state)
+        XCTAssertEqual(freeBoxZ(state, model: model, art: boxArtIndex), 0.25, accuracy: 0.03)
+
+        // 5. Deactivate the cable articulation itself, verify its coordinates stay frozen and velocities zeroed.
+        let frozenCableQ = Array(state.q[0..<Int(model.jointQStart[Int(model.articulationJointStart[boxArtIndex])])])
+        try solver.setArticulationActive(0, active: false)
+        try solver.run(steps: 30, dt: dt)
+        solver.download(into: &state)
+        let afterCableQ = Array(state.q[0..<frozenCableQ.count])
+        for i in 0..<frozenCableQ.count {
+            XCTAssertEqual(afterCableQ[i], frozenCableQ[i], accuracy: 1e-6)
+        }
+        let cableDofEnd = Int(model.articulationDofStart[1])
+        for d in 0..<cableDofEnd {
+            XCTAssertEqual(state.qd[d], 0.0, accuracy: 1e-6)
+        }
+        XCTAssertTrue(solver.bodyAwake[0], "inactive cable articulation must not be marked asleep")
+    }
 }

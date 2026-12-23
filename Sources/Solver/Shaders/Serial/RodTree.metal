@@ -393,6 +393,7 @@ kernel void steel_rod_aba_fk(constant Params& P [[buffer(0)]],
                              const device int* bodyTopoFlags [[buffer(27)]],
                              constant uint& mode [[buffer(28)]],       // 0=normal, 1=wake-replay
                              const device int* chunkMeta [[buffer(29)]],
+                             const device uint* bodyActive [[buffer(30)]],
                              uint art [[thread_position_in_grid]]) {
     if (art >= P.articulationCount)
         return;
@@ -407,9 +408,34 @@ kernel void steel_rod_aba_fk(constant Params& P [[buffer(0)]],
     const bool isInextCableArt = ((T_ARF(art) & 128) != 0);
     const bool prescribed = ((T_ARF(art) & 16) != 0);
 
+    if (jStart < jEnd && bodyActive[T_JC(jStart)] == 0u) {
+        artOrigin[art].w = -1.0f;
+        artDynState[art] = uint4(2u, 0u, 0u, 0u);
+        if (mode == 0u) {
+            for (int d = 0; d < n; ++d) {
+                int g = dofBase + d;
+                qdWork[g] = 0.0f;
+                vHat[g] = 0.0f;
+                vOut[g] = 0.0f;
+            }
+            for (int j = jStart; j < jEnd; ++j) {
+                int child = T_JC(j);
+                device float* cTw = bodyTwists + uint(child) * 6u;
+                cTw[0] = 0.0f; cTw[1] = 0.0f; cTw[2] = 0.0f;
+                cTw[3] = 0.0f; cTw[4] = 0.0f; cTw[5] = 0.0f;
+                bodySpeed[child] = 0.0f;
+            }
+            if (FC_ROD_HAS_DC3 && isInextCableArt) {
+                const uint validBase = 2u * P.jointCount + 4u * P.bodyCount;
+                cableState[validBase + art].x = 0.0f;
+            }
+        }
+        return;
+    }
+
     if (mode != 0u) {
         uint4 st = artDynState[art];
-        if (st.x == 0u || artAsleep[art] != 0u)
+        if (st.x != 1u || artAsleep[art] != 0u)
             return;
     }
 
@@ -663,7 +689,7 @@ kernel void steel_rod_aba_prep(constant Params& P [[buffer(0)]],
     if (mode == 0u) {
         if (dynSt.x != 0u) return;
     } else {
-        if (dynSt.x == 0u || artAsleep[art] != 0u) return;
+        if (dynSt.x != 1u || artAsleep[art] != 0u) return;
     }
 
     const int parent = T_JP(j);
@@ -1266,7 +1292,7 @@ kernel void steel_rod_aba_dynamics(constant Params& P [[buffer(0)]],
     if (mode == 0u) {
         if (dynSt.x != 0u) return;
     } else {
-        if (dynSt.x == 0u || artAsleep[art] != 0u) return;
+        if (dynSt.x != 1u || artAsleep[art] != 0u) return;
         if (!isChunked) artDynState[art].x = 0u;
     }
 
@@ -1483,7 +1509,7 @@ kernel void steel_rod_aba_chunks_fwd(constant Params& P [[buffer(0)]],
         const int a = chunkDescs[c * 4 + 0];
         if ((T_ARF(a) & 16) != 0) continue;
         const uint4 dynSt = artDynState[a];
-        if (mode == 0u ? (dynSt.x != 0u) : (dynSt.x == 0u || artAsleep[a] != 0u)) continue;
+        if (mode == 0u ? (dynSt.x != 0u) : (dynSt.x != 1u || artAsleep[a] != 0u)) continue;
 
         const int jLo = chunkDescs[c * 4 + 1];
         const int jHi = chunkDescs[c * 4 + 2];
@@ -1526,7 +1552,7 @@ kernel void steel_rod_aba_chunks_fwd(constant Params& P [[buffer(0)]],
         const int cm = artChunkRange[a * 2 + 1];
         if (cm < 2 || (T_ARF(a) & 16) != 0) continue;
         const uint4 dynSt = artDynState[a];
-        if (mode == 0u ? (dynSt.x != 0u) : (dynSt.x == 0u || artAsleep[a] != 0u)) continue;
+        if (mode == 0u ? (dynSt.x != 0u) : (dynSt.x != 1u || artAsleep[a] != 0u)) continue;
 
         const int c0 = artChunkRange[a * 2 + 0];
         for (int k = 0; k < cm; ++k) {
@@ -1557,7 +1583,7 @@ kernel void steel_rod_aba_chunks_fwd(constant Params& P [[buffer(0)]],
         const int a = chunkDescs[c * 4 + 0];
         if ((T_ARF(a) & 16) != 0) continue;
         const uint4 dynSt = artDynState[a];
-        if (mode == 0u ? (dynSt.x != 0u) : (dynSt.x == 0u || artAsleep[a] != 0u)) continue;
+        if (mode == 0u ? (dynSt.x != 0u) : (dynSt.x != 1u || artAsleep[a] != 0u)) continue;
 
         const int pf = chunkDescs[c * 4 + 3];
         const int parentLocal = (pf << 16) >> 16;
@@ -1585,7 +1611,7 @@ kernel void steel_rod_aba_chunks_fwd(constant Params& P [[buffer(0)]],
         rod_chunks_fwd_barrier();
         for (int a = a0 + int(tid); a < a1; a += int(tgSize)) {
             if (artChunkRange[a * 2 + 1] >= 2 && (T_ARF(a) & 16) == 0) {
-                if (artDynState[a].x != 0u && artAsleep[a] == 0u) {
+                if (artDynState[a].x == 1u && artAsleep[a] == 0u) {
                     artDynState[a].x = 0u;
                 }
             }
@@ -4028,6 +4054,7 @@ kernel void steel_rod_aba_integrate(constant Params& P [[buffer(0)]],
                                     const device uint* artAsleep [[buffer(17)]],
                                     const device CableJointGPU* cableJoints [[buffer(18)]],
                                     device float4* cableState [[buffer(19)]],
+                                    const device uint* bodyActive [[buffer(20)]],
                                     uint j [[thread_position_in_grid]]) {
     if (j >= P.jointCount)
         return;
@@ -4047,6 +4074,14 @@ kernel void steel_rod_aba_integrate(constant Params& P [[buffer(0)]],
         }
     }
 
+    const int ds = T_JQD(j), de = T_JQD(j + 1);
+    const int dc = de - ds;
+    if (bodyActive[T_JC(jStart)] == 0u) {
+        for (int d = ds; d < de; ++d)
+            qd[d] = 0.0f;
+        return;
+    }
+
 #if STEEL_HAS_KINEMATIC_BODIES
     const bool prescribed = (T_ARF(art) & 16) != 0;
     if (prescribed)
@@ -4055,8 +4090,6 @@ kernel void steel_rod_aba_integrate(constant Params& P [[buffer(0)]],
     constexpr bool prescribed = false;
 #endif
 
-    const int ds = T_JQD(j), de = T_JQD(j + 1);
-    const int dc = de - ds;
     if (artAsleep[art] != 0u) {
         for (int d = ds; d < de; ++d)
             qd[d] = 0.0f;

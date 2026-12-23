@@ -488,6 +488,12 @@ extension SteelMetalSolver {
                 }
             }
             invalidateMassMatrix()
+            if let rodTree {
+                let affectedWorlds = Set(changedArts.map { Int(model.articulationWorld[$0]) })
+                for w in affectedWorlds {
+                    rodTree.resetWarmStart(world: w)
+                }
+            }
         }
         // 3. Clear stale warm-start & friction patch history across all pair sources
         //    (built-in, external, resident, compound, private/sparse) for pairs touching changed bodies.
