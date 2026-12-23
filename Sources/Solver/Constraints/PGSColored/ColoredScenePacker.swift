@@ -123,7 +123,7 @@ public enum ColoredScenePacker {
     /// Records (float4) of a closure's row in the solver's own buffer (Prepare.metal, build_closure).
     static let closureRecords = 42
     /// Floats of a dense row's header.
-    private static let denseHeader = 25
+    private static let denseHeader = 26
 
     private struct Dof {
         var armature, stiffness, damping, effort, lower, upper: Double
@@ -1058,7 +1058,7 @@ public enum ColoredScenePacker {
             ("S_PCOL", maxContacts), ("S_PORD", maxContacts),
             ("S_UTC", maxUnits), ("S_UTP", maxUnits), ("S_UF", bodyCount + articulationCount),
             ("S_UFF", bodyCount + articulationCount),
-            ("S_RCON", maxContacts), ("S_WWIN", capacity.warmStartHash),
+            ("S_RCON", maxContacts), ("S_RREST", maxContacts), ("S_WWIN", capacity.warmStartHash),
             ("S_WSLOT", maxContacts + capacity.articulationRows),
             // Batches (see Prepare.metal, "Colors"): the bodies shared in
             // some batch, the rows each body has per batch, and the
@@ -1284,7 +1284,7 @@ public enum ColoredScenePacker {
         let hasCurved = shapes.contains { $0.curvedScale != nil }
         let curvedQueryStatus = 16 + (checksGlobal ? globalWorlds + 1 : 0)
         constants["MASS_INTERVAL"] = Double(options.massMatrixInterval)
-        constants["PREP_INTERVAL"] = Double(max(options.prepareInterval, 1))
+        constants["PREP_INTERVAL"] = Double(options.prepareInterval)
         constants["HAS_LOCAL_GRAVITY"] = hasLocalGravity ? 1 : 0
         constants["HAS_FREE_ARMATURE"] = hasFreeArmature ? 1 : 0
         constants["HAS_CURVED"] = hasCurved ? 1 : 0

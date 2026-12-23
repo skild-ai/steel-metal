@@ -2385,10 +2385,23 @@ struct Solve {
                 const Twist ta = twist(a), tb = twist(b);
                 const float vrel_n = dot(n, (tb.linear + cross(tb.angular, rb)) - (ta.linear + cross(ta.angular, ra)));
                 const float phi = rows[o + 6u].w + params.dt * vrel_n;
-                rows[o + 6u].w = phi;
-                const float cap = min(params.max_depenetration, table.depenetration_cap(a, b));
-                rows[o + 1u].w = phi > 0.0f ? params.speculative_scale * phi / params.dt : max(params.beta * phi / params.dt, -cap);
-                rows[o + 5u].w = (phi > 0.0f || params.regularization <= 0.0f) ? 1.0f : 1.0f / (1.0f + params.regularization);
+                bool rebounds = false;
+                if (REST == 1u) {
+                    const float restitution = as_type<float>(atomic_load_explicit(&schedule[S_RREST + idx], memory_order_relaxed));
+                    if (restitution > 0.0f && vrel_n < -params.restitution_speed
+                        && (phi <= 1e-6f || phi + params.dt * vrel_n <= 1e-6f)) {
+                        rebounds = true;
+                        rows[o + 1u].w = restitution * vrel_n;
+                        rows[o + 5u].w = 1.0f;
+                        rows[o + 6u].w = 1e30f;
+                    }
+                }
+                if (!rebounds) {
+                    rows[o + 6u].w = phi;
+                    const float cap = min(params.max_depenetration, table.depenetration_cap(a, b));
+                    rows[o + 1u].w = phi > 0.0f ? params.speculative_scale * phi / params.dt : max(params.beta * phi / params.dt, -cap);
+                    rows[o + 5u].w = (phi > 0.0f || params.regularization <= 0.0f) ? 1.0f : 1.0f / (1.0f + params.regularization);
+                }
             }
             const uint dense = min(atomic_load_explicit(&schedule[S_META + 3u], memory_order_relaxed), uint(MAXDENSE));
             for (uint i = worker; i < dense; i += solve_threads) {
@@ -2404,11 +2417,25 @@ struct Solve {
                     vrel_n += art[o + DHDR + k] * joint_rate[info.z + k];
                 }
                 const float phi = art[o + 22u] + params.dt * vrel_n;
-                art[o + 22u] = phi;
-                art[o + 4u] = phi > 0.0f
-                    ? params.speculative_scale * phi / params.dt
-                    : max(params.beta * phi / params.dt, -params.max_depenetration);
-                art[o + 24u] = (phi > 0.0f || params.regularization <= 0.0f) ? 1.0f : 1.0f / (1.0f + params.regularization);
+                bool rebounds = false;
+                if (REST == 1u) {
+                    const float restitution = art[o + 23u];
+                    if (restitution > 0.0f && vrel_n < -params.restitution_speed
+                        && (phi <= 1e-6f || phi + params.dt * vrel_n <= 1e-6f)) {
+                        rebounds = true;
+                        art[o + 4u] = restitution * vrel_n;
+                        art[o + 24u] = 1.0f;
+                        art[o + 22u] = 1e30f;
+                    }
+                }
+                if (!rebounds) {
+                    art[o + 22u] = phi;
+                    const float cap = min(params.max_depenetration, art[o + 25u]);
+                    art[o + 4u] = phi > 0.0f
+                        ? params.speculative_scale * phi / params.dt
+                        : max(params.beta * phi / params.dt, -cap);
+                    art[o + 24u] = (phi > 0.0f || params.regularization <= 0.0f) ? 1.0f : 1.0f / (1.0f + params.regularization);
+                }
             }
             threadgroup_barrier(mem_flags::mem_device);
             threadgroup_barrier(mem_flags::mem_threadgroup);

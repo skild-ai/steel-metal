@@ -177,30 +177,61 @@ public final class ColoredSolver {
     public var collisionInterval: Int?
     /// Relinearization / `prepare` cadence (`N_prep`): freeze prepare across this many micro-steps of `dt`
     /// with linear gap advance, split free-body loads, and mean-velocity integration once per block.
-    /// Automatically falls back to `1` when compliance, torsion, adhesion, closures, pinch blocks,
-    /// cables, finite `contactGapGate`, adaptive `detectionSlack`, global contact worlds, or wide solve are active.
-    public var prepareInterval: Int = 1 {
-        didSet {
-            if prepareInterval > 1, let reason = prepareIntervalFallbackReason {
-                let warning = "Steel: ColoredSolver prepareInterval=\(prepareInterval) clamped to 1 (\(reason)).\n"
-                FileHandle.standardError.write(Data(warning.utf8))
-            }
-        }
-    }
-    /// Reason why `prepareInterval > 1` is clamped to `1` by a safety guardrail, or `nil` if allowed.
+    /// Explicit invalid values or unsupported features throw `SteelConfigurationError.unsupported`.
+    public var prepareInterval: Int = 1
+    /// Reason why `prepareInterval > 1` is unsupported on this scene, or `nil` if allowed.
     public var prepareIntervalFallbackReason: String? {
+        Self.fallbackReason(
+            scene: scene, contactGapGate: runtimeOptions.contactGapGate,
+            detectionSlack: detectionSlack, globalContactWorlds: globalContactWorlds)
+    }
+    private static func fallbackReason(
+        scene: ColoredPackedScene, contactGapGate: Float,
+        detectionSlack: Float?, globalContactWorlds: Int
+    ) -> String? {
         if (scene.constants["WIDE"] ?? 0) != 0 { return "wide sequenced solve" }
         if (scene.constants["COMPL"] ?? 0) != 0 { return "contactCompliance" }
         if (scene.constants["TORS"] ?? 0) != 0 { return "torsion friction" }
         if (scene.constants["ADHESION"] ?? 0) != 0 { return "contact adhesion" }
         if (scene.constants["NPIN"] ?? 0) != 0 { return "closure constraints" }
+        if (scene.constants["NLOOP"] ?? 0) > 0 { return "loop joints" }
+        if (scene.constants["NMIMIC"] ?? 0) > 0 { return "mimic joints" }
         if (scene.constants["FMODE"] ?? 0) != 0 { return "coupled friction mode" }
         if (scene.constants["PINCH_BLOCKS"] ?? 0) != 0 { return "pinchBlocks" }
         if (scene.constants["HAS_CABLE"] ?? 0) != 0 || (scene.constants["HAS_CABLE_DAHL"] ?? 0) != 0 { return "cables" }
-        if runtimeOptions.contactGapGate.isFinite && runtimeOptions.contactGapGate < 1e20 { return "finite contactGapGate" }
+        if contactGapGate.isFinite && contactGapGate < 1e20 { return "finite contactGapGate" }
         if (detectionSlack ?? 0) > 0 { return "adaptive detectionSlack" }
         if globalContactWorlds > 0 { return "globalContactWorlds" }
         return nil
+    }
+    /// Validates `prepareInterval` and `collisionInterval` against `substeps`, guardrails, and each other.
+    public func validateAmortizationIntervals() throws {
+        try Self.validateAmortizationIntervals(
+            prepareInterval: prepareInterval, collisionInterval: collisionInterval,
+            effectiveCollisionInterval: effectiveCollisionInterval, substeps: substeps,
+            fallbackReason: prepareIntervalFallbackReason)
+    }
+    private static func validateAmortizationIntervals(
+        prepareInterval: Int, collisionInterval: Int?,
+        effectiveCollisionInterval: Int, substeps: Int,
+        fallbackReason: String?
+    ) throws {
+        if prepareInterval <= 0 || prepareInterval > substeps {
+            throw SteelConfigurationError.unsupported(
+                "prepareInterval (\(prepareInterval)) must be in 1...\(substeps)")
+        }
+        if let col = collisionInterval, col <= 0 || col > substeps {
+            throw SteelConfigurationError.unsupported(
+                "collisionInterval (\(col)) must be in 1...\(substeps)")
+        }
+        if prepareInterval > 1, let reason = fallbackReason {
+            throw SteelConfigurationError.unsupported(
+                "prepareInterval > 1 is unsupported with \(reason)")
+        }
+        if prepareInterval > effectiveCollisionInterval {
+            throw SteelConfigurationError.unsupported(
+                "prepareInterval (\(prepareInterval)) cannot exceed effectiveCollisionInterval (\(effectiveCollisionInterval))")
+        }
     }
     /// Effective collision cadence (`N_col`) after applying `detectsContactsEverySubstep` and clamping to `[1, substeps]`.
     public var effectiveCollisionInterval: Int {
@@ -334,12 +365,20 @@ public final class ColoredSolver {
         globalContactWorlds = Int(scene.constants["GLOBAL_CONTACT_WORLDS"] ?? 0)
         self.device = device
         substeps = scene.substeps
-        prepareInterval = max(Int(scene.constants["PREP_INTERVAL"] ?? 1), 1)
+        prepareInterval = Int(scene.constants["PREP_INTERVAL"] ?? 1)
         frameDuration = 1 / scene.framesPerSecond
         iterations = scene.iterations
         gravityState = SteelGravityState(
             uniform: scene.gravity,
             usesAuthored: scene.constants["HAS_LOCAL_GRAVITY"] == 1)
+        let initEffectiveCollision = globalContactWorlds > 0 ? 1 : substeps
+        let initFallbackReason = Self.fallbackReason(
+            scene: scene, contactGapGate: runtimeOptions.contactGapGate,
+            detectionSlack: nil, globalContactWorlds: globalContactWorlds)
+        try Self.validateAmortizationIntervals(
+            prepareInterval: prepareInterval, collisionInterval: nil,
+            effectiveCollisionInterval: initEffectiveCollision, substeps: substeps,
+            fallbackReason: initFallbackReason)
         guard let queue = device.makeCommandQueue() else { throw ColoredSolverError.device("no command queue") }
         self.queue = queue
         queue.label = "steel colored step"
@@ -607,10 +646,6 @@ public final class ColoredSolver {
         readJointState(coordinates: &q, rates: &qd)
         initialCoordinates = q
         initialRates = qd
-        if prepareInterval > 1, let reason = prepareIntervalFallbackReason {
-            let warning = "Steel: ColoredSolver prepareInterval=\(prepareInterval) clamped to 1 (\(reason)).\n"
-            FileHandle.standardError.write(Data(warning.utf8))
-        }
     }
 
     private static func makePipeline(_ stage: ColoredStage, kernel: String, in library: MTLLibrary,
@@ -1077,6 +1112,7 @@ public final class ColoredSolver {
     /// frame itself.
     @discardableResult
     public func step() throws -> MTLCommandBuffer {
+        try validateAmortizationIntervals()
         inFlight.wait()
         do { try checkStepCapacity() } catch {
             inFlight.signal()
@@ -1127,6 +1163,7 @@ public final class ColoredSolver {
     }
 
     public func stepProfiled() throws -> [ColoredStage: Double] {
+        try validateAmortizationIntervals()
         waitUntilIdle()
         try checkStepCapacity()
         var seconds: [ColoredStage: Double] = [:]

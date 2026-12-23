@@ -253,6 +253,19 @@ struct Prepare {
         return Twist{float3(0), float3(0)};
     }
 
+    Twist predicted_twist(int body) const {
+        if (body < 0) return Twist{float3(0), float3(0)};
+        const uint kind = bodies().kind(body);
+        if (kind == body_free) {
+            return Twist{twists[uint(body) * 2u].xyz, twists[uint(body) * 2u + 1u].xyz};
+        }
+        if (kind == body_link) {
+            const uint o = links.block(uint(bodies().link(body))) + link_acceleration;
+            return Twist{links.load3(o + 3u), links.load3(o)};
+        }
+        return Twist{float3(0), float3(0)};
+    }
+
     // Steel's rule: a contact rebounds when it closes faster than the restitution threshold and is
     // at the surface, or reaches it this step.
     bool restitution_fires(float restitution, float phi, float normal_speed) const {
@@ -353,8 +366,8 @@ struct Prepare {
         for (uint c = worker; c < count; c += PWG) {
             const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
             const int na = sleep_contact_node(ids.a()), nb = sleep_contact_node(ids.b());
-            const int supported = sleep_supported_node(na, nb, sleep_is_supported_contact(contacts[c * 5u].w) && within_gap(c));
-            if (within_gap(c)) {
+            const int supported = sleep_supported_node(na, nb, sleep_is_supported_contact(contacts[c * 5u].w) && within_gap(c, false));
+            if (within_gap(c, false)) {
                 if (na >= 0 && moving_kinematic(ids.b())) {
                     atomic_fetch_or_explicit(&schedule[S_UFF + uint(na)], sleep_vetoed, memory_order_relaxed);
                 }
@@ -376,7 +389,7 @@ struct Prepare {
             for (uint c = worker; c < count; c += PWG) {
                 const auto ids = ManifoldContactIDs::from_storage(contacts[c * 5u + 2u]);
                 const int na = sleep_contact_node(ids.a()), nb = sleep_contact_node(ids.b());
-                if (na < 0 || nb < 0 || !within_gap(c)) {
+                if (na < 0 || nb < 0 || !within_gap(c, false)) {
                     continue;
                 }
                 const uint ra = island_root(uint(na)), rb = island_root(uint(nb));
@@ -1952,6 +1965,23 @@ struct Prepare {
         art[A_RLN + a] = float(listed);
         links.forward_kinematics(a);
         links.factor(a, world_gravity(params, poses, scene_f, links.link_body(info.x)));
+        if (params.amort.y > 1u) {
+            for (uint k = 0; k < info.y; k++) {
+                const uint link = info.x + k, L = links.block(link);
+                const int parent = links.link_parent(link);
+                const uint dofs = links.link_dof_count(link), d0 = A_QDH + links.link_dof(link);
+                Spatial from_parent = spatial_zero();
+                if (parent >= 0) {
+                    from_parent = shift_motion(links.load_spatial(links.block(uint(parent)) + link_acceleration),
+                                               links.arm_from_parent(link));
+                }
+                Spatial joint = spatial_zero();
+                for (uint c = 0; c < dofs; c++) {
+                    joint = joint + links.motion_column(link, c) * art[d0 + c];
+                }
+                links.store_spatial(L + link_acceleration, from_parent + joint);
+            }
+        }
     }
 
     // Free bodies: which velocity-limit rows exist this step.
@@ -2419,7 +2449,7 @@ struct Prepare {
     // Whether a contact of the frame's list is within the gap its shapes allow in this substep
     // (ContactRefresh.metal keeps that gap after the contact records). The others are candidates:
     // they get inert rows and count for nothing else.
-    bool within_gap(uint contact) const {
+    bool within_gap(uint contact, bool use_predicted = true) const {
 #if FAMILY_STATUS
         if (load(counters + FAMILY_STATUS + contact) != 0u) return false;
 #endif
@@ -2435,12 +2465,18 @@ struct Prepare {
         if (a >= 0) ca = poses[P_BODY + uint(a) * 2u].xyz;
         if (b >= 0) cb = poses[P_BODY + uint(b) * 2u].xyz;
         const Twist ta = start_twist(a), tb = start_twist(b);
-        const float vrel_n = dot(n, (tb.linear + cross(tb.angular, p + n * half_gap - cb))
-                                  - (ta.linear + cross(ta.angular, p - n * half_gap - ca)));
+        float closing = -dot(n, (tb.linear + cross(tb.angular, p + n * half_gap - cb))
+                              - (ta.linear + cross(ta.angular, p - n * half_gap - ca)));
+        if (use_predicted) {
+            const Twist pa = predicted_twist(a), pb = predicted_twist(b);
+            const float pred_closing = -dot(n, (pb.linear + cross(pb.angular, p + n * half_gap - cb))
+                                             - (pa.linear + cross(pa.angular, p - n * half_gap - ca)));
+            closing = max(closing, pred_closing);
+        }
         const float dt_block = params.dt * float(params.amort.y);
         const float g = max(length(world_gravity(params, poses, scene_f, a)),
                             length(world_gravity(params, poses, scene_f, b)));
-        const float reach = max(-vrel_n, 0.0f) * dt_block + 0.5f * g * dt_block * dt_block;
+        const float reach = max(closing, 0.0f) * dt_block + 0.5f * g * dt_block * dt_block;
         return phi <= margin + reach;
     }
 
@@ -2525,6 +2561,7 @@ struct Prepare {
             rows[o + 4u] = float4(rb, float(key >> 16));
             rows[o + 5u] = float4(0);
             rows[o + 6u] = float4(0, 0, 0, phi);
+            store(&schedule[S_RREST + row], 0u);
 #if ADHESION
             rows[o + ADHO] = float4(0);
 #endif
@@ -2645,6 +2682,7 @@ struct Prepare {
         }
         rows[o + 5u] = float4(k11 / det, -k01 / det, k00 / det, rebounds ? 1.0f : weight);
         rows[o + 6u] = float4(ln, lt, rebounds ? 1e30f : phi);
+        store(&schedule[S_RREST + row], REST == 1u ? as_type<uint>(restitution) : 0u);
         if (ANG == 1u) {
             build_angular_rows(o, c, a, b, fa, fb, directions, Ma, Mb);
         }
@@ -3124,8 +3162,10 @@ struct Prepare {
         links.store3(o + 15u, t2);
         links.store3(o + 18u, n);
         art[o + 21u] = 0;
+        art[o + 23u] = REST == 1u ? restitution : 0.0f;
         art[o + 24u] = rebounds ? 1.0f : row_weight(phi);
         art[o + 22u] = rebounds ? 1e30f : phi;
+        art[o + 25u] = table.depenetration_cap(a, b);
         if (dense_torsion(c) && torsion_slot < MAXDENSE) {
             const uint to = A_DENSE + torsion_slot * DPS;
             device float* Jt = art + to + DHDR;

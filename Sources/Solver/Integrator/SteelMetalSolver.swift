@@ -833,6 +833,9 @@ public final class SteelMetalSolver {
         if rodTree != nil, let reason = SteelMetalRodTree.unsupportedRuntimeOptionReason(options) {
             throw SteelConfigurationError.unsupported(reason)
         }
+        if options.prepareInterval <= 0 {
+            throw SteelConfigurationError.unsupported("prepareInterval (\(options.prepareInterval)) must be positive")
+        }
         if options.prepareInterval > 1 {
             throw SteelConfigurationError.unsupported("prepareInterval > 1 is only supported by ColoredSolver")
         }
@@ -3247,6 +3250,9 @@ public final class SteelMetalSolver {
         }
         if rodTree != nil, let reason = SteelMetalRodTree.unsupportedRuntimeOptionReason(options) {
             throw SteelConfigurationError.unsupported(reason)
+        }
+        if options.prepareInterval <= 0 {
+            throw SteelConfigurationError.unsupported("prepareInterval (\(options.prepareInterval)) must be positive")
         }
         if options.prepareInterval > 1 {
             throw SteelConfigurationError.unsupported("prepareInterval > 1 is only supported by ColoredSolver")
