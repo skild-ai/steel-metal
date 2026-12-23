@@ -9,7 +9,7 @@ final class ClosureWarmStartOptionTests: XCTestCase {
     func testIndependentOptionsAndTopologyDefaults() throws {
         var desc = steel_sim_desc()
         steel_sim_desc_init(&desc)
-        XCTAssertEqual(desc.struct_size, 176)  // ABI 12 on 64-bit Apple platforms
+        XCTAssertEqual(desc.struct_size, 184)  // ABI 12 on 64-bit Apple platforms
         for contact: Int32 in [0, 1] {
             desc.contact_warmstart = contact
             let (coldResponse, cold) = try desc.solverSettings(scene: nil, mode: .colored, builderHasClosures: true)

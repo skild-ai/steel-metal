@@ -59,7 +59,7 @@ struct StepParams {
     uint path_frames;
     uint driven;
     uint integral_count;
-    float regularization;
+    float contact_impedance;
     float detection_slack; // negative: always detect; zero: once per frame; positive: adaptive slack
     uint narrow_groups;    // threadgroups the narrow phase is dispatched with
     float4 pick_local;     // grab point in the body's centre-of-mass frame, w = body index

@@ -75,16 +75,16 @@ extension SteelOptions {
             if sleepEnabled {
                 return "adhesion requires sleeping to be disabled so contacts can apply tension"
             }
-            if contactRegularization != 0 {
-                return "adhesion requires zero contact regularization. The pull shifts the rigid cone and must not soften its rest contact"
+            if let h = contactHertz, h.isFinite, h > 0 {
+                return "adhesion requires rigid contacts (contactHertz disabled). The pull shifts the rigid cone and must not soften its rest contact"
             }
         }
         if frictionModel.coupledMode != 0 {
             if response != .immediate {
                 return "coupled friction requires immediate contact response in the serial solver"
             }
-            if contactRegularization != 0 {
-                return "coupled friction requires zero contact regularization"
+            if let h = contactHertz, h.isFinite, h > 0 {
+                return "coupled friction requires rigid contacts (contactHertz disabled)"
             }
             if model.groundAngularFriction != .zero
                 || model.bodyAngularFriction.contains(where: { $0 != .zero })

@@ -207,7 +207,6 @@ final class SteelFrictionLawTests: XCTestCase {
             options.iterations = 1
             options.velocityIterations = 0
             options.angularDamping = 0
-            options.contactRegularization = 0
             for backend in ["cpu", "serial"] {
                 var state = SteelState(model: model)
                 state.qd[0] = 3

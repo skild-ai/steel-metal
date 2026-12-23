@@ -42,7 +42,6 @@ final class SteelNativeGraspTests: XCTestCase {
             let box = SteelSystemTests.freeBox(half: F3(repeating: 0.05), mass: 1, at: F3(0, 0, 0.05))
             let model = SteelModel(articulations: [gripper, box], worlds: 1)
             var options = SteelOptions()
-            options.contactRegularization = 0
             options.angularDamping = 0
             options.iterations = Int(ProcessInfo.processInfo.environment["STEEL_NATIVE_ITERS"] ?? "4")!
             options.velocityIterations = 1

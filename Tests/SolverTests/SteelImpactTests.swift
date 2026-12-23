@@ -32,7 +32,6 @@ final class SteelImpactTests: XCTestCase {
                             material: RigidContactMaterial(restitution: 0))
                     }
                     var options = SteelOptions.steelNative
-                    options.contactRegularization = 0
                     options.angularDamping = 0
                     for backend in ["cpu", "serial"] {
                         var state = SteelState(model: model)
@@ -105,7 +104,6 @@ final class SteelImpactTests: XCTestCase {
         model.groundFriction = 0
         var options = SteelOptions.steelNative
         options.angularDamping = 0
-        options.contactRegularization = 0
         options.velocityIterations = 0
                 let gpu = try SteelMetalSolver(
             model: model, options: options,
@@ -156,7 +154,6 @@ final class SteelImpactTests: XCTestCase {
                     model.groundFriction = 0
                     var options = SteelOptions.steelNative
                     options.angularDamping = 0
-                                        options.contactRegularization = 0
                     options.velocityIterations = 0
                     let inertia = box.bodies[0].inertia.x
                     let totalMass = mass * (articulated ? 1.25 : 1)
@@ -244,7 +241,6 @@ final class SteelImpactTests: XCTestCase {
             var model = SteelModel(articulations: [art], worlds: 1, gravity: F3(10, 0, 10))
             model.groundFriction = 0
             var options = SteelOptions.steelNative
-            options.contactRegularization = 0
             options.angularDamping = 0
             options.velocityIterations = 0
             options.contactMargin = 0.1
@@ -309,7 +305,6 @@ final class SteelImpactTests: XCTestCase {
                     options.angularDamping = 0
                     options.velocityIterations = 0
                     options.contactMargin = 0.1
-                    options.contactRegularization = 0
                     var state = initial
                     if metal {
                         let gpu = try SteelMetalSolver(
@@ -371,7 +366,6 @@ final class SteelImpactTests: XCTestCase {
                     for metal in [false, true] {
                         var options = SteelOptions.steelNative
                         options.angularDamping = 0
-                        options.contactRegularization = 0
                         options.contactMargin = 0.1
                         options.velocityIterations = relaxation
                         var state = initial

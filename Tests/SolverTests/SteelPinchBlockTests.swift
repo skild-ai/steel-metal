@@ -600,7 +600,7 @@ final class SteelPinchBlockTests: XCTestCase {
     func testPinchBlocksReducePenetrationVsPlainPGS() throws {
         // Direct A/B control comparison: at 4 iterations on a 40:1 heavy-jaws grasp,
         // enabling pinchBlocks reduces peak contact penetration dramatically vs plain PGS.
-        func runMaxPen(pinch: Bool, regularization: Float = 0.0) throws -> (penMM: Float, finalZ: Float) {
+        func runMaxPen(pinch: Bool, contactHertz: Float? = nil) throws -> (penMM: Float, finalZ: Float) {
             let boxHalf = F3(0.02, 0.03, 0.025)
             let freeObj = SteelSystemTests.freeBox(half: boxHalf, mass: 0.05, at: F3(0, 0, boxHalf.z + 0.001))
             let gripper = heavyGripper(zStart: boxHalf.z + 0.002, jawHalf: F3(0.015, 0.04, 0.020))
@@ -611,7 +611,7 @@ final class SteelPinchBlockTests: XCTestCase {
             var opts = SteelOptions()
             opts.iterations = 4
             opts.velocityIterations = 2
-            opts.contactRegularization = regularization
+            opts.contactHertz = contactHertz
             opts.pinchBlocks = pinch
             let solver = try SteelMetalSolver(model: model, options: opts, capacity: SteelCapacity(maxRowsPerWorld: 256))
             if pinch { XCTAssertNotNil(solver.pinchBlocks) } else { XCTAssertNil(solver.pinchBlocks) }
@@ -653,12 +653,12 @@ final class SteelPinchBlockTests: XCTestCase {
         XCTAssertLessThan(on.penMM, off.penMM * 0.25,
                           "Pinch blocks should cut peak penetration by >4x vs plain PGS (on=\(on.penMM)mm, off=\(off.penMM)mm)")
 
-        // Verify positive contactRegularization (g * diag units) stays stable and still beats plain PGS.
-        let regOff = try runMaxPen(pinch: false, regularization: 0.01)
-        let regOn = try runMaxPen(pinch: true, regularization: 0.01)
+        // Verify positive contactHertz stays stable and still beats plain PGS.
+        let regOff = try runMaxPen(pinch: false, contactHertz: 120.0)
+        let regOn = try runMaxPen(pinch: true, contactHertz: 120.0)
         XCTAssertGreaterThan(regOn.finalZ, 0.20)
         XCTAssertLessThan(regOn.penMM, regOff.penMM * 0.5,
-                          "Regularized pinch blocks (g=0.01) should beat plain PGS (on=\(regOn.penMM)mm, off=\(regOff.penMM)mm)")
+                          "Softened pinch blocks (contactHertz=120) should beat plain PGS (on=\(regOn.penMM)mm, off=\(regOff.penMM)mm)")
     }
 
     func testLargePinchBlockCrosses32RowBoundaryAndLiftsCleanly() throws {

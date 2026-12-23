@@ -59,7 +59,7 @@ final class SteelCrossBackendQualificationTests: XCTestCase {
         ]
         var rows: [[Float]] = []
 
-        mutating func append(_ gpu: SteelMetalSolver, time: Float) {
+        mutating func append(_ gpu: SteelMetalSolver, time: Float, dt: Float = 1.0 / 240.0) {
             let s = gpu.debugSnapshot()
             let phi = gpu.bRowPhi.contents().assumingMemoryBound(to: Float.self)
             let lambda = gpu.bRowLambda.contents().assumingMemoryBound(to: Float.self)
@@ -74,7 +74,10 @@ final class SteelCrossBackendQualificationTests: XCTestCase {
                 let jv = (0..<s.dofCount).reduce(Float(0)) { $0 + s.jacobian[i * s.dofCount + $1] * position[$1] }
                 let fv = (0..<s.dofCount).reduce(Float(0)) { $0 + s.jacobian[i * s.dofCount + $1] * final[$1] }
                 let diag = s.diagonal[i], l = s.positionImpulses[i]
-                let alpha = phi[i] <= 0 ? gpu.options.contactRegularization * max(0, diag - gpu.options.cfm) : 0
+                let impedance = gpu.options.resolvedContactImpedance(
+                    dt: dt, iterations: gpu.options.iterations,
+                    velocityIterations: gpu.options.velocityIterations).contactImpedance
+                let alpha = phi[i] <= 0 ? impedance * max(0, diag - gpu.options.cfm) : 0
                 let residual = jv + s.positionRHS[i] + alpha * l
                 let vr = fv + s.velocityRHS[i]
                 rows.append([

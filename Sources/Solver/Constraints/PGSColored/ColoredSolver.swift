@@ -24,7 +24,7 @@ private struct StepParameters {
     var targetFrames: UInt32 = 0
     var drivenDofs: UInt32 = 0
     var integralCount: UInt32 = 0
-    var regularization: Float = 0
+    var contactImpedance: Float = 0
     var detectionSlack: Float = 0
     var narrowGroups: UInt32 = 0
     /// The grabbed point in its body's frame, with the body index in w.
@@ -51,7 +51,7 @@ private struct StepParameters {
         maxDepenetration = common.maxDepenetration
         gravity = SIMD4(common.gravity, gravityMode)
         warmStartScale = common.warmStartScale
-        regularization = common.regularization
+        contactImpedance = common.contactImpedance
         relaxation = common.relaxation
         restitutionSpeed = common.restitutionSpeed
         speculativeScale = common.speculativeScale
@@ -105,11 +105,6 @@ public final class ColoredSolver {
         try setRuntimeIterations(count)
     }
 
-    /// Change the contact regularization of a scene whose kernels allow nonzero regularization.
-    public func setRegularization(_ value: Float) throws {
-        try setRuntimeRegularization(value)
-    }
-
     /// Current active status of optional solver features and any option/topology downgrades.
     public var activeFeatures: SteelSolverActiveFeatures {
         let pinchActive = (scene.constants["PINCH_BLOCKS"] ?? 0) != 0
@@ -145,8 +140,6 @@ public final class ColoredSolver {
     }
     /// Solver iterations per substep. Starts at the scene's.
     var iterations: Int
-    /// Contact regularization. Starts at the scene's.
-    var regularization: Float
     /// Gravity. Starts at the scene's.
     var gravity: SIMD3<Float> {
         get { gravityState.uniform }
@@ -178,12 +171,6 @@ public final class ColoredSolver {
     /// Whether the iteration count can change: a scene that starts friction at a fixed iteration
     /// compiles that iteration into its kernels.
     var iterationsAreAdjustable: Bool { true }
-    /// Whether nonzero contact regularization is compatible with this scene's compiled kernels.
-    var regularizationIsAdjustable: Bool {
-        (scene.constants["COMPL"] ?? 0) == 0
-            && (scene.constants["ADHESION"] ?? 0) == 0
-            && (scene.constants["FMODE"] ?? 0) == 0
-    }
 
     struct Dispatch {
         let stage: ColoredStage
@@ -295,7 +282,6 @@ public final class ColoredSolver {
         substeps = scene.substeps
         frameDuration = 1 / scene.framesPerSecond
         iterations = scene.iterations
-        regularization = scene.settings.regularization
         gravityState = SteelGravityState(
             uniform: scene.gravity,
             usesAuthored: scene.constants["HAS_LOCAL_GRAVITY"] == 1)
@@ -1417,10 +1403,10 @@ public final class ColoredSolver {
         let common = SteelCommonStepParameters(
             dt: Float(frameDuration / Double(substeps)),
             iterations: iterations,
-            regularization: regularization,
             gravity: gravity,
             options: runtimeOptions,
-            maxDepenetration: scene.settings.maxDepenetration)
+            maxDepenetration: scene.settings.maxDepenetration,
+            substeps: substeps)
         var block = StepParameters(common: common, gravityMode: gravityState.modeWord)
         block.substep = UInt32(substep)
         block.substeps = UInt32(substeps)
@@ -1452,10 +1438,6 @@ extension ColoredSolver: SteelRuntimeConfigurableSolver {
     var runtimeIterations: Int {
         get { iterations }
         set { iterations = newValue }
-    }
-    var runtimeRegularization: Float {
-        get { regularization }
-        set { regularization = newValue }
     }
     func prepareForRuntimeChange() throws {
         waitUntilIdle()

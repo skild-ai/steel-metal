@@ -132,7 +132,7 @@ scene = {
     "demo": "synthetic_driven",
     "control": {"type": "fader", "fader_q": 0, "wheel_v": 1, "travel": 0.24, "max_speed": 6.0},
     "solver": {"substeps": 8, "iterations": 16, "enable_joint_friction": False, "enable_joint_velocity_limits": False,
-               "enable_joint_limits": True, "drive_mode": "rows", "contact_regularization": 0.005},
+               "enable_joint_limits": True, "drive_mode": "rows", "contact_hertz": 30.0},
     "info": {"about": "Synthetic fixture for SteelSceneIO tests.", "camera": {"eye": [1.0, -2.0, 1.0], "target": [0.0, 0.0, 0.5]}},
     "joint_type_names": {"PRISMATIC": 0, "REVOLUTE": 1, "BALL": 2, "FIXED": 3, "FREE": 4, "DISTANCE": 5, "D6": 6, "CABLE": 7},
     "geo_type_names": {"NONE": 0, "PLANE": 1, "HFIELD": 2, "SPHERE": 3, "CAPSULE": 4, "ELLIPSOID": 5, "CYLINDER": 6,

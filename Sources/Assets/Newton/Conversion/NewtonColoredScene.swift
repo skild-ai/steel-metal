@@ -373,7 +373,6 @@ extension ColoredSceneInput.Options {
         if compliance && value("friction_anchor_beta") == nil && (rawFrictionMode == nil || rawFrictionMode == "fixed_normal") {
             frictionMode = .point
         }
-        regularization = try number("contact_regularization", or: 0)
         if let rawHertz = solver.raw["contact_hertz"], !rawHertz.isNull {
             let h = try number("contact_hertz", or: 0)
             guard h.isFinite && h >= 0 else {
@@ -447,7 +446,7 @@ extension ColoredSceneInput.Options {
             "drive_mode", "velocity_drive_mode",
             "friction_mode", "friction_combine", "restitution_combine", "friction_anchor_beta",
             "enable_torsional_rolling_friction", "enable_restitution", "restitution_velocity_threshold",
-            "contact_compliance", "contact_regularization", "contact_hertz", "contact_damping_ratio",
+            "contact_compliance", "contact_hertz", "contact_damping_ratio",
             "contact_surface_normal_velocity", "contact_warmstart", "contact_warmstart_decay",
             "closure_warmstart", // checked against the topology before packing
             "baumgarte", "cfm", "relaxation", "contact_speculative_scale", "contact_gap_gate",

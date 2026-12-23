@@ -2439,9 +2439,9 @@ extension SteelCPUSolver {
                 }
 
                 let singularDiag = options.cfm * 4
-                let contactRegularization = options.resolvedContactImpedance(
+                let contactImpedance = options.resolvedContactImpedance(
                     dt: dt, iterations: options.iterations,
-                    velocityIterations: options.velocityIterations).regularization
+                    velocityIterations: options.velocityIterations).contactImpedance
 
                 // The normal row remains Gauss-Seidel ordered. Once it has updated
                 // velocity, solve both tangents in the full response metric. This
@@ -2673,7 +2673,7 @@ extension SteelCPUSolver {
                         // Position pass only: the relax pass must stay hard or
                         // high velocity-iteration counts bleed normal impulses
                         // and stacks collapse.
-                        let g = contactRegularization
+                        let g = contactImpedance
                         if g > 0, !unbiased,
                             r.contactFlags[i] & Self.contactHardTarget == 0
                         {

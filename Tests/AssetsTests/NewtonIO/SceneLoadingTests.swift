@@ -187,7 +187,7 @@ final class SceneLoadingTests: XCTestCase {
 
         XCTAssertEqual(scene.document.substeps, 8)
         XCTAssertEqual(scene.solver.driveMode, "rows")
-        XCTAssertEqual(scene.solver.contactRegularization, 0.005)
+        XCTAssertEqual(scene.solver.contactHertz, 30.0)
         XCTAssertEqual(scene.document.control?["type"], .string("fader"))
         XCTAssertEqual(scene.joints.springRef(dof: 1), 0.25)
         XCTAssertEqual(scene.joints.passiveDamping(dof: 1), 0.1)

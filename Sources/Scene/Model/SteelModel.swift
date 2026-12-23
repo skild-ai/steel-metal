@@ -907,14 +907,9 @@ public struct SteelOptions: Sendable, Codable {
     /// After manual CPU pose edits call `invalidateMassMatrix()` or
     /// `resetHistory()`; Metal state uploads invalidate automatically.
     public var massMatrixInterval: Int = 1
-    /// Relative zero-centered normal-contact regularization. The position pass
-    /// adds `γ·raw·λ`, biasing the load distribution in redundant
-    /// contact networks; zero recovers hard PGS. The velocity pass stays hard.
-    /// Positive values change the converged load distribution.
-    public var contactRegularization: Float = 0
     /// Frequency-based normal contact impedance [Hz] (Newton `contact_hertz`, PR #6127).
-    /// When positive, overrides `beta` and `contactRegularization` on closed contact normal
-    /// rows using Newton's mass-independent, timestep- and iteration-bounded frequency law.
+    /// When positive, computes mass-independent, timestep- and iteration-bounded `(contactBeta, contactImpedance)`
+    /// on closed contact normal rows (`phi <= 0`). When `nil` or `<= 0`, contacts are rigid.
     public var contactHertz: Float? = nil
     /// Damping ratio for `contactHertz` (Newton `contact_damping_ratio`; `1.0` = critically damped).
     public var contactDampingRatio: Float = 1.0
@@ -1611,20 +1606,14 @@ public struct SteelModel: Sendable {
 }
 
 extension SteelOptions {
-    /// One deterministic policy shared by CPU and Metal, including live UI
-    /// values. A non-finite or negative strength disables the term.
-    package var sanitizedContactRegularization: Float {
-        contactRegularization.isFinite ? max(contactRegularization, 0) : 0
-    }
-
     /// Newton PR #6127 `_frequency_weights`: mass-independent contact frequency & damping ratio.
-    /// Returns `(contactBeta, contactRegularization)` for closed contact normal rows (`phi <= 0`).
-    /// When `contactHertz` is `nil` or non-positive, falls back to `(beta, sanitizedContactRegularization)`.
+    /// Returns `(contactBeta, contactImpedance)` for closed contact normal rows (`phi <= 0`).
+    /// When `contactHertz` is `nil` or non-positive, contacts are rigid: `(beta, 0)`.
     package func resolvedContactImpedance(
         dt: Float, iterations: Int, velocityIterations: Int, substeps: Int = 1
-    ) -> (contactBeta: Float, regularization: Float) {
+    ) -> (contactBeta: Float, contactImpedance: Float) {
         guard let hertz = contactHertz, hertz.isFinite, hertz > 0, dt.isFinite, dt > 0, iterations > 0 else {
-            return (beta, sanitizedContactRegularization)
+            return (beta, 0)
         }
         let d = Double(dt)
         let h = Double(hertz)

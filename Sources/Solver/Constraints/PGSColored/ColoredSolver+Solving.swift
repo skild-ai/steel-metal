@@ -117,13 +117,12 @@ extension ColoredSolver: SteelSolving {
         return true
     }
 
-    /// Change the iteration count and contact regularization for adjustable scenes.
+    /// Change the iteration count for adjustable scenes.
     public func setOptions(_ options: SteelOptions) -> Bool {
         if options.closureWarmStart && (scene.constants["NPIN"] ?? 0) > 0 { return false }
         guard options.velocityIterations == Int(scene.constants["VELITERS"] ?? 0) else { return false }
         do {
             try setIterations(options.iterations)
-            try setRegularization(options.contactRegularization)
             return true
         } catch { return false }
     }

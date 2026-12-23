@@ -177,7 +177,6 @@ final class SteelDampingTests: XCTestCase {
             model.authoredLinearDamping = drag
             var options = SteelOptions()
             options.angularDamping = 0
-            options.contactRegularization = 0
             for metal in [false, true] {
                 let gpu =
                     metal

@@ -209,7 +209,7 @@ final class ColoredContactComplianceTests: XCTestCase {
         XCTAssertThrowsError(try ColoredScenePacker.pack(scene))
 
         scene = try compliantBoxOnPlaneScene(anchorBeta: 0.2, warmStart: true)
-        scene.options.regularization = 0.01
+        scene.options.contactHertz = 30.0
         XCTAssertThrowsError(try ColoredScenePacker.pack(scene))
 
         scene = try compliantBoxOnPlaneScene(anchorBeta: 0, warmStart: true)

@@ -416,7 +416,6 @@ enum CableMultiphysicsGallery {
         desc.gravity = SIMD3(0, 0, -9.81)
         desc.timing.frameDuration = 1.0 / 60.0
         desc.timing.substeps = 2
-        desc.solver.options.contactRegularization = 0
         desc.solver.options.iterations = 12
         desc.solver.options.omega = 1.5
         desc.solver.options.beta = 0.35
@@ -537,7 +536,6 @@ enum CableMultiphysicsGallery {
         desc.gravity = SIMD3(0, 0, -9.81)
         desc.timing.frameDuration = 1.0 / 60.0
         desc.timing.substeps = 2
-        desc.solver.options.contactRegularization = 0
         desc.solver.options.iterations = 10
         desc.solver.options.omega = 1.5
         desc.solver.options.beta = 0.35
@@ -678,7 +676,6 @@ enum CableMultiphysicsGallery {
         desc.gravity = SIMD3(0, 0, -9.81)
         desc.timing.frameDuration = 1.0 / 60.0
         desc.timing.substeps = 4
-        desc.solver.options.contactRegularization = 0
         desc.solver.options.iterations = 12
         desc.solver.options.omega = 1.5
         desc.solver.options.beta = 0.35

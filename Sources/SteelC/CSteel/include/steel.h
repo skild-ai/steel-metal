@@ -424,7 +424,8 @@ typedef struct steel_sim_desc {
     uint32_t sleep_steps; /* 0 inherits the preset. A positive count overrides its quiet time. */
     float sleep_linear_speed, sleep_angular_speed;
     float sleep_quiet_time;       /* seconds, NaN inherits. Mutually exclusive with positive sleep_steps. */
-    float contact_regularization; /* NaN inherits; otherwise finite, >= 0 */
+    float contact_hertz;          /* NaN inherits; otherwise finite, >= 0 (0 disables) */
+    float contact_damping_ratio;  /* NaN inherits; otherwise finite, >= 0 */
     int32_t contact_warmstart;
     float contact_warmstart_decay; /* NaN inherits */
     int32_t contact_compliance;

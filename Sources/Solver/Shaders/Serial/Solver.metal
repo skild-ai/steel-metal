@@ -187,7 +187,7 @@ struct Params {
     uint closureExtraIters;
     float contactSpecScale;
     uint refreshMass; // 0 reuse, 1 refresh inline, 2 refresh with the group factor for marked trees.
-    float contactRegularization;
+    float contactImpedance;
     float groundContactGap;
     float groundFriction;
     float groundRestitution;
@@ -8474,7 +8474,7 @@ inline void steel_solve_scalar_row(int i,
     if (t == ROW_DRIVE)
         residual += rowMu[gi] * old;
     float solveDiag = diag;
-    float g = P.contactRegularization;
+    float g = P.contactImpedance;
     if (P.velocityPass == 0 && t == ROW_CONTACT && g > 0
         && (as_type<uint>(rowContactFlags[gi]) & CONTACT_HARD_TARGET) == 0) {
         float rawDiag = max(diag - P.cfm, 0.0f);

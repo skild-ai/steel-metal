@@ -1756,13 +1756,13 @@ struct Prepare {
                       as_type<float>(warm_word(o + 2u)));
     }
 
-    // Steel's contact regularization: loaded rows (phi <= 0) are softened by 1 / (1 + g);
+    // Contact impedance (from contact_hertz): loaded rows (phi <= 0) are softened by 1 / (1 + g);
     // speculative rows stay rigid.
     float row_weight(float phi) const {
-        if (phi > 0 || params.regularization <= 0) {
+        if (phi > 0 || params.contact_impedance <= 0) {
             return 1.0f;
         }
-        return 1.0f / (1.0f + params.regularization);
+        return 1.0f / (1.0f + params.contact_impedance);
     }
 
     // What every substep starts from. The half of the warm-start and anchor tables it writes is

@@ -101,7 +101,6 @@ enum SteelDefaults {
         "enable_bilateral_preelimination": .bool(false),
         "bilateral_preelimination_include_mimics": .bool(true),
         "friction_anchor_beta": .number(0.2),
-        "contact_regularization": .number(0.0),
         "velocity_iterations": .number(0),
         "velocity_drive_mode": .string("freeze"),
         "row_schedule": .string("interleaved"),
@@ -244,7 +243,6 @@ extension SceneCompiler {
         o.fuseJointVelocityLimits = bool("fuse_joint_velocity_limits") ?? true
         o.velocityIterations = solver.integer("velocity_iterations") ?? 0
         // Defaults that differ between Newton Steel and Steel: always written.
-        o.contactRegularization = Float(number("contact_regularization") ?? 0)  // Steel 0.01
         o.beta = Float(number("baumgarte") ?? 0.2)  // Steel 0.1
         o.cfm = Float(number("cfm") ?? 1e-6)
         o.omega = Float(number("relaxation") ?? 1)
@@ -456,7 +454,7 @@ extension SceneCompiler {
             "speculative_contact_gap_max",
             "body_pair_reduction", "body_pair_cell_size",
             "fuse_joint_velocity_limits", "joint_limit_activation_gap", "contact_gap_gate",
-            "iterations", "velocity_iterations", "contact_regularization", "contact_hertz", "contact_damping_ratio",
+            "iterations", "velocity_iterations", "contact_hertz", "contact_damping_ratio",
             "contact_surface_normal_velocity", "baumgarte", "cfm",
             "relaxation", "restitution_velocity_threshold", "contact_speculative_scale",
             "velocity_limit_activation_fraction", "deterministic", "propagation_color_order",

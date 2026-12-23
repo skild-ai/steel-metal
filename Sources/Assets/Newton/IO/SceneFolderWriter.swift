@@ -45,7 +45,6 @@ public enum SceneFolderWriter {
         let authored = scene.solver.options
         var options: [String: JSONValue] = [
             "baumgarte": .number(Double(authored.beta)),
-            "contact_regularization": .number(Double(authored.contactRegularization)),
             "relaxation": .number(Double(authored.omega)),
             "contact_speculative_scale": .number(Double(authored.contactSpeculativeScale)),
             "velocity_limit_activation_fraction": .number(Double(authored.velocityLimitActivationFraction)),
@@ -55,6 +54,10 @@ public enum SceneFolderWriter {
             "articulated_contact_response": .string(
                 scene.solver.articulatedContactResponse == .propagation ? "propagation" : "immediate"),
         ]
+        if let hertz = authored.contactHertz {
+            options["contact_hertz"] = .number(Double(hertz))
+            options["contact_damping_ratio"] = .number(Double(authored.contactDampingRatio))
+        }
         let drives = scene.joints.flatMap(\.dofs).compactMap(\.drive)
         // A finite force bound chooses a constraint row unless the drive clamps explicit effort only.
         let bounded = drives.filter { $0.maxForce != nil }

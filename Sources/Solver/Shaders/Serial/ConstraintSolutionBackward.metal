@@ -707,7 +707,7 @@ inline bool steel_classify_normal_bounds(thread const SteelConstraintAdjoint& a,
         int i = indices[k], g = a.base + i;
         float reg = (as_type<uint>(flags[g]) & CONTACT_HARD_TARGET)
                         ? 0
-                        : a.p.contactRegularization * max(0.f, diag[g] - a.p.cfm);
+                        : a.p.contactImpedance * max(0.f, diag[g] - a.p.cfm);
         a.regularizer[i] = reg;
         speed[k] = steel_row_dot<1>(g, a.meta, SteelTapeRows{a.J}, a.dofBase, 0, a.scratchVelocity) + bias[g] + reg * loads[i];
         float supported = (loads[i] + steel_contact_pull(g, a.meta)) * (diag[g] + reg);
@@ -1378,7 +1378,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                     if (pinchRows[i].x != group) continue;
                     if (t == ROW_CONTACT) {
                         float reg = (as_type<uint>(flags[g]) & CONTACT_HARD_TARGET)
-                            ? 0.f : p.contactRegularization * max(0.f, diag[g] - p.cfm);
+                            ? 0.f : p.contactImpedance * max(0.f, diag[g] - p.cfm);
                         regularizer[i] = reg + contactImplicitReg * diag[g];
                         float h = 1.f / max(diag[g] + reg, FLT_MIN);
                         if (solution[g] > 0) {
@@ -1433,7 +1433,7 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
                 bool enabled = independent && !(p.velocityPass && t == ROW_DRIVE);
                 float reg = closureRow || t == ROW_DRIVE ? mu[g] : 0;
                 if (t == ROW_CONTACT && !p.velocityPass && !(as_type<uint>(flags[g]) & CONTACT_HARD_TARGET))
-                    reg = p.contactRegularization * max(0.f, diag[g] - p.cfm);
+                    reg = p.contactImpedance * max(0.f, diag[g] - p.cfm);
 #if STEEL_DRIVE_VELOCITY_LIMITS
                 if (t == ROW_DRIVE && p.fuseVelocityLimits && p.clampsDrivenVelocities) {
                     float limit = as_type<float>(meta[g * 8 + 5]);
@@ -1730,8 +1730,8 @@ kernel void steel_pull_constraint_solution(constant Params& p [[buffer(0)]],
         if (!geometry) continue;
         float delta = solution[g] - (appliesInitial ? 0.f : initial[g]);
         float diagonal = 0;
-        if (t == ROW_CONTACT && !p.velocityPass && !(as_type<uint>(flags[g]) & CONTACT_HARD_TARGET) && p.contactRegularization > 0)
-            diagonal = rhs[i] * solution[g] * p.contactRegularization;
+        if (t == ROW_CONTACT && !p.velocityPass && !(as_type<uint>(flags[g]) & CONTACT_HARD_TARGET) && p.contactImpedance > 0)
+            diagonal = rhs[i] * solution[g] * p.contactImpedance;
         if (t == ROW_BILATERAL) {
             float raw = max(0.f, diag[g] - mu[g] - p.cfm), den = p.closureSingularDiag + raw;
             if (raw > 0 && den > 0)

@@ -41,11 +41,10 @@ struct ColoredStepSettings: Equatable, Sendable {
     public var targetFrames: UInt32
     public var drivenDofs: UInt32
     public var integralCount: UInt32
-    public var regularization: Float
 
     public init(
         baumgarte: Float, maxDepenetration: Float, warmStartScale: Float, targetFrames: UInt32,
-        drivenDofs: UInt32, integralCount: UInt32, regularization: Float
+        drivenDofs: UInt32, integralCount: UInt32
     ) {
         self.baumgarte = baumgarte
         self.maxDepenetration = maxDepenetration
@@ -53,7 +52,6 @@ struct ColoredStepSettings: Equatable, Sendable {
         self.targetFrames = targetFrames
         self.drivenDofs = drivenDofs
         self.integralCount = integralCount
-        self.regularization = regularization
     }
 }
 

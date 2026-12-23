@@ -33,7 +33,7 @@ final class Tier1Newton6127Tests: XCTestCase {
         let imp = opts.resolvedContactImpedance(dt: 1.0 / 240.0, iterations: 12, velocityIterations: 0, substeps: 1)
         XCTAssertGreaterThan(imp.contactBeta, 0.0)
         XCTAssertLessThan(imp.contactBeta, 1.0)
-        XCTAssertGreaterThan(imp.regularization, 0.0)
+        XCTAssertGreaterThan(imp.contactImpedance, 0.0)
 
         func settledHeightCPU(mass: Float) -> Float {
             let (model, initState) = makeSingleBoxModel(mass: mass, height: 0.105)

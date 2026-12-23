@@ -314,7 +314,7 @@ final class SteelPassivePendulumTests: XCTestCase {
             "steps": completed,
             "expectedSteps": steps, "rate": rate, "iterations": options.iterations,
             "velocityIterations": options.velocityIterations,
-            "contactRegularization": options.contactRegularization,
+            "contactHertz": options.contactHertz ?? 0,
             "initialEnergy": initial.energy, "peakEnergyIncrease": peakEnergy - initial.energy,
             "energyScale": energyScale, "energyBound": energyBound,
             "peakFreshPenetration": peakFresh, "peakCarriedPenetration": peakCarried,

@@ -81,7 +81,8 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(o.iterations, 12)
         XCTAssertEqual(o.velocityIterations, 0)
         XCTAssertEqual(o.beta, 0.2)  // Steel 0.1
-        XCTAssertEqual(o.contactRegularization, 0)  // Steel 0.01
+        XCTAssertNil(o.contactHertz)
+        XCTAssertEqual(o.contactDampingRatio, 1.0)
         XCTAssertEqual(o.contactSpeculativeScale, 1)  // Steel 1.5
         XCTAssertEqual(o.velocityLimitActivationFraction, 0)  // Steel 0.9
         XCTAssertEqual(o.cfm, 1e-6)
@@ -141,7 +142,8 @@ final class SceneCompilerTests: XCTestCase {
         let c = try compile("box_drop") { json in
             Self.edit(&json, "solver") { s in
                 s["baumgarte"] = 0.3
-                s["contact_regularization"] = 0.02
+                s["contact_hertz"] = 30.0
+                s["contact_damping_ratio"] = 0.8
                 s["velocity_iterations"] = 2
                 s["enable_sleeping"] = true
                 s["sleep_motion_threshold"] = 0.001
@@ -153,7 +155,8 @@ final class SceneCompilerTests: XCTestCase {
             }
         }
         XCTAssertEqual(c.options.beta, 0.3)
-        XCTAssertEqual(c.options.contactRegularization, 0.02)
+        XCTAssertEqual(c.options.contactHertz, 30.0)
+        XCTAssertEqual(c.options.contactDampingRatio, 0.8)
         XCTAssertEqual(c.options.velocityIterations, 2)
         XCTAssertTrue(c.options.sleepEnabled)
         XCTAssertEqual(c.options.sleepMotionThreshold, 0.001, accuracy: 1e-7)
