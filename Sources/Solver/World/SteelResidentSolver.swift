@@ -1440,7 +1440,7 @@ public final class SteelResidentSolver {
     public func setBodyActive(_ body: Int, active: Bool) throws {
         try checkUsable("body activity update")
         try synchronize()
-        solver.setBodyActive(body, active: active)
+        try solver.setBodyActive(body, active: active)
     }
 
     public var sleepingArticulationCount: Int { solver.sleepingArticulationCount }

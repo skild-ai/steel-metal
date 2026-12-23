@@ -217,16 +217,12 @@ final class SteelColoredSimulation {
     var bodyAwake: [Bool] { status.indices.flatMap { solver.bodyAwake(world: $0) } }
 
     func setArticulationActivity(_ active: [Bool], model: SteelModel) throws {
-        let bodiesPerWorld = max(model.bodyCount / max(model.worldCount, 1), 1)
-        for art in 0..<model.articulationCount {
-            let world = Int(model.articulationWorld[art])
-            let jStart = Int(model.articulationJointStart[art])
-            let jEnd = Int(model.articulationJointStart[art + 1])
-            for j in jStart..<jEnd {
-                let globalBody = Int(model.jointChild[j])
-                let localBody = globalBody % bodiesPerWorld
-                try solver.setBodyActive(localBody, active: active[art], world: world)
-            }
+        let worlds = max(model.worldCount, 1)
+        let artsPerWorld = model.articulationCount / worlds
+        for world in 0..<worlds {
+            let start = world * artsPerWorld
+            let slice = Array(active[start..<(start + artsPerWorld)])
+            try solver.setArticulationActivity(slice, world: world)
         }
     }
 

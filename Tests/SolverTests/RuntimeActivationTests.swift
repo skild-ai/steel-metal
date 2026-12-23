@@ -167,8 +167,8 @@ final class RuntimeActivationTests: XCTestCase {
         setFreeBox(&cpuState, model: model, art: 1, pos: F3(1.5, 0, 1.5))
         var gpuState = cpuState
 
-        cpu.setBodyActive(0, active: false)
-        gpu.setBodyActive(0, active: false)
+        try cpu.setBodyActive(0, active: false)
+        try gpu.setBodyActive(0, active: false)
         gpu.upload(gpuState)
 
         for _ in 0..<25 {
@@ -223,7 +223,7 @@ final class RuntimeActivationTests: XCTestCase {
         XCTAssertLessThan(solver.bodyFrame(1).position.z, 0.35)
 
         // Move body 0 to (2, 0, 2.0) and reactivate it without rebuilding pipelines.
-        solver.setBodyPose(0, position: F3(2.0, 0, 2.0), rotation: identity)
+        try solver.setBodyPose(0, position: F3(2.0, 0, 2.0), rotation: identity)
         try solver.setBodyActive(0, active: true)
         XCTAssertEqual(solver.bodyActive(), [true, true])
 
@@ -304,5 +304,459 @@ final class RuntimeActivationTests: XCTestCase {
             solver.download(into: &state)
             XCTAssertEqual(freeBoxZ(state, model: model, art: slot), zAfterRelease, accuracy: 1e-6)
         }
+    }
+
+    // MARK: - Review Finding Regressions
+
+    private func stackedSmallBoxesModel() -> SteelModel {
+        let half = F3(0.1, 0.1, 0.1) // 0.2 m box
+        let iVal = Float(1.0 / 6.0 * (0.2 * 0.2 + 0.2 * 0.2))
+        let body = SteelBody(
+            mass: 1.0,
+            inertia: F3(repeating: iVal),
+            shape: .box(half),
+            friction: 0.6,
+            restitution: 0.0
+        )
+        let art0 = SteelArticulation(bodies: [body], joints: [.init(type: .free, parent: -1, child: 0)])
+        let art1 = SteelArticulation(bodies: [body], joints: [.init(type: .free, parent: -1, child: 0)])
+        var model = SteelModel(articulations: [art0, art1], worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        model.groundFriction = 0.6
+        return model
+    }
+
+    private func twoLinkPendulumModel() -> SteelModel {
+        let linkBody = SteelBody(
+            mass: 1.0,
+            inertia: F3(0.05, 0.05, 0.05),
+            shape: .box(F3(0.1, 0.1, 0.4)),
+            friction: 0.5,
+            restitution: 0.0
+        )
+        let j0 = SteelJoint(
+            type: .revolute,
+            parent: -1,
+            child: 0,
+            parentAnchor: Transform(position: F3(0, 0, 2.0), rotation: identity),
+            childAnchor: Transform(position: F3(0, 0, 0.5), rotation: identity),
+            axis: F3(0, 1, 0)
+        )
+        let j1 = SteelJoint(
+            type: .revolute,
+            parent: 0,
+            child: 1,
+            parentAnchor: Transform(position: F3(0, 0, -0.5), rotation: identity),
+            childAnchor: Transform(position: F3(0, 0, 0.5), rotation: identity),
+            axis: F3(0, 1, 0)
+        )
+        let pendulum = SteelArticulation(bodies: [linkBody, linkBody], joints: [j0, j1])
+        var model = SteelModel(articulations: [pendulum], worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        return model
+    }
+
+    /// Finding 1: Stacked sleeping 0.2 m boxes on CPU, Serial Metal, and Colored Metal:
+    /// deactivating the bottom box wakes the sleeping top box so it falls and lands at z ≈ 0.100.
+    func testStackedSleepingBoxesWakeWhenSupportDeactivated() throws {
+        let model = stackedSmallBoxesModel()
+        var options = SteelOptions()
+        options.iterations = 12
+        options.velocityIterations = 0
+        options.sleepEnabled = true
+        options.sleepQuietTime = 0.15
+
+        var initial = SteelState(model: model)
+        setFreeBox(&initial, model: model, art: 0, pos: F3(0, 0, 0.1))
+        setFreeBox(&initial, model: model, art: 1, pos: F3(0, 0, 0.3))
+
+        // 1. CPU
+        do {
+            let cpu = SteelCPUSolver(model: model, options: options)
+            var state = initial
+            for _ in 0..<80 { try cpu.stepChecked(&state, dt: dt) }
+            XCTAssertEqual(freeBoxZ(state, model: model, art: 1), 0.3, accuracy: 0.01)
+            cpu.setArticulationActive(0, active: false)
+            for _ in 0..<80 { try cpu.stepChecked(&state, dt: dt) }
+            XCTAssertEqual(freeBoxZ(state, model: model, art: 1), 0.1, accuracy: 0.015)
+        }
+
+        // 2. Serial Metal
+        do {
+            let gpu = try SteelMetalSolver(model: model, options: options)
+            var state = initial
+            gpu.upload(state)
+            try gpu.run(steps: 120, dt: dt)
+            XCTAssertEqual(gpu.sleepingArticulationCount, 2, "both stacked boxes should be asleep before deactivation")
+            gpu.download(into: &state)
+            XCTAssertEqual(freeBoxZ(state, model: model, art: 1), 0.3, accuracy: 0.01)
+
+            gpu.setArticulationActive(0, active: false)
+            try gpu.run(steps: 120, dt: dt)
+            gpu.download(into: &state)
+            XCTAssertEqual(freeBoxZ(state, model: model, art: 1), 0.1, accuracy: 0.015)
+        }
+
+        // 3. Colored Metal
+        do {
+            let input = try ColoredSceneInput(
+                name: "stacked-sleep-wake",
+                model: model,
+                state: initial,
+                options: options,
+                frameDuration: Double(dt),
+                substeps: 1
+            )
+            let packed = try ColoredScenePacker.pack(input)
+            let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+            let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false, batchWorlds: 1)
+            solver.detectsContactsEverySubstep = true
+
+            for _ in 0..<120 {
+                let cmd = try solver.step()
+                cmd.waitUntilCompleted()
+                if let error = cmd.error { throw error }
+            }
+            XCTAssertEqual(solver.bodyAwake(), [false, false], "both stacked boxes should be asleep before deactivation")
+            XCTAssertEqual(solver.bodyFrame(1).position.z, 0.3, accuracy: 0.01)
+
+            try solver.setArticulationActive(0, active: false)
+            for _ in 0..<120 {
+                let cmd = try solver.step()
+                cmd.waitUntilCompleted()
+                if let error = cmd.error { throw error }
+            }
+            XCTAssertEqual(solver.bodyFrame(1).position.z, 0.1, accuracy: 0.015)
+        }
+    }
+
+    /// Finding 2: Box moving at -3 m/s, deactivated 20 steps, reactivated 24 steps at 1/240 s:
+    /// CPU, Serial Metal, and Colored Metal all zero velocity while inactive and match z ≈ 4.949 / v ≈ -0.98.
+    func testDeactivatedBoxZeroesVelocityAndMatchesAcrossSolvers() throws {
+        let stepDt: Float = 1.0 / 240.0
+        let body = SteelBody(
+            mass: 1.0,
+            inertia: F3(repeating: 0.05),
+            shape: .box(F3(0.1, 0.1, 0.1)),
+            friction: 0.5,
+            restitution: 0.0
+        )
+        let art = SteelArticulation(bodies: [body], joints: [.init(type: .free, parent: -1, child: 0)])
+        var model = SteelModel(articulations: [art], worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+
+        var options = SteelOptions()
+        options.iterations = 12
+        options.velocityIterations = 0
+        options.angularDamping = 0
+
+        var initial = SteelState(model: model)
+        setFreeBox(&initial, model: model, art: 0, pos: F3(0, 0, 5.0), vel: F3(0, 0, -3.0))
+
+        // 1. CPU
+        var cpuState = initial
+        let cpu = SteelCPUSolver(model: model, options: options)
+        cpu.setArticulationActive(0, active: false)
+        for _ in 0..<20 { try cpu.stepChecked(&cpuState, dt: stepDt) }
+        XCTAssertEqual(freeBoxVz(cpuState, model: model, art: 0), 0.0, accuracy: 1e-6)
+        XCTAssertEqual(freeBoxZ(cpuState, model: model, art: 0), 5.0, accuracy: 1e-6)
+        cpu.setArticulationActive(0, active: true)
+        for _ in 0..<24 { try cpu.stepChecked(&cpuState, dt: stepDt) }
+        let cpuZ = freeBoxZ(cpuState, model: model, art: 0)
+        let cpuVz = freeBoxVz(cpuState, model: model, art: 0)
+        XCTAssertEqual(cpuZ, 4.949, accuracy: 0.002)
+        XCTAssertEqual(cpuVz, -0.981, accuracy: 0.005)
+
+        // 2. Serial Metal
+        var gpuState = initial
+        let gpu = try SteelMetalSolver(model: model, options: options)
+        gpu.upload(gpuState)
+        gpu.setArticulationActive(0, active: false)
+        // Velocity should already be zero immediately upon deactivation.
+        gpu.download(into: &gpuState)
+        XCTAssertEqual(freeBoxVz(gpuState, model: model, art: 0), 0.0, accuracy: 1e-6)
+        // Re-upload non-zero velocity while inactive to verify steel_integrate also zeroes it.
+        setFreeBox(&gpuState, model: model, art: 0, pos: F3(0, 0, 5.0), vel: F3(0, 0, -3.0))
+        gpu.upload(gpuState)
+        try gpu.run(steps: 20, dt: stepDt)
+        gpu.download(into: &gpuState)
+        XCTAssertEqual(freeBoxVz(gpuState, model: model, art: 0), 0.0, accuracy: 1e-6)
+        XCTAssertEqual(freeBoxZ(gpuState, model: model, art: 0), 5.0, accuracy: 1e-6)
+        gpu.setArticulationActive(0, active: true)
+        try gpu.run(steps: 24, dt: stepDt)
+        gpu.download(into: &gpuState)
+        let gpuZ = freeBoxZ(gpuState, model: model, art: 0)
+        let gpuVz = freeBoxVz(gpuState, model: model, art: 0)
+        XCTAssertEqual(gpuZ, cpuZ, accuracy: 1e-4)
+        XCTAssertEqual(gpuVz, cpuVz, accuracy: 1e-4)
+
+        // 3. Colored Metal
+        let input = try ColoredSceneInput(
+            name: "deactivate-zero-velocity",
+            model: model,
+            state: initial,
+            options: options,
+            frameDuration: Double(stepDt),
+            substeps: 1
+        )
+        let packed = try ColoredScenePacker.pack(input)
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let colored = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false, batchWorlds: 1)
+        colored.detectsContactsEverySubstep = true
+        try colored.setArticulationActive(0, active: false)
+        for _ in 0..<20 {
+            let cmd = try colored.step()
+            cmd.waitUntilCompleted()
+            if let error = cmd.error { throw error }
+        }
+        var coloredState = initial
+        colored.download(into: &coloredState)
+        XCTAssertEqual(freeBoxVz(coloredState, model: model, art: 0), 0.0, accuracy: 1e-6)
+        XCTAssertEqual(freeBoxZ(coloredState, model: model, art: 0), 5.0, accuracy: 1e-6)
+        try colored.setArticulationActive(0, active: true)
+        for _ in 0..<24 {
+            let cmd = try colored.step()
+            cmd.waitUntilCompleted()
+            if let error = cmd.error { throw error }
+        }
+        colored.download(into: &coloredState)
+        XCTAssertEqual(freeBoxZ(coloredState, model: model, art: 0), cpuZ, accuracy: 1e-4)
+        XCTAssertEqual(freeBoxVz(coloredState, model: model, art: 0), cpuVz, accuracy: 1e-4)
+    }
+
+    /// Findings 3 & 6: `setBodyActive` on a link of a two-link pendulum throws on CPU, Serial Metal,
+    /// and Colored Metal; `setBodyPose` on an articulated link throws on Colored Metal.
+    func testSetBodyActiveAndSetBodyPoseRejectArticulatedLinks() throws {
+        let model = twoLinkPendulumModel()
+        let state = SteelState(model: model)
+        let options = SteelOptions()
+
+        // CPU
+        let cpu = SteelCPUSolver(model: model, options: options)
+        XCTAssertThrowsError(try cpu.setBodyActive(0, active: false)) { error in
+            guard case SteelConfigurationError.unsupported = error else {
+                XCTFail("Expected SteelConfigurationError.unsupported, got \(error)")
+                return
+            }
+        }
+        XCTAssertThrowsError(try cpu.setBodyActive(1, active: false))
+
+        // Serial Metal
+        let gpu = try SteelMetalSolver(model: model, options: options)
+        XCTAssertThrowsError(try gpu.setBodyActive(0, active: false)) { error in
+            guard case SteelConfigurationError.unsupported = error else {
+                XCTFail("Expected SteelConfigurationError.unsupported, got \(error)")
+                return
+            }
+        }
+        XCTAssertThrowsError(try gpu.setBodyActive(1, active: false))
+
+        // Colored Metal
+        let input = try ColoredSceneInput(
+            name: "pendulum-reject",
+            model: model,
+            state: state,
+            options: options,
+            frameDuration: Double(dt),
+            substeps: 1
+        )
+        let packed = try ColoredScenePacker.pack(input)
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let colored = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false, batchWorlds: 1)
+
+        XCTAssertThrowsError(try colored.setBodyActive(0, active: false)) { error in
+            guard case SteelConfigurationError.unsupported = error else {
+                XCTFail("Expected SteelConfigurationError.unsupported, got \(error)")
+                return
+            }
+        }
+        XCTAssertThrowsError(try colored.setBodyActive(1, active: false))
+        XCTAssertThrowsError(try colored.setBodyPose(0, position: F3(0, 0, 1), rotation: identity)) { error in
+            guard case SteelConfigurationError.unsupported = error else {
+                XCTFail("Expected SteelConfigurationError.unsupported, got \(error)")
+                return
+            }
+        }
+        XCTAssertThrowsError(try colored.setBodyPose(1, position: F3(0, 0, 1), rotation: identity))
+
+        // setArticulationActive succeeds on the pendulum.
+        try colored.setArticulationActive(0, active: false)
+        XCTAssertEqual(colored.articulationActive(), [false])
+        XCTAssertEqual(colored.bodyActive(), [false, false])
+    }
+
+    /// Finding 4: Toggling an unrelated body 20 m away on Colored Metal does not wipe warm starts
+    /// of resting boxes on a 20° slope.
+    func testColoredWarmStartPreservedOnSlopeWhenTogglingUnrelatedBody() throws {
+        let slopeAngle = Float(20.0 * Double.pi / 180.0)
+        // Gravity tilted by 20° on a flat ground plane is physically identical to a 20° slope.
+        let g = F3(9.81 * sin(slopeAngle), 0, -9.81 * cos(slopeAngle))
+        let half = F3(0.2, 0.2, 0.2)
+        let box = SteelBody(
+            mass: 1.0,
+            inertia: F3(repeating: Float(1.0 / 6.0 * (0.4 * 0.4 + 0.4 * 0.4))),
+            shape: .box(half),
+            friction: 0.8,
+            restitution: 0.0
+        )
+        let arts = (0..<4).map { _ in
+            SteelArticulation(bodies: [box], joints: [.init(type: .free, parent: -1, child: 0)])
+        }
+        var model = SteelModel(articulations: arts, worlds: 1, gravity: g)
+        model.groundEnabled = true
+        model.groundFriction = 0.8
+
+        var options = SteelOptions()
+        options.iterations = 12
+        options.velocityIterations = 0
+        options.sleepEnabled = false
+
+        var initial = SteelState(model: model)
+        // 3 boxes resting on the 20° slope near the origin.
+        setFreeBox(&initial, model: model, art: 0, pos: F3(0.0, 0.0, 0.2))
+        setFreeBox(&initial, model: model, art: 1, pos: F3(0.0, 0.8, 0.2))
+        setFreeBox(&initial, model: model, art: 2, pos: F3(0.0, 1.6, 0.2))
+        // 1 unrelated box 20 m away.
+        setFreeBox(&initial, model: model, art: 3, pos: F3(0.0, 20.0, 2.0))
+
+        let input = try ColoredSceneInput(
+            name: "slope-warmstart-preservation",
+            model: model,
+            state: initial,
+            options: options,
+            frameDuration: Double(dt),
+            substeps: 1
+        )
+        let packed = try ColoredScenePacker.pack(input)
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false, batchWorlds: 1)
+        solver.detectsContactsEverySubstep = true
+
+        // Let the boxes settle completely on the 20° slope.
+        for _ in 0..<120 {
+            let cmd = try solver.step()
+            cmd.waitUntilCompleted()
+            if let error = cmd.error { throw error }
+        }
+
+        // Now toggle the unrelated box 20 m away every frame for 40 frames and measure peak speed of slope boxes.
+        var peakSpeed: Float = 0
+        var state = initial
+        for step in 0..<40 {
+            try solver.setBodyActive(3, active: step % 2 == 0)
+            let cmd = try solver.step()
+            cmd.waitUntilCompleted()
+            if let error = cmd.error { throw error }
+            solver.download(into: &state)
+            for art in 0..<3 {
+                let ds = Int(model.jointQdStart[Int(model.articulationJointStart[art])])
+                let v = F3(state.qd[ds], state.qd[ds + 1], state.qd[ds + 2])
+                peakSpeed = max(peakSpeed, simd_length(v))
+            }
+        }
+        XCTAssertLessThan(peakSpeed, 0.01, "slope boxes should remain at rest without world-wide warm-start wipe")
+    }
+
+    /// Finding 5: Colored `setArticulationActive` / `setArticulationActivity` use the exact same
+    /// model articulation indexing as CPU and Serial Metal in a mixed scene (free boxes + multi-link robot).
+    func testColoredConsistentArticulationIndexingInMixedScene() throws {
+        let freeBody = SteelBody(
+            mass: 1.0,
+            inertia: F3(repeating: 0.05),
+            shape: .box(F3(0.15, 0.15, 0.15)),
+            friction: 0.5,
+            restitution: 0.0
+        )
+        let linkBody = SteelBody(
+            mass: 1.0,
+            inertia: F3(0.05, 0.05, 0.05),
+            shape: .box(F3(0.1, 0.1, 0.3)),
+            friction: 0.5,
+            restitution: 0.0
+        )
+        let box0Art = SteelArticulation(bodies: [freeBody], joints: [.init(type: .free, parent: -1, child: 0)])
+        let pendulumArt = SteelArticulation(
+            bodies: [linkBody, linkBody],
+            joints: [
+                SteelJoint(
+                    type: .revolute, parent: -1, child: 0,
+                    parentAnchor: Transform(position: F3(2.0, 0, 2.0), rotation: identity),
+                    childAnchor: Transform(position: F3(0, 0, 0.35), rotation: identity),
+                    axis: F3(0, 1, 0)
+                ),
+                SteelJoint(
+                    type: .revolute, parent: 0, child: 1,
+                    parentAnchor: Transform(position: F3(0, 0, -0.35), rotation: identity),
+                    childAnchor: Transform(position: F3(0, 0, 0.35), rotation: identity),
+                    axis: F3(0, 1, 0)
+                ),
+            ]
+        )
+        let box2Art = SteelArticulation(bodies: [freeBody], joints: [.init(type: .free, parent: -1, child: 0)])
+        var model = SteelModel(articulations: [box0Art, pendulumArt, box2Art], worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+
+        var initial = SteelState(model: model)
+        setFreeBox(&initial, model: model, art: 0, pos: F3(0, 0, 2.0))
+        // Start pendulum tilted at 0.5 rad so it swings if active.
+        let pJ0 = Int(model.articulationJointStart[1])
+        initial.q[Int(model.jointQStart[pJ0])] = 0.5
+        setFreeBox(&initial, model: model, art: 2, pos: F3(4.0, 0, 2.0))
+
+        var options = SteelOptions()
+        options.iterations = 12
+        options.velocityIterations = 0
+
+        let input = try ColoredSceneInput(
+            name: "mixed-scene-articulation-indexing",
+            model: model,
+            state: initial,
+            options: options,
+            frameDuration: Double(dt),
+            substeps: 1
+        )
+        let packed = try ColoredScenePacker.pack(input)
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let solver = try ColoredSolver(scene: packed, device: device, keepsGPUWarm: false, batchWorlds: 1)
+        solver.detectsContactsEverySubstep = true
+
+        XCTAssertEqual(solver.articulationCount, model.articulationCount)
+        XCTAssertEqual(solver.articulationCount, 3)
+
+        // Deactivate art 0 (free box 0) and art 1 (2-link pendulum); keep art 2 (free box 2) active.
+        try solver.setArticulationActivity([false, false, true])
+        XCTAssertEqual(solver.articulationActive(), [false, false, true])
+        XCTAssertEqual(solver.bodyActive(), [false, false, false, true])
+
+        for _ in 0..<30 {
+            let cmd = try solver.step()
+            cmd.waitUntilCompleted()
+            if let error = cmd.error { throw error }
+        }
+        var state = initial
+        solver.download(into: &state)
+        // Art 0 (body 0) stayed frozen at z = 2.0.
+        XCTAssertEqual(freeBoxZ(state, model: model, art: 0), 2.0, accuracy: 1e-5)
+        // Art 1 (pendulum) stayed frozen at q = 0.5.
+        XCTAssertEqual(state.q[Int(model.jointQStart[pJ0])], 0.5, accuracy: 1e-5)
+        // Art 2 (body 3) fell under gravity.
+        XCTAssertLessThan(freeBoxZ(state, model: model, art: 2), 1.8)
+
+        // Now activate art 0 and deactivate art 2 using setArticulationActive.
+        try solver.setArticulationActive(0, active: true)
+        try solver.setArticulationActive(2, active: false)
+        XCTAssertEqual(solver.articulationActive(), [true, false, false])
+        XCTAssertEqual(solver.bodyActive(), [true, false, false, false])
+        let frozenZ2 = freeBoxZ(state, model: model, art: 2)
+
+        for _ in 0..<30 {
+            let cmd = try solver.step()
+            cmd.waitUntilCompleted()
+            if let error = cmd.error { throw error }
+        }
+        solver.download(into: &state)
+        XCTAssertLessThan(freeBoxZ(state, model: model, art: 0), 1.8)
+        XCTAssertEqual(state.q[Int(model.jointQStart[pJ0])], 0.5, accuracy: 1e-5)
+        XCTAssertEqual(freeBoxZ(state, model: model, art: 2), frozenZ2, accuracy: 1e-5)
     }
 }

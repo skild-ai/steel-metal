@@ -10040,8 +10040,12 @@ kernel void steel_integrate(constant Params& P [[buffer(0)]],
                             uint art [[thread_position_in_grid]]) {
     if (art >= P.articulationCount)
         return;
-    if ((artAsleep[art] & 2u) != 0u)
+    if ((artAsleep[art] & 2u) != 0u) {
+        int ds = artDofStart[art], de = artDofStart[art + 1];
+        for (int d = ds; d < de; ++d)
+            qd[d] = 0;
         return;
+    }
     // If sparse mapped row capacity overflowed below the virtual MAX_ROWS cap,
     // abort integration before mutating state so the host can map pages and replay.
     if (steel_sparse_aborted(P))

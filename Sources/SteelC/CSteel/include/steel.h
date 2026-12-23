@@ -785,8 +785,8 @@ steel_status steel_sim_get_body_awake(steel_sim* sim, uint8_t* out, uint64_t cou
 
 /* Runtime articulation/body activation (Newton PR #6127).
  * active holds one byte per articulation (nonzero = active, 0 = inactive). */
-steel_status steel_set_articulation_activity(steel_sim* sim, const uint8_t* active, uint64_t count);
-steel_status steel_set_body_active(steel_sim* sim, uint32_t body, uint8_t active);
+steel_status steel_sim_set_articulation_activity(steel_sim* sim, const uint8_t* active, uint64_t count);
+steel_status steel_sim_set_body_active(steel_sim* sim, uint32_t body, uint8_t active);
 
 steel_status steel_sim_get_world_status(const steel_sim* sim, uint8_t* out, uint64_t count);
 

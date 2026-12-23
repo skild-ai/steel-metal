@@ -204,27 +204,29 @@ extension SteelCPUSolver {
         finishActivityChange(changedBodies: changedBodies, changedWorlds: changedWorlds)
     }
 
-    /// Activate or deactivate a single body at runtime.
-    /// For single-body (free) articulations this also toggles the owning articulation;
-    /// for multi-body articulations, the articulation becomes inactive when all of its
-    /// bodies are inactive and active when any body is active.
-    public func setBodyActive(_ body: Int, active: Bool) {
+    /// Activate or deactivate a single standalone free body at runtime.
+    /// Throws `SteelConfigurationError.unsupported` if `body` belongs to a multi-link
+    /// or non-free articulation; use `setArticulationActive(_:active:)` for articulated links.
+    public func setBodyActive(_ body: Int, active: Bool) throws {
         precondition(
             (0..<model.bodyCount).contains(body),
             "body index \(body) out of range 0..<\(model.bodyCount)")
-        let prevBody = bodyActive[body]
-        bodyActive[body] = active
         let joint = jointOfBody(body)
         let art = Int(model.jointArticulation[joint])
         let jStart = Int(model.articulationJointStart[art])
         let jEnd = Int(model.articulationJointStart[art + 1])
-        let anyActive = (jStart..<jEnd).contains { bodyActive[Int(model.jointChild[$0])] }
+        guard jEnd - jStart == 1, model.jointType[jStart] == SteelJointType.free.rawValue else {
+            throw SteelConfigurationError.unsupported(
+                "setBodyActive only supports standalone free bodies; use setArticulationActive for articulated links")
+        }
+        let prevBody = bodyActive[body]
+        bodyActive[body] = active
         let prevArt = articulationActive[art]
-        articulationActive[art] = anyActive
+        articulationActive[art] = active
         var changedBodies = Set<Int>()
         var changedWorlds = Set<Int>()
         if prevBody != active { changedBodies.insert(body) }
-        if prevArt != anyActive {
+        if prevArt != active {
             changedWorlds.insert(Int(model.articulationWorld[art]))
             if !carriedValid.isEmpty {
                 carriedValid[art] = false
@@ -320,33 +322,37 @@ extension SteelMetalSolver {
         syncRuntimeActivityToGPU(changedArts: changedArts, changedBodies: changedBodies)
     }
 
-    /// Activate or deactivate a single body at runtime.
-    /// For single-body (free) articulations this also toggles the owning articulation;
-    /// for multi-body articulations, the articulation becomes inactive when all of its
-    /// bodies are inactive and active when any body is active.
-    public func setBodyActive(_ body: Int, active: Bool) {
+    /// Activate or deactivate a single standalone free body at runtime.
+    /// Throws `SteelConfigurationError.unsupported` if `body` belongs to a multi-link
+    /// or non-free articulation; use `setArticulationActive(_:active:)` for articulated links.
+    public func setBodyActive(_ body: Int, active: Bool) throws {
         precondition(
             (0..<model.bodyCount).contains(body),
             "body index \(body) out of range 0..<\(model.bodyCount)")
-        var changedBodies = Set<Int>()
-        if bodyActive[body] != active {
-            bodyActive[body] = active
-            changedBodies.insert(body)
-        }
         var art = -1
         for j in 0..<model.jointCount where Int(model.jointChild[j]) == body {
             art = Int(model.jointArticulation[j])
             break
         }
+        guard art >= 0 else {
+            throw SteelConfigurationError.unsupported(
+                "setBodyActive only supports standalone free bodies; use setArticulationActive for articulated links")
+        }
+        let jStart = Int(model.articulationJointStart[art])
+        let jEnd = Int(model.articulationJointStart[art + 1])
+        guard jEnd - jStart == 1, model.jointType[jStart] == SteelJointType.free.rawValue else {
+            throw SteelConfigurationError.unsupported(
+                "setBodyActive only supports standalone free bodies; use setArticulationActive for articulated links")
+        }
+        var changedBodies = Set<Int>()
+        if bodyActive[body] != active {
+            bodyActive[body] = active
+            changedBodies.insert(body)
+        }
         var changedArts: [Int] = []
-        if art >= 0 {
-            let jStart = Int(model.articulationJointStart[art])
-            let jEnd = Int(model.articulationJointStart[art + 1])
-            let anyActive = (jStart..<jEnd).contains { bodyActive[Int(model.jointChild[$0])] }
-            if articulationActive[art] != anyActive {
-                articulationActive[art] = anyActive
-                changedArts.append(art)
-            }
+        if articulationActive[art] != active {
+            articulationActive[art] = active
+            changedArts.append(art)
         }
         syncRuntimeActivityToGPU(changedArts: changedArts, changedBodies: changedBodies)
     }
@@ -358,12 +364,18 @@ extension SteelMetalSolver {
         for body in changedBodies {
             bodyPtr[body] = bodyActive[body] ? 1 : 0
         }
-        // 2. Update articulation sleep/inactive flags, articulationOrder bit 31, and artOrigin.w.
+        // 2. Update articulation sleep/inactive flags, zero deactivated velocities, wake sleeping
+        //    neighbors on deactivation, and sync articulationOrder bit 31 / artOrigin.w.
         if !changedArts.isEmpty {
             let asleepPtr = bArtAsleep.contents().assumingMemoryBound(to: UInt32.self)
             let sleepStatePtr = bSleepState.contents().assumingMemoryBound(to: SIMD4<UInt32>.self)
             let quietPoses = bSleepQuietPose.contents().assumingMemoryBound(to: SIMD4<Float>.self)
             let originPtr = bArtOrigin.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+            let qdPtr = bQd.storageMode != .private ? bQd.contents().assumingMemoryBound(to: Float.self) : nil
+            let qdWorkPtr = bQdWork.storageMode != .private ? bQdWork.contents().assumingMemoryBound(to: Float.self) : nil
+            let vHatPtr = bVHat.storageMode != .private ? bVHat.contents().assumingMemoryBound(to: Float.self) : nil
+            let vOutPtr = bVOut.storageMode != .private ? bVOut.contents().assumingMemoryBound(to: Float.self) : nil
+            var deactivatedWorlds = Set<Int>()
             for art in changedArts {
                 let active = articulationActive[art]
                 if active {
@@ -378,6 +390,30 @@ extension SteelMetalSolver {
                 } else {
                     asleepPtr[art] = 2
                     originPtr[art].w = -1
+                    deactivatedWorlds.insert(Int(model.articulationWorld[art]))
+                    // Immediately zero velocity of deactivated articulation DOFs.
+                    let ds = Int(model.articulationDofStart[art])
+                    let de = Int(model.articulationDofStart[art + 1])
+                    for d in ds..<de {
+                        qdPtr?[d] = 0
+                        qdWorkPtr?[d] = 0
+                        vHatPtr?[d] = 0
+                        vOutPtr?[d] = 0
+                    }
+                }
+            }
+            // Wake sleeping active articulations in any world where a support may have been deactivated.
+            if !deactivatedWorlds.isEmpty {
+                for art in 0..<model.articulationCount {
+                    guard articulationActive[art],
+                          deactivatedWorlds.contains(Int(model.articulationWorld[art])) else { continue }
+                    // Clear sleep bit 0 while preserving inactive bit 1.
+                    asleepPtr[art] &= ~UInt32(1)
+                    sleepStatePtr[art].x = 0
+                    sleepStatePtr[art].y = options.sleepEnabled ? max(sleepStatePtr[art].y, 8) : 0
+                    for j in Int(model.articulationJointStart[art])..<Int(model.articulationJointStart[art + 1]) {
+                        quietPoses[2 * Int(model.jointChild[j])] = .zero
+                    }
                 }
             }
             // Sync bit 31 on articulationOrder (and groupedMassFactorArticulations if present).

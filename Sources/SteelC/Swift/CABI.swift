@@ -363,8 +363,8 @@ public func steelSimGetBodyAwake(_ sim: OpaquePointer?, _ out: UnsafeMutablePoin
     }
 }
 
-@_cdecl("steel_set_articulation_activity")
-public func steelSetArticulationActivity(
+@_cdecl("steel_sim_set_articulation_activity")
+public func steelSimSetArticulationActivity(
     _ sim: OpaquePointer?, _ active: UnsafePointer<UInt8>?, _ count: UInt64
 ) -> steel_status {
     steelCall {
@@ -375,8 +375,8 @@ public func steelSetArticulationActivity(
     }
 }
 
-@_cdecl("steel_set_body_active")
-public func steelSetBodyActive(
+@_cdecl("steel_sim_set_body_active")
+public func steelSimSetBodyActive(
     _ sim: OpaquePointer?, _ body: UInt32, _ active: UInt8
 ) -> steel_status {
     steelCall {
