@@ -173,7 +173,7 @@ public enum ColoredScenePacker {
         // Constants the reference has no counterpart for: the batches, the forms of the step, the
         // links' response records, the broad phase's grid.
         constants: [
-            "NBATCH", "BIG", "WIDE", "RSP", "SPARSE_FILTERS", "NATIVE_FILTER_GROUPS", "GRID_BUCKETS", "GRID_LEVELS", "F_GRID_CELL", "F_GRID_X", "F_GRID_Y",
+            "NBATCH", "BIG", "WIDE", "RSP", "SPARSE_FILTERS", "NATIVE_FILTER_GROUPS", "LOCAL_WORLDS", "GRID_BUCKETS", "GRID_LEVELS", "F_GRID_CELL", "F_GRID_X", "F_GRID_Y",
             "F_GRID_Z", "PAIR_CELL_MASKS", "PACK_MANIFOLDS", "REDUCE_RUNS", "ADHESION", "ADHO", "DADH",
             "MASS_INTERVAL", "PREP_INTERVAL", "A_MASS_DT", "A_MASS_STEP", "A_MASS_AXES", "A_MASS_ARM", "A_MASS_DIAG", "A_VMEAN", "A_DQ_FROZEN",
             "REFRESH_SPHERE_PLANE", "HAS_PREDICT_CONTACTS", "F_PREDICT_CAP", "HAS_LOCAL_GRAVITY", "SF_LOCAL_GRAVITY", "HAS_FREE_ARMATURE", "SF_FREE_ARMATURE", "HAS_CURVED", "CURVED_QUERY_STATUS", "GLOBAL_CONTACT_WORLDS", "SU_CONTACT_WORLD", "FAMILY_STATUS", "FAMILY_WORLDS", "FAMILY_FLAGS", "SU_FAMILY_OWNER", "FAMILY_RESPONDS_GLOBAL", "FAMILY_PROP", "FAMILY_A", "FAMILY_F", "FAMILY_P", "OBSERVE", "OBS_CONTACT", "DOBS", 
@@ -557,7 +557,9 @@ public enum ColoredScenePacker {
         // A bit per ordered shape pair that must not collide.
         // The collision filter is one copy's: shapes of different copies never meet.
         let copyShapes = shapeCount / input.replicas
-        let sparseFilters = copyShapes > 1024
+        // Use sparse O(N) shape-world filters for large scenes or multi-world heterogeneous buckets
+        // so overlapping worlds hash into isolated broadphase buckets instead of colliding at (0,0,0).
+        let sparseFilters = copyShapes > 1024 || (input.localWorldCount > 1 && copyShapes >= 64)
         var offsets = [Int](), partners = [Int]()
         if sparseFilters {
             var excluded = [Set<Int>](repeating: [], count: copyShapes)
@@ -1138,7 +1140,7 @@ public enum ColoredScenePacker {
             "NCOLW": Double(Capacity.colorWords), "NCOL": Double(palette), "NBATCH": Double(Capacity.batches),
             "GLOBAL_CONTACT_WORLDS": Double(globalWorlds),
             "NATIVE_FILTER_GROUPS": input.usesNativeCollisionGroups && sparseFilters ? 1 : 0,
-            "SPARSE_FILTERS": sparseFilters ? 1 : 0, "NS": Double(shapeCount), "NSC": Double(max(copyShapes, 1)),
+            "SPARSE_FILTERS": sparseFilters ? 1 : 0, "LOCAL_WORLDS": Double(logical), "NS": Double(shapeCount), "NSC": Double(max(copyShapes, 1)),
             // Copies of the scene, and the coordinates and dofs of one copy's articulations.
             "NCOPY": Double(input.replicas), "NQC": Double(initialCoordinates.count / input.replicas),
             "NDC": Double(dofCount / input.replicas),
@@ -1307,9 +1309,12 @@ public enum ColoredScenePacker {
         // A batch of patches can occupy a SIMD group only if enough pairs can exist.
         let parallelPairs = min(capacity.pairs, shapes.count * (shapes.count - 1) / 2) >= 32
         // One bit per shape and peer, held in the hash grid's unused bucket and entry storage.
-        // Larger scenes keep the hierarchical grid and its linear memory bound.
+        // Larger scenes and multi-world heterogeneous scenes keep the hierarchical grid and its
+        // linear world-hashed memory bound instead of O(W^2) pair-mask scans.
         let maskWords = shapes.count * ((shapes.count + 31) / 32)
-        constants["PAIR_CELL_MASKS"] = maskWords <= 2 * grid.buckets + 1 + 16 * shapes.count ? 1 : 0
+        let useCellMasks = maskWords <= 2 * grid.buckets + 1 + 16 * shapes.count
+            && !(logical > 1 && sparseFilters && shapes.count >= 64)
+        constants["PAIR_CELL_MASKS"] = useCellMasks ? 1 : 0
         constants["PACK_MANIFOLDS"] = parallelPairs ? 1 : 0
         constants["REDUCE_RUNS"] = parallelPairs && !wide && constants["CONTACT_REDUCTION"] == 2 ? 1 : 0
         guard wide || jointRatesFit else {

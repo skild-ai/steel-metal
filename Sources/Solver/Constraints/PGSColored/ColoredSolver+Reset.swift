@@ -71,17 +71,31 @@ extension ColoredSolver: SteelMaskedResettableSolver {
             for table in [ColoredBuffer.sceneFloats, .sceneWords] {
                 let buffer = buffers[table]!
                 memset(buffer.contents(), 0, buffer.length)
-                packed.buffers[table]?.initial?.withUnsafeBytes { bytes in
-                    guard let base = bytes.baseAddress else { return }
-                    let planes = table == .sceneFloats && perWorldSceneFloats ? batchWorlds : 1
-                    for world in 0..<planes {
-                        (buffer.contents() + world * (buffer.length / planes)).copyMemory(from: base, byteCount: bytes.count)
+                if table == .sceneFloats,
+                   perWorldSceneFloats,
+                   let perWorld = initialPerWorldSceneFloats,
+                   packed.buffers[.sceneFloats] == scene.buffers[.sceneFloats]
+                {
+                    let planeBytes = buffer.length / batchWorlds
+                    for world in 0..<batchWorlds {
+                        perWorld[world].withUnsafeBytes { bytes in
+                            guard let base = bytes.baseAddress else { return }
+                            (buffer.contents() + world * planeBytes).copyMemory(from: base, byteCount: min(bytes.count, planeBytes))
+                        }
+                    }
+                } else {
+                    packed.buffers[table]?.initial?.withUnsafeBytes { bytes in
+                        guard let base = bytes.baseAddress else { return }
+                        let planes = table == .sceneFloats && perWorldSceneFloats ? batchWorlds : 1
+                        for world in 0..<planes {
+                            (buffer.contents() + world * (buffer.length / planes)).copyMemory(from: base, byteCount: bytes.count)
+                        }
                     }
                 }
             }
             uploadedModel = model
         }
-        if uploadedMeshSDF != packed.meshSDFBuffers {
+        if !usesSharedMeshSDFBuffers && uploadedMeshSDF != packed.meshSDFBuffers {
             for (buffer, contents) in zip(meshSDFBuffers, packed.meshSDFBuffers) {
                 contents.copy(to: .init(start: buffer.contents(), count: buffer.length))
             }
@@ -104,10 +118,23 @@ extension ColoredSolver: SteelMaskedResettableSolver {
         hadBodyWrenches = hadBodyWrenches || packed.hasInitialBodyWrenches
         for (key, contents) in packed.buffers where key != .sceneFloats && key != .sceneWords {
             let target = buffers[key]!
+            if target.storageMode == .private { continue }
             let plane = worldContents(target, world)
-            memset(plane, 0, target.length / batchWorlds)
-            contents.initial?.withUnsafeBytes { bytes in
-                if let base = bytes.baseAddress { plane.copyMemory(from: base, byteCount: bytes.count) }
+            let planeBytes = target.length / batchWorlds
+            memset(plane, 0, planeBytes)
+            if let perWorld = initialPerWorldBuffers?[key],
+               world < perWorld.count,
+               packed.buffers[key] == scene.buffers[key]
+            {
+                perWorld[world].withUnsafeBytes { bytes in
+                    if let base = bytes.baseAddress {
+                        plane.copyMemory(from: base, byteCount: min(bytes.count, planeBytes))
+                    }
+                }
+            } else {
+                contents.initial?.withUnsafeBytes { bytes in
+                    if let base = bytes.baseAddress { plane.copyMemory(from: base, byteCount: bytes.count) }
+                }
             }
         }
         for buffer in [jointResponse, closureRows, motion] {

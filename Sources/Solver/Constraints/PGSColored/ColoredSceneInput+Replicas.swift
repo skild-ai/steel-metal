@@ -93,7 +93,7 @@ extension ColoredScenePacker {
     ) throws -> (scene: ColoredPackedScene, batchWorlds: Int) {
         if worlds > 1, !sharedLayout, spacing == nil, input.control == nil, input.replicas == 1 {
             let base = try pack(input)
-            if base.constants["WIDE"] == 0 { return (base, worlds) }
+            return (base, worlds)
         }
         return (try pack(input.replicated(worlds: worlds, spacing: spacing)), 1)
     }

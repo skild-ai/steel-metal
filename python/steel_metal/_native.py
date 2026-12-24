@@ -249,6 +249,21 @@ class Source(ctypes.Structure):
     ]
 
 
+class BucketInfo(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("bucket_index", ctypes.c_uint32),
+        ("world_count", ctypes.c_uint32),
+        ("is_pure_homogeneous", ctypes.c_uint32),
+        ("coords_per_world", ctypes.c_uint32),
+        ("dofs_per_world", ctypes.c_uint32),
+        ("links_per_world", ctypes.c_uint32),
+        ("total_coords", ctypes.c_uint32),
+        ("total_dofs", ctypes.c_uint32),
+        ("total_links", ctypes.c_uint32),
+    ]
+
+
 JOINT = {"prismatic": 0, "revolute": 1, "fixed": 2, "free": 3, "ball": 4, "d6": 5, "cable": 6}
 SOLVE_MODE = {"serial": 0, "colored": 1}
 SHAPE = {"plane": 9, "none": 0, "sphere": 1, "box": 2, "capsule": 3, "convex_hull": 5, "cylinder": 6, "cone": 7, "ellipsoid": 8}
@@ -376,6 +391,22 @@ def _load() -> ctypes.CDLL:
     # Optional ABI 10 extension. Older libraries can still use the original constructor.
     if hasattr(lib, "steel_sim_create_with_closure_warmstart"):
         sigs["steel_sim_create_with_closure_warmstart"] = ([vp, P(SimDesc), ctypes.c_int32, P(vp)], st)
+    # Heterogeneous worlds batching extensions (additive, ABI-compatible).
+    if hasattr(lib, "steel_sim_create_heterogeneous"):
+        sigs.update({
+            "steel_sim_create_heterogeneous": (
+                [P(vp), P(ctypes.c_uint32), ctypes.c_uint32, P(SimDesc), P(vp)], st
+            ),
+            "steel_sim_is_homogeneous": ([vp], ctypes.c_uint32),
+            "steel_sim_world_offsets": (
+                [vp, P(ctypes.c_uint32), P(ctypes.c_uint32), P(ctypes.c_uint32), ctypes.c_uint32], st
+            ),
+            "steel_sim_bucket_count": ([vp], ctypes.c_uint32),
+            "steel_sim_bucket_info": (
+                [vp, ctypes.c_uint32, P(BucketInfo), P(ctypes.c_uint32), ctypes.c_uint32], st
+            ),
+            "steel_sim_bucket_buffer": ([vp, ctypes.c_uint32, ctypes.c_int32, P(BufferDesc)], st),
+        })
     for name, (argtypes, restype) in sigs.items():
         fn = getattr(lib, name)
         fn.argtypes = argtypes

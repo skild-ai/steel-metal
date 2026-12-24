@@ -30,7 +30,8 @@ final class SteelImportedModel {
     init(description: SceneDescription, report entries: [(String, String, String, String)], lenient: Bool) throws {
         self.description = description
         self.lenient = lenient
-        layout = try SteelImportedModel.compile(description, worlds: 1, contacts: .automatic, lenient: lenient)
+        let layoutDescription = description.worldCount > 1 ? try description.localWorld(0) : description
+        layout = try SteelImportedModel.compile(layoutDescription, worlds: 1, contacts: .automatic, lenient: lenient)
         let lines = entries + layout.issues.map { ("approximated", $0.location, $0.feature.rawValue, $0.detail) }
         report = strdup(
             lines.map { [$0.0, $0.1, $0.2, $0.3].map(Self.clean).joined(separator: "\t") }.joined(separator: "\n"))
@@ -92,11 +93,6 @@ final class SteelImportedModel {
             do {
                 let scene = try SteelScene.load(from: url)
                 let converted = try NewtonSceneConversion.description(of: scene, lenient: lenient, acceptsColoredSolveMode: true)
-                let worlds = converted.description.worldCount
-                guard sourceWorld != nil || worlds <= 1 else {
-                    throw SteelCError.invalid(
-                        "this scene folder has \(worlds) worlds; load one with world=k (0..<\(worlds)) and replicate it with Sim(worlds=...)")
-                }
                 let local = try sourceWorld.map { try converted.description.localWorld($0) } ?? converted.description
                 return try SteelImportedModel(
                     description: local.scaled(by: Double(scale)),

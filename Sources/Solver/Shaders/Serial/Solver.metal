@@ -50,6 +50,18 @@ constant constexpr int ROW_STRIDE = 2 * BLOCK_DOFS;
 #ifndef STEEL_MAX_ROWS
 #define STEEL_MAX_ROWS 64
 #endif
+#ifndef STEEL_HETEROGENEOUS_WORLDS
+#define STEEL_HETEROGENEOUS_WORLDS 0
+#endif
+#ifndef STEEL_MAX_WORLD_DOFS
+#define STEEL_MAX_WORLD_DOFS 1
+#endif
+#ifndef STEEL_MAX_WORLD_ARTS
+#define STEEL_MAX_WORLD_ARTS 1
+#endif
+#ifndef STEEL_COMPACT_ROWS
+#define STEEL_COMPACT_ROWS 0
+#endif
 #ifndef STEEL_DENSE_CAP
 #define STEEL_DENSE_CAP STEEL_MAX_ROWS
 #endif
@@ -234,6 +246,7 @@ struct Params {
     uint propagationInterval;
     float contactBeta;
     uint scaleDrives;
+    uint mappedCompactYRows;
 };
 
 inline bool steel_sparse_aborted(constant Params& P) {
@@ -2328,6 +2341,17 @@ kernel void steel_group_mass_factor(constant Params& P [[buffer(0)]],
 #endif
 
 #if STEEL_SPARSE_GROUP_MASS
+#if STEEL_SPARSE_MULTI
+struct SparseMassDispatchParams {
+    uint groupCount;
+    uint planOffset;
+    uint dofCount;
+    uint nonzeroCount;
+    uint levelCount;
+    uint orderOffset;
+};
+#endif
+
 // One 32-lane SIMD group per articulation (up to STEEL_SPARSE_WARPS per
 // threadgroup): sparse CRBA assembly, diagonal equilibration, left-looking
 // level-parallel fill-free reverse Cholesky (H = L^T L), and level-parallel
@@ -2344,14 +2368,30 @@ kernel void steel_sparse_mass_factor(constant Params& P [[buffer(0)]],
                                      device float* factors [[buffer(19)]],
                                      const device uint* groupedArticulations [[buffer(24)]],
                                      const device int* plan [[buffer(29)]],
+#if STEEL_SPARSE_MULTI
+                                     constant SparseMassDispatchParams& dispatchParams [[buffer(30)]],
+#else
                                      constant uint& groupCount [[buffer(30)]],
+#endif
                                      uint groupIdx [[threadgroup_position_in_grid]],
                                      uint tid [[thread_index_in_threadgroup]],
                                      uint threads [[threads_per_threadgroup]]) {
+#if STEEL_SPARSE_MULTI
+    const uint groupCount = dispatchParams.groupCount;
+    const int n = int(dispatchParams.dofCount);
+    const int nnz = int(dispatchParams.nonzeroCount);
+    const int levelCount = int(dispatchParams.levelCount);
+    constexpr int maxN = STEEL_SPARSE_DOFS;
+    constexpr int maxNnz = STEEL_SPARSE_NNZ;
+    constexpr int warps = STEEL_SPARSE_WARPS;
+#else
     constexpr int n = STEEL_SPARSE_DOFS;
     constexpr int nnz = STEEL_SPARSE_NNZ;
     constexpr int levelCount = STEEL_SPARSE_LEVELS;
     constexpr int warps = STEEL_SPARSE_WARPS;
+    constexpr int maxN = n;
+    constexpr int maxNnz = nnz;
+#endif
 
     const uint globalGroup = (groupIdx * threads + tid) >> 5;
     if (globalGroup >= groupCount)
@@ -2359,17 +2399,22 @@ kernel void steel_sparse_mass_factor(constant Params& P [[buffer(0)]],
     const uint warp = tid >> 5;
     const uint lane = tid & 31;
 
-    threadgroup float factorsMem[warps * nnz];
-    threadgroup float forcesMem[warps * n * 6];
-    threadgroup float motionsMem[warps * n * 6];
-    threadgroup float scalesMem[warps * n];
-    threadgroup float rhsMem[warps * n];
+    threadgroup float factorsMem[warps * maxNnz];
+    threadgroup float forcesMem[warps * maxN * 6];
+    threadgroup float motionsMem[warps * maxN * 6];
+    threadgroup float scalesMem[warps * maxN];
+    threadgroup float rhsMem[warps * maxN];
 
-    threadgroup float* factor = factorsMem + warp * nnz;
-    threadgroup float* forces = forcesMem + warp * (n * 6);
-    threadgroup float* motions = motionsMem + warp * (n * 6);
-    threadgroup float* scales = scalesMem + warp * n;
-    threadgroup float* rhs = rhsMem + warp * n;
+    threadgroup float* factor = factorsMem + warp * maxNnz;
+    threadgroup float* forces = forcesMem + warp * (maxN * 6);
+    threadgroup float* motions = motionsMem + warp * (maxN * 6);
+    threadgroup float* scales = scalesMem + warp * maxN;
+    threadgroup float* rhs = rhsMem + warp * maxN;
+
+#if STEEL_SPARSE_MULTI
+    plan += dispatchParams.planOffset;
+    groupedArticulations += dispatchParams.orderOffset;
+#endif
 
     // Unpack compile-time offsets inside the read-only sparsity plan.
     const device int* dofJoint = plan;
@@ -2570,6 +2615,7 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
                                  const device uint* artAsleep [[buffer(21)]],
                                  const device float* controls [[buffer(22)]],
                                  const device uint* bodyActive [[buffer(23)]],
+                                 const device int* artWorld [[buffer(24)]],
 #if (STEEL_SMALL_GROUP_MASS || STEEL_SPARSE_GROUP_MASS) && STEEL_DYNAMICS_JOINTS <= 64
                                  uint art [[threadgroup_position_in_grid]],
                                  uint lane [[thread_index_in_threadgroup]]) {
@@ -2677,7 +2723,7 @@ kernel void steel_publish_motion(constant Params& P [[buffer(0)]],
         int target = targets[child];
         if (target < 0)
             continue;
-        uint world = uint(child) / (P.bodyCount / P.worldCount);
+        uint world = uint(artWorld[art]);
         const float wPrev = positions[target].w;
         const float wOut = !cullSleeping ? wPrev : (wPrev == 0.0f ? 0.0f : (frozenForBroadphase ? -fabs(wPrev) : fabs(wPrev)));
         positions[target] = float4(pose.p.xyz + worldOrigins[world].xyz, wOut);
@@ -3178,8 +3224,13 @@ kernel void steel_update_sleep(
     uint world [[thread_position_in_grid]]) {
     if (steel_sparse_aborted(p) || (p.mappedTotalPairs > 0 && uint(pairStart[p.worldCount]) > p.mappedTotalPairs))
         return;
+#if STEEL_HETEROGENEOUS_WORLDS
+    const uint first = uint(closureWorldStart[p.worldCount + 1u + world]);
+    const uint end = uint(closureWorldStart[p.worldCount + 2u + world]);
+#else
     const uint perWorld = p.articulationCount / p.worldCount;
     const uint first = world * perWorld, end = first + perWorld;
+#endif
     for (uint art = first; art < end; ++art) {
         const bool inactive = origin[art].w < -0.5f;
         const bool wasAsleep = !inactive && asleep[art] != 0;
@@ -3310,8 +3361,13 @@ kernel void steel_update_sleep_tg(
     uint tgSize [[threads_per_threadgroup]]) {
     if (steel_sparse_aborted(p) || (p.mappedTotalPairs > 0 && uint(pairStart[p.worldCount]) > p.mappedTotalPairs))
         return;
+#if STEEL_HETEROGENEOUS_WORLDS
+    const uint first = uint(closureWorldStart[p.worldCount + 1u + world]);
+    const uint end = uint(closureWorldStart[p.worldCount + 2u + world]);
+#else
     const uint perWorld = p.articulationCount / p.worldCount;
     const uint first = world * perWorld, end = first + perWorld;
+#endif
     for (uint art = first + tid; art < end; art += tgSize) {
         const bool inactive = origin[art].w < -0.5f;
         const bool wasAsleep = !inactive && asleep[art] != 0;
@@ -7028,7 +7084,7 @@ kernel void steel_capture_target_slopes(constant Params& P [[buffer(0)]],
 // row capacity. Writes three MTLDispatchThreadgroupsIndirectArguments entries:
 // offset 0 (tgWidth=256), offset 12 (tgWidth=128), offset 24 (tgWidth=64).
 kernel void steel_row_dispatch_args(constant Params& P [[buffer(0)]],
-                                    const device int* rowCount [[buffer(1)]],
+                                    device int* rowCount [[buffer(1)]],
                                     device uint* args [[buffer(2)]],
                                     uint tid [[thread_index_in_threadgroup]]) {
     uint localMax = 0u;
@@ -7047,6 +7103,31 @@ kernel void steel_row_dispatch_args(constant Params& P [[buffer(0)]],
         for (uint k = 0u; k < 8u; ++k)
             maxRows = max(maxRows, shared[k]);
         maxRows = min(maxRows, P.mappedMaxRows);
+#if STEEL_COMPACT_ROWS
+        device int* rowStart = rowCount + 4u * P.worldCount + 2u;
+        if (steel_sparse_aborted(P)) {
+            maxRows = 0u;
+            for (uint w = 0u; w <= P.worldCount; ++w)
+                rowStart[w] = 0;
+        } else {
+            uint running = 0u;
+            rowStart[0] = 0;
+            for (uint w = 0u; w < P.worldCount; ++w) {
+                uint c = rowCount[w] > 0 ? min(uint(rowCount[w]), P.mappedMaxRows) : 0u;
+                running += c;
+                rowStart[w + 1u] = int(running);
+            }
+            if (running > P.mappedCompactYRows && P.mappedCompactYRows < P.worldCount * MAX_ROWS) {
+                device atomic_uint* compactDemand = (device atomic_uint*)(rowCount + 5u * P.worldCount + 3u);
+                atomic_fetch_max_explicit(compactDemand, running, memory_order_relaxed);
+                device atomic_uint* growFlag = (device atomic_uint*)(rowCount + 4u * P.worldCount);
+                atomic_fetch_max_explicit(growFlag, 1u, memory_order_relaxed);
+                device atomic_uint* overStep = (device atomic_uint*)(rowCount + 4u * P.worldCount + 1u);
+                atomic_fetch_min_explicit(overStep, P.stepIndex, memory_order_relaxed);
+                maxRows = 0u;
+            }
+        }
+#endif
         uint active = maxRows * P.worldCount;
         args[0] = (active + 255u) / 256u;
         args[1] = 1u;
@@ -7068,6 +7149,9 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
                            device int* rowBlockMeta [[buffer(1)]],
                            const device int* dofArticulation [[buffer(2)]],
                            const device int* artDofStart [[buffer(3)]],
+#if STEEL_HETEROGENEOUS_WORLDS
+                           const device int* worldDofStart [[buffer(5)]],
+#endif
                            const device int* artLStart [[buffer(6)]],
                            const device float* Lbuf [[buffer(7)]],
                            const device float* vHat [[buffer(8)]],
@@ -7109,12 +7193,17 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
 #endif
     uint i = tid.x;
     uint w = tid.y;
-    if (w >= P.worldCount || i >= P.mappedMaxRows || (int)i >= rowCount[w])
+    if (steel_sparse_aborted(P) || w >= P.worldCount || i >= P.mappedMaxRows || (int)i >= rowCount[w])
         return;
     const uint gi = w * MAX_ROWS + i;
     const uint slotIdx = steel_row_slot(w, i, P.worldCount);
     const device float* J = rowJ + slotIdx * ROW_STRIDE;
+#if STEEL_COMPACT_ROWS
+    const uint ySlot = uint(rowCount[4u * P.worldCount + 2u + w]) + i;
+    device float* Y = rowY + ySlot * ROW_STRIDE;
+#else
     device float* Y = rowY + slotIdx * ROW_STRIDE;
+#endif
 
     const int rt = rowType[gi];
     float depenetration = P.maxDepenetrationVelocity;
@@ -7151,7 +7240,11 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
     // The row's nonzero entries, (value, world dof), replace its dense Z.
     device float2* entries = (device float2*)Y;
     int entryCount = 0;
+#if STEEL_HETEROGENEOUS_WORLDS
+    const int worldBase = worldDofStart[w];
+#else
     const int worldBase = int(w) * int(P.dofCount / P.worldCount);
+#endif
 #endif
     for (int slot = 0; slot < 2; slot++) {
         int start = rowBlockMeta[gi * 8 + slot * 2 + 0];
@@ -7469,6 +7562,9 @@ kernel void steel_velocity_rhs(constant Params& P [[buffer(0)]],
 // Every sweep then changes only the residual, preserving rank handling.
 kernel void steel_prepare_closures(constant Params& P [[buffer(0)]],
                                    const device int* rowBlockMeta [[buffer(1)]],
+#if STEEL_COMPACT_ROWS
+                                   const device int* rowCount [[buffer(2)]],
+#endif
                                    const device float* rowJ [[buffer(4)]],
                                    const device float* rowY [[buffer(5)]],
                                    const device float* rowDiag [[buffer(6)]],
@@ -7500,8 +7596,14 @@ kernel void steel_prepare_closures(constant Params& P [[buffer(0)]],
         } else {
 #if STEEL_FACTOR_ROWS
             // J_a M^-1 J_b^T = Z_a . Z_b, over the entries both rows have.
+#if STEEL_COMPACT_ROWS
+            const uint yBase = uint(rowCount[4u * P.worldCount + 2u + w]);
+            const device float2* Ea = (const device float2*)(rowY + (yBase + uint(first + a)) * ROW_STRIDE);
+            const device float2* Eb = (const device float2*)(rowY + (yBase + uint(first + b)) * ROW_STRIDE);
+#else
             const device float2* Ea = (const device float2*)(rowY + steel_row_slot(uint(ga), P.worldCount) * ROW_STRIDE);
             const device float2* Eb = (const device float2*)(rowY + steel_row_slot(uint(gb), P.worldCount) * ROW_STRIDE);
+#endif
             int na = rowBlockMeta[ga * 8 + 7], nb = rowBlockMeta[gb * 8 + 7];
             for (int ea = 0; ea < na; ea++)
                 for (int eb = 0; eb < nb; eb++)
@@ -7609,8 +7711,16 @@ template <typename Velocity> inline void steel_lane_row_add(thread const float2*
 struct SteelRowMajor {
     const device float* data;
     uint worlds;
+#if STEEL_COMPACT_ROWS
+    uint compactBase;
+    uint worldRowBase;
+#endif
     const device float* row(uint gi) const {
+#if STEEL_COMPACT_ROWS
+        return data + (compactBase + (gi - worldRowBase)) * ROW_STRIDE;
+#else
         return data + steel_row_slot(gi, worlds) * ROW_STRIDE;
+#endif
     }
 };
 // Entry k of a factor row: (value, world dof), packed in the row's rowY slice.
@@ -9397,6 +9507,9 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
                            const device float* rowMu [[buffer(10)]],
                            device float* rowLambda [[buffer(11)]],
                            device float* vOut [[buffer(12)]],
+#if STEEL_HETEROGENEOUS_WORLDS
+                           const device int* worldDofStart [[buffer(13)]],
+#endif
                            const device float* rowContactFlags [[buffer(14)]],
                            const device float* rowStaticMu [[buffer(15)]],
                            const device float* closureFactors [[buffer(18)]],
@@ -9466,8 +9579,13 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
 #endif
     // Gather each world's velocity once, solve in private or threadgroup
     // storage, and scatter once. No device velocity round-trip per row.
+#if STEEL_HETEROGENEOUS_WORLDS
+    const int dofBase = worldDofStart[w];
+    const int nD = worldDofStart[w + 1] - dofBase;
+#else
     const int nD = int(P.dofCount / P.worldCount);
     const int dofBase = int(w) * nD;
+#endif
 #if STEEL_MINOR_ROWS && STEEL_SERIAL_WORLD_DOFS <= 64
     SteelLaneVelocity v = {sV + simdInTg * 32 * STEEL_SERIAL_WORLD_DOFS + hardwareLane};
     float closureScratch[12]; // Six residuals and six corrections.
@@ -9477,7 +9595,11 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
     float v[STEEL_SERIAL_WORLD_DOFS];
     float closureScratch[12]; // Six residuals and six corrections.
 #else
+#if STEEL_HETEROGENEOUS_WORLDS
+    threadgroup float* v = sV + int(worldInTg) * STEEL_MAX_WORLD_DOFS;
+#else
     threadgroup float* v = sV + int(worldInTg) * nD;
+#endif
     threadgroup float* closureScratch = sClosure + int(worldInTg) * STEEL_CLOSURE_SCRATCH;
 #endif
 #if STEEL_COLOR_GROUPS > 1
@@ -9529,7 +9651,11 @@ kernel void steel_gs_solve(constant Params& P [[buffer(0)]],
     SteelMinorLambdas lambdas = {packedLambda, W};
 #else
     const device int* solveMeta = rowBlockMeta;
+#if STEEL_COMPACT_ROWS
+    const SteelRowMajor solveRows = {rowY, P.worldCount, uint(rowCount[4u * P.worldCount + 2u + w]), w * MAX_ROWS};
+#else
     const SteelRowMajor solveRows = {rowY, P.worldCount};
+#endif
 #if !STEEL_FACTOR_ROWS
     const SteelRowMajor solveJ = {rowJ, P.worldCount};
 #endif

@@ -95,6 +95,7 @@ final class SteelDeviceMotionPublication {
         encoder.setBuffer(solver.bArtAsleep, offset: 0, index: 21)
         encoder.setBuffer(solver.bControls, offset: 0, index: 22)
         encoder.setBuffer(solver.bBodyActive, offset: 0, index: 23)
+        encoder.setBuffer(model["artWorld"]!, offset: 0, index: 24)
         encoder.setComputePipelineState(solver.publishMotion)
         if let depth = model["publishJointDepth"] {
             encoder.setBuffer(depth, offset: 0, index: 20)

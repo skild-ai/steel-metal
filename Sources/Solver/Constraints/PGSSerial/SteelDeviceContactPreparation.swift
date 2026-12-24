@@ -188,7 +188,7 @@ final class SteelDeviceContactPreparation {
             worlds: UInt32(model.worldCount),
             capacity: UInt32(solver.capacity.maxContactPairsPerWorld), sourceCapacity: 0,
             shapes: UInt32(model.contactBodyOfShape.count),
-            bodiesPerWorld: UInt32(model.bodyCount / max(model.worldCount, 1)),
+            bodiesPerWorld: model.contactBodyOfShapeIsGlobal ? 0 : UInt32(model.bodyCount / max(model.worldCount, 1)),
             hashCapacity: UInt32(hashCapacity))
     }
 

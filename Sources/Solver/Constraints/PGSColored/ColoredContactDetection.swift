@@ -26,9 +26,9 @@ struct ColoredContactDetection {
         let shapeGroups = (shapes + 63) / 64
         stages = [
             (.shapePoses, [(0, .sceneFloats), (2, .poses)], size(shapeGroups), size(64)),
-            (.gridCount, [(0, .sceneFloats), (2, .poses), (4, .counters)], size(shapeGroups), size(64)),
+            (.gridCount, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (4, .counters)], size(shapeGroups), size(64)),
             (.gridOffsets, [(4, .counters)], size(1), size(ColoredStepCode.gridOffsetThreads)),
-            (.gridFill, [(4, .counters)], size(shapeGroups), size(64)),
+            (.gridFill, [(1, .sceneWords), (4, .counters)], size(shapeGroups), size(64)),
             // Each row covers a shape's peers in the bit table, or a grid level on the bucket path.
             (
                 .broadPhase, [(0, .sceneFloats), (1, .sceneWords), (2, .poses), (4, .counters), (5, .pairs)],

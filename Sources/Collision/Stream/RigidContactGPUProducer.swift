@@ -83,6 +83,20 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     /// Active mapped extra-contact-row prefix (`<= overflowRowCapacity`) when backed by Metal 4 sparse buffers.
     public private(set) var mappedOverflowRowCapacity: Int
     private var sparseContextStorage: AnyObject?
+    /// Exposed for sharing one `MetalSparseContext` across solver and collision producers.
+    package var sparseContext: AnyObject? { sparseContextStorage }
+    /// Exposed for sharing one `MTLCommandQueue` across solver and collision producers.
+    package var commandQueue: MTLCommandQueue { queue }
+
+    /// Optional shared asset store + scene registration handle for zero-copy hull & MeshSDF sharing.
+    package struct SharedAssetsBinding {
+        package let store: SharedCollisionAssetStore
+        package let sceneTag: Int
+        package init(store: SharedCollisionAssetStore, sceneTag: Int) {
+            self.store = store
+            self.sceneTag = sceneTag
+        }
+    }
     private var sparseContactEntries: [(buffer: AnyObject, bytesPerPair: Int)] = []
     private var sparseOverflowEntry: AnyObject?
     private var sparseRowStreamEntries: [(buffer: AnyObject, bytesPerRow: Int)] = []
@@ -201,7 +215,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
 
     init(scene: PhysicsScene, device: MTLDevice?, maxPairsPerBody: Int,
          maxContactPairsPerBody: Int, contactPairBudget: Int? = nil, filter: RigidCollisionFilter,
-         exportLayout: ContactExportLayout?, reuseStationaryContacts: Bool = false) throws {
+         exportLayout: ContactExportLayout?, reuseStationaryContacts: Bool = false,
+         sharedQueue: MTLCommandQueue? = nil, sharedSparseContext: AnyObject? = nil,
+         sharedAssets: SharedAssetsBinding? = nil) throws {
         precondition(maxPairsPerBody > 0, "maxPairsPerBody must be positive")
         precondition(maxContactPairsPerBody > 0, "maxContactPairsPerBody must be positive")
         if let contactPairBudget, contactPairBudget <= 0 {
@@ -211,14 +227,22 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             scene.settings.collisionMargin >= 0 && scene.settings.collisionMargin.isFinite,
             "collision margin must be finite and nonnegative")
         guard let device = device ?? MTLCreateSystemDefaultDevice() else { throw ProducerError.noDevice }
-        guard let queue = device.makeCommandQueue() else { throw ProducerError.noDevice }
+        let queue: MTLCommandQueue
+        if let sharedQueue, sharedQueue.device.registryID == device.registryID {
+            queue = sharedQueue
+        } else if let created = device.makeCommandQueue() {
+            queue = created
+        } else {
+            throw ProducerError.noDevice
+        }
         try scene.validateCollisionGeometry()
         self.device = device
         self.queue = queue
         self.scene = scene
         let policy = try CollisionPairPolicy(scene: scene, filter: filter)
         let layout = ContactExportLayout.identity(colliderCount: scene.colliders.count)
-        let convex = try ConvexGPUUploadBuilder.makeConvexGPUUpload(scene: scene)
+        let registeredAssets = sharedAssets.flatMap { $0.store.registeredScene($0.sceneTag) }
+        let convex = try registeredAssets?.convex ?? ConvexGPUUploadBuilder.makeConvexGPUUpload(scene: scene)
         let hierarchy = RigidBroadphaseHierarchy(scene: scene, convex: convex, policy: policy)
         self.policy = policy
         self.layout = layout
@@ -321,29 +345,59 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
             }, "colliderLocalRotation")
         colliderFriction = try array(scene.colliders.map { SIMD4($0.friction, $0.dynamicFriction, $0.surfaceMargin, $0.contactGap == nil ? 0 : 1) }, "colliderFriction")
         colliderRestitution = try array(scene.colliders.map(\.restitution), "colliderRestitution")
-        let pairGeometry = PairGeometryUpload(scene: scene, convex: convex)
-        hasPortalHulls = pairGeometry.hulls.contains { $0.y > 16 }
-        pairRecords = try array(pairGeometry.shapes, "pair shape records")
-        pairColliderHulls = try array(pairGeometry.colliderHulls, "pair collider hulls")
-        pairHulls = try array(pairGeometry.hulls, "pair hulls")
-        pairHullBounds = try array(pairGeometry.hullBounds, "pair hull bounds")
-        pairHullEdges = try array(pairGeometry.hullEdges, "pair hull edges")
-        pairVertices = try array(pairGeometry.vertices, "pair hull vertices")
-        pairPlanes = try array(pairGeometry.facePlanes, "pair hull face planes")
-        pairFaces = try array(pairGeometry.faces, "pair hull faces")
-        pairFaceVertices = try array(pairGeometry.faceVertices, "pair hull face loops")
-        pairEdges = try array(pairGeometry.edges, "pair hull edge list")
-        pairVertAdjRanges = try array(pairGeometry.vertAdjRanges, "pair hull vertex adjacency ranges")
-        pairVertAdjNeighbors = try array(pairGeometry.vertAdjNeighbors, "pair hull vertex adjacency neighbors")
+        if let sharedAssets, let registeredAssets, let sharedHulls = sharedAssets.store.hullBuffers,
+           sharedAssets.store.device.registryID == device.registryID
+        {
+            hasPortalHulls = sharedHulls.hasPortalHulls
+            pairRecords = try array(registeredAssets.pairShapes, "pair shape records")
+            pairColliderHulls = try array(registeredAssets.pairColliderHulls, "pair collider hulls")
+            pairHulls = sharedHulls.hulls
+            pairHullBounds = sharedHulls.hullBounds
+            pairHullEdges = sharedHulls.hullEdges
+            pairVertices = sharedHulls.vertices
+            pairPlanes = sharedHulls.facePlanes
+            pairFaces = sharedHulls.faces
+            pairFaceVertices = sharedHulls.faceVertices
+            pairEdges = sharedHulls.edges
+            pairVertAdjRanges = sharedHulls.vertAdjRanges
+            pairVertAdjNeighbors = sharedHulls.vertAdjNeighbors
+        } else {
+            let pairGeometry = PairGeometryUpload(scene: scene, convex: convex)
+            hasPortalHulls = pairGeometry.hulls.contains { $0.y > 16 }
+            pairRecords = try array(pairGeometry.shapes, "pair shape records")
+            pairColliderHulls = try array(pairGeometry.colliderHulls, "pair collider hulls")
+            pairHulls = try array(pairGeometry.hulls, "pair hulls")
+            pairHullBounds = try array(pairGeometry.hullBounds, "pair hull bounds")
+            pairHullEdges = try array(pairGeometry.hullEdges, "pair hull edges")
+            pairVertices = try array(pairGeometry.vertices, "pair hull vertices")
+            pairPlanes = try array(pairGeometry.facePlanes, "pair hull face planes")
+            pairFaces = try array(pairGeometry.faces, "pair hull faces")
+            pairFaceVertices = try array(pairGeometry.faceVertices, "pair hull face loops")
+            pairEdges = try array(pairGeometry.edges, "pair hull edge list")
+            pairVertAdjRanges = try array(pairGeometry.vertAdjRanges, "pair hull vertex adjacency ranges")
+            pairVertAdjNeighbors = try array(pairGeometry.vertAdjNeighbors, "pair hull vertex adjacency neighbors")
+        }
         if meshEnabled {
-            let sdf = try MeshSDFUpload(scene: scene)
-            let grids = try buffer(sdf.distances.byteCount, "mesh SDF distance grids")
-            sdf.distances.copy(to: .init(start: grids.contents(), count: grids.length))
-            meshSDFBuffers = [
-                try array(sdf.colliders, "mesh SDF collider headers"),
-                grids,
-                try array(sdf.samples, "mesh SDF vertices, edges and triangles"),
-            ]
+            if let sharedAssets, let registeredAssets,
+               let sharedGrids = sharedAssets.store.meshSDFDistancesBuffer,
+               let sharedSamples = sharedAssets.store.meshSDFSamplesBuffer,
+               sharedAssets.store.device.registryID == device.registryID
+            {
+                meshSDFBuffers = [
+                    try array(registeredAssets.meshSDFHeaders, "mesh SDF collider headers"),
+                    sharedGrids,
+                    sharedSamples,
+                ]
+            } else {
+                let sdf = try MeshSDFUpload(scene: scene)
+                let grids = try buffer(sdf.distances.byteCount, "mesh SDF distance grids")
+                sdf.distances.copy(to: .init(start: grids.contents(), count: grids.length))
+                meshSDFBuffers = [
+                    try array(sdf.colliders, "mesh SDF collider headers"),
+                    grids,
+                    try array(sdf.samples, "mesh SDF vertices, edges and triangles"),
+                ]
+            }
             let meshColliderCount = enabled.filter { scene.colliders[$0].meshSDF != nil }.count
             if meshColliderCount >= 2 {
                 meshChunkCount = possiblePairs <= 4 ? 64 : (possiblePairs <= 16 ? 32 : 16)
@@ -373,8 +427,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         hashedIdx = try buffer(max(1, itemCount) * 4, "hashedItems")
         globalIdx = try buffer(max(1, itemCount) * 4, "globalItems")
         worldGlobals = try buffer(max(1, itemCount) * 4, "globalItemsByWorld")
-        // A world has at least one item.
-        globalRanges = try buffer((max(1, itemCount) + 1) * 8, "globalItemRanges")
+        // Reserve enough world range slots even when heterogeneous batches include empty worlds.
+        let initialRangeSlots = max(1, itemCount, exportLayout?.worldOrigins.count ?? 1) + 1
+        globalRanges = try buffer(initialRangeSlots * 8, "globalItemRanges")
         cellCount = try buffer(gridHashSize * 4, "cellCount")
         cellStart = try buffer(gridHashSize * 4, "cellStart")
         cellItems = try buffer(max(1, itemCount) * 4, "cellItems")
@@ -406,11 +461,17 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         var localSparseRowStreamEntries: [(buffer: AnyObject, bytesPerRow: Int)] = []
         if #available(macOS 26.0, iOS 26.0, *),
            ProcessInfo.processInfo.environment["STEEL_SPARSE_CONTACTS"] != "0",
-           MetalSparseContext.isSupported(on: device),
-           let ctx = try? MetalSparseContext(device: device, pageSize: .size64, pagesPerHeap: 16)
+           MetalSparseContext.isSupported(on: device)
         {
-            ctx.attach(to: queue)
-            localSparseContext = ctx
+            if let existing = sharedSparseContext as? MetalSparseContext,
+               existing.device.registryID == device.registryID
+            {
+                existing.attach(to: queue)
+                localSparseContext = existing
+            } else if let ctx = try? MetalSparseContext(device: device, pageSize: .size64, pagesPerHeap: 16) {
+                ctx.attach(to: queue)
+                localSparseContext = ctx
+            }
         }
         let contactCap = contactPairCapacity
         let overflowCap = overflowRowCapacity
@@ -636,16 +697,19 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         else { return }
         for entry in sparseContactEntries {
             if let sparse = entry.buffer as? MetalSparseBuffer {
-                sparse.useResources(on: encoder, usage: [.read, .write])
+                encoder.useResource(sparse.mtlBuffer, usage: [.read, .write])
             }
         }
         if let sparse = sparseOverflowEntry as? MetalSparseBuffer {
-            sparse.useResources(on: encoder, usage: [.read, .write])
+            encoder.useResource(sparse.mtlBuffer, usage: [.read, .write])
         }
         for entry in sparseRowStreamEntries {
             if let sparse = entry.buffer as? MetalSparseBuffer {
-                sparse.useResources(on: encoder, usage: [.read, .write])
+                encoder.useResource(sparse.mtlBuffer, usage: [.read, .write])
             }
+        }
+        if let ctx = sparseContextStorage as? MetalSparseContext {
+            ctx.useActiveHeaps(on: encoder)
         }
     }
 
@@ -812,6 +876,10 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         worldOrigins = try array(layout.worldOrigins.map { SIMD4($0, 0) }, "worldOrigins")
         worldPairDemand = try array([UInt32](repeating: 0, count: layout.worldOrigins.count), "worldPairDemand")
         worldFailures = try array([UInt32](repeating: 0, count: layout.worldOrigins.count), "worldFailures")
+        let neededRangeBytes = (layout.worldOrigins.count + 1) * 8
+        if globalRanges.length < neededRangeBytes {
+            globalRanges = try array([UInt32](repeating: 0, count: (layout.worldOrigins.count + 1) * 2), "globalItemRanges")
+        }
         self.layout = layout
         policy.worlds = layout.identities.map(\.world)
         uploadBroadphase()

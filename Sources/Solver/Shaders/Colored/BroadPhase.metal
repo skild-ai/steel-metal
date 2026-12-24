@@ -66,8 +66,17 @@ static inline uint cell_key(uint3 cell, uint level) {
 static inline uint bucket_of(uint key) {
     return hash(key) & (GRID_BUCKETS - 1u);
 }
+#if SPARSE_FILTERS && LOCAL_WORLDS > 1
+static inline int shape_world(const device uint* scene_u, uint shape) {
+    return as_type<int>(scene_u[SU_FILTER + (shape % NSC)]);
+}
+static inline uint bucket_of_world(uint key, uint world) {
+    return hash(key ^ (world * 0x9e3779b9u)) & (GRID_BUCKETS - 1u);
+}
+#endif
 
 kernel void grid_count(const device float4* scene_f [[buffer(0)]],
+                       const device uint* scene_u [[buffer(1)]],
                        const device float4* poses [[buffer(2)]],
                        const device float4* twists [[buffer(3)]],
                        device atomic_uint* counters [[buffer(4)]],
@@ -78,10 +87,12 @@ kernel void grid_count(const device float4* scene_f [[buffer(0)]],
                        constant ulong* planeStrides [[buffer(20)]]) {
     // Select this world before any reads, writes, or stage-object construction.
     scene_f = batch_const_plane(scene_f, planeStrides[0], batchGroup.z);
+    scene_u = batch_const_plane(scene_u, planeStrides[1], batchGroup.z);
     poses = batch_const_plane(poses, planeStrides[2], batchGroup.z);
     twists = batch_const_plane(twists, planeStrides[3], batchGroup.z);
     counters = batch_plane(counters, planeStrides[4], batchGroup.z);
     grid = batch_plane(grid, planeStrides[5], batchGroup.z);
+    (void)scene_u;
     const uint shape = cell.x;
     if (shape >= NS || load(&counters[3]) == 0u) {
         return;
@@ -107,6 +118,14 @@ kernel void grid_count(const device float4* scene_f [[buffer(0)]],
     while (level < grid_levels && any((high >> int(level)) - (low >> int(level)) > int3(1))) {
         level++;
     }
+#if SPARSE_FILTERS && LOCAL_WORLDS > 1 && !PAIR_CELL_MASKS
+    // Global shared shapes (world < 0) route into `grid_large` so every local world
+    // tests against them while local worlds stay completely isolated in hash buckets.
+    const int myWorld = shape_world(scene_u, shape);
+    if (myWorld < 0) {
+        level = grid_levels;
+    }
+#endif
     const uint o = grid_shapes + shape * 7u;
 #if PAIR_CELL_MASKS
     const GridShape previous = grid_shape(grid, shape);
@@ -134,7 +153,12 @@ kernel void grid_count(const device float4* scene_f [[buffer(0)]],
     for (uint z = first.z; z <= last.z; z++) {
         for (uint y = first.y; y <= last.y; y++) {
             for (uint x = first.x; x <= last.x; x++) {
-                fetch_add(&grid[bucket_of(cell_key(uint3(x, y, z), level))], 1u);
+                const uint key = cell_key(uint3(x, y, z), level);
+#if SPARSE_FILTERS && LOCAL_WORLDS > 1
+                fetch_add(&grid[bucket_of_world(key, uint(myWorld))], 1u);
+#else
+                fetch_add(&grid[bucket_of(key)], 1u);
+#endif
             }
         }
     }
@@ -189,14 +213,17 @@ kernel void grid_offsets(device atomic_uint* counters [[buffer(4)]],
     }
 }
 
-kernel void grid_fill(device atomic_uint* counters [[buffer(4)]],
+kernel void grid_fill(const device uint* scene_u [[buffer(1)]],
+                      device atomic_uint* counters [[buffer(4)]],
                       device atomic_uint* grid [[buffer(5)]],
                       uint3 cell [[thread_position_in_grid]],
                       uint3 batchGroup [[threadgroup_position_in_grid]],
                       constant ulong* planeStrides [[buffer(20)]]) {
     // Select this world before any reads, writes, or stage-object construction.
+    scene_u = batch_const_plane(scene_u, planeStrides[1], batchGroup.z);
     counters = batch_plane(counters, planeStrides[4], batchGroup.z);
     grid = batch_plane(grid, planeStrides[5], batchGroup.z);
+    (void)scene_u;
     const uint shape = cell.x;
     if (shape >= NS || load(&counters[3]) == 0u) {
         return;
@@ -205,12 +232,19 @@ kernel void grid_fill(device atomic_uint* counters [[buffer(4)]],
     if (own.level == grid_levels) {
         return;
     }
+#if SPARSE_FILTERS && LOCAL_WORLDS > 1
+    const int myWorld = shape_world(scene_u, shape);
+#endif
     const uint3 first = cell_at(own.low, own.level), last = cell_at(own.high, own.level);
     for (uint z = first.z; z <= last.z; z++) {
         for (uint y = first.y; y <= last.y; y++) {
             for (uint x = first.x; x <= last.x; x++) {
                 const uint key = cell_key(uint3(x, y, z), own.level);
+#if SPARSE_FILTERS && LOCAL_WORLDS > 1
+                const uint b = bucket_of_world(key, uint(myWorld));
+#else
                 const uint b = bucket_of(key);
+#endif
                 // The bucket's entries are filled from its end; its count is back at zero when
                 // every shape has written.
                 const uint entry = grid_entries
@@ -317,13 +351,20 @@ struct BroadPhase {
             }
             return;
         }
+#if SPARSE_FILTERS && LOCAL_WORLDS > 1
+        const int myWorld = shape_world(scene_u, shape);
+#endif
         const uint3 first = cell_at(own.low, level), last = cell_at(own.high, level);
         for (uint z = first.z; z <= last.z; z++) {
             for (uint y = first.y; y <= last.y; y++) {
                 for (uint x = first.x; x <= last.x; x++) {
                     const uint3 at = uint3(x, y, z);
                     const uint key = cell_key(at, level);
+#if SPARSE_FILTERS && LOCAL_WORLDS > 1
+                    const uint b = bucket_of_world(key, uint(myWorld));
+#else
                     const uint b = bucket_of(key);
+#endif
                     const uint end = load(&grid[grid_starts + b + 1u]);
                     for (uint e = load(&grid[grid_starts + b]); e < end; e++) {
                         const uint entry = grid_entries + e * 2u;
@@ -331,6 +372,11 @@ struct BroadPhase {
                             continue;
                         }
                         const uint other = load(&grid[entry]);
+#if SPARSE_FILTERS && LOCAL_WORLDS > 1
+                        if (shape_world(scene_u, other) != myWorld) {
+                            continue;
+                        }
+#endif
                         // At its own level a shape meets the shapes after it.
                         if (level == own.level && other <= shape) {
                             continue;
@@ -389,18 +435,26 @@ kernel void broad_phase(const device float4* scene_f [[buffer(0)]],
     const uint previous = load(grid + word);
     bool eligible = false;
     if (j > i && j < NS) {
-        const uint li = load(grid + grid_shapes + i * 7u + 6u);
-        const uint lj = load(grid + grid_shapes + j * 7u + 6u);
-        if (((li | lj) & cells_changed) == 0u) {
-            eligible = (previous & bit) != 0u;
-        } else {
-            const uint level = max(li & cell_level_mask, lj & cell_level_mask);
-            if (level == grid_levels)
-                eligible = true;
-            else {
-                const GridShape a = grid_shape(grid, i), b = grid_shape(grid, j);
-                eligible = all(cell_at(a.low, level) <= cell_at(b.high, level))
-                           && all(cell_at(b.low, level) <= cell_at(a.high, level));
+#if SPARSE_FILTERS && LOCAL_WORLDS > 1
+        const int wi = shape_world(scene_u, i), wj = shape_world(scene_u, j);
+        const bool sameOrGlobal = !(wi >= 0 && wj >= 0 && wi != wj);
+#else
+        const bool sameOrGlobal = true;
+#endif
+        if (sameOrGlobal) {
+            const uint li = load(grid + grid_shapes + i * 7u + 6u);
+            const uint lj = load(grid + grid_shapes + j * 7u + 6u);
+            if (((li | lj) & cells_changed) == 0u) {
+                eligible = (previous & bit) != 0u;
+            } else {
+                const uint level = max(li & cell_level_mask, lj & cell_level_mask);
+                if (level == grid_levels)
+                    eligible = true;
+                else {
+                    const GridShape a = grid_shape(grid, i), b = grid_shape(grid, j);
+                    eligible = all(cell_at(a.low, level) <= cell_at(b.high, level))
+                               && all(cell_at(b.low, level) <= cell_at(a.high, level));
+                }
             }
         }
     }

@@ -167,7 +167,7 @@ extension SteelMetalSolver {
             return Array(UnsafeBufferPointer(start: ptr, count: floatCount))
         }
         let rowJ = readRowMajorFloats(bRowJ)
-        let rowY = readRowMajorFloats(bRowY)
+        let rowY = factorRows ? [] : readRowMajorFloats(bRowY)
         let rowType = bRowType.contents().assumingMemoryBound(to: Int32.self)
         let diag = bRowDiag.contents().assumingMemoryBound(to: Float.self)
         let rhs = bRowRhs.contents().assumingMemoryBound(to: Float.self)

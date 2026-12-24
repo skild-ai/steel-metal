@@ -91,9 +91,10 @@ class Buffer:
     * ``__dlpack__``: any DLPack consumer that accepts Metal arrays.
     """
 
-    def __init__(self, sim: "Sim", name: str):
-        desc = native.BufferDesc()
-        native.check(native.lib.steel_sim_get_buffer(sim._handle, native.BUFFER[name], ctypes.byref(desc)))
+    def __init__(self, sim: "Sim", name: str, desc: Optional[native.BufferDesc] = None):
+        if desc is None:
+            desc = native.BufferDesc()
+            native.check(native.lib.steel_sim_get_buffer(sim._handle, native.BUFFER[name], ctypes.byref(desc)))
         self._owner = sim._native  # not the Sim: arrays that keep this Buffer alive must not keep the Sim
         self.name = name
         self.shape = tuple(int(desc.shape[i]) for i in range(desc.ndim))
@@ -103,7 +104,7 @@ class Buffer:
         self.address = int(desc.data)  # CPU address of element 0
         self.mtl_buffer = int(desc.mtl_buffer)  # id<MTLBuffer>
         self.byte_offset = int(desc.byte_offset)  # of element 0 in mtl_buffer
-        count = int(np.prod(self.shape))
+        count = int(np.prod(self.shape)) if self.shape else 0
         storage = (ctypes.c_float * max(count, 1)).from_address(self.address)
         storage._steel_owner = sim._native  # numpy views keep the simulator's memory alive
         view = np.ctypeslib.as_array(storage)[:count].reshape(self.shape)
@@ -144,6 +145,90 @@ class Buffer:
 
     def __dlpack__(self, *, stream=None, max_version=None, dl_device=None, copy=None):
         return self._export.__dlpack__(stream=stream, max_version=max_version, dl_device=dl_device, copy=copy)
+
+
+class BucketView:
+    """Zero-copy view of one execution bucket inside a heterogeneous (or homogeneous) Sim.
+
+    Pure homogeneous buckets expose rectangular buffers (``[worlds, coords_per_world]``,
+    ``[worlds, dofs_per_world]``, ``[worlds, links_per_world, 4]``) directly over the
+    bucket's resident ``MTLBuffer`` with zero gather/scatter overhead for per-embodiment
+    policies. Heterogeneous CSR buckets expose flat ragged arrays.
+    """
+
+    def __init__(self, sim: "Sim", bucket_index: int):
+        info = native.BucketInfo()
+        info.struct_size = ctypes.sizeof(native.BucketInfo)
+        native.check(native.lib.steel_sim_bucket_info(sim._handle, bucket_index, ctypes.byref(info), None, 0))
+        wids = (ctypes.c_uint32 * max(int(info.world_count), 1))()
+        native.check(native.lib.steel_sim_bucket_info(
+            sim._handle, bucket_index, ctypes.byref(info), wids, int(info.world_count)))
+        self.index = int(info.bucket_index)
+        self.worlds = int(info.world_count)
+        self.is_pure_homogeneous = bool(info.is_pure_homogeneous)
+        self.coords_per_world = int(info.coords_per_world)
+        self.dofs_per_world = int(info.dofs_per_world)
+        self.links_per_world = int(info.links_per_world)
+        self.total_coords = int(info.total_coords)
+        self.total_dofs = int(info.total_dofs)
+        self.total_links = int(info.total_links)
+        self.world_ids = np.asarray(wids[:self.worlds], dtype=np.uint32).copy()
+        self._buffers: dict[str, Buffer] = {}
+        for name in ("joint_q", "joint_qd", "target_pos", "target_vel", "joint_torque",
+                     "body_position", "body_rotation"):
+            desc = native.BufferDesc()
+            native.check(native.lib.steel_sim_bucket_buffer(
+                sim._handle, bucket_index, native.BUFFER[name], ctypes.byref(desc)))
+            self._buffers[name] = Buffer(sim, f"bucket[{bucket_index}].{name}", desc=desc)
+
+    def __repr__(self) -> str:
+        kind = "pure" if self.is_pure_homogeneous else "csr"
+        return (f"<steel_metal.BucketView #{self.index} {kind} worlds={self.worlds} "
+                f"coords={self.total_coords} dofs={self.total_dofs} links={self.total_links}>")
+
+    @property
+    def joint_q(self) -> Buffer:
+        return self._buffers["joint_q"]
+
+    @property
+    def q(self) -> Buffer:
+        return self._buffers["joint_q"]
+
+    @property
+    def joint_qd(self) -> Buffer:
+        return self._buffers["joint_qd"]
+
+    @property
+    def qd(self) -> Buffer:
+        return self._buffers["joint_qd"]
+
+    @property
+    def target_pos(self) -> Buffer:
+        return self._buffers["target_pos"]
+
+    @property
+    def target_vel(self) -> Buffer:
+        return self._buffers["target_vel"]
+
+    @property
+    def joint_torque(self) -> Buffer:
+        return self._buffers["joint_torque"]
+
+    @property
+    def body_position(self) -> Buffer:
+        return self._buffers["body_position"]
+
+    @property
+    def body_pos(self) -> Buffer:
+        return self._buffers["body_position"]
+
+    @property
+    def body_rotation(self) -> Buffer:
+        return self._buffers["body_rotation"]
+
+    @property
+    def body_rot(self) -> Buffer:
+        return self._buffers["body_rotation"]
 
 
 @dataclass(frozen=True)
@@ -306,7 +391,8 @@ class Sim:
     OUTPUTS = ("joint_q", "joint_qd", "body_position", "body_rotation")
     INPUTS = native.INPUTS
 
-    def __init__(self, model: Model, worlds: int, *, dt: float = 1.0 / 240.0, substeps: int = 1,
+    def __init__(self, model: Union[Model, Sequence[Model], Mapping[Model, int]],
+                 worlds: Optional[int] = None, *, dt: float = 1.0 / 240.0, substeps: int = 1,
                  iterations: int = 12, velocity_iterations: int = 0,
                  contact_response: Optional[str] = None, preset: str = "default", on_failure: str = "raise",
                  max_rows_per_world: Optional[int] = None, max_contact_pairs_per_world: Optional[int] = None,
@@ -348,8 +434,41 @@ class Sim:
                                    ("preset", preset, native.PRESET), ("on_failure", on_failure, native.FAILURE_POLICY)):
             if value not in table:
                 raise InvalidArgumentError(f"{name} must be one of {sorted(table)}, not {value!r}")
+        heterogeneous_spec: Optional[list[tuple[Model, int]]] = None
+        if isinstance(model, Mapping):
+            if worlds is not None:
+                raise InvalidArgumentError("worlds must not be passed when constructing Sim from a {model: count} mapping")
+            if not model:
+                raise InvalidArgumentError("heterogeneous model mapping must not be empty")
+            heterogeneous_spec = []
+            for m, count in model.items():
+                if isinstance(count, bool) or not isinstance(count, (int, np.integer)) or int(count) < 1:
+                    raise InvalidArgumentError(f"model count must be an integer >= 1, got {count!r}")
+                heterogeneous_spec.append((m, int(count)))
+            worlds = sum(c for _, c in heterogeneous_spec)
+            primary_model = heterogeneous_spec[0][0]
+        elif isinstance(model, (list, tuple)):
+            if worlds is not None:
+                raise InvalidArgumentError("worlds must not be passed when constructing Sim from a list of models")
+            if not model:
+                raise InvalidArgumentError("heterogeneous model list must not be empty")
+            heterogeneous_spec = []
+            for entry in model:
+                if isinstance(entry, tuple) and len(entry) == 2 and not isinstance(entry[1], Model):
+                    m, count = entry
+                    if isinstance(count, bool) or not isinstance(count, (int, np.integer)) or int(count) < 1:
+                        raise InvalidArgumentError(f"model count must be an integer >= 1, got {count!r}")
+                    heterogeneous_spec.append((m, int(count)))
+                else:
+                    heterogeneous_spec.append((entry, 1))
+            worlds = sum(c for _, c in heterogeneous_spec)
+            primary_model = heterogeneous_spec[0][0]
+        else:
+            primary_model = model
+            if worlds is None:
+                worlds = 1
         if solve_mode is None:
-            solve_mode = getattr(model, "preferred_solve_mode", "serial") if preset == "scene" else "serial"
+            solve_mode = getattr(primary_model, "preferred_solve_mode", "serial") if preset == "scene" else "serial"
         if solve_mode not in native.SOLVE_MODE:
             raise InvalidArgumentError("solve_mode must be 'serial' or 'colored'")
         if closure_warmstart is not None and not isinstance(closure_warmstart, (bool, np.bool_)):
@@ -448,25 +567,46 @@ class Sim:
             desc.articulation_constraint_max = 32 if articulation_constraint_max is None else int(articulation_constraint_max)
             desc.free_body_constraint_max = 512 if free_body_constraint_max is None else int(free_body_constraint_max)
             desc.propagation_constraint_max = 0 if propagation_constraint_max is None else int(propagation_constraint_max)
-        model_handle = model._build()
-        try:
-            handle = ctypes.c_void_p()
-            if closure_warmstart is None:
-                native.check(native.lib.steel_sim_create(model_handle, ctypes.byref(desc), ctypes.byref(handle)))
-            else:
-                create = getattr(native.lib, "steel_sim_create_with_closure_warmstart", None)
-                if create is None:
-                    raise NotAvailableError("closure_warmstart requires a newer build of SteelC")
-                native.check(create(model_handle, ctypes.byref(desc), int(closure_warmstart), ctypes.byref(handle)))
-        finally:
-            model._release(model_handle)
+        if heterogeneous_spec is not None:
+            create_hetero = getattr(native.lib, "steel_sim_create_heterogeneous", None)
+            if create_hetero is None:
+                raise NotAvailableError("heterogeneous Sim requires a newer build of SteelC")
+            if world_parameters is not None:
+                raise InvalidArgumentError("world_parameters is only supported for single-model homogeneous Sim")
+            if closure_warmstart is not None:
+                raise InvalidArgumentError("closure_warmstart override is not yet supported with heterogeneous Sim")
+            built = []
+            try:
+                for m, _ in heterogeneous_spec:
+                    built.append((m, m._build()))
+                n_models = len(built)
+                handle_arr = (ctypes.c_void_p * n_models)(*(h for _, h in built))
+                count_arr = (ctypes.c_uint32 * n_models)(*(c for _, c in heterogeneous_spec))
+                handle = ctypes.c_void_p()
+                native.check(create_hetero(handle_arr, count_arr, n_models, ctypes.byref(desc), ctypes.byref(handle)))
+            finally:
+                for m, h in built:
+                    m._release(h)
+        else:
+            model_handle = primary_model._build()
+            try:
+                handle = ctypes.c_void_p()
+                if closure_warmstart is None:
+                    native.check(native.lib.steel_sim_create(model_handle, ctypes.byref(desc), ctypes.byref(handle)))
+                else:
+                    create = getattr(native.lib, "steel_sim_create_with_closure_warmstart", None)
+                    if create is None:
+                        raise NotAvailableError("closure_warmstart requires a newer build of SteelC")
+                    native.check(create(model_handle, ctypes.byref(desc), int(closure_warmstart), ctypes.byref(handle)))
+            finally:
+                primary_model._release(model_handle)
         self._handle = handle
         self._native = _NativeSim(handle)
         self.solve_mode = solve_mode
         # SteelResidentSolver retires the oldest command before a third one can be queued.
         # Retain one input group per submission, including steps that bind no MLX arrays.
         self._pending: deque[list] = deque(maxlen=2)
-        self.model = model  # what each world contains (the viewer draws its links)
+        self.model = primary_model  # what each world contains (the viewer draws its links)
         self.world_parameters = world_parameters
         self.substeps = int(substeps)
         self.preset, self.on_failure = preset, on_failure
@@ -484,9 +624,32 @@ class Sim:
         self.dt = float(info.dt)
         self.shapes_per_world = int(info.shapes_per_world)
         self.contact_pipeline = native.CONTACT_NAMES[int(info.contact_pipeline)]
+        is_homo_fn = getattr(native.lib, "steel_sim_is_homogeneous", None)
+        self.is_homogeneous: bool = bool(is_homo_fn(self._handle)) if is_homo_fn is not None else True
+        offsets_fn = getattr(native.lib, "steel_sim_world_offsets", None)
+        if offsets_fn is not None:
+            n_off = self.worlds + 1
+            c_arr = (ctypes.c_uint32 * n_off)()
+            d_arr = (ctypes.c_uint32 * n_off)()
+            b_arr = (ctypes.c_uint32 * n_off)()
+            native.check(offsets_fn(self._handle, c_arr, d_arr, b_arr, n_off))
+            self.world_q_start = np.asarray(c_arr, dtype=np.int32).copy()
+            self.world_qd_start = np.asarray(d_arr, dtype=np.int32).copy()
+            self.world_body_start = np.asarray(b_arr, dtype=np.int32).copy()
+        else:
+            w_idx = np.arange(self.worlds + 1, dtype=np.int32)
+            self.world_q_start = w_idx * self.coords_per_world
+            self.world_qd_start = w_idx * self.dofs_per_world
+            self.world_body_start = w_idx * self.links_per_world
         self._buffers = {name: Buffer(self, name) for name in self.OUTPUTS + self.INPUTS if name != "body_wrench"}
-        if "body_parent_f" in names:
+        if "body_parent_f" in names and self.is_homogeneous:
             self._buffers["body_parent_f"] = Buffer(self, "body_parent_f")
+        bucket_count_fn = getattr(native.lib, "steel_sim_bucket_count", None)
+        if bucket_count_fn is not None:
+            n_buckets = int(bucket_count_fn(self._handle))
+            self.buckets: tuple[BucketView, ...] = tuple(BucketView(self, i) for i in range(n_buckets))
+        else:
+            self.buckets = ()
         layouts = []
         for index in range(self.links_per_world):
             out = native.LinkInfo()
@@ -535,12 +698,17 @@ class Sim:
     # -- buffers ----------------------------------------------------------
     @property
     def joint_q(self) -> Buffer:
-        """Joint coordinates [worlds, coords_per_world] (output)."""
+        """Joint coordinates [worlds, coords_per_world] or CSR [total_coords] (output)."""
+        return self._buffers["joint_q"]
+
+    @property
+    def q(self) -> Buffer:
+        """Alias for ``joint_q``."""
         return self._buffers["joint_q"]
 
     @property
     def joint_qd(self) -> Buffer:
-        """Joint velocities [worlds, dofs_per_world] (output).
+        """Joint velocities [worlds, dofs_per_world] or CSR [total_dofs] (output).
 
         A floating root stores the linear velocity of the root body's center
         of mass (COM) in m/s, then angular velocity in rad/s, both in world
@@ -551,18 +719,33 @@ class Sim:
         return self._buffers["joint_qd"]
 
     @property
+    def qd(self) -> Buffer:
+        """Alias for ``joint_qd``."""
+        return self._buffers["joint_qd"]
+
+    @property
     def body_position(self) -> Buffer:
-        """[worlds, links, 4]: each link's body origin in the world frame (w is 0);
+        """[worlds, links, 4] or CSR [total_links, 4]: each link's body origin in the world frame (w is 0);
         the forward kinematics of joint_q (output)."""
         return self._buffers["body_position"]
 
     @property
+    def body_pos(self) -> Buffer:
+        """Alias for ``body_position``."""
+        return self._buffers["body_position"]
+
+    @property
     def body_rotation(self) -> Buffer:
-        """[worlds, links, 4]: each link's orientation as a unit quaternion (x, y, z, w) (output).
+        """[worlds, links, 4] or CSR [total_links, 4]: each link's orientation as a unit quaternion (x, y, z, w) (output).
 
         The orientation is that of the frame the link was authored in, as Newton's ``body_q``,
         whatever its inertia tensor, also after ``set_body_mass_properties`` turns the link's
         principal axes in some worlds."""
+        return self._buffers["body_rotation"]
+
+    @property
+    def body_rot(self) -> Buffer:
+        """Alias for ``body_rotation``."""
         return self._buffers["body_rotation"]
 
     @property

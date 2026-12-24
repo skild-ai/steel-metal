@@ -138,12 +138,7 @@ struct CompileBuilder {
         var producerPlan: ProducerShapePlan?
         if source == .builtIn {
             plan = try planShapes(frames: frames)
-        } else {
-            let p = try planProducerShapes(frames: frames)
-            plan.margin = p.margin
-            producerPlan = p
         }
-        solverOptions.contactMargin = plan.margin
 
         var worlds = [World](repeating: World(), count: worldCount)
         for tree in topology.trees {
@@ -155,33 +150,48 @@ struct CompileBuilder {
         for (w, world) in worlds.enumerated() where world.articulations.isEmpty {
             throw fail(.worlds, "worldCount", "world \(w) has no bodies")
         }
+        if source == .producer {
+            let p = try planProducerShapes(frames: frames, worlds: worlds)
+            plan.margin = p.margin
+            producerPlan = p
+        }
+        solverOptions.contactMargin = plan.margin
         for w in 0..<worldCount where source == .builtIn {
             try collisionFilters(&worlds[w], world: w, plan: plan)
         }
-        for w in 1..<max(worldCount, 1) {
-            if worlds[w].signature != worlds[0].signature || worlds[w].closureSignature != worlds[0].closureSignature {
-                throw fail(
-                    .worlds, "worlds",
-                    "world \(w) has a different articulation topology than world 0; Steel replicates one template")
-            }
-            if worlds[w].exclusions != worlds[0].exclusions || worlds[w].staticExclusions != worlds[0].staticExclusions
-            {
-                throw fail(.worlds, "worlds", "world \(w) has different collision filters than world 0")
+        if !options.allowHeterogeneousWorlds {
+            for w in 1..<max(worldCount, 1) {
+                if worlds[w].signature != worlds[0].signature || worlds[w].closureSignature != worlds[0].closureSignature {
+                    throw fail(
+                        .worlds, "worlds",
+                        "world \(w) has a different articulation topology than world 0; Steel replicates one template")
+                }
+                if worlds[w].exclusions != worlds[0].exclusions || worlds[w].staticExclusions != worlds[0].staticExclusions
+                {
+                    throw fail(.worlds, "worlds", "world \(w) has different collision filters than world 0")
+                }
             }
         }
 
-        var model = SteelModel(
-            articulations: worlds[0].articulations, worlds: worldCount,
-            gravity: SIMD3<Float>(d.gravity), closures: worlds[0].closures)
+        var model: SteelModel
+        if options.allowHeterogeneousWorlds {
+            model = SteelModel(
+                worldArticulations: worlds.map(\.articulations),
+                worldClosures: worlds.map(\.closures),
+                gravity: SIMD3<Float>(d.gravity))
+        } else {
+            model = SteelModel(
+                articulations: worlds[0].articulations, worlds: worldCount,
+                gravity: SIMD3<Float>(d.gravity), closures: worlds[0].closures)
+        }
         if !d.worldGravities.isEmpty { try model.setWorldGravity(d.worldGravities.map(SIMD3<Float>.init)) }
-        let bodiesPerWorld = worlds[0].sceneBody.count
-        let jointsPerWorld = worlds[0].sceneJoint.count
-        writePerWorldValues(worlds, into: &model, bodiesPerWorld: bodiesPerWorld, jointsPerWorld: jointsPerWorld)
+        writePerWorldValues(worlds, into: &model)
         if source == .builtIn {
             for (w, world) in worlds.enumerated() {
+                let bBase = Int(model.worldBodyStart[w])
                 for (i, b) in world.sceneBody.enumerated() {
                     guard let s = plan.bodyShape[b]?.sceneShape, d.shapes[s].material.contactDimension != nil else { continue }
-                    model.builtinAngularMaterial[w * bodiesPerWorld + i] = d.shapes[s].material.angular
+                    model.builtinAngularMaterial[bBase + i] = d.shapes[s].material.angular
                 }
             }
             model.bodyContactGaps = worlds.flatMap { world in
@@ -210,8 +220,10 @@ struct CompileBuilder {
         var sceneJointOfSteelJoint = [Int](repeating: -1, count: model.jointCount)
         var sceneBodyOfSteelBody = [Int](repeating: -1, count: model.bodyCount)
         for (w, world) in worlds.enumerated() {
+            let jBase = Int(model.worldJointStart[w])
+            let bBase = Int(model.worldBodyStart[w])
             for (l, sj) in world.sceneJoint.enumerated() {
-                let g = w * jointsPerWorld + l
+                let g = jBase + l
                 sceneJointOfSteelJoint[g] = sj
                 let joint = d.joints[sj]
                 let cs = Int(model.jointQStart[g]), nc = Int(model.jointQStart[g + 1]) - cs
@@ -238,7 +250,7 @@ struct CompileBuilder {
                 }
                 try writeDofs(of: sj, type: type, dofStart: ds, model: &model)
             }
-            for (l, sb) in world.sceneBody.enumerated() { sceneBodyOfSteelBody[w * bodiesPerWorld + l] = sb }
+            for (l, sb) in world.sceneBody.enumerated() { sceneBodyOfSteelBody[bBase + l] = sb }
         }
         var disabledRadii: [Int: Float] = [:]
         for shape in d.shapes where shape.collisionGroup == 0 {
@@ -284,8 +296,27 @@ struct CompileBuilder {
                 solverOptions.propagationInterval = 1
             }
         }
-        model.collisionExcluded = worlds[0].exclusions
-        model.collisionExcludedStatic = worlds[0].staticExclusions
+        if options.allowHeterogeneousWorlds && !model.isUniformWorldLayout {
+            var globalExcl = Set<UInt64>()
+            var globalStaticExcl = Set<UInt64>()
+            for (w, world) in worlds.enumerated() {
+                let base = UInt64(model.worldBodyStart[w])
+                for pair in world.exclusions {
+                    let lo = (pair >> 32) + base, hi = (pair & 0xFFFF_FFFF) + base
+                    globalExcl.insert((min(lo, hi) << 32) | max(lo, hi))
+                }
+                for pair in world.staticExclusions {
+                    let b = (pair >> 32) + base, s = pair & 0xFFFF_FFFF
+                    globalStaticExcl.insert((b << 32) | s)
+                }
+            }
+            model.collisionExcluded = globalExcl
+            model.collisionExcludedStatic = globalStaticExcl
+            model.collisionExcludedIsGlobal = true
+        } else {
+            model.collisionExcluded = worlds[0].exclusions
+            model.collisionExcludedStatic = worlds[0].staticExclusions
+        }
         var steelBodyOfSceneBody = [Int](repeating: -1, count: d.bodies.count)
         for (g, sb) in sceneBodyOfSteelBody.enumerated() {
             steelBodyOfSceneBody[sb] = g
@@ -306,6 +337,7 @@ struct CompileBuilder {
             model.groundEnabled = false
             contacts = try contactBinding(
                 producerPlan, localBodies: worlds[0].sceneBody,
+                steelBodyOfSceneBody: steelBodyOfSceneBody,
                 options: solverOptions, model: &model)
         } else {
             model.contactShapeOfBody = worlds[0].sceneBody.map { b in
@@ -340,10 +372,11 @@ struct CompileBuilder {
         }
 
         let hasMeshSDF = producerPlan?.colliders.contains(where: { $0.meshSDF != nil }) ?? false
+        let maxClosuresPerWorld = worlds.map(\.closures.count).max() ?? 0
         let capacity =
             producerPlan == nil
-            ? Self.capacity(model: model, closuresPerWorld: worlds[0].closures.count)
-            : Self.producerCapacity(model: model, closuresPerWorld: worlds[0].closures.count, hasMeshSDF: hasMeshSDF)
+            ? Self.capacity(model: model, closuresPerWorld: maxClosuresPerWorld)
+            : Self.producerCapacity(model: model, closuresPerWorld: maxClosuresPerWorld, hasMeshSDF: hasMeshSDF)
         return CompiledScene(
             model: model, options: solverOptions, solveMode: d.solver.solveMode,
             articulatedContactResponse: response,
@@ -359,15 +392,19 @@ struct CompileBuilder {
             sceneDofStarts: dofStarts, steelCom: model.bodyCom)
     }
 
-    /// Joint frames, axes and body values of every world (worlds may differ in all but topology).
-    func writePerWorldValues(_ worlds: [World], into model: inout SteelModel, bodiesPerWorld: Int, jointsPerWorld: Int)
+    /// Joint frames, axes and body values of every world (worlds may differ in all but topology,
+    /// or even in topology when `allowHeterogeneousWorlds` is set).
+    func writePerWorldValues(_ worlds: [World], into model: inout SteelModel)
     {
         for (w, world) in worlds.enumerated() {
+            let jBase = Int(model.worldJointStart[w])
+            let bBase = Int(model.worldBodyStart[w])
+            let cBase = Int(model.closureWorldStart[w])
             var localJoint = 0
             var localBody = 0
             for art in world.articulations {
                 for joint in art.joints {
-                    let g = w * jointsPerWorld + localJoint
+                    let g = jBase + localJoint
                     // Description coordinates are relative to the joint, including a world-rooted
                     // free joint. Its parent frame remains independent of its initial coordinates.
                     model.jointXp[g] = joint.parentAnchor
@@ -387,7 +424,7 @@ struct CompileBuilder {
                     localJoint += 1
                 }
                 for body in art.bodies {
-                    let g = w * bodiesPerWorld + localBody
+                    let g = bBase + localBody
                     model.bodyMass[g] = body.mass
                     model.bodyInertia[g] = body.inertia
                     model.bodyCom[g] = body.com
@@ -403,7 +440,7 @@ struct CompileBuilder {
                 }
             }
             for (c, closure) in world.closures.enumerated() {
-                let g = w * world.closures.count + c
+                let g = cBase + c
                 model.closureRA[g] = closure.rA
                 model.closureRB[g] = closure.rB
                 model.closureRestRotation[g] = closure.restRotation

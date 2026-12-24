@@ -454,7 +454,7 @@ class _ModelBuilderMixin:
         return self.add_articulation([link])
 
 
-@dataclass
+@dataclass(eq=False)
 class Model(_ModelBuilderMixin):
     """One world's worth of articulations. A Sim replicates it `worlds` times."""
 

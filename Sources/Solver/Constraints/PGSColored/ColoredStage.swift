@@ -280,7 +280,7 @@ public struct ColoredShaders {
             options.preprocessorMacros?["NPC_GJK_PROVEN_SEPARATION"] = "0" as NSString
         }
         do {
-            return try device.makeLibrary(source: source(of: stage), options: options)
+            return try SteelShaderResources.library(device: device, source: source(of: stage), options: options)
         } catch {
             throw ColoredShaderError.compile(stage: stage, message: "\(error)")
         }

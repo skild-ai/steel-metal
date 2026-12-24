@@ -111,6 +111,11 @@ public struct ColoredPackedScene: Sendable {
     var constants: [String: Double]
     var buffers: [ColoredBuffer: Contents]
     var meshSDFBuffers: [MeshSDFBuffer] = []
+    /// Optional per-world float model planes for L1-parametric pure batches (`batchWorlds > 1`).
+    package var perWorldSceneFloats: [Data]? = nil
+    /// Optional per-world initial state buffers (e.g. `.poses`, `.twists`, `.articulations`) for
+    /// L1-parametric pure batches where worlds share topology & `sceneWords` but differ in state.
+    var perWorldInitialBuffers: [ColoredBuffer: [Data]]? = nil
     public var framesPerSecond: Double
     public var gravity: SIMD3<Float>
     public var substeps: Int
