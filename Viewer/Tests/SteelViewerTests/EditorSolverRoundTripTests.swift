@@ -94,6 +94,12 @@ final class EditorSolverRoundTripTests: XCTestCase {
         XCTAssertEqual(restored.options.pinchBlocks, original.options.pinchBlocks)
         XCTAssertEqual(restored.options.jointLimitActivationGap, original.options.jointLimitActivationGap)
         XCTAssertEqual(restored.options.contactGapGate, .infinity)
+        options["integrator"] = "kineticFlows"
+        raw["options"] = options
+        let unknown = try JSONSerialization.data(withJSONObject: raw)
+        XCTAssertThrowsError(try JSONDecoder().decode(EditorSolverSettings.self, from: unknown)) {
+            XCTAssertTrue("\($0)".contains("integrator"), "\($0)")
+        }
         var bad = original
         bad.options.contactHertz = .nan
         XCTAssertThrowsError(try JSONEncoder().encode(EditorSolverSettings(value: bad)))
