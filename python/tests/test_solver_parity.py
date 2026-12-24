@@ -996,12 +996,6 @@ def test_negative_one_float_override_is_rejected(option):
         sm.Sim(model, 1, **{option: -1.0})
 
 
-def test_contact_regularization_is_rejected():
-    model = sm.Model().add_articulation([sm.Link(joint="free", shape=sm.Sphere(.05))])
-    with pytest.raises(sm.InvalidArgumentError, match="contact_regularization"):
-        sm.Sim(model, 1, contact_regularization=0.0)
-
-
 def test_bool_rejected_for_integer_solver_options():
     model = sm.Model().add_articulation([sm.Link(joint="free", shape=sm.Sphere(.05))])
     with pytest.raises(sm.InvalidArgumentError):

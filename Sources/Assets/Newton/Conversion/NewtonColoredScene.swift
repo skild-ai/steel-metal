@@ -390,15 +390,6 @@ extension ColoredSceneInput.Options {
             }
             contactDampingRatio = d
         }
-        if let rawReg = solver.raw["contact_regularization"], !rawReg.isNull {
-            if solver.raw["contact_hertz"].map({ !$0.isNull }) == true {
-                throw ColoredSceneError.unsupported("solver.contact_regularization cannot be combined with contact_hertz")
-            }
-            let reg = try number("contact_regularization", or: 0)
-            guard reg == 0 else {
-                throw ColoredSceneError.unsupported("solver.contact_regularization was removed; use contact_hertz and contact_damping_ratio instead")
-            }
-        }
         if isOn("contact_surface_normal_velocity") {
             throw ColoredSceneError.unsupported("solver.contact_surface_normal_velocity is not supported: steel-metal has no surface-velocity input buffer")
         }
@@ -462,7 +453,7 @@ extension ColoredSceneInput.Options {
             "friction_mode", "friction_combine", "restitution_combine", "friction_anchor_beta",
             "enable_torsional_rolling_friction", "enable_restitution", "restitution_velocity_threshold",
             "contact_compliance", "contact_hertz", "contact_damping_ratio",
-            "contact_regularization", "contact_surface_normal_velocity", "contact_warmstart", "contact_warmstart_decay",
+            "contact_surface_normal_velocity", "contact_warmstart", "contact_warmstart_decay",
             "closure_warmstart", // checked against the topology before packing
             "baumgarte", "cfm", "relaxation", "contact_speculative_scale", "contact_gap_gate",
             "speculative_contact_gap_max", "contact_matching", "contact_matching_pos_threshold",

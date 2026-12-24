@@ -1165,34 +1165,7 @@ final class SceneCompilerTests: XCTestCase {
         for i in 0..<4 { XCTAssertEqual(explicitRest[i], qExplicitRest[i], accuracy: 1e-6) }
     }
 
-    func testContactRegularizationAndSurfaceNormalVelocityRejectionConsistentAcrossModes() throws {
-        // Legacy contact_regularization: 0.0 without contact_hertz loads cleanly on both Serial and Colored.
-        let zeroReg = try scene("incline") { json in
-            Self.edit(&json, "solver") {
-                $0["contact_regularization"] = 0.0
-                $0.removeValue(forKey: "contact_hertz")
-            }
-        }
-        _ = try SceneCompiler.compile(zeroReg)
-        _ = try ColoredSceneInput(newtonScene: zeroReg)
-
-        // Nonzero contact_regularization is rejected on both Serial and Colored.
-        let nonzeroReg = try scene("incline") { json in
-            Self.edit(&json, "solver") { $0["contact_regularization"] = 0.01 }
-        }
-        XCTAssertThrowsError(try SceneCompiler.compile(nonzeroReg))
-        XCTAssertThrowsError(try ColoredSceneInput(newtonScene: nonzeroReg))
-
-        // Combining contact_regularization (even 0.0) with contact_hertz is rejected on both Serial and Colored.
-        let combined = try scene("incline") { json in
-            Self.edit(&json, "solver") {
-                $0["contact_regularization"] = 0.0
-                $0["contact_hertz"] = 30.0
-            }
-        }
-        XCTAssertThrowsError(try SceneCompiler.compile(combined))
-        XCTAssertThrowsError(try ColoredSceneInput(newtonScene: combined))
-
+    func testSurfaceNormalVelocityRejectionConsistentAcrossModes() throws {
         // contact_surface_normal_velocity: true is rejected on both Serial and Colored.
         let surfVel = try scene("incline") { json in
             Self.edit(&json, "solver") { $0["contact_surface_normal_velocity"] = true }

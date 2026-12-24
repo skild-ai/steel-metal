@@ -1008,11 +1008,6 @@ public struct SteelOptions: Sendable, Codable {
     }
 
     public init() {}
-
-    /// The former Newton preset. Newton's constructor defaults are now
-    /// `SteelOptions()`.
-    @available(*, deprecated, renamed: "init()", message: "SteelOptions() now has Newton's defaults")
-    public static var newtonSteel: SteelOptions { SteelOptions() }
 }
 
 /// Flattened multi-world model. Worlds are independent islands (batched RL

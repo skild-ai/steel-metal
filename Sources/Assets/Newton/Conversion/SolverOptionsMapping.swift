@@ -435,15 +435,6 @@ extension SceneCompiler {
                 try reject("contact_damping_ratio", "must be finite and nonnegative")
             }
         }
-        if let rawReg = raw["contact_regularization"], !rawReg.isNull {
-            if raw["contact_hertz"].map({ !$0.isNull }) == true {
-                try reject("contact_regularization", "cannot combine legacy contact_regularization with contact_hertz")
-            } else if let reg = rawReg.doubleValue, reg == 0 {
-                // Legacy scenes with contact_regularization: 0.0 map cleanly to rigid contacts.
-            } else {
-                try reject("contact_regularization", "contact_regularization was removed; use contact_hertz and contact_damping_ratio instead")
-            }
-        }
         if bool("contact_surface_normal_velocity") == true {
             try reject("contact_surface_normal_velocity", "not supported: steel-metal has no surface-velocity input buffer")
         }
@@ -469,7 +460,7 @@ extension SceneCompiler {
             "body_pair_reduction", "body_pair_cell_size",
             "fuse_joint_velocity_limits", "joint_limit_activation_gap", "contact_gap_gate",
             "iterations", "velocity_iterations", "contact_hertz", "contact_damping_ratio",
-            "contact_regularization", "contact_surface_normal_velocity", "baumgarte", "cfm",
+            "contact_surface_normal_velocity", "baumgarte", "cfm",
             "relaxation", "restitution_velocity_threshold", "contact_speculative_scale",
             "velocity_limit_activation_fraction", "deterministic", "propagation_color_order",
             "update_mass_matrix_interval", "enable_sleeping",

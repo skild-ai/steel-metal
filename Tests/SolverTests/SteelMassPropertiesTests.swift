@@ -204,8 +204,8 @@ final class SteelMassPropertiesTests: XCTestCase {
         for target in [Self.contactSphere, nudged] {
             for (options, velocity) in [
                 (SceneDescription.Solver.defaultOptions, [0.0, 0, 0, 0, 0, 0]),
-                (.newtonSteel, [0.0, 0, 0, 0, 0, 0]),
-                (.newtonSteel, [0.5, 0, 0, 0, 5, 0]),
+                (SteelOptions(), [0.0, 0, 0, 0, 0, 0]),
+                (SteelOptions(), [0.5, 0, 0, 0, 5, 0]),
             ] {
                 func scene(_ body: Body) throws -> SceneDescription {
                     var d = try Self.freeBody(body, gravity: -9.81, shape: .sphere(radius: 0.1), height: 0.1)
