@@ -154,7 +154,7 @@ enum SteelDefaults {
     /// the trajectory. They are accepted with any value.
     static let nonPhysical: Set<String> = [
         "substeps", "articulation_constraint_max", "free_body_constraint_max",
-        "propagation_constraint_max", "row_watermark", "parallel_tree",
+        "propagation_constraint_max", "parallel_tree",
         "reuse_kinematics", "use_parallel_streams", "double_buffer",
         "propagation_cached_response", "propagation_cached_response_body_max",
     ]

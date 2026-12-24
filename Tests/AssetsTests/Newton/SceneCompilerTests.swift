@@ -101,15 +101,13 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(c.articulatedContactResponse, .immediate)
     }
 
-    func testRowWatermarkPreservesDefaultCapacityAndExplicitFamilySettings() throws {
+    func testDefaultCapacityAndExplicitFamilySettings() throws {
         for limited in [false, true] {
             let source = try scene("box_drop") { json in
                 Self.edit(&json, "solver") { solver in
-                    for key in ["articulation_constraint_max", "free_body_constraint_max", "propagation_constraint_max", "row_watermark"] {
+                    for key in ["articulation_constraint_max", "free_body_constraint_max", "propagation_constraint_max"] {
                         solver.removeValue(forKey: key)
                     }
-                    // row_watermark is accepted and ignored.
-                    solver["row_watermark"] = true
                     if limited { solver["free_body_constraint_max"] = 5 }
                 }
             }
@@ -887,15 +885,13 @@ final class SceneCompilerTests: XCTestCase {
             }
         }.options.frictionMode, .patch)
         try rejects("some_future_option", 1.0)
-        // Defaults and non-physical options are accepted.
-        let ignored = try compile("box_drop") { json in
+        // Defaults are accepted.
+        let defaults = try compile("box_drop") { json in
             Self.edit(&json, "solver") {
                 $0["friction_mode"] = "fixed_normal"
-                $0["row_watermark"] = true
             }
         }
-        // row_watermark is accepted and ignored: it never switches to Newton's family budgets.
-        XCTAssertNil(ignored.options.constraintFamilies)
+        XCTAssertNil(defaults.options.constraintFamilies)
     }
 
     func testImportsCoupledModesAndAdhesiveShapeMaterials() throws {

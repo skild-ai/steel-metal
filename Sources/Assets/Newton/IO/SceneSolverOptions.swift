@@ -51,7 +51,7 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
         "propagation_same_articulation_rows": .bool,
         "update_mass_matrix_interval": .integer,
         "articulation_constraint_max": .integer, "free_body_constraint_max": .integer,
-        "propagation_constraint_max": .integer, "row_watermark": .bool,
+        "propagation_constraint_max": .integer,
     ]
 
     /// The values sim.js uses for absent options (its Steel defaults).
