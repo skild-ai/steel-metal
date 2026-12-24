@@ -14,8 +14,10 @@ using namespace metal;
 struct ResidentSegment {
     device uint* target;
     device uint* source;
+    const device uint* offsets; // null when uniform; otherwise CSR offsets[0..worlds] scaled by offsetScale
     uint targetBase, targetStride, sourceBase, sourceStride;
     uint width, kind, record, field, aux, pad;
+    uint offsetScale, reserved;
 };
 
 // Plain words: copied, or cleared to zero.
@@ -47,10 +49,20 @@ kernel void resident_clear_worlds(constant ClearHeader& h [[buffer(0)]],
     if (world >= h.worlds || s >= h.segments || mask[world] == 0)
         return;
     ResidentSegment g = segments[s];
-    device uint* target = g.target + g.targetBase + world * g.targetStride;
-    const device uint* source = g.source + g.sourceBase + world * g.sourceStride;
-    uint targetStep = (g.pad & 0x80000000u) != 0u ? (g.pad & 0x3fffffffu) : 0u;
-    for (uint i = 0; i < g.width; ++i) {
+    uint targetOffset = world * g.targetStride;
+    uint sourceOffset = world * g.sourceStride;
+    uint width = g.width;
+    if (g.offsets != nullptr) {
+        uint w0 = g.offsets[world] * g.offsetScale;
+        uint w1 = g.offsets[world + 1] * g.offsetScale;
+        targetOffset = w0;
+        sourceOffset = w0;
+        width = w1 - w0;
+    }
+    device uint* target = g.target + g.targetBase + targetOffset;
+    const device uint* source = g.source + g.sourceBase + sourceOffset;
+    uint targetStep = (g.pad & 0x80000000u) != 0u ? (g.pad & 0x0fffffffu) : 0u;
+    for (uint i = 0; i < width; ++i) {
         uint word = g.record > 0 ? i % g.record : i;
         uint idx = targetStep > 0 ? (i / g.record) * targetStep + word : i;
         switch (g.kind) {
@@ -104,11 +116,30 @@ kernel void resident_copy_worlds(constant CopyHeader& h [[buffer(0)]],
     if (h.guarded != 0 && abort[0] != 0)
         return;
     ResidentSegment g = segments[s];
-    device uint* target = g.target + g.targetBase + targetWorld[row] * g.targetStride;
-    const device uint* source = g.source + g.sourceBase + sourceWorld[row] * g.sourceStride;
-    uint targetStep = (g.pad & 0x80000000u) != 0u ? (g.pad & 0x3fffffffu) : 0u;
-    uint sourceStep = (g.pad & 0x40000000u) != 0u ? (g.pad & 0x3fffffffu) : 0u;
-    for (uint i = 0; i < g.width; ++i) {
+    uint tw = targetWorld[row];
+    uint sw = sourceWorld[row];
+    uint targetOffset = tw * g.targetStride;
+    uint sourceOffset = sw * g.sourceStride;
+    uint width = g.width;
+    if (g.offsets != nullptr) {
+        if ((g.pad & 0x20000000u) != 0u) {
+            uint t0 = g.offsets[tw] * g.offsetScale;
+            uint t1 = g.offsets[tw + 1] * g.offsetScale;
+            targetOffset = t0;
+            width = t1 - t0;
+        }
+        if ((g.pad & 0x10000000u) != 0u) {
+            uint s0 = g.offsets[sw] * g.offsetScale;
+            uint s1 = g.offsets[sw + 1] * g.offsetScale;
+            sourceOffset = s0;
+            width = min(width, s1 - s0);
+        }
+    }
+    device uint* target = g.target + g.targetBase + targetOffset;
+    const device uint* source = g.source + g.sourceBase + sourceOffset;
+    uint targetStep = (g.pad & 0x80000000u) != 0u ? (g.pad & 0x0fffffffu) : 0u;
+    uint sourceStep = (g.pad & 0x40000000u) != 0u ? (g.pad & 0x0fffffffu) : 0u;
+    for (uint i = 0; i < width; ++i) {
         uint word = g.record > 0 ? i % g.record : i;
         uint tIdx = targetStep > 0 ? (i / g.record) * targetStep + word : i;
         uint sIdx = sourceStep > 0 ? (i / g.record) * sourceStep + word : i;

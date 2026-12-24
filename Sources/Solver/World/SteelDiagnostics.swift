@@ -145,9 +145,8 @@ extension SteelMetalSolver {
         let count = Int(counts[world])
         let globalBase = world * maxRows
         let metadata = bRowBlockMeta.contents().assumingMemoryBound(to: Int32.self)
-        func readRowMajorFloats(_ buffer: MTLBuffer) -> [Float] {
-            let activeRows = max(count, 0) * model.worldCount
-            let floatCount = activeRows * rowStride
+        func readFloats(_ buffer: MTLBuffer, slotCount: Int) -> [Float] {
+            let floatCount = max(slotCount, 0) * rowStride
             guard floatCount > 0 else { return [] }
             let byteCount = floatCount * MemoryLayout<Float>.stride
             if buffer.storageMode == .private {
@@ -166,8 +165,10 @@ extension SteelMetalSolver {
             let ptr = buffer.contents().assumingMemoryBound(to: Float.self)
             return Array(UnsafeBufferPointer(start: ptr, count: floatCount))
         }
-        let rowJ = readRowMajorFloats(bRowJ)
-        let rowY = readRowMajorFloats(bRowY)
+        let compactBase = usesCompactRows ? Int(counts[4 * model.worldCount + 2 + world]) : 0
+        let compactTotal = usesCompactRows ? Int(counts[4 * model.worldCount + 2 + model.worldCount]) : 0
+        let rowJ = readFloats(bRowJ, slotCount: max(count, 0) * model.worldCount)
+        let rowY = readFloats(bRowY, slotCount: usesCompactRows ? compactTotal : max(count, 0) * model.worldCount)
         let rowType = bRowType.contents().assumingMemoryBound(to: Int32.self)
         let diag = bRowDiag.contents().assumingMemoryBound(to: Float.self)
         let rhs = bRowRhs.contents().assumingMemoryBound(to: Float.self)
@@ -188,6 +189,7 @@ extension SteelMetalSolver {
         for row in 0..<count {
             let global = globalBase + row
             let slotIndex = row * model.worldCount + world
+            let ySlotIndex = usesCompactRows ? (compactBase + row) : slotIndex
             let meta = global * 8
             let rowStarts = SIMD2(metadata[meta], metadata[meta + 2])
             let rowWidths = SIMD2(metadata[meta + 1], metadata[meta + 3])
@@ -199,21 +201,22 @@ extension SteelMetalSolver {
                 let start = Int(rowStarts[slot])
                 guard width > 0 else { continue }
                 let sourceBase = slotIndex * rowStride + slot * rowBlockDofs
+                let ySourceBase = ySlotIndex * rowStride + slot * rowBlockDofs
                 let targetBase = row * dofs + start - range.lowerBound
                 for k in 0..<width
                 where targetBase + k >= row * dofs
                     && targetBase + k < (row + 1) * dofs
                 {
                     j[targetBase + k] = rowJ[sourceBase + k]
-                    if !factorRows { y[targetBase + k] = rowY[sourceBase + k] }
+                    if !factorRows { y[targetBase + k] = rowY[ySourceBase + k] }
                 }
             }
             if factorRows {
                 // (value, world dof) entries of z.
                 let entries = Int(metadata[meta + 7])
                 for e in 0..<entries {
-                    let value = rowY[slotIndex * rowStride + 2 * e]
-                    let dof = Int(rowY[slotIndex * rowStride + 2 * e + 1].bitPattern)
+                    let value = rowY[ySlotIndex * rowStride + 2 * e]
+                    let dof = Int(rowY[ySlotIndex * rowStride + 2 * e + 1].bitPattern)
                     y[row * dofs + dof] = value
                 }
             }

@@ -275,7 +275,7 @@ extension SteelCPUSolver {
         }
         // Clear stale external pair warm starts involving affected bodies.
         if !externalPairIdentity.isEmpty && !model.contactBodyOfShape.isEmpty {
-            let bodiesPerWorld = model.bodyCount / max(model.worldCount, 1)
+            let bodiesPerWorld = model.contactBodyOfShapeIsGlobal ? 0 : model.bodyCount / max(model.worldCount, 1)
             let bodyOfShape = model.contactBodyOfShape
             func shapeTouches(_ shape: Int32, world: Int) -> Bool {
                 let s = Int(shape)

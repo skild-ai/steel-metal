@@ -33,6 +33,13 @@ public struct SceneCompileOptions: Sendable {
     /// Largest convex hull the producer gets; bigger hulls are reduced from inside (reported as
     /// `hullSize`). By default the full raw support map is retained.
     public var maxHullVertices: Int
+    /// Allow per-world collider variation (including different shape counts, convex hulls, MeshSDFs,
+    /// primitive sizes, poses, and materials) across worlds sharing one dynamics topology.
+    /// Enabled automatically by `SceneCompiler.compileBatched`; defaults to `false` for strict
+    /// backwards compatibility with `SceneCompiler.compile`.
+    package var allowPerWorldColliders: Bool = false
+    /// Allow heterogeneous articulation/body/DOF topologies across worlds in a single compiled model.
+    package var allowHeterogeneousWorlds: Bool = false
 
     public init(
         lenient: Bool = false, contacts: SceneContactSource = .automatic,

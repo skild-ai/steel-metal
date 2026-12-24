@@ -11,6 +11,7 @@ import Assets
 
 let usage = """
     usage: steel-bench <Newton scene folder> [options]
+           steel-bench --heterogeneous [procedural | <folder:count>...] [--worlds N] [--mode serial|colored]
            steel-bench --mode colored <scene folder>... [options]   (its options: run it without a folder)
       --mode <m>         serial (default) or colored. Use --mode colored --response immediate
                          for ordered colors on the same compiled scene. Colored propagation
@@ -82,6 +83,11 @@ where T.RawValue == String {
 }
 let mode = takeSelector("--mode", as: SteelSolveMode.self, choices: "serial or colored") ?? .serial
 let requestedResponse = takeSelector("--response", as: SteelArticulatedContactResponse.self, choices: "immediate or propagation")
+if let heteroIdx = arguments.firstIndex(of: "--heterogeneous") {
+    arguments.remove(at: heteroIdx)
+    let resolvedResp = requestedResponse ?? (mode == .colored ? .propagation : .immediate)
+    runHeterogeneousBench(arguments, mode: mode, response: resolvedResp)
+}
 var prefetchedScene: SteelScene?
 if mode == .colored, requestedResponse == nil, let path = arguments.first, !path.hasPrefix("-") {
     do { prefetchedScene = try SteelScene.load(from: URL(fileURLWithPath: path)) }

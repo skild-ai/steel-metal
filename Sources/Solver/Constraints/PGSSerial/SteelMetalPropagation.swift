@@ -76,7 +76,9 @@ final class SteelMetalPropagation {
         bodyMark = try buffer("body marks", bytes: model.bodyCount * 4)
         artMark = try buffer("articulation marks", bytes: model.articulationCount * 4)
         tree = try buffer("tree factors", bytes: factorFloats * 4)
-        let worldArticulations = model.articulationCount / model.worldCount
+        let worldArticulations = model.isUniformWorldLayout
+            ? model.articulationCount / max(model.worldCount, 1)
+            : max(model.maxWorldArticulations, 1)
         rowsByArticulation = try buffer(
             "rows by articulation",
             bytes: model.worldCount * (worldArticulations + 1 + 2 * maxRows) * 4)
@@ -100,6 +102,7 @@ final class SteelMetalPropagation {
         ]
         for (index, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 1) }
         if let scratch = gpu.bModel["largeResponseScratch"] { enc.setBuffer(scratch, offset: 0, index: 29) }
+        if gpu.isHeterogeneousWorlds { enc.setBuffer(M("worldArtStart"), offset: 0, index: 30) }
 
         // Phase 1: per-world classification, jointShare accumulation, and rowsByArticulation.
         gpu.dispatch(enc, prepareClassify, threads: gpu.model.worldCount)
@@ -136,6 +139,10 @@ final class SteelMetalPropagation {
             gpu.bModel["artDofStart"]!,
         ]
         for (index, buffer) in buffers.enumerated() { enc.setBuffer(buffer, offset: 0, index: index + 1) }
+        if gpu.isHeterogeneousWorlds {
+            enc.setBuffer(gpu.bModel["worldDofStart"]!, offset: 0, index: 26)
+            enc.setBuffer(gpu.bModel["worldArtStart"]!, offset: 0, index: 27)
+        }
         let solveWidth = max(32, min(128, (solve.maxTotalThreadsPerThreadgroup / 32) * 32))
         enc.dispatchThreadgroups(
             MTLSize(width: gpu.model.worldCount, height: 1, depth: 1),

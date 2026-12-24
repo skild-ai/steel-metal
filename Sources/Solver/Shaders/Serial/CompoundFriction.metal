@@ -105,8 +105,10 @@ kernel void steel_compound_order(constant Params& p [[buffer(0)]], device Staged
         return;
     }
     device uint *order = count + 1, *temp = order + cap;
+#if !STEEL_GLOBAL_CONTACT_SHAPES
     shapes += 2 * w * stride;
     const int bodies = int(p.bodyCount / p.worldCount);
+#endif
     uint n = 0;
     for (int pair = starts[w]; pair < starts[w + 1]; ++pair) {
         device StagedPair& s = staged[pair];
@@ -129,8 +131,13 @@ kernel void steel_compound_order(constant Params& p [[buffer(0)]], device Staged
         for (uint k = 0; k < SLOTS_PER_PAIR; ++k) if (s.contacts[k].normal.w != 0) mask |= 1u << k;
         if (mask == 0) continue;
         const int ca = flip ? b : a, cb = flip ? a : b;
+#if STEEL_GLOBAL_CONTACT_SHAPES
+        const int ba = ca >= 0 ? ca : -2 - (sides.x >= 0 ? as_type<int>(ma.z) : -1);
+        const int bb = cb >= 0 ? cb : -2 - (sides.y >= 0 ? as_type<int>(mb.z) : -1);
+#else
         const int ba = ca >= 0 ? ca % bodies : -2 - (sides.x >= 0 ? as_type<int>(ma.z) : -1);
         const int bb = cb >= 0 ? cb % bodies : -2 - (sides.y >= 0 ? as_type<int>(mb.z) : -1);
+#endif
         s.patchKey = int4(ba, bb, sides);
         s.patchOrientation = flip ? 1.0f : -1.0f;
         s.patchRadius = max(friction_anchor::minimum_radius, min(ca >= 0 ? ma.y : INFINITY, cb >= 0 ? mb.y : INFINITY));
@@ -231,7 +238,11 @@ kernel void steel_compound_build(constant Params& p [[buffer(0)]],
     }
     if (repeats) return;
     for (uint j = lo; j < oldEnd; ++j) saved[j * savedStep].state.x = 0;
+#if STEEL_GLOBAL_CONTACT_SHAPES
+    CompoundWitnesses data = {order, staged, shapes, end};
+#else
     CompoundWitnesses data = {order, staged, shapes + 2 * w * stride, end};
+#endif
     float nearest = INFINITY;
     for (uint i = first; i < end; ++i) if (data.available(i)) nearest = min(nearest, data.gap(i));
     const float threshold = max(nearest, 0.0f) + friction_anchor::touch_tolerance * r;

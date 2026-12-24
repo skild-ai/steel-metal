@@ -164,7 +164,8 @@ public final class SteelResidentSnapshot {
 }
 
 /// One per-world region of a solver buffer, in 32-bit words: world w owns
-/// words [base + w * stride, base + w * stride + width).
+/// words [base + w * stride, base + w * stride + width), or when `offsets != nil`,
+/// words [base + offsets[w] * offsetScale, base + offsets[w + 1] * offsetScale).
 struct SteelResidentSegment {
     enum Kind: UInt32 { case raw = 0, anchor, field, rearm, template }
     let name: String
@@ -176,6 +177,10 @@ struct SteelResidentSegment {
     var source: MTLBuffer?
     /// Nonzero when records are laid out slot-major (`slot * slotStride + word`).
     var slotStride: Int = 0
+    /// Optional per-world CSR offset table (`UInt32[worlds + 1]`) for heterogeneous worlds.
+    var offsets: MTLBuffer? = nil
+    /// Multiplier converting CSR entries into 32-bit words.
+    var offsetScale: Int = 1
     /// Contact history kept in body frames, or warm starts built on it: a world whose compiled
     /// link frames differ from those the history was built in must not reuse it.
     var linkFrameHistory = false
@@ -183,9 +188,10 @@ struct SteelResidentSegment {
 
 /// Matches `ResidentSegment` in steel_resident.metal.
 struct SteelResidentSegmentGPU {
-    var target: UInt64, source: UInt64
+    var target: UInt64, source: UInt64, offsets: UInt64
     var targetBase, targetStride, sourceBase, sourceStride: UInt32
     var width, kind, record, field, aux, pad: UInt32
+    var offsetScale, reserved: UInt32
 }
 
 /// The resident kernels plus the segment tables of one solver.
@@ -226,19 +232,67 @@ final class SteelResidentWorldOps {
         validate = try pipeline("resident_validate_rows")
 
         let model = solver.model, worlds = model.worldCount
-        let nq = model.coordCount / worlds, nd = model.dofCount / worlds
+        let uniform = model.isUniformWorldLayout
+        let nq = uniform ? model.coordCount / worlds : model.maxWorldCoords
+        let nd = uniform ? model.dofCount / worlds : model.maxWorldDofs
         let rows = solver.capacity.maxRowsPerWorld
-        let arts = model.articulationCount / worlds
-        let closures = model.closureBodyA.count / worlds
+        let arts = uniform ? model.articulationCount / worlds : model.maxWorldArticulations
+        let closures = uniform
+            ? model.closureBodyA.count / worlds
+            : (0..<worlds).map { Int(model.closureWorldStart[$0 + 1] - model.closureWorldStart[$0]) }.max() ?? 0
         let warmRows = SteelWarmLayout.rowsPerPair
         let closureWords = solver.closureRecordWords * 4
+
+        func makeUInt32Buffer(_ values: [UInt32], label: String) throws -> MTLBuffer {
+            let bytes = max(values.count * 4, 16)
+            guard let buf = device.makeBuffer(length: bytes, options: .storageModeShared) else {
+                throw SteelMetalRunError.scratchAllocationFailed(name: label, bytes: bytes)
+            }
+            memset(buf.contents(), 0, buf.length)
+            values.withUnsafeBytes { raw in
+                if let base = raw.baseAddress { buf.contents().copyMemory(from: base, byteCount: raw.count) }
+            }
+            buf.label = label
+            return buf
+        }
+        let coordOffsets: MTLBuffer? = uniform ? nil : solver.bModel["worldCoordStart"]
+        let dofOffsets: MTLBuffer? = uniform ? nil : solver.bModel["worldDofStart"]
+        let artOffsets: MTLBuffer? = uniform ? nil : solver.bModel["worldArtStart"]
+        let bodyOffsets: MTLBuffer? = uniform ? nil : solver.bModel["worldBodyStart"]
+        let jointOffsets: MTLBuffer? = uniform ? nil : solver.bModel["worldJointStart"]
+        let closureOffsets: MTLBuffer? = uniform ? nil : solver.bModel["closureWorldStart"]
+        var worldLStart = [UInt32](repeating: 0, count: worlds + 1)
+        var maxLPerWorld = 0
+        if uniform {
+            var lPerWorld = 0
+            for a in 0..<arts { lPerWorld += Int(model.articulationDofCount[a] * model.articulationDofCount[a]) }
+            maxLPerWorld = lPerWorld
+        } else {
+            var running: UInt32 = 0
+            for w in 0..<worlds {
+                worldLStart[w] = running
+                let a0 = Int(model.worldArticulationStart[w])
+                let a1 = Int(model.worldArticulationStart[w + 1])
+                var count = 0
+                for a in a0..<a1 { count += Int(model.articulationDofCount[a] * model.articulationDofCount[a]) }
+                maxLPerWorld = max(maxLPerWorld, count)
+                running += UInt32(count)
+            }
+            worldLStart[worlds] = running
+        }
+        let lOffsets: MTLBuffer? = uniform ? nil : try makeUInt32Buffer(worldLStart, label: "resident worldLStart")
+        let lPerWorld = maxLPerWorld
+
         // Pair slots of one world: the built-in pairs are replicated per world
-        // in world order; an external producer gets bounded world-local slots.
+        // in world order (or CSR via worldPairStart for heterogeneous worlds);
+        // an external producer gets bounded world-local slots.
         let pairs: Int
+        let pairOffsets: MTLBuffer?
         if let preparation {
             _ = preparation
             pairs = solver.capacity.maxContactPairsPerWorld
-        } else {
+            pairOffsets = nil
+        } else if uniform {
             pairs = solver.pairCount / worlds
             let starts = solver.bModel["worldPairStart"]!.contents().assumingMemoryBound(to: Int32.self)
             guard solver.pairCount % worlds == 0,
@@ -246,18 +300,25 @@ final class SteelResidentWorldOps {
             else {
                 throw SteelResidentError.unsupported("contact pairs are not replicated uniformly across worlds")
             }
+            pairOffsets = nil
+        } else {
+            let starts = solver.bModel["worldPairStart"]!.contents().assumingMemoryBound(to: Int32.self)
+            var maxPairs = 0
+            for w in 0..<worlds {
+                maxPairs = max(maxPairs, Int(starts[w + 1] - starts[w]))
+            }
+            pairs = maxPairs
+            pairOffsets = solver.bModel["worldPairStart"]
         }
-        var lPerWorld = 0
-        for a in 0..<arts { lPerWorld += Int(model.articulationDofCount[a] * model.articulationDofCount[a]) }
 
         typealias S = SteelResidentSegment
         state = [
-            S(name: "q", buffer: solver.bQ, base: 0, stride: nq, width: nq),
-            S(name: "qd", buffer: solver.bQd, base: 0, stride: nd, width: nd),
+            S(name: "q", buffer: solver.bQ, base: 0, stride: nq, width: nq, offsets: coordOffsets, offsetScale: 1),
+            S(name: "qd", buffer: solver.bQd, base: 0, stride: nd, width: nd, offsets: dofOffsets, offsetScale: 1),
         ].filter { $0.width > 0 }
         templates = [
-            S(name: "q", buffer: solver.bQ, base: 0, stride: nq, width: nq, kind: .template, source: resetQ),
-            S(name: "qd", buffer: solver.bQd, base: 0, stride: nd, width: nd, kind: .template, source: resetQd),
+            S(name: "q", buffer: solver.bQ, base: 0, stride: nq, width: nq, kind: .template, source: resetQ, offsets: coordOffsets, offsetScale: 1),
+            S(name: "qd", buffer: solver.bQd, base: 0, stride: nd, width: nd, kind: .template, source: resetQd, offsets: dofOffsets, offsetScale: 1),
         ]
         .filter { $0.width > 0 }
 
@@ -266,10 +327,12 @@ final class SteelResidentWorldOps {
             name: "warm pairs", buffer: solver.bWarmStore, base: 0,
             stride: sparseWarm ? warmRows : pairs * warmRows, width: pairs * warmRows,
             record: sparseWarm ? warmRows : 0,
-            slotStride: sparseWarm ? worlds * warmRows : 0, linkFrameHistory: true)
+            slotStride: sparseWarm ? worlds * warmRows : 0,
+            offsets: sparseWarm ? nil : pairOffsets, offsetScale: warmRows, linkFrameHistory: true)
         let warmClosures = S(
             name: "warm closures", buffer: solver.bWarmStore,
-            base: solver.warmPairCapacity * warmRows, stride: closures * 6, width: closures * 6)
+            base: solver.warmPairCapacity * warmRows, stride: closures * 6, width: closures * 6,
+            offsets: closureOffsets, offsetScale: 6)
         let rowLambda = S(
             name: "row impulses", buffer: solver.bRowLambda, base: 0, stride: rows, width: rows,
             linkFrameHistory: true)
@@ -279,20 +342,25 @@ final class SteelResidentWorldOps {
         let stagedWords = solver.bStaged.length / max(solver.warmPairCapacity, 1) / 4
         let staged = S(
             name: "staged contacts", buffer: solver.bStaged, base: 0,
-            stride: pairs * stagedWords, width: pairs * stagedWords, linkFrameHistory: true)
+            stride: pairs * stagedWords, width: pairs * stagedWords,
+            offsets: pairOffsets, offsetScale: stagedWords, linkFrameHistory: true)
         let closureRecords = solver.bModel["closures"]!
         // Word 4 of a closure: threshold, include-linear, broken, armature;
         // word 5's w is the compiled "starts released" flag.
         let rearm = S(
             name: "closure fracture", buffer: closureRecords, base: 0,
             stride: closures * closureWords, width: closures * closureWords,
-            kind: .rearm, record: closureWords, field: 18, aux: 23)
-        let bodiesPerWorld = solver.model.bodyCount / max(worlds, 1)
+            kind: .rearm, record: closureWords, field: 18, aux: 23,
+            offsets: closureOffsets, offsetScale: closureWords)
+        let bodiesPerWorld = uniform ? solver.model.bodyCount / max(worlds, 1) : solver.model.maxWorldBodies
         let sleeping = [
-            S(name: "sleep state", buffer: solver.bSleepState, base: 0, stride: arts * 4, width: arts * 4),
-            S(name: "asleep", buffer: solver.bArtAsleep, base: 0, stride: arts, width: arts),
+            S(name: "sleep state", buffer: solver.bSleepState, base: 0, stride: arts * 4, width: arts * 4,
+              offsets: artOffsets, offsetScale: 4),
+            S(name: "asleep", buffer: solver.bArtAsleep, base: 0, stride: arts, width: arts,
+              offsets: artOffsets, offsetScale: 1),
             S(name: "sleep quiet poses", buffer: solver.bSleepQuietPose, base: 0,
-              stride: bodiesPerWorld * 8, width: bodiesPerWorld * 8),
+              stride: bodiesPerWorld * 8, width: bodiesPerWorld * 8,
+              offsets: bodyOffsets, offsetScale: 8),
         ]
         var newtonHistory: [S] = []
         let sparseSlots = solver.usesSparsePairSlots
@@ -302,6 +370,7 @@ final class SteelResidentWorldOps {
                                    stride: sparseSlots ? record : pairs * record, width: pairs * record,
                                    kind: .anchor, record: record, field: 16,
                                    slotStride: sparseSlots ? worlds * record : 0,
+                                   offsets: sparseSlots ? nil : pairOffsets, offsetScale: record,
                                    linkFrameHistory: true))
         }
         if let saved = solver.compoundPatches?.history {
@@ -320,28 +389,36 @@ final class SteelResidentWorldOps {
                                    stride: sparseSlots ? record : width, width: width,
                                    record: sparseSlots ? record : 0,
                                    slotStride: sparseSlots ? worlds * record : 0,
+                                   offsets: sparseSlots ? nil : pairOffsets, offsetScale: record,
                                    linkFrameHistory: true))
         }
         var cableClear: [S] = []
         var cableCarried: [S] = []
         if let cableState = solver.bCableState {
-            let joints = model.jointCount / worlds
-            let bodies = model.bodyCount / worlds
-            let dahl = S(name: "cable dahl", buffer: cableState, base: 0, stride: joints * 8, width: joints * 8)
+            let joints = uniform
+                ? model.jointCount / worlds
+                : (0..<worlds).map { Int(model.worldJointStart[$0 + 1] - model.worldJointStart[$0]) }.max() ?? 0
+            let bodies = bodiesPerWorld
+            let dahl = S(name: "cable dahl", buffer: cableState, base: 0, stride: joints * 8, width: joints * 8,
+                         offsets: jointOffsets, offsetScale: 8)
             let carriedMomentum = S(
                 name: "cable carried momentum", buffer: cableState,
-                base: model.jointCount * 8, stride: bodies * 8, width: bodies * 8)
+                base: model.jointCount * 8, stride: bodies * 8, width: bodies * 8,
+                offsets: bodyOffsets, offsetScale: 8)
             let validBase = (2 * model.jointCount + 4 * model.bodyCount) * 4
             let carriedValid = S(
                 name: "cable carried valid", buffer: cableState,
-                base: validBase, stride: arts * 4, width: arts * 4)
+                base: validBase, stride: arts * 4, width: arts * 4,
+                offsets: artOffsets, offsetScale: 4)
             let expectedBase = validBase + model.articulationCount * 4
             let expectedQ = S(
                 name: "cable expected q", buffer: cableState,
-                base: expectedBase, stride: nq, width: nq)
+                base: expectedBase, stride: nq, width: nq,
+                offsets: coordOffsets, offsetScale: 1)
             let expectedQd = S(
                 name: "cable expected qd", buffer: cableState,
-                base: expectedBase + model.coordCount, stride: nd, width: nd)
+                base: expectedBase + model.coordCount, stride: nd, width: nd,
+                offsets: dofOffsets, offsetScale: 1)
             cableClear += [dahl, carriedValid]
             cableCarried += [dahl, carriedMomentum, carriedValid, expectedQ, expectedQd]
         }
@@ -352,19 +429,21 @@ final class SteelResidentWorldOps {
                 S(
                     name: "cable closure dahl \(field)", buffer: closureRecords, base: 0,
                     stride: closures * closureWords, width: closures * closureWords,
-                    kind: .field, record: closureWords, field: field)
+                    kind: .field, record: closureWords, field: field,
+                    offsets: closureOffsets, offsetScale: closureWords)
             }
             cableClear += dahlFields
             cableCarried += dahlFields
         }
         if let rodTree = solver.rodTree {
-            let rodBodiesPerWorld = model.bodyCount / max(worlds, 1)
+            let rodBodiesPerWorld = bodiesPerWorld
             let rodWorldCounts = S(
                 name: "rod world counts", buffer: rodTree.bWorldCounts, base: 0,
                 stride: 4, width: 4, linkFrameHistory: true)
             let rodBodySplit = S(
                 name: "rod body split", buffer: rodTree.bBodySplit, base: 0,
-                stride: rodBodiesPerWorld * 2, width: rodBodiesPerWorld * 2, linkFrameHistory: true)
+                stride: rodBodiesPerWorld * 2, width: rodBodiesPerWorld * 2,
+                offsets: bodyOffsets, offsetScale: 2, linkFrameHistory: true)
             let rodWarmRecord = 12 // RodWarmEntry: 48 bytes = 12 uint32 words
             let rodWarmUnits = Int(rodTree.maxUnitsPerWorld)
             let rodWarmBank = S(
@@ -391,8 +470,9 @@ final class SteelResidentWorldOps {
         // branching, snapshots and restores carry it with the state it belongs to.
         var outputs: [S] = []
         if let wrenches = solver.bBodyParentForce {
-            let width = model.bodyCount / worlds * 6
-            outputs.append(S(name: "parent wrenches", buffer: wrenches, base: 0, stride: width, width: width))
+            let width = bodiesPerWorld * 6
+            outputs.append(S(name: "parent wrenches", buffer: wrenches, base: 0, stride: width, width: width,
+                             offsets: bodyOffsets, offsetScale: 6))
         }
         clearList += outputs
         history = clearList.filter { $0.width > 0 }
@@ -401,7 +481,8 @@ final class SteelResidentWorldOps {
         broken.kind = .field
         var extra: [S] = [broken]
         if solver.rodTree == nil {
-            extra.append(S(name: "mass factor", buffer: solver.bL, base: 0, stride: lPerWorld, width: lPerWorld))
+            extra.append(S(name: "mass factor", buffer: solver.bL, base: 0, stride: lPerWorld, width: lPerWorld,
+                           offsets: lOffsets, offsetScale: 1))
         }
         if let preparation {
             // Pair slots are world-local (identity = world * pairs + slot):
@@ -434,7 +515,8 @@ final class SteelResidentWorldOps {
         carried = allCarried.filter { $0.width > 0 }
 
         var starts: [UInt32] = []
-        for joint in 0..<(model.jointCount / worlds) {
+        let firstWorldJoints = uniform ? model.jointCount / worlds : Int(model.worldJointStart[1])
+        for joint in 0..<firstWorldJoints {
             let type = model.jointType[joint]
             if type == SteelJointType.free.rawValue {
                 starts.append(UInt32(model.jointQStart[joint] + 3))
@@ -450,7 +532,8 @@ final class SteelResidentWorldOps {
     private static func gpu(
         _ s: SteelResidentSegment, target: MTLBuffer? = nil, targetBase: Int? = nil,
         targetStride: Int? = nil, source: MTLBuffer? = nil, sourceBase: Int? = nil,
-        sourceStride: Int? = nil, targetSlotMajor: Bool = true, sourceSlotMajor: Bool = true
+        sourceStride: Int? = nil, targetSlotMajor: Bool = true, sourceSlotMajor: Bool = true,
+        targetUsesOffsets: Bool = true, sourceUsesOffsets: Bool = true
     ) -> SteelResidentSegmentGPU {
         let t = target ?? s.buffer, src = source ?? s.source ?? s.buffer
         var pad: UInt32 = 0
@@ -459,12 +542,17 @@ final class SteelResidentWorldOps {
             if targetSlotMajor { pad |= 0x80000000 }
             if sourceSlotMajor { pad |= 0x40000000 }
         }
+        if s.offsets != nil {
+            if targetUsesOffsets { pad |= 0x20000000 }
+            if sourceUsesOffsets { pad |= 0x10000000 }
+        }
         return SteelResidentSegmentGPU(
-            target: t.gpuAddress, source: src.gpuAddress,
+            target: t.gpuAddress, source: src.gpuAddress, offsets: s.offsets?.gpuAddress ?? 0,
             targetBase: UInt32(targetBase ?? s.base), targetStride: UInt32(targetStride ?? s.stride),
             sourceBase: UInt32(sourceBase ?? s.base), sourceStride: UInt32(sourceStride ?? s.stride),
             width: UInt32(s.width), kind: s.kind.rawValue, record: UInt32(s.record),
-            field: UInt32(s.field), aux: UInt32(s.aux), pad: pad)
+            field: UInt32(s.field), aux: UInt32(s.aux), pad: pad,
+            offsetScale: UInt32(max(s.offsetScale, 1)), reserved: 0)
     }
 
     // Metal's inline buffer limit is 4 KiB. Reduced body slots add segments
@@ -483,6 +571,7 @@ final class SteelResidentWorldOps {
         for segment in segments {
             encoder.useResource(segment.buffer, usage: [.read, .write])
             if let source = segment.source { encoder.useResource(source, usage: .read) }
+            if let offsets = segment.offsets { encoder.useResource(offsets, usage: .read) }
         }
         for start in stride(from: 0, to: table.count, by: Self.segmentsPerDispatch) {
             var chunk = Array(table[start..<min(start + Self.segmentsPerDispatch, table.count)])
@@ -546,7 +635,9 @@ final class SteelResidentWorldOps {
     /// Solver worlds -> compact rows of `buffers[i]` (one per segment).
     func toCompact(_ segments: [SteelResidentSegment], _ buffers: [MTLBuffer]) -> [SteelResidentSegmentGPU] {
         zip(segments, buffers).map {
-            Self.gpu($0, target: $1, targetBase: 0, targetStride: $0.width, targetSlotMajor: false, sourceSlotMajor: true)
+            Self.gpu($0, target: $1, targetBase: 0, targetStride: $0.width,
+                     targetSlotMajor: false, sourceSlotMajor: true,
+                     targetUsesOffsets: false, sourceUsesOffsets: true)
         }
     }
 
@@ -558,7 +649,9 @@ final class SteelResidentWorldOps {
         zip(segments, buffers).enumerated().map { index, pair in
             Self.gpu(
                 pair.0, source: pair.1, sourceBase: sourceBase?[index] ?? 0,
-                sourceStride: sourceStride ?? pair.0.width, targetSlotMajor: true, sourceSlotMajor: false)
+                sourceStride: sourceStride ?? pair.0.width,
+                targetSlotMajor: true, sourceSlotMajor: false,
+                targetUsesOffsets: true, sourceUsesOffsets: false)
         }
     }
 

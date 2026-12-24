@@ -120,7 +120,10 @@ final class SteelPinchBlocks {
         enc.setBuffer(bBlkStatus, offset: 0, index: 21)
         enc.setBuffer(solver.bRowSolveAux, offset: 0, index: 22)
         enc.setBuffer(bBlkPatchMask, offset: 0, index: 23)
-        let worldDofs = max(solver.model.dofCount / max(worldCount, 1), 1)
+        if solver.isHeterogeneousWorlds {
+            enc.setBuffer(solver.bModel["worldDofStart"]!, offset: 0, index: 24)
+        }
+        let worldDofs = max(solver.maxWorldDofs, 1)
         let denseFloats = max(worldDofs, 2 * solver.rowBlockDofs)
         let detectSimdgroups = (4 * denseFloats * 4 <= 8192) ? 4 : 1
         let denseBytes = ((detectSimdgroups * denseFloats * 4) + 15) / 16 * 16
@@ -134,7 +137,7 @@ final class SteelPinchBlocks {
                      _ enc: MTLComputeCommandEncoder,
                      params: inout SteelMetalSolver.Params,
                      rhs: MTLBuffer) {
-        let worldDofs = solver.model.dofCount / max(worldCount, 1)
+        let worldDofs = solver.maxWorldDofs
         guard worldDofs > 0 else { return }
         enc.setComputePipelineState(solve)
         enc.setBytes(&params, length: MemoryLayout<SteelMetalSolver.Params>.stride, index: 0)
@@ -158,6 +161,9 @@ final class SteelPinchBlocks {
         enc.setBuffer(bBlkL, offset: 0, index: 18)
         enc.setBuffer(bBlkG, offset: 0, index: 19)
         enc.setBuffer(bBlkPatchMask, offset: 0, index: 20)
+        if solver.isHeterogeneousWorlds {
+            enc.setBuffer(solver.bModel["worldDofStart"]!, offset: 0, index: 21)
+        }
         let velBytes = ((worldDofs * 4) + 15) / 16 * 16
         enc.setThreadgroupMemoryLength(velBytes, index: 0)
         enc.dispatchThreadgroups(

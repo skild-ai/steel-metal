@@ -89,8 +89,9 @@ public final class MetalSparseHeapPool {
     /// Weak/unowned tracking of all heaps with at least one allocated page (for residency / useHeap).
     private var activeHeapRefCounts: [ObjectIdentifier: (heap: MTLHeap, pages: Int)] = [:]
 
-    /// Optional residency set that heaps are automatically registered with while active.
+    /// Optional residency set and lock that heaps are automatically registered with while active.
     fileprivate weak var residencySet: MTLResidencySet?
+    fileprivate var residencyLock: NSLock?
 
     public init(
         device: MTLDevice,
@@ -208,11 +209,13 @@ public final class MetalSparseHeapPool {
         lock.unlock()
 
         if !newHeapsForResidency.isEmpty, let set = residencySet {
+            residencyLock?.lock()
             for heap in newHeapsForResidency {
                 set.addAllocation(heap)
             }
             set.commit()
             set.requestResidency()
+            residencyLock?.unlock()
         }
         return batches
     }
@@ -247,8 +250,10 @@ public final class MetalSparseHeapPool {
         lock.unlock()
 
         if let retired = retiredHeap, let set = residencySet {
+            residencyLock?.lock()
             set.removeAllocation(retired)
             set.commit()
+            residencyLock?.unlock()
         }
     }
 
@@ -280,8 +285,32 @@ public final class MetalSparseContext {
     private static let sharedEventListener = MTLSharedEventListener()
 
     private let stateLock = NSLock()
+    private let residencyLock = NSLock()
     private var didOps: Bool = false
     private var eventValue: UInt64 = 0
+    private var attachedQueues: Set<ObjectIdentifier> = []
+
+    fileprivate func addResidencyAllocation(_ allocation: MTLAllocation) {
+        residencyLock.lock()
+        residencySet.addAllocation(allocation)
+        residencySet.commit()
+        residencySet.requestResidency()
+        residencyLock.unlock()
+    }
+
+    fileprivate func removeResidencyAllocation(_ allocation: MTLAllocation) {
+        residencyLock.lock()
+        residencySet.removeAllocation(allocation)
+        residencySet.commit()
+        residencyLock.unlock()
+    }
+
+    /// Number of currently mapped physical pages across all sparse buffers using this context.
+    public var livePageCount: Int { heaps.livePageCount }
+    /// Physical bytes currently mapped across all sparse buffers using this context.
+    public var liveResidentBytes: Int { heaps.liveResidentBytes }
+    /// Number of backing `MTLHeap`s currently alive in this context's pool.
+    public var activeHeapCount: Int { heaps.activeHeapCount }
 
     /// Returns `true` when the device supports Metal 4 placement sparse buffers.
     public static func isSupported(on device: MTLDevice) -> Bool {
@@ -324,16 +353,49 @@ public final class MetalSparseContext {
         self.sparseEvent = event
         self.heaps = MetalSparseHeapPool(device: device, pageSize: pageSize, pagesPerHeap: pagesPerHeap)
         self.heaps.residencySet = set
+        self.heaps.residencyLock = residencyLock
     }
 
-    /// Attach the sparse residency set to a Metal 3 compute queue.
+    /// Attach the sparse residency set to a Metal 3 compute queue (idempotent).
     public func attach(to queue: MTLCommandQueue) {
-        queue.addResidencySet(residencySet)
+        let key = ObjectIdentifier(queue as AnyObject)
+        stateLock.lock()
+        let inserted = attachedQueues.insert(key).inserted
+        stateLock.unlock()
+        if inserted {
+            queue.addResidencySet(residencySet)
+        }
     }
 
-    /// Attach the sparse residency set to a Metal 4 command queue.
+    /// Attach the sparse residency set to a Metal 4 command queue (idempotent).
     public func attach(to queue: MTL4CommandQueue) {
-        queue.addResidencySet(residencySet)
+        let key = ObjectIdentifier(queue as AnyObject)
+        stateLock.lock()
+        let inserted = attachedQueues.insert(key).inserted
+        stateLock.unlock()
+        if inserted {
+            queue.addResidencySet(residencySet)
+        }
+    }
+
+    /// Register all active backing placement heaps once on `encoder`.
+    /// Prefer this over per-buffer `useHeap` loops when encoding many sparse buffers in one pass.
+    public func useActiveHeaps(on encoder: MTLComputeCommandEncoder) {
+        for heap in heaps.activeHeaps {
+            encoder.useHeap(heap)
+        }
+    }
+
+    /// Register a collection of sparse buffers and all active backing heaps once on `encoder`.
+    public func useResources(
+        _ buffers: [MetalSparseBuffer],
+        on encoder: MTLComputeCommandEncoder,
+        usage: MTLResourceUsage = [.read, .write]
+    ) {
+        for buffer in buffers {
+            encoder.useResource(buffer.mtlBuffer, usage: usage)
+        }
+        useActiveHeaps(on: encoder)
     }
 
     /// Reserve a new placement sparse `MTLBuffer` with zero initial physical pages mapped.
@@ -348,20 +410,29 @@ public final class MetalSparseContext {
         stateLock.unlock()
     }
 
-    /// If any sparse mapping ops occurred since the last sync, signal `sparseEvent` on
-    /// `sparseQueue` and encode a wait on `commandBuffer` before compute dispatches execute.
-    public func syncBeforeSubmit(to commandBuffer: MTLCommandBuffer) {
+    /// Flush any pending sparse mapping ops once on `sparseQueue`, returning the signaled
+    /// `sparseEvent` value so multiple parallel `MTLCommandBuffer`s across distinct queues can
+    /// all wait on the exact same signal via `encodeWaitForEvent(sparseEvent, value:)`.
+    public func flushPendingMappings() -> UInt64? {
         stateLock.lock()
         guard didOps else {
             stateLock.unlock()
-            return
+            return nil
         }
         didOps = false
         eventValue += 1
         let value = eventValue
         sparseQueue.signalEvent(sparseEvent, value: value)
         stateLock.unlock()
-        commandBuffer.encodeWaitForEvent(sparseEvent, value: value)
+        return value
+    }
+
+    /// If any sparse mapping ops occurred since the last sync, signal `sparseEvent` on
+    /// `sparseQueue` and encode a wait on `commandBuffer` before compute dispatches execute.
+    public func syncBeforeSubmit(to commandBuffer: MTLCommandBuffer) {
+        if let value = flushPendingMappings() {
+            commandBuffer.encodeWaitForEvent(sparseEvent, value: value)
+        }
     }
 
     /// If any sparse mapping ops occurred since the last sync, synchronize `sparseQueue` with
@@ -398,10 +469,9 @@ public final class MetalSparseContext {
         didOps = true
         if let event = device.makeSharedEvent() {
             event.label = "steel sparse unmap event"
-            var retained: (MTLSharedEvent, AnyObject)? = (event, keepAlive)
+            let hold = keepAlive
             event.notify(Self.sharedEventListener, atValue: 1) { _, _ in
-                retained = nil
-                _ = retained
+                withExtendedLifetime(hold) {}
             }
             sparseQueue.signalEvent(event, value: 1)
         }
@@ -419,11 +489,25 @@ public final class MetalSparseContext {
 @available(macOS 26.0, iOS 26.0, *)
 public final class MetalSparseBuffer {
     private final class DeferredRelease {
+        let context: MetalSparseContext?
         let buffer: MTLBuffer
         let batches: [MetalSparsePageBatch]
-        init(buffer: MTLBuffer, batches: [MetalSparsePageBatch]) {
+        let removeFromResidency: Bool
+        init(
+            context: MetalSparseContext? = nil,
+            buffer: MTLBuffer,
+            batches: [MetalSparsePageBatch],
+            removeFromResidency: Bool = false
+        ) {
+            self.context = context
             self.buffer = buffer
             self.batches = batches
+            self.removeFromResidency = removeFromResidency
+        }
+        deinit {
+            if removeFromResidency {
+                context?.removeResidencyAllocation(buffer)
+            }
         }
     }
 
@@ -458,9 +542,7 @@ public final class MetalSparseBuffer {
             throw MetalSparseError.bufferCreationFailed(name: label, bytes: aligned)
         }
         buffer.label = label
-        context.residencySet.addAllocation(buffer)
-        context.residencySet.commit()
-        context.residencySet.requestResidency()
+        context.addResidencyAllocation(buffer)
 
         self.mtlBuffer = buffer
         self.label = label
@@ -612,15 +694,23 @@ public final class MetalSparseBuffer {
     }
 
     deinit {
+        var deferredRemoval = false
         if mappedPages > 0 {
             let pagesToUnmap = 0..<mappedPages
             let released = batches
             batches = []
             BufferLedger.adjustResident(label, delta: -mappedPages * context.heaps.pageSizeBytes)
+            let removeHere = tailMappedStartPage == nil || tailBatches.isEmpty
+            deferredRemoval = removeHere
             context.unmapPages(
                 buffer: mtlBuffer,
                 pageRange: pagesToUnmap,
-                keepAlive: DeferredRelease(buffer: mtlBuffer, batches: released)
+                keepAlive: DeferredRelease(
+                    context: removeHere ? context : nil,
+                    buffer: mtlBuffer,
+                    batches: released,
+                    removeFromResidency: removeHere
+                )
             )
         }
         if let start = tailMappedStartPage, !tailBatches.isEmpty {
@@ -628,13 +718,20 @@ public final class MetalSparseBuffer {
             let released = tailBatches
             tailBatches = []
             BufferLedger.adjustResident(label, delta: -(totalPages - start) * context.heaps.pageSizeBytes)
+            deferredRemoval = true
             context.unmapPages(
                 buffer: mtlBuffer,
                 pageRange: start..<totalPages,
-                keepAlive: DeferredRelease(buffer: mtlBuffer, batches: released)
+                keepAlive: DeferredRelease(
+                    context: context,
+                    buffer: mtlBuffer,
+                    batches: released,
+                    removeFromResidency: true
+                )
             )
         }
-        context.residencySet.removeAllocation(mtlBuffer)
-        context.residencySet.commit()
+        if !deferredRemoval {
+            context.removeResidencyAllocation(mtlBuffer)
+        }
     }
 }

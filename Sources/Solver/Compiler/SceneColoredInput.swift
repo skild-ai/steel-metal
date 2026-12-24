@@ -53,14 +53,19 @@ extension SceneCompiler {
         func pose(_ source: ScenePose) -> ColoredSceneInput.Pose {
             .init(position: source.position, rotation: SIMD4(source.rotation.imag, source.rotation.real))
         }
-        input.bodies = description.bodies.enumerated().map { b, source in
+        input.bodies = try description.bodies.enumerated().map { b, source in
+            let effectiveGravityScale = source.gravityScale ?? (source.affectedByGravity ? 1.0 : 0.0)
+            if effectiveGravityScale != 0.0 && effectiveGravityScale != 1.0 {
+                throw ColoredSceneError.unsupported(
+                    "body \(b) (\(source.name)) has fractional gravityScale \(effectiveGravityScale), which is not supported by the colored solver")
+            }
             var body = ColoredSceneInput.Body(
                 mass: source.mass, inertia: source.inertia, centreOfMass: source.centerOfMass, pose: pose(bodyPose[b]))
             body.world = source.world
             body.passthroughTwist = source.passthrough?.twist
             body.kinematic = source.kinematic
             body.sourceGravity = source.sourceGravity
-            body.gravityDisabled = !source.affectedByGravity
+            body.gravityDisabled = effectiveGravityScale == 0.0
             body.linearDamping = source.linearDamping
             body.angularDamping = source.angularDamping ?? Double(solver.angularDamping)
             body.maxLinearSpeed = source.maxLinearSpeed ?? -1

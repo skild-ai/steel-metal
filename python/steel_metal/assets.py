@@ -141,8 +141,9 @@ def load(path: Union[str, os.PathLike], *, fixed_base: bool = False, scale: floa
 
     ``fixed_base`` welds a URDF root link (else it floats) or an MJCF model's
     first body (else as authored); ``scale`` multiplies every length.
-    ``world`` selects one local world of a Newton scene folder, including its shared scenery; a folder with
-    several worlds requires it. ``Sim(model, worlds=N)`` then replicates that world.
+    ``world`` optionally selects one local world of a Newton scene folder, including its shared scenery,
+    so ``Sim(model, worlds=N)`` replicates that world (and is required for ``solve_mode="colored"``).
+    Omitting ``world`` on a multi-world folder loads all worlds together for serial heterogeneous batching.
 
     ``lenient`` approximates unsupported features instead of raising
     ``UnsupportedFeatureError`` (each approximation is in ``import_report``)."""

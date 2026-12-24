@@ -5,6 +5,7 @@ import Foundation
 import Metal
 import Scene
 import Collision
+import Utils
 import simd
 
 /// The parameter block of one substep, as the kernels declare it (`StepParams` in Common.metal).
@@ -323,6 +324,12 @@ public final class ColoredSolver {
     var pick: (local: SIMD4<Float>, target: SIMD4<Float>)?
     /// Whether each world has its own model table: the first edit of one world separates them.
     var perWorldSceneFloats = false
+    let initialPerWorldSceneFloats: [Data]?
+    let initialPerWorldBuffers: [ColoredBuffer: [Data]]?
+    let sparseContext: AnyObject?
+    let sparseScratchBuffers: [AnyObject]
+    var sparseScratchMapped = false
+    let usesSharedMeshSDFBuffers: Bool
     /// The model tables last uploaded. Live edits write the uploaded tables in place and persist
     /// through any reset that loads the same tables.
     let meshSDFBuffers: [MTLBuffer]
@@ -339,7 +346,26 @@ public final class ColoredSolver {
 
     /// - Parameter keepsGPUWarm: hold the GPU at its working clock between frames (see
     ///   `GPUKeepWarm`). Without it a frame paced at display rate takes about three times longer.
-    public init(scene: ColoredPackedScene, device: MTLDevice, keepsGPUWarm: Bool = true, batchWorlds: Int = 1) throws {
+    public convenience init(
+        scene: ColoredPackedScene, device: MTLDevice, keepsGPUWarm: Bool = true, batchWorlds: Int = 1
+    ) throws {
+        try self.init(
+            scene: scene, device: device, keepsGPUWarm: keepsGPUWarm, batchWorlds: batchWorlds,
+            sharedQueue: nil, sharedSparseContext: nil, sharedMeshSDFBuffers: nil,
+            perWorldSceneFloats: nil, perWorldInitialBuffers: nil)
+    }
+
+    init(
+        scene: ColoredPackedScene,
+        device: MTLDevice,
+        keepsGPUWarm: Bool = true,
+        batchWorlds: Int = 1,
+        sharedQueue: MTLCommandQueue? = nil,
+        sharedSparseContext: AnyObject? = nil,
+        sharedMeshSDFBuffers: [MTLBuffer]? = nil,
+        perWorldSceneFloats: [Data]? = nil,
+        perWorldInitialBuffers: [ColoredBuffer: [Data]]? = nil
+    ) throws {
         precondition(MemoryLayout<StepParameters>.stride == 176, "StepParameters must match StepParams in Common.metal")
         var scene = scene
         // A smaller scan covers these articulations while leaving room for other worlds.
@@ -352,8 +378,25 @@ public final class ColoredSolver {
         guard batchWorlds > 0 else {
             throw ColoredSolverError.scene("independent batching requires a positive world count")
         }
+        let resolvedFloatPlanes = perWorldSceneFloats ?? scene.perWorldSceneFloats
+        if let resolvedFloatPlanes, batchWorlds > 1 {
+            guard resolvedFloatPlanes.count == batchWorlds else {
+                throw ColoredSolverError.scene("per-world scene float count (\(resolvedFloatPlanes.count)) must match batchWorlds (\(batchWorlds))")
+            }
+        }
+        let resolvedInitialBuffers = perWorldInitialBuffers ?? scene.perWorldInitialBuffers
+        if let resolvedInitialBuffers, batchWorlds > 1 {
+            for (key, planes) in resolvedInitialBuffers {
+                guard planes.count == batchWorlds else {
+                    throw ColoredSolverError.scene("per-world initial \(key.rawValue) count (\(planes.count)) must match batchWorlds (\(batchWorlds))")
+                }
+            }
+        }
         self.batchWorlds = batchWorlds
         self.scene = scene
+        self.initialPerWorldSceneFloats = batchWorlds > 1 ? resolvedFloatPlanes : nil
+        self.initialPerWorldBuffers = batchWorlds > 1 ? resolvedInitialBuffers : nil
+        self.perWorldSceneFloats = batchWorlds > 1 && resolvedFloatPlanes != nil
         hasFreeSpeedLimits = scene.constants["VLIM_FREE"] == 1
         if !scene.unsolvableGlobalArticulations.isEmpty {
             let ids = Array(scene.unsolvableGlobalArticulations.prefix(16))
@@ -385,10 +428,37 @@ public final class ColoredSolver {
             prepareInterval: prepareInterval, collisionInterval: nil,
             effectiveCollisionInterval: initEffectiveCollision, substeps: substeps,
             fallbackReason: initFallbackReason)
-        guard let queue = device.makeCommandQueue() else { throw ColoredSolverError.device("no command queue") }
-        self.queue = queue
-        queue.label = "steel colored step"
+        let resolvedQueue: MTLCommandQueue
+        if let sharedQueue, sharedQueue.device.registryID == device.registryID {
+            resolvedQueue = sharedQueue
+        } else {
+            guard let created = device.makeCommandQueue() else { throw ColoredSolverError.device("no command queue") }
+            created.label = "steel colored step"
+            resolvedQueue = created
+        }
+        self.queue = resolvedQueue
         keepWarm = keepsGPUWarm ? try GPUKeepWarm(device: device) : nil
+
+        var localSparseContext: AnyObject? = nil
+        var localSparseBuffers: [AnyObject] = []
+        // Enable placement-sparse private scratch for batched colored solvers sharing a
+        // MetalSparseContext (unless STEEL_SPARSE_COLORED=0), and keep single standalone
+        // ColoredSolver instances on shared storage unless opted in via STEEL_SPARSE_COLORED=1
+        // so diagnostic/test inspection of rawContacts stays readable on CPU.
+        let sparseEnv = ProcessInfo.processInfo.environment["STEEL_SPARSE_COLORED"]
+        let sparseEnabled = (sharedSparseContext != nil && sparseEnv != "0") || sparseEnv == "1"
+        if sparseEnabled, #available(macOS 26.0, iOS 26.0, *), MetalSparseContext.isSupported(on: device) {
+            if let existing = sharedSparseContext as? MetalSparseContext,
+               existing.device.registryID == device.registryID
+            {
+                existing.attach(to: resolvedQueue)
+                localSparseContext = existing
+            } else if let created = try? MetalSparseContext(device: device) {
+                created.attach(to: resolvedQueue)
+                localSparseContext = created
+            }
+        }
+
         var strides: [ObjectIdentifier: UInt64] = [:]
         func makeBuffer(_ length: Int, _ label: String, shared: Bool = false) throws -> MTLBuffer {
             guard length <= Int.max - 255 else { throw ColoredSolverError.device("buffer size overflow") }
@@ -405,14 +475,46 @@ public final class ColoredSolver {
             strides[ObjectIdentifier(buffer)] = shared ? 0 : UInt64(plane)
             return buffer
         }
+        func makeGPUOnlyScratchBuffer(_ length: Int, _ label: String) throws -> MTLBuffer {
+            guard length <= Int.max - 255 else { throw ColoredSolverError.device("buffer size overflow") }
+            let plane = (max(length, 1) + 255) / 256 * 256
+            let (total, overflow) = plane.multipliedReportingOverflow(by: batchWorlds)
+            guard !overflow, total <= device.maxBufferLength else {
+                throw ColoredSolverError.device("batched buffer exceeds device limit: \(label)")
+            }
+            if #available(macOS 26.0, iOS 26.0, *),
+               let ctx = localSparseContext as? MetalSparseContext,
+               total >= ctx.heaps.pageSizeBytes,
+               let sparse = try? ctx.makeBuffer(capacity: total, label: "colored sparse \(label)")
+            {
+                localSparseBuffers.append(sparse)
+                strides[ObjectIdentifier(sparse.mtlBuffer)] = UInt64(plane)
+                return sparse.mtlBuffer
+            }
+            return try makeBuffer(length, label, shared: false)
+        }
+        let sparseColoredBufferKeys: Set<ColoredBuffer> = [.pairs, .rawContacts, .sortScratch]
         for buffer in ColoredBuffer.allCases {
             guard let contents = scene.buffers[buffer] else {
                 throw ColoredSolverError.scene("the packed scene has no \(buffer.rawValue) buffer")
             }
-            buffers[buffer] = try makeBuffer(contents.size, buffer.rawValue, shared: buffer == .sceneFloats || buffer == .sceneWords)
+            if sparseColoredBufferKeys.contains(buffer) && contents.initial == nil {
+                buffers[buffer] = try makeGPUOnlyScratchBuffer(contents.size, buffer.rawValue)
+            } else {
+                let isShared = buffer == .sceneWords || (buffer == .sceneFloats && !self.perWorldSceneFloats)
+                buffers[buffer] = try makeBuffer(contents.size, buffer.rawValue, shared: isShared)
+            }
         }
-        meshSDFBuffers = try zip(scene.meshSDFBuffers, ["SDF shape headers", "SDF distance grids", "SDF samples"])
-            .map { try makeBuffer($0.0.size, $0.1, shared: true) }
+        if let sharedMeshSDFBuffers, sharedMeshSDFBuffers.count == scene.meshSDFBuffers.count {
+            meshSDFBuffers = sharedMeshSDFBuffers
+            for buffer in sharedMeshSDFBuffers { strides[ObjectIdentifier(buffer)] = 0 }
+            usesSharedMeshSDFBuffers = true
+            uploadedMeshSDF = scene.meshSDFBuffers
+        } else {
+            meshSDFBuffers = try zip(scene.meshSDFBuffers, ["SDF shape headers", "SDF distance grids", "SDF samples"])
+                .map { try makeBuffer($0.0.size, $0.1, shared: true) }
+            usesSharedMeshSDFBuffers = false
+        }
         func constant(_ name: String) throws -> Int {
             guard let value = scene.constants[name] else {
                 throw ColoredSolverError.scene("the packed scene has no constant \(name)")
@@ -420,7 +522,7 @@ public final class ColoredSolver {
             return Int(value)
         }
         jointResponse = try makeBuffer(max(try constant("ND") * constant("NDA"), 1) * 4, "joint response")
-        let candidates = try makeBuffer((1 + 8 * (try constant("MAXC"))) * 16, "contact candidates")
+        let candidates = try makeGPUOnlyScratchBuffer((1 + 8 * (try constant("MAXC"))) * 16, "contact candidates")
         motion = try makeBuffer(max(5 * (try constant("NB")), 1) * 16, "body motion")
         closureRows = try makeBuffer(max(try constant("NPIN"), 1) * constant("PINR") * 16, "closure rows")
         // Per-body scratch for scenes too large for threadgroup memory (Common.metal, BODY_SCRATCH).
@@ -433,7 +535,7 @@ public final class ColoredSolver {
             patches: scene.constants["PATCH"] == 1, torsion: scene.constants["TORS"] == 1,
             velocityIterations: try constant("VELITERS"), colors: try constant("NCOL")
         )
-        let responses = try makeBuffer(try constant("MAXC") * constant("RSP") * 16, "link responses")
+        let responses = try makeGPUOnlyScratchBuffer(try constant("MAXC") * constant("RSP") * 16, "link responses")
         let responseRecords = scene.constants["HAS_FREE_ARMATURE"] == 1 ? 6 : 3
         let bodyResponse = try makeBuffer(max(try constant("NB"), 1) * responseRecords * 16, "body responses")
         let jointRates = try makeBuffer(max(try constant("NDP"), 1) * 4, "joint rates")
@@ -441,7 +543,9 @@ public final class ColoredSolver {
         let solveScratch = try makeBuffer(2 * (try constant("NBP2")) * 16, "solve body scratch")
         let prepareScratch = try makeBuffer((bodySlots + linkSlots) * 4, "prepare body scratch")
         let colorScratch = try makeBuffer(bodySlots * (try constant("NCOLW")) * 4, "coloring masks")
-        let coloringWork = try makeBuffer(try constant("MAXC") * 16, "coloring work")
+        let coloringWork = try makeGPUOnlyScratchBuffer(try constant("MAXC") * 16, "coloring work")
+        sparseContext = localSparseContext
+        sparseScratchBuffers = localSparseBuffers
         // Two more words: the contacts a coloring round left uncolored, and whether the coloring is finished.
         let countScratch = try makeBuffer((bodySlots + 2) * 4, "coloring counts")
         parameters = try makeBuffer(
@@ -1109,6 +1213,114 @@ public final class ColoredSolver {
         if sched.prepLast { prepBlockCount += 1 }
     }
 
+    /// Whether GPU-only contact/response scratch buffers are backed by Metal 4 placement sparse heaps.
+    package var usesSparseScratch: Bool { !sparseScratchBuffers.isEmpty }
+
+    /// Physical bytes currently mapped across this solver's placement sparse scratch buffers.
+    package var sparseResidentBytes: Int {
+        guard #available(macOS 26.0, iOS 26.0, *) else { return 0 }
+        return sparseScratchBuffers.reduce(0) { sum, obj in
+            sum + ((obj as? MetalSparseBuffer)?.residentBytes ?? 0)
+        }
+    }
+
+    /// Virtual bytes reserved across this solver's placement sparse scratch buffers.
+    package var sparseVirtualBytes: Int {
+        guard #available(macOS 26.0, iOS 26.0, *) else { return 0 }
+        return sparseScratchBuffers.reduce(0) { sum, obj in
+            sum + ((obj as? MetalSparseBuffer)?.virtualLength ?? 0)
+        }
+    }
+
+    /// Lazily maps sparse scratch pages on the shared `MetalSparseContext` without flushing
+    /// the sparse queue event yet (so multi-queue orchestrators can flush once for all buckets).
+    package func ensureSparseScratchPagesMapped() throws {
+        guard #available(macOS 26.0, iOS 26.0, *),
+              !sparseScratchBuffers.isEmpty,
+              !sparseScratchMapped else { return }
+        for obj in sparseScratchBuffers {
+            if let sparse = obj as? MetalSparseBuffer {
+                try sparse.map(until: sparse.virtualCapacity)
+            }
+        }
+        sparseScratchMapped = true
+    }
+
+    /// Lazily maps sparse scratch pages before GPU work and synchronizes sparse queue mappings.
+    package func ensureSparseScratchMapped(for commandBuffer: MTLCommandBuffer) throws {
+        guard #available(macOS 26.0, iOS 26.0, *),
+              let ctx = sparseContext as? MetalSparseContext,
+              !sparseScratchBuffers.isEmpty else { return }
+        try ensureSparseScratchPagesMapped()
+        ctx.syncBeforeSubmit(to: commandBuffer)
+    }
+
+    /// Ensures active sparse placement heaps are resident on an external queue's compute encoder.
+    package func useSparseHeaps(on encoder: MTLComputeCommandEncoder) {
+        guard #available(macOS 26.0, iOS 26.0, *),
+              let ctx = sparseContext as? MetalSparseContext,
+              !sparseScratchBuffers.isEmpty else { return }
+        ctx.useActiveHeaps(on: encoder)
+    }
+
+    /// Releases physical sparse scratch pages back to the shared heap pool when idle.
+    package func releaseSparseScratch() {
+        waitUntilIdle()
+        guard #available(macOS 26.0, iOS 26.0, *), sparseScratchMapped else { return }
+        for obj in sparseScratchBuffers {
+            if let sparse = obj as? MetalSparseBuffer {
+                sparse.unmapTail(downTo: 0)
+            }
+        }
+        sparseScratchMapped = false
+    }
+
+    /// Encodes one full frame of this solver into a caller-supplied command buffer (and optional
+    /// compute encoder), advancing frame clocks and observations without committing.
+    package func encodeFrame(
+        into commandBuffer: MTLCommandBuffer,
+        encoder existingEncoder: MTLComputeCommandEncoder? = nil,
+        useExternalQueueHeaps: Bool = false,
+        syncSparseEvent: Bool = true
+    ) throws {
+        try validateAmortizationIntervals()
+        try checkStepCapacity()
+        if syncSparseEvent {
+            try ensureSparseScratchMapped(for: commandBuffer)
+        } else {
+            try ensureSparseScratchPagesMapped()
+        }
+        let encoder: MTLComputeCommandEncoder
+        let ownsEncoder: Bool
+        if let existingEncoder {
+            encoder = existingEncoder
+            ownsEncoder = false
+        } else {
+            guard let created = commandBuffer.makeComputeCommandEncoder() else {
+                throw ColoredSolverError.device("no compute command encoder")
+            }
+            created.label = "colored step"
+            encoder = created
+            ownsEncoder = true
+        }
+        if useExternalQueueHeaps {
+            useSparseHeaps(on: encoder)
+        }
+        chooseDispatchSizes()
+        let block = frame % (Self.framesInFlight + 1)
+        for substep in 0..<substeps {
+            let slot = block * ColoredScenePacker.Capacity.substeps + substep
+            encodeSubstep(substep, parameterBuffer: parameters, parameterSlot: slot, into: encoder)
+        }
+        if ownsEncoder {
+            encoder.endEncoding()
+        }
+        recordObservationClock()
+        frame += 1
+        phase += frameDuration
+        time += frameDuration
+    }
+
     /// Encodes and commits one frame; returns without waiting for the GPU. Blocks only when the
     /// GPU is already `framesInFlight` frames behind.
     ///
@@ -1124,7 +1336,17 @@ public final class ColoredSolver {
             inFlight.signal()
             throw error
         }
-        guard let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder() else {
+        guard let commands = queue.makeCommandBuffer() else {
+            inFlight.signal()
+            throw ColoredSolverError.device("no command buffer")
+        }
+        do {
+            try ensureSparseScratchMapped(for: commands)
+        } catch {
+            inFlight.signal()
+            throw error
+        }
+        guard let encoder = commands.makeComputeCommandEncoder() else {
             inFlight.signal()
             throw ColoredSolverError.device("no command buffer")
         }
@@ -1181,8 +1403,11 @@ public final class ColoredSolver {
             writeParameters(slot: slot, substep: substep)
             substepCount += 1
             for dispatch in dispatches where runs(dispatch.stage, inSubstep: substep) {
-                guard let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder()
-                else {
+                guard let commands = queue.makeCommandBuffer() else {
+                    throw ColoredSolverError.device("no command buffer")
+                }
+                try ensureSparseScratchMapped(for: commands)
+                guard let encoder = commands.makeComputeCommandEncoder() else {
                     throw ColoredSolverError.device("no command buffer")
                 }
                 encode(dispatch, substep: substep, parameterSlot: slot, into: encoder)

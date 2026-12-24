@@ -133,16 +133,26 @@ kernel void steel_prop_prepare_classify(constant Params& P [[buffer(0)]],
                                         const device int* artDofStart [[buffer(26)]],
                                         const device int* artDofCount [[buffer(27)]],
                                         device int* rowsByArticulation [[buffer(28)]],
+#if STEEL_HETEROGENEOUS_WORLDS
+                                        const device int* worldArtStart [[buffer(30)]],
+#endif
                                         uint w [[thread_position_in_grid]]) {
     if (w >= P.worldCount || steel_sparse_aborted(P))
         return;
     const int m = min(rowCount[w], int(P.mappedMaxRows));
     int bodies = 0;
     device int4* list = bodyList + w * 2 * MAX_ROWS;
+#if STEEL_HETEROGENEOUS_WORLDS
+    const int firstArt = worldArtStart[w];
+    const int artCount = worldArtStart[w + 1] - firstArt;
+    const int artStride = STEEL_MAX_WORLD_ARTS;
+#else
     const int artCount = int(P.articulationCount / P.worldCount);
-    device int* starts = rowsByArticulation + w * steel_prop_rows_by_art_stride(artCount);
-    device int* entries = starts + artCount + 1;
     const int firstArt = int(w) * artCount;
+    const int artStride = artCount;
+#endif
+    device int* starts = rowsByArticulation + w * steel_prop_rows_by_art_stride(artStride);
+    device int* entries = starts + artStride + 1;
 
     // Fast single-pass path for single-body free-rigid worlds (e.g. nut_bolt_sdf):
     // every row belongs to articulation `firstArt` and at most one body, avoiding all
@@ -428,7 +438,8 @@ inline void steel_prop_apply_rows(uint w,
                                   uint worlds,
                                   int dofBase,
                                   int nD,
-                                  int artCount,
+                                  int firstArt,
+                                  int artStride,
                                   uint tid,
                                   uint threads,
                                   const device float* rowY,
@@ -437,9 +448,8 @@ inline void steel_prop_apply_rows(uint w,
                                   const device int* dofArticulation,
                                   const device int* artDofStart,
                                   ScalePtr scales) {
-    const device int* starts = rowsByArticulation + w * steel_prop_rows_by_art_stride(artCount);
-    const device int* entries = starts + artCount + 1;
-    const int firstArt = int(w) * artCount;
+    const device int* starts = rowsByArticulation + w * steel_prop_rows_by_art_stride(artStride);
+    const device int* entries = starts + artStride + 1;
     const uint base = w * MAX_ROWS;
     for (int d = int(tid); d < nD; d += int(threads)) {
         const int globalArt = dofArticulation[dofBase + d];
@@ -675,6 +685,10 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
                              const device int* rowsByArticulation [[buffer(23)]],
                              const device int* dofArticulation [[buffer(24)]],
                              const device int* artDofStart [[buffer(25)]],
+#if STEEL_HETEROGENEOUS_WORLDS
+                             const device int* worldDofStart [[buffer(26)]],
+                             const device int* worldArtStart [[buffer(27)]],
+#endif
                              uint w [[threadgroup_position_in_grid]],
                              uint tid [[thread_position_in_threadgroup]],
                              uint threads [[threads_per_threadgroup]],
@@ -690,9 +704,17 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
     const int m = min(rowCount[w], int(P.mappedMaxRows));
     if (m == 0)
         return;
+#if STEEL_HETEROGENEOUS_WORLDS
+    const int dofBase = worldDofStart[w];
+    const int nD = worldDofStart[w + 1] - dofBase;
+    const int firstArt = worldArtStart[w];
+    const int artStride = STEEL_MAX_WORLD_ARTS;
+#else
     const int nD = int(P.dofCount / P.worldCount);
-    const int artCount = int(P.articulationCount / P.worldCount);
     const int dofBase = int(w) * nD;
+    const int artStride = int(P.articulationCount / P.worldCount);
+    const int firstArt = int(w) * artStride;
+#endif
     device float* vDev = vOut + dofBase;
     const uint base = w * MAX_ROWS;
     const uint plane = P.worldCount * MAX_ROWS;
@@ -792,14 +814,14 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
         if (useTGV) {
             if (useTGLambda) {
                 SteelPropLambdasTG lamTG = {sLambda, base};
-                steel_prop_apply_rows(w, P.worldCount, dofBase, nD, artCount, tid, threads, rowY, sV,
+                steel_prop_apply_rows(w, P.worldCount, dofBase, nD, firstArt, artStride, tid, threads, rowY, sV,
                                       rowsByArticulation, dofArticulation, artDofStart, lamTG);
             } else {
-                steel_prop_apply_rows(w, P.worldCount, dofBase, nD, artCount, tid, threads, rowY, sV,
+                steel_prop_apply_rows(w, P.worldCount, dofBase, nD, firstArt, artStride, tid, threads, rowY, sV,
                                       rowsByArticulation, dofArticulation, artDofStart, rowLambda);
             }
         } else {
-            steel_prop_apply_rows(w, P.worldCount, dofBase, nD, artCount, tid, threads, rowY, vDev,
+            steel_prop_apply_rows(w, P.worldCount, dofBase, nD, firstArt, artStride, tid, threads, rowY, vDev,
                                   rowsByArticulation, dofArticulation, artDofStart, rowLambda);
         }
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
@@ -1123,10 +1145,10 @@ kernel void steel_prop_solve(constant Params& P [[buffer(0)]],
             if (anyDelta != 0u) {
                 // Tree propagation: this sweep's impulse change with the exact response.
                 if (useTGAll) {
-                    steel_prop_apply_rows(w, P.worldCount, dofBase, nD, artCount, tid, threads, rowY, sV,
+                    steel_prop_apply_rows(w, P.worldCount, dofBase, nD, firstArt, artStride, tid, threads, rowY, sV,
                                           rowsByArticulation, dofArticulation, artDofStart, lambdaStart);
                 } else {
-                    steel_prop_apply_rows(w, P.worldCount, dofBase, nD, artCount, tid, threads, rowY, vDev,
+                    steel_prop_apply_rows(w, P.worldCount, dofBase, nD, firstArt, artStride, tid, threads, rowY, vDev,
                                           rowsByArticulation, dofArticulation, artDofStart, lambdaStart);
                 }
                 threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);

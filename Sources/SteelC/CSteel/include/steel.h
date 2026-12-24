@@ -97,7 +97,11 @@
  * free_rigid_rolling_friction from steel_sim_desc.
  *
  * Version 13 (from 12): replaced contact_regularization with contact_hertz
- * and contact_damping_ratio in steel_sim_desc (184 bytes on 64-bit Apple platforms).
+ * and contact_damping_ratio in steel_sim_desc (184 bytes on 64-bit Apple platforms),
+ * and added heterogeneous multi-world batching support: steel_bucket_info,
+ * steel_sim_create_heterogeneous, steel_sim_is_homogeneous, steel_sim_world_offsets,
+ * steel_sim_bucket_count, steel_sim_bucket_info, steel_sim_bucket_buffer, and
+ * steel_sim_set_bucket_inputs.
  * Recompile C clients and check steel_abi_version() before initializing any descriptors.
  */
 #ifndef STEEL_H
@@ -800,6 +804,70 @@ typedef struct steel_memory_usage {
 } steel_memory_usage;
 
 steel_status steel_sim_memory_usage(const steel_sim* sim, steel_memory_usage* out);
+
+/* ------------------------------------------------ heterogeneous batching --- */
+
+typedef struct steel_bucket_info {
+    uint32_t struct_size;
+    uint32_t bucket_index;
+    uint32_t world_count;
+    uint32_t is_pure_homogeneous;
+    uint32_t coords_per_world; /* 0 when heterogeneous CSR bucket */
+    uint32_t dofs_per_world;   /* 0 when heterogeneous CSR bucket */
+    uint32_t links_per_world;  /* 0 when heterogeneous CSR bucket */
+    uint32_t total_coords;
+    uint32_t total_dofs;
+    uint32_t total_links;
+} steel_bucket_info;
+
+/* Create a heterogeneous multi-world simulation by combining `num_models` model handles,
+   each replicated `counts[i]` times (`counts == NULL` means 1 copy of each model).
+   Worlds are automatically partitioned into pure homogeneous buckets and size/capability-tiered
+   heterogeneous CSR buckets sharing one Metal command queue, placement sparse heap pool, and
+   deduplicated collision assets. `desc->worlds` is ignored and replaced by sum(counts). */
+steel_status steel_sim_create_heterogeneous(
+    const steel_model* const* models,
+    const uint32_t* counts,
+    uint32_t num_models,
+    const steel_sim_desc* desc,
+    steel_sim** out);
+
+/* Nonzero when every world shares uniform coords/dofs/links widths (rectangular buffers). */
+uint32_t steel_sim_is_homogeneous(const steel_sim* sim);
+
+/* Per-world CSR offsets in original user world order (length `worlds + 1`).
+   Any output pointer may be NULL to skip it. Works for both homogeneous and heterogeneous sims. */
+steel_status steel_sim_world_offsets(
+    const steel_sim* sim,
+    uint32_t* coord_start,
+    uint32_t* dof_start,
+    uint32_t* body_start,
+    uint32_t count);
+
+/* Number of execution buckets (1 for homogeneous sims, >= 1 for heterogeneous batched sims). */
+uint32_t steel_sim_bucket_count(const steel_sim* sim);
+
+/* Metadata and optional original user world IDs (length `out->world_count`) of bucket `bucket_idx`. */
+steel_status steel_sim_bucket_info(
+    const steel_sim* sim,
+    uint32_t bucket_idx,
+    steel_bucket_info* out,
+    uint32_t* world_ids,
+    uint32_t world_ids_capacity);
+
+/* Zero-copy Metal buffer view for a specific execution bucket: rectangular `[W_k, width]` for
+   pure homogeneous buckets, ragged CSR `[total]` for heterogeneous CSR buckets. */
+steel_status steel_sim_bucket_buffer(
+    steel_sim* sim,
+    uint32_t bucket_idx,
+    steel_buffer_id id,
+    steel_buffer* out);
+
+/* Select whether per-bucket input views (enabled != 0) or unified input views (enabled == 0,
+   default) supply controls when bucket and unified buffers are separate. When enabled != 0,
+   stepping skips unified control scatter so writes to per-bucket control buffers are preserved;
+   when enabled == 0, non-aliased per-bucket input views are read-only. */
+steel_status steel_sim_set_bucket_inputs(steel_sim* sim, uint8_t enabled);
 
 #ifdef __cplusplus
 }

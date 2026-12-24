@@ -65,9 +65,12 @@ extension SteelShape {
 extension SteelModel {
     func patchBodies(world: Int) -> [Int32: (radius: Float, count: Int)] {
         let n = contactBodyOfShape.count
-        let base = contactPatchLeaves.count == n ? 0 : world * n
+        let base = (contactBodyOfShapeIsGlobal || contactPatchLeaves.count == n) ? 0 : world * n
         var bodies: [Int32: (radius: Float, count: Int)] = [:]
         for (i, owner) in contactBodyOfShape.enumerated() where owner >= 0 {
+            if contactBodyOfShapeIsGlobal, Int(owner) < bodyWorld.count, Int(bodyWorld[Int(owner)]) != world {
+                continue
+            }
             let leaf = contactPatchLeaves[base + i]
             var summary = bodies[owner] ?? (0, 0)
             if leaf.radius > 0 { summary.radius = max(summary.radius, simd_length(leaf.center) + leaf.radius) }
@@ -106,6 +109,26 @@ extension SteelModel {
     /// primitive and coefficient. Zero radius marks a body without shape geometry.
     mutating func preparePatchLeafDefaults() {
         guard contactPatchLeaves.isEmpty else { return }
+        if contactBodyOfShapeIsGlobal {
+            contactPatchLeaves = contactBodyOfShape.enumerated().map { s, owner in
+                var leaf = SteelContactPatchLeaf(center: .zero, radius: 0, dynamicFriction: 0)
+                if owner >= 0, Int(owner) < bodyCount {
+                    let b = Int(owner)
+                    leaf.radius = bodyShape[b].patchRadius
+                    if case .sphere = bodyShape[b] { leaf.isSphere = true }
+                    if case .box(let half) = bodyShape[b] { leaf.boxHalfExtents = half }
+                    leaf.dynamicFriction = bodyFriction[b]
+                } else if owner == -1 {
+                    leaf.radius = 1e6
+                    leaf.dynamicFriction = groundFriction
+                }
+                if contactReductionMaterials.indices.contains(s) {
+                    leaf.dynamicFriction = contactReductionMaterials[s].dynamicFriction
+                }
+                return leaf
+            }
+            return
+        }
         let perWorld = bodyCount / worldCount
         contactPatchLeaves = (0..<worldCount).flatMap { w in
             contactBodyOfShape.enumerated().map { s, owner in
@@ -144,7 +167,10 @@ extension SteelModel {
             throw SteelConfigurationError.unsupported("contact shape sources require a nonnegative int32 ID for every stream leaf")
         }
         guard !contactPatchLeaves.isEmpty else { return }
-        guard n > 0, contactPatchLeaves.count == n || (contactPatchLeaves.count % n == 0 && contactPatchLeaves.count / n == worldCount),
+        let validCount = contactBodyOfShapeIsGlobal
+            ? (contactPatchLeaves.count == n)
+            : (contactPatchLeaves.count == n || (contactPatchLeaves.count % n == 0 && contactPatchLeaves.count / n == worldCount))
+        guard n > 0, validCount,
               contactPatchLeaves.allSatisfy({ leaf in
                   leaf.radius >= 0 && (simd_length(leaf.center) + leaf.radius).isFinite
                       && leaf.dynamicFriction.isFinite && leaf.dynamicFriction >= 0
@@ -172,10 +198,11 @@ extension SteelMetalSolver {
         guard externalPatchLeafSupport == nil, n > 0,
               options.frictionModel.usesPersistentPatches else { return }
         let width = 2 * MemoryLayout<SIMD4<Float>>.stride
-        guard n <= device.maxBufferLength / width / model.worldCount else {
+        let worldMultiplier = model.contactBodyOfShapeIsGlobal ? 1 : model.worldCount
+        guard n <= device.maxBufferLength / width / worldMultiplier else {
             throw SteelConfigurationError.unsupported("external friction patch support exceeds Metal's maximum buffer size")
         }
-        let bytes = n * width * model.worldCount
+        let bytes = n * width * worldMultiplier
         guard let buffer = device.makeBuffer(length: bytes, options: .storageModeShared) else {
             throw SteelMetalRunError.scratchAllocationFailed(name: "external friction patch support", bytes: bytes)
         }
@@ -186,10 +213,39 @@ extension SteelMetalSolver {
         model.preparePatchLeafDefaults()
         bModel["patchLeafSupport"] = buffer
         bModel["externalPatchBodyRadius"] = radii
-        if model.contactPatchLeaves.count == n, model.nonCollidingPatchRadii.isEmpty {
+        if model.contactBodyOfShapeIsGlobal {
+            refreshGlobalExternalPatchLeaves()
+        } else if model.contactPatchLeaves.count == n, model.nonCollidingPatchRadii.isEmpty {
             refreshExternalPatchWorld(0, copies: model.worldCount)
         } else {
             for w in 0..<model.worldCount { refreshExternalPatchWorld(w) }
+        }
+    }
+
+    private func refreshGlobalExternalPatchLeaves() {
+        guard let buffer = externalPatchLeafSupport, let radii = externalPatchBodyRadius else { return }
+        let packed = buffer.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        let builtin = bModel["bodyRadius"]!.contents().assumingMemoryBound(to: Float.self)
+        let envelope = radii.contents().assumingMemoryBound(to: Float.self)
+        var bodies: [Int32: (radius: Float, count: Int)] = [:]
+        for (i, owner) in model.contactBodyOfShape.enumerated() where owner >= 0 && Int(owner) < model.bodyCount {
+            let leaf = model.contactPatchLeaves[i]
+            var summary = bodies[owner] ?? (0, 0)
+            if leaf.radius > 0 { summary.radius = max(summary.radius, simd_length(leaf.center) + leaf.radius) }
+            summary.count += 1
+            bodies[owner] = summary
+        }
+        for (owner, body) in bodies {
+            let index = Int(owner)
+            envelope[index] = model.patchRadius(body: index, active: body.radius > 0 ? body.radius : builtin[index])
+        }
+        for (i, owner) in model.contactBodyOfShape.enumerated() {
+            let leaf = model.contactPatchLeaves[i]
+            let source = model.contactShapeSources.isEmpty ? i : model.contactShapeSources[i]
+            let radius = owner >= 0 && Int(owner) < model.bodyCount ? envelope[Int(owner)] : 0
+            packed[2 * i] = SIMD4(leaf.center, leaf.radius)
+            packed[2 * i + 1] = SIMD4(leaf.dynamicFriction, radius, Float(bitPattern: UInt32(source)),
+                                       (bodies[owner]?.count ?? 0) > 1 ? 1 : 0)
         }
     }
 

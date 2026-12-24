@@ -48,6 +48,9 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
                                          device int* blkStatus [[buffer(21)]],
                                          const device uint* rowSolveAux [[buffer(22)]],
                                          device ulong* blkPatchMask [[buffer(23)]],
+#if STEEL_HETEROGENEOUS_WORLDS
+                                         const device int* worldDofStart [[buffer(24)]],
+#endif
                                          threadgroup float* sDense [[threadgroup(0)]],
                                          uint w [[threadgroup_position_in_grid]],
                                          uint lane [[thread_index_in_simdgroup]],
@@ -71,8 +74,13 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
 #endif
     const uint rowBase = w * MAX_ROWS;
     const uint normBase = P.worldCount * MAX_ROWS + rowBase;
+#if STEEL_HETEROGENEOUS_WORLDS
+    const int dofBase = worldDofStart[w];
+    const int nD = worldDofStart[w + 1] - dofBase;
+#else
     const int nD = int(P.dofCount / P.worldCount);
     const int dofBase = int(w) * nD;
+#endif
 
     threadgroup int candRow[PINCH_KMAX];
     threadgroup int candFlag[PINCH_KMAX];
@@ -475,7 +483,11 @@ kernel void steel_pinch_detect_and_build(constant Params& P [[buffer(0)]],
         return;
 
     // 5. Assemble exact Delassus matrix G = J Y in parallel across all simdgroups, then compute Lipschitz L.
+#if STEEL_HETEROGENEOUS_WORLDS
+    const int denseStride = max(STEEL_MAX_WORLD_DOFS, 2 * int(BLOCK_DOFS));
+#else
     const int denseStride = max(nD, 2 * int(BLOCK_DOFS));
+#endif
     threadgroup float* myDense = sDense + int(sg) * denseStride;
 #if STEEL_FACTOR_ROWS
     if (sg > 0) {
@@ -578,6 +590,9 @@ kernel void steel_pinch_solve(constant Params& P [[buffer(0)]],
                               const device float* blkL [[buffer(18)]],
                               const device float* blkG [[buffer(19)]],
                               const device ulong* blkPatchMask [[buffer(20)]],
+#if STEEL_HETEROGENEOUS_WORLDS
+                              const device int* worldDofStart [[buffer(21)]],
+#endif
                               threadgroup float* sV [[threadgroup(0)]],
                               uint w [[threadgroup_position_in_grid]],
                               uint lane [[thread_index_in_simdgroup]]) {
@@ -587,8 +602,13 @@ kernel void steel_pinch_solve(constant Params& P [[buffer(0)]],
     if (ng <= 0)
         return;
 
+#if STEEL_HETEROGENEOUS_WORLDS
+    const int dofBase = worldDofStart[w];
+    const int nD = worldDofStart[w + 1] - dofBase;
+#else
     const int nD = int(P.dofCount / P.worldCount);
     const int dofBase = int(w) * nD;
+#endif
     const uint rowBase = w * MAX_ROWS;
 
     for (int d = int(lane); d < nD; d += 32)

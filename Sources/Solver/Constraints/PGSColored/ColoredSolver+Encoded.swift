@@ -583,6 +583,7 @@ extension ColoredSolver {
         }
 
         chooseDispatchSizes()
+        try ensureSparseScratchMapped(for: commandBuffer)
 
         do {
             var globalIndex = 0
@@ -591,6 +592,7 @@ extension ColoredSolver {
                     throw ColoredSolverError.device("no compute command encoder")
                 }
                 encoder.label = "colored encoded step"
+                useSparseHeaps(on: encoder)
                 for chunk in frames {
                     substeps = chunk
                     frameDuration = Double(chunk) * Double(dt)
@@ -615,6 +617,7 @@ extension ColoredSolver {
                             throw ColoredSolverError.device("no compute command encoder")
                         }
                         encoder.label = "colored substep \(globalIndex)"
+                        useSparseHeaps(on: encoder)
                         encodeSubstep(
                             localSubstep, parameterBuffer: parameterBuffer,
                             parameterSlot: globalIndex, into: encoder)

@@ -116,6 +116,48 @@ public struct RigidContactBinding {
         self.filter = replicatedFilter
     }
 
+    /// Build a contact binding directly from a pre-assembled multi-world `PhysicsScene` whose worlds
+    /// may have distinct shapes, convex hulls, `MeshSDF`s, primitive sizes, materials, body counts,
+    /// or compound-shape decompositions.
+    public init(
+        heterogeneousScene: PhysicsScene,
+        bodyTargets: [Int],
+        identities: [RigidContactShapeIdentity],
+        worldOrigins: [F3],
+        filter: RigidCollisionFilter = RigidCollisionFilter(),
+        worldCount: Int
+    ) throws {
+        guard worldCount >= 1 else {
+            throw CollisionConfigurationError.invalidLayout("a binding needs at least one world")
+        }
+        guard worldOrigins.count == worldCount else {
+            throw CollisionConfigurationError.invalidLayout("worldOrigins count (\(worldOrigins.count)) must match worldCount (\(worldCount))")
+        }
+        guard bodyTargets.allSatisfy({ $0 == -1 || heterogeneousScene.bodies.indices.contains($0) }) else {
+            throw CollisionConfigurationError.invalidLayout("a solver body target exceeds heterogeneous collision scene bodies")
+        }
+        // Validate identities and filter up front so bad mappings fail eagerly.
+        _ = try ContactExportLayout(identities: identities, worldOrigins: worldOrigins, scene: heterogeneousScene)
+        if case .newton(let groups) = filter.groupRule, groups.count != heterogeneousScene.colliders.count {
+            throw CollisionConfigurationError.invalidLayout(
+                "Newton groups need one entry per collider (\(groups.count) for \(heterogeneousScene.colliders.count))")
+        }
+        for pair in filter.excludedShapePairs {
+            guard pair.x != pair.y,
+                  heterogeneousScene.colliders.indices.contains(Int(pair.x)),
+                  heterogeneousScene.colliders.indices.contains(Int(pair.y))
+            else {
+                throw CollisionConfigurationError.invalidLayout("shape filter pair \(pair) is out of range")
+            }
+        }
+        self.scene = heterogeneousScene
+        self.bodyTargets = bodyTargets
+        self.identities = identities
+        self.worldOrigins = worldOrigins
+        self.filter = filter
+        self.worldCount = worldCount
+    }
+
     /// The CPU producer (the oracle), configured with the export identities.
     public func makeCPUProducer() throws -> RigidContactCPUProducer {
         let producer = try RigidContactCPUProducer(scene: scene, filter: filter)
@@ -131,11 +173,27 @@ public struct RigidContactBinding {
         contactPairBudget: Int? = nil, device: MTLDevice? = nil, broadPhase: RigidBroadPhase = .automatic,
         reuseStationaryContacts: Bool = false
     ) throws -> RigidContactGPUProducer {
+        try makeGPUProducer(
+            maxPairsPerBody: maxPairsPerBody, maxContactPairsPerBody: maxContactPairsPerBody,
+            contactPairBudget: contactPairBudget, device: device, broadPhase: broadPhase,
+            reuseStationaryContacts: reuseStationaryContacts,
+            sharedQueue: nil, sharedSparseContext: nil, sharedAssets: nil)
+    }
+
+    /// Package overload accepting shared queue, Metal 4 sparse context, and deduplicated geometry assets.
+    package func makeGPUProducer(
+        maxPairsPerBody: Int = Self.defaultMaxPairsPerBody, maxContactPairsPerBody: Int = 12,
+        contactPairBudget: Int? = nil, device: MTLDevice? = nil, broadPhase: RigidBroadPhase = .automatic,
+        reuseStationaryContacts: Bool = false,
+        sharedQueue: MTLCommandQueue?, sharedSparseContext: AnyObject?,
+        sharedAssets: RigidContactGPUProducer.SharedAssetsBinding?
+    ) throws -> RigidContactGPUProducer {
         let layout = try identities.map { try ContactExportLayout(identities: $0, worldOrigins: worldOrigins, scene: scene) }
         let producer = try RigidContactGPUProducer(
             scene: scene, device: device, maxPairsPerBody: maxPairsPerBody,
             maxContactPairsPerBody: maxContactPairsPerBody, contactPairBudget: contactPairBudget, filter: filter,
-            exportLayout: layout, reuseStationaryContacts: reuseStationaryContacts)
+            exportLayout: layout, reuseStationaryContacts: reuseStationaryContacts,
+            sharedQueue: sharedQueue, sharedSparseContext: sharedSparseContext, sharedAssets: sharedAssets)
         if let layout {
             try producer.configureRigidContactExport(shapes: layout.identities, worldOrigins: layout.worldOrigins, broadPhase: broadPhase)
         } else if broadPhase == .precomputed {

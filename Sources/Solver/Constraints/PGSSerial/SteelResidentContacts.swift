@@ -77,7 +77,7 @@ final class SteelResidentContactGuard {
         parameters = Parameters(
             worlds: UInt32(worldCount), capacity: UInt32(solver.capacity.maxContactPairsPerWorld),
             sourceCapacity: 0, shapes: UInt32(model.contactBodyOfShape.count),
-            bodiesPerWorld: UInt32(model.bodyCount / max(worldCount, 1)),
+            bodiesPerWorld: model.contactBodyOfShapeIsGlobal ? 0 : UInt32(model.bodyCount / max(worldCount, 1)),
             producerFailures: producerFailures == nil ? 0 : 1, pad0: 0, pad1: 0)
     }
 

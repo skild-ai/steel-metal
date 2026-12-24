@@ -194,7 +194,7 @@ final class SteelModelBuilder {
     private(set) var links: [SteelLinkRecord] = []
     private(set) var shapes: [SteelShapeRecord] = []
     private(set) var filters: [(Int, Int)] = []
-    private var freeArmatures: [Int: [Float]] = [:]
+    var freeArmatures: [Int: [Float]] = [:]
     let names = SteelNameTable()
     private var linkNames: [String: Int] = [:]
     var gravity = SIMD3<Float>(0, 0, -9.81)
@@ -767,27 +767,50 @@ final class SteelSimulation {
     let dt: Float
     private enum Backend {
         case serial(SteelResidentSolver, contacts: steel_contacts)
+        case batched(SteelBatchedResidentSolver, contacts: steel_contacts)
         case colored(SteelColoredSimulation)
     }
     private let backend: Backend
     let endpointHistory = SteelEndpointHistory()
     let articulatedResponse: SteelArticulatedContactResponse
     private let observables: SteelObservables
+    var useBucketInputs: Bool = false
+
+    var totalDofs: Int {
+        batched?.unifiedState.totalDofs ?? (worlds * dofsPerWorld)
+    }
+
+    func setBucketInputs(_ enabled: Bool) throws {
+        try synchronize()
+        useBucketInputs = enabled
+    }
 
     var colored: SteelColoredSimulation? {
         if case .colored(let solver) = backend { return solver }
         return nil
     }
+    var batched: SteelBatchedResidentSolver? {
+        if case .batched(let solver, _) = backend { return solver }
+        return nil
+    }
     var resident: SteelResidentSolver {
         get throws {
-            guard case .serial(let serial, _) = backend else { throw Self.unsupportedColored("this operation") }
-            return serial
+            switch backend {
+            case .serial(let serial, _): return serial
+            case .batched(let batched, _):
+                if batched.buckets.count == 1 && batched.unifiedState.isZeroCopyAlias {
+                    return batched.buckets[0].residentSolver
+                }
+                throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED), "this operation requires a single-bucket homogeneous simulation")
+            case .colored:
+                throw Self.unsupportedColored("this operation")
+            }
         }
     }
 
     var contactPipeline: steel_contacts {
         switch backend {
-        case .serial(_, let contacts): return contacts
+        case .serial(_, let contacts), .batched(_, let contacts): return contacts
         case .colored: return steel_contacts(STEEL_CONTACTS_COLORED)
         }
     }
@@ -871,6 +894,11 @@ final class SteelSimulation {
             else { throw Self.unsupportedColored("serial contact and row capacities") }
             let model: SteelModel
             if let imported = builder.imported {
+                if imported.description.worldCount > 1 {
+                    throw SteelCError.invalid(
+                        "scene has \(imported.description.worldCount) worlds; pass world=0..<\(imported.description.worldCount) "
+                            + "when loading for solve_mode='colored', or use solve_mode='serial' for multi-world batching")
+                }
                 let compiled = try compileImported(imported, worlds: 1, contacts: .automatic)
                 model = compiled.model
                 principalRotation = compiled.principalRotation
@@ -895,16 +923,61 @@ final class SteelSimulation {
             return
         }
         if let imported = builder.imported {
-            let contacts: SceneContactSource
+            guard desc.link_mass_scale == nil, desc.link_friction == nil, desc.drive_gain_scale == nil else {
+            throw SteelCError.invalid(
+                "link_mass_scale, link_friction and drive_gain_scale are not supported with steel_sim_create_heterogeneous")
+        }
+        let contacts: SceneContactSource
             switch desc.contacts {
             case steel_contacts(STEEL_CONTACTS_AUTO): contacts = .automatic
             case steel_contacts(STEEL_CONTACTS_BUILT_IN): contacts = .builtIn
             case steel_contacts(STEEL_CONTACTS_PIPELINE): contacts = .producer
             default: throw SteelCError.invalid("unknown contacts \(desc.contacts)")
             }
-            // Loading selects one world of a multi-world folder, so the sim's worlds are replicas.
-            guard imported.description.worldCount == 1 else {
-                throw SteelCError.invalid("a loaded model must hold one world; load a scene folder with world=k")
+            if imported.description.worldCount > 1 {
+                guard worlds == 1 || worlds == imported.description.worldCount else {
+                    throw SteelCError.invalid(
+                        "multi-world model has \(imported.description.worldCount) authored worlds; pass worlds=\(imported.description.worldCount) or worlds=1")
+                }
+                guard desc.link_mass_scale == nil, desc.link_friction == nil, desc.drive_gain_scale == nil else {
+                    throw SteelCError.invalid(
+                        "link_mass_scale, link_friction and drive_gain_scale are only supported for single-world homogeneous models")
+                }
+                var descCopy = imported.description
+                descCopy.solver.options = options
+                descCopy.solver.articulatedContactResponse = response
+                descCopy.solver.solveMode = mode
+                let compiledBatch = try SceneCompiler.compileBatched(
+                    descCopy,
+                    options: SceneCompileOptions(lenient: imported.lenient, contacts: contacts))
+                let firstModel = compiledBatch.buckets[0].compiled.model
+                let cap: SteelCapacity? = (desc.max_rows_per_world != 0 || desc.max_contact_pairs_per_world != 0 || familyLimits != nil)
+                    ? resolvedCapacity(for: firstModel) : nil
+                let batchedSolver = try compiledBatch.makeResidentSolver(
+                    device: device,
+                    configuration: configuration,
+                    capacity: cap,
+                    failurePolicy: policy)
+                let resolvedContacts: steel_contacts = compiledBatch.plan.resolvedContactSource == .producer
+                    ? steel_contacts(STEEL_CONTACTS_PIPELINE) : steel_contacts(STEEL_CONTACTS_BUILT_IN)
+                backend = .batched(batchedSolver, contacts: resolvedContacts)
+                links = builder.links
+                shapeLinks = builder.shapeLinks
+                names = builder.names
+                self.device = device
+                self.model = firstModel
+                self.worlds = compiledBatch.worldCount
+                let u = batchedSolver.unifiedState
+                let uniform = u.worldCount > 0 && (0..<u.worldCount).allSatisfy { w in
+                    (u.worldCoordStart[w + 1] - u.worldCoordStart[w]) == (u.worldCoordStart[1] - u.worldCoordStart[0])
+                        && (u.worldDofStart[w + 1] - u.worldDofStart[w]) == (u.worldDofStart[1] - u.worldDofStart[0])
+                        && (u.worldBodyStart[w + 1] - u.worldBodyStart[w]) == (u.worldBodyStart[1] - u.worldBodyStart[0])
+                }
+                coordsPerWorld = uniform ? (u.worldCoordStart[1] - u.worldCoordStart[0]) : 0
+                dofsPerWorld = uniform ? (u.worldDofStart[1] - u.worldDofStart[0]) : 0
+                linksPerWorld = uniform ? (u.worldBodyStart[1] - u.worldBodyStart[0]) : 0
+                dt = desc.dt
+                return
             }
             let compiled = try compileImported(imported, worlds: worlds, contacts: contacts)
             var model = compiled.model
@@ -1043,6 +1116,124 @@ final class SteelSimulation {
         dt = desc.dt
     }
 
+    /// Heterogeneous multi-model simulation constructor (`steel_sim_create_heterogeneous`).
+    init(
+        heterogeneousBuilders builders: [SteelModelBuilder],
+        counts: [Int],
+        desc: steel_sim_desc,
+        closureWarmStart: Int32 = -1
+    ) throws {
+        guard desc.struct_size == UInt32(MemoryLayout<steel_sim_desc>.size) else {
+            throw SteelCError.invalid(
+                "steel_sim_desc.struct_size is \(desc.struct_size), expected \(MemoryLayout<steel_sim_desc>.size)")
+        }
+        guard !builders.isEmpty, builders.count == counts.count else {
+            throw SteelCError.invalid("heterogeneous sim requires at least one model")
+        }
+        guard counts.allSatisfy({ $0 >= 1 }) else {
+            throw SteelCError.invalid("each model count must be at least 1")
+        }
+        guard desc.dt.isFinite && desc.dt > 0 else {
+            throw SteelCError.invalid("dt must be finite and positive (got \(desc.dt))")
+        }
+        guard desc.iterations >= 1 else { throw SteelCError.invalid("iterations must be at least 1") }
+        let mode = try desc.resolvedSolveMode()
+        let hasClosures = builders.contains { !$0.closures.isEmpty }
+        let (response, requestedOptions) = try desc.solverSettings(
+            scene: builders.first?.imported?.description, mode: mode, closureWarmStart: closureWarmStart,
+            builderHasClosures: hasClosures)
+        let familyLimits = try desc.constraintFamilyLimits() ?? requestedOptions.constraintFamilies
+        if familyLimits?.propagation != nil && response != .propagation {
+            throw SteelCError.invalid("propagation_constraint_max requires the propagation response")
+        }
+        articulatedResponse = response
+        var options = requestedOptions
+        options.iterations = Int(desc.iterations)
+        options.velocityIterations = Int(desc.velocity_iterations)
+        observables = options.observables
+        let policy: SteelResidentFailurePolicy
+        switch desc.failure_policy {
+        case steel_failure_policy(STEEL_FAILURE_STRICT): policy = .strict
+        case steel_failure_policy(STEEL_FAILURE_ISOLATE): policy = .isolate
+        case steel_failure_policy(STEEL_FAILURE_AUTO_RESET): policy = .autoReset
+        default: throw SteelCError.invalid("unknown failure policy \(desc.failure_policy)")
+        }
+        guard desc.link_mass_scale == nil, desc.link_friction == nil, desc.drive_gain_scale == nil else {
+            throw SteelCError.invalid(
+                "link_mass_scale, link_friction and drive_gain_scale are not supported with steel_sim_create_heterogeneous")
+        }
+        let contacts: SceneContactSource
+        switch desc.contacts {
+        case steel_contacts(STEEL_CONTACTS_AUTO): contacts = .automatic
+        case steel_contacts(STEEL_CONTACTS_BUILT_IN): contacts = .builtIn
+        case steel_contacts(STEEL_CONTACTS_PIPELINE): contacts = .producer
+        default: throw SteelCError.invalid("unknown contacts \(desc.contacts)")
+        }
+        let configuration = SteelSolverConfiguration(solveMode: mode, articulatedContactResponse: response)
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw SteelCError(Int32(STEEL_ERROR_METAL), "no Metal device")
+        }
+
+        var worldScenes: [SceneDescription] = []
+        worldScenes.reserveCapacity(counts.reduce(0, +))
+        let anyLenient = builders.contains { $0.imported?.lenient == true }
+        for (builder, count) in zip(builders, counts) {
+            let scene = try builder.toSceneDescription()
+            if scene.worldCount == 1 {
+                for _ in 0..<count { worldScenes.append(scene) }
+            } else {
+                for _ in 0..<count {
+                    for w in 0..<scene.worldCount {
+                        worldScenes.append(try scene.localWorld(w))
+                    }
+                }
+            }
+        }
+        var combined = try SceneDescription.combining(worldScenes, name: "steel_heterogeneous")
+        combined.solver.options = options
+        combined.solver.articulatedContactResponse = response
+        combined.solver.solveMode = mode
+        let compiledBatch = try SceneCompiler.compileBatched(
+            combined,
+            options: SceneCompileOptions(lenient: anyLenient, contacts: contacts))
+        let firstModel = compiledBatch.buckets[0].compiled.model
+        let cap: SteelCapacity?
+        if desc.max_rows_per_world != 0 || desc.max_contact_pairs_per_world != 0 || familyLimits != nil {
+            let auto = SteelCapacity.recommended(for: firstModel, constraintFamilies: familyLimits)
+            cap = SteelCapacity(
+                maxRowsPerWorld: desc.max_rows_per_world == 0 ? auto.maxRowsPerWorld : Int(desc.max_rows_per_world),
+                maxContactPairsPerWorld: desc.max_contact_pairs_per_world == 0
+                    ? auto.maxContactPairsPerWorld : Int(desc.max_contact_pairs_per_world),
+                constraintFamilies: familyLimits)
+        } else {
+            cap = nil
+        }
+        let batchedSolver = try compiledBatch.makeResidentSolver(
+            device: device,
+            configuration: configuration,
+            capacity: cap,
+            failurePolicy: policy)
+        let resolvedContacts: steel_contacts = compiledBatch.plan.resolvedContactSource == .producer
+            ? steel_contacts(STEEL_CONTACTS_PIPELINE) : steel_contacts(STEEL_CONTACTS_BUILT_IN)
+        backend = .batched(batchedSolver, contacts: resolvedContacts)
+        links = builders[0].links
+        shapeLinks = builders[0].shapeLinks
+        names = builders[0].names
+        self.device = device
+        self.model = firstModel
+        self.worlds = compiledBatch.worldCount
+        let u = batchedSolver.unifiedState
+        let uniform = u.worldCount > 0 && (0..<u.worldCount).allSatisfy { w in
+            (u.worldCoordStart[w + 1] - u.worldCoordStart[w]) == (u.worldCoordStart[1] - u.worldCoordStart[0])
+                && (u.worldDofStart[w + 1] - u.worldDofStart[w]) == (u.worldDofStart[1] - u.worldDofStart[0])
+                && (u.worldBodyStart[w + 1] - u.worldBodyStart[w]) == (u.worldBodyStart[1] - u.worldBodyStart[0])
+        }
+        coordsPerWorld = uniform ? (u.worldCoordStart[1] - u.worldCoordStart[0]) : 0
+        dofsPerWorld = uniform ? (u.worldDofStart[1] - u.worldDofStart[0]) : 0
+        linksPerWorld = uniform ? (u.worldBodyStart[1] - u.worldBodyStart[0]) : 0
+        dt = desc.dt
+    }
+
     /// Per-world masses, frictions and drive gains (domain randomization).
     /// Every replica starts from the same template, so world w owns bodies
     /// [w * links, (w + 1) * links) and DOFs [w * dofs, (w + 1) * dofs).
@@ -1080,6 +1271,35 @@ final class SteelSimulation {
 
     /// The MTLBuffer, byte offset, shape and direction of a buffer id.
     func view(_ id: Int) throws -> (buffer: MTLBuffer, offset: Int, shape: [Int], writable: Bool) {
+        if let batched {
+            let u = batched.unifiedState
+            let uniform = isHomogeneous
+            let dofBlock = u.totalDofs * 4
+            let inputWritable = u.isZeroCopyAlias || !useBucketInputs
+            switch id {
+            case STEEL_BUFFER_JOINT_Q:
+                return (u.coordinates, 0, uniform ? [worlds, coordsPerWorld] : [u.totalCoords], false)
+            case STEEL_BUFFER_JOINT_QD:
+                return (u.velocities, 0, uniform ? [worlds, dofsPerWorld] : [u.totalDofs], false)
+            case STEEL_BUFFER_TARGET_POS:
+                return (u.controls, 0, uniform ? [worlds, dofsPerWorld] : [u.totalDofs], inputWritable)
+            case STEEL_BUFFER_TARGET_VEL:
+                return (u.controls, dofBlock, uniform ? [worlds, dofsPerWorld] : [u.totalDofs], inputWritable)
+            case STEEL_BUFFER_JOINT_TORQUE:
+                return (u.controls, 2 * dofBlock, uniform ? [worlds, dofsPerWorld] : [u.totalDofs], inputWritable)
+            case STEEL_BUFFER_BODY_POSITION:
+                return (u.bodyPositions, 0, uniform ? [worlds, linksPerWorld, 4] : [u.totalBodies, 4], false)
+            case STEEL_BUFFER_BODY_ROTATION:
+                return (u.linkRotations, 0, uniform ? [worlds, linksPerWorld, 4] : [u.totalBodies, 4], false)
+            case STEEL_BUFFER_BODY_WRENCH:
+                batched.enableBodyWrenches()
+                return (u.controls, 3 * dofBlock, uniform ? [worlds, linksPerWorld, 6] : [u.totalBodies, 6], inputWritable)
+            case STEEL_BUFFER_BODY_PARENT_F:
+                throw SteelCError(Int32(STEEL_ERROR_UNSUPPORTED), "body_parent_f is exposed per bucket on heterogeneous sims")
+            default:
+                throw SteelCError.invalid("unknown buffer id \(id)")
+            }
+        }
         let buffers: (q: MTLBuffer, qd: MTLBuffer, inputs: MTLBuffer, xyz: MTLBuffer, xyzw: MTLBuffer)
         if let colored {
             buffers = (
@@ -1122,7 +1342,12 @@ final class SteelSimulation {
         guard buffer.device.registryID == device.registryID else {
             throw SteelCError.invalid("bound MTLBuffer belongs to a different Metal device")
         }
-        let expected = try view(id).shape.reduce(4, *)
+        let targetView = try view(id)
+        guard targetView.writable else {
+            throw SteelCError.invalid(
+                "unified input buffer \(id) is read-only while bucket inputs are enabled; disable bucket inputs first")
+        }
+        let expected = targetView.shape.reduce(4, *)
         guard length == expected else {
             throw SteelCError.invalid("bound input has \(length) bytes, expected \(expected)")
         }
@@ -1163,6 +1388,79 @@ final class SteelSimulation {
             try colored.step(
                 substeps: substeps, dt: dt, observationInterval: observationInterval,
                 encodeControl: encodeControl, encodeObservation: encodeObservation)
+            return
+        }
+        if let batched {
+            let bound = bindings
+            bindings = [:]
+            guard substeps >= 1 else { throw SteelCError.invalid("substeps must be at least 1") }
+            let views = try bound.keys.sorted().map { (try view($0), bound[$0]!) }
+            let beforeSteps = batched.stepCount
+            defer {
+                let delta = batched.stepCount >= beforeSteps ? (batched.stepCount - beforeSteps) : 0
+                if delta > 0 {
+                    time += Double(delta) * Double(dt)
+                    substepCount += delta
+                }
+            }
+            if encodeControl == nil && encodeObservation == nil && wait {
+                if !views.isEmpty {
+                    try batched.synchronize()
+                    guard let copyCmd = batched.queue.makeCommandBuffer(),
+                          let blit = copyCmd.makeBlitCommandEncoder() else {
+                        throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot create a blit encoder")
+                    }
+                    for (target, source) in views {
+                        let bytes = target.shape.reduce(4, *)
+                        guard bytes > 0 else { continue }
+                        blit.copy(
+                            from: source.buffer, sourceOffset: source.offset, to: target.buffer,
+                            destinationOffset: target.offset, size: bytes)
+                    }
+                    blit.endEncoding()
+                    copyCmd.commit()
+                    copyCmd.waitUntilCompleted()
+                }
+                try batched.run(steps: substeps, dt: dt, syncUnifiedInputs: !useBucketInputs)
+                return
+            }
+            // Drain any prior in-flight async/encoded command before reserving producers for a new command.
+            try batched.synchronize()
+            guard let command = batched.queue.makeCommandBuffer() else {
+                throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot create a Metal command buffer")
+            }
+            if !views.isEmpty {
+                guard let blit = command.makeBlitCommandEncoder() else {
+                    throw SteelCError(Int32(STEEL_ERROR_METAL), "cannot create a blit encoder")
+                }
+                for (target, source) in views {
+                    let bytes = target.shape.reduce(4, *)
+                    guard bytes > 0 else { continue }
+                    blit.copy(
+                        from: source.buffer, sourceOffset: source.offset, to: target.buffer,
+                        destinationOffset: target.offset, size: bytes)
+                }
+                blit.endEncoding()
+            }
+            if encodeControl == nil && encodeObservation == nil {
+                try batched.encodeStep(
+                    into: command, steps: substeps, dt: dt,
+                    syncUnifiedInputs: !useBucketInputs, syncUnifiedOutputs: true,
+                    clearDiagnostics: true)
+            } else {
+                try batched.encodeRollout(
+                    into: command, steps: substeps, dt: dt,
+                    observationInterval: observationInterval,
+                    encodeControl: encodeControl,
+                    encodeObservation: encodeObservation,
+                    syncUnifiedInputs: !useBucketInputs)
+            }
+            command.commit()
+            if wait {
+                try batched.finalizeExternalCommand(command)
+            } else {
+                batched.trackExternalCommand(command)
+            }
             return
         }
         let bound = bindings
@@ -1266,6 +1564,13 @@ final class SteelSimulation {
     }
 
     func setState(q: [Float], qd: [Float]) throws {
+        if let batched {
+            try batched.setState(q: q, qd: qd)
+            endpointHistory.invalidate()
+            time = 0
+            substepCount = 0
+            return
+        }
         guard q.count == worlds * coordsPerWorld else {
             throw SteelCError.invalid("q has \(q.count) values, expected \(worlds * coordsPerWorld)")
         }
@@ -1306,6 +1611,8 @@ final class SteelSimulation {
         guard observables.contains(.contactForce) else { throw SteelCError.invalid("contact_f was not requested at construction") }
         switch backend {
         case .serial(let serial, _): return try serial.contactForces()
+        case .batched(let batched, _):
+            return try batched.contactForces()
         case .colored(let colored): return colored.contactForces()
         }
     }
@@ -1336,6 +1643,7 @@ final class SteelSimulation {
     func setIterations(_ count: Int) throws {
         try synchronize()
         if let colored { try colored.solver.setIterations(count) }
+        else if let batched { try batched.setIterations(count) }
         else { try resident.setIterations(count) }
     }
 
@@ -1420,6 +1728,7 @@ final class SteelSimulation {
             field[world] = vectors[0]
         }
         if let colored { try colored.solver.setWorldGravity(field) }
+        else if let batched { try batched.setWorldGravity(field) }
         else { try resident.setWorldGravity(field) }
         currentGravity = field
     }
@@ -1427,11 +1736,44 @@ final class SteelSimulation {
     func bodyAwake() throws -> [Bool] {
         switch backend {
         case .serial(let serial, _): return try serial.bodyAwake()
+        case .batched(let batched, _):
+            try batched.synchronize()
+            var result = [Bool](repeating: true, count: batched.unifiedState.totalBodies)
+            let uStart = batched.unifiedState.worldBodyStart
+            for bucket in batched.buckets {
+                let awake = try bucket.residentSolver.bodyAwake()
+                let bStart = bucket.compiled.model.worldBodyStart
+                for (lw, uw) in bucket.sourceWorlds.enumerated() {
+                    let s0 = Int(bStart[lw]), s1 = Int(bStart[lw + 1])
+                    let d0 = uStart[uw]
+                    for k in 0..<(s1 - s0) { result[d0 + k] = awake[s0 + k] }
+                }
+            }
+            return result
         case .colored(let colored): return colored.bodyAwake
         }
     }
 
     func setArticulationActivity(_ active: [Bool]) throws {
+        if let batched {
+            try batched.synchronize()
+            let totalArts = batched.buckets.reduce(0) { $0 + $1.compiled.model.articulationCount }
+            guard active.count == totalArts else {
+                throw SteelCError.invalid("articulation activity mask has \(active.count) entries, expected \(totalArts)")
+            }
+            let plan = batched.compiled.plan
+            for bucket in batched.buckets {
+                let bm = bucket.compiled.model
+                var localActive = [Bool](repeating: true, count: bm.articulationCount)
+                for (lw, uw) in bucket.sourceWorlds.enumerated() {
+                    let u0 = plan.worldArticulationStart[uw], u1 = plan.worldArticulationStart[uw + 1]
+                    let b0 = Int(bm.worldArticulationStart[lw])
+                    for k in 0..<(u1 - u0) { localActive[b0 + k] = active[u0 + k] }
+                }
+                try bucket.residentSolver.setArticulationActivity(localActive)
+            }
+            return
+        }
         guard active.count == model.articulationCount else {
             throw SteelCError.invalid(
                 "articulation activity mask has \(active.count) entries, expected \(model.articulationCount)")
@@ -1439,18 +1781,35 @@ final class SteelSimulation {
         switch backend {
         case .serial(let serial, _):
             try serial.setArticulationActivity(active)
+        case .batched: break
         case .colored(let colored):
             try colored.setArticulationActivity(active, model: model)
         }
     }
 
     func setBodyActive(_ body: Int, active: Bool) throws {
+        if let batched {
+            try batched.synchronize()
+            let uStart = batched.unifiedState.worldBodyStart
+            guard (0..<batched.unifiedState.totalBodies).contains(body) else {
+                throw SteelCError.invalid("body index \(body) out of range 0..<\(batched.unifiedState.totalBodies)")
+            }
+            var userWorld = 0
+            while userWorld + 1 < uStart.count && body >= uStart[userWorld + 1] { userWorld += 1 }
+            let localOffset = body - uStart[userWorld]
+            let loc = batched.compiled.plan.bucketOfWorld[userWorld]
+            let bucket = batched.buckets[loc.bucket]
+            let bucketBody = Int(bucket.compiled.model.worldBodyStart[loc.localWorld]) + localOffset
+            try bucket.residentSolver.setBodyActive(bucketBody, active: active)
+            return
+        }
         guard (0..<model.bodyCount).contains(body) else {
             throw SteelCError.invalid("body index \(body) out of range 0..<\(model.bodyCount)")
         }
         switch backend {
         case .serial(let serial, _):
             try serial.setBodyActive(body, active: active)
+        case .batched: break
         case .colored(let colored):
             let perWorld = max(linksPerWorld, 1)
             let world = body / perWorld
@@ -1462,12 +1821,17 @@ final class SteelSimulation {
     func setContactRefreshSubsteps(_ count: Int) throws {
         guard count >= 1 else { throw SteelCError.invalid("contact refresh interval must be positive") }
         guard colored == nil else { throw Self.unsupportedColored("external contact refresh interval") }
+        if let batched {
+            batched.contactCadence = .perRun(maxSubsteps: count)
+            return
+        }
         try resident.contactCadence = .perRun(maxSubsteps: count)
     }
 
     func synchronize() throws {
         switch backend {
         case .serial(let serial, _): try serial.synchronize()
+        case .batched(let batched, _): try batched.synchronize()
         case .colored(let colored): colored.solver.waitUntilIdle()
         }
     }
@@ -1475,6 +1839,12 @@ final class SteelSimulation {
     func reset(mask: [Bool], historyOnly: Bool, allWorlds: Bool = false) throws {
         if let colored {
             try colored.reset(mask: mask, dt: dt, historyOnly: historyOnly, allWorlds: allWorlds)
+        } else if let batched {
+            if historyOnly {
+                try batched.resetHistory(worldMask: mask)
+            } else {
+                try batched.reset(worldMask: mask)
+            }
         } else if historyOnly {
             try resident.resetHistory(worldMask: mask)
         } else {
@@ -1486,6 +1856,17 @@ final class SteelSimulation {
 
     func worldStatus() throws -> [UInt8] {
         if let colored { return colored.status }
+        if let batched {
+            let flags = try batched.worldStatusFlags()
+            return flags.map { f in
+                var bits: UInt8 = 0
+                if f.failed { bits |= UInt8(STEEL_WORLD_FAILED) }
+                if f.rowCapacityExceeded { bits |= UInt8(STEEL_WORLD_LAST_CAPACITY) }
+                if f.nonFinite { bits |= UInt8(STEEL_WORLD_LAST_NON_FINITE) }
+                if f.contactsIncomplete { bits |= UInt8(STEEL_WORLD_LAST_CONTACTS) }
+                return bits
+            }
+        }
         let resident = try resident
         try resident.synchronize()
         var status = [UInt8](repeating: 0, count: worlds)
@@ -1508,10 +1889,19 @@ final class SteelSimulation {
             usage.sparse_virtual_bytes = UInt64(serial.sparseRowVirtualBytes)
             usage.mapped_rows_per_world = UInt32(serial.mappedRowCapacity)
             usage.max_rows_per_world = UInt32(serial.maxRowsPerWorld)
+        case .batched(let batched, _):
+            usage.allocated_bytes = UInt64(batched.device.currentAllocatedSize)
+            usage.recommended_max_bytes = UInt64(batched.device.recommendedMaxWorkingSetSize)
+            usage.sparse_resident_bytes = UInt64(batched.sparseTotalResidentBytes)
+            usage.sparse_virtual_bytes = UInt64(batched.sparseTotalVirtualBytes)
+            usage.mapped_rows_per_world = UInt32(batched.buckets.map(\.residentSolver.mappedRowCapacity).max() ?? 0)
+            usage.max_rows_per_world = UInt32(batched.buckets.map(\.residentSolver.maxRowsPerWorld).max() ?? 0)
         case .colored(let colored):
             let device = colored.solver.device
             usage.allocated_bytes = UInt64(device.currentAllocatedSize)
             usage.recommended_max_bytes = UInt64(device.recommendedMaxWorkingSetSize)
+            usage.sparse_resident_bytes = UInt64(colored.solver.sparseResidentBytes)
+            usage.sparse_virtual_bytes = UInt64(colored.solver.sparseVirtualBytes)
         }
         return usage
     }

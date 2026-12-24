@@ -193,7 +193,7 @@ extension CompileBuilder {
                     shape: shape?.shape ?? .none,
                     friction: shape?.friction ?? 0.8,
                     restitution: shape?.restitution ?? 0,
-                    gravityScale: body.affectedByGravity ? 1 : 0))
+                    gravityScale: Float(body.gravityScale ?? (body.affectedByGravity ? 1.0 : 0.0))))
             let angular = plan.angularFriction[b] ?? .zero
             fbodies[fbodies.count - 1].torsionalFriction = angular.x
             fbodies[fbodies.count - 1].rollingFriction = angular.y
