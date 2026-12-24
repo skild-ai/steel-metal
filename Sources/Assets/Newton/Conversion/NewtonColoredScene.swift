@@ -291,13 +291,10 @@ extension ColoredSceneInput.Options {
         guard response == "propagation" || (response == "immediate" && !coloredMode) else {
             throw ColoredSceneError.unsupported("solver.articulated_contact_response = " + response + " for " + solveMode)
         }
-        // `propagation_color_order` is accepted and ignored: every colored scene colors its
-        // contacts the same way.
         try requireDefault("enable_bilateral_preelimination", .bool(false))
         try requireDefault("bilateral_preelimination_include_mimics", .bool(true))
         try requireDefault("propagation_same_articulation_rows", .bool(false))
 
-        // warn_constraint_overflow is accepted and ignored: the overflow flags report overflow.
         let dense = try capacity("articulation_constraint_max"), free = try capacity("free_body_constraint_max")
         let propagation = try capacity("propagation_constraint_max")
         if propagation != nil && response != "propagation" {
@@ -310,7 +307,6 @@ extension ColoredSceneInput.Options {
             constraintFamilies = SteelConstraintFamilyLimits(articulation: dense ?? 32, freeBody: free ?? 512,
                 propagation: propagation)
         }
-        // `deterministic` is accepted and ignored: every run repeats bit for bit.
         massMatrixInterval = try capacity("update_mass_matrix_interval") ?? 1
         guard massMatrixInterval >= 1 else { throw ColoredSceneError.unsupported("update_mass_matrix_interval must be >= 1") }
         jointLimits = isOn("enable_joint_limits")
@@ -390,15 +386,6 @@ extension ColoredSceneInput.Options {
             }
             contactDampingRatio = d
         }
-        if let rawReg = solver.raw["contact_regularization"], !rawReg.isNull {
-            if solver.raw["contact_hertz"].map({ !$0.isNull }) == true {
-                throw ColoredSceneError.unsupported("solver.contact_regularization cannot be combined with contact_hertz")
-            }
-            let reg = try number("contact_regularization", or: 0)
-            guard reg == 0 else {
-                throw ColoredSceneError.unsupported("solver.contact_regularization was removed; use contact_hertz and contact_damping_ratio instead")
-            }
-        }
         if isOn("contact_surface_normal_velocity") {
             throw ColoredSceneError.unsupported("solver.contact_surface_normal_velocity is not supported: steel-metal has no surface-velocity input buffer")
         }
@@ -452,17 +439,17 @@ extension ColoredSceneInput.Options {
         sequenced = value("wide_solve") == nil ? nil : isOn("wide_solve")
 
         let handled: Set<String> = [
-            "solve_mode", "articulated_contact_response", "contact_response", "iterations",
-            "propagation_color_order", "enable_bilateral_preelimination",
+            "solve_mode", "articulated_contact_response", "iterations",
+            "enable_bilateral_preelimination",
             "bilateral_preelimination_include_mimics", "propagation_same_articulation_rows",
-            "deterministic", "update_mass_matrix_interval",
+            "update_mass_matrix_interval",
             "enable_joint_limits", "enable_joint_friction", "enable_joint_velocity_limits",
             "fuse_joint_velocity_limits", "velocity_limit_activation_fraction", "joint_limit_activation_gap",
             "drive_mode", "velocity_drive_mode",
             "friction_mode", "friction_combine", "restitution_combine", "friction_anchor_beta",
             "enable_torsional_rolling_friction", "enable_restitution", "restitution_velocity_threshold",
             "contact_compliance", "contact_hertz", "contact_damping_ratio",
-            "contact_regularization", "contact_surface_normal_velocity", "contact_warmstart", "contact_warmstart_decay",
+            "contact_surface_normal_velocity", "contact_warmstart", "contact_warmstart_decay",
             "closure_warmstart", // checked against the topology before packing
             "baumgarte", "cfm", "relaxation", "contact_speculative_scale", "contact_gap_gate",
             "speculative_contact_gap_max", "contact_matching", "contact_matching_pos_threshold",

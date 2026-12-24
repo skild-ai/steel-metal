@@ -144,7 +144,7 @@ final class ArmKeyboardControllerTests: XCTestCase {
         XCTAssertTrue(ArmKeyboardController.detectRigs(in: passive.model).isEmpty)
     }
 
-    func testEndEffectorIKMovesTowardTargetAndGripperSqueezesAndReleases() {
+    func testEndEffectorIKMovesTowardTargetAndGripperSqueezesAndReleases() throws {
         let (model, jointNames, bodyNames) = makeArmModel(withGripper: true, freeBase: false, driven: true)
         guard let controller = ArmKeyboardController(model: model, jointNames: jointNames, bodyNames: bodyNames) else {
             XCTFail("Expected arm controller to be created")
@@ -174,12 +174,12 @@ final class ArmKeyboardControllerTests: XCTestCase {
             gripperVelocity: ArmKeyMapping.defaultGripperSpeed))
         for _ in 0..<25 {
             XCTAssertTrue(controller.apply(dt: 1.0 / 60.0, state: &state, kinematics: cpu))
-            for _ in 0..<4 { cpu.step(&state, dt: 1.0 / 240.0) }
+            for _ in 0..<4 { try cpu.stepChecked(&state, dt: 1.0 / 240.0) }
         }
         controller.setInput(.zero)
         for _ in 0..<20 {
             XCTAssertTrue(controller.apply(dt: 1.0 / 60.0, state: &state, kinematics: cpu))
-            for _ in 0..<4 { cpu.step(&state, dt: 1.0 / 240.0) }
+            for _ in 0..<4 { try cpu.stepChecked(&state, dt: 1.0 / 240.0) }
         }
         XCTAssertTrue(controller.status.active)
         let movedEE = cpu.worldBodyStates(state)[rig.endEffectorBody].pose.point(rig.endEffectorLocalPoint)
@@ -196,7 +196,7 @@ final class ArmKeyboardControllerTests: XCTestCase {
         XCTAssertEqual(controller.status.gripperClosure, 0, accuracy: 1e-5)
         for _ in 0..<20 {
             _ = controller.apply(dt: 1.0 / 60.0, state: &state, kinematics: cpu)
-            for _ in 0..<4 { cpu.step(&state, dt: 1.0 / 240.0) }
+            for _ in 0..<4 { try cpu.stepChecked(&state, dt: 1.0 / 240.0) }
         }
         XCTAssertGreaterThan(state.q[3], 0.035, "Left gripper finger should open after toggle")
         XCTAssertGreaterThan(state.q[4], 0.035, "Right gripper finger should open after toggle")

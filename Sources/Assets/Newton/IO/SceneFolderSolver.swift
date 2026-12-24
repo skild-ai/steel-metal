@@ -40,13 +40,6 @@ enum SceneFolderSolver {
         guard portable.isDisjoint(with: overrides.keys), !overrides.values.contains(.string("NaN")) else {
             throw SteelSceneError.invalid("steel_metal_solver", "unexpected portable option or invalid NaN value")
         }
-        var overrides = overrides
-        // Folders written before kinetic flows were removed record the integrator. Semi-implicit
-        // Euler is now the only one; any other choice cannot be reproduced.
-        if let integrator = overrides.removeValue(forKey: "integrator"), integrator != .string("semiImplicitEuler") {
-            throw SteelSceneError.invalid(
-                "steel_metal_solver", "integrator \(integrator.stringValue ?? "\(integrator)") is no longer supported; only semiImplicitEuler remains")
-        }
         // Every stored option, including optionals that encode as absent when nil.
         let known = Set(Mirror(reflecting: baseline).children.compactMap(\.label))
         if let unknown = overrides.keys.sorted().first(where: { !known.contains($0) }) {

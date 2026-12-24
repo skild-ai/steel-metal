@@ -104,7 +104,7 @@ final class SceneFolderSolverTests: XCTestCase {
         let file = url.appendingPathComponent("scene.json")
         var doc = try JSONDecoder().decode([String: JSONValue].self, from: Data(contentsOf: file))
         let invalid: [[String: JSONValue]] = [
-            ["beta": .number(0.2)], ["impactModel": .string("unknown")], ["integrator": .string("kineticFlows")],
+            ["beta": .number(0.2)], ["impactModel": .string("unknown")],
             ["notAnOption": .number(1)],
             ["constraintFamilies": .object(["articulation": .number(-1), "freeBody": .number(4)])],
         ]
@@ -113,19 +113,6 @@ final class SceneFolderSolverTests: XCTestCase {
             try JSONEncoder().encode(doc).write(to: file)
             XCTAssertThrowsError(try SceneCompiler.compile(SteelScene.load(from: url)))
         }
-    }
-
-    func testFoldersRecordingSemiImplicitEulerStillOpen() throws {
-        let url = folder()
-        try SceneFolderWriter.write(scene(), to: url)
-        let file = url.appendingPathComponent("scene.json")
-        var doc = try JSONDecoder().decode([String: JSONValue].self, from: Data(contentsOf: file))
-        var native = try XCTUnwrap(doc["steel_metal_solver"]?.objectValue)
-        let expected = try snapshot(SceneCompiler.compile(SteelScene.load(from: url)).options)
-        native["integrator"] = .string("semiImplicitEuler")
-        doc["steel_metal_solver"] = .object(native)
-        try JSONEncoder().encode(doc).write(to: file)
-        XCTAssertEqual(try snapshot(SceneCompiler.compile(SteelScene.load(from: url)).options), expected)
     }
 
     func testExplicitFrictionModeRejectsConflictingLegacyAnchorBeta() throws {
@@ -239,7 +226,7 @@ final class SceneFolderSolverTests: XCTestCase {
         XCTAssertThrowsError(try SceneCompiler.compile(SteelScene.load(from: url)))
     }
 
-    func testPropagationIntervalAndClosureRankFloorMappingAndRejection() throws {
+    func testPropagationIntervalAndClosurePivotFloorMappingAndRejection() throws {
         let url = folder()
         try SceneFolderWriter.write(scene(), to: url)
         let file = url.appendingPathComponent("scene.json")
@@ -266,14 +253,14 @@ final class SceneFolderSolverTests: XCTestCase {
         XCTAssertEqual(prop5.propagationInterval, 5)
         XCTAssertNotEqual(try snapshot(prop1), try snapshot(prop5))
 
-        // 2. closure_rank_floor = 0.0001 vs 0.0005 reflects distinctly in SteelOptions.
+        // 2. closure_direct_pivot_floor = 0.0001 vs 0.0005 reflects distinctly in SteelOptions.
         let floor1 = try SceneCompiler.compile(loadWithSolver([
             "direct_loop_closure": .bool(true),
-            "closure_rank_floor": .number(0.0001),
+            "closure_direct_pivot_floor": .number(0.0001),
         ])).options
         let floor5 = try SceneCompiler.compile(loadWithSolver([
             "direct_loop_closure": .bool(true),
-            "closure_rank_floor": .number(0.0005),
+            "closure_direct_pivot_floor": .number(0.0005),
         ])).options
         XCTAssertTrue(floor1.closureDirectSolve)
         XCTAssertEqual(try XCTUnwrap(floor1.closureDirectPivotFloor), 0.0001, accuracy: 1e-8)
@@ -288,8 +275,8 @@ final class SceneFolderSolverTests: XCTestCase {
             ["articulated_contact_response": .string("propagation"), "propagation_interval": .number(0)],
             ["articulated_contact_response": .string("propagation"), "propagation_interval": .number(-1)],
             ["articulated_contact_response": .string("propagation"), "propagation_interval": .number(4_294_967_296)],
-            ["direct_loop_closure": .bool(true), "closure_rank_floor": .number(-0.0001)],
-            ["direct_loop_closure": .bool(true), "closure_rank_floor": .number(0.005)], // >= default pivotShift (1e-3)
+            ["direct_loop_closure": .bool(true), "closure_direct_pivot_floor": .number(-0.0001)],
+            ["direct_loop_closure": .bool(true), "closure_direct_pivot_floor": .number(0.005)], // >= default pivotShift (1e-3)
         ] {
             let loaded = try loadWithSolver(bad)
             XCTAssertThrowsError(try SceneCompiler.compile(loaded), "expected rejection for \(bad)")
@@ -302,12 +289,12 @@ final class SceneFolderSolverTests: XCTestCase {
         ])).options
         XCTAssertEqual(propMax.propagationInterval, Int(UInt32.max))
 
-        // Colored mode accepts propagation_interval=1 and rejects propagation_interval=3 and non-default closure_rank_floor.
+        // Colored mode accepts propagation_interval=1 and rejects propagation_interval=3 and non-default closure_direct_pivot_floor.
         let coloredOk = try loadWithSolver([
             "solve_mode": .string("colored"),
             "articulated_contact_response": .string("propagation"),
             "propagation_interval": .number(1),
-            "closure_rank_floor": .number(0.0001),
+            "closure_direct_pivot_floor": .number(0.0001),
         ])
         XCTAssertNoThrow(try NewtonSceneConversion.description(of: coloredOk, acceptsColoredSolveMode: true))
         XCTAssertNoThrow(try ColoredSceneInput(newtonScene: coloredOk))
@@ -323,7 +310,7 @@ final class SceneFolderSolverTests: XCTestCase {
         let coloredBadFloor = try loadWithSolver([
             "solve_mode": .string("colored"),
             "articulated_contact_response": .string("propagation"),
-            "closure_rank_floor": .number(0.0005),
+            "closure_direct_pivot_floor": .number(0.0005),
         ])
         XCTAssertThrowsError(try ColoredSceneInput(newtonScene: coloredBadFloor))
 

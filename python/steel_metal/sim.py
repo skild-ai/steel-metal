@@ -269,8 +269,8 @@ class Sim:
     ``closure_warmstart=True`` transports the previous substep's physical loads
     to the current iterative loop and cable closure rows, with or without
     contact warm starts. It requires immediate response on models with loops.
-    Directly factored closures do not use a seed. ``False`` keeps legacy behavior,
-    where ``contact_warmstart=True`` can reuse raw closure rows. ``None`` inherits
+    Directly factored closures do not use a seed. With ``False``,
+    ``contact_warmstart=True`` can reuse raw closure rows. ``None`` inherits
     the preset (off by default).
 
     Solver configuration (Newton's names, Documentation/Modes.md):
@@ -331,15 +331,7 @@ class Sim:
                  pinch_blocks: Optional[bool] = None,
                  contact_hertz: Optional[float] = None,
                  contact_damping_ratio: Optional[float] = None,
-                 contact_regularization: Optional[float] = None,
                  observables=()):
-        if contact_regularization is not None:
-            raise InvalidArgumentError(
-                "contact_regularization was removed; use contact_hertz and contact_damping_ratio instead"
-            )
-        if preset == "newton":
-            raise InvalidArgumentError('preset="newton" was removed: the default preset is now Newton SolverSteel\'s '
-                                       'defaults, so drop the argument or pass preset="default"')
         if contact_response is None:
             contact_response = "scene" if preset == "scene" else "auto"
         for name, value, table in (("contact_response", contact_response, native.CONTACT_RESPONSE),

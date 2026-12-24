@@ -77,7 +77,7 @@ final class SteelChainTests: XCTestCase {
         return SteelArticulation(bodies: bodies, joints: joints)
     }
 
-    func testChainEnergyAndMomentumSanity() {
+    func testChainEnergyAndMomentumSanity() throws {
         // 8-link chain released horizontally: energy bounded (no secular
         // growth) over 10k steps at 1 ms.
         let model = SteelModel(articulations: [Self.chain(links: 8)], worlds: 1)
@@ -110,7 +110,7 @@ final class SteelChainTests: XCTestCase {
         let e0 = energy()
         var maxExcursion: Float = 0
         for _ in 0..<10000 {
-            solver.step(&state, dt: 0.001)
+            try solver.stepChecked(&state, dt: 0.001)
             maxExcursion = max(maxExcursion, abs(energy() - e0))
         }
         // Bound long-horizon error in the complete physical energy. Both
@@ -143,7 +143,7 @@ final class SteelChainTests: XCTestCase {
         gpu.upload(sc)
         var sg = sc
 
-        for _ in 0..<300 { cpu.step(&sc, dt: 0.004) }
+        for _ in 0..<300 { try cpu.stepChecked(&sc, dt: 0.004) }
         try gpu.run(steps: 300, dt: 0.004)
         gpu.download(into: &sg)
 

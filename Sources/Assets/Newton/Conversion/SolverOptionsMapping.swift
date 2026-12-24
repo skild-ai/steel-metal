@@ -8,17 +8,11 @@ import Scene
 extension SceneSolverOptions {
     var hasExplicitResponse: Bool {
         string("articulated_contact_response") != nil
-            || string("contact_response") == "propagation_colored"
-            || string("contact_response") == "immediate"
     }
 
-    // Scene folders can use sim.js's contact_response.
     var newtonSelectors: (mode: String, response: String) {
-        let response = string("articulated_contact_response")
-            ?? (string("contact_response") == "immediate" ? "immediate" : nil)
-        if response == "propagation_colored" { return ("colored", "propagation") }
-        let mode = string("solve_mode") ?? (string("contact_response") == "propagation_colored" ? "colored" : "serial")
-        return (mode, response ?? (mode == "colored" ? "propagation" : "immediate"))
+        let mode = string("solve_mode") ?? "serial"
+        return (mode, string("articulated_contact_response") ?? (mode == "colored" ? "propagation" : "immediate"))
     }
 }
 
@@ -138,13 +132,12 @@ enum SteelDefaults {
         // Heightfields are not supported, so their contact reduction cannot be switched off.
         "reduce_heightfield_contacts": .bool(true),
         // sim.js spellings of the same switches.
-        "contact_response": .string("immediate"),
         "enable_torsional_rolling_friction": .bool(false),
         "torsional_rolling_friction_cone": .string("elliptic"),
         "torsional_rolling_friction_creep_speed": .number(0.0),
         "contact_warmstart_scale": .number(1.0),
         "direct_loop_closure": .bool(false),
-        "closure_rank_floor": .number(1e-4),
+        "closure_direct_pivot_floor": .number(1e-4),
         "propagation_interval": .number(1),
     ]
 
@@ -161,7 +154,7 @@ enum SteelDefaults {
     /// the trajectory. They are accepted with any value.
     static let nonPhysical: Set<String> = [
         "substeps", "articulation_constraint_max", "free_body_constraint_max",
-        "propagation_constraint_max", "warn_constraint_overflow", "row_watermark", "parallel_tree",
+        "propagation_constraint_max", "parallel_tree",
         "reuse_kinematics", "use_parallel_streams", "double_buffer",
         "propagation_cached_response", "propagation_cached_response_body_max",
     ]
@@ -249,8 +242,6 @@ extension SceneCompiler {
         o.restitutionVelocityThreshold = Float(number("restitution_velocity_threshold") ?? 0.5)
         o.contactSpeculativeScale = Float(number("contact_speculative_scale") ?? 1)  // Steel 1.5
         o.velocityLimitActivationFraction = Float(number("velocity_limit_activation_fraction") ?? 0)  // Steel 0.9
-        // `deterministic` is accepted and ignored: every run repeats bit for bit. So is
-        // `propagation_color_order`: every colored scene colors its contacts the same way.
         if let interval = solver.integer("update_mass_matrix_interval"), interval >= 1 {
             o.massMatrixInterval = interval
         } else if raw["update_mass_matrix_interval"] != nil {
@@ -277,7 +268,6 @@ extension SceneCompiler {
         // globally at 1 m/s. A large finite value keeps the shader's fast-math away from infinities.
         o.maxDepenetrationVelocity = SceneCompiler.unboundedDepenetrationVelocity
 
-        let legacyColored = string("contact_response") == "propagation_colored"
         let (solveMode, response) = solver.newtonSelectors
         let canColor = acceptsColoredSolveMode || response == "immediate"
         switch solveMode {
@@ -287,10 +277,6 @@ extension SceneCompiler {
         case let other: try reject("solve_mode", "unknown solve mode \"\(other)\"")
         }
         let colored = solveMode == "colored" && canColor
-        if legacyColored && !colored {
-            try reject("contact_response", SceneCompiler.coloredUnsupported)
-        }
-        // warn_constraint_overflow is accepted and ignored: the overflow flags report overflow.
         let capacityKeys = ["articulation_constraint_max", "free_body_constraint_max", "propagation_constraint_max"]
         if capacityKeys.contains(where: { raw[$0] != nil && raw[$0]?.isNull == false }) {
             func limit(_ index: Int, fallback: Int?) throws -> Int? {
@@ -396,12 +382,11 @@ extension SceneCompiler {
                 try reject("direct_loop_closure", "expected a boolean")
             }
         }
-        if let rawPivotFloor = raw["closure_direct_pivot_floor"] ?? raw["closure_rank_floor"], !rawPivotFloor.isNull {
-            let key = raw["closure_direct_pivot_floor"] != nil ? "closure_direct_pivot_floor" : "closure_rank_floor"
+        if let rawPivotFloor = raw["closure_direct_pivot_floor"], !rawPivotFloor.isNull {
             if let floor = rawPivotFloor.doubleValue, floor.isFinite, floor >= 0 {
                 o.closureDirectPivotFloor = Float(floor)
             } else {
-                try reject(key, "must be finite and nonnegative")
+                try reject("closure_direct_pivot_floor", "must be finite and nonnegative")
             }
         }
         o.contactWarmStartDecay = Float(number("contact_warmstart_decay") ?? 1)
@@ -435,15 +420,6 @@ extension SceneCompiler {
                 try reject("contact_damping_ratio", "must be finite and nonnegative")
             }
         }
-        if let rawReg = raw["contact_regularization"], !rawReg.isNull {
-            if raw["contact_hertz"].map({ !$0.isNull }) == true {
-                try reject("contact_regularization", "cannot combine legacy contact_regularization with contact_hertz")
-            } else if let reg = rawReg.doubleValue, reg == 0 {
-                // Legacy scenes with contact_regularization: 0.0 map cleanly to rigid contacts.
-            } else {
-                try reject("contact_regularization", "contact_regularization was removed; use contact_hertz and contact_damping_ratio instead")
-            }
-        }
         if bool("contact_surface_normal_velocity") == true {
             try reject("contact_surface_normal_velocity", "not supported: steel-metal has no surface-velocity input buffer")
         }
@@ -469,16 +445,16 @@ extension SceneCompiler {
             "body_pair_reduction", "body_pair_cell_size",
             "fuse_joint_velocity_limits", "joint_limit_activation_gap", "contact_gap_gate",
             "iterations", "velocity_iterations", "contact_hertz", "contact_damping_ratio",
-            "contact_regularization", "contact_surface_normal_velocity", "baumgarte", "cfm",
+            "contact_surface_normal_velocity", "baumgarte", "cfm",
             "relaxation", "restitution_velocity_threshold", "contact_speculative_scale",
-            "velocity_limit_activation_fraction", "deterministic", "propagation_color_order",
+            "velocity_limit_activation_fraction",
             "update_mass_matrix_interval", "enable_sleeping",
             "sleep_linear_threshold", "sleep_angular_threshold", "sleep_motion_threshold", "sleep_quiet_time", "solve_mode",
-            "articulated_contact_response", "contact_response", "drive_mode", "enable_joint_limits",
+            "articulated_contact_response", "drive_mode", "enable_joint_limits",
             "enable_joint_velocity_limits", "enable_restitution", "friction_mode", "friction_anchor_beta",
             "friction_combine", "restitution_combine", "contact_warmstart", "contact_warmstart_decay",
             "closure_warmstart", "direct_loop_closure", "closure_direct_factor",
-            "closure_rank_floor", "closure_direct_pivot_floor", "propagation_interval",
+            "closure_direct_pivot_floor", "propagation_interval",
             "contact_torsion_device", "contact_compliance", "enable_joint_friction", "nesterov_momentum",
         ]
         for key in raw.keys.sorted() where !mapped.contains(key) && !SteelDefaults.nonPhysical.contains(key) {

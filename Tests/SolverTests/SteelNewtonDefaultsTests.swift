@@ -62,7 +62,7 @@ final class SteelNewtonDefaultsTests: XCTestCase {
         var expected = initial, actual = initial
         gpu.upload(actual)
         for step in 0..<120 {
-            cpu.step(&expected, dt: 1.0 / 240)
+            try cpu.stepChecked(&expected, dt: 1.0 / 240)
             try gpu.run(steps: 1, dt: 1.0 / 240)
             gpu.download(into: &actual)
             for (a, b) in zip(actual.q, expected.q) { XCTAssertEqual(a, b, accuracy: 1e-4, "q step \(step)") }
@@ -110,7 +110,7 @@ final class SteelNewtonDefaultsTests: XCTestCase {
                     try gpu.run(steps: 1, dt: 1.0 / 240)
                     gpu.download(into: &state)
                 } else {
-                    cpu.step(&state, dt: 1.0 / 240)
+                    try cpu.stepChecked(&state, dt: 1.0 / 240)
                 }
                 if restore && k == 40 {
                     for i in 0..<coords { state.q[coords + i] = initial.q[coords + i] }

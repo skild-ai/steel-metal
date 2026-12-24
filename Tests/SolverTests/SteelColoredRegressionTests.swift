@@ -196,8 +196,8 @@ final class SteelColoredRegressionTests: XCTestCase {
         serialFull.download(into: &sFull)
         serialEarly.download(into: &sEarly)
         for _ in 0..<120 {
-            cpuFull.step(&cFull, dt: dt)
-            cpuEarly.step(&cEarly, dt: dt)
+            try cpuFull.stepChecked(&cFull, dt: dt)
+            try cpuEarly.stepChecked(&cEarly, dt: dt)
         }
         let sFullPos = SIMD3<Float>(sFull.q[0], sFull.q[1], sFull.q[2])
         let sEarlyPos = SIMD3<Float>(sEarly.q[0], sEarly.q[1], sEarly.q[2])

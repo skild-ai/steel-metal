@@ -62,7 +62,7 @@ final class SteelMetalSolverTests: XCTestCase {
         var sg = sc
         gpu.upload(sg)
 
-        for _ in 0..<steps { cpu.step(&sc, dt: dt) }
+        for _ in 0..<steps { try cpu.stepChecked(&sc, dt: dt) }
         try gpu.run(steps: steps, dt: dt)
         gpu.download(into: &sg)
         return (sc, sg)
@@ -106,7 +106,7 @@ final class SteelMetalSolverTests: XCTestCase {
 
         let cpu = SteelCPUSolver(model: model)
         var cpuState = initial
-        cpu.step(&cpuState, dt: dt)
+        try cpu.stepChecked(&cpuState, dt: dt)
 
         let metal = try SteelMetalSolver(model: model)
         metal.upload(initial)
@@ -144,7 +144,7 @@ final class SteelMetalSolverTests: XCTestCase {
             model: model, options: options,
             capacity: capacity)
         var cpuState = SteelState(model: model)
-        cpu.step(&cpuState, dt: 0.005)
+        try cpu.stepChecked(&cpuState, dt: 0.005)
         let cpuStages = cpu.debugSnapshot(state: cpuState)
 
         let metal = try SteelMetalSolver(
@@ -211,8 +211,8 @@ final class SteelMetalSolverTests: XCTestCase {
                 try solver.run(steps: 1, dt: 0.005)
                 solver.download(into: &state)
             } else {
-                SteelCPUSolver(model: model, options: options)
-                    .step(&state, dt: 0.005)
+                try SteelCPUSolver(model: model, options: options)
+                    .stepChecked(&state, dt: 0.005)
             }
             return state
         }
@@ -275,11 +275,11 @@ final class SteelMetalSolverTests: XCTestCase {
 
         let cpu = SteelCPUSolver(model: model, options: options)
         var cpuState = SteelState(model: model)
-        for _ in 0..<20 { cpu.step(&cpuState, dt: dt) }
+        for _ in 0..<20 { try cpu.stepChecked(&cpuState, dt: dt) }
         cpuState.q[2] += 0.002
         cpuState.qd[2] = 0.05
         cpu.gravity = .zero
-        cpu.step(&cpuState, dt: dt)
+        try cpu.stepChecked(&cpuState, dt: dt)
         let cpuSnapshot = cpu.debugSnapshot(state: cpuState)
 
         let metal = try SteelMetalSolver(model: model, options: options)
@@ -370,7 +370,7 @@ final class SteelMetalSolverTests: XCTestCase {
 
             let cpu = SteelCPUSolver(model: model)
             var cpuState = SteelState(model: model)
-            for _ in 0..<steps { cpu.step(&cpuState, dt: dt) }
+            for _ in 0..<steps { try cpu.stepChecked(&cpuState, dt: dt) }
 
             let metal = try SteelMetalSolver(model: model)
             var metalState = SteelState(model: model)

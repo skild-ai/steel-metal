@@ -86,7 +86,7 @@ final class SteelSceneCompilerTests: XCTestCase {
         let cpu = SteelCPUSolver(model: compiled.model, options: options)
         var cpuState = compiled.initialState
         cpuState.qd[0] = 4
-        cpu.step(&cpuState, dt: dt)
+        try cpu.stepChecked(&cpuState, dt: dt)
         XCTAssertEqual(cpuState.qd[0], expected, accuracy: 2e-5)
 
         guard MTLCreateSystemDefaultDevice() != nil else { return }
@@ -121,7 +121,7 @@ final class SteelSceneCompilerTests: XCTestCase {
         let cpu = SteelCPUSolver(model: compiled.model, options: options)
         var cpuState = compiled.initialState
         cpuState.qd[0] = 4
-        cpu.step(&cpuState, dt: dt)
+        try cpu.stepChecked(&cpuState, dt: dt)
         XCTAssertEqual(cpuState.qd[0], expected, accuracy: 2e-5)
 
         guard MTLCreateSystemDefaultDevice() != nil else { return }
@@ -835,7 +835,7 @@ final class SteelSceneCompilerTests: XCTestCase {
 
         let solver = SteelCPUSolver(model: compiled.model)
         var state = compiled.initialState
-        for _ in 0..<120 { solver.step(&state, dt: 1.0 / 240.0) }
+        for _ in 0..<120 { try solver.stepChecked(&state, dt: 1.0 / 240.0) }
         let anchor = solver.worldPoses(state)[0].point(F3(1, 0, 0))
         XCTAssertEqual(anchor.x, 1, accuracy: 1e-4)
         XCTAssertEqual(anchor.y, 0, accuracy: 1e-4)
@@ -848,7 +848,7 @@ final class SteelSceneCompilerTests: XCTestCase {
         let model = compiled.model
         let cpu = SteelCPUSolver(model: model)
         var sc = SteelState(model: model)
-        for _ in 0..<400 { cpu.step(&sc, dt: 0.005) }
+        for _ in 0..<400 { try cpu.stepChecked(&sc, dt: 0.005) }
         // Boxes rest stacked; sphere settled; pendulum finite.
         XCTAssertTrue(sc.q.allSatisfy { $0.isFinite })
         // World-rooted trees compile first: pendulum hinge q[0], then the
@@ -938,7 +938,7 @@ final class SteelSceneCompilerTests: XCTestCase {
         XCTAssertEqual(
             stream.records[0].shapeB, 0,
             "authored ground keeps its collider identity")
-        internalSolver.step(&internalState, dt: 0.005)
+        try internalSolver.stepChecked(&internalState, dt: 0.005)
         try externalSolver.step(&externalState, contacts: stream, dt: 0.005)
 
         XCTAssertEqual(internalState.q.count, externalState.q.count)
@@ -1074,7 +1074,7 @@ final class SteelSceneCompilerTests: XCTestCase {
         let cpu = SteelCPUSolver(model: compiled.model)
         cpu.gravity = F3(0, 0, -2)
         var cpuState = compiled.initialState
-        cpu.step(&cpuState, dt: 0.01)
+        try cpu.stepChecked(&cpuState, dt: 0.01)
         XCTAssertEqual(cpuState.qd[2], -0.02, accuracy: 1e-5)
 
         guard MTLCreateSystemDefaultDevice() != nil else { return }

@@ -207,8 +207,8 @@ final class SteelClosureDirectTests: XCTestCase {
         var sOrigin = state
         var sCPU = state
         for _ in 0..<20 {
-            cpuOrigin.step(&sOrigin, dt: 1.0 / 240.0)
-            cpuFar.step(&sCPU, dt: 1.0 / 240.0)
+            try cpuOrigin.stepChecked(&sOrigin, dt: 1.0 / 240.0)
+            try cpuFar.stepChecked(&sCPU, dt: 1.0 / 240.0)
         }
         XCTAssertTrue(sCPU.q.allSatisfy(\.isFinite) && sCPU.qd.allSatisfy(\.isFinite))
         XCTAssertLessThan(closureGap(model: modelFar, state: sCPU), 2e-3)
@@ -243,7 +243,7 @@ final class SteelClosureDirectTests: XCTestCase {
 
         let cpu = SteelCPUSolver(model: model, options: options)
         var sCPU = state
-        for _ in 0..<10 { cpu.step(&sCPU, dt: 1.0 / 240.0) }
+        for _ in 0..<10 { try cpu.stepChecked(&sCPU, dt: 1.0 / 240.0) }
         XCTAssertTrue(sCPU.q.allSatisfy(\.isFinite) && sCPU.qd.allSatisfy(\.isFinite))
 
         if MTLCreateSystemDefaultDevice() != nil {
@@ -278,8 +278,8 @@ final class SteelClosureDirectTests: XCTestCase {
         var sDirect = state
         var sPGS = state
         for _ in 0..<40 {
-            cpuDirect.step(&sDirect, dt: 1.0 / 240.0)
-            cpuPGS.step(&sPGS, dt: 1.0 / 240.0)
+            try cpuDirect.stepChecked(&sDirect, dt: 1.0 / 240.0)
+            try cpuPGS.stepChecked(&sPGS, dt: 1.0 / 240.0)
         }
         let gapDirect = closureGap(model: model, state: sDirect)
         let gapPGS = closureGap(model: model, state: sPGS)
@@ -312,7 +312,7 @@ final class SteelClosureDirectTests: XCTestCase {
 
         let cpu = SteelCPUSolver(model: model, options: options)
         var sCPU = state
-        for _ in 0..<30 { cpu.step(&sCPU, dt: 1.0 / 240.0) }
+        for _ in 0..<30 { try cpu.stepChecked(&sCPU, dt: 1.0 / 240.0) }
         XCTAssertTrue(sCPU.q.allSatisfy(\.isFinite) && sCPU.qd.allSatisfy(\.isFinite))
         XCTAssertLessThan(closureGap(model: model, state: sCPU, closure: 0), 1e-3)
 
@@ -350,7 +350,7 @@ final class SteelClosureDirectTests: XCTestCase {
         let cap = SteelCapacity(maxRowsPerWorld: 256, maxContactPairsPerWorld: 64)
         let cpu = SteelCPUSolver(model: model, options: options, capacity: cap)
         var sCPU = state
-        for _ in 0..<60 { cpu.step(&sCPU, dt: 1.0 / 240.0) }
+        for _ in 0..<60 { try cpu.stepChecked(&sCPU, dt: 1.0 / 240.0) }
         XCTAssertTrue(sCPU.q.allSatisfy(\.isFinite) && sCPU.qd.allSatisfy(\.isFinite))
         XCTAssertLessThan(closureGap(model: model, state: sCPU, closure: 0), 1e-3)
 
@@ -434,7 +434,7 @@ final class SteelClosureDirectTests: XCTestCase {
             let expected = 1 / (1 + stiffness * dt * dt)
             let cpu = SteelCPUSolver(model: model, options: options)
             var reference = initial
-            cpu.step(&reference, dt: dt)
+            try cpu.stepChecked(&reference, dt: dt)
             XCTAssertEqual(reference.qd[0], expected, accuracy: 1e-5)
             if MTLCreateSystemDefaultDevice() == nil { continue }
             for configuration in [SteelSolverConfiguration.immediate, .coloredImmediate] {
@@ -676,7 +676,7 @@ final class SteelClosureDirectTests: XCTestCase {
                 options.closureDirectSolve = mode == 2
 
                 var sCPU = initial
-                SteelCPUSolver(model: model, options: options).step(&sCPU, dt: dt)
+                try SteelCPUSolver(model: model, options: options).stepChecked(&sCPU, dt: dt)
                 let maxCPU = sCPU.qd.map(abs).max() ?? 0
                 XCTAssertTrue(sCPU.qd.allSatisfy(\.isFinite))
                 XCTAssertLessThan(maxCPU, 1e-3, "CPU axis=\(axis) mode=\(mode) peak |qd|=\(maxCPU)")
@@ -751,7 +751,7 @@ final class SteelClosureDirectTests: XCTestCase {
             options.closureDirectSolve = direct
 
             var sCPU = initial
-            SteelCPUSolver(model: model, options: options).step(&sCPU, dt: dt)
+            try SteelCPUSolver(model: model, options: options).stepChecked(&sCPU, dt: dt)
             let maxCPU = sCPU.qd.map(abs).max() ?? 0
             XCTAssertTrue(sCPU.qd.allSatisfy(\.isFinite))
             XCTAssertLessThan(maxCPU, 1e-3, "CPU 15-DOF direct=\(direct) peak |qd|=\(maxCPU)")
@@ -849,7 +849,7 @@ final class SteelClosureDirectTests: XCTestCase {
 
             if worlds == 1 {
                 var sCPU = initial
-                SteelCPUSolver(model: model, options: options).step(&sCPU, dt: dt)
+                try SteelCPUSolver(model: model, options: options).stepChecked(&sCPU, dt: dt)
                 XCTAssertLessThan(abs(sCPU.qd[0]), 1e-3, "CPU pin velocity \(sCPU.qd[0])")
                 XCTAssertLessThan(abs(sCPU.qd[1]), 1e-3, "CPU coupled slider velocity \(sCPU.qd[1])")
                 XCTAssertLessThan(abs(sCPU.q[0]), 1e-5, "CPU pin displacement \(sCPU.q[0])")
@@ -912,7 +912,7 @@ final class SteelClosureDirectTests: XCTestCase {
 
                 let cpu = SteelCPUSolver(model: model, options: options)
                 var sCPU = initial
-                cpu.step(&sCPU, dt: dt)
+                try cpu.stepChecked(&sCPU, dt: dt)
                 XCTAssertEqual(
                     cpu.brokenClosureCount > 0, shouldBreak,
                     "CPU L=\(lever) thr=\(threshold) eigen=\(eigen) direct=\(direct)")
@@ -955,7 +955,7 @@ final class SteelClosureDirectTests: XCTestCase {
         let dt: Float = 1.0 / 240.0
 
         var sCPU = initial
-        SteelCPUSolver(model: model, options: options).step(&sCPU, dt: dt)
+        try SteelCPUSolver(model: model, options: options).stepChecked(&sCPU, dt: dt)
         XCTAssertLessThan(sCPU.q[0], 0.009, "CPU position correction not integrated: q=\(sCPU.q[0])")
         XCTAssertLessThan(abs(sCPU.qd[0]), 1e-3, "CPU recovery velocity retained: qd=\(sCPU.qd[0])")
 
@@ -1186,7 +1186,7 @@ final class SteelClosureDirectTests: XCTestCase {
             let dt: Float = 1.0 / 240.0
             let cpu = SteelCPUSolver(model: model, options: options)
             var cpuState = initial
-            cpu.step(&cpuState, dt: dt)
+            try cpu.stepChecked(&cpuState, dt: dt)
 
             let gpu = try SteelMetalSolver(model: model, options: options)
             gpu.upload(initial)
@@ -1305,7 +1305,7 @@ final class SteelClosureDirectTests: XCTestCase {
         let dt: Float = 1.0 / 240.0
         let cpu = SteelCPUSolver(model: model, options: options)
         var cpuState = initial
-        cpu.step(&cpuState, dt: dt)
+        try cpu.stepChecked(&cpuState, dt: dt)
 
         let gpu = try SteelMetalSolver(model: model, options: options)
         gpu.upload(initial)
@@ -1361,7 +1361,7 @@ final class SteelClosureDirectTests: XCTestCase {
 
         let cpu = SteelCPUSolver(model: model, options: options)
         var cpuState = initial
-        cpu.step(&cpuState, dt: 1.0 / 240.0)
+        try cpu.stepChecked(&cpuState, dt: 1.0 / 240.0)
         XCTAssertEqual(cpuState.qd[0], 0.25, accuracy: 1e-5)
 
         let gpu = try SteelMetalSolver(model: model, options: options)
@@ -1450,8 +1450,8 @@ final class SteelClosureDirectTests: XCTestCase {
         var sCpuIter = initial
         var sCpuDirect = initial
         for _ in 0..<40 {
-            cpuIter.step(&sCpuIter, dt: dt)
-            cpuDirect.step(&sCpuDirect, dt: dt)
+            try cpuIter.stepChecked(&sCpuIter, dt: dt)
+            try cpuDirect.stepChecked(&sCpuDirect, dt: dt)
         }
         // Slider should visibly sag downward under gravity rather than lock rigidly near 0.
         XCTAssertLessThan(sCpuDirect.q[0], -0.02, "Compliant cable closure must preserve authored stiffness")

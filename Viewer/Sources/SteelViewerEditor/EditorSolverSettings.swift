@@ -28,15 +28,15 @@ struct EditorSolverSettings: Codable {
 
     init(from decoder: Decoder) throws {
         var fields = try [String: JSONValue](from: decoder)
-        // Missing fields in an older options snapshot take the native defaults. Unknown keys are
-        // ignored by the typed decoder, while explicit optional values and enum choices survive.
+        // Missing fields in an older options snapshot take the native defaults, while explicit
+        // optional values and enum choices survive. Unknown keys are rejected: the typed decoder
+        // would drop them, and the next save would lose the setting.
         let defaults = try Self.fields(of: .init())
         guard let options = fields["options"]?.objectValue, let defaultOptions = defaults["options"]?.objectValue
         else { throw ViewerError.load("Expected solver options in editor.json.") }
-        // Match the scene folder reader when opening manifests from before kinetic flows were removed.
-        if let integrator = options["integrator"], integrator != .string("semiImplicitEuler") {
-            throw ViewerError.load(
-                "This editor scene requires an unsupported integrator. Only semiImplicitEuler remains.")
+        let known = Set(Mirror(reflecting: SteelOptions()).children.compactMap(\.label))
+        if let unknown = options.keys.sorted().first(where: { !known.contains($0) }) {
+            throw ViewerError.load("Unknown solver option \(unknown) in editor.json.")
         }
         try Self.validate(options: options)
         fields["options"] = .object(defaultOptions.merging(options) { _, saved in saved })
