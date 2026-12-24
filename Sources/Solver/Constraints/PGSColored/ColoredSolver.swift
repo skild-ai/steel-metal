@@ -441,7 +441,12 @@ public final class ColoredSolver {
 
         var localSparseContext: AnyObject? = nil
         var localSparseBuffers: [AnyObject] = []
-        let sparseEnabled = ProcessInfo.processInfo.environment["STEEL_SPARSE_COLORED"] != "0"
+        // Enable placement-sparse private scratch for batched colored solvers sharing a
+        // MetalSparseContext (unless STEEL_SPARSE_COLORED=0), and keep single standalone
+        // ColoredSolver instances on shared storage unless opted in via STEEL_SPARSE_COLORED=1
+        // so diagnostic/test inspection of rawContacts stays readable on CPU.
+        let sparseEnv = ProcessInfo.processInfo.environment["STEEL_SPARSE_COLORED"]
+        let sparseEnabled = (sharedSparseContext != nil && sparseEnv != "0") || sparseEnv == "1"
         if sparseEnabled, #available(macOS 26.0, iOS 26.0, *), MetalSparseContext.isSupported(on: device) {
             if let existing = sharedSparseContext as? MetalSparseContext,
                existing.device.registryID == device.registryID

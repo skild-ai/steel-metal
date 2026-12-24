@@ -27,14 +27,14 @@ struct BatchBridgeParams {
     uint bucketTotalDofs;
     uint maxWidth;
     uint consumeMask;
-    uint pad0;
+    uint scatterWrenches;
     uint pad1;
     uint pad2;
 };
 
 // Scatter unified user-order controls [targetPos(userTotalDofs), targetVel(userTotalDofs),
-// appliedTau(userTotalDofs)] into one bucket's controls [3 * bucketTotalDofs].
-// Grid: (maxDofsInBucket, bucketWorlds, 1)
+// appliedTau(userTotalDofs), bodyWrenches(6 * userTotalBodies)] into one bucket's controls.
+// Grid: (max(maxDofsInBucket, scatterWrenches ? maxBodiesInBucket : 0), bucketWorlds, 1)
 kernel void batch_scatter_controls(
     const device BatchWorldMap* map [[buffer(0)]],
     const device float* userControls [[buffer(1)]],
@@ -42,16 +42,24 @@ kernel void batch_scatter_controls(
     constant BatchBridgeParams& p [[buffer(3)]],
     uint2 gid [[thread_position_in_grid]])
 {
-    const uint localDof = gid.x;
+    const uint item = gid.x;
     const uint lw = gid.y;
     if (lw >= p.bucketWorlds) return;
     const BatchWorldMap m = map[lw];
-    if (localDof >= m.dofCount) return;
-    const uint uIdx = m.userDofBase + localDof;
-    const uint bIdx = m.bucketDofBase + localDof;
-    bucketControls[bIdx] = userControls[uIdx];
-    bucketControls[p.bucketTotalDofs + bIdx] = userControls[p.userTotalDofs + uIdx];
-    bucketControls[2u * p.bucketTotalDofs + bIdx] = userControls[2u * p.userTotalDofs + uIdx];
+    if (item < m.dofCount) {
+        const uint uIdx = m.userDofBase + item;
+        const uint bIdx = m.bucketDofBase + item;
+        bucketControls[bIdx] = userControls[uIdx];
+        bucketControls[p.bucketTotalDofs + bIdx] = userControls[p.userTotalDofs + uIdx];
+        bucketControls[2u * p.bucketTotalDofs + bIdx] = userControls[2u * p.userTotalDofs + uIdx];
+    }
+    if (p.scatterWrenches != 0u && item < m.bodyCount) {
+        const uint uBase = 3u * p.userTotalDofs + (m.userBodyBase + item) * 6u;
+        const uint bBase = 3u * p.bucketTotalDofs + (m.bucketBodyBase + item) * 6u;
+        for (uint k = 0u; k < 6u; ++k) {
+            bucketControls[bBase + k] = userControls[uBase + k];
+        }
+    }
 }
 
 // Scatter user-order resetMask[userWorld] -> bucketResetMask[lw], optionally zeroing

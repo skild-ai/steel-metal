@@ -407,6 +407,8 @@ def _load() -> ctypes.CDLL:
             ),
             "steel_sim_bucket_buffer": ([vp, ctypes.c_uint32, ctypes.c_int32, P(BufferDesc)], st),
         })
+        if hasattr(lib, "steel_sim_set_bucket_inputs"):
+            sigs["steel_sim_set_bucket_inputs"] = ([vp, ctypes.c_uint8], st)
     for name, (argtypes, restype) in sigs.items():
         fn = getattr(lib, name)
         fn.argtypes = argtypes

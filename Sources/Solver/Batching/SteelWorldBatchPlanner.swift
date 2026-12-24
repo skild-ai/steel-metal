@@ -583,6 +583,7 @@ public enum SteelWorldBatchPlanner {
             var shapedBodiesPerWorld = [Int](repeating: 0, count: d.worldCount)
             var activePlaneCountPerWorld = [Int](repeating: 0, count: d.worldCount)
             var sharedPlanes = 0
+            var firstPlaneKey: (Double, Double, Double, Double, Double)? = nil
             for s in d.shapes where s.collisionGroup != 0 {
                 if s.surfaceMargin != 0 || s.gap < 0 { return .producer }
                 if let b = s.body {
@@ -599,6 +600,12 @@ public enum SteelWorldBatchPlanner {
                     switch s.geometry {
                     case .plane:
                         if s.pose != .identity { return .producer }
+                        let planeKey = (
+                            s.material.friction, s.material.restitution, s.gap,
+                            s.adhesion, s.minTorsionalPatchRadius
+                        )
+                        if let first = firstPlaneKey, first != planeKey { return .producer }
+                        firstPlaneKey = planeKey
                         if let sw = s.world, sw >= 0 {
                             activePlaneCountPerWorld[sw] += 1
                         } else {
@@ -615,7 +622,11 @@ public enum SteelWorldBatchPlanner {
             if shapedBodiesPerWorld.contains(where: { $0 > CompileBuilder.builtInMaxShapedBodies }) {
                 return .producer
             }
-            if sharedPlanes > 1 || activePlaneCountPerWorld.contains(where: { $0 + sharedPlanes > 1 }) {
+            let planeCoverage = activePlaneCountPerWorld.map { $0 + sharedPlanes }
+            if sharedPlanes > 1 || planeCoverage.contains(where: { $0 > 1 }) {
+                return .producer
+            }
+            if let first = planeCoverage.first, planeCoverage.dropFirst().contains(where: { $0 != first }) {
                 return .producer
             }
             if d.shapes.contains(where: { $0.collisionGroup != 1 && $0.collisionGroup != 0 }) {

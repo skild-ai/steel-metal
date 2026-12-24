@@ -22,6 +22,8 @@ extension SceneDescription {
         // Preserve the source gravity of a global articulation when selecting a local world.
         package var sourceGravity: SIMD3<Double>?
         public var affectedByGravity = true
+        /// Optional scalar gravity multiplier (overrides `affectedByGravity` when set).
+        public var gravityScale: Double?
         /// A prescribed body contributes contact velocity but has no dynamic response.
         public var kinematic = false
         /// Angular velocity damping of a free body, 1/s; nil: the solver option's value.

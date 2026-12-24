@@ -12,9 +12,10 @@ import Utils
 ///
 /// Matches Newton's `*_world_start` convention: world `w` owns
 /// - coordinates `[worldCoordStart[w], worldCoordStart[w + 1])` in `coordinates`,
-/// - DOFs `[worldDofStart[w], worldDofStart[w + 1])` in `velocities` and each of the 3 control planes
+/// - DOFs `[worldDofStart[w], worldDofStart[w + 1])` in `velocities` and each of the 3 DOF control planes
 ///   (`[targetPos(totalDofs), targetVel(totalDofs), appliedTau(totalDofs)]`) in `controls`,
-/// - bodies `[worldBodyStart[w], worldBodyStart[w + 1])` in `bodyPositions`, `bodyRotations`, `linkRotations`.
+/// - bodies `[worldBodyStart[w], worldBodyStart[w + 1])` in `bodyPositions`, `bodyRotations`, `linkRotations`,
+///   and the trailing world-frame wrench plane (`bodyWrenches(6 * totalBodies)`) in `controls`.
 ///
 /// When the batch collapses to a single identity bucket (`isZeroCopyAlias == true`), every `MTLBuffer`
 /// here directly aliases the bucket's resident buffer with zero GPU copy overhead.
@@ -120,7 +121,7 @@ public final class SteelBatchedResidentSolver {
         var bucketTotalDofs: UInt32
         var maxWidth: UInt32
         var consumeMask: UInt32
-        var pad0: UInt32 = 0
+        var scatterWrenches: UInt32 = 0
         var pad1: UInt32 = 0
         var pad2: UInt32 = 0
     }
@@ -143,6 +144,8 @@ public final class SteelBatchedResidentSolver {
     private let scatterResetMaskPipeline: MTLComputePipelineState?
     private let gatherStatePipeline: MTLComputePipelineState?
     private let scatterStatePipeline: MTLComputePipelineState?
+    private var readsBodyWrenches: Bool = false
+    private var pendingExternalCommands: [MTLCommandBuffer] = []
 
     /// Total GPU seconds of the last completed `run(...)`.
     public private(set) var lastGPUTime: Double = 0
@@ -424,7 +427,8 @@ public final class SteelBatchedResidentSolver {
         } else {
             let uQ = try makeSharedBuffer(compiled.totalCoords * 4, label: "unified coordinates")
             let uQd = try makeSharedBuffer(compiled.totalDofs * 4, label: "unified velocities")
-            let uCtrl = try makeSharedBuffer(3 * compiled.totalDofs * 4, label: "unified controls")
+            let uCtrl = try makeSharedBuffer(
+                (3 * compiled.totalDofs + 6 * compiled.totalBodies) * 4, label: "unified controls")
             let uPos = try makeSharedBuffer(compiled.totalBodies * 16, label: "unified bodyPositions")
             let uRot = try makeSharedBuffer(compiled.totalBodies * 16, label: "unified bodyRotations")
             let uLink = try makeSharedBuffer(compiled.totalBodies * 16, label: "unified linkRotations")
@@ -450,6 +454,14 @@ public final class SteelBatchedResidentSolver {
     }
 
     // MARK: - Stepping
+
+    /// Enable world-frame body wrench inputs across all buckets and unified control scatter.
+    public func enableBodyWrenches() {
+        readsBodyWrenches = true
+        for bucket in buckets {
+            _ = bucket.residentSolver.bodyWrenchControl()
+        }
+    }
 
     /// Contact detection cadence applied across all buckets with an external collision producer.
     public var contactCadence: SteelContactCadence {
@@ -484,6 +496,7 @@ public final class SteelBatchedResidentSolver {
         try steelValidateTimeStep(dt)
         guard steps >= 0 else { throw SteelInputError.stepCount(steps) }
         guard steps > 0 else { return }
+        try synchronize()
         if let resetMask {
             guard resetMask.device.registryID == device.registryID,
                   resetMask.length >= worldCount * 4
@@ -910,12 +923,16 @@ public final class SteelBatchedResidentSolver {
         }
 
         // 6. Finalize diagnostics and remap per-bucket failures back to user world indices.
-        lastGPUTime = totalGPUSeconds
+        try finalizeRunDiagnostics(gpuSeconds: totalGPUSeconds)
+    }
+
+    private func finalizeRunDiagnostics(gpuSeconds: Double) throws {
+        lastGPUTime = gpuSeconds
         var remappedFailures: [SteelResidentWorldFailure] = []
         var firstError: Error? = nil
         for bucket in buckets {
             do {
-                try bucket.residentSolver.bucketFinishRun(gpuSeconds: totalGPUSeconds)
+                try bucket.residentSolver.bucketFinishRun(gpuSeconds: gpuSeconds)
             } catch {
                 if firstError == nil { firstError = error }
             }
@@ -936,6 +953,27 @@ public final class SteelBatchedResidentSolver {
         if let firstError { throw firstError }
     }
 
+    /// Register a caller-committed command buffer encoded via `encodeStep(into:...)` or
+    /// `encodeRollout(into:...)` so `synchronize()` (and subsequent runs or host reads)
+    /// wait for completion and finalize per-bucket run diagnostics.
+    public func trackExternalCommand(_ command: MTLCommandBuffer) {
+        pendingExternalCommands.append(command)
+    }
+
+    /// Wait for a caller-committed command buffer encoded via `encodeStep(into:...)` or
+    /// `encodeRollout(into:...)`, verify command completion, and finalize per-bucket run
+    /// diagnostics (remapping failures to user worlds and enforcing `failurePolicy`).
+    public func finalizeExternalCommand(_ command: MTLCommandBuffer) throws {
+        command.waitUntilCompleted()
+        if command.status != .completed || command.error != nil {
+            throw SteelMetalRunError.executionFailed(
+                status: Int(command.status.rawValue),
+                message: command.error?.localizedDescription ?? "batched external command failed")
+        }
+        let gpuSeconds = max(command.gpuEndTime - command.gpuStartTime, 0)
+        try finalizeRunDiagnostics(gpuSeconds: gpuSeconds)
+    }
+
     /// Encode `steps` substeps of `dt` directly into a caller-owned `MTLCommandBuffer` (e.g., an
     /// MLX stream command buffer) with zero host synchronization. Pre-maps full sparse capacity
     /// upfront so the external command buffer can never abort for sparse replay.
@@ -946,10 +984,14 @@ public final class SteelBatchedResidentSolver {
         resetMask: MTLBuffer? = nil,
         syncUnifiedInputs: Bool = true,
         syncUnifiedOutputs: Bool = true,
-        concurrentStages: Bool = true
+        concurrentStages: Bool = true,
+        clearDiagnostics: Bool = true
     ) throws {
         try steelValidateTimeStep(dt)
         guard steps > 0 else { return }
+        if pendingExternalCommands.contains(where: { $0 !== command }) {
+            try synchronize()
+        }
         for bucket in buckets {
             try bucket.residentSolver.bucketEnsureFullSparseCapacity()
         }
@@ -957,87 +999,225 @@ public final class SteelBatchedResidentSolver {
            let ctx = sparseContextStorage as? MetalSparseContext
         {
             ctx.syncBeforeSubmit(to: command)
+        } else {
+            for bucket in buckets {
+                bucket.residentSolver.solver.syncSparseMappings(to: command)
+                bucket.residentSolver.bucketProducer?.syncRigidSparseMappings(to: command)
+            }
         }
         var snapshots = try buckets.map {
             try $0.residentSolver.bucketPrepareRun(steps: steps, dt: dt, resetMask: resetMask)
         }
-        for b in buckets.indices {
-            try buckets[b].residentSolver.bucketBeginAttempt(snapshot: snapshots[b], dt: dt, into: command)
-        }
-        guard let blit = command.makeBlitCommandEncoder() else {
-            throw SteelMetalRunError.commandEncoderUnavailable
-        }
-        for b in buckets.indices {
-            buckets[b].residentSolver.bucketEncodeClearDiagnostics(into: blit)
-        }
-        blit.endEncoding()
-
-        if !unifiedState.isZeroCopyAlias && (syncUnifiedInputs || resetMask != nil) {
-            let bridgeEnc = try makeEncoder(command, concurrent: concurrentStages, label: "batch scatter inputs")
-            if syncUnifiedInputs {
-                for bucket in buckets { encodeScatterControls(bucket: bucket, into: bridgeEnc) }
-            }
-            if let resetMask {
-                for bucket in buckets {
-                    encodeScatterResetMask(bucket: bucket, userResetMask: resetMask, consume: true, into: bridgeEnc)
-                }
-            }
-            bridgeEnc.endEncoding()
-        }
-
-        for step in 0..<steps {
-            if let resetMask, step == 0 {
-                let resetEnc = try makeEncoder(command, concurrent: concurrentStages, label: "batch reset worlds")
-                for bucket in buckets {
-                    let mask = unifiedState.isZeroCopyAlias ? resetMask : bucket.bucketResetMask
-                    bucket.residentSolver.bucketEncodeResetClear(mask, into: resetEnc)
-                }
-                if concurrentStages { resetEnc.memoryBarrier(scope: .buffers) }
-                for bucket in buckets {
-                    let mask = unifiedState.isZeroCopyAlias ? resetMask : bucket.bucketResetMask
-                    bucket.residentSolver.bucketEncodeResetConsume(mask, into: resetEnc)
-                }
-                resetEnc.endEncoding()
-            }
-            var colliding: [Int] = []
+        var reserved: [Int] = []
+        do {
             for b in buckets.indices {
-                if buckets[b].residentSolver.bucketHasProducer && (step % snapshots[b].contactInterval == 0) {
-                    colliding.append(b)
-                }
+                try buckets[b].residentSolver.bucketBeginAttempt(snapshot: snapshots[b], dt: dt, into: command)
+                reserved.append(b)
             }
-            if !colliding.isEmpty {
-                let pubEnc = try makeEncoder(command, concurrent: concurrentStages, label: "batch motion publish")
-                for b in colliding { buckets[b].residentSolver.bucketEncodeMotionPublication(into: pubEnc) }
-                pubEnc.endEncoding()
-            }
-            var batches = [RigidContactMetalBatch?](repeating: nil, count: buckets.count)
-            for b in colliding {
-                batches[b] = try buckets[b].residentSolver.bucketEncodeCollision(into: command)
-            }
-            for b in buckets.indices {
-                guard let enc = command.makeComputeCommandEncoder() else {
+            if clearDiagnostics {
+                guard let blit = command.makeBlitCommandEncoder() else {
                     throw SteelMetalRunError.commandEncoderUnavailable
                 }
-                buckets[b].residentSolver.bucketUseSparseResources(on: enc)
-                try buckets[b].residentSolver.bucketEncodeSolveSubstep(
-                    into: enc,
-                    batch: batches[b],
-                    dt: dt,
-                    step: step,
-                    totalSteps: steps,
-                    hasResetMask: resetMask != nil && step == 0,
-                    collides: colliding.contains(b),
-                    snapshot: &snapshots[b])
-                enc.endEncoding()
+                for b in buckets.indices {
+                    buckets[b].residentSolver.bucketEncodeClearDiagnostics(into: blit)
+                }
+                blit.endEncoding()
+            }
+
+            if !unifiedState.isZeroCopyAlias && (syncUnifiedInputs || resetMask != nil) {
+                let bridgeEnc = try makeEncoder(command, concurrent: concurrentStages, label: "batch scatter inputs")
+                if syncUnifiedInputs {
+                    for bucket in buckets { encodeScatterControls(bucket: bucket, into: bridgeEnc) }
+                }
+                if let resetMask {
+                    for bucket in buckets {
+                        encodeScatterResetMask(bucket: bucket, userResetMask: resetMask, consume: true, into: bridgeEnc)
+                    }
+                }
+                bridgeEnc.endEncoding()
+            }
+
+            for step in 0..<steps {
+                if let resetMask, step == 0 {
+                    let resetEnc = try makeEncoder(command, concurrent: concurrentStages, label: "batch reset worlds")
+                    for bucket in buckets {
+                        let mask = unifiedState.isZeroCopyAlias ? resetMask : bucket.bucketResetMask
+                        bucket.residentSolver.bucketEncodeResetClear(mask, into: resetEnc)
+                    }
+                    if concurrentStages { resetEnc.memoryBarrier(scope: .buffers) }
+                    for bucket in buckets {
+                        let mask = unifiedState.isZeroCopyAlias ? resetMask : bucket.bucketResetMask
+                        bucket.residentSolver.bucketEncodeResetConsume(mask, into: resetEnc)
+                    }
+                    resetEnc.endEncoding()
+                }
+                var colliding: [Int] = []
+                for b in buckets.indices {
+                    if buckets[b].residentSolver.bucketHasProducer && (step % snapshots[b].contactInterval == 0) {
+                        colliding.append(b)
+                    }
+                }
+                if !colliding.isEmpty {
+                    let pubEnc = try makeEncoder(command, concurrent: concurrentStages, label: "batch motion publish")
+                    for b in colliding { buckets[b].residentSolver.bucketEncodeMotionPublication(into: pubEnc) }
+                    pubEnc.endEncoding()
+                }
+                var batches = [RigidContactMetalBatch?](repeating: nil, count: buckets.count)
+                for b in colliding {
+                    batches[b] = try buckets[b].residentSolver.bucketEncodeCollision(into: command)
+                }
+                for b in buckets.indices {
+                    guard let enc = command.makeComputeCommandEncoder() else {
+                        throw SteelMetalRunError.commandEncoderUnavailable
+                    }
+                    buckets[b].residentSolver.bucketUseSparseResources(on: enc)
+                    do {
+                        try buckets[b].residentSolver.bucketEncodeSolveSubstep(
+                            into: enc,
+                            batch: batches[b],
+                            dt: dt,
+                            step: step,
+                            totalSteps: steps,
+                            hasResetMask: resetMask != nil && step == 0,
+                            collides: colliding.contains(b),
+                            snapshot: &snapshots[b])
+                        enc.endEncoding()
+                    } catch {
+                        enc.endEncoding()
+                        throw error
+                    }
+                }
+            }
+            let poseEnc = try makeEncoder(command, concurrent: concurrentStages, label: "batch publish poses")
+            for bucket in buckets { bucket.residentSolver.bucketEncodePublishPoses(into: poseEnc) }
+            if !unifiedState.isZeroCopyAlias && syncUnifiedOutputs {
+                if concurrentStages { poseEnc.memoryBarrier(scope: .buffers) }
+                for bucket in buckets { encodeGatherState(bucket: bucket, into: poseEnc) }
+            }
+            poseEnc.endEncoding()
+        } catch {
+            for b in reserved {
+                buckets[b].residentSolver.bucketCancelAttempt(snapshot: snapshots[b], command: command)
+            }
+            throw error
+        }
+    }
+
+    /// Encode a multi-substep rollout with optional per-substep control and periodic observation
+    /// callbacks into a caller-owned `MTLCommandBuffer`. Diagnostics are cleared once at the start
+    /// of the rollout and all buckets roll back cleanly if any callback or encoding step throws.
+    public func encodeRollout(
+        into command: MTLCommandBuffer,
+        steps: Int,
+        dt: Float,
+        observationInterval: Int? = nil,
+        encodeControl: ((MTLCommandBuffer, Int) throws -> Void)? = nil,
+        encodeObservation: ((MTLCommandBuffer, Int) throws -> Void)? = nil,
+        syncUnifiedInputs: Bool = true,
+        concurrentStages: Bool = true
+    ) throws {
+        try steelValidateTimeStep(dt)
+        guard steps > 0 else { return }
+        if pendingExternalCommands.contains(where: { $0 !== command }) {
+            try synchronize()
+        }
+        for bucket in buckets {
+            try bucket.residentSolver.bucketEnsureFullSparseCapacity()
+        }
+        if #available(macOS 26.0, iOS 26.0, *),
+           let ctx = sparseContextStorage as? MetalSparseContext
+        {
+            ctx.syncBeforeSubmit(to: command)
+        } else {
+            for bucket in buckets {
+                bucket.residentSolver.solver.syncSparseMappings(to: command)
+                bucket.residentSolver.bucketProducer?.syncRigidSparseMappings(to: command)
             }
         }
-        let poseEnc = try makeEncoder(command, concurrent: concurrentStages, label: "batch publish poses")
-        for bucket in buckets { bucket.residentSolver.bucketEncodePublishPoses(into: poseEnc) }
-        if !unifiedState.isZeroCopyAlias && syncUnifiedOutputs {
-            if concurrentStages { poseEnc.memoryBarrier(scope: .buffers) }
-            for bucket in buckets { encodeGatherState(bucket: bucket, into: poseEnc) }
+        var snapshots = try buckets.map {
+            try $0.residentSolver.bucketPrepareRun(steps: steps, dt: dt, resetMask: nil)
         }
-        poseEnc.endEncoding()
+        var reserved: [Int] = []
+        do {
+            for b in buckets.indices {
+                try buckets[b].residentSolver.bucketBeginAttempt(snapshot: snapshots[b], dt: dt, into: command)
+                reserved.append(b)
+            }
+            guard let blit = command.makeBlitCommandEncoder() else {
+                throw SteelMetalRunError.commandEncoderUnavailable
+            }
+            for b in buckets.indices {
+                buckets[b].residentSolver.bucketEncodeClearDiagnostics(into: blit)
+            }
+            blit.endEncoding()
+
+            let interval = observationInterval ?? steps
+            for stepIndex in 0..<steps {
+                try encodeControl?(command, stepIndex)
+                let syncIn = syncUnifiedInputs && ((stepIndex == 0) || (encodeControl != nil))
+                let isBoundary = ((stepIndex + 1) % interval == 0) || (stepIndex + 1 == steps)
+                let syncOut = isBoundary || (encodeControl != nil && stepIndex + 1 < steps)
+
+                if !unifiedState.isZeroCopyAlias && syncIn {
+                    let bridgeEnc = try makeEncoder(command, concurrent: concurrentStages, label: "batch scatter inputs")
+                    for bucket in buckets { encodeScatterControls(bucket: bucket, into: bridgeEnc) }
+                    bridgeEnc.endEncoding()
+                }
+                var colliding: [Int] = []
+                for b in buckets.indices {
+                    if buckets[b].residentSolver.bucketHasProducer && (stepIndex % snapshots[b].contactInterval == 0) {
+                        colliding.append(b)
+                    }
+                }
+                if !colliding.isEmpty {
+                    let pubEnc = try makeEncoder(command, concurrent: concurrentStages, label: "batch motion publish")
+                    for b in colliding { buckets[b].residentSolver.bucketEncodeMotionPublication(into: pubEnc) }
+                    pubEnc.endEncoding()
+                }
+                var batches = [RigidContactMetalBatch?](repeating: nil, count: buckets.count)
+                for b in colliding {
+                    batches[b] = try buckets[b].residentSolver.bucketEncodeCollision(into: command)
+                }
+                for b in buckets.indices {
+                    guard let enc = command.makeComputeCommandEncoder() else {
+                        throw SteelMetalRunError.commandEncoderUnavailable
+                    }
+                    buckets[b].residentSolver.bucketUseSparseResources(on: enc)
+                    do {
+                        try buckets[b].residentSolver.bucketEncodeSolveSubstep(
+                            into: enc,
+                            batch: batches[b],
+                            dt: dt,
+                            step: stepIndex,
+                            totalSteps: steps,
+                            hasResetMask: false,
+                            collides: colliding.contains(b),
+                            snapshot: &snapshots[b])
+                        enc.endEncoding()
+                    } catch {
+                        enc.endEncoding()
+                        throw error
+                    }
+                }
+                if syncOut {
+                    let poseEnc = try makeEncoder(command, concurrent: concurrentStages, label: "batch publish poses")
+                    for bucket in buckets { bucket.residentSolver.bucketEncodePublishPoses(into: poseEnc) }
+                    if !unifiedState.isZeroCopyAlias {
+                        if concurrentStages { poseEnc.memoryBarrier(scope: .buffers) }
+                        for bucket in buckets { encodeGatherState(bucket: bucket, into: poseEnc) }
+                    }
+                    poseEnc.endEncoding()
+                }
+                if isBoundary {
+                    try encodeObservation?(command, stepIndex)
+                }
+            }
+        } catch {
+            for b in reserved {
+                buckets[b].residentSolver.bucketCancelAttempt(snapshot: snapshots[b], command: command)
+            }
+            throw error
+        }
     }
 
     // MARK: - Host State & Reset Helpers
@@ -1059,11 +1239,26 @@ public final class SteelBatchedResidentSolver {
         return buckets.reduce(0) { $0 + $1.residentSolver.sparseRowResidentBytes }
     }
 
-    /// Wait for any in-flight GPU work across all buckets to complete.
+    /// Wait for any in-flight GPU work across all buckets and tracked external commands to complete.
     public func synchronize() throws {
-        for bucket in buckets {
-            try bucket.residentSolver.synchronize()
+        let pending = pendingExternalCommands
+        pendingExternalCommands = []
+        var firstError: Error? = nil
+        for command in pending {
+            do {
+                try finalizeExternalCommand(command)
+            } catch {
+                if firstError == nil { firstError = error }
+            }
         }
+        for bucket in buckets {
+            do {
+                try bucket.residentSolver.synchronize()
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+        if let firstError { throw firstError }
     }
 
     /// Reset selected user worlds via a Bool mask (length `worldCount` or `worldCount + 1`).
@@ -1075,6 +1270,7 @@ public final class SteelBatchedResidentSolver {
 
     /// Clear solver history (warm starts, friction anchors, sleep) of selected user worlds without altering state.
     public func resetHistory(worldMask: [Bool]) throws {
+        try synchronize()
         for bucket in buckets {
             var localMask = [Bool](repeating: false, count: bucket.worldCount)
             var anySelected = false
@@ -1137,6 +1333,7 @@ public final class SteelBatchedResidentSolver {
 
     /// Reset selected user worlds (or all worlds when `worlds == nil`) to their initial reset templates.
     public func reset(worlds: [Int]? = nil) throws {
+        try synchronize()
         let targets = worlds ?? Array(0..<worldCount)
         var byBucket = [[Int]](repeating: [], count: buckets.count)
         for uw in targets {
@@ -1154,8 +1351,95 @@ public final class SteelBatchedResidentSolver {
         }
     }
 
+    /// Atomically validate and replace the full state of every world (current state AND reset
+    /// templates, clearing solver history and failures while preserving caller-owned controls).
+    public func setState(q: [Float], qd: [Float]) throws {
+        try synchronize()
+        guard q.count == unifiedState.totalCoords else {
+            throw SteelResidentError.invalidState("q has \(q.count) values, expected \(unifiedState.totalCoords)")
+        }
+        guard qd.count == unifiedState.totalDofs else {
+            throw SteelResidentError.invalidState("qd has \(qd.count) values, expected \(unifiedState.totalDofs)")
+        }
+        // Validate every bucket before mutating any GPU state so partial writes never occur.
+        var bucketStates: [SteelState] = []
+        bucketStates.reserveCapacity(buckets.count)
+        for bucket in buckets {
+            let m = bucket.compiled.model
+            var st = SteelState(model: m)
+            for (lw, uw) in bucket.sourceWorlds.enumerated() {
+                let uq0 = compiled.worldCoordStart[uw], uq1 = compiled.worldCoordStart[uw + 1]
+                let ud0 = compiled.worldDofStart[uw], ud1 = compiled.worldDofStart[uw + 1]
+                let bq0 = Int(m.worldCoordStart[lw])
+                let bd0 = Int(m.worldDofStart[lw])
+                for k in 0..<(uq1 - uq0) { st.q[bq0 + k] = q[uq0 + k] }
+                for k in 0..<(ud1 - ud0) { st.qd[bd0 + k] = qd[ud0 + k] }
+            }
+            try st.validateInput(for: m)
+            for j in 0..<m.jointCount where m.jointType[j] == SteelJointType.cable.rawValue {
+                let start = Int(m.jointQStart[j]) + (m.jointIsInextensibleCable(j) ? 0 : 3)
+                let squared = (start..<(start + 4)).reduce(0.0) {
+                    $0 + Double(st.q[$1]) * Double(st.q[$1])
+                }
+                guard abs(squared - 1.0) <= 0.001 else {
+                    throw SteelInputError.quaternion(joint: j)
+                }
+            }
+            bucketStates.append(st)
+        }
+        // Commit current state + reset templates across all buckets while preserving caller-owned controls.
+        for (bucket, st) in zip(buckets, bucketStates) {
+            let m = bucket.compiled.model
+            let controls = bucket.state.controls
+            let count = 3 * m.dofCount + 6 * m.bodyCount
+            let saved = Array(
+                UnsafeBufferPointer(
+                    start: controls.contents().assumingMemoryBound(to: Float.self),
+                    count: count))
+            let result = Result { try bucket.residentSolver.upload(st) }
+            saved.withUnsafeBufferPointer { values in
+                guard let base = values.baseAddress, !values.isEmpty else { return }
+                controls.contents().assumingMemoryBound(to: Float.self).update(from: base, count: values.count)
+            }
+            try result.get()
+        }
+        lastRunFailures = []
+        if !unifiedState.isZeroCopyAlias {
+            copyAllBucketsToUnifiedHost()
+        }
+    }
+
+    /// Contact forces from the last completed substep across all buckets, with world IDs remapped
+    /// to original user worlds and dynamic body IDs rebased to unified user-order body indices
+    /// (preserving -1 for static sides).
+    public func contactForces() throws -> [SteelContactForce] {
+        try synchronize()
+        var out: [SteelContactForce] = []
+        let uBodyStart = unifiedState.worldBodyStart
+        for bucket in buckets {
+            let bm = bucket.compiled.model
+            let bBodyStart = bm.worldBodyStart
+            let rows = try bucket.residentSolver.contactForces()
+            out.reserveCapacity(out.count + rows.count)
+            for row in rows {
+                let lw = row.world
+                let uw = bucket.sourceWorlds[lw]
+                let bBase = Int(bBodyStart[lw])
+                let uBase = uBodyStart[uw]
+                let bodyA = row.bodyA >= 0 ? (row.bodyA - bBase + uBase) : row.bodyA
+                let bodyB = row.bodyB >= 0 ? (row.bodyB - bBase + uBase) : row.bodyB
+                out.append(SteelContactForce(
+                    world: uw, bodyA: bodyA, bodyB: bodyB,
+                    shapeA: row.shapeA, shapeB: row.shapeB,
+                    feature: row.feature, point: row.point, normal: row.normal, wrench: row.wrench))
+            }
+        }
+        return out
+    }
+
     /// Write coordinates (and optional velocities) for one user world `world`.
     public func writeState(world: Int, q: [Float], qd: [Float]? = nil) throws {
+        try synchronize()
         guard (0..<worldCount).contains(world) else {
             throw SteelResidentError.invalidWorlds("world \(world) out of range 0..<\(worldCount)")
         }
@@ -1184,6 +1468,7 @@ public final class SteelBatchedResidentSolver {
         targetVel: [Float]? = nil,
         appliedTau: [Float]? = nil
     ) throws {
+        try synchronize()
         guard (0..<worldCount).contains(world) else {
             throw SteelResidentError.invalidWorlds("world \(world) out of range 0..<\(worldCount)")
         }
@@ -1218,6 +1503,7 @@ public final class SteelBatchedResidentSolver {
 
     /// Download one user world's current `(q, qd, bodyPositions, bodyRotations)`.
     public func download(world: Int) -> (q: [Float], qd: [Float], bodyPositions: [SIMD4<Float>], bodyRotations: [SIMD4<Float>]) {
+        try? synchronize()
         precondition((0..<worldCount).contains(world))
         let loc = compiled.plan.bucketOfWorld[world]
         let bucket = buckets[loc.bucket]
@@ -1242,6 +1528,7 @@ public final class SteelBatchedResidentSolver {
 
     /// Download all worlds' current state in unified user-order flat CSR arrays.
     public func downloadAll() -> (q: [Float], qd: [Float], bodyPositions: [SIMD4<Float>], bodyRotations: [SIMD4<Float>]) {
+        try? synchronize()
         let qPtr = unifiedState.coordinates.contents().assumingMemoryBound(to: Float.self)
         let qdPtr = unifiedState.velocities.contents().assumingMemoryBound(to: Float.self)
         let pPtr = unifiedState.bodyPositions.contents().assumingMemoryBound(to: SIMD4<Float>.self)
@@ -1272,21 +1559,23 @@ public final class SteelBatchedResidentSolver {
 
     private func encodeScatterControls(bucket: BucketView, into encoder: MTLComputeCommandEncoder) {
         guard let pipe = scatterControlsPipeline else { return }
+        let width = readsBodyWrenches ? bucket.maxWidth : bucket.maxDofs
         var p = BatchBridgeParamsGPU(
             bucketWorlds: UInt32(bucket.worldCount),
             userTotalDofs: UInt32(unifiedState.totalDofs),
             bucketTotalDofs: UInt32(bucket.compiled.model.dofCount),
-            maxWidth: UInt32(bucket.maxDofs),
-            consumeMask: 0)
+            maxWidth: UInt32(width),
+            consumeMask: 0,
+            scatterWrenches: readsBodyWrenches ? 1 : 0)
         encoder.setComputePipelineState(pipe)
         encoder.setBuffer(bucket.worldMapBuffer, offset: 0, index: 0)
         encoder.setBuffer(unifiedState.controls, offset: 0, index: 1)
         encoder.setBuffer(bucket.state.controls, offset: 0, index: 2)
         encoder.setBytes(&p, length: MemoryLayout<BatchBridgeParamsGPU>.stride, index: 3)
-        let tgW = min(bucket.maxDofs, pipe.threadExecutionWidth)
+        let tgW = min(width, pipe.threadExecutionWidth)
         let tgH = min(bucket.worldCount, max(pipe.maxTotalThreadsPerThreadgroup / max(tgW, 1), 1))
         encoder.dispatchThreads(
-            MTLSize(width: bucket.maxDofs, height: bucket.worldCount, depth: 1),
+            MTLSize(width: width, height: bucket.worldCount, depth: 1),
             threadsPerThreadgroup: MTLSize(width: tgW, height: tgH, depth: 1))
     }
 

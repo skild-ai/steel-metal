@@ -717,6 +717,14 @@ final class HeterogeneousBatchingTests: XCTestCase {
         XCTAssertEqual(batched.buckets.count, 2, "Expected 1 L1 pure bucket (8 worlds) + 1 coalesced tail bucket (3 worlds)")
         let pureInfo = try XCTUnwrap(batched.bucketInfos.first { $0.batchWorlds == 8 })
         XCTAssertTrue(pureInfo.usesPerWorldSceneFloats, "L1-varying pure bucket must use perWorldSceneFloats while sharing sceneWords")
+        if #available(macOS 26.0, iOS 26.0, *),
+           MetalSparseContext.isSupported(on: device),
+           ProcessInfo.processInfo.environment["STEEL_SPARSE_COLORED"] != "0"
+        {
+            XCTAssertTrue(
+                batched.buckets.allSatisfy(\.usesSparseScratch),
+                "ColoredBatchedSolver buckets must use shared Metal 4 placement sparse scratch on macOS 26+")
+        }
 
         let frames = 10
         for _ in 0..<frames {
@@ -1049,6 +1057,118 @@ final class HeterogeneousBatchingTests: XCTestCase {
             for i in oracle.qd.indices {
                 XCTAssertEqual(got.qd[i], oracle.qd[i], accuracy: 5e-4, "world \(w) qd[\(i)]")
             }
+        }
+    }
+
+    func testDebugSnapshotOnDefaultFactorRowsAndCompactRows() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        // 1. Default homogeneous factorRows solver (box resting on ground) must not trap in debugSnapshot().
+        let box = freeBoxScene(name: "snap_box", mass: 1.0, height: 0.082)
+        let compiled = try SceneCompiler.compile(box, options: SceneCompileOptions(contacts: .producer))
+        let prod = try compiled.contacts?.makeGPUProducer(device: device)
+        let resident = try SteelResidentSolver(
+            model: compiled.model, initialState: compiled.initialState,
+            producer: prod, bodyTargets: compiled.contacts?.bodyTargets,
+            worldOrigins: compiled.contacts?.worldOrigins ?? [],
+            options: compiled.options, capacity: compiled.capacity,
+            device: device, configuration: compiled.configuration,
+            sharedQueue: nil, sharedSparseContext: nil)
+        try resident.run(steps: 4, dt: 1.0 / 240.0)
+        let defaultSnap = resident.debugSnapshot(world: 0)
+        XCTAssertGreaterThan(defaultSnap.rowCount, 0, "Resting box must emit contact rows")
+        XCTAssertEqual(defaultSnap.response.count, defaultSnap.rowCount * compiled.model.dofCount)
+        XCTAssertTrue(defaultSnap.response.allSatisfy(\.isFinite))
+        XCTAssertTrue(defaultSnap.jacobian.allSatisfy(\.isFinite))
+
+        // 2. Heterogeneous CSR bucket with usesCompactRows == true must also decode response/jacobian cleanly.
+        let combined = try SceneDescription.combining(
+            [box, revoluteChainScene(name: "snap_chain", links: 2, mass: 1.0)],
+            name: "snap_hetero")
+        let batchCompiled = try SceneCompiler.compileBatched(
+            combined,
+            options: SceneCompileOptions(contacts: .producer),
+            batchOptions: SteelBatchOptions(pureBucketThreshold: 16, maxBuckets: 1, allowHeterogeneousCSR: true))
+        let batched = try batchCompiled.makeResidentSolver(device: device)
+        XCTAssertTrue(batched.buckets[0].usesCompactRows)
+        try batched.run(steps: 4, dt: 1.0 / 240.0)
+        for w in 0..<2 {
+            let snap = batched.buckets[0].residentSolver.debugSnapshot(world: w)
+            XCTAssertTrue(snap.response.allSatisfy(\.isFinite))
+            XCTAssertTrue(snap.jacobian.allSatisfy(\.isFinite))
+            if w == 0 {
+                XCTAssertGreaterThan(snap.rowCount, 0)
+            }
+        }
+    }
+
+    func testRuntimeActivationWithGlobalContactBodyOfShape() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        // Two identical-topology worlds with differing per-world shape friction trigger
+        // `contactBodyOfShapeIsGlobal == true` in SteelModel.
+        let s0 = freeBoxScene(name: "act_w0", mass: 1.0, height: 0.105, friction: 0.4)
+        let s1 = freeBoxScene(name: "act_w1", mass: 1.0, height: 0.105, friction: 0.8)
+        let combined = try SceneDescription.combining([s0, s1], name: "global_shape_activation")
+        let compiled = try SceneCompiler.compile(combined, options: SceneCompileOptions(contacts: .producer))
+        XCTAssertTrue(compiled.model.contactBodyOfShapeIsGlobal)
+        let prod = try compiled.contacts?.makeGPUProducer(device: device)
+        let resident = try SteelResidentSolver(
+            model: compiled.model, initialState: compiled.initialState,
+            producer: prod, bodyTargets: compiled.contacts?.bodyTargets,
+            worldOrigins: compiled.contacts?.worldOrigins ?? [],
+            options: compiled.options, capacity: compiled.capacity,
+            device: device, configuration: compiled.configuration,
+            sharedQueue: nil, sharedSparseContext: nil)
+        try resident.run(steps: 4, dt: 1.0 / 240.0)
+        // Deactivating/reactivating articulations must clear warm starts using global body indices without trapping.
+        try resident.setArticulationActivity([false, true])
+        try resident.run(steps: 2, dt: 1.0 / 240.0)
+        try resident.setArticulationActivity([true, true])
+        try resident.run(steps: 2, dt: 1.0 / 240.0)
+        var st = compiled.initialState
+        try resident.download(into: &st)
+        XCTAssertTrue(st.q.allSatisfy(\.isFinite))
+        XCTAssertTrue(st.qd.allSatisfy(\.isFinite))
+    }
+
+    func testColoredPureBucketPreservesPerWorldGravityInBothOrders() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        var gBox = freeBoxScene(name: "grav_box", mass: 1.0, height: 2.0)
+        gBox.gravity = SIMD3(0, 0, -9.81)
+        gBox.timing = SceneDescription.Timing(frameDuration: 1.0 / 60.0, substeps: 4)
+        var zBox = freeBoxScene(name: "zero_grav_box", mass: 1.0, height: 2.0)
+        zBox.gravity = SIMD3(0, 0, 0)
+        zBox.timing = SceneDescription.Timing(frameDuration: 1.0 / 60.0, substeps: 4)
+
+        for (label, pair, gravIdx, zeroIdx) in [
+            ("grav_first", [gBox, zBox], 0, 1),
+            ("zero_first", [zBox, gBox], 1, 0),
+        ] {
+            let combined = try SceneDescription.combining(pair, name: "colored_grav_\(label)")
+            let batched = try ColoredBatchedSolver(
+                description: combined,
+                device: device,
+                batchOptions: SteelBatchOptions(pureBucketThreshold: 2, maxBuckets: 4, allowHeterogeneousCSR: true))
+            XCTAssertEqual(batched.buckets.count, 1, "\(label): identical layouts must share one pure colored bucket")
+            XCTAssertEqual(batched.bucketInfos[0].batchWorlds, 2)
+            for _ in 0..<6 {
+                let cb = try batched.step()
+                cb.waitUntilCompleted()
+                XCTAssertNil(cb.error)
+            }
+            let gravPose = batched.bodyPoses(world: gravIdx)
+            let zeroPose = batched.bodyPoses(world: zeroIdx)
+            XCTAssertLessThan(gravPose[2], 1.96, "\(label): gravity world must fall")
+            XCTAssertEqual(zeroPose[2], 2.0, accuracy: 1e-5, "\(label): zero-gravity world must stay at z=2.0")
+
+            // Verify reset() preserves each world's gravity on subsequent steps too.
+            batched.reset()
+            for _ in 0..<6 {
+                let cb = try batched.step()
+                cb.waitUntilCompleted()
+                XCTAssertNil(cb.error)
+            }
+            XCTAssertLessThan(batched.bodyPoses(world: gravIdx)[2], 1.96)
+            XCTAssertEqual(batched.bodyPoses(world: zeroIdx)[2], 2.0, accuracy: 1e-5)
         }
     }
 }

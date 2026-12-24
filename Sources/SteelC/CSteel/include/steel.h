@@ -97,7 +97,11 @@
  * free_rigid_rolling_friction from steel_sim_desc.
  *
  * Version 13 (from 12): replaced contact_regularization with contact_hertz
- * and contact_damping_ratio in steel_sim_desc (184 bytes on 64-bit Apple platforms).
+ * and contact_damping_ratio in steel_sim_desc (184 bytes on 64-bit Apple platforms),
+ * and added heterogeneous multi-world batching support: steel_bucket_info,
+ * steel_sim_create_heterogeneous, steel_sim_is_homogeneous, steel_sim_world_offsets,
+ * steel_sim_bucket_count, steel_sim_bucket_info, steel_sim_bucket_buffer, and
+ * steel_sim_set_bucket_inputs.
  * Recompile C clients and check steel_abi_version() before initializing any descriptors.
  */
 #ifndef STEEL_H
@@ -858,6 +862,12 @@ steel_status steel_sim_bucket_buffer(
     uint32_t bucket_idx,
     steel_buffer_id id,
     steel_buffer* out);
+
+/* Select whether per-bucket input views (enabled != 0) or unified input views (enabled == 0,
+   default) supply controls when bucket and unified buffers are separate. When enabled != 0,
+   stepping skips unified control scatter so writes to per-bucket control buffers are preserved;
+   when enabled == 0, non-aliased per-bucket input views are read-only. */
+steel_status steel_sim_set_bucket_inputs(steel_sim* sim, uint8_t enabled);
 
 #ifdef __cplusplus
 }

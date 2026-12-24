@@ -358,7 +358,8 @@ extension SteelModel {
             guard !(closureBodyA + closureBodyB).contains(Int32(b)) else {
                 throw SteelConfigurationError.unsupported("a body with a loop closure keeps its principal axes")
             }
-            guard !contactBodyOfShape.contains(where: { Int($0) == b % perWorld }) else {
+            let expectedBody = contactBodyOfShapeIsGlobal ? b : (b % perWorld)
+            guard !contactBodyOfShape.contains(where: { Int($0) == expectedBody }) else {
                 throw SteelConfigurationError.unsupported(
                     "a body with collision-pipeline shapes keeps its principal axes; its shapes are compiled in them")
             }
@@ -701,7 +702,7 @@ extension SteelMetalSolver {
     func invalidateContactHistory(bodies changedBodies: Set<Int>) {
         guard !changedBodies.isEmpty else { return }
         let worlds = Set(changedBodies.map { Int(model.bodyWorld[$0]) })
-        let bodiesPerWorld = model.bodyCount / max(model.worldCount, 1)
+        let bodiesPerWorld = model.contactBodyOfShapeIsGlobal ? 0 : model.bodyCount / max(model.worldCount, 1)
         let bodyOfShape = model.contactBodyOfShape
         func shapeTouchesChanged(_ shape: Int, world: Int) -> Bool {
             guard shape >= 0, bodyOfShape.indices.contains(shape) else { return false }

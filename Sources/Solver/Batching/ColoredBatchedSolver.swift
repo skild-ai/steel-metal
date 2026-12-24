@@ -134,6 +134,7 @@ public final class ColoredBatchedSolver {
             let sharedMeshSDF: [MTLBuffer]?
             let perWorldSceneFloats: [Data]?
             let perWorldInitialBuffers: [ColoredBuffer: [Data]]?
+            let perWorldGravity: [SIMD3<Float>]?
             let localBodies: [[Int]]?
             let isMultiWorld: Bool
         }
@@ -163,6 +164,7 @@ public final class ColoredBatchedSolver {
                 sharedMeshSDF: sharedSDF,
                 perWorldSceneFloats: nil,
                 perWorldInitialBuffers: nil,
+                perWorldGravity: nil,
                 localBodies: localBodies,
                 isMultiWorld: true))
         }
@@ -252,6 +254,8 @@ public final class ColoredBatchedSolver {
                         let sum = group.packed.reduce(0.0) { $0 + ($1.constants[axis] ?? 0.0) }
                         mergedScene.constants[axis] = sum / countD
                     }
+                    let gravitiesDiffer = group.packed.dropFirst().contains { $0.gravity != firstPacked.gravity }
+                    let perWorldGravity: [SIMD3<Float>]? = gravitiesDiffer ? group.packed.map(\.gravity) : nil
                     buildSpecs.append(BucketBuildSpec(
                         bucketIndex: bucketIndex,
                         kind: bucket.kind,
@@ -261,6 +265,7 @@ public final class ColoredBatchedSolver {
                         sharedMeshSDF: sharedSDF,
                         perWorldSceneFloats: perWorldFloats,
                         perWorldInitialBuffers: perWorldInit.isEmpty ? nil : perWorldInit,
+                        perWorldGravity: perWorldGravity,
                         localBodies: nil,
                         isMultiWorld: false))
                 }
@@ -320,6 +325,9 @@ public final class ColoredBatchedSolver {
                         sharedMeshSDFBuffers: spec.sharedMeshSDF,
                         perWorldSceneFloats: spec.perWorldSceneFloats,
                         perWorldInitialBuffers: spec.perWorldInitialBuffers)
+                    if let gravities = spec.perWorldGravity {
+                        try solver.setWorldGravity(gravities)
+                    }
                     builtResults[i] = .success(solver)
                 } catch {
                     builtResults[i] = .failure(error)
@@ -339,6 +347,9 @@ public final class ColoredBatchedSolver {
                         sharedMeshSDFBuffers: spec.sharedMeshSDF,
                         perWorldSceneFloats: spec.perWorldSceneFloats,
                         perWorldInitialBuffers: spec.perWorldInitialBuffers)
+                    if let gravities = spec.perWorldGravity {
+                        try solver.setWorldGravity(gravities)
+                    }
                     builtResults[i] = .success(solver)
                 } catch {
                     builtResults[i] = .failure(error)

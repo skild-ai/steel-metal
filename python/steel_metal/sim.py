@@ -114,6 +114,11 @@ class Buffer:
                                self.writable)
         self._mlx = None
 
+    def _set_writable(self, writable: bool) -> None:
+        self.writable = bool(writable)
+        self._numpy.flags.writeable = self.writable
+        self._export.writable = self.writable
+
     def __repr__(self) -> str:
         kind = "input" if self.writable else "output"
         return f"<steel_metal.Buffer {self.name} {kind} shape={self.shape} float32>"
@@ -163,6 +168,7 @@ class BucketView:
         wids = (ctypes.c_uint32 * max(int(info.world_count), 1))()
         native.check(native.lib.steel_sim_bucket_info(
             sim._handle, bucket_index, ctypes.byref(info), wids, int(info.world_count)))
+        self._sim = sim
         self.index = int(info.bucket_index)
         self.worlds = int(info.world_count)
         self.is_pure_homogeneous = bool(info.is_pure_homogeneous)
@@ -213,6 +219,27 @@ class BucketView:
     @property
     def joint_torque(self) -> Buffer:
         return self._buffers["joint_torque"]
+
+    @property
+    def body_wrench(self) -> Buffer:
+        """Per-bucket world-frame force xyz and torque xyz at each body COM."""
+        self._sim._check_open()
+        if "body_wrench" not in self._buffers:
+            desc = native.BufferDesc()
+            native.check(native.lib.steel_sim_bucket_buffer(
+                self._sim._handle, self.index, native.BUFFER["body_wrench"], ctypes.byref(desc)))
+            self._buffers["body_wrench"] = Buffer(self._sim, f"bucket[{self.index}].body_wrench", desc=desc)
+        return self._buffers["body_wrench"]
+
+    def _refresh_input_writability(self) -> None:
+        for name in ("target_pos", "target_vel", "joint_torque", "body_wrench"):
+            buf = self._buffers.get(name)
+            if buf is None:
+                continue
+            desc = native.BufferDesc()
+            native.check(native.lib.steel_sim_bucket_buffer(
+                self._sim._handle, self.index, native.BUFFER[name], ctypes.byref(desc)))
+            buf._set_writable(bool(desc.writable))
 
     @property
     def body_position(self) -> Buffer:
@@ -418,7 +445,8 @@ class Sim:
                  contact_hertz: Optional[float] = None,
                  contact_damping_ratio: Optional[float] = None,
                  contact_regularization: Optional[float] = None,
-                 observables=()):
+                 observables=(),
+                 bucket_inputs: bool = False):
         if contact_regularization is not None:
             raise InvalidArgumentError(
                 "contact_regularization was removed; use contact_hertz and contact_damping_ratio instead"
@@ -512,9 +540,11 @@ class Sim:
             desc.collision_pair_budget = collision_pair_budget
         keep = []  # parameter arrays stay alive until the sim is created
         if world_parameters is not None:
-            links = model.link_count
+            if heterogeneous_spec is not None:
+                raise InvalidArgumentError("world_parameters is only supported for single-model homogeneous Sim")
+            links = primary_model.link_count
             for name, width in (("link_mass_scale", links), ("link_friction", links),
-                                ("drive_gain_scale", model_dofs(model))):
+                                ("drive_gain_scale", model_dofs(primary_model))):
                 values = getattr(world_parameters, name)
                 if values is None:
                     continue
@@ -650,6 +680,9 @@ class Sim:
             self.buckets: tuple[BucketView, ...] = tuple(BucketView(self, i) for i in range(n_buckets))
         else:
             self.buckets = ()
+        self._bucket_inputs = False
+        if bucket_inputs:
+            self.bucket_inputs = True
         layouts = []
         for index in range(self.links_per_world):
             out = native.LinkInfo()
@@ -658,6 +691,33 @@ class Sim:
         self.links: list[LinkLayout] = layouts
         self._by_joint = {l.joint_name: l for l in layouts if l.joint_name}
         self._by_link = {l.name: l for l in layouts if l.name}
+
+    @property
+    def bucket_inputs(self) -> bool:
+        """Whether per-bucket control buffers (instead of unified buffers) drive stepping."""
+        return self._bucket_inputs
+
+    @bucket_inputs.setter
+    def bucket_inputs(self, enabled: bool) -> None:
+        self._check_open()
+        flag = bool(enabled)
+        setter = getattr(native.lib, "steel_sim_set_bucket_inputs", None)
+        if setter is None:
+            if flag:
+                raise NotAvailableError("bucket_inputs requires a newer build of SteelC")
+            self._bucket_inputs = False
+            return
+        native.check(setter(self._handle, int(flag)))
+        self._bucket_inputs = flag
+        for name in self.INPUTS:
+            buf = self._buffers.get(name)
+            if buf is None:
+                continue
+            desc = native.BufferDesc()
+            native.check(native.lib.steel_sim_get_buffer(self._handle, native.BUFFER[name], ctypes.byref(desc)))
+            buf._set_writable(bool(desc.writable))
+        for bucket in self.buckets:
+            bucket._refresh_input_writability()
 
     @property
     def constraint_overflow(self) -> np.ndarray:
@@ -967,8 +1027,12 @@ class Sim:
         instead of ``target_pos``. A host write, like ``set_inputs``."""
         self.synchronize()
         name = "target_vel" if velocity else "target_pos"
+        buffer = self._buffers[name]
+        if not buffer.writable:
+            raise InvalidArgumentError(
+                "cannot write unified targets while bucket_inputs=True; write to sim.buckets[k] or set sim.bucket_inputs = False")
         native.check(native.lib.steel_sim_bind_device_input(self._handle, native.BUFFER[name], None, 0, 0))
-        buffer = self._buffers[name]._numpy
+        buffer = buffer._numpy
         rows = np.arange(self.worlds) if worlds is None else self._indices(worlds).astype(np.int64)
         for joint, value in targets.items():
             columns = self.dof_slice(joint)
@@ -1048,6 +1112,9 @@ class Sim:
             if value is None:
                 continue
             buffer = getattr(self, name)
+            if not buffer.writable:
+                raise InvalidArgumentError(
+                    f"cannot write unified {name} while bucket_inputs=True; write to sim.buckets[k] or set sim.bucket_inputs = False")
             if _is_mlx(value):
                 import mlx.core as mx
 

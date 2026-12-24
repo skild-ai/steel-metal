@@ -243,7 +243,7 @@ public func steelSimSetState(
         let qValues = Array(UnsafeBufferPointer(start: q, count: Int(qCount)))
         let qdValues =
             qd.map { Array(UnsafeBufferPointer(start: $0, count: Int(qdCount))) }
-            ?? Array(repeating: 0, count: simulation.worlds * simulation.dofsPerWorld)
+            ?? Array(repeating: 0, count: simulation.totalDofs)
         try simulation.setState(q: qValues, qd: qdValues)
     }
 }
@@ -806,5 +806,12 @@ public func steelSimBucketBuffer(
         guard let out else { throw SteelCError.invalid("out is null") }
         let view = try simulation.bucketView(Int(bucketIdx), id: Int(id))
         out.pointee = fillSteelBuffer(view)
+    }
+}
+
+@_cdecl("steel_sim_set_bucket_inputs")
+public func steelSimSetBucketInputs(_ sim: OpaquePointer?, _ enabled: UInt8) -> steel_status {
+    steelCall {
+        try unbox(sim, SteelSimulation.self).setBucketInputs(enabled != 0)
     }
 }

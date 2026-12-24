@@ -38,6 +38,7 @@ extension SteelModelBuilder {
             b.maxAngularSpeed = desc.max_angular_speed > 0 ? Double(desc.max_angular_speed) : nil
             b.maxDepenetrationSpeed = desc.max_depenetration_speed > 0 ? Double(desc.max_depenetration_speed) : nil
             b.affectedByGravity = desc.gravity_scale != 0
+            b.gravityScale = Double(desc.gravity_scale)
             d.bodies.append(b)
 
             let kind: SceneDescription.Joint.Kind
@@ -89,8 +90,30 @@ extension SteelModelBuilder {
                 }
                 dof.drive?.clampsExplicitEffort = desc.clamp_explicit_drive_effort != 0
                 joint.dofs = [dof]
+            } else if kind == .ball {
+                for k in joint.dofs.indices {
+                    joint.dofs[k].armature = Double(desc.armature)
+                }
             } else if desc.joint_type == STEEL_JOINT_D6 {
                 joint.dofs = desc.axes.map(\.sceneDof)
+            } else if desc.joint_type == STEEL_JOINT_CABLE {
+                var cableDofs = SceneDescription.Joint.defaultDofs(kind)
+                for (k, axis) in desc.axes.enumerated() where k < cableDofs.count {
+                    cableDofs[k].armature = axis.armature != 0 ? Double(axis.armature) : Double(desc.armature)
+                    cableDofs[k].passiveStiffness = Double(axis.passive_stiffness)
+                    cableDofs[k].passiveDamping = Double(axis.passive_damping)
+                }
+                joint.dofs = cableDofs
+                let rq = SIMD4<Float>(
+                    desc.cable_rest_rotation.0, desc.cable_rest_rotation.1,
+                    desc.cable_rest_rotation.2, desc.cable_rest_rotation.3)
+                if simd_length_squared(rq) > 1e-12 {
+                    let qn = simd_normalize(rq)
+                    let qArr = [Double(qn.x), Double(qn.y), Double(qn.z), Double(qn.w)]
+                    joint.restPosition = (desc.d6_linear == 0) ? qArr : ([0.0, 0.0, 0.0] + qArr)
+                }
+                joint.dahlEpsMax = Double(desc.dahl_eps_max)
+                joint.dahlTau = Double(desc.dahl_tau)
             }
             joint.sourceArticulation = record.articulation
             d.joints.append(joint)
@@ -127,6 +150,16 @@ extension SteelModelBuilder {
                 offset: Double(m.offset), scale: Double(m.scale), enabled: m.enabled))
         }
 
+        // Translate C collision-group rules (0 = wildcard colliding with everything including ground,
+        // distinct positive groups mutually excluded) into Newton SceneDescription collision groups
+        // (0 = collides with nothing, >0 collides with same >0 and any <0, <0 collides with all except same <0).
+        // When at most one nonzero C group exists, every shape and the ground collide with each other,
+        // so group 1 preserves exact semantics and keeps built-in narrow-phase eligibility.
+        let sortedNonzeroGroups = Set(shapes.map(\.group).filter { $0 != 0 }).sorted()
+        let hasDistinctNonzeroGroups = sortedNonzeroGroups.count > 1
+        let groupRemap = Dictionary(uniqueKeysWithValues: sortedNonzeroGroups.enumerated().map { ($0.element, $0.offset + 1) })
+        var nextWildcardGroup = -1
+
         if ground.enabled {
             var plane = SceneDescription.Shape.ground(friction: Double(ground.friction))
             plane.material.restitution = Double(ground.restitution)
@@ -137,6 +170,12 @@ extension SteelModelBuilder {
             plane.material.torsionalFriction = Double(groundAngularFriction.x)
             plane.material.rollingFriction = Double(groundAngularFriction.y)
             plane.material.contactDimension = groundContactDimension
+            if hasDistinctNonzeroGroups {
+                plane.collisionGroup = nextWildcardGroup
+                nextWildcardGroup -= 1
+            } else {
+                plane.collisionGroup = 1
+            }
             d.shapes.append(plane)
         }
 
@@ -165,7 +204,14 @@ extension SteelModelBuilder {
             shape.material.torsionalFriction = Double(s.angularFriction.x)
             shape.material.rollingFriction = Double(s.angularFriction.y)
             shape.material.contactDimension = s.contactDimension
-            shape.collisionGroup = Int(s.group)
+            if !hasDistinctNonzeroGroups {
+                shape.collisionGroup = 1
+            } else if s.group == 0 {
+                shape.collisionGroup = nextWildcardGroup
+                nextWildcardGroup -= 1
+            } else {
+                shape.collisionGroup = groupRemap[s.group]!
+            }
             d.shapes.append(shape)
         }
 
@@ -284,9 +330,10 @@ extension SteelSimulation {
         let nd = uniform ? m.dofCount / W : 0
         let nb = uniform ? m.bodyCount / W : 0
         let dofBlock = m.dofCount * 4
+        let inputWritable = batched.unifiedState.isZeroCopyAlias || useBucketInputs
         if id == STEEL_BUFFER_BODY_WRENCH {
             _ = bucket.residentSolver.bodyWrenchControl()
-            return (state.controls, 3 * dofBlock, uniform ? [W, nb, 6] : [m.bodyCount, 6], true)
+            return (state.controls, 3 * dofBlock, uniform ? [W, nb, 6] : [m.bodyCount, 6], inputWritable)
         }
         switch id {
         case STEEL_BUFFER_JOINT_Q:
@@ -294,11 +341,11 @@ extension SteelSimulation {
         case STEEL_BUFFER_JOINT_QD:
             return (state.velocities, 0, uniform ? [W, nd] : [m.dofCount], false)
         case STEEL_BUFFER_TARGET_POS:
-            return (state.controls, 0, uniform ? [W, nd] : [m.dofCount], true)
+            return (state.controls, 0, uniform ? [W, nd] : [m.dofCount], inputWritable)
         case STEEL_BUFFER_TARGET_VEL:
-            return (state.controls, dofBlock, uniform ? [W, nd] : [m.dofCount], true)
+            return (state.controls, dofBlock, uniform ? [W, nd] : [m.dofCount], inputWritable)
         case STEEL_BUFFER_JOINT_TORQUE:
-            return (state.controls, 2 * dofBlock, uniform ? [W, nd] : [m.dofCount], true)
+            return (state.controls, 2 * dofBlock, uniform ? [W, nd] : [m.dofCount], inputWritable)
         case STEEL_BUFFER_BODY_POSITION:
             return (state.bodyPositions, 0, uniform ? [W, nb, 4] : [m.bodyCount, 4], false)
         case STEEL_BUFFER_BODY_ROTATION:
