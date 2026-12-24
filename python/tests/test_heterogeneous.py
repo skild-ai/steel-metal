@@ -244,3 +244,86 @@ def test_heterogeneous_default_box_bucket_inputs_contact_ids_and_atomic_set_stat
         sim.reset()
         assert abs(float(sim.q.numpy()[0]) - 0.25) < 1e-5
         assert abs(float(sim.q.numpy()[48 + 2]) - 0.45) < 1e-5
+
+
+def test_heterogeneous_body_awake_auto_reset_gravity_wrench_switch_budget_and_error_remap():
+    from pathlib import Path
+
+    box095 = sm.free_box(height=0.095, mass=1.0)
+    chain2 = sm.pendulum_chain(2, length=0.25, mass=1.0)
+
+    # 1. P0: ragged batch body_awake uses flat shape (total_bodies,).
+    with sm.Sim({box095: 24, chain2: 1}, dt=0.01, substeps=1, contacts="pipeline") as sim:
+        awake = sim.body_awake
+        assert awake.shape == (26,)
+        assert awake.dtype == np.bool_
+        assert bool(awake.all())
+
+    # 2. P1: autoReset publishes reset state to unified views for both blocking and async steps.
+    for wait in (True, False):
+        with sm.Sim({chain2: 24, box095: 1}, dt=0.01, substeps=1, contacts="pipeline",
+                    max_rows_per_world=1, on_failure="reset") as sim:
+            sim.step(wait=wait)
+            if not wait:
+                sim.synchronize()
+            assert bool(sim.last_step_failures[24]) and not bool(sim.last_step_failures[:24].any())
+            assert abs(float(sim.q.numpy()[48 + 2]) - 0.095) < 1e-5
+            assert abs(float(sim.qd.numpy()[48 + 2])) < 1e-5
+            assert abs(float(sim.body_pos.numpy()[48, 2]) - 0.095) < 1e-5
+
+    # 3. P1: targeted set_gravity preserves distinct authored gravities of other worlds.
+    def _grav_box(gz: float) -> sm.Model:
+        m = sm.Model(gravity=(0.0, 0.0, gz))
+        m.add_articulation([
+            sm.Link(joint="free", mass=1.0, inertia=(0.01, 0.01, 0.01),
+                    parent_anchor=sm.Pose((0.0, 0.0, 2.0)), shape=sm.Box((0.1, 0.1, 0.1)))
+        ])
+        return m
+
+    with sm.Sim([_grav_box(-9.81), _grav_box(0.0), _grav_box(-2.0)], dt=0.01, substeps=1, contacts="pipeline") as sim:
+        sim.set_gravity((0.0, 0.0, -4.0), world=0)
+        sim.step()
+        qd = sim.qd.numpy()
+        np.testing.assert_allclose([qd[0, 2], qd[1, 2], qd[2, 2]], [-0.04, 0.0, -0.02], atol=1e-4)
+
+    # 4. P1: homogeneous imported model still accepts world_parameters.
+    urdf = Path(__file__).resolve().parents[2] / "Tests" / "AssetsTests" / "Fixtures" / "two_link_arm.urdf"
+    arm = sm.load(urdf, fixed_base=True)
+    wp = sm.WorldParameters(
+        link_mass_scale=np.full((2, arm.link_count), 1.25, dtype=np.float32),
+        link_friction=np.full((2, arm.link_count), 0.6, dtype=np.float32),
+        drive_gain_scale=np.full((2, arm.dof_count), 0.8, dtype=np.float32),
+    )
+    with sm.Sim(arm, worlds=2, dt=1 / 240, world_parameters=wp) as arm_sim:
+        arm_sim.step()
+        assert np.isfinite(arm_sim.joint_q.numpy()).all()
+
+    # 5. P1: bucket wrench stops applying after switching back to unified inputs (without touching sim.body_wrench).
+    zero_box = _grav_box(0.0)
+    with sm.Sim({chain2: 24, zero_box: 1}, dt=0.01, substeps=1, contacts="pipeline", bucket_inputs=True) as sim:
+        box_bucket = next(b for b in sim.buckets if b.worlds == 1)
+        box_bucket.body_wrench.numpy()[0, 0, 0] = 10.0
+        sim.step()
+        assert abs(float(sim.qd.numpy()[48]) - 0.1) < 1e-4
+        sim.bucket_inputs = False
+        sim.step()
+        assert abs(float(sim.qd.numpy()[48]) - 0.1) < 1e-4
+
+    # 6. P2: explicit collision_pair_budget is rejected cleanly on batched creation.
+    with pytest.raises(sm.UnsupportedModelError):
+        sm.Sim([box095, box095], dt=0.01, substeps=1, contacts="pipeline", collision_pair_budget=1)
+
+    # 7. P2: strict RowCapacityError reports user-order world 24 of 25 (matching last_step_failures).
+    for wait in (True, False):
+        with sm.Sim({chain2: 24, box095: 1}, dt=0.01, substeps=1, contacts="pipeline",
+                    max_rows_per_world=1, on_failure="raise") as sim:
+            try:
+                sim.step(wait=wait)
+                if not wait:
+                    sim.synchronize()
+                raise AssertionError("Expected CapacityError")
+            except sm.CapacityError as err:
+                msg = str(err)
+                assert "1 of 25 worlds" in msg, msg
+                assert "world 24" in msg, msg
+            assert bool(sim.last_step_failures[24]) and not bool(sim.last_step_failures[:24].any())

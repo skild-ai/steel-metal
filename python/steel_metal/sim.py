@@ -1400,9 +1400,10 @@ class Sim:
 
     @property
     def body_awake(self) -> np.ndarray:
-        """Snapshot of each body's wake state, shaped (worlds, links)."""
+        """Snapshot of each body's wake state, shaped (worlds, links) or (total_bodies,) for ragged batches."""
         self._check_open()
-        awake = np.empty((self.worlds, self.links_per_world), dtype=np.bool_)
+        shape = (self.worlds, self.links_per_world) if self.is_homogeneous else (int(self.world_body_start[-1]),)
+        awake = np.empty(shape, dtype=np.bool_)
         native.check(native.lib.steel_sim_get_body_awake(
             self._handle, awake.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), awake.size))
         return awake

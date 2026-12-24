@@ -780,6 +780,10 @@ final class SteelSimulation {
         batched?.unifiedState.totalDofs ?? (worlds * dofsPerWorld)
     }
 
+    var totalBodies: Int {
+        batched?.unifiedState.totalBodies ?? (worlds * linksPerWorld)
+    }
+
     func setBucketInputs(_ enabled: Bool) throws {
         try synchronize()
         useBucketInputs = enabled
@@ -923,11 +927,7 @@ final class SteelSimulation {
             return
         }
         if let imported = builder.imported {
-            guard desc.link_mass_scale == nil, desc.link_friction == nil, desc.drive_gain_scale == nil else {
-            throw SteelCError.invalid(
-                "link_mass_scale, link_friction and drive_gain_scale are not supported with steel_sim_create_heterogeneous")
-        }
-        let contacts: SceneContactSource
+            let contacts: SceneContactSource
             switch desc.contacts {
             case steel_contacts(STEEL_CONTACTS_AUTO): contacts = .automatic
             case steel_contacts(STEEL_CONTACTS_BUILT_IN): contacts = .builtIn
@@ -938,6 +938,11 @@ final class SteelSimulation {
                 guard worlds == 1 || worlds == imported.description.worldCount else {
                     throw SteelCError.invalid(
                         "multi-world model has \(imported.description.worldCount) authored worlds; pass worlds=\(imported.description.worldCount) or worlds=1")
+                }
+                guard collisionPairBudget == nil else {
+                    throw SteelCError(
+                        Int32(STEEL_ERROR_UNSUPPORTED),
+                        "collision_pair_budget is not supported on multi-world batched simulations; use max_contact_pairs_per_world instead")
                 }
                 guard desc.link_mass_scale == nil, desc.link_friction == nil, desc.drive_gain_scale == nil else {
                     throw SteelCError.invalid(
@@ -1157,6 +1162,11 @@ final class SteelSimulation {
         case steel_failure_policy(STEEL_FAILURE_ISOLATE): policy = .isolate
         case steel_failure_policy(STEEL_FAILURE_AUTO_RESET): policy = .autoReset
         default: throw SteelCError.invalid("unknown failure policy \(desc.failure_policy)")
+        }
+        guard desc.collision_pair_budget == 0 else {
+            throw SteelCError(
+                Int32(STEEL_ERROR_UNSUPPORTED),
+                "collision_pair_budget is not supported on heterogeneous batched simulations; use max_contact_pairs_per_world instead")
         }
         guard desc.link_mass_scale == nil, desc.link_friction == nil, desc.drive_gain_scale == nil else {
             throw SteelCError.invalid(
@@ -1724,13 +1734,21 @@ final class SteelSimulation {
         var field = vectors
         if let world {
             guard (0..<worlds).contains(world), vectors.count == 1 else { throw SteelCError.invalid("invalid gravity world") }
-            field = currentGravity.count == worlds ? currentGravity : Array(repeating: currentGravity.first ?? model.gravity, count: worlds)
+            if currentGravity.count == worlds {
+                field = currentGravity
+            } else if let batched {
+                field = batched.authoredWorldGravities
+            } else if model.worldGravities.count == worlds {
+                field = model.worldGravities
+            } else {
+                field = Array(repeating: currentGravity.first ?? model.gravity, count: worlds)
+            }
             field[world] = vectors[0]
         }
         if let colored { try colored.solver.setWorldGravity(field) }
         else if let batched { try batched.setWorldGravity(field) }
         else { try resident.setWorldGravity(field) }
-        currentGravity = field
+        currentGravity = field.count == 1 ? Array(repeating: field[0], count: worlds) : field
     }
 
     func bodyAwake() throws -> [Bool] {

@@ -783,4 +783,224 @@ final class HeterogeneousCABITests: XCTestCase {
         XCTAssertEqual(qPtr[0], 0.33, accuracy: 1e-5, "Reset after full set_state must restore the new template")
         XCTAssertEqual(qPtr[48 + 2], 0.50, accuracy: 1e-5, "Reset after full set_state must restore box template")
     }
+
+    func testHeterogeneousBodyAwakeAutoResetGravityBucketWrenchBudgetAndRemappedErrors() throws {
+        // 1. P0: body_awake sizing on ragged batches (24 boxes + 1 two-link chain = 26 bodies; links_per_world == 0).
+        let box095 = try makeBoxModel(mass: 1.0, halfExtent: 0.1, height: 0.095)
+        let chain2 = try makeChainModel(links: 2, mass: 1.0)
+        defer {
+            steel_model_destroy(box095)
+            steel_model_destroy(chain2)
+        }
+        var dAwake = steel_sim_desc()
+        steel_sim_desc_init(&dAwake)
+        dAwake.dt = 0.01
+        dAwake.contacts = steel_contacts(STEEL_CONTACTS_PIPELINE)
+        var awakeH: OpaquePointer?
+        let mAwake: [OpaquePointer?] = [box095, chain2]
+        let cAwake: [UInt32] = [24, 1]
+        mAwake.withUnsafeBufferPointer { mp in
+            cAwake.withUnsafeBufferPointer { cp in
+                XCTAssertEqual(steel_sim_create_heterogeneous(mp.baseAddress, cp.baseAddress, 2, &dAwake, &awakeH), ok)
+            }
+        }
+        let awakeSim = try XCTUnwrap(awakeH)
+        defer { steel_sim_destroy(awakeSim) }
+        var smallBuf = [UInt8](repeating: 0xAA, count: 26)
+        XCTAssertEqual(steel_sim_get_body_awake(awakeSim, &smallBuf, 0), steel_status(STEEL_ERROR_INVALID_ARGUMENT))
+        XCTAssertEqual(smallBuf[0], 0xAA, "Rejected zero-length call must not write into output buffer")
+        XCTAssertEqual(steel_sim_get_body_awake(awakeSim, &smallBuf, 25), steel_status(STEEL_ERROR_INVALID_ARGUMENT))
+        XCTAssertEqual(smallBuf[0], 0xAA, "Rejected undersized call must not write into output buffer")
+        XCTAssertEqual(steel_sim_get_body_awake(awakeSim, &smallBuf, 26), ok)
+        XCTAssertTrue(smallBuf.allSatisfy { $0 == 1 })
+
+        // 2. P1: autoReset must publish reset state to unified views after BOTH blocking and async steps.
+        let mTwoBucket: [OpaquePointer?] = [chain2, box095]
+        let cTwoBucket: [UInt32] = [24, 1]
+        for asyncMode in [false, true] {
+            var dAuto = steel_sim_desc()
+            steel_sim_desc_init(&dAuto)
+            dAuto.dt = 0.01
+            dAuto.contacts = steel_contacts(STEEL_CONTACTS_PIPELINE)
+            dAuto.max_rows_per_world = 1
+            dAuto.failure_policy = steel_failure_policy(STEEL_FAILURE_AUTO_RESET)
+            var h: OpaquePointer?
+            mTwoBucket.withUnsafeBufferPointer { mp in
+                cTwoBucket.withUnsafeBufferPointer { cp in
+                    XCTAssertEqual(steel_sim_create_heterogeneous(mp.baseAddress, cp.baseAddress, 2, &dAuto, &h), ok)
+                }
+            }
+            let sim = try XCTUnwrap(h)
+            defer { steel_sim_destroy(sim) }
+            if asyncMode {
+                XCTAssertEqual(steel_sim_step_async(sim, 1), ok)
+                XCTAssertEqual(steel_sim_synchronize(sim), ok)
+            } else {
+                XCTAssertEqual(steel_sim_step(sim, 1), ok)
+            }
+            var qBuf = steel_buffer(), qdBuf = steel_buffer(), posBuf = steel_buffer()
+            XCTAssertEqual(steel_sim_get_buffer(sim, steel_buffer_id(STEEL_BUFFER_JOINT_Q), &qBuf), ok)
+            XCTAssertEqual(steel_sim_get_buffer(sim, steel_buffer_id(STEEL_BUFFER_JOINT_QD), &qdBuf), ok)
+            XCTAssertEqual(steel_sim_get_buffer(sim, steel_buffer_id(STEEL_BUFFER_BODY_POSITION), &posBuf), ok)
+            let qP = qBuf.data.assumingMemoryBound(to: Float.self)
+            let qdP = qdBuf.data.assumingMemoryBound(to: Float.self)
+            let posP = posBuf.data.assumingMemoryBound(to: Float.self)
+            // World 24 box starts at q index 48, qd index 48, body index 48.
+            XCTAssertEqual(qP[48 + 2], 0.095, accuracy: 1e-5, "autoReset (async=\(asyncMode)) must publish reset z to unified q")
+            XCTAssertEqual(qdP[48 + 2], 0.0, accuracy: 1e-5, "autoReset (async=\(asyncMode)) must publish reset vz to unified qd")
+            XCTAssertEqual(posP[48 * 4 + 2], 0.095, accuracy: 1e-5, "autoReset (async=\(asyncMode)) must publish reset body pose")
+        }
+
+        // 3. P1: Targeted gravity update preserves distinct initial gravities of other worlds.
+        func makeGravityBox(_ gz: Float) throws -> OpaquePointer {
+            let m = try makeBoxModel(mass: 1.0, halfExtent: 0.1, height: 2.0)
+            var g: [Float] = [0, 0, gz]
+            XCTAssertEqual(steel_model_set_gravity(m, &g), ok)
+            return m
+        }
+        let g0 = try makeGravityBox(-9.81), g1 = try makeGravityBox(0.0), g2 = try makeGravityBox(-2.0)
+        defer { steel_model_destroy(g0); steel_model_destroy(g1); steel_model_destroy(g2) }
+        var dGrav = steel_sim_desc()
+        steel_sim_desc_init(&dGrav)
+        dGrav.dt = 0.01
+        dGrav.contacts = steel_contacts(STEEL_CONTACTS_PIPELINE)
+        var gravH: OpaquePointer?
+        let mGrav: [OpaquePointer?] = [g0, g1, g2]
+        let cGrav: [UInt32] = [1, 1, 1]
+        mGrav.withUnsafeBufferPointer { mp in
+            cGrav.withUnsafeBufferPointer { cp in
+                XCTAssertEqual(steel_sim_create_heterogeneous(mp.baseAddress, cp.baseAddress, 3, &dGrav, &gravH), ok)
+            }
+        }
+        let gravSim = try XCTUnwrap(gravH)
+        defer { steel_sim_destroy(gravSim) }
+        var newG0: [Float] = [0, 0, -4.0]
+        XCTAssertEqual(steel_sim_set_gravity_at_world(gravSim, 0, &newG0), ok)
+        XCTAssertEqual(steel_sim_step(gravSim, 1), ok)
+        var gravQd = steel_buffer()
+        XCTAssertEqual(steel_sim_get_buffer(gravSim, steel_buffer_id(STEEL_BUFFER_JOINT_QD), &gravQd), ok)
+        let gqd = gravQd.data.assumingMemoryBound(to: Float.self)
+        XCTAssertEqual(gqd[0 * 6 + 2], -0.04, accuracy: 1e-4)
+        XCTAssertEqual(gqd[1 * 6 + 2], 0.0, accuracy: 1e-5)
+        XCTAssertEqual(gqd[2 * 6 + 2], -0.02, accuracy: 1e-4)
+
+        // 4. P1: Homogeneous imported model replicated via steel_sim_create keeps world_parameters working.
+        let urdfPath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("AssetsTests/Fixtures/two_link_arm.urdf").path
+        var loadOpts = steel_load_options()
+        steel_load_options_init(&loadOpts)
+        loadOpts.fixed_base = 1
+        var armModel: OpaquePointer?
+        XCTAssertEqual(steel_model_load(urdfPath, &loadOpts, &armModel), ok, String(cString: steel_last_error_message()))
+        let arm = try XCTUnwrap(armModel)
+        defer { steel_model_destroy(arm) }
+        let armLinks = Int(steel_model_link_count(arm))
+        var dArm = steel_sim_desc()
+        steel_sim_desc_init(&dArm)
+        dArm.worlds = 2
+        dArm.dt = 1.0 / 240.0
+        let massScales = [Float](repeating: 1.5, count: 2 * armLinks)
+        let frictions = [Float](repeating: 0.6, count: 2 * armLinks)
+        var armSimH: OpaquePointer?
+        let armStatus = massScales.withUnsafeBufferPointer { mp in
+            frictions.withUnsafeBufferPointer { fp in
+                dArm.link_mass_scale = mp.baseAddress
+                dArm.link_friction = fp.baseAddress
+                return steel_sim_create(arm, &dArm, &armSimH)
+            }
+        }
+        XCTAssertEqual(armStatus, ok, String(cString: steel_last_error_message()))
+        let armSim = try XCTUnwrap(armSimH)
+        defer { steel_sim_destroy(armSim) }
+        XCTAssertEqual(steel_sim_step(armSim, 2), ok)
+
+        // 5. P1: Bucket wrench must stop applying after switching back to unified inputs (without touching unified body_wrench).
+        let zeroGBox = try makeGravityBox(0.0)
+        defer { steel_model_destroy(zeroGBox) }
+        var dWrench = steel_sim_desc()
+        steel_sim_desc_init(&dWrench)
+        dWrench.dt = 0.01
+        dWrench.contacts = steel_contacts(STEEL_CONTACTS_PIPELINE)
+        var wrenchSimH: OpaquePointer?
+        let mWrench: [OpaquePointer?] = [chain2, zeroGBox]
+        mWrench.withUnsafeBufferPointer { mp in
+            cTwoBucket.withUnsafeBufferPointer { cp in
+                XCTAssertEqual(steel_sim_create_heterogeneous(mp.baseAddress, cp.baseAddress, 2, &dWrench, &wrenchSimH), ok)
+            }
+        }
+        let wrenchSim = try XCTUnwrap(wrenchSimH)
+        defer { steel_sim_destroy(wrenchSim) }
+        var boxBucket: UInt32 = 0
+        for b: UInt32 in 0..<steel_sim_bucket_count(wrenchSim) {
+            var bi = steel_bucket_info()
+            XCTAssertEqual(steel_sim_bucket_info(wrenchSim, b, &bi, nil, 0), ok)
+            if bi.world_count == 1 { boxBucket = b }
+        }
+        XCTAssertEqual(steel_sim_set_bucket_inputs(wrenchSim, 1), ok)
+        var bWrench = steel_buffer(), uQd = steel_buffer()
+        XCTAssertEqual(steel_sim_bucket_buffer(wrenchSim, boxBucket, steel_buffer_id(STEEL_BUFFER_BODY_WRENCH), &bWrench), ok)
+        XCTAssertEqual(steel_sim_get_buffer(wrenchSim, steel_buffer_id(STEEL_BUFFER_JOINT_QD), &uQd), ok)
+        bWrench.data.assumingMemoryBound(to: Float.self)[0] = 10.0 // +10 N on 1 kg box
+        XCTAssertEqual(steel_sim_step(wrenchSim, 1), ok)
+        let vx1 = uQd.data.assumingMemoryBound(to: Float.self)[48]
+        XCTAssertEqual(vx1, 0.1, accuracy: 1e-4)
+        // Switch back to unified inputs WITHOUT accessing unified STEEL_BUFFER_BODY_WRENCH!
+        XCTAssertEqual(steel_sim_set_bucket_inputs(wrenchSim, 0), ok)
+        XCTAssertEqual(steel_sim_step(wrenchSim, 1), ok)
+        let vx2 = uQd.data.assumingMemoryBound(to: Float.self)[48]
+        XCTAssertEqual(vx2, 0.1, accuracy: 1e-4, "Stale bucket wrench must not keep accelerating box after switching to unified inputs")
+
+        // 6. P2: Explicit collision_pair_budget must be rejected cleanly on batched creation.
+        var dBudget = steel_sim_desc()
+        steel_sim_desc_init(&dBudget)
+        dBudget.dt = 0.01
+        dBudget.contacts = steel_contacts(STEEL_CONTACTS_PIPELINE)
+        dBudget.collision_pair_budget = 1
+        var budgetH: OpaquePointer?
+        let budgetStatus = mAwake.withUnsafeBufferPointer { mp in
+            cAwake.withUnsafeBufferPointer { cp in
+                steel_sim_create_heterogeneous(mp.baseAddress, cp.baseAddress, 2, &dBudget, &budgetH)
+            }
+        }
+        XCTAssertEqual(budgetStatus, steel_status(STEEL_ERROR_UNSUPPORTED))
+        XCTAssertNil(budgetH)
+
+        // 7. P2: Strict row-capacity exception message & subsequent failedWorlds exception must use user world IDs (world 24 of 25).
+        for asyncMode in [false, true] {
+            var dStrict = steel_sim_desc()
+            steel_sim_desc_init(&dStrict)
+            dStrict.dt = 0.01
+            dStrict.contacts = steel_contacts(STEEL_CONTACTS_PIPELINE)
+            dStrict.max_rows_per_world = 1
+            dStrict.failure_policy = steel_failure_policy(STEEL_FAILURE_STRICT)
+            var h: OpaquePointer?
+            mTwoBucket.withUnsafeBufferPointer { mp in
+                cTwoBucket.withUnsafeBufferPointer { cp in
+                    XCTAssertEqual(steel_sim_create_heterogeneous(mp.baseAddress, cp.baseAddress, 2, &dStrict, &h), ok)
+                }
+            }
+            let sim = try XCTUnwrap(h)
+            defer { steel_sim_destroy(sim) }
+            let st: steel_status
+            if asyncMode {
+                XCTAssertEqual(steel_sim_step_async(sim, 1), ok)
+                st = steel_sim_synchronize(sim)
+            } else {
+                st = steel_sim_step(sim, 1)
+            }
+            XCTAssertEqual(st, steel_status(STEEL_ERROR_ROW_CAPACITY))
+            let msg = String(cString: steel_last_error_message())
+            XCTAssertTrue(msg.contains("1 of 25 worlds"), "Expected '1 of 25 worlds' in error (async=\(asyncMode)): \(msg)")
+            XCTAssertTrue(msg.contains("world 24"), "Expected 'world 24' in error (async=\(asyncMode)): \(msg)")
+            var worldFlags = [UInt8](repeating: 0, count: 25)
+            XCTAssertEqual(steel_sim_get_world_status(sim, &worldFlags, 25), ok)
+            for w in 0..<24 { XCTAssertEqual(worldFlags[w], 0) }
+            XCTAssertNotEqual(worldFlags[24] & UInt8(STEEL_WORLD_LAST_CAPACITY), 0)
+            // Stepping again without resetting must also report user world 24.
+            XCTAssertEqual(steel_sim_step(sim, 1), steel_status(STEEL_ERROR_SIM_FAILED))
+            let againMsg = String(cString: steel_last_error_message())
+            XCTAssertTrue(againMsg.contains("24"), "Expected user world 24 in failedWorlds error: \(againMsg)")
+        }
+    }
 }

@@ -396,6 +396,8 @@ public final class SteelResidentSolver {
         return (solver.bControls, 3 * model.dofCount * MemoryLayout<Float>.stride)
     }
 
+    package var readsBodyWrenches: Bool { solver.readsBodyWrenches }
+
     /// A local collision shape's live friction and restitution. Slot zero selects a body's first
     /// collider. Body -1 selects static colliders (the built-in ground comes first). Unspecified
     /// fields persist.

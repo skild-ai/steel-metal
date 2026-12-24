@@ -513,6 +513,7 @@ public final class SteelBatchedResidentSolver {
             return
         }
 
+        try checkStrictFailedWorldsBeforeRun()
         var snapshots = try buckets.map {
             try $0.residentSolver.bucketPrepareRun(steps: steps, dt: dt, resetMask: resetMask)
         }
@@ -926,16 +927,73 @@ public final class SteelBatchedResidentSolver {
         try finalizeRunDiagnostics(gpuSeconds: totalGPUSeconds)
     }
 
+    private func checkStrictFailedWorldsBeforeRun() throws {
+        guard failurePolicy == .strict else { return }
+        var failedUsers: [Int] = []
+        for bucket in buckets {
+            for lw in bucket.residentSolver.failedWorlds {
+                failedUsers.append(bucket.sourceWorlds[lw])
+            }
+        }
+        if !failedUsers.isEmpty {
+            failedUsers.sort()
+            throw SteelResidentError.failedWorlds(failedUsers)
+        }
+    }
+
     private func finalizeRunDiagnostics(gpuSeconds: Double) throws {
         lastGPUTime = gpuSeconds
         var remappedFailures: [SteelResidentWorldFailure] = []
-        var firstError: Error? = nil
+        var rowCapacityExceeded = false
+        var contactsIncomplete = false
+        var nonFinite = false
+        var remappedFailedWorlds: [Int] = []
+        var firstFatalError: Error? = nil
+        var unifiedRowUsage = [SteelRowCapacityUsage](
+            repeating: SteelRowCapacityUsage(capacity: 0, demanded: 0, emitted: 0),
+            count: worldCount)
+        for bucket in buckets {
+            let cap = bucket.residentSolver.maxRowsPerWorld
+            for uw in bucket.sourceWorlds {
+                unifiedRowUsage[uw] = SteelRowCapacityUsage(capacity: cap, demanded: 0, emitted: 0)
+            }
+        }
+
         for bucket in buckets {
             do {
                 try bucket.residentSolver.bucketFinishRun(gpuSeconds: gpuSeconds)
+            } catch let err as SteelMetalRunError {
+                switch err {
+                case .rowCapacityExceeded(let usage):
+                    rowCapacityExceeded = true
+                    for (lw, uw) in bucket.sourceWorlds.enumerated() where lw < usage.count {
+                        unifiedRowUsage[uw] = usage[lw]
+                    }
+                case .nonFiniteState:
+                    nonFinite = true
+                case .torsionCapacityExceeded(let lw):
+                    if firstFatalError == nil {
+                        let uw = lw < bucket.sourceWorlds.count ? bucket.sourceWorlds[lw] : lw
+                        firstFatalError = SteelMetalRunError.torsionCapacityExceeded(world: uw)
+                    }
+                default:
+                    if firstFatalError == nil { firstFatalError = err }
+                }
+            } catch let err as SteelResidentError {
+                switch err {
+                case .contactsIncomplete:
+                    contactsIncomplete = true
+                case .failedWorlds(let localWorlds):
+                    for lw in localWorlds {
+                        remappedFailedWorlds.append(bucket.sourceWorlds[lw])
+                    }
+                default:
+                    if firstFatalError == nil { firstFatalError = err }
+                }
             } catch {
-                if firstError == nil { firstError = error }
+                if firstFatalError == nil { firstFatalError = error }
             }
+
             for f in bucket.residentSolver.lastRunFailures {
                 let uw = bucket.sourceWorlds[f.world]
                 remappedFailures.append(SteelResidentWorldFailure(
@@ -946,11 +1004,29 @@ public final class SteelBatchedResidentSolver {
                     contactPairsDemanded: f.contactPairsDemanded,
                     contactPairCapacityExceeded: f.contactPairCapacityExceeded,
                     producerFailure: f.producerFailure))
+                if !unifiedState.isZeroCopyAlias && failurePolicy == .autoReset {
+                    copyWorldToUnifiedHost(userWorld: uw)
+                }
             }
         }
+
         remappedFailures.sort { $0.world < $1.world }
         lastRunFailures = remappedFailures
-        if let firstError { throw firstError }
+
+        if let firstFatalError { throw firstFatalError }
+        if rowCapacityExceeded {
+            throw SteelMetalRunError.rowCapacityExceeded(unifiedRowUsage)
+        }
+        if contactsIncomplete {
+            throw SteelResidentError.contactsIncomplete(remappedFailures.filter(\.contactsIncomplete))
+        }
+        if nonFinite {
+            throw SteelMetalRunError.nonFiniteState(worlds: remappedFailures.filter(\.nonFinite).map(\.world))
+        }
+        if !remappedFailedWorlds.isEmpty {
+            remappedFailedWorlds.sort()
+            throw SteelResidentError.failedWorlds(remappedFailedWorlds)
+        }
     }
 
     /// Register a caller-committed command buffer encoded via `encodeStep(into:...)` or
@@ -1005,6 +1081,7 @@ public final class SteelBatchedResidentSolver {
                 bucket.residentSolver.bucketProducer?.syncRigidSparseMappings(to: command)
             }
         }
+        try checkStrictFailedWorldsBeforeRun()
         var snapshots = try buckets.map {
             try $0.residentSolver.bucketPrepareRun(steps: steps, dt: dt, resetMask: resetMask)
         }
@@ -1134,6 +1211,7 @@ public final class SteelBatchedResidentSolver {
                 bucket.residentSolver.bucketProducer?.syncRigidSparseMappings(to: command)
             }
         }
+        try checkStrictFailedWorldsBeforeRun()
         var snapshots = try buckets.map {
             try $0.residentSolver.bucketPrepareRun(steps: steps, dt: dt, resetMask: nil)
         }
@@ -1292,6 +1370,18 @@ public final class SteelBatchedResidentSolver {
         for bucket in buckets {
             try bucket.residentSolver.setIterations(count)
         }
+    }
+
+    /// Authored gravity vector per user world in original user order.
+    public var authoredWorldGravities: [SIMD3<Float>] {
+        var out = [SIMD3<Float>](repeating: SIMD3(0, 0, -9.81), count: worldCount)
+        for bucket in buckets {
+            let m = bucket.compiled.model
+            for (lw, uw) in bucket.sourceWorlds.enumerated() {
+                out[uw] = m.worldGravities.indices.contains(lw) ? m.worldGravities[lw] : m.gravity
+            }
+        }
+        return out
     }
 
     /// Update per-world gravity vectors (either 1 broadcast vector or `worldCount` per-world vectors).
@@ -1559,14 +1649,15 @@ public final class SteelBatchedResidentSolver {
 
     private func encodeScatterControls(bucket: BucketView, into encoder: MTLComputeCommandEncoder) {
         guard let pipe = scatterControlsPipeline else { return }
-        let width = readsBodyWrenches ? bucket.maxWidth : bucket.maxDofs
+        let scatterWrench = readsBodyWrenches || bucket.residentSolver.readsBodyWrenches
+        let width = scatterWrench ? bucket.maxWidth : bucket.maxDofs
         var p = BatchBridgeParamsGPU(
             bucketWorlds: UInt32(bucket.worldCount),
             userTotalDofs: UInt32(unifiedState.totalDofs),
             bucketTotalDofs: UInt32(bucket.compiled.model.dofCount),
             maxWidth: UInt32(width),
             consumeMask: 0,
-            scatterWrenches: readsBodyWrenches ? 1 : 0)
+            scatterWrenches: scatterWrench ? 1 : 0)
         encoder.setComputePipelineState(pipe)
         encoder.setBuffer(bucket.worldMapBuffer, offset: 0, index: 0)
         encoder.setBuffer(unifiedState.controls, offset: 0, index: 1)

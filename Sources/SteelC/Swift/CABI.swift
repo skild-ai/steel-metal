@@ -356,10 +356,15 @@ public func steelSimGetContactForces(_ sim: OpaquePointer?, _ out: UnsafeMutable
 public func steelSimGetBodyAwake(_ sim: OpaquePointer?, _ out: UnsafeMutablePointer<UInt8>?, _ count: UInt64) -> steel_status {
     steelCall {
         let simulation = try unbox(sim, SteelSimulation.self)
-        guard let out, count == UInt64(simulation.worlds * simulation.linksPerWorld) else {
-            throw SteelCError.invalid("body-awake output requires one byte per body per world")
+        let expected = simulation.totalBodies
+        guard let out, count == UInt64(expected) else {
+            throw SteelCError.invalid("body-awake output requires \(expected) bytes (one per body), got \(count)")
         }
-        for (index, awake) in try simulation.bodyAwake().enumerated() { out[index] = awake ? 1 : 0 }
+        let flags = try simulation.bodyAwake()
+        guard flags.count == expected else {
+            throw SteelCError.invalid("body-awake count \(flags.count) did not match expected \(expected)")
+        }
+        for (index, awake) in flags.enumerated() { out[index] = awake ? 1 : 0 }
     }
 }
 
