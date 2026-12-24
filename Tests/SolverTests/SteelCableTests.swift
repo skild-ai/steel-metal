@@ -1036,7 +1036,7 @@ final class SteelCableTests: XCTestCase {
             var sGpu = compiled.initialState
             gpu.upload(sGpu, resetSolverHistory: true)
             for _ in 0..<20 {
-                cpu.step(&sCpu, dt: 1.0 / 240.0)
+                try cpu.stepChecked(&sCpu, dt: 1.0 / 240.0)
             }
             try gpu.run(steps: 20, dt: 1.0 / 240.0)
             gpu.download(into: &sGpu)
@@ -1125,7 +1125,7 @@ final class SteelCableTests: XCTestCase {
             var sCpu = compiled.initialState
             var sGpu = compiled.initialState
             gpuImm.upload(sGpu, resetSolverHistory: true)
-            for _ in 0..<20 { cpuImm.step(&sCpu, dt: 1.0 / 240.0) }
+            for _ in 0..<20 { try cpuImm.stepChecked(&sCpu, dt: 1.0 / 240.0) }
             try gpuImm.run(steps: 20, dt: 1.0 / 240.0)
             gpuImm.download(into: &sGpu)
             for i in 0..<sCpu.q.count {
@@ -1158,7 +1158,7 @@ final class SteelCableTests: XCTestCase {
             var sGpu = compiled.initialState
             gpu.upload(sGpu, resetSolverHistory: true)
             for _ in 0..<20 {
-                cpu.step(&sCpu, dt: 1.0 / 240.0)
+                try cpu.stepChecked(&sCpu, dt: 1.0 / 240.0)
             }
             try gpu.run(steps: 20, dt: 1.0 / 240.0)
             gpu.download(into: &sGpu)
@@ -1374,7 +1374,7 @@ final class SteelCableTests: XCTestCase {
                 articulatedContactResponse: .propagation)
             var sCpu = compiled.initialState
             for _ in 0..<25 {
-                cpu.step(&sCpu, dt: dt)
+                try cpu.stepChecked(&sCpu, dt: dt)
             }
 
             let coloredInput = try ColoredSceneInput(
@@ -1437,7 +1437,7 @@ final class SteelCableTests: XCTestCase {
         }
         var sCpu = initial
         for _ in 0..<40 {
-            cpu.step(&sCpu, dt: dt)
+            try cpu.stepChecked(&sCpu, dt: dt)
         }
 
         let coloredInput = try ColoredSceneInput(
@@ -1564,7 +1564,7 @@ final class SteelCableTests: XCTestCase {
 
         var sCpu = initial
         for _ in 0..<10 {
-            cpu.step(&sCpu, dt: dt)
+            try cpu.stepChecked(&sCpu, dt: dt)
         }
 
         let input = try ColoredSceneInput(

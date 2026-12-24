@@ -101,15 +101,14 @@ final class SceneCompilerTests: XCTestCase {
         XCTAssertEqual(c.articulatedContactResponse, .immediate)
     }
 
-    func testIgnoredWarningKeyPreservesDefaultCapacityAndExplicitFamilySettings() throws {
+    func testRowWatermarkPreservesDefaultCapacityAndExplicitFamilySettings() throws {
         for limited in [false, true] {
             let source = try scene("box_drop") { json in
                 Self.edit(&json, "solver") { solver in
                     for key in ["articulation_constraint_max", "free_body_constraint_max", "propagation_constraint_max", "row_watermark"] {
                         solver.removeValue(forKey: key)
                     }
-                    // warn_constraint_overflow and row_watermark are accepted and ignored.
-                    solver["warn_constraint_overflow"] = false
+                    // row_watermark is accepted and ignored.
                     solver["row_watermark"] = true
                     if limited { solver["free_body_constraint_max"] = 5 }
                 }
@@ -892,12 +891,10 @@ final class SceneCompilerTests: XCTestCase {
         let ignored = try compile("box_drop") { json in
             Self.edit(&json, "solver") {
                 $0["friction_mode"] = "fixed_normal"
-                $0["deterministic"] = 1
                 $0["row_watermark"] = true
             }
         }
         // row_watermark is accepted and ignored: it never switches to Newton's family budgets.
-        // deterministic is accepted and ignored: every run repeats bit for bit.
         XCTAssertNil(ignored.options.constraintFamilies)
     }
 

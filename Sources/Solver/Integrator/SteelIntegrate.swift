@@ -413,20 +413,6 @@ extension SteelCPUSolver {
         lastStageTimings.forwardInverseDynamics += Double(now - stageStart) * 1e-9
     }
 
-    /// Compatibility and focused-test path using Steel's small built-in
-    /// primitive narrow phase. Production hosts should inject the shared
-    /// backend-neutral contact stream with the throwing overload below, or
-    /// use `stepChecked` for primitive fixtures. This legacy overload exposes
-    /// overflow through `rowCapacityUsage` and does not throw.
-    public func step(_ state: inout SteelState, dt: Float) {
-        precondition(
-            model.kinematicRotations.isEmpty,
-            "prescribed rotation requires an external contact stream")
-        if let reason = constraintScheduleUnsupportedReason() { preconditionFailure(reason) }
-        prepareStep(state, dt: dt)
-        solveConstraints(&state, dt: dt)
-    }
-
     /// Validated primitive step. Overflow is rejected before integration;
     /// non-finite output is reported instead of accepted as a trajectory.
     public func stepChecked(_ state: inout SteelState, dt: Float) throws {
@@ -439,7 +425,10 @@ extension SteelCPUSolver {
         try steelValidateTimeStep(dt)
         try state.validateInput(for: model)
         prepareStep(state, dt: dt)
-        try solveChecked(&state, contacts: collide(state, dt: dt), dt: dt)
+        let start = DispatchTime.now().uptimeNanoseconds
+        let contacts = collide(state, dt: dt)
+        lastStageTimings.contactProduction += Double(DispatchTime.now().uptimeNanoseconds - start) * 1e-9
+        try solveChecked(&state, contacts: contacts, dt: dt)
     }
 
     private func solveChecked(

@@ -462,8 +462,8 @@ void steel_sim_desc_init(steel_sim_desc* desc);
    capacities and failure policies as serial immediate. */
 steel_status steel_sim_create(const steel_model* model, const steel_sim_desc* desc, steel_sim** out);
 /* As steel_sim_create, with an independent override for iterative loop and cable
-   closure warm starting. -1 inherits the preset (the default is off), 0 keeps
-   legacy behavior (contact_warmstart can reuse raw closure rows), 1 transports
+   closure warm starting. -1 inherits the preset (the default is off), 0 lets
+   contact_warmstart reuse raw closure rows, 1 transports
    physical loads with or without contact warm starts. Models with closures
    require immediate response when enabled. Direct solves have no iterative seed.
    The original entry point inherits the preset and keeps its ABI 10 descriptor. */

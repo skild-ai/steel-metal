@@ -110,7 +110,7 @@ final class SteelSystemTests: XCTestCase {
         model.contactBodyOfShape = [0]
         let solver = SteelCPUSolver(model: model)
         var state = SteelState(model: model)
-        solver.step(&state, dt: 0.005)
+        try solver.stepChecked(&state, dt: 0.005)
         XCTAssertEqual(solver.pairBodyA.count, 0)
         XCTAssertEqual(solver.rowCapacityUsage[0].demanded, 0)
         XCTAssertTrue(
@@ -121,7 +121,7 @@ final class SteelSystemTests: XCTestCase {
 
     // Ballistics
 
-    func testProjectileFlightIsExact() {
+    func testProjectileFlightIsExact() throws {
         // No contacts: q(t) integrates the exact discrete symplectic map;
         // compare against its closed form (v_k = v0 + k g dt;
         // x_k = x0 + Σ v_i dt).
@@ -137,7 +137,7 @@ final class SteelSystemTests: XCTestCase {
         state.qd[2] = 2  // v_com = (3, 0, 2)
         let dt: Float = 0.005
         let steps = 200
-        for _ in 0..<steps { solver.step(&state, dt: dt) }
+        for _ in 0..<steps { try solver.stepChecked(&state, dt: dt) }
         let g: Float = -9.81
         let n = Float(steps)
         let vz = 2 + g * dt * n
@@ -152,7 +152,7 @@ final class SteelSystemTests: XCTestCase {
 
     // ── Pendulum: finite-amplitude period + bounded energy ──────────────
 
-    func testPendulumPeriodMatchesEllipticIntegral() {
+    func testPendulumPeriodMatchesEllipticIntegral() throws {
         // Point-mass pendulum, length l, released from amplitude θ0.
         // T = 4 √(l/g) K(sin²(θ0/2)).
         let l: Float = 0.7
@@ -176,7 +176,7 @@ final class SteelSystemTests: XCTestCase {
         var t: Float = 0
         var prev = state.q[0]
         for _ in 0..<40000 {
-            solver.step(&state, dt: dt)
+            try solver.stepChecked(&state, dt: dt)
             t += dt
             if prev < 0 && state.q[0] >= 0 { crossings.append(t) }
             prev = state.q[0]
@@ -198,7 +198,7 @@ final class SteelSystemTests: XCTestCase {
         XCTAssertEqual(period, expected, accuracy: 0.01 * expected)
     }
 
-    func testPendulumEnergyBounded() {
+    func testPendulumEnergyBounded() throws {
         // Symplectic: energy oscillates but does not drift over 20k steps.
         let l: Float = 0.5
         let arm = SteelArticulation(
@@ -223,7 +223,7 @@ final class SteelSystemTests: XCTestCase {
         let e0 = energy()
         var minE = e0, maxE = e0
         for _ in 0..<20000 {
-            solver.step(&state, dt: dt)
+            try solver.stepChecked(&state, dt: dt)
             let e = energy()
             minE = min(minE, e)
             maxE = max(maxE, e)
@@ -234,7 +234,7 @@ final class SteelSystemTests: XCTestCase {
 
     // ── Free-base momentum conservation (the historic Steel leak) ────────
 
-    func testRotatingFreeBaseConservesMomentum() {
+    func testRotatingFreeBaseConservesMomentum() throws {
         // A free base with a hinged arm, no gravity, no contacts: linear and
         // angular momentum about the COM must be conserved while the arm is
         // driven only by initial joint velocity.
@@ -296,7 +296,7 @@ final class SteelSystemTests: XCTestCase {
         }
 
         let (p0, l0) = momentum()
-        for _ in 0..<2000 { solver.step(&state, dt: 0.002) }
+        for _ in 0..<2000 { try solver.stepChecked(&state, dt: 0.002) }
         let (p1, l1) = momentum()
         XCTAssertLessThan(
             simd_length(p1 - p0), 0.01 * max(simd_length(p0), 0.1),
@@ -308,7 +308,7 @@ final class SteelSystemTests: XCTestCase {
 
     // ── Restitution ─────────────────────────────────────────────────────
 
-    func testBounceHeightFollowsRestitution() {
+    func testBounceHeightFollowsRestitution() throws {
         let e: Float = 0.8
         let h0: Float = 1.0
         let r: Float = 0.1
@@ -330,7 +330,7 @@ final class SteelSystemTests: XCTestCase {
         var bounced = false
         var apex: Float = 0
         for _ in 0..<3000 {
-            solver.step(&state, dt: dt)
+            try solver.stepChecked(&state, dt: dt)
             if state.qd[2] > 0.1 { bounced = true }
             if bounced {
                 apex = max(apex, state.q[2] - r)
@@ -343,7 +343,7 @@ final class SteelSystemTests: XCTestCase {
         XCTAssertEqual(apex, e * e * h0, accuracy: 0.08 * h0)
     }
 
-    func testSlowContactDoesNotBounce() {
+    func testSlowContactDoesNotBounce() throws {
         // Below the restitution velocity threshold: rests, never rebounds.
         let model = SteelModel(
             articulations: [
@@ -356,14 +356,14 @@ final class SteelSystemTests: XCTestCase {
         var state = SteelState(model: model)
         var maxUpward: Float = 0
         for _ in 0..<2000 {
-            solver.step(&state, dt: 0.002)
+            try solver.stepChecked(&state, dt: 0.002)
             maxUpward = max(maxUpward, state.qd[2])
         }
         XCTAssertLessThan(maxUpward, 0.05, "resting sphere bounced")
         XCTAssertEqual(state.q[2], 0.1, accuracy: 0.01)
     }
 
-    func testRestingContactIsStable() {
+    func testRestingContactIsStable() throws {
         // Box resting on the plane: no jitter, no sink, no creep over 2k steps.
         let model = SteelModel(
             articulations: [
@@ -373,7 +373,7 @@ final class SteelSystemTests: XCTestCase {
             ], worlds: 1)
         let solver = SteelCPUSolver(model: model)
         var state = SteelState(model: model)
-        for _ in 0..<2000 { solver.step(&state, dt: 0.005) }
+        for _ in 0..<2000 { try solver.stepChecked(&state, dt: 0.005) }
         XCTAssertEqual(state.q[0], 0, accuracy: 5e-3)
         XCTAssertEqual(state.q[1], 0, accuracy: 5e-3)
         XCTAssertEqual(state.q[2], 0.1, accuracy: 5e-3)
@@ -544,7 +544,11 @@ final class SteelSystemTests: XCTestCase {
             model: model, options: options,
             capacity: capacity)
         var state = SteelState(model: model)
-        solver.step(&state, dt: 1.0 / 60)
+        XCTAssertThrowsError(try solver.stepChecked(&state, dt: 1.0 / 60)) { error in
+            guard case SteelStepError.rowCapacityExceeded = error else {
+                return XCTFail("unexpected failure: \(error)")
+            }
+        }
 
         XCTAssertEqual(solver.capacity, capacity)
         let usage = solver.rowCapacityUsage[0]
@@ -575,31 +579,31 @@ final class SteelSystemTests: XCTestCase {
         return (solver, SteelState(model: model))
     }
 
-    func testInclineSticksBelowFrictionAngle() {
+    func testInclineSticksBelowFrictionAngle() throws {
         let mu: Float = 0.5
         let angle = atan(mu) - 0.08
         let (solver, s0) = slidingModel(mu: mu, angle: angle)
         var state = s0
-        for _ in 0..<1000 { solver.step(&state, dt: 0.005) }
+        for _ in 0..<1000 { try solver.stepChecked(&state, dt: 0.005) }
         XCTAssertEqual(state.q[0], 0, accuracy: 6e-3, "block slid below friction angle")
         XCTAssertLessThan(abs(state.qd[0]), 0.02)
     }
 
-    func testInclineSlidesAboveFrictionAngleAtCorrectRate() {
+    func testInclineSlidesAboveFrictionAngleAtCorrectRate() throws {
         let mu: Float = 0.3
         let angle = atan(mu) + 0.15
         let (solver, s0) = slidingModel(mu: mu, angle: angle)
         var state = s0
         let dt: Float = 0.002
         let steps = 500
-        for _ in 0..<steps { solver.step(&state, dt: dt) }
+        for _ in 0..<steps { try solver.stepChecked(&state, dt: dt) }
         let g: Float = 9.81
         let aExpected = g * (sin(angle) - mu * cos(angle))
         let vExpected = aExpected * dt * Float(steps)
         XCTAssertEqual(state.qd[0], vExpected, accuracy: 0.05 * vExpected)
     }
 
-    func testSlidingBlockStopsAndStaysStopped() {
+    func testSlidingBlockStopsAndStaysStopped() throws {
         // Flat ground, initial velocity, deceleration μg then full stop.
         let mu: Float = 0.4
         let (solver, s0) = slidingModel(mu: mu, angle: 0)
@@ -608,7 +612,7 @@ final class SteelSystemTests: XCTestCase {
         let dt: Float = 0.002
         var stopStep = -1
         for step in 0..<2000 {
-            solver.step(&state, dt: dt)
+            try solver.stepChecked(&state, dt: dt)
             if stopStep < 0 && abs(state.qd[0]) < 1e-3 { stopStep = step }
         }
         XCTAssertGreaterThan(stopStep, 0, "block never stopped")
@@ -619,7 +623,7 @@ final class SteelSystemTests: XCTestCase {
 
     // ── Joint limits ────────────────────────────────────────────────────
 
-    func testJointLimitHoldsWithoutEnergyInjection() {
+    func testJointLimitHoldsWithoutEnergyInjection() throws {
         // Pendulum swings into a hard stop and must settle at the limit
         // without gaining energy or penetrating progressively.
         let l: Float = 0.4
@@ -637,7 +641,7 @@ final class SteelSystemTests: XCTestCase {
         state.qd = [4.0]  // slam into the upper limit
         var maxQ: Float = -1
         for _ in 0..<4000 {
-            solver.step(&state, dt: 0.002)
+            try solver.stepChecked(&state, dt: 0.002)
             maxQ = max(maxQ, state.q[0])
         }
         XCTAssertLessThan(maxQ, 0.55, "limit overshoot too large")
@@ -647,7 +651,7 @@ final class SteelSystemTests: XCTestCase {
 
     // ── Velocity limits ─────────────────────────────────────────────────
 
-    func testVelocityLimitSaturatesDrivenJoint() {
+    func testVelocityLimitSaturatesDrivenJoint() throws {
         // Strong drive toward a far target; qd must saturate at the limit.
         let arm = SteelArticulation(
             bodies: [SteelBody(mass: 1, inertia: F3(repeating: 0.02))],
@@ -663,7 +667,7 @@ final class SteelSystemTests: XCTestCase {
         state.targetPos = [30]  // far away: drive wants huge speed
         var maxSpeed: Float = 0
         for _ in 0..<600 {
-            solver.step(&state, dt: 0.005)
+            try solver.stepChecked(&state, dt: 0.005)
             maxSpeed = max(maxSpeed, abs(state.qd[0]))
         }
         XCTAssertLessThan(maxSpeed, 1.6, "velocity limit exceeded")
@@ -672,7 +676,7 @@ final class SteelSystemTests: XCTestCase {
 
     // ── Speculative contacts ────────────────────────────────────────────
 
-    func testFastSphereDoesNotTunnel() {
+    func testFastSphereDoesNotTunnel() throws {
         // v·dt = 10·0.005 = 5 cm ≫ margin: the speculative closing allowance
         // must catch the surface without tunneling.
         let model = SteelModel(
@@ -686,7 +690,7 @@ final class SteelSystemTests: XCTestCase {
         state.qd[2] = -10
         var minZ: Float = 1
         for _ in 0..<200 {
-            solver.step(&state, dt: 0.005)
+            try solver.stepChecked(&state, dt: 0.005)
             minZ = min(minZ, state.q[2])
         }
         XCTAssertGreaterThan(minZ, 0.0, "sphere tunneled through the plane")
@@ -695,7 +699,7 @@ final class SteelSystemTests: XCTestCase {
 
     // ── Convergence & batching ──────────────────────────────────────────
 
-    func testStackConvergesAndStands() {
+    func testStackConvergesAndStands() throws {
         let boxes = (0..<4).map { i in
             Self.freeBox(
                 half: F3(0.1, 0.1, 0.05), mass: 1,
@@ -705,7 +709,7 @@ final class SteelSystemTests: XCTestCase {
         let solver = SteelCPUSolver(model: model)
         solver.options.iterations = 16
         var state = SteelState(model: model)
-        for _ in 0..<1000 { solver.step(&state, dt: 0.005) }
+        for _ in 0..<1000 { try solver.stepChecked(&state, dt: 0.005) }
         for i in 0..<4 {
             let z = state.q[i * 7 + 2]
             let want = 0.05 + Float(i) * 0.1
@@ -713,11 +717,11 @@ final class SteelSystemTests: XCTestCase {
         }
     }
 
-    func testWorldsAreIndependentAndDeterministic() {
+    func testWorldsAreIndependentAndDeterministic() throws {
         // Two identical worlds step identically; a third perturbed world
         // must not affect them (island independence), and repeat runs are
         // bit-identical (determinism).
-        func run(perturbThird: Bool) -> [Float] {
+        func run(perturbThird: Bool) throws -> [Float] {
             let art = Self.freeBox(
                 half: F3(0.1, 0.1, 0.1), mass: 1,
                 at: F3(0, 0, 0.3))
@@ -725,12 +729,12 @@ final class SteelSystemTests: XCTestCase {
             let solver = SteelCPUSolver(model: model)
             var state = SteelState(model: model)
             if perturbThird { state.qd[2 * 6 + 0] = 3.0 }
-            for _ in 0..<200 { solver.step(&state, dt: 0.005) }
+            for _ in 0..<200 { try solver.stepChecked(&state, dt: 0.005) }
             return state.q
         }
-        let a = run(perturbThird: false)
-        let b = run(perturbThird: false)
-        let c = run(perturbThird: true)
+        let a = try run(perturbThird: false)
+        let b = try run(perturbThird: false)
+        let c = try run(perturbThird: true)
         XCTAssertEqual(a, b, "determinism violated")
         for i in 0..<7 {
             XCTAssertEqual(a[i], c[i], "world 0 affected by world 2")

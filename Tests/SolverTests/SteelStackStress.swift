@@ -58,7 +58,7 @@ final class SteelStackStress: XCTestCase {
             model: model, options: o,
             capacity: capacity)
         var st = SteelState(model: model)
-        for _ in 0..<steps { cpu.step(&st, dt: dt) }
+        for _ in 0..<steps { try cpu.stepChecked(&st, dt: dt) }
         let poses = cpu.worldPoses(st)
         var speed: Float = 0
         for b in 0..<model.bodyCount {

@@ -35,7 +35,7 @@ final class Tier1Newton6127Tests: XCTestCase {
         XCTAssertLessThan(imp.contactBeta, 1.0)
         XCTAssertGreaterThan(imp.contactImpedance, 0.0)
 
-        func settledDepthCPU(mass: Float) -> Float {
+        func settledDepthCPU(mass: Float) throws -> Float {
             let (model, initState) = makeSingleBoxModel(mass: mass, height: 0.105)
             var o = SteelOptions()
             o.iterations = 12
@@ -44,7 +44,7 @@ final class Tier1Newton6127Tests: XCTestCase {
             let solver = SteelCPUSolver(model: model, options: o)
             var state = initState
             for _ in 0..<240 {
-                solver.step(&state, dt: 1.0 / 240.0)
+                try solver.stepChecked(&state, dt: 1.0 / 240.0)
             }
             return 0.1 - state.q[2]
         }
@@ -85,8 +85,8 @@ final class Tier1Newton6127Tests: XCTestCase {
             return 0.1 - q[2]
         }
 
-        let depthCPULight = settledDepthCPU(mass: 1.0)
-        let depthCPUHeavy = settledDepthCPU(mass: 100.0)
+        let depthCPULight = try settledDepthCPU(mass: 1.0)
+        let depthCPUHeavy = try settledDepthCPU(mass: 100.0)
         XCTAssertGreaterThan(depthCPULight, 100e-6, "CPU Hertz contact must produce nonzero soft settling (> 100 um)")
         XCTAssertGreaterThan(depthCPUHeavy, 100e-6, "CPU Hertz contact must produce nonzero soft settling (> 100 um)")
         XCTAssertEqual(depthCPULight, depthCPUHeavy, accuracy: 15e-6, "CPU contact_hertz settling must be mass-independent within 15 um")
@@ -185,7 +185,7 @@ final class Tier1Newton6127Tests: XCTestCase {
 
         let cpu = SteelCPUSolver(model: model, options: opts)
         var stCPU = initState
-        cpu.step(&stCPU, dt: dt)
+        try cpu.stepChecked(&stCPU, dt: dt)
         XCTAssertEqual(stCPU.qd[0], expectedQd, accuracy: 1e-4, "CPU scaled drive mismatch")
 
         let serial = try SteelMetalSolver(model: model, options: opts, device: device)
@@ -228,7 +228,7 @@ final class Tier1Newton6127Tests: XCTestCase {
 
             let cpuBad = SteelCPUSolver(model: badModel, options: badOpts)
             var stCPU = stBadInit
-            cpuBad.step(&stCPU, dt: dt)
+            try cpuBad.stepChecked(&stCPU, dt: dt)
             XCTAssertEqual(stCPU.qd[0], 1.0, accuracy: 1e-4, "CPU nonpositive drive must be ignored (clampExplicit=\(clampExplicit))")
 
             let serialBad = try SteelMetalSolver(model: badModel, options: badOpts, device: device)

@@ -846,8 +846,8 @@ public struct SteelOptions: Sendable, Codable {
     public var closureExtraIterations: Int = 0
     /// Transport the previous substep's physical loads into the current
     /// iterative loop and cable closure rows. This takes precedence over
-    /// legacy raw-row reuse and works with contact warm starting disabled.
-    /// When false, contactWarmStart retains its legacy behavior. Directly
+    /// raw-row reuse and works with contact warm starting disabled.
+    /// When false, contactWarmStart reuses the raw closure rows. Directly
     /// factored closures do not use a seed. Requires immediate response for loops.
     public var closureWarmStart: Bool = false
     /// Base recovery-speed margin for loop-closure Baumgarte [m/s]. The
@@ -878,7 +878,7 @@ public struct SteelOptions: Sendable, Codable {
     /// Must exceed the effective pivot floor (default `1e-4 * min(1, closureDirectEps / 1e-3)`, Newton default `1e-3`).
     public var closureDirectPivotShift: Float = 1.0e-3
     /// Optional relative Cholesky pivot floor override for direct loop-closure factorization
-    /// (Newton `closure_direct_pivot_floor`, steel-webgpu `closure_rank_floor`). When `nil`,
+    /// (Newton `closure_direct_pivot_floor`). When `nil`,
     /// defaults to `1e-4 * min(1, closureDirectEps / 1e-3)`.
     public var closureDirectPivotFloor: Float? = nil
     /// Effective relative pivot floor used by direct loop-closure factorization.
@@ -970,8 +970,8 @@ public struct SteelOptions: Sendable, Codable {
     public var jointLimitActivationGap: Float = 0.05
     public var jointLimitActivationSpeedScale: Float = 2
     /// Seed contact and closure rows with the previous step's impulses
-    /// (Newton `contact_warmstart`, default off). Also retains legacy raw-row
-    /// reuse for closures unless `closureWarmStart` selects physical load transport.
+    /// (Newton `contact_warmstart`, default off). Also reuses raw rows
+    /// for closures unless `closureWarmStart` selects physical load transport.
     public var contactWarmStart: Bool = false
     /// Newton scales contact history by this factor and the timestep ratio.
     public var contactWarmStartDecay: Float = 1

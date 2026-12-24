@@ -33,11 +33,6 @@ struct EditorSolverSettings: Codable {
         let defaults = try Self.fields(of: .init())
         guard let options = fields["options"]?.objectValue, let defaultOptions = defaults["options"]?.objectValue
         else { throw ViewerError.load("Expected solver options in editor.json.") }
-        // Match the scene folder reader when opening manifests from before kinetic flows were removed.
-        if let integrator = options["integrator"], integrator != .string("semiImplicitEuler") {
-            throw ViewerError.load(
-                "This editor scene requires an unsupported integrator. Only semiImplicitEuler remains.")
-        }
         try Self.validate(options: options)
         fields["options"] = .object(defaultOptions.merging(options) { _, saved in saved })
         let typed = JSONDecoder()

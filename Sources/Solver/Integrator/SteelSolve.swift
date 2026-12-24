@@ -2949,15 +2949,6 @@ extension SteelCPUSolver {
         }
     }
 
-    func solveConstraints(_ state: inout SteelState, dt: Float) {
-        let start = DispatchTime.now().uptimeNanoseconds
-        let contacts = collide(state, dt: dt)
-        lastStageTimings.contactProduction +=
-            Double(
-                DispatchTime.now().uptimeNanoseconds - start) * 1e-9
-        solveConstraints(&state, contacts: contacts, dt: dt)
-    }
-
     func solveConstraints(
         _ state: inout SteelState,
         contacts: [ContactPoint], dt: Float,

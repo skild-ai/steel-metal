@@ -690,19 +690,6 @@ def test_colored_rejects_invalid_reset_template_atomically():
         sim.reset([True, False])
         np.testing.assert_array_equal(sim.joint_q.numpy()[0], invalid[0])
 
-@pytest.mark.parametrize("mode", ["serial", "colored"])
-def test_scene_overflow_warning_key_is_accepted_and_ignored(tmp_path, mode):
-    source = Path(__file__).resolve().parents[2] / "Tests" / "AssetsTests" / "Fixtures" / "d6"
-    shutil.copytree(source, tmp_path / "scene")
-    path = tmp_path / "scene" / "scene.json"
-    scene = json.loads(path.read_text())
-    scene["solver"] = {"solve_mode": mode, "warn_constraint_overflow": False}
-    path.write_text(json.dumps(scene))
-    with sm.Sim(sm.load(path), 1, preset="scene") as sim:
-        sim.step()
-        assert not sim.constraint_overflow.any()
-
-
 @pytest.mark.parametrize("option", ["closureDirectSolve", "closureEigenbasis", "closureWarmStart"])
 @pytest.mark.parametrize("setting", [{"propagation_constraint_max": 32}, {"contact_compliance": True}])
 def test_colored_auto_ignores_unused_closure_options(tmp_path, option, setting):
@@ -766,13 +753,12 @@ def test_closure_warmstart_inherits_and_overrides_scene(tmp_path):
             assert np.isfinite(sim.joint_qd.numpy()).all()
 
 
-@pytest.mark.parametrize("key", ["contact_response", "articulated_contact_response"])
-def test_colored_immediate_folder_without_loops(tmp_path, key):
+def test_colored_immediate_folder_without_loops(tmp_path):
     source = Path(__file__).resolve().parents[2] / "Tests" / "AssetsTests" / "Fixtures" / "d6"
     shutil.copytree(source, tmp_path / "scene")
     path = tmp_path / "scene" / "scene.json"
     scene = json.loads(path.read_text())
-    scene.setdefault("solver", {}).update(solve_mode="colored", **{key: "immediate"})
+    scene.setdefault("solver", {}).update(solve_mode="colored", articulated_contact_response="immediate")
     path.write_text(json.dumps(scene))
     with sm.Sim(sm.load(path), 1, preset="scene", substeps=33, observables="body_parent_f") as sim:
         assert sim.solve_mode == "colored"

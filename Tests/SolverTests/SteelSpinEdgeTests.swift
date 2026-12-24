@@ -62,8 +62,11 @@ final class SteelSpinEdgeTests: XCTestCase {
         st.qd[0] = omega
         for j in 1..<links { st.qd[3 * j + (j % 2)] = omega * 0.02 }
         let v0 = st.qd.reduce(Float(0)) { max($0, abs($1)) }
-        for _ in 0..<Int((1.0 / dt).rounded()) { cpu.step(&st, dt: dt) }
-        guard st.qd.allSatisfy({ $0.isFinite }) else { return .infinity }
+        do {
+            for _ in 0..<Int((1.0 / dt).rounded()) { try cpu.stepChecked(&st, dt: dt) }
+        } catch {
+            return .infinity  // the state blew up
+        }
         return st.qd.reduce(Float(0)) { max($0, abs($1)) } / max(v0, 1e-9)
     }
 
@@ -118,7 +121,7 @@ final class SteelSpinEdgeTests: XCTestCase {
         var firstBad: Int?
         var peak: Float = 0
         for step in 0..<(10 * 240) {
-            cpu.step(&state, dt: dt)
+            try cpu.stepChecked(&state, dt: dt)
             let maximum = state.qd.reduce(Float(0)) {
                 $1.isFinite ? max($0, abs($1)) : .infinity
             }

@@ -17,7 +17,6 @@ enum NewtonSceneFolderLoader {
             let hasCables = scene.joints.type.contains(SceneJointType.cable.rawValue)
             if mode == .serial && hasCables && description.solver.articulatedContactResponse != .propagation
                 && scene.solver.string("articulated_contact_response") == nil
-                && scene.solver.string("contact_response") == nil
             {
                 // Route exported cable scenes through serial propagation so SteelMetalRodTree engages.
                 description.solver.articulatedContactResponse = .propagation

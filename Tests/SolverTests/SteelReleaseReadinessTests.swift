@@ -156,7 +156,7 @@ final class SteelReleaseReadinessTests: XCTestCase {
         var expected = state
         for _ in 0..<100 {
             try cpu.stepChecked(&state, dt: 0.004)
-            reference.step(&expected, dt: 0.004)
+            try reference.stepChecked(&expected, dt: 0.004)
         }
         XCTAssertEqual(state.q[0], expected.q[0], accuracy: 1e-5)
         XCTAssertEqual(state.qd[0], expected.qd[0], accuracy: 1e-5)
@@ -262,10 +262,10 @@ final class SteelReleaseReadinessTests: XCTestCase {
         let solver = SteelCPUSolver(model: model, options: options)
         var state = SteelState(model: model)
         state.qd = [0, 0, 0, 1, 2, 3, 0, 0, 0, 1, 2, 3]
-        for _ in 0..<5 { solver.step(&state, dt: 0.005) }
+        for _ in 0..<5 { try solver.stepChecked(&state, dt: 0.005) }
         let before = solver.L
         try solver.setBodyInertia([1], mass: 2, inertia: F3(0.2, 0.4, 0.6))
-        solver.step(&state, dt: 0.005)
+        try solver.stepChecked(&state, dt: 0.005)
         XCTAssertEqual(solver.L[0], before[0])
         XCTAssertNotEqual(solver.L[1], before[1])
     }
@@ -287,12 +287,12 @@ final class SteelReleaseReadinessTests: XCTestCase {
         var state = SteelState(model: model)
         state.targetPos[0] = 1
         metal.upload(state)
-        cpu.step(&state, dt: 0.001)
+        try cpu.stepChecked(&state, dt: 0.001)
         try metal.run(steps: 1, dt: 0.001)
         var reference = state
         let fresh = SteelCPUSolver(model: model)
-        fresh.step(&reference, dt: 0.02)
-        cpu.step(&state, dt: 0.02)
+        try fresh.stepChecked(&reference, dt: 0.02)
+        try cpu.stepChecked(&state, dt: 0.02)
         XCTAssertEqual(state.qd[0], reference.qd[0], accuracy: 1e-5)
         try metal.run(steps: 1, dt: 0.02)
         metal.download(into: &state)
@@ -312,7 +312,7 @@ final class SteelReleaseReadinessTests: XCTestCase {
         for axis in 0..<4 { edited.q[3 + axis] = rotation.vector[axis] }
         edited.appliedTau[3] = 1
         var expected = edited
-        SteelCPUSolver(model: freeModel).step(&expected, dt: 0.004)
+        try SteelCPUSolver(model: freeModel).stepChecked(&expected, dt: 0.004)
         gpu.upload(edited)
         try gpu.run(steps: 1, dt: 0.004)
         gpu.download(into: &edited)
@@ -337,7 +337,7 @@ final class SteelReleaseReadinessTests: XCTestCase {
         let initial = state
         let dt: Float = 1.0 / 240
         let cpu = SteelCPUSolver(model: model, options: options)
-        for _ in 0..<240 { cpu.step(&state, dt: dt) }
+        for _ in 0..<240 { try cpu.stepChecked(&state, dt: dt) }
         for axis in 0..<3 {
             XCTAssertEqual(state.qd[axis], initial.qd[axis], accuracy: 1e-3)
             XCTAssertEqual(state.q[axis], initial.qd[axis], accuracy: 1e-3)

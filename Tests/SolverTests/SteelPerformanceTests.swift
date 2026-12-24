@@ -363,10 +363,10 @@ final class SteelPerformanceTests: XCTestCase {
             options.velocityIterations = workload.velocityIterations
             let solver = SteelCPUSolver(model: model, options: options)
             var state = SteelState(model: model)
-            for _ in 0..<20 { solver.step(&state, dt: 0.004) }
+            for _ in 0..<20 { try solver.stepChecked(&state, dt: 0.004) }
             let steps = 2_000
             let start = Date()
-            for _ in 0..<steps { solver.step(&state, dt: 0.004) }
+            for _ in 0..<steps { try solver.stepChecked(&state, dt: 0.004) }
             let seconds = Date().timeIntervalSince(start)
             let throughput = Double(workload.worlds * steps) / seconds
             print(

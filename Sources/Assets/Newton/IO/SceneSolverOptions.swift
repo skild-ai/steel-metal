@@ -36,7 +36,7 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
         "restitution_velocity_threshold": .number, "friction_anchor_beta": .number,
         "contact_warmstart": .bool, "contact_warmstart_decay": .number, "closure_warmstart": .bool,
         "friction_mode": .string, "drive_mode": .string, "velocity_drive_mode": .string,
-        "contact_response": .string, "row_schedule": .string, "propagation_color_order": .string,
+        "row_schedule": .string,
         "friction_combine": .string, "restitution_combine": .string,
         "nesterov_momentum": .bool, "enable_sleeping": .bool,
         "sleep_linear_threshold": .number, "sleep_angular_threshold": .number, "sleep_motion_threshold": .number, "sleep_quiet_time": .number,
@@ -49,9 +49,9 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
         "joint_limit_activation_gap": .number,
         "enable_bilateral_preelimination": .bool, "bilateral_preelimination_include_mimics": .bool,
         "propagation_same_articulation_rows": .bool,
-        "update_mass_matrix_interval": .integer, "deterministic": .integer,
+        "update_mass_matrix_interval": .integer,
         "articulation_constraint_max": .integer, "free_body_constraint_max": .integer,
-        "propagation_constraint_max": .integer, "row_watermark": .bool, "warn_constraint_overflow": .bool,
+        "propagation_constraint_max": .integer, "row_watermark": .bool,
     ]
 
     /// The values sim.js uses for absent options (its Steel defaults).
@@ -100,9 +100,6 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
     public var frictionMode: String? { string("friction_mode") }
     /// "rows" solves drives as constraint rows; absent: implicit drives in the mass matrix.
     public var driveMode: String? { string("drive_mode") }
-    /// sim.js's contact scheduling: "immediate", or "propagation_colored" (Newton's colored
-    /// propagation sweep, rejected by the compiler).
-    public var contactResponse: String? { string("contact_response") }
     /// "average", "min", "multiply" or "max".
     public var frictionCombine: String? { string("friction_combine") }
     public var restitutionCombine: String? { string("restitution_combine") }
@@ -130,6 +127,6 @@ public struct SceneSolverOptions: Codable, Equatable, Sendable {
         "contact_hertz", "contact_gap_gate", "joint_limit_activation_gap",
         "speculative_contact_gap_max", "body_pair_cell_size", "friction_anchor_beta",
         "articulation_constraint_max", "free_body_constraint_max", "propagation_constraint_max",
-        "propagation_color_order", "sleep_motion_threshold",
+        "sleep_motion_threshold",
     ]
 }

@@ -269,8 +269,8 @@ class Sim:
     ``closure_warmstart=True`` transports the previous substep's physical loads
     to the current iterative loop and cable closure rows, with or without
     contact warm starts. It requires immediate response on models with loops.
-    Directly factored closures do not use a seed. ``False`` keeps legacy behavior,
-    where ``contact_warmstart=True`` can reuse raw closure rows. ``None`` inherits
+    Directly factored closures do not use a seed. With ``False``,
+    ``contact_warmstart=True`` can reuse raw closure rows. ``None`` inherits
     the preset (off by default).
 
     Solver configuration (Newton's names, Documentation/Modes.md):

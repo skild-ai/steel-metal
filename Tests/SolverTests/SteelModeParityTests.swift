@@ -152,7 +152,7 @@ final class SteelModeParityTests: XCTestCase {
             configuration: .propagation)
         var state = SteelState(model: model)
         state.qd[0] = -0.5
-        cpu.step(&state, dt: 1.0 / 240)
+        try cpu.stepChecked(&state, dt: 1.0 / 240)
         let rows = cpu.rows[0]
         var normals = 0
         for i in 0..<rows.count where rows.type[i] == .contact {
@@ -174,7 +174,7 @@ final class SteelModeParityTests: XCTestCase {
     ) throws -> SteelState {
         let cpu = try SteelCPUSolver(model: model, options: options, configuration: configuration)
         var state = initial
-        for _ in 0..<steps { cpu.step(&state, dt: 1.0 / 240) }
+        for _ in 0..<steps { try cpu.stepChecked(&state, dt: 1.0 / 240) }
         return state
     }
 
@@ -231,7 +231,7 @@ final class SteelModeParityTests: XCTestCase {
         var state = initial
         var armRows = 0
         for _ in 0..<steps {
-            cpu.step(&state, dt: 1.0 / 240)
+            try cpu.stepChecked(&state, dt: 1.0 / 240)
             let rows = cpu.rows[0]
             armRows +=
                 (0..<rows.count).filter {
@@ -318,7 +318,7 @@ final class SteelModeParityTests: XCTestCase {
             model: model, options: Self.options,
             configuration: .propagation, capacity: capacity)
         var state = initial
-        for _ in 0..<40 { cpu.step(&state, dt: 1.0 / 240) }
+        for _ in 0..<40 { try cpu.stepChecked(&state, dt: 1.0 / 240) }
         // CPU and Metal integrate every DOF the same way, the revolute arm
         // included.
         for d in 0..<dofsPerWorld {

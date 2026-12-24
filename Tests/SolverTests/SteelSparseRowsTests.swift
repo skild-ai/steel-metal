@@ -78,7 +78,7 @@ final class SteelSparseRowsTests: XCTestCase {
             capacity: SteelCapacity(maxRowsPerWorld: 512, maxContactPairsPerWorld: 4)
         )
         var cpuState = SteelState(model: model)
-        for _ in 0..<5 { cpu.step(&cpuState, dt: 0.01) }
+        for _ in 0..<5 { try cpu.stepChecked(&cpuState, dt: 0.01) }
 
         let metal = try SteelMetalSolver(
             model: model,

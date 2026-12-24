@@ -13,7 +13,7 @@ sim = sm.Sim(model, 1, solve_mode="colored", contact_response="immediate",
              closure_warmstart=True, contact_warmstart=False)
 ```
 
-`closure_warmstart=None` inherits the preset. `False` preserves legacy behavior, including raw closure impulses when contact warm starting is enabled. `True` transports loads across basis and timestep changes. It works with serial and colored immediate, including mixed direct and iterative models. See [which rows are seeded](Modes.md#warm-starting-loops-and-cable-attachments). Older native libraries support the inherited setting only.
+`closure_warmstart=None` inherits the preset. `False` reuses raw closure impulses when contact warm starting is enabled. `True` transports loads across basis and timestep changes. It works with serial and colored immediate, including mixed direct and iterative models. See [which rows are seeded](Modes.md#warm-starting-loops-and-cable-attachments). Older native libraries support the inherited setting only.
 
 ## Models and stepping
 

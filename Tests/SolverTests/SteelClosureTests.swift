@@ -153,7 +153,7 @@ final class SteelClosureTests: XCTestCase {
         let cpu = SteelCPUSolver(model: model, options: options)
         var cpuState = compiled.initialState
         cpuState.qd[3] = 4
-        cpu.step(&cpuState, dt: dt)
+        try cpu.stepChecked(&cpuState, dt: dt)
         XCTAssertEqual(cpu.brokenClosureCount, 1)
         cpu.resetHistory()
         XCTAssertEqual(cpu.brokenClosureCount, 0)
@@ -185,7 +185,7 @@ final class SteelClosureTests: XCTestCase {
         var latePeak: Float = 0
         var maxEndError: Float = 0
         for step in 0..<960 {
-            cpu.step(&st, dt: 1.0 / 240.0)
+            try cpu.stepChecked(&st, dt: 1.0 / 240.0)
             var peak: Float = 0
             for d in 0..<model.dofCount { peak = max(peak, abs(st.qd[d])) }
             if step < 240 { earlyPeak = max(earlyPeak, peak) }
@@ -228,7 +228,7 @@ final class SteelClosureTests: XCTestCase {
         options.velocityIterations = 4
         let cpu = SteelCPUSolver(model: model, options: options)
         var sc = SteelState(model: model)
-        for _ in 0..<20 { cpu.step(&sc, dt: 1.0 / 240.0) }
+        for _ in 0..<20 { try cpu.stepChecked(&sc, dt: 1.0 / 240.0) }
         let gpu = try SteelMetalSolver(model: model, options: options)
         var sg = SteelState(model: model)
         gpu.upload(sg)
@@ -293,7 +293,7 @@ final class SteelClosureTests: XCTestCase {
         let cpu = SteelCPUSolver(model: model, options: options)
         var cpuState = compiled.initialState
         cpuState.qd[2] = 2
-        for _ in 0..<60 { cpu.step(&cpuState, dt: 1.0 / 240.0) }
+        for _ in 0..<60 { try cpu.stepChecked(&cpuState, dt: 1.0 / 240.0) }
 
         let metal = try SteelMetalSolver(model: model, options: options)
         var metalState = compiled.initialState
@@ -363,7 +363,7 @@ final class SteelClosureTests: XCTestCase {
         cpu.options.iterations = 16
         cpu.options.velocityIterations = 4
         var st = SteelState(model: model)
-        for _ in 0..<720 { cpu.step(&st, dt: 1.0 / 240.0) }
+        for _ in 0..<720 { try cpu.stepChecked(&st, dt: 1.0 / 240.0) }
         XCTAssertTrue(st.q.allSatisfy { $0.isFinite })
         cpu.qdWork = st.qd
         cpu.forwardKinematics(st)
@@ -520,7 +520,7 @@ final class SteelClosureTests: XCTestCase {
 
             var sCPU = initial
             let cpu = SteelCPUSolver(model: model, options: options)
-            for _ in 0..<150 { cpu.step(&sCPU, dt: dt) }
+            for _ in 0..<150 { try cpu.stepChecked(&sCPU, dt: dt) }
             XCTAssertTrue(sCPU.qd.allSatisfy(\.isFinite))
             for k in 0..<3 {
                 XCTAssertEqual(sCPU.qd[k], expected[k], accuracy: 5e-2, "CPU y=\(y) dof=\(k)")

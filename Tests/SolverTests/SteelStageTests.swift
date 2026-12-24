@@ -181,7 +181,7 @@ final class SteelStageTests: XCTestCase {
         XCTAssertEqual(combined.qd, velocityReference.qd)
     }
 
-    func testCPUReportsCompletedStageTimings() {
+    func testCPUReportsCompletedStageTimings() throws {
         let model = SteelModel(
             articulations: [
                 SteelSystemTests.freeBox(
@@ -192,7 +192,7 @@ final class SteelStageTests: XCTestCase {
         options.velocityIterations = 1
         let solver = SteelCPUSolver(model: model, options: options)
         var state = SteelState(model: model)
-        solver.step(&state, dt: 0.005)
+        try solver.stepChecked(&state, dt: 0.005)
         let timing = solver.lastStageTimings
         XCTAssertGreaterThan(timing.total, 0)
         XCTAssertGreaterThan(timing.forwardInverseDynamics, 0)
@@ -440,7 +440,7 @@ final class SteelStageTests: XCTestCase {
         }
     }
 
-    func testImplicitDriveHoldsTargetStiffly() {
+    func testImplicitDriveHoldsTargetStiffly() throws {
         // A driven pendulum with very high gains must track its target
         // without instability at dt = 5 ms (the implicit-PD property).
         let arm = SteelArticulation(
@@ -458,7 +458,7 @@ final class SteelStageTests: XCTestCase {
         let solver = SteelCPUSolver(model: model)
         var state = SteelState(model: model)
         state.targetPos = [0.8]
-        for _ in 0..<400 { solver.step(&state, dt: 0.005) }
+        for _ in 0..<400 { try solver.stepChecked(&state, dt: 0.005) }
         XCTAssertEqual(state.q[0], 0.8, accuracy: 0.02)
         XCTAssertEqual(state.qd[0], 0, accuracy: 0.05)
     }

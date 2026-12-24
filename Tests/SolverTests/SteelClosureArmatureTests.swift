@@ -91,7 +91,7 @@ final class SteelClosureArmatureTests: XCTestCase {
                     XCTAssertEqual(gpu.brokenClosureCount, 0)
                 } else {
                     let cpu = SteelCPUSolver(model: m, options: options())
-                    for _ in 0..<2 { cpu.step(&state, dt: h) }
+                    for _ in 0..<2 { try cpu.stepChecked(&state, dt: h) }
                     XCTAssertEqual(cpu.brokenClosureCount, broken ? 3 : 0)
                     cpu.resetHistory()
                     XCTAssertEqual(cpu.brokenClosureCount, 0)
@@ -141,7 +141,7 @@ final class SteelClosureArmatureTests: XCTestCase {
                 }
                 var reference = initial
                 let cpuReference = SteelCPUSolver(model: referenceModel, options: options())
-                cpuReference.step(&reference, dt: h)
+                try cpuReference.stepChecked(&reference, dt: h)
                 var actual = initial
                 if metal {
                     let gpu = try SteelMetalSolver(model: m, options: options())
@@ -150,7 +150,7 @@ final class SteelClosureArmatureTests: XCTestCase {
                     try gpu.run(steps: 1, dt: h)
                     gpu.download(into: &actual)
                 } else {
-                    SteelCPUSolver(model: m, options: options()).step(&actual, dt: h)
+                    try SteelCPUSolver(model: m, options: options()).stepChecked(&actual, dt: h)
                 }
                 for k in actual.qd.indices {
                     XCTAssertEqual(
@@ -191,7 +191,7 @@ final class SteelClosureArmatureTests: XCTestCase {
                     try gpu.run(steps: rate, dt: 1 / Float(rate))
                     gpu.download(into: &state)
                 } else {
-                    for _ in 0..<rate { cpu.step(&state, dt: 1 / Float(rate)) }
+                    for _ in 0..<rate { try cpu.stepChecked(&state, dt: 1 / Float(rate)) }
                 }
                 let finalEnergy = audit.measure(cpu, state).energy
                 XCTAssertLessThan(abs(finalEnergy / initialEnergy - 1), 0.002)
@@ -243,7 +243,7 @@ final class SteelClosureArmatureTests: XCTestCase {
                         gpu.download(into: &actual)
                     } else {
                         let cpu = SteelCPUSolver(model: m, options: o)
-                        cpu.step(&actual, dt: h)
+                        try cpu.stepChecked(&actual, dt: h)
                     }
                     check(actual, initial: initial, armature: a, pinned: pinned, h: h)
                 }

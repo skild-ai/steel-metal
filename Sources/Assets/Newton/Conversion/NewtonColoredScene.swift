@@ -291,13 +291,10 @@ extension ColoredSceneInput.Options {
         guard response == "propagation" || (response == "immediate" && !coloredMode) else {
             throw ColoredSceneError.unsupported("solver.articulated_contact_response = " + response + " for " + solveMode)
         }
-        // `propagation_color_order` is accepted and ignored: every colored scene colors its
-        // contacts the same way.
         try requireDefault("enable_bilateral_preelimination", .bool(false))
         try requireDefault("bilateral_preelimination_include_mimics", .bool(true))
         try requireDefault("propagation_same_articulation_rows", .bool(false))
 
-        // warn_constraint_overflow is accepted and ignored: the overflow flags report overflow.
         let dense = try capacity("articulation_constraint_max"), free = try capacity("free_body_constraint_max")
         let propagation = try capacity("propagation_constraint_max")
         if propagation != nil && response != "propagation" {
@@ -310,7 +307,6 @@ extension ColoredSceneInput.Options {
             constraintFamilies = SteelConstraintFamilyLimits(articulation: dense ?? 32, freeBody: free ?? 512,
                 propagation: propagation)
         }
-        // `deterministic` is accepted and ignored: every run repeats bit for bit.
         massMatrixInterval = try capacity("update_mass_matrix_interval") ?? 1
         guard massMatrixInterval >= 1 else { throw ColoredSceneError.unsupported("update_mass_matrix_interval must be >= 1") }
         jointLimits = isOn("enable_joint_limits")
@@ -443,10 +439,10 @@ extension ColoredSceneInput.Options {
         sequenced = value("wide_solve") == nil ? nil : isOn("wide_solve")
 
         let handled: Set<String> = [
-            "solve_mode", "articulated_contact_response", "contact_response", "iterations",
-            "propagation_color_order", "enable_bilateral_preelimination",
+            "solve_mode", "articulated_contact_response", "iterations",
+            "enable_bilateral_preelimination",
             "bilateral_preelimination_include_mimics", "propagation_same_articulation_rows",
-            "deterministic", "update_mass_matrix_interval",
+            "update_mass_matrix_interval",
             "enable_joint_limits", "enable_joint_friction", "enable_joint_velocity_limits",
             "fuse_joint_velocity_limits", "velocity_limit_activation_fraction", "joint_limit_activation_gap",
             "drive_mode", "velocity_drive_mode",

@@ -85,7 +85,6 @@ final class EditorSolverRoundTripTests: XCTestCase {
         var options = try XCTUnwrap(raw["options"] as? [String: Any])
         options.removeValue(forKey: "contactWarmStart")
         options.removeValue(forKey: "pinchBlocks")
-        options["integrator"] = "semiImplicitEuler"
         raw["options"] = options
         let data = try JSONSerialization.data(withJSONObject: raw)
         let restored = try JSONDecoder().decode(EditorSolverSettings.self, from: data).value
@@ -95,11 +94,6 @@ final class EditorSolverRoundTripTests: XCTestCase {
         XCTAssertEqual(restored.options.pinchBlocks, original.options.pinchBlocks)
         XCTAssertEqual(restored.options.jointLimitActivationGap, original.options.jointLimitActivationGap)
         XCTAssertEqual(restored.options.contactGapGate, .infinity)
-        options["integrator"] = "kineticFlows"
-        raw["options"] = options
-        let unsupported = try JSONSerialization.data(withJSONObject: raw)
-        XCTAssertThrowsError(try JSONDecoder().decode(EditorSolverSettings.self, from: unsupported))
-        options.removeValue(forKey: "integrator")
         var bad = original
         bad.options.contactHertz = .nan
         XCTAssertThrowsError(try JSONEncoder().encode(EditorSolverSettings(value: bad)))
