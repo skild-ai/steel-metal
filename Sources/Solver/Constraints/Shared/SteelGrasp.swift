@@ -176,4 +176,26 @@ extension SteelMetalSolver {
             .assumingMemoryBound(to: SIMD4<Float>.self)
         return words[closureWord(slot, 4)].z == 0
     }
+
+    /// Whether any live closure record currently constrains `body` or can rearm onto it on history
+    /// reset (authored closures restore `fracture.z` from `targetLinear.w == 0`). Iterates the
+    /// model's closure count so the empty-model dummy record is never inspected.
+    func liveClosurePreventsTurn(of body: Int32) -> Bool {
+        guard !model.closureBodyA.isEmpty else { return false }
+        let meta = bModel["closures"]!.contents()
+            .assumingMemoryBound(to: SIMD4<Int32>.self)
+        let words = bModel["closures"]!.contents()
+            .assumingMemoryBound(to: SIMD4<Float>.self)
+        for c in model.closureBodyA.indices {
+            let base = closureWord(c, 0)
+            let header = meta[base]
+            guard header.x == body || header.y == body else { continue }
+            guard words[base + 7].w == 0 else { continue }
+            let fracture = words[base + 4]
+            if fracture.x < 0 || fracture.z == 0 || words[base + 5].w == 0 {
+                return true
+            }
+        }
+        return false
+    }
 }
