@@ -164,4 +164,283 @@ final class SteelGraspSlotTests: XCTestCase {
         XCTAssertEqual(state.q[2], 0.5, accuracy: 2e-3)
         XCTAssertLessThan(state.q[7 + 2], 0.70)
     }
+
+    private func shapelessBodies(
+        count: Int, closures: [SteelLoopClosure] = []
+    ) -> SteelModel {
+        let body = SteelBody(
+            mass: 1, inertia: F3(0.01, 0.02, 0.03), com: .zero,
+            shape: .none, friction: 0, restitution: 0)
+        return SteelModel(
+            articulations: (0..<count).map { index in
+                SteelArticulation(
+                    bodies: [body],
+                    joints: [
+                        SteelJoint(
+                            type: .free, parent: -1, child: 0,
+                            parentAnchor: Transform(
+                                position: F3(Float(index) * 0.5, 0, 1),
+                                rotation: Quat(real: 1, imag: .zero)),
+                            childAnchor: .identity,
+                            axis: F3(0, 0, 1))
+                    ])
+            },
+            worlds: 1, gravity: F3(0, 0, -9.81), closures: closures)
+    }
+
+    private func assertClosureTurnRejected(
+        _ body: () throws -> Any?,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertThrowsError(try body(), file: file, line: line) { error in
+            guard case let SteelConfigurationError.unsupported(message) = error else {
+                XCTFail("expected SteelConfigurationError.unsupported, got \(error)", file: file, line: line)
+                return
+            }
+            XCTAssertEqual(
+                message, "a body with a loop closure keeps its principal axes",
+                file: file, line: line)
+        }
+    }
+
+    /// A body held by a retargeted grasp slot rejects principal-axis turns and
+    /// keeps its pose intact across the rejected edit (#108).
+    func testPrincipalTurnOfHeldBodyIsRejectedAndPreservesHold() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+        var model = shapelessBodies(count: 2)
+        let slot = model.reserveGraspSlots(1, placeholder: 0).lowerBound
+        var options = SteelOptions()
+        options.iterations = 8
+        let solver = try SteelMetalSolver(model: model, options: options)
+        var state = SteelState(model: model)
+        solver.upload(state)
+
+        let identity = Quat(real: 1, imag: .zero)
+        solver.setGrasp(
+            slot: slot, body: 1, localAnchor: F3(0.1, 0, 0),
+            worldAnchor: F3(0.6, 0, 1), restRotation: identity)
+        for _ in 0..<60 { try solver.run(steps: 1, dt: 1.0 / 240) }
+
+        let tiltedTensor = SteelMassPropertiesUpdate(
+            inertia: SteelMassPropertiesTests.update(SteelMassPropertiesTests.tilted).inertia)
+        assertClosureTurnRejected { try solver.setBodyMassProperties([1], tiltedTensor) }
+        XCTAssertTrue(solver.graspIsActive(slot: slot))
+
+        for _ in 0..<120 { try solver.run(steps: 1, dt: 1.0 / 240) }
+        solver.download(into: &state)
+        let held = Quat(
+            vector: SIMD4(state.q[10], state.q[11], state.q[12], state.q[13])
+        ).normalized
+        XCTAssertEqual(abs(simd_dot(held.vector, identity.vector)), 1, accuracy: 2e-3)
+        XCTAssertEqual(
+            simd_length(F3(state.q[7], state.q[8], state.q[9]) - F3(0.5, 0, 1)),
+            0, accuracy: 2e-3)
+    }
+
+    /// Both the parent and the child of an active coupling slot keep their
+    /// principal axes, while an unbound placeholder remains free to turn.
+    func testPrincipalTurnOfCouplingEndpointsIsRejected() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+        var model = shapelessBodies(count: 3)
+        let slot = model.reserveGraspSlots(1, placeholder: 0).lowerBound
+        let solver = try SteelMetalSolver(model: model, options: SteelOptions())
+        solver.upload(SteelState(model: model))
+
+        solver.setCoupling(
+            slot: slot, parent: 1, body: 2,
+            parentAnchor: F3(0.1, 0, 0), localAnchor: F3(-0.05, 0, 0),
+            restRotation: Quat(real: 1, imag: .zero))
+
+        let tiltedTensor = SteelMassPropertiesUpdate(
+            inertia: SteelMassPropertiesTests.update(SteelMassPropertiesTests.tilted).inertia)
+        assertClosureTurnRejected { try solver.setBodyMassProperties([1], tiltedTensor) }
+        assertClosureTurnRejected { try solver.setBodyMassProperties([2], tiltedTensor) }
+
+        let turned = try XCTUnwrap(try solver.setBodyMassProperties([0], tiltedTensor))
+        XCTAssertNotEqual(turned.vector, Quat(real: 1, imag: .zero).vector)
+    }
+
+    /// Unbound placeholders, released holds, and holds cleared by history reset
+    /// allow principal-axis turns; rebinding or a second active slot restores the guard.
+    func testUnboundAndReleasedGraspBodiesCanTurn() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+        var model = shapelessBodies(count: 2)
+        let slots = model.reserveGraspSlots(2, placeholder: 0)
+        let slot0 = slots.lowerBound, slot1 = slots.lowerBound + 1
+        let solver = try SteelMetalSolver(model: model, options: SteelOptions())
+        solver.upload(SteelState(model: model))
+
+        let identity = Quat(real: 1, imag: .zero)
+        let tiltedTensor = SteelMassPropertiesUpdate(
+            inertia: SteelMassPropertiesTests.update(SteelMassPropertiesTests.tilted).inertia)
+        let skewedTensor = SteelMassPropertiesUpdate(
+            inertia: SteelMassPropertiesTests.update(SteelMassPropertiesTests.skewed).inertia)
+
+        // Never-bound placeholder 0 can turn.
+        let tiltedFrame0 = try XCTUnwrap(try solver.setBodyMassProperties([0], tiltedTensor))
+        XCTAssertNotEqual(tiltedFrame0.vector, identity.vector)
+
+        // Actively binding placeholder 0 blocks turning it.
+        solver.setGrasp(slot: slot0, body: 0, worldAnchor: F3(0, 0, 1), restRotation: identity)
+        assertClosureTurnRejected {
+            try solver.setBodyMassProperties([0], skewedTensor, principalRotations: [tiltedFrame0])
+        }
+
+        // Releasing the hold allows turning body 0 again to a new orientation.
+        solver.releaseGrasp(slot: slot0)
+        let skewedFrame0 = try XCTUnwrap(
+            try solver.setBodyMassProperties([0], skewedTensor, principalRotations: [tiltedFrame0]))
+        XCTAssertNotEqual(skewedFrame0.vector, identity.vector)
+        XCTAssertNotEqual(skewedFrame0.vector, tiltedFrame0.vector)
+
+        // A second active slot after a released earlier slot still protects body 1.
+        solver.setGrasp(slot: slot1, body: 1, worldAnchor: F3(0.5, 0, 1), restRotation: identity)
+        assertClosureTurnRejected { try solver.setBodyMassProperties([1], tiltedTensor) }
+
+        // History reset releases reserved slots so body 1 can turn again.
+        solver.resetHistory()
+        XCTAssertFalse(solver.graspIsActive(slot: slot1))
+        let frame1 = try XCTUnwrap(try solver.setBodyMassProperties([1], tiltedTensor))
+        XCTAssertNotEqual(frame1.vector, identity.vector)
+    }
+
+    /// Skipping reserved slots in the static model check must not relax an
+    /// authored closure (enabled or disabled) that shares the placeholder body.
+    func testAuthoredClosureStillProtectsGraspPlaceholder() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+        let tiltedTensor = SteelMassPropertiesUpdate(
+            inertia: SteelMassPropertiesTests.update(SteelMassPropertiesTests.tilted).inertia)
+        for enabled in [true, false] {
+            let authored = SteelLoopClosure(
+                bodyA: -1, bodyB: 0, rA: F3(0, 0, 1), rB: .zero, lockRotation: true, enabled: enabled)
+            var model = shapelessBodies(count: 2, closures: [authored])
+            let slot = model.reserveGraspSlots(1, placeholder: 0).lowerBound
+            let solver = try SteelMetalSolver(model: model, options: SteelOptions())
+            solver.upload(SteelState(model: model))
+
+            // Reserved slot is unbound: authored closure still protects body 0 even when disabled.
+            assertClosureTurnRejected { try solver.setBodyMassProperties([0], tiltedTensor) }
+            // Retargeting the reserved slot away to body 1 protects both 0 and 1.
+            solver.setGrasp(
+                slot: slot, body: 1, worldAnchor: F3(0.5, 0, 1),
+                restRotation: Quat(real: 1, imag: .zero))
+            assertClosureTurnRejected { try solver.setBodyMassProperties([0], tiltedTensor) }
+            assertClosureTurnRejected { try solver.setBodyMassProperties([1], tiltedTensor) }
+        }
+    }
+
+    /// Edits that keep a held body's principal axes (mass, COM, diagonal tensor)
+    /// remain allowed while the grasp is active.
+    func testHeldBodyAcceptsMassAndComEditsWithoutTurning() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+        var model = shapelessBodies(count: 2)
+        let slot = model.reserveGraspSlots(1, placeholder: 0).lowerBound
+        let solver = try SteelMetalSolver(model: model, options: SteelOptions())
+        solver.upload(SteelState(model: model))
+        solver.setGrasp(
+            slot: slot, body: 1, localAnchor: F3(0.05, 0, 0),
+            worldAnchor: F3(0.55, 0, 1), restRotation: Quat(real: 1, imag: .zero))
+
+        try solver.setBodyMassProperties([1], SteelMassPropertiesUpdate(mass: 2.5))
+        try solver.setBodyMassProperties([1], SteelMassPropertiesUpdate(com: F3(0.05, 0, 0)))
+        let diag = SteelMassPropertiesUpdate(
+            inertia: SteelMassPropertiesTests.update(SteelMassPropertiesTests.diagonal).inertia)
+        let frame = try solver.setBodyMassProperties([1], diag)
+        XCTAssertEqual(frame?.vector, Quat(real: 1, imag: .zero).vector)
+        XCTAssertEqual(solver.model.bodyMass[1], 2.5)
+        XCTAssertEqual(solver.model.bodyCom[1], F3(0.05, 0, 0))
+        XCTAssertEqual(solver.model.bodyInertia[1], F3(0.25, 0.25, 0.5))
+    }
+
+    /// Models with cable closures pack 16 words per closure record; live grasp
+    /// endpoint checks must honor the extended record stride.
+    func testGraspAfterCableClosureProtectsLiveEndpoints() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+        let cable = SteelCableClosure(
+            stiffness: [0, 0, 200, 0, 0, 0], damping: Array(repeating: 0, count: 6))
+        let cableClosure = SteelLoopClosure(
+            bodyA: -1, bodyB: 0, rA: F3(0, 0, 1), rB: .zero, lockRotation: true, cable: cable)
+        var model = shapelessBodies(count: 3, closures: [cableClosure])
+        let slot = model.reserveGraspSlots(1, placeholder: 0).lowerBound
+        XCTAssertEqual(slot, 1)
+        let solver = try SteelMetalSolver(model: model, options: SteelOptions())
+        XCTAssertEqual(solver.closureRecordWords, 16)
+        solver.upload(SteelState(model: model))
+        solver.setGrasp(
+            slot: slot, body: 2, localAnchor: F3(0.1, 0, 0),
+            worldAnchor: F3(1.1, 0, 1), restRotation: Quat(real: 1, imag: .zero))
+
+        let tiltedTensor = SteelMassPropertiesUpdate(
+            inertia: SteelMassPropertiesTests.update(SteelMassPropertiesTests.tilted).inertia)
+        assertClosureTurnRejected { try solver.setBodyMassProperties([2], tiltedTensor) }
+        assertClosureTurnRejected { try solver.setBodyMassProperties([0], tiltedTensor) }
+        let turned = try XCTUnwrap(try solver.setBodyMassProperties([1], tiltedTensor))
+        XCTAssertNotEqual(turned.vector, Quat(real: 1, imag: .zero).vector)
+    }
+
+    /// Rejecting a multi-body batch that includes a held endpoint must leave
+    /// model tables, GPU buffers, warm closure loads and subsequent rollout
+    /// bit-identical to an untouched solver.
+    func testRejectedGraspTurnLeavesBatchAndWarmHistoryUnchanged() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+        var model = shapelessBodies(count: 3)
+        let slot = model.reserveGraspSlots(1, placeholder: 0).lowerBound
+        var options = SteelOptions()
+        options.iterations = 8
+        options.closureDirectSolve = true
+        options.closureWarmStart = true
+
+        let edited = try SteelMetalSolver(model: model, options: options)
+        let untouched = try SteelMetalSolver(model: model, options: options)
+        let initial = SteelState(model: model)
+        edited.upload(initial)
+        untouched.upload(initial)
+
+        let identity = Quat(real: 1, imag: .zero)
+        for s in [edited, untouched] {
+            s.setGrasp(
+                slot: slot, body: 1, localAnchor: F3(0.1, 0, 0),
+                worldAnchor: F3(0.6, 0, 1), restRotation: identity)
+            for _ in 0..<30 { try s.run(steps: 1, dt: 1.0 / 240) }
+        }
+
+        func warmClosureLoads(_ s: SteelMetalSolver) -> [Float] {
+            let base = s.warmPairCapacity * SteelWarmLayout.rowsPerPair + slot * 6
+            let ptr = s.bWarmStore.contents().assumingMemoryBound(to: Float.self)
+            return Array(UnsafeBufferPointer(start: ptr + base, count: 6))
+        }
+        let warmBefore = warmClosureLoads(edited)
+        XCTAssertGreaterThan(
+            warmBefore.map(abs).max() ?? 0, 0,
+            "expected nonzero warm closure loads before rejection")
+
+        // Body 2 is unrestricted, body 1 is actively held: the whole batch must fail atomically.
+        assertClosureTurnRejected {
+            try edited.setBodyMassProperties(
+                [2, 1], SteelMassPropertiesTests.update(SteelMassPropertiesTests.tilted))
+        }
+        XCTAssertTrue(edited.graspIsActive(slot: slot))
+        XCTAssertEqual(warmClosureLoads(edited), warmBefore)
+        XCTAssertEqual(warmClosureLoads(edited), warmClosureLoads(untouched))
+        XCTAssertEqual(edited.model.bodyMass, untouched.model.bodyMass)
+        XCTAssertEqual(edited.model.bodyInertia, untouched.model.bodyInertia)
+        XCTAssertEqual(edited.model.bodyCom, untouched.model.bodyCom)
+        XCTAssertEqual(edited.model.jointXc, untouched.model.jointXc)
+        for name in ["bodyMass", "bodyInertia", "bodyCom", "jointXp", "jointXc", "closures"] {
+            let a = edited.bModel[name]!, b = untouched.bModel[name]!
+            XCTAssertEqual(
+                memcmp(a.contents(), b.contents(), min(a.length, b.length)), 0,
+                "\(name) GPU buffer mutated on rejected edit")
+        }
+
+        for _ in 0..<60 {
+            try edited.run(steps: 1, dt: 1.0 / 240)
+            try untouched.run(steps: 1, dt: 1.0 / 240)
+        }
+        var stateA = SteelState(model: model), stateB = SteelState(model: model)
+        edited.download(into: &stateA)
+        untouched.download(into: &stateB)
+        XCTAssertEqual(stateA.q, stateB.q)
+        XCTAssertEqual(stateA.qd, stateB.qd)
+    }
 }

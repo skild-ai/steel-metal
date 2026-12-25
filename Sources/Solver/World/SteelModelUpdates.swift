@@ -355,7 +355,11 @@ extension SteelModel {
                 edited.bodyCom[b] = next.toPrincipal(point: saved.com)
             }
             guard let next else { continue }
-            guard !(closureBodyA + closureBodyB).contains(Int32(b)) else {
+            let hasAuthoredClosure = closureBodyA.indices.contains { c in
+                let reserved = c < closureStartsReleased.count && closureStartsReleased[c] != 0
+                return !reserved && (closureBodyA[c] == Int32(b) || closureBodyB[c] == Int32(b))
+            }
+            guard !hasAuthoredClosure else {
                 throw SteelConfigurationError.unsupported("a body with a loop closure keeps its principal axes")
             }
             guard !contactBodyOfShape.contains(where: { Int($0) == b % perWorld }) else {
@@ -637,7 +641,8 @@ extension SteelMetalSolver {
     /// is the compiled frame. The compiled frame follows the tensor's principal axes, as
     /// `SceneCompiler` puts it: when they change, the body's joint frames and centre of mass are
     /// re-expressed in the new frame, and its pose then refers to that frame. Such a body may carry
-    /// a built-in sphere, or a capsule turned about its axis, but no other collision shape.
+    /// a built-in sphere, or a capsule turned about its axis, but no other collision shape, and must
+    /// not be an endpoint of an authored loop closure or an active grasp/coupling slot.
     /// The state and time persist. Clears the contact warm starts of the edited worlds, and all
     /// contact history of a body whose frame turns.
     /// - Returns: the orientation of the new compiled frame in B, or nil without a tensor.
@@ -647,6 +652,9 @@ extension SteelMetalSolver {
     ) throws -> Quat? {
         let frames = principalRotations ?? Array(repeating: Quat(real: 1, imag: .zero), count: bodies.count)
         let edit = try model.replacingMassProperties(bodies, update, frames: frames, authored: authoredBodyFrames)
+        guard !edit.rotated.contains(where: { liveClosurePreventsTurn(of: Int32($0)) }) else {
+            throw SteelConfigurationError.unsupported("a body with a loop closure keeps its principal axes")
+        }
         model = edit.model
         authoredBodyFrames = edit.authored
         let masses = bModel["bodyMass"]!.contents().assumingMemoryBound(to: Float.self)
