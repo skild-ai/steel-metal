@@ -267,6 +267,8 @@ Status validate_external_contact_runs(
     }
     std::unordered_set<ExternalPairKey, ExternalPairKeyHash> closed_pairs;
     std::vector<int32_t> pairs_per_world(static_cast<size_t>(m.world_count), 0);
+    std::vector<uint8_t> overflowed_worlds(static_cast<size_t>(m.world_count), 0u);
+    bool any_world_overflowed = false;
     int32_t previous_world = -1;
     int32_t index = 0;
 
@@ -380,31 +382,25 @@ Status validate_external_contact_runs(
         }
 
         const int32_t pages = (count + kPageSize - 1) / kPageSize;
-        if (pairs_per_world[static_cast<size_t>(world)] + pages > cap.max_contact_pairs_per_world) {
+        const size_t wu = static_cast<size_t>(world);
+        const int64_t demanded_pairs = static_cast<int64_t>(pairs_per_world[wu]) + pages;
+        if (overflowed_worlds[wu] != 0u || demanded_pairs > cap.max_contact_pairs_per_world) {
             if (checked) {
                 return fail(Status::CapacityExceeded,
                             "pairCapacityExceeded:" + std::to_string(world) + ":" +
-                                std::to_string(pairs_per_world[static_cast<size_t>(world)] + pages) + ":" +
+                                std::to_string(demanded_pairs) + ":" +
                                 std::to_string(cap.max_contact_pairs_per_world) +
                                 "|external contact pairs exceed max_contact_pairs_per_world");
             }
-            if (pair_overflow_worlds != nullptr &&
-                static_cast<size_t>(world) < pair_overflow_worlds->size()) {
-                (*pair_overflow_worlds)[static_cast<size_t>(world)] = 1u;
-            }
-            const int32_t remaining = std::max(
-                0, cap.max_contact_pairs_per_world - pairs_per_world[static_cast<size_t>(world)]);
-            pairs_per_world[static_cast<size_t>(world)] += remaining;
-            for (int32_t page = 0; page < remaining; ++page) {
-                ExternalPairKey block = key;
-                block.page = page;
-                const int32_t start = index + page * kPageSize;
-                runs.push_back(ExternalContactRun{block, start, std::min(end, start + kPageSize)});
+            overflowed_worlds[wu] = 1u;
+            any_world_overflowed = true;
+            if (pair_overflow_worlds != nullptr && wu < pair_overflow_worlds->size()) {
+                (*pair_overflow_worlds)[wu] = 1u;
             }
             index = end;
             continue;
         }
-        pairs_per_world[static_cast<size_t>(world)] += pages;
+        pairs_per_world[wu] = static_cast<int32_t>(demanded_pairs);
         for (int32_t page = 0; page < pages; ++page) {
             ExternalPairKey block = key;
             block.page = page;
@@ -412,6 +408,16 @@ Status validate_external_contact_runs(
             runs.push_back(ExternalContactRun{block, start, std::min(end, start + kPageSize)});
         }
         index = end;
+    }
+
+    if (any_world_overflowed) {
+        runs.erase(
+            std::remove_if(runs.begin(), runs.end(), [&](const ExternalContactRun& run) {
+                return run.key.world >= 0 &&
+                       static_cast<size_t>(run.key.world) < overflowed_worlds.size() &&
+                       overflowed_worlds[static_cast<size_t>(run.key.world)] != 0u;
+            }),
+            runs.end());
     }
 
     out_runs = std::move(runs);

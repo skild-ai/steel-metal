@@ -807,3 +807,185 @@ def test_cpu_isolate_finite_failed_world_keeps_stepping_like_metal():
         assert abs(float(cpu.joint_q.numpy()[1, 2]) - z1_after_5) > 1e-4
         np.testing.assert_allclose(cpu.joint_q.numpy(), gpu.joint_q.numpy(), rtol=0.0, atol=2e-3)
         np.testing.assert_allclose(cpu.joint_qd.numpy(), gpu.joint_qd.numpy(), rtol=0.0, atol=5e-3)
+
+
+def _separated_free_boxes_model(count: int, *, reverse_x: bool = False) -> sm.Model:
+    model = sm.Model(ground=sm.Ground())
+    indices = range(count - 1, -1, -1) if reverse_x else range(count)
+    for i in indices:
+        model.add_articulation(
+            [
+                sm.Link(
+                    joint="free",
+                    parent_anchor=sm.Pose((float(i) * 0.5, 0.0, 0.095)),
+                    mass=1.0,
+                    inertia=(0.01, 0.01, 0.01),
+                    shape=sm.Box((0.1, 0.1, 0.1)),
+                )
+            ]
+        )
+    return model
+
+
+@pytest.mark.parametrize("policy", ["isolate", "reset"])
+def test_cpu_contact_overflow_isolates_world_without_aborting_batch(policy):
+    # 18 separated free boxes per world -> 72 contact candidates in world 1 (> initial 64-record buffer),
+    # while world 0 is safely at z=5.0 m. With no aggregate budget, CPU must retry detection at the full
+    # candidate size and isolate only world 1 just like Metal.
+    n_boxes = 18
+    model = _separated_free_boxes_model(n_boxes)
+    kw = dict(
+        worlds=2,
+        dt=1.0 / 240.0,
+        contacts="pipeline",
+        max_contact_pairs_per_world=1,
+        on_failure=policy,
+    )
+    with sm.Sim(model, backend="cpu", **kw) as cpu, sm.Sim(model, backend="metal", **kw) as gpu:
+        q0 = cpu.joint_q.numpy().copy()
+        q0[0, 2::7] = 5.0
+        q0[1, 2::7] = 0.095
+        cpu.set_state(q0)
+        gpu.set_state(q0)
+
+        cpu.step(1)
+        gpu.step(1)
+
+        assert cpu.last_step_contact_failures.tolist() == [False, True]
+        assert gpu.last_step_contact_failures.tolist() == [False, True]
+        if policy == "isolate":
+            assert cpu.failed.tolist() == [False, True]
+            assert gpu.failed.tolist() == [False, True]
+        else:
+            assert cpu.failed.tolist() == [False, False]
+            assert gpu.failed.tolist() == [False, False]
+        # Healthy world 0 advanced identically on CPU and Metal.
+        assert np.all(cpu.joint_q.numpy()[0, 2::7] < 5.0)
+        np.testing.assert_allclose(cpu.joint_q.numpy(), gpu.joint_q.numpy(), rtol=0.0, atol=1e-4)
+        np.testing.assert_allclose(cpu.joint_qd.numpy(), gpu.joint_qd.numpy(), rtol=0.0, atol=1e-3)
+
+    # Strict mode with no aggregate budget must flag only world 1 and raise CapacityError.
+    with sm.Sim(
+        model,
+        worlds=2,
+        dt=1.0 / 240.0,
+        contacts="pipeline",
+        max_contact_pairs_per_world=1,
+        on_failure="raise",
+        backend="cpu",
+    ) as strict_sim:
+        q0 = strict_sim.joint_q.numpy().copy()
+        q0[0, 2::7] = 5.0
+        q0[1, 2::7] = 0.095
+        strict_sim.set_state(q0)
+        with pytest.raises(sm.CapacityError):
+            strict_sim.step(1)
+        assert strict_sim.failed.tolist() == [False, True]
+        assert strict_sim.last_step_contact_failures.tolist() == [False, True]
+
+    # Explicit aggregate collision_pair_budget exceeded raises CapacityError (never UnsupportedModelError).
+    with sm.Sim(
+        model,
+        worlds=2,
+        dt=1.0 / 240.0,
+        contacts="pipeline",
+        max_contact_pairs_per_world=1,
+        collision_pair_budget=1,
+        on_failure=policy,
+        backend="cpu",
+    ) as budgeted:
+        q0 = budgeted.joint_q.numpy().copy()
+        q0[0, 2::7] = 5.0
+        q0[1, 2::7] = 0.095
+        budgeted.set_state(q0)
+        with pytest.raises(sm.CapacityError, match="collision producer capacity 1"):
+            budgeted.step(1)
+
+
+def test_cpu_contact_overflow_drops_all_runs_order_independently():
+    # Two separated boxes touching the ground in world 1 with a one-pair limit must have ALL runs
+    # dropped for world 1 (zero contact rows, free fall matching Metal, invariant to box order).
+    model_fwd = _separated_free_boxes_model(2, reverse_x=False)
+    model_rev = _separated_free_boxes_model(2, reverse_x=True)
+    kw = dict(
+        worlds=2,
+        dt=1.0 / 240.0,
+        contacts="pipeline",
+        max_contact_pairs_per_world=1,
+        on_failure="isolate",
+        observables=("contact_f",),
+    )
+    with (
+        sm.Sim(model_fwd, backend="cpu", **kw) as cpu_fwd,
+        sm.Sim(model_rev, backend="cpu", **kw) as cpu_rev,
+        sm.Sim(model_fwd, backend="metal", **kw) as gpu_fwd,
+    ):
+        for sim in (cpu_fwd, cpu_rev, gpu_fwd):
+            q0 = sim.joint_q.numpy().copy()
+            q0[0, 2::7] = 5.0
+            q0[1, 2::7] = 0.095
+            sim.set_state(q0)
+            sim.step(1)
+
+        assert cpu_fwd.failed.tolist() == [False, True]
+        assert gpu_fwd.failed.tolist() == [False, True]
+        assert cpu_fwd.last_step_contact_failures.tolist() == [False, True]
+        # Zero contact forces reported for overflowed world 1 on CPU.
+        cf = cpu_fwd.contact_forces
+        assert int(np.sum(cf["world"] == 1)) == 0
+
+        # Both world-1 boxes fall freely to ~0.09483 m, matching Metal.
+        np.testing.assert_allclose(cpu_fwd.joint_q.numpy(), gpu_fwd.joint_q.numpy(), rtol=0.0, atol=1e-4)
+        np.testing.assert_allclose(cpu_fwd.joint_qd.numpy(), gpu_fwd.joint_qd.numpy(), rtol=0.0, atol=1e-3)
+        assert np.all(cpu_fwd.joint_q.numpy()[1, 2::7] < 0.0949)
+
+        # Reordering the two boxes gives bitwise-identical vertical trajectory for both boxes.
+        z_fwd = np.sort(cpu_fwd.joint_q.numpy()[1, 2::7])
+        z_rev = np.sort(cpu_rev.joint_q.numpy()[1, 2::7])
+        vz_fwd = np.sort(cpu_fwd.joint_qd.numpy()[1, 2::6])
+        vz_rev = np.sort(cpu_rev.joint_qd.numpy()[1, 2::6])
+        np.testing.assert_array_equal(z_fwd, z_rev)
+        np.testing.assert_array_equal(vz_fwd, vz_rev)
+
+
+def test_cpu_restore_and_branch_replace_pending_mass_refresh():
+    model = sm.pendulum_chain(3)
+    kw = dict(dt=1.0 / 60.0, update_mass_matrix_interval=8, backend="cpu")
+
+    # Sequence 1: step(5) -> reset world 1 -> branch(0, [1]) -> step(1) matches bitwise.
+    with sm.Sim(model, worlds=2, **kw) as sim:
+        sim.step(5)
+        sim.reset(np.array([False, True]))
+        sim.branch(0, [1])
+        np.testing.assert_array_equal(sim.joint_q.numpy()[0], sim.joint_q.numpy()[1])
+        np.testing.assert_array_equal(sim.joint_qd.numpy()[0], sim.joint_qd.numpy()[1])
+        sim.step(1)
+        np.testing.assert_array_equal(sim.joint_q.numpy()[0], sim.joint_q.numpy()[1])
+        np.testing.assert_array_equal(sim.joint_qd.numpy()[0], sim.joint_qd.numpy()[1])
+
+    # Sequence 2: step(5) -> full snapshot -> reset world 1 -> restore(snap) -> step(1) matches reference bitwise.
+    with sm.Sim(model, worlds=2, **kw) as sim, sm.Sim(model, worlds=2, **kw) as ref:
+        sim.step(5)
+        ref.step(5)
+        snap = sim.snapshot()
+        sim.reset(np.array([False, True]))
+        sim.restore(snap)
+        sim.step(1)
+        ref.step(1)
+        np.testing.assert_array_equal(sim.joint_q.numpy(), ref.joint_q.numpy())
+        np.testing.assert_array_equal(sim.joint_qd.numpy(), ref.joint_qd.numpy())
+
+    # Sequence 3: partial branch preserves pending mass refresh on unrelated world 2.
+    with sm.Sim(model, worlds=3, **kw) as sim, sm.Sim(model, worlds=2, **kw) as ref_reset:
+        sim.step(5)
+        ref_reset.step(5)
+        sim.reset(np.array([False, True, True]))
+        ref_reset.reset(np.array([False, True]))
+        sim.branch(0, [1])
+        sim.step(1)
+        ref_reset.step(1)
+        np.testing.assert_array_equal(sim.joint_q.numpy()[0], sim.joint_q.numpy()[1])
+        np.testing.assert_array_equal(sim.joint_qd.numpy()[0], sim.joint_qd.numpy()[1])
+        np.testing.assert_array_equal(sim.joint_q.numpy()[2], ref_reset.joint_q.numpy()[1])
+        np.testing.assert_array_equal(sim.joint_qd.numpy()[2], ref_reset.joint_qd.numpy()[1])
+        assert not np.array_equal(sim.joint_qd.numpy()[2], sim.joint_qd.numpy()[0])

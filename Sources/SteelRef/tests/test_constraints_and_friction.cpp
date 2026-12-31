@@ -1277,6 +1277,158 @@ STEEL_TEST(constraint_family_capacity_and_overflow_reporting) {
     }
 }
 
+STEEL_TEST(unchecked_external_contact_overflow_drops_all_world_runs) {
+    // 2 worlds, each with 2 separated free boxes (half-extent 0.1m) above z=0 ground.
+    // World 0 has 1 touching pair (box 0 at z=0.095, box 1 at z=5.0) -> fits max_contact_pairs_per_world=1.
+    // World 1 has 2 touching pairs (both boxes at z=0.095) -> overflows max_contact_pairs_per_world=1,
+    // so ALL runs of world 1 must be dropped (0 contact rows, order-independent free fall).
+    const Vec3f half(0.1f, 0.1f, 0.1f);
+    auto make_model = [&](bool swap_w1_boxes) {
+        ModelBuilder mb(2);
+        mb.m.ground_enabled = false;
+        mb.m.gravity = Vec3f(0.0f, 0.0f, -9.81f);
+        BodySpec bs;
+        bs.mass = 1.0f;
+        bs.inertia = box_inertia(1.0f, half);
+        bs.friction = 0.8f;
+
+        const Vec3f w0_pos[2] = {Vec3f(-1.0f, 0.0f, 0.095f), Vec3f(1.0f, 0.0f, 5.0f)};
+        const Vec3f w1_pos[2] = {
+            swap_w1_boxes ? Vec3f(1.0f, 0.0f, 0.095f) : Vec3f(-1.0f, 0.0f, 0.095f),
+            swap_w1_boxes ? Vec3f(-1.0f, 0.0f, 0.095f) : Vec3f(1.0f, 0.0f, 0.095f),
+        };
+        for (int32_t w = 0; w < 2; ++w) {
+            for (int32_t b = 0; b < 2; ++b) {
+                mb.begin_articulation(w);
+                mb.add_joint(
+                    JointType::Free, -1, Transformf::identity(), Transformf::identity(),
+                    bs, std::vector<DofSpec>(6), 0,
+                    Transformf(w == 0 ? w0_pos[b] : w1_pos[b], Quatf::identity()));
+                mb.end_articulation();
+            }
+        }
+        ModelData m = mb.build();
+        m.contact_body_of_shape = {0, 1, -1};  // per-world local bodies 0, 1 and static ground shape 2
+        m.contact_body_of_shape_is_global = false;
+        return m;
+    };
+
+    auto append_box_ground_contacts = [&](
+        std::vector<ContactRecord>& recs, std::vector<ContactMaterial>& mats,
+        int32_t world, int32_t shape_a, float box_x, int32_t corners
+    ) {
+        const float cx[4] = {-half.x, half.x, half.x, -half.x};
+        const float cy[4] = {-half.y, -half.y, half.y, half.y};
+        for (int32_t c = 0; c < corners; ++c) {
+            ContactRecord r{};
+            r.shape_a = shape_a;
+            r.shape_b = 2;
+            r.world_index = world;
+            r.feature = c;
+            r.point_a[0] = cx[c % 4];
+            r.point_a[1] = cy[c % 4];
+            r.point_a[2] = -half.z;
+            r.point_b[0] = box_x + cx[c % 4];
+            r.point_b[1] = cy[c % 4];
+            r.point_b[2] = 0.0f;
+            r.normal[2] = -1.0f;  // box -> ground
+            r.friction = 0.8f;
+            recs.push_back(r);
+            mats.push_back(ContactMaterial{0.0f, 0.8f});
+        }
+    };
+
+    const float dt = 1.0f / 240.0f;
+    Options opt;
+    opt.observables = kObserveContactForce;
+    Capacity cap;
+    cap.max_rows_per_world = 64;
+    cap.max_contact_pairs_per_world = 1;
+
+    // 1. Original order vs swapped box order in overflowing world 1.
+    auto run_case = [&](bool swap_order, int32_t& out_w0_rows, int32_t& out_w1_rows) {
+        ModelData m = make_model(swap_order);
+        RefSolver solver(m, opt, cap, ContactStorageMode::ExternalOnly, ContactResponse::Immediate);
+        EXPECT_TRUE(solver.is_valid());
+        OwnedState st(solver.model());
+        auto sv = st.view();
+
+        std::vector<ContactRecord> recs;
+        std::vector<ContactMaterial> mats;
+        // World 0: 1 pair (box 0 touching ground)
+        append_box_ground_contacts(recs, mats, 0, 0, -1.0f, 4);
+        // World 1: 2 pairs (both boxes touching ground, order flipped when swap_order is true)
+        if (!swap_order) {
+            append_box_ground_contacts(recs, mats, 1, 0, -1.0f, 4);
+            append_box_ground_contacts(recs, mats, 1, 1, 1.0f, 4);
+        } else {
+            append_box_ground_contacts(recs, mats, 1, 1, -1.0f, 4);
+            append_box_ground_contacts(recs, mats, 1, 0, 1.0f, 4);
+        }
+        ContactStreamView stream{
+            recs.data(), mats.data(),
+            static_cast<int32_t>(recs.size()), static_cast<int32_t>(recs.size())};
+
+        std::string err;
+        EXPECT_EQ(solver.step_with_contacts(sv, stream, dt, &err, /*checked=*/false), Status::Ok);
+        EXPECT_EQ(solver.workspace().external_pair_overflow[0], uint8_t{0});
+        EXPECT_EQ(solver.workspace().external_pair_overflow[1], uint8_t{1});
+
+        out_w0_rows = solver.rows().worlds[0].count;
+        out_w1_rows = solver.rows().worlds[1].count;
+        // No contact forces for overflowed world 1; world 0 still has active ground contact.
+        int32_t w0_cf = 0, w1_cf = 0;
+        for (const auto& cf : solver.contact_forces()) {
+            if (cf.world == 0) ++w0_cf;
+            if (cf.world == 1) ++w1_cf;
+        }
+        EXPECT_GT(w0_cf, 0);
+        EXPECT_EQ(w1_cf, 0);
+        return st;
+    };
+
+    int32_t w0_rows_a = -1, w1_rows_a = -1;
+    int32_t w0_rows_b = -1, w1_rows_b = -1;
+    const OwnedState st_a = run_case(false, w0_rows_a, w1_rows_a);
+    const OwnedState st_b = run_case(true, w0_rows_b, w1_rows_b);
+
+    EXPECT_GT(w0_rows_a, 0);
+    EXPECT_EQ(w1_rows_a, 0);
+    EXPECT_EQ(w1_rows_b, 0);
+
+    // World 0 box 0 was pushed upward by ground contact; world 1 boxes fell freely under gravity.
+    const float free_fall_z = 0.095f - 9.81f * dt * dt;
+    EXPECT_GT(st_a.q[0 * 7 + 2], 0.095f);
+    EXPECT_NEAR(st_a.q[2 * 7 + 2], free_fall_z, 1e-5);
+    EXPECT_NEAR(st_a.q[3 * 7 + 2], free_fall_z, 1e-5);
+    // Reordering the two boxes gives identical z and vz for both boxes in world 1.
+    EXPECT_EQ(st_a.q[2 * 7 + 2], st_b.q[3 * 7 + 2]);
+    EXPECT_EQ(st_a.q[3 * 7 + 2], st_b.q[2 * 7 + 2]);
+    EXPECT_EQ(st_a.qd[2 * 6 + 2], st_b.qd[3 * 6 + 2]);
+    EXPECT_EQ(st_a.qd[3 * 6 + 2], st_b.qd[2 * 6 + 2]);
+
+    // 2. Single pair spanning >1 page (10 contacts -> 2 pages > limit 1) also drops all runs for that world.
+    {
+        ModelData m = make_model(false);
+        RefSolver solver(m, opt, cap, ContactStorageMode::ExternalOnly, ContactResponse::Immediate);
+        OwnedState st(solver.model());
+        auto sv = st.view();
+        std::vector<ContactRecord> recs;
+        std::vector<ContactMaterial> mats;
+        append_box_ground_contacts(recs, mats, 0, 0, -1.0f, 4);
+        append_box_ground_contacts(recs, mats, 1, 0, -1.0f, 10);  // 2 pages > max_contact_pairs_per_world=1
+        ContactStreamView stream{
+            recs.data(), mats.data(),
+            static_cast<int32_t>(recs.size()), static_cast<int32_t>(recs.size())};
+        std::string err;
+        EXPECT_EQ(solver.step_with_contacts(sv, stream, dt, &err, /*checked=*/false), Status::Ok);
+        EXPECT_EQ(solver.workspace().external_pair_overflow[0], uint8_t{0});
+        EXPECT_EQ(solver.workspace().external_pair_overflow[1], uint8_t{1});
+        EXPECT_GT(solver.rows().worlds[0].count, 0);
+        EXPECT_EQ(solver.rows().worlds[1].count, 0);
+    }
+}
+
 int main() {
     return RUN_ALL_TESTS("test_constraints_and_friction");
 }

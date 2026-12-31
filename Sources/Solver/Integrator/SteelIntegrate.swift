@@ -182,6 +182,12 @@ extension SteelCPUSolver {
         case Int32(STEEL_REF_INVALID_ARGUMENT.rawValue):
             let msg = steelRefErrorMessage(err)
             throw parseSteelContactStreamError(msg, stream: contacts)
+        case Int32(STEEL_REF_CAPACITY_EXCEEDED.rawValue):
+            let msg = steelRefErrorMessage(err)
+            if msg.hasPrefix("pairCapacityExceeded:") || msg.hasPrefix("capacityExceeded:") {
+                throw parseSteelContactStreamError(msg, stream: contacts)
+            }
+            throw SteelStepError.rowCapacityExceeded(rowCapacityUsage)
         default:
             let msg = steelRefErrorMessage(err)
             throw SteelConfigurationError.unsupported(

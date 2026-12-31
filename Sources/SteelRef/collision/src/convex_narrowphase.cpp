@@ -296,6 +296,142 @@ struct LocalQuery {
     }
 };
 
+// Closest point in the closed flat-ended cylinder, in its local frame.
+inline Vec3f cylinder_projection(const Vec3f& p, float radius, float half_height) noexcept {
+    const float radial = std::hypot(p.x, p.y);
+    const float scale = radial > radius ? (radius / radial) : 1.0f;
+    return Vec3f(p.x * scale, p.y * scale, std::clamp(p.z, -half_height, half_height));
+}
+
+// For an exterior sphere or capsule axis, its nearest point to the solid flat cylinder is also
+// the center of its spherical witness. The derivative of half the squared distance is
+// dot(axis, p - projection(p)); monotonicity brackets the minimizing segment point.
+bool round_cylinder_witness(const SupportContext& ctx, LocalQuery& out) noexcept {
+    const bool cylinder_first = (ctx.a.kind == ConvexShapeKind::Cylinder);
+    const ValidatedConvexShape& cylinder = cylinder_first ? ctx.a : ctx.b;
+    const ValidatedConvexShape& round = cylinder_first ? ctx.b : ctx.a;
+    if (cylinder.kind != ConvexShapeKind::Cylinder || cylinder.half_or_size.z != 0.0f ||
+        (round.kind != ConvexShapeKind::Sphere && round.kind != ConvexShapeKind::Capsule)) {
+        return false;
+    }
+
+    Vec3f middle = Vec3f::zero();
+    Vec3f axis = Vec3f::zero();
+    if (cylinder_first) {
+        middle = ctx.position_b;
+        axis = ctx.orientation_b.act(Vec3f(0.0f, 0.0f, 1.0f));
+    } else {
+        const Quatf inv_b = ctx.orientation_b.inverse();
+        middle = inv_b.act(-ctx.position_b);
+        axis = inv_b.act(Vec3f(0.0f, 0.0f, 1.0f));
+    }
+
+    const float radius = round.half_or_size.x;
+    const float half_length = (round.kind == ConvexShapeKind::Capsule) ? round.half_or_size.y : 0.0f;
+    const float cr = cylinder.half_or_size.x;
+    const float ch = cylinder.half_or_size.y;
+
+    float lo = -half_length;
+    float hi = half_length;
+    Vec3f p = middle + axis * lo;
+    Vec3f nearest = cylinder_projection(p, cr, ch);
+    if (half_length > 0.0f && dot(axis, p - nearest) < 0.0f) {
+        p = middle + axis * hi;
+        nearest = cylinder_projection(p, cr, ch);
+        if (dot(axis, p - nearest) > 0.0f) {
+            for (int iter = 0; iter < 24; ++iter) {
+                const float t = 0.5f * (lo + hi);
+                p = middle + axis * t;
+                nearest = cylinder_projection(p, cr, ch);
+                const float derivative = dot(axis, p - nearest);
+                if (derivative == 0.0f) break;
+                if (derivative < 0.0f) {
+                    lo = t;
+                } else {
+                    hi = t;
+                }
+            }
+        }
+    }
+
+    const float distance = length(p - nearest);
+    if (!std::isfinite(distance) || distance <= 1.0e-7f) {
+        return false;
+    }
+    const Vec3f n = (p - nearest) / distance;
+    const Vec3f cylinder_pt = nearest;
+    const Vec3f round_pt = p - n * radius;
+    const float signed_dist = distance - radius;
+    const ConvexAlgorithm alg = (signed_dist <= 0.0f) ? ConvexAlgorithm::Mpr : ConvexAlgorithm::Gjk;
+
+    if (cylinder_first) {
+        out = LocalQuery{alg, cylinder_pt, round_pt, n, signed_dist};
+    } else {
+        out = LocalQuery{
+            alg,
+            ctx.position_b + ctx.orientation_b.act(round_pt),
+            ctx.position_b + ctx.orientation_b.act(cylinder_pt),
+            -ctx.orientation_b.act(n),
+            signed_dist};
+    }
+    return out.is_finite();
+}
+
+// A convex segment joining the other shape's axial extrema spans the cap plane until it has
+// moved the nearer axial escape distance. If both ends are at least that far inside the rim,
+// no shorter translation can remove the segment from the cylinder, including across the side.
+bool cylinder_penetration_witness(const SupportContext& ctx, LocalQuery& out) noexcept {
+    const bool cap_a = (ctx.a.kind == ConvexShapeKind::Cylinder && ctx.a.half_or_size.z == 0.0f &&
+                        ctx.b.kind != ConvexShapeKind::RectangularPlane &&
+                        ctx.b.kind != ConvexShapeKind::Cylinder);
+    const bool cap_b = (ctx.b.kind == ConvexShapeKind::Cylinder && ctx.b.half_or_size.z == 0.0f &&
+                        ctx.a.kind != ConvexShapeKind::RectangularPlane &&
+                        ctx.a.kind != ConvexShapeKind::Cylinder);
+    if (!cap_a && !cap_b) return false;
+
+    const ValidatedConvexShape& cap = cap_a ? ctx.a : ctx.b;
+    const ValidatedConvexShape& other = cap_a ? ctx.b : ctx.a;
+
+    const Quatf other_rot = cap_a ? ctx.orientation_b : ctx.orientation_b.inverse();
+    const Vec3f other_pos = cap_a ? ctx.position_b : other_rot.act(-ctx.position_b);
+    const Quatf other_rot_inv = other_rot.inverse();
+
+    auto other_support = [&](const Vec3f& dir_in_cap) noexcept -> Vec3f {
+        return other_pos + other_rot.act(shape_support(other, other_rot_inv.act(dir_in_cap), false));
+    };
+
+    const Vec3f z(0.0f, 0.0f, 1.0f);
+    const Vec3f lo = other_support(-z);
+    const Vec3f hi = other_support(z);
+    const float cr = cap.half_or_size.x;
+    const float ch = cap.half_or_size.y;
+    const float top = ch - lo.z;
+    const float bottom = hi.z + ch;
+    const float depth = std::min(top, bottom);
+    const float rim_clearance = cr - std::max(std::hypot(lo.x, lo.y), std::hypot(hi.x, hi.y));
+    const float error = 16.0f * std::numeric_limits<float>::epsilon() *
+                        (1.0f + cr + length(other_pos) + other.characteristic_scale);
+    if (!is_finite_vec(lo) || !is_finite_vec(hi) ||
+        !(depth > error) || !(rim_clearance > depth + error)) {
+        return false;
+    }
+
+    const Vec3f point = (top <= bottom) ? lo : hi;
+    const Vec3f normal = (top <= bottom) ? z : -z;
+    const Vec3f on_cap = point + normal * depth;
+    if (cap_a) {
+        out = LocalQuery{ConvexAlgorithm::Mpr, on_cap, point, normal, -depth};
+    } else {
+        out = LocalQuery{
+            ConvexAlgorithm::Mpr,
+            ctx.position_b + ctx.orientation_b.act(point),
+            ctx.position_b + ctx.orientation_b.act(on_cap),
+            -ctx.orientation_b.act(normal),
+            -depth};
+    }
+    return out.is_finite();
+}
+
 bool box_hull_feature(const SupportContext& ctx, LocalQuery& out) noexcept {
     Vec3f half = Vec3f::zero();
     const ValidatedConvexShape* hull = nullptr;
@@ -1366,44 +1502,57 @@ bool convex_query_validated(
         a.characteristic_scale + b.characteristic_scale,
         2.0f * (opt.contact_threshold + 0.25f) + kAntiFlickerEpsilon);
 
-    bool has_standard_mpr = false;
-    LocalQuery standard_mpr_query{};
-    {
-        const MprResult mpr_res = solve_mpr(ctx, enlarge, opt.max_iterations);
-        if (mpr_res.kind == MprResult::Kind::Overlap) {
-            const LocalQuery corrected = corrected_mpr_query(mpr_res.overlap, enlarge);
-            if (is_consistent_corrected_mpr(corrected)) {
-                has_standard_mpr = true;
-                standard_mpr_query = corrected;
+    LocalQuery local_query{};
+    const bool analytic = round_cylinder_witness(ctx, local_query);
+    if (!analytic) {
+        bool has_standard_mpr = false;
+        LocalQuery standard_mpr_query{};
+        {
+            const MprResult mpr_res = solve_mpr(ctx, enlarge, opt.max_iterations);
+            if (mpr_res.kind == MprResult::Kind::Overlap) {
+                const LocalQuery corrected = corrected_mpr_query(mpr_res.overlap, enlarge);
+                if (is_consistent_corrected_mpr(corrected)) {
+                    has_standard_mpr = true;
+                    standard_mpr_query = corrected;
+                }
             }
         }
-    }
 
-    LocalQuery local_query{};
-    if (has_standard_mpr) {
-        if (!box_hull_feature(ctx, local_query)) {
-            local_query = standard_mpr_query;
-        }
-    } else {
-        const GjkResult gjk_res = solve_gjk(ctx, opt.max_iterations);
-        if (gjk_res.kind == GjkResult::Kind::Separated) {
-            local_query = LocalQuery{
-                ConvexAlgorithm::Gjk,
-                gjk_res.sep.point_a,
-                gjk_res.sep.point_b,
-                gjk_res.sep.normal,
-                gjk_res.sep.distance};
-        } else if (gjk_res.kind == GjkResult::Kind::Overlap) {
-            if (!box_hull_feature(ctx, local_query) &&
-                !bounded_mpr_fallback(ctx, opt.max_iterations, true, 0.0f, adaptive_dilation_cap, local_query)) {
-                return set_failure(fail, ConvexFailureKind::DidNotConvergeMpr, 0, "MPR did not converge on overlap");
+        if (has_standard_mpr) {
+            if (!box_hull_feature(ctx, local_query)) {
+                local_query = standard_mpr_query;
             }
         } else {
-            if (!box_hull_feature(ctx, local_query) &&
-                !bounded_mpr_fallback(
-                    ctx, opt.max_iterations, gjk_res.has_upper_bound, gjk_res.upper_bound,
-                    adaptive_dilation_cap, local_query)) {
-                return set_failure(fail, ConvexFailureKind::DidNotConvergeGjk, 0, "GJK did not converge");
+            const GjkResult gjk_res = solve_gjk(ctx, opt.max_iterations);
+            if (gjk_res.kind == GjkResult::Kind::Separated) {
+                local_query = LocalQuery{
+                    ConvexAlgorithm::Gjk,
+                    gjk_res.sep.point_a,
+                    gjk_res.sep.point_b,
+                    gjk_res.sep.normal,
+                    gjk_res.sep.distance};
+            } else if (gjk_res.kind == GjkResult::Kind::Overlap) {
+                if (!box_hull_feature(ctx, local_query) &&
+                    !bounded_mpr_fallback(ctx, opt.max_iterations, true, 0.0f, adaptive_dilation_cap, local_query) &&
+                    !cylinder_penetration_witness(ctx, local_query)) {
+                    return set_failure(fail, ConvexFailureKind::DidNotConvergeMpr, 0, "MPR did not converge on overlap");
+                }
+            } else {
+                if (!box_hull_feature(ctx, local_query) &&
+                    !bounded_mpr_fallback(
+                        ctx, opt.max_iterations, gjk_res.has_upper_bound, gjk_res.upper_bound,
+                        adaptive_dilation_cap, local_query) &&
+                    !cylinder_penetration_witness(ctx, local_query)) {
+                    return set_failure(fail, ConvexFailureKind::DidNotConvergeGjk, 0, "GJK did not converge");
+                }
+            }
+        }
+
+        if (local_query.signed_distance <= 0.0f) {
+            LocalQuery cap_query{};
+            if (cylinder_penetration_witness(ctx, cap_query) &&
+                cap_query.signed_distance > local_query.signed_distance) {
+                local_query = cap_query;
             }
         }
     }

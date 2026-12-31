@@ -316,6 +316,75 @@ void test_convex_narrowphase_and_barrel_support() {
         CHECK(dist < 0.0f);
         CHECK_NEAR(dist, -0.15f, 1e-2);
     }
+    // 5. Flat-cylinder certified cap & round witnesses (PR #135 fixture: thin pancake cylinder vs horizontal capsule)
+    {
+        CollisionScene dummy{};
+        ColliderDesc cyl_col{};
+        cyl_col.shape = ShapeKind::Cylinder;
+        cyl_col.size = Vec3f(0.073f, 0.006f, 0.0f);
+
+        ColliderDesc cap_col{};
+        cap_col.shape = ShapeKind::Capsule;
+        cap_col.size = Vec3f(0.01584f, 0.00336f, 0.0f);  // cyl_len=0.01584, radius=0.00336
+
+        const ConvexShapeDesc cyl_desc = collider_to_convex_shape(dummy, cyl_col);
+        const ConvexShapeDesc cap_desc = collider_to_convex_shape(dummy, cap_col);
+        const Transformf cyl_pose(Vec3f(0.0f, 0.0f, 0.006f), Quatf::identity());
+        const Quatf cap_rot = quat_axis_angle(Vec3f(0.0f, 1.0f, 0.0f), 1.57079632679f);
+
+        ConvexQueryOptions opt{};
+        opt.contact_threshold = 0.0004f;
+
+        // 5a. Deep cap overlap at z = 0.010 (capsule centerline inside cylinder) -> certified cap witness:
+        //     top cap at z=0.012, capsule bottom at 0.010 - 0.00336 = 0.00664 -> depth = 0.00536 m, normal = +Z.
+        {
+            const Transformf cap_pose(Vec3f(0.045f, 0.0f, 0.010f), cap_rot);
+            ConvexManifold m{};
+            ConvexFailure fail{};
+            CHECK(convex_query(cyl_desc, cyl_pose, cap_desc, cap_pose, opt, m, &fail));
+            CHECK(m.intersects());
+            CHECK(std::fabs(m.normal_a_to_b.z) > 0.99f);
+            CHECK(m.normal_a_to_b.z > 0.99f);
+            CHECK_NEAR(-m.signed_distance, 0.00536f, 1e-4);
+
+            // Reversed operand order (capsule A, cylinder B) gives opposite normal and identical depth.
+            ConvexManifold m_rev{};
+            CHECK(convex_query(cap_desc, cap_pose, cyl_desc, cyl_pose, opt, m_rev, &fail));
+            CHECK(m_rev.intersects());
+            CHECK(m_rev.normal_a_to_b.z < -0.99f);
+            CHECK_NEAR(-m_rev.signed_distance, 0.00536f, 1e-4);
+        }
+
+        // 5b. Shallow cap overlap at z = 0.014 (capsule centerline above cap) -> analytic round-cylinder witness:
+        //     top cap at z=0.012, capsule bottom at 0.014 - 0.00336 = 0.01064 -> depth = 0.00136 m, normal = +Z.
+        {
+            const Transformf cap_pose(Vec3f(0.045f, 0.0f, 0.014f), cap_rot);
+            ConvexManifold m{};
+            ConvexFailure fail{};
+            CHECK(convex_query(cyl_desc, cyl_pose, cap_desc, cap_pose, opt, m, &fail));
+            CHECK(m.intersects());
+            CHECK(m.normal_a_to_b.z > 0.99f);
+            CHECK_NEAR(-m.signed_distance, 0.00136f, 1e-4);
+
+            ConvexManifold m_rev{};
+            CHECK(convex_query(cap_desc, cap_pose, cyl_desc, cyl_pose, opt, m_rev, &fail));
+            CHECK(m_rev.intersects());
+            CHECK(m_rev.normal_a_to_b.z < -0.99f);
+            CHECK_NEAR(-m_rev.signed_distance, 0.00136f, 1e-4);
+        }
+
+        // 5c. Non-round shape (small box) deeply overlapping flat cylinder cap -> certified cap witness.
+        {
+            ConvexShapeDesc box_desc{ConvexShapeKind::Box, Vec3f(0.005f, 0.005f, 0.004f), nullptr, 0};
+            const Transformf box_pose(Vec3f(0.04f, 0.0f, 0.011f), Quatf::identity());
+            ConvexManifold m{};
+            ConvexFailure fail{};
+            CHECK(convex_query(cyl_desc, cyl_pose, box_desc, box_pose, opt, m, &fail));
+            CHECK(m.intersects());
+            CHECK(m.normal_a_to_b.z > 0.99f);
+            CHECK_NEAR(-m.signed_distance, 0.005f, 1e-4);  // 0.012 - (0.011 - 0.004) = 0.005
+        }
+    }
 }
 
 void test_steel_primitive_and_feature_slots() {

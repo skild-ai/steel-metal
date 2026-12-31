@@ -136,7 +136,7 @@ final class SteelCPUSnapshot {
 private struct CPUExternalCollision {
     let producer: RigidContactCPUProducer
     let bodyTargets: [Int]
-    let contactCapacity: Int
+    var contactCapacity: Int
     let pairBudget: Int?
 }
 
@@ -155,7 +155,7 @@ final class SteelCPUSimulation {
 
     private let readback: SteelMTLReadbackHelper?
     private let observables: SteelObservables
-    private let externalCollision: CPUExternalCollision?
+    private var externalCollision: CPUExternalCollision?
     private var state: SteelState
     private var resetState: SteelState
     private(set) var status: [UInt8]
@@ -464,8 +464,7 @@ final class SteelCPUSimulation {
                 do {
                     if let ext = externalCollision {
                         let poses = solver.bodyPoseStream(state, sceneBodyOfSteelBody: ext.bodyTargets)
-                        let stream = try ext.producer.detect(
-                            poses: poses, capacity: ext.contactCapacity, predictionHorizon: dt)
+                        let stream = try detectExternalContacts(poses: poses)
                         if stream.candidateCount > stream.count {
                             throw SteelContactStreamError.capacityExceeded(
                                 demanded: stream.candidateCount, emitted: stream.count)
@@ -552,16 +551,28 @@ final class SteelCPUSimulation {
                 var globalContactOverflow = false
                 if let ext = externalCollision {
                     let poses = solver.bodyPoseStream(state, sceneBodyOfSteelBody: ext.bodyTargets)
-                    let rawStream = try ext.producer.detect(
-                        poses: poses, capacity: ext.contactCapacity, predictionHorizon: dt)
-                    if rawStream.candidateCount > rawStream.count {
-                        globalContactOverflow = true
-                    }
+                    let rawStream = try detectExternalContacts(poses: poses)
                     let stream = suppressedWorlds.isEmpty
                         ? rawStream
                         : Self.filterContactStream(rawStream, excluding: suppressedWorlds)
-                    if let budget = ext.pairBudget, Self.countDistinctPairs(in: stream) > budget {
-                        globalContactOverflow = true
+                    if stream.candidateCount > stream.count {
+                        throw SteelContactStreamError.capacityExceeded(
+                            demanded: stream.candidateCount, emitted: stream.count)
+                    }
+                    if let budget = ext.pairBudget {
+                        let pairs = Self.countDistinctPairs(in: stream)
+                        if pairs > budget {
+                            if solver.capacity.constraintFamilies == nil {
+                                stickyExternalOverflow[worlds] = true
+                                for w in 0..<worlds where !suppressedWorlds.contains(w) {
+                                    stickyExternalOverflow[w] = true
+                                }
+                                throw SteelCError(
+                                    Int32(STEEL_ERROR_CAPACITY),
+                                    "\(pairs) pairs with contacts exceed the collision producer capacity \(budget)")
+                            }
+                            globalContactOverflow = true
+                        }
                     }
                     try solver.stepUnchecked(&state, contacts: stream, dt: dt)
                 } else {
@@ -778,6 +789,23 @@ final class SteelCPUSimulation {
         if (try? solver.setWorldActive(desiredWorlds)) != nil {
             appliedWorldActive = desiredWorlds
         }
+    }
+
+    /// Obtain a complete, untruncated contact stream across all worlds so per-world pair limits
+    /// and any explicit aggregate budget are enforced against full demand.
+    private func detectExternalContacts(poses: BodyPoseStream) throws -> RigidContactStream {
+        guard let ext = externalCollision else {
+            preconditionFailure("detectExternalContacts called without externalCollision")
+        }
+        var stream = try ext.producer.detect(
+            poses: poses, capacity: ext.contactCapacity, predictionHorizon: dt)
+        if stream.candidateCount > stream.count {
+            let required = stream.candidateCount
+            stream = try ext.producer.detect(
+                poses: poses, capacity: required, predictionHorizon: dt)
+            externalCollision?.contactCapacity = max(ext.contactCapacity, required)
+        }
+        return stream
     }
 
     private static func filterContactStream(

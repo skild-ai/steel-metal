@@ -467,12 +467,18 @@ Status RefSolver::restore(
         ws_.previous_warm_dt = snap.previous_warm_dt;
         ws_.mass_factor_dt = snap.mass_factor_dt;
         if (state.time != nullptr) *state.time = snap.time;
+    } else if (ws_.mass_factor_dt < 0.0f) {
+        // Expand global mass-matrix invalidation into per-world flags so valid restored
+        // targets clear only their own pending refresh while unrelated worlds stay pending.
+        std::fill(ws_.pending_mass_world.begin(), ws_.pending_mass_world.end(), uint8_t{1});
+        if (snap.mass_factor_dt >= 0.0f) {
+            ws_.mass_factor_dt = snap.mass_factor_dt;
+        }
     }
     const int32_t step_delta = ws_.step_counter - snap.step_counter;
     const size_t closure_base = static_cast<size_t>(ws_.contact_pair_warm_capacity) *
                                 static_cast<size_t>(WarmLayout::kRowsPerPair);
 
-    std::vector<int32_t> stale_mass_worlds;
     for (size_t i = 0; i < targets.size(); ++i) {
         const size_t src = (snap.world_ids.size() == 1u) ? 0u : i;
         const int32_t tw = targets[i];
@@ -540,14 +546,21 @@ Status RefSolver::restore(
             snap.row_lambda[src].size() == rows_.worlds[static_cast<size_t>(tw)].lambda.size()) {
             rows_.worlds[static_cast<size_t>(tw)].lambda = snap.row_lambda[src];
         }
+        bool factor_copied = true;
         if (a1 > a0) {
             const int32_t l_begin = ws_.art_mat_offset[static_cast<size_t>(a0)];
             const int32_t l_end = ws_.art_mat_offset[static_cast<size_t>(a1)];
-            if (src < snap.H.size() && static_cast<size_t>(l_end - l_begin) == snap.H[src].size()) {
-                std::copy(snap.H[src].begin(), snap.H[src].end(), ws_.H.begin() + l_begin);
-            }
-            if (src < snap.L.size() && static_cast<size_t>(l_end - l_begin) == snap.L[src].size()) {
-                std::copy(snap.L[src].begin(), snap.L[src].end(), ws_.L.begin() + l_begin);
+            const size_t expected_len = static_cast<size_t>(std::max(l_end - l_begin, 0));
+            if (expected_len > 0) {
+                const bool has_h = src < snap.H.size() && expected_len == snap.H[src].size();
+                const bool has_l = src < snap.L.size() && expected_len == snap.L[src].size();
+                if (has_h) {
+                    std::copy(snap.H[src].begin(), snap.H[src].end(), ws_.H.begin() + l_begin);
+                }
+                if (has_l) {
+                    std::copy(snap.L[src].begin(), snap.L[src].end(), ws_.L.begin() + l_begin);
+                }
+                factor_copied = has_h && has_l;
             }
         }
 
@@ -650,14 +663,30 @@ Status RefSolver::restore(
             reset_world_contact_history(tw);
         }
         const int32_t interval = std::max<int32_t>(options_.mass_matrix_interval, 1);
-        if (mass_mismatch || snap.pending_mass_world[src] != 0 ||
-            (interval > 1 && (step_delta % interval) != 0)) {
-            stale_mass_worlds.push_back(tw);
+        const bool dt_mismatch = (!full_restore && ws_.mass_factor_dt >= 0.0f &&
+                                  snap.mass_factor_dt != ws_.mass_factor_dt);
+        const bool stale =
+            !factor_copied || mass_mismatch || dt_mismatch ||
+            snap.pending_mass_world[src] != 0 ||
+            (interval > 1 && (step_delta % interval) != 0);
+        if (static_cast<size_t>(tw) < ws_.pending_mass_world.size()) {
+            ws_.pending_mass_world[static_cast<size_t>(tw)] = stale ? 1u : 0u;
         }
     }
 
-    if (!stale_mass_worlds.empty()) {
-        invalidate_mass_matrix_worlds(stale_mass_worlds);
+    if (ws_.mass_factor_dt < 0.0f) {
+        invalidate_mass_matrix();
+    } else if (!ws_.pending_mass_world.empty()) {
+        bool all_pending = true;
+        for (uint8_t p : ws_.pending_mass_world) {
+            if (p == 0) {
+                all_pending = false;
+                break;
+            }
+        }
+        if (all_pending) {
+            invalidate_mass_matrix();
+        }
     }
     return Status::Ok;
 }

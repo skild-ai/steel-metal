@@ -1440,6 +1440,159 @@ void test_snapshot_restore_and_branch() {
     }
     CHECK(branch_q_exact);
     CHECK(branch_qd_exact);
+
+    // Regression: restore / branch after masked reset with mass_matrix_interval > 1 must REPLACE
+    // each restored world's pending mass refresh flag from the snapshot & compatibility checks
+    // while preserving flags for unrelated worlds.
+    {
+        auto build_multiworld_pendulum = [](int32_t worlds) {
+            constexpr int32_t links = 3;
+            ModelData pm;
+            pm.world_count = worlds;
+            pm.articulation_count = worlds;
+            pm.body_count = worlds * links;
+            pm.joint_count = worlds * links;
+            pm.coord_count = worlds * links;
+            pm.dof_count = worlds * links;
+            pm.ground_enabled = false;
+            pm.world_art_start.resize(static_cast<size_t>(worlds + 1));
+            pm.world_body_start.resize(static_cast<size_t>(worlds + 1));
+            pm.world_joint_start.resize(static_cast<size_t>(worlds + 1));
+            pm.world_coord_start.resize(static_cast<size_t>(worlds + 1));
+            pm.world_dof_start.resize(static_cast<size_t>(worlds + 1));
+            pm.closure_world_start.assign(static_cast<size_t>(worlds + 1), 0);
+            pm.art_joint_start.resize(static_cast<size_t>(worlds + 1));
+            pm.art_dof_start.resize(static_cast<size_t>(worlds + 1));
+            pm.joint_q_start.resize(static_cast<size_t>(worlds * links + 1));
+            pm.joint_qd_start.resize(static_cast<size_t>(worlds * links + 1));
+            for (int32_t w = 0; w <= worlds; ++w) {
+                pm.world_art_start[static_cast<size_t>(w)] = w;
+                pm.world_body_start[static_cast<size_t>(w)] = w * links;
+                pm.world_joint_start[static_cast<size_t>(w)] = w * links;
+                pm.world_coord_start[static_cast<size_t>(w)] = w * links;
+                pm.world_dof_start[static_cast<size_t>(w)] = w * links;
+                pm.art_joint_start[static_cast<size_t>(w)] = w * links;
+                pm.art_dof_start[static_cast<size_t>(w)] = w * links;
+            }
+            for (int32_t j = 0; j <= worlds * links; ++j) {
+                pm.joint_q_start[static_cast<size_t>(j)] = j;
+                pm.joint_qd_start[static_cast<size_t>(j)] = j;
+            }
+            for (int32_t w = 0; w < worlds; ++w) {
+                pm.art_world.push_back(w);
+                pm.art_dof_count.push_back(links);
+                pm.art_root_is_free.push_back(0);
+                for (int32_t l = 0; l < links; ++l) {
+                    const int32_t g = w * links + l;
+                    pm.joint_type.push_back(static_cast<int32_t>(JointType::Revolute));
+                    pm.joint_parent.push_back(l == 0 ? -1 : g - 1);
+                    pm.joint_child.push_back(g);
+                    pm.joint_ancestor.push_back(l == 0 ? -1 : g - 1);
+                    pm.joint_art.push_back(w);
+                    pm.joint_xp.push_back(Transformf(Vec3f(l == 0 ? 0.0f : 0.5f, 0.0f, l == 0 ? 2.0f : 0.0f), Quatf::identity()));
+                    pm.joint_xc.push_back(Transformf::identity());
+                    pm.joint_axis.push_back(Vec3f::unit(1));
+                    pm.joint_dof_axis.push_back(Vec3f::unit(1));
+                    pm.body_mass.push_back(1.0f);
+                    pm.body_inertia.push_back(Vec3f(0.02f, 0.02f, 0.02f));
+                    pm.body_com.push_back(Vec3f(0.25f, 0.0f, 0.0f));
+                    pm.body_shape.push_back(ShapeDesc{ShapeType::None, Vec3f::zero()});
+                    pm.body_friction.push_back(0.5f);
+                    pm.body_restitution.push_back(0.0f);
+                    pm.body_world.push_back(w);
+                    pm.initial_q.push_back(0.0f);
+                    pm.initial_qd.push_back(0.0f);
+                    pm.initial_target_pos.push_back(0.0f);
+                    pm.initial_target_vel.push_back(0.0f);
+                }
+            }
+            return pm;
+        };
+
+        const float pdt = 1.0f / 60.0f;
+        Options popt;
+        popt.mass_matrix_interval = 8;
+
+        // Sequence 1: step(5) -> masked reset world 1 -> branch(0, [1]) -> step(1)
+        {
+            ModelData pm = build_multiworld_pendulum(2);
+            RefSolver psolver(pm, popt);
+            CHECK(psolver.is_valid());
+            OwnedState pst(psolver.model());
+            StateView psv = pst.view();
+            for (int i = 0; i < 5; ++i) CHECK(psolver.step(psv, pdt) == Status::Ok);
+            const uint8_t mask1[2] = {0u, 1u};
+            CHECK(psolver.reset_history_masked(mask1, 2) == Status::Ok);
+            CHECK(psolver.workspace().pending_mass_world[0] == 0u);
+            CHECK(psolver.workspace().pending_mass_world[1] == 1u);
+            const int32_t t1 = 1;
+            CHECK(psolver.branch(psv, 0, &t1, 1) == Status::Ok);
+            CHECK(psolver.workspace().pending_mass_world[0] == 0u);
+            CHECK(psolver.workspace().pending_mass_world[1] == 0u);
+            CHECK(psolver.step(psv, pdt) == Status::Ok);
+            for (int32_t d = 0; d < 3; ++d) {
+                CHECK(float_bits(pst.q[static_cast<size_t>(d)]) == float_bits(pst.q[static_cast<size_t>(3 + d)]));
+                CHECK(float_bits(pst.qd[static_cast<size_t>(d)]) == float_bits(pst.qd[static_cast<size_t>(3 + d)]));
+            }
+        }
+
+        // Sequence 2: step(5) -> full snapshot -> masked reset world 1 -> restore full snapshot -> step(1)
+        {
+            ModelData pm = build_multiworld_pendulum(2);
+            RefSolver ref_solver(pm, popt);
+            RefSolver test_solver(pm, popt);
+            OwnedState ref_st(ref_solver.model());
+            OwnedState test_st(test_solver.model());
+            StateView ref_sv = ref_st.view();
+            StateView test_sv = test_st.view();
+            for (int i = 0; i < 5; ++i) {
+                CHECK(ref_solver.step(ref_sv, pdt) == Status::Ok);
+                CHECK(test_solver.step(test_sv, pdt) == Status::Ok);
+            }
+            const WorldSnapshot full_snap = test_solver.snapshot(test_sv, nullptr, 0);
+            const uint8_t mask1[2] = {0u, 1u};
+            CHECK(test_solver.reset_history_masked(mask1, 2) == Status::Ok);
+            CHECK(test_solver.workspace().pending_mass_world[1] == 1u);
+            CHECK(test_solver.restore(full_snap, test_sv, nullptr, 0) == Status::Ok);
+            CHECK(test_solver.workspace().pending_mass_world[0] == 0u);
+            CHECK(test_solver.workspace().pending_mass_world[1] == 0u);
+            CHECK(ref_solver.step(ref_sv, pdt) == Status::Ok);
+            CHECK(test_solver.step(test_sv, pdt) == Status::Ok);
+            for (size_t i = 0; i < ref_st.q.size(); ++i) {
+                CHECK(float_bits(test_st.q[i]) == float_bits(ref_st.q[i]));
+                CHECK(float_bits(test_st.qd[i]) == float_bits(ref_st.qd[i]));
+            }
+        }
+
+        // Sequence 3: 3 worlds: step(5) -> reset worlds 1 & 2 -> branch(0, [1]) preserves world 2's pending flag
+        {
+            ModelData pm = build_multiworld_pendulum(3);
+            RefSolver psolver(pm, popt);
+            OwnedState pst(psolver.model());
+            StateView psv = pst.view();
+            for (int i = 0; i < 5; ++i) CHECK(psolver.step(psv, pdt) == Status::Ok);
+            const uint8_t mask12[3] = {0u, 1u, 1u};
+            CHECK(psolver.reset_history_masked(mask12, 3) == Status::Ok);
+            CHECK(psolver.workspace().pending_mass_world[0] == 0u);
+            CHECK(psolver.workspace().pending_mass_world[1] == 1u);
+            CHECK(psolver.workspace().pending_mass_world[2] == 1u);
+            const int32_t t1 = 1;
+            CHECK(psolver.branch(psv, 0, &t1, 1) == Status::Ok);
+            CHECK(psolver.workspace().pending_mass_world[0] == 0u);
+            CHECK(psolver.workspace().pending_mass_world[1] == 0u);
+            CHECK(psolver.workspace().pending_mass_world[2] == 1u);
+            CHECK(psolver.step(psv, pdt) == Status::Ok);
+            bool w2_differs = false;
+            for (int32_t d = 0; d < 3; ++d) {
+                CHECK(float_bits(pst.q[static_cast<size_t>(d)]) == float_bits(pst.q[static_cast<size_t>(3 + d)]));
+                CHECK(float_bits(pst.qd[static_cast<size_t>(d)]) == float_bits(pst.qd[static_cast<size_t>(3 + d)]));
+                if (std::fabs(pst.qd[static_cast<size_t>(6 + d)] - pst.qd[static_cast<size_t>(d)]) > 1e-4f) {
+                    w2_differs = true;
+                }
+            }
+            CHECK(w2_differs);
+        }
+    }
 }
 
 // ── Test 8: debug_snapshot and apply_point_spring ──────────────────────────
