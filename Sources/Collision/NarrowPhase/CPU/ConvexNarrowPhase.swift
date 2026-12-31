@@ -242,64 +242,76 @@ public enum ConvexNarrowPhase {
             let adaptiveDilationCap = min(
                 a.characteristicScale + b.characteristicScale,
                 2 * (options.contactThreshold + 0.25) + antiFlickerEpsilon)
-            let standardMPRQuery: LocalQuery?
-            if case .overlap(let overlap) = solveMPR(
-                context: context, extend: enlarge,
-                maximumIterations: options.maximumIterations
-            ) {
-                let corrected = correctedMPRQuery(overlap, enlarge: enlarge)
-                standardMPRQuery =
-                    isConsistentCorrectedMPR(corrected)
-                    ? corrected : nil
-            } else {
-                standardMPRQuery = nil
-            }
-
             let localQuery: LocalQuery
-            if let standardMPRQuery {
-                localQuery = boxHullFeature(context) ?? standardMPRQuery
+            if let analytic = roundCylinderWitness(context) {
+                localQuery = analytic
             } else {
-                switch solveGJK(
-                    context: context,
-                    maximumIterations: options.maximumIterations)
-                {
-                case .separated(let separated):
-                    localQuery = LocalQuery(
-                        algorithm: .gjk,
-                        pointA: separated.pointA,
-                        pointB: separated.pointB,
-                        normal: separated.normal,
-                        signedDistance: separated.distance)
-                case .overlap:
-                    // A bounded retry is reserved for the rare seam where
-                    // standard MPR and exact GJK are both inconclusive. It
-                    // never accepts guessed witnesses: try the standard portal
-                    // from the opposite operand first, then one fixed larger
-                    // dilation, and require the corrected true-surface witness
-                    // to satisfy the same finite/unit/projection contract as
-                    // the Metal implementation.
-                    if let retry = boxHullFeature(context) ?? boundedMPRFallback(
+                let standardMPRQuery: LocalQuery?
+                if case .overlap(let overlap) = solveMPR(
+                    context: context, extend: enlarge,
+                    maximumIterations: options.maximumIterations
+                ) {
+                    let corrected = correctedMPRQuery(overlap, enlarge: enlarge)
+                    standardMPRQuery =
+                        isConsistentCorrectedMPR(corrected)
+                        ? corrected : nil
+                } else {
+                    standardMPRQuery = nil
+                }
+
+                var candidate: LocalQuery
+                if let standardMPRQuery {
+                    candidate = boxHullFeature(context) ?? standardMPRQuery
+                } else {
+                    switch solveGJK(
                         context: context,
-                        maximumIterations: options.maximumIterations,
-                        failedGJKUpperBound: 0,
-                        maximumDilation: adaptiveDilationCap)
+                        maximumIterations: options.maximumIterations)
                     {
-                        localQuery = retry
-                    } else {
-                        throw Failure.didNotConverge(stage: .mpr)
-                    }
-                case .didNotConverge(let upperBound):
-                    if let retry = boxHullFeature(context) ?? boundedMPRFallback(
-                        context: context,
-                        maximumIterations: options.maximumIterations,
-                        failedGJKUpperBound: upperBound,
-                        maximumDilation: adaptiveDilationCap)
-                    {
-                        localQuery = retry
-                    } else {
-                        throw Failure.didNotConverge(stage: .gjk)
+                    case .separated(let separated):
+                        candidate = LocalQuery(
+                            algorithm: .gjk,
+                            pointA: separated.pointA,
+                            pointB: separated.pointB,
+                            normal: separated.normal,
+                            signedDistance: separated.distance)
+                    case .overlap:
+                        // A bounded retry is reserved for the rare seam where
+                        // standard MPR and exact GJK are both inconclusive. It
+                        // never accepts guessed witnesses: try the standard portal
+                        // from the opposite operand first, then one fixed larger
+                        // dilation, and require the corrected true-surface witness
+                        // to satisfy the same finite/unit/projection contract as
+                        // the Metal implementation.
+                        if let retry = boxHullFeature(context) ?? boundedMPRFallback(
+                            context: context,
+                            maximumIterations: options.maximumIterations,
+                            failedGJKUpperBound: 0,
+                            maximumDilation: adaptiveDilationCap) ?? cylinderPenetrationWitness(context)
+                        {
+                            candidate = retry
+                        } else {
+                            throw Failure.didNotConverge(stage: .mpr)
+                        }
+                    case .didNotConverge(let upperBound):
+                        if let retry = boxHullFeature(context) ?? boundedMPRFallback(
+                            context: context,
+                            maximumIterations: options.maximumIterations,
+                            failedGJKUpperBound: upperBound,
+                            maximumDilation: adaptiveDilationCap) ?? cylinderPenetrationWitness(context)
+                        {
+                            candidate = retry
+                        } else {
+                            throw Failure.didNotConverge(stage: .gjk)
+                        }
                     }
                 }
+                if candidate.signedDistance <= 0,
+                   let cap = cylinderPenetrationWitness(context),
+                   cap.signedDistance > candidate.signedDistance
+                {
+                    candidate = cap
+                }
+                localQuery = candidate
             }
 
             guard localQuery.isFinite else {
@@ -775,6 +787,126 @@ private extension ConvexNarrowPhase {
             }
         }
         return nil
+    }
+
+    /// Closest point in the closed flat-ended cylinder, in its local frame.
+    static func cylinderProjection(_ p: F3, radius: Float, halfHeight: Float) -> F3 {
+        let radial = hypot(p.x, p.y)
+        let xy = radial > radius ? SIMD2<Float>(p.x, p.y) * (radius / radial) : SIMD2<Float>(p.x, p.y)
+        return F3(xy.x, xy.y, simd_clamp(p.z, -halfHeight, halfHeight))
+    }
+
+    /// Analytic witness for a sphere or capsule whose centerline lies outside a flat-ended cylinder.
+    /// Mirrors `npcRoundCylinderWitness` in `SupportMapping.metal`.
+    static func roundCylinderWitness(_ context: SupportContext) -> LocalQuery? {
+        let capSize: F3, halfLength: Float, roundRadius: Float, cylinderFirst: Bool
+        switch (context.a, context.b) {
+        case (.curved(.cylinder, let s), .sphere(let r)) where s.z == 0:
+            (capSize, halfLength, roundRadius, cylinderFirst) = (s, 0, r, true)
+        case (.curved(.cylinder, let s), .capsule(let r, let hh)) where s.z == 0:
+            (capSize, halfLength, roundRadius, cylinderFirst) = (s, hh, r, true)
+        case (.sphere(let r), .curved(.cylinder, let s)) where s.z == 0:
+            (capSize, halfLength, roundRadius, cylinderFirst) = (s, 0, r, false)
+        case (.capsule(let r, let hh), .curved(.cylinder, let s)) where s.z == 0:
+            (capSize, halfLength, roundRadius, cylinderFirst) = (s, hh, r, false)
+        default:
+            return nil
+        }
+
+        let middle: F3, axis: F3
+        if cylinderFirst {
+            middle = context.positionB
+            axis = context.orientationB.act(F3(0, 0, 1))
+        } else {
+            let inverse = context.orientationB.inverse
+            middle = inverse.act(-context.positionB)
+            axis = inverse.act(F3(0, 0, 1))
+        }
+
+        let cr = capSize.x, ch = capSize.y
+        var lo = -halfLength, hi = halfLength
+        var p = middle + lo * axis
+        var nearest = cylinderProjection(p, radius: cr, halfHeight: ch)
+        if halfLength > 0 && dot(axis, p - nearest) < 0 {
+            p = middle + hi * axis
+            nearest = cylinderProjection(p, radius: cr, halfHeight: ch)
+            if dot(axis, p - nearest) > 0 {
+                for _ in 0..<24 {
+                    let t = (lo + hi) * 0.5
+                    p = middle + t * axis
+                    nearest = cylinderProjection(p, radius: cr, halfHeight: ch)
+                    let derivative = dot(axis, p - nearest)
+                    if derivative == 0 { break }
+                    if derivative < 0 { lo = t } else { hi = t }
+                }
+            }
+        }
+        let distance = length(p - nearest)
+        guard distance.isFinite, distance > 1e-7 else { return nil }
+        let n = (p - nearest) / distance
+        guard isFinite(n) else { return nil }
+        let signedDistance = distance - roundRadius
+        let algorithm: Algorithm = signedDistance <= 0 ? .mpr : .gjk
+        let roundPoint = p - roundRadius * n
+        if cylinderFirst {
+            return LocalQuery(
+                algorithm: algorithm, pointA: nearest, pointB: roundPoint,
+                normal: n, signedDistance: signedDistance)
+        }
+        return LocalQuery(
+            algorithm: algorithm,
+            pointA: context.positionB + context.orientationB.act(roundPoint),
+            pointB: context.positionB + context.orientationB.act(nearest),
+            normal: -context.orientationB.act(n),
+            signedDistance: signedDistance)
+    }
+
+    /// Certified axial cap penetration witness for a flat-ended cylinder against a non-cylinder
+    /// convex shape whose axial support extrema both sit strictly inside the rim by more than the
+    /// nearer cap depth. Mirrors `npcCylinderPenetrationWitness` in `SupportMapping.metal`.
+    static func cylinderPenetrationWitness(_ context: SupportContext) -> LocalQuery? {
+        let capSize: F3, other: ValidatedShape, center: F3, rotation: Quat, capFirst: Bool
+        switch (context.a, context.b) {
+        case (.curved(.cylinder, _), .curved(.cylinder, _)):
+            return nil
+        case (.curved(.cylinder, let s), _) where s.z == 0:
+            (capSize, other, center, rotation, capFirst) = (s, context.b, context.positionB, context.orientationB, true)
+        case (_, .curved(.cylinder, let s)) where s.z == 0:
+            let inverse = context.orientationB.inverse
+            (capSize, other, center, rotation, capFirst) = (s, context.a, inverse.act(-context.positionB), inverse, false)
+        default:
+            return nil
+        }
+
+        func support(_ directionInCap: F3) -> F3 {
+            center + rotation.act(other.support(rotation.inverse.act(directionInCap)))
+        }
+
+        let z = F3(0, 0, 1)
+        let lo = support(-z)
+        let hi = support(z)
+        let top = capSize.y - lo.z
+        let bottom = hi.z + capSize.y
+        let depth = min(top, bottom)
+        let rimClearance = capSize.x - max(hypot(lo.x, lo.y), hypot(hi.x, hi.y))
+        let error = 16 * Float.ulpOfOne * (1 + capSize.x + length(center) + other.characteristicScale)
+        guard isFinite(lo), isFinite(hi), depth > error, rimClearance > depth + error else {
+            return nil
+        }
+        let point = top <= bottom ? lo : hi
+        let normal = top <= bottom ? z : -z
+        let onCap = point + depth * normal
+        if capFirst {
+            return LocalQuery(
+                algorithm: .mpr, pointA: onCap, pointB: point,
+                normal: normal, signedDistance: -depth)
+        }
+        return LocalQuery(
+            algorithm: .mpr,
+            pointA: context.positionB + context.orientationB.act(point),
+            pointB: context.positionB + context.orientationB.act(onCap),
+            normal: -context.orientationB.act(normal),
+            signedDistance: -depth)
     }
 
     struct MPROverlap {

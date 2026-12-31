@@ -136,8 +136,8 @@ static inline uint choose_palette(threadgroup atomic_uint* bodies_carrying) {
 // across batches while consecutive contacts of one run take distinct batches.
 static inline uint overflow_color(uint exact, uint first, uint contact) {
     if (exact > tail_color - NBATCH) { return tail_color; }
-    const uint base = ((first * 0x00f1bbcdu) & 0x03ffffffu) + (contact - first);
-    return exact + base % NBATCH;
+    const uint start = hash(first) % NBATCH;
+    return exact + (start + (contact - first)) % NBATCH;
 }
 
 // What a detection does to the candidates, as loops over every `stride`-th candidate or body from

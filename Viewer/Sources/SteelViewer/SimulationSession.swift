@@ -39,6 +39,8 @@ public final class SimulationSession {
     public private(set) var lastApplied: String?
 
     private var solver: any SteelSolving
+    /// Exposed to tests for verifying solver configuration after creation and rebuilds.
+    var activeSolver: any SteelSolving { solver }
     public private(set) var frictionOverrides: [ContactObject: Float] = [:]
 
     /// Per-object editing requires independent material storage for the displayed world.
