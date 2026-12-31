@@ -998,9 +998,15 @@ public enum ColoredScenePacker {
         // The one built-in scripted controller.
         var controlKind = 0.0, controlCoordinate = 0.0, controlDof = 0.0
         if let control = input.control {
+            guard let packedCoord = packedCoordinate[control.faderCoordinate],
+                  let packedWheel = packedDof[control.wheelDof]
+            else {
+                throw ColoredSceneError.invalid(
+                    "fader controller indices (fader_q=\(control.faderCoordinate), wheel_v=\(control.wheelDof)) are out of range")
+            }
             controlKind = 1
-            controlCoordinate = Double(packedCoordinate[control.faderCoordinate] ?? 0)
-            controlDof = Double(packedDof[control.wheelDof] ?? 0)
+            controlCoordinate = Double(packedCoord)
+            controlDof = Double(packedWheel)
             sceneFloats.set([control.travel, control.maxSpeed, 0, 0], at: controlTable * 4)
         }
 

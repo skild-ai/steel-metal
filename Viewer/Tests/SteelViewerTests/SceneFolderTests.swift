@@ -424,5 +424,25 @@ final class SceneFolderTests: XCTestCase {
         }
         XCTAssertNil(disabledInput.bakedTargets)
         XCTAssertNil(disabledInput.control, "runsController=false must clear GPU fader control too")
+
+        // Out-of-range wheel_v and fader_q must be rejected when the fader is enabled on the
+        // gallery route, while --no-controller stays usable.
+        for badControl in [
+            ["type": "fader", "fader_q": 0, "wheel_v": 99, "travel": 0.24, "max_speed": 6.0] as [String: Any],
+            ["type": "fader", "fader_q": 99, "wheel_v": 1, "travel": 0.24, "max_speed": 6.0] as [String: Any],
+        ] {
+            doc["control"] = badControl
+            try JSONSerialization.data(withJSONObject: doc).write(to: jsonURL)
+
+            let badEnabled = try NewtonSceneFolderLoader.load(galleryReq, mode: .colored)
+            XCTAssertThrowsError(try SimulationSession(content: badEnabled, backend: .metal)) { error in
+                XCTAssertTrue("\(error)".contains("fader"), "expected fader validation error: \(error)")
+            }
+
+            let badDisabled = try NewtonSceneFolderLoader.load(noCtrlReq, mode: .colored)
+            let session = try SimulationSession(content: badDisabled, backend: .metal)
+            try session.step()
+            XCTAssertEqual(session.frame, 1)
+        }
     }
 }
