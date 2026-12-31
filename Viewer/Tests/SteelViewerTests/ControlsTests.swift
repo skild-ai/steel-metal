@@ -229,6 +229,11 @@ final class HUDAndCameraTests: XCTestCase {
         XCTAssertTrue(parsed.summary.contains("HQ ray tracing"))
         XCTAssertTrue(parsed.summary.contains("OIDN 3"))
         XCTAssertTrue(parsed.summary.contains("4 diffuse bounces"))
+        // When OIDN 3 is requested but the renderer fell back to MetalFX, the HUD reflects MetalFX.
+        let fallbackSummary = parsed.summary(activeDenoiser: .metalFX)
+        XCTAssertTrue(fallbackSummary.contains("MetalFX"), fallbackSummary)
+        XCTAssertFalse(fallbackSummary.contains("OIDN 3"), fallbackSummary)
+        XCTAssertTrue(parsed.summary(activeDenoiser: .oidn3).contains("OIDN 3"))
 
         parsed.apply(to: &options, sceneHasGround: true)
         XCTAssertEqual(options.lightingMode, .qualityBeta)

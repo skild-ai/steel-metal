@@ -51,12 +51,25 @@ public struct RenderQuality: Equatable, Sendable {
     /// HQ internal tracing scale relative to output resolution (0.5...1.0).
     public var hqReconstructionScale: Double = 0.67
 
-    /// The render path as running, for the HUD.
-    public var summary: String {
+    /// The render path as configured, for the HUD.
+    public var summary: String { summary(activeDenoiser: nil) }
+
+    /// The render path as running, for the HUD, using the renderer's `activeDenoiser` when HQ
+    /// denoising is enabled so fallbacks (e.g. OIDN 3 -> MetalFX for unsupported dimensions) are
+    /// reflected accurately.
+    public func summary(activeDenoiser: GPUSimDenoiser?) -> String {
         let pct = "\(Int((resolutionScale * 100).rounded()))%"
         if mode == .hq {
+            let effectiveDenoiser: HQDenoiser
+            if hqDenoiser == .off {
+                effectiveDenoiser = .off
+            } else if let activeDenoiser {
+                effectiveDenoiser = activeDenoiser == .oidn3 ? .oidn : .metalFX
+            } else {
+                effectiveDenoiser = hqDenoiser
+            }
             let denoiserName: String
-            switch hqDenoiser {
+            switch effectiveDenoiser {
             case .off: denoiserName = "denoiser off"
             case .metalFX: denoiserName = "MetalFX"
             case .oidn: denoiserName = "OIDN 3"
