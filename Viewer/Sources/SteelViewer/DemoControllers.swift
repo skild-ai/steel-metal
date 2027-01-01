@@ -198,6 +198,10 @@ final class FaderController: Controller {
         else { throw ViewerError.load("fader controller indices (fader_q=\(cfg.faderQ), wheel_v=\(cfg.wheelV)) out of range") }
         let steelQ = compiled.steelCoordOfSceneCoord[cfg.faderQ]
         let steelDof = compiled.steelDofOfSceneDof[cfg.wheelV]
+        let travel = Float(cfg.travel), maxSpeed = Float(cfg.maxSpeed)
+        guard travel.isNormal, travel > 0, maxSpeed.isFinite else {
+            throw ViewerError.load("fader controller requires positive normal Float travel and finite Float max_speed")
+        }
         guard steelQ >= 0, steelDof >= 0 else {
             throw ViewerError.load("fader controller target (fader_q=\(cfg.faderQ), wheel_v=\(cfg.wheelV)) is not a tree coordinate")
         }
@@ -205,8 +209,8 @@ final class FaderController: Controller {
         return FaderController(
             faderCoordinate: steelQ,
             wheelDof: steelDof,
-            travel: Float(cfg.travel),
-            maxSpeed: Float(cfg.maxSpeed),
+            travel: travel,
+            maxSpeed: maxSpeed,
             baked: baked
         )
     }

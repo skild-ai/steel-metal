@@ -394,7 +394,8 @@ final class SceneFolderTests: XCTestCase {
         solver.removeValue(forKey: "solve_mode")
         doc["solver"] = solver
         doc["visuals"] = []
-        doc["control"] = ["type": "fader", "fader_q": 0, "wheel_v": 1, "travel": 0.24, "max_speed": 6.0]
+        let control: [String: Any] = ["type": "fader", "fader_q": 0, "wheel_v": 1, "travel": 0.24, "max_speed": 6.0]
+        doc["control"] = control
         try JSONSerialization.data(withJSONObject: doc).write(to: jsonURL)
 
         // Default colored load honors authored immediate response.
@@ -425,17 +426,26 @@ final class SceneFolderTests: XCTestCase {
         XCTAssertNil(disabledInput.bakedTargets)
         XCTAssertNil(disabledInput.control, "runsController=false must clear GPU fader control too")
 
-        // Out-of-range wheel_v and fader_q must be rejected when the fader is enabled on the
-        // gallery route, while --no-controller stays usable.
-        for badControl in [
-            ["type": "fader", "fader_q": 0, "wheel_v": 99, "travel": 0.24, "max_speed": 6.0] as [String: Any],
-            ["type": "fader", "fader_q": 99, "wheel_v": 1, "travel": 0.24, "max_speed": 6.0] as [String: Any],
-        ] {
+        // Both controllers use Float parameters. Check narrowing as well as the scene indices,
+        // and keep --no-controller usable even for a malformed controller.
+        let invalidFields: [(String, Any)] = [
+            ("wheel_v", 99), ("fader_q", 99),
+            ("travel", -1.0), ("travel", 0.0), ("travel", 1e-50), ("travel", 1e-40),
+            ("travel", 1e40), ("max_speed", 1e40),
+        ]
+        for (field, value) in invalidFields {
+            var badControl = control
+            badControl[field] = value
             doc["control"] = badControl
             try JSONSerialization.data(withJSONObject: doc).write(to: jsonURL)
 
+            XCTAssertThrowsError(try NewtonSceneFolderLoader.load(defaultReq, mode: .serial), "\(field)=\(value)") { error in
+                XCTAssertTrue("\(error)".contains("fader"), "expected fader validation error: \(error)")
+            }
+            XCTAssertNil(try NewtonSceneFolderLoader.load(noCtrlReq, mode: .serial).controller)
+
             let badEnabled = try NewtonSceneFolderLoader.load(galleryReq, mode: .colored)
-            XCTAssertThrowsError(try SimulationSession(content: badEnabled, backend: .metal)) { error in
+            XCTAssertThrowsError(try SimulationSession(content: badEnabled, backend: .metal), "\(field)=\(value)") { error in
                 XCTAssertTrue("\(error)".contains("fader"), "expected fader validation error: \(error)")
             }
 

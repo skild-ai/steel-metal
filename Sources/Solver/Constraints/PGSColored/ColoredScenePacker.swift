@@ -1004,6 +1004,12 @@ public enum ColoredScenePacker {
                 throw ColoredSceneError.invalid(
                     "fader controller indices (fader_q=\(control.faderCoordinate), wheel_v=\(control.wheelDof)) are out of range")
             }
+            // Check the Float values the kernel uses for q / travel and the wheel velocity.
+            let travel = Float(control.travel)
+            guard travel.isNormal, travel > 0, Float(control.maxSpeed).isFinite else {
+                throw ColoredSceneError.invalid(
+                    "fader controller requires positive normal Float travel and finite Float max_speed")
+            }
             controlKind = 1
             controlCoordinate = Double(packedCoord)
             controlDof = Double(packedWheel)
