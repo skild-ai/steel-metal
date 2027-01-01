@@ -948,9 +948,10 @@ def test_cpu_contact_overflow_drops_all_runs_order_independently():
         np.testing.assert_array_equal(vz_fwd, vz_rev)
 
 
-def test_cpu_restore_and_branch_replace_pending_mass_refresh():
+@pytest.mark.parametrize("backend", ["cpu", "metal"])
+def test_restore_and_branch_replace_pending_mass_refresh(backend):
     model = sm.pendulum_chain(3)
-    kw = dict(dt=1.0 / 60.0, update_mass_matrix_interval=8, backend="cpu")
+    kw = dict(dt=1.0 / 60.0, update_mass_matrix_interval=8, backend=backend)
 
     # Sequence 1: step(5) -> reset world 1 -> branch(0, [1]) -> step(1) matches bitwise.
     with sm.Sim(model, worlds=2, **kw) as sim:
@@ -989,3 +990,16 @@ def test_cpu_restore_and_branch_replace_pending_mass_refresh():
         np.testing.assert_array_equal(sim.joint_q.numpy()[2], ref_reset.joint_q.numpy()[1])
         np.testing.assert_array_equal(sim.joint_qd.numpy()[2], ref_reset.joint_qd.numpy()[1])
         assert not np.array_equal(sim.joint_qd.numpy()[2], sim.joint_qd.numpy()[0])
+
+    # A full reset invalidates every factor. Restoring one row must leave the other pending.
+    with sm.Sim(model, worlds=2, **kw) as sim, sm.Sim(model, worlds=2, **kw) as ref:
+        sim.step(5)
+        ref.step(5)
+        snap = sim.snapshot([0])
+        sim.reset(np.array([True, True]))
+        sim.restore(snap, [0])
+        ref.reset(np.array([False, True]))
+        sim.step(1)
+        ref.step(1)
+        np.testing.assert_array_equal(sim.joint_q.numpy(), ref.joint_q.numpy())
+        np.testing.assert_array_equal(sim.joint_qd.numpy(), ref.joint_qd.numpy())

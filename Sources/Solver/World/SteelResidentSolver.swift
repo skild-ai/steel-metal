@@ -1134,6 +1134,8 @@ public final class SteelResidentSolver {
         solver.invalidateObservations(worlds: targets)
         for w in targets { failed[w] = failed[source] }
         let stale = solver.pendingMassWorlds.contains(source) ? targets : massChanged
+        // The copied factor replaces the target's old refresh requirement too.
+        solver.pendingMassWorlds.subtract(targets)
         solver.invalidateMassMatrix(worlds: Set(stale))
     }
 
@@ -1165,7 +1167,8 @@ public final class SteelResidentSolver {
         return SteelResidentSnapshot(
             worlds: worlds, step: solver.stepCounter, time: solver.simulationTime, owner: ObjectIdentifier(self),
             buffers: buffers, failed: worlds.map { failed[$0] },
-            pendingMassRows: Set(worlds.indices.filter { solver.massFactorTimeStep == nil || solver.pendingMassWorlds.contains(worlds[$0]) }),
+            massFactorTimeStep: solver.massFactorTimeStep,
+            pendingMassRows: Set(worlds.indices.filter { solver.pendingMassWorlds.contains(worlds[$0]) }),
             modelKeys: worlds.map(modelKey))
     }
 
@@ -1214,9 +1217,26 @@ public final class SteelResidentSolver {
         for (w, row) in zip(targets, rows) { failed[w] = snapshot.failed[row] }
         let interval = max(options.massMatrixInterval, 1)
         if interval > 1 {
+            guard delta % interval == 0, let factorStep = snapshot.massFactorTimeStep else {
+                solver.invalidateMassMatrix(worlds: Set(targets))
+                return
+            }
+            if targets.count == model.worldCount {
+                solver.massFactorTimeStep = factorStep
+            } else if solver.massFactorTimeStep == nil {
+                // A reset of all worlds invalidates the shared timestamp. Keep
+                // every untouched world pending when restoring valid rows.
+                solver.massFactorTimeStep = factorStep
+                solver.pendingMassWorlds = Set(0..<model.worldCount).subtracting(targets)
+            } else if solver.massFactorTimeStep != factorStep {
+                solver.invalidateMassMatrix(worlds: Set(targets))
+                return
+            } else {
+                solver.pendingMassWorlds.subtract(targets)
+            }
             let changed = Set(massChanged)
             let stale = targets.indices.filter {
-                delta % interval != 0 || snapshot.pendingMassRows.contains(rows[$0]) || changed.contains(targets[$0])
+                snapshot.pendingMassRows.contains(rows[$0]) || changed.contains(targets[$0])
             }
             solver.invalidateMassMatrix(worlds: Set(stale.map { targets[$0] }))
         }
