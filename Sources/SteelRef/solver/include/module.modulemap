@@ -1,0 +1,5 @@
+module SteelRefSolver {
+    header "steel_ref.h"
+    header "steel_ref_internal.h"
+    export *
+}

@@ -124,6 +124,23 @@ final class SteelResidentTests: XCTestCase {
         XCTAssertEqual(world(spread, 1), world(spread, 2))
     }
 
+    func testPartialRestoreAfterTimeStepChangeRefreshesOnlyCopiedFactor() throws {
+        var options = SteelOptions()
+        options.massMatrixInterval = 8
+        let sim = try makeSolver(worlds: 2, options: options)
+        let reference = try makeSolver(worlds: 2, options: options)
+        for solver in [sim, reference] { try solver.run(steps: 5, dt: 1.0 / 120.0) }
+        let snapshot = try sim.snapshot(worlds: [0])
+        // Shift by one whole interval. The phase still matches, but the cached factor
+        // in the snapshot was computed with a different timestep.
+        let undisturbed = try rollout(sim, 8)
+        try sim.restore(snapshot)
+        let actual = try rollout(sim, 1)
+        let expected = try rollout(reference, 9)
+        XCTAssertEqual(world(actual, 0)[0], world(expected, 0)[0])
+        XCTAssertEqual(world(undisturbed + actual, 1), world(expected, 1))
+    }
+
     func testMaskedResetReplaysAndLeavesOthersBitwise() throws {
         let sim = try makeSolver(worlds: 4)
         let reference = try makeSolver(worlds: 4)

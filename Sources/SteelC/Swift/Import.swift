@@ -207,31 +207,18 @@ extension SteelCollisionPipeline {
         binding: RigidContactBinding, model: SteelModel, linkFriction: [Float]?, device: MTLDevice,
         contactPairBudget: Int? = nil
     ) throws {
-        var scene = binding.scene
-        if let linkFriction {
-            var steelOfSceneBody: [Int: Int] = [:]
-            for (steel, body) in binding.bodyTargets.enumerated() { steelOfSceneBody[body] = steel }
-            for c in scene.colliders.indices {
-                if let steel = steelOfSceneBody[scene.colliders[c].body] {
-                    scene.colliders[c].friction = linkFriction[steel]
-                    scene.colliders[c].dynamicFriction = linkFriction[steel]
-                }
-            }
-        }
-        do {
-            let producer = try RigidContactGPUProducer(
-                scene: scene, device: device, maxPairsPerBody: 32, contactPairBudget: contactPairBudget, filter: binding.filter)
+        let scene = SteelCollisionSceneData.sceneWithLinkFriction(from: binding, linkFriction: linkFriction)
+        let producer = try mapCollisionProducerError {
+            let p = try RigidContactGPUProducer(
+                scene: scene, device: device, maxPairsPerBody: 32,
+                contactPairBudget: contactPairBudget, filter: binding.filter)
             if let identities = binding.identities {
-                try producer.configureRigidContactExport(shapes: identities, worldOrigins: binding.worldOrigins)
+                try p.configureRigidContactExport(shapes: identities, worldOrigins: binding.worldOrigins)
             }
-            self.init(
-                producer: producer, bodyTargets: binding.bodyTargets, contactBodyOfShape: model.contactBodyOfShape,
-                patchLeaves: model.contactPatchLeaves, origins: binding.worldOrigins, sources: model.contactShapeSources
-            )
-        } catch let error as CollisionSceneError {
-            throw SteelCError.invalid("collision shapes: \(error)")
-        } catch let error as CollisionConfigurationError {
-            throw SteelCError.invalid("collision shapes: \(error)")
+            return p
         }
+        self.init(
+            producer: producer, bodyTargets: binding.bodyTargets, contactBodyOfShape: model.contactBodyOfShape,
+            patchLeaves: model.contactPatchLeaves, origins: binding.worldOrigins, sources: model.contactShapeSources)
     }
 }

@@ -65,6 +65,8 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     private let contactSlotsPerPair: Int
     private let overflowRowCapacity: Int
     private var library: CollisionShaderLibrary
+    /// Active custom Metal narrow-phase specialization, if any.
+    public private(set) var customNarrowPhase: RigidContactCustomNarrowPhase?
     private var scene: PhysicsScene
     private var policy: CollisionPairPolicy
     private var layout: ContactExportLayout
@@ -206,18 +208,21 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
     public convenience init(
         scene: PhysicsScene, device: MTLDevice? = nil, maxPairsPerBody: Int = 16,
         maxContactPairsPerBody: Int = 12, contactPairBudget: Int? = nil, filter: RigidCollisionFilter = RigidCollisionFilter(),
-        reuseStationaryContacts: Bool = false
+        reuseStationaryContacts: Bool = false,
+        customNarrowPhase: RigidContactCustomNarrowPhase? = nil
     ) throws {
         try self.init(scene: scene, device: device, maxPairsPerBody: maxPairsPerBody,
                       maxContactPairsPerBody: maxContactPairsPerBody, contactPairBudget: contactPairBudget, filter: filter,
-                      exportLayout: nil, reuseStationaryContacts: reuseStationaryContacts)
+                      exportLayout: nil, reuseStationaryContacts: reuseStationaryContacts,
+                      customNarrowPhase: customNarrowPhase)
     }
 
     init(scene: PhysicsScene, device: MTLDevice?, maxPairsPerBody: Int,
          maxContactPairsPerBody: Int, contactPairBudget: Int? = nil, filter: RigidCollisionFilter,
          exportLayout: ContactExportLayout?, reuseStationaryContacts: Bool = false,
          sharedQueue: MTLCommandQueue? = nil, sharedSparseContext: AnyObject? = nil,
-         sharedAssets: SharedAssetsBinding? = nil) throws {
+         sharedAssets: SharedAssetsBinding? = nil,
+         customNarrowPhase: RigidContactCustomNarrowPhase? = nil) throws {
         precondition(maxPairsPerBody > 0, "maxPairsPerBody must be positive")
         precondition(maxContactPairsPerBody > 0, "maxContactPairsPerBody must be positive")
         if let contactPairBudget, contactPairBudget <= 0 {
@@ -273,9 +278,10 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         guard overflowRowCapacity <= Int(Int32.max) - contactPairCapacity * collisionConvexMaxContacts else {
             throw ProducerError.invalidEncoding("contact row arena exceeds Metal indexing")
         }
+        self.customNarrowPhase = customNarrowPhase
         library = try CollisionShaderLibrary.shared(
             device: device, contactSlots: contactSlotsPerPair, predictive: scene.settings.speculativeContactGapMax != nil,
-            meshSDF: meshEnabled)
+            meshSDF: meshEnabled, customNarrowPhase: customNarrowPhase)
         if library.pipeline(CollisionShaderLibrary.pairKernel).threadExecutionWidth != 32 {
             throw ProducerError.invalidEncoding("the pair narrow phase requires a 32-lane SIMD group")
         }
@@ -1380,13 +1386,30 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         resetStationaryContactHistory()
     }
 
+    /// Install or clear a custom Metal narrow-phase specialization between completed queries.
+    /// Reuses all allocated buffers and the base broadphase/export shader library; clears stationary contact history.
+    public func setCustomNarrowPhase(_ specialization: RigidContactCustomNarrowPhase?) throws {
+        guard specialization != customNarrowPhase else { return }
+        try synchronize()
+        let nextLibrary = try CollisionShaderLibrary.shared(
+            device: device, contactSlots: contactSlotsPerPair, predictive: params.predictiveMax >= 0,
+            meshSDF: !meshSDFBuffers.isEmpty, customNarrowPhase: specialization)
+        if nextLibrary.pipeline(CollisionShaderLibrary.pairKernel).threadExecutionWidth != 32 {
+            throw ProducerError.invalidEncoding("the pair narrow phase requires a 32-lane SIMD group")
+        }
+        library = nextLibrary
+        customNarrowPhase = specialization
+        resetStationaryContactHistory()
+    }
+
     /// The speculative look-ahead follows the consumer's substep.
     public func setRigidPredictionGap(_ cap: Float) throws {
         guard cap.isFinite && cap >= 0 else { throw ProducerError.invalidEncoding("invalid speculative contact gap") }
         guard params.predictiveMax != cap else { return }
         try synchronize()
         library = try CollisionShaderLibrary.shared(device: device, contactSlots: contactSlotsPerPair, predictive: true,
-                                                    meshSDF: !meshSDFBuffers.isEmpty)
+                                                    meshSDF: !meshSDFBuffers.isEmpty,
+                                                    customNarrowPhase: customNarrowPhase)
         params.predictiveMax = cap
         uploadBroadphase()
         resetStationaryContactHistory()
@@ -1644,8 +1667,9 @@ public final class RigidContactGPUProducer: RigidContactMetalProducer, RigidCont
         }
         // Every pair but mesh SDF pairs: the shared pair narrow phase, one 32-thread threadgroup
         // per pair.
-        // Primitive-only pairs (no convex hulls, no mesh SDFs) run 1 thread per pair (32 pairs/threadgroup, 16 KB TG SRAM).
-        if hasPrimitiveColliders {
+        // Primitive-only pairs (no convex hulls, no mesh SDFs) and pairs claimed by an injected
+        // `RigidContactCustomNarrowPhase` run 1 thread per pair (32 pairs/threadgroup, 16 KB TG SRAM).
+        if hasPrimitiveColliders || customNarrowPhase != nil {
             encoder.setComputePipelineState(library.pipeline(CollisionShaderLibrary.pairSoloKernel))
             bindNarrowPhase(encoder)
             encoder.setBuffers(

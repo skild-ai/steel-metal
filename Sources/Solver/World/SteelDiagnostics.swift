@@ -4,6 +4,8 @@
 import Metal
 import simd
 import Scene
+import SteelRefBase
+import SteelRefSolver
 
 public struct SteelStageTimings: Sendable, Equatable {
     /// Build from labeled encoder intervals; unknown labels are ignored.
@@ -90,47 +92,52 @@ extension SteelCPUSolver {
         world: Int = 0
     ) -> SteelDebugSnapshot {
         state.preconditionLayout(for: model)
-        let range = steelWorldDofRange(model, world: world)
-        let dofs = range.count
-        let source = rows[world]
-        let count = source.count
-        var types: [Int32] = []
+        precondition((0..<model.worldCount).contains(world), "world out of range")
+        var view = steel_ref_debug_snapshot_view()
+        let handle: OpaquePointer? = withStateView(state, bodyCount: model.bodyCount) { pState in
+            steel_ref_debug_snapshot_capture(refSolver, pState, Int32(world), &view)
+        }
+        defer {
+            if let handle { steel_ref_debug_snapshot_destroy(handle) }
+        }
+        let count = Int(view.row_count)
+        let dofs = Int(view.dof_count)
+        let types: [Int32] = count > 0 && view.row_types != nil
+            ? Array(UnsafeBufferPointer(start: view.row_types, count: count)) : []
         var starts: [SIMD2<Int32>] = []
         var widths: [SIMD2<Int32>] = []
-        var j = [Float](repeating: 0, count: count * dofs)
-        var y = j
-        types.reserveCapacity(count)
         starts.reserveCapacity(count)
         widths.reserveCapacity(count)
-        for row in 0..<count {
-            types.append(source.type[row].rawValue)
-            starts.append(source.blockStart[row])
-            widths.append(source.blockWidth[row])
-            for slot in 0..<2 {
-                let width = Int(source.blockWidth[row][slot])
-                let start = Int(source.blockStart[row][slot])
-                guard width > 0 else { continue }
-                let sourceBase = row * rowStride + slot * blockDofs
-                let targetBase = row * dofs + start - range.lowerBound
-                for k in 0..<width
-                where targetBase + k >= row * dofs
-                    && targetBase + k < (row + 1) * dofs
-                {
-                    j[targetBase + k] = source.J[sourceBase + k]
-                    y[targetBase + k] = source.Y[sourceBase + k]
-                }
+        if count > 0, let pStarts = view.row_block_starts, let pWidths = view.row_block_widths {
+            for r in 0..<count {
+                starts.append(SIMD2(pStarts[r * 2], pStarts[r * 2 + 1]))
+                widths.append(SIMD2(pWidths[r * 2], pWidths[r * 2 + 1]))
             }
         }
+        let matCount = count * dofs
+        let j: [Float] = matCount > 0 && view.jacobian != nil
+            ? Array(UnsafeBufferPointer(start: view.jacobian, count: matCount)) : []
+        let y: [Float] = matCount > 0 && view.response != nil
+            ? Array(UnsafeBufferPointer(start: view.response, count: matCount)) : []
+        let diag: [Float] = count > 0 && view.diagonal != nil
+            ? Array(UnsafeBufferPointer(start: view.diagonal, count: count)) : []
+        let posRhs: [Float] = count > 0 && view.position_rhs != nil
+            ? Array(UnsafeBufferPointer(start: view.position_rhs, count: count)) : []
+        let velRhs: [Float] = count > 0 && view.velocity_rhs != nil
+            ? Array(UnsafeBufferPointer(start: view.velocity_rhs, count: count)) : []
+        let posLambda: [Float] = count > 0 && view.position_impulses != nil
+            ? Array(UnsafeBufferPointer(start: view.position_impulses, count: count)) : []
+        let cVel: [Float] = dofs > 0 && view.constraint_velocities != nil
+            ? Array(UnsafeBufferPointer(start: view.constraint_velocities, count: dofs)) : []
+        let fVel: [Float] = dofs > 0 && view.final_velocities != nil
+            ? Array(UnsafeBufferPointer(start: view.final_velocities, count: dofs)) : []
         return SteelDebugSnapshot(
             rowCount: count, dofCount: dofs,
             rowTypes: types, rowBlockStarts: starts,
             rowBlockWidths: widths, jacobian: j, response: y,
-            diagonal: (0..<count).map { source.diag[$0] },
-            positionRHS: (0..<count).map { source.rhs[$0] },
-            velocityRHS: (0..<count).map { source.rhsUnbiased[$0] },
-            positionImpulses: Array(positionLambdaSnapshot[world].prefix(count)),
-            constraintVelocities: Array(vOut[range]),
-            finalVelocities: Array(state.qd[range]))
+            diagonal: diag, positionRHS: posRhs, velocityRHS: velRhs,
+            positionImpulses: posLambda,
+            constraintVelocities: cVel, finalVelocities: fVel)
     }
 }
 
@@ -325,9 +332,9 @@ extension SteelCPUSolver {
     public var activeFeatures: SteelSolverActiveFeatures {
         steelEvaluateSerialActiveFeatures(
             options: options,
-            pinchBlocksActive: false,
+            pinchBlocksActive: options.pinchBlocks && pinchBlocksInactiveReason == nil,
             pinchBlocksInactiveReason: options.pinchBlocks
-                ? "pinchBlocks is only implemented on the Metal backend"
+                ? pinchBlocksInactiveReason
                 : "disabled by SteelOptions.pinchBlocks = false"
         )
     }

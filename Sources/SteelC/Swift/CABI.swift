@@ -150,27 +150,11 @@ public func steelSimGetBuffer(
     steelCall {
         let simulation = try unbox(sim, SteelSimulation.self)
         guard let out else { throw SteelCError.invalid("out is null") }
-        let view = try simulation.view(Int(id))
-        let count = view.shape.reduce(1, *)
-        var buffer = steel_buffer()
-        buffer.data = view.buffer.contents().advanced(by: view.offset)
-        buffer.byte_length = UInt64(count * 4)
-        buffer.mtl_buffer = Unmanaged.passUnretained(view.buffer as AnyObject).toOpaque()
-        buffer.byte_offset = UInt64(view.offset)
-        buffer.dtype = steel_dtype(STEEL_DTYPE_FLOAT32)
-        buffer.ndim = Int32(view.shape.count)
-        var shape = [Int64](repeating: 0, count: Int(STEEL_MAX_DIMS))
-        var strides = shape
-        var stride: Int64 = 1
-        for axis in view.shape.indices.reversed() {
-            shape[axis] = Int64(view.shape[axis])
-            strides[axis] = stride
-            stride *= Int64(view.shape[axis])
+        if let cpu = simulation.cpu {
+            out.pointee = fillRawSteelBuffer(try cpu.rawView(Int(id)))
+            return
         }
-        buffer.shape = (shape[0], shape[1], shape[2], shape[3])
-        buffer.strides = (strides[0], strides[1], strides[2], strides[3])
-        buffer.writable = view.writable ? 1 : 0
-        out.pointee = buffer
+        out.pointee = fillSteelBuffer(try simulation.view(Int(id)))
     }
 }
 
@@ -271,7 +255,7 @@ public func steelSimBranch(
 ) -> steel_status {
     steelCall {
         let simulation = try unbox(sim, SteelSimulation.self)
-        try simulation.resident.branch(from: Int(source), to: try simulation.indices(targets, count))
+        try simulation.branch(from: Int(source), to: try simulation.indices(targets, count))
     }
 }
 
@@ -285,7 +269,7 @@ public func steelSimSnapshot(
         guard let out else { throw SteelCError.invalid("out is null") }
         out.pointee = nil
         let selected = worlds == nil ? nil : try simulation.indices(worlds, count)
-        out.pointee = box(SteelSnapshot(try simulation.resident.snapshot(worlds: selected)))
+        out.pointee = box(try simulation.snapshot(worlds: selected))
     }
 }
 
@@ -298,15 +282,14 @@ public func steelSimRestore(
         let simulation = try unbox(sim, SteelSimulation.self)
         let held = try unbox(snapshot, SteelSnapshot.self)
         let selected = worlds == nil ? nil : try simulation.indices(worlds, count)
-        try simulation.resident.restore(held.snapshot, worlds: selected)
-        simulation.invalidateEndpoints(in: selected ?? Array(0..<simulation.worlds))
+        try simulation.restore(held, worlds: selected)
     }
 }
 
 @_cdecl("steel_snapshot_world_count")
 public func steelSnapshotWorldCount(_ snapshot: OpaquePointer?) -> UInt64 {
     guard let held = try? unbox(snapshot, SteelSnapshot.self) else { return 0 }
-    return UInt64(held.snapshot.worlds.count)
+    return UInt64(held.worldCount)
 }
 
 @_cdecl("steel_snapshot_destroy")
@@ -684,14 +667,14 @@ public func steelModelGetImportReport(
 
 // MARK: - Heterogeneous Batching
 
-private func fillSteelBuffer(
-    _ view: (buffer: MTLBuffer, offset: Int, shape: [Int], writable: Bool)
+private func fillRawSteelBuffer(
+    _ view: (data: UnsafeMutableRawPointer, mtlBuffer: MTLBuffer?, offset: Int, shape: [Int], writable: Bool)
 ) -> steel_buffer {
     let count = view.shape.reduce(1, *)
     var buffer = steel_buffer()
-    buffer.data = view.buffer.contents().advanced(by: view.offset)
+    buffer.data = view.data
     buffer.byte_length = UInt64(count * 4)
-    buffer.mtl_buffer = Unmanaged.passUnretained(view.buffer as AnyObject).toOpaque()
+    buffer.mtl_buffer = view.mtlBuffer.map { Unmanaged.passUnretained($0 as AnyObject).toOpaque() }
     buffer.byte_offset = UInt64(view.offset)
     buffer.dtype = steel_dtype(STEEL_DTYPE_FLOAT32)
     buffer.ndim = Int32(view.shape.count)
@@ -707,6 +690,18 @@ private func fillSteelBuffer(
     buffer.strides = (strides[0], strides[1], strides[2], strides[3])
     buffer.writable = view.writable ? 1 : 0
     return buffer
+}
+
+private func fillSteelBuffer(
+    _ view: (buffer: MTLBuffer, offset: Int, shape: [Int], writable: Bool)
+) -> steel_buffer {
+    fillRawSteelBuffer((
+        data: view.buffer.contents().advanced(by: view.offset),
+        mtlBuffer: view.buffer,
+        offset: view.offset,
+        shape: view.shape,
+        writable: view.writable
+    ))
 }
 
 @_cdecl("steel_sim_create_heterogeneous")
@@ -812,6 +807,13 @@ public func steelSimBucketBuffer(
     steelCall {
         let simulation = try unbox(sim, SteelSimulation.self)
         guard let out else { throw SteelCError.invalid("out is null") }
+        if let cpu = simulation.cpu {
+            guard bucketIdx == 0 else {
+                throw SteelCError.invalid("bucket index \(bucketIdx) out of range 0..<1")
+            }
+            out.pointee = fillRawSteelBuffer(try cpu.rawView(Int(id)))
+            return
+        }
         let view = try simulation.bucketView(Int(bucketIdx), id: Int(id))
         out.pointee = fillSteelBuffer(view)
     }
@@ -821,5 +823,57 @@ public func steelSimBucketBuffer(
 public func steelSimSetBucketInputs(_ sim: OpaquePointer?, _ enabled: UInt8) -> steel_status {
     steelCall {
         try unbox(sim, SteelSimulation.self).setBucketInputs(enabled != 0)
+    }
+}
+
+// MARK: - Compilation & Backend Queries
+
+@_cdecl("steel_sim_compile")
+public func steelSimCompile(
+    _ sim: OpaquePointer?,
+    _ options: UnsafePointer<steel_compile_options>?,
+    _ outReport: UnsafeMutablePointer<steel_compile_report>?
+) -> steel_status {
+    steelCall {
+        let simulation = try unbox(sim, SteelSimulation.self)
+        var resolved = steel_compile_options()
+        if let options {
+            resolved = options.pointee
+        } else {
+            steel_compile_options_init(&resolved)
+        }
+        let report = try simulation.compile(options: resolved)
+        outReport?.pointee = report
+    }
+}
+
+@_cdecl("steel_sim_clear_compiled")
+public func steelSimClearCompiled(_ sim: OpaquePointer?) -> steel_status {
+    steelCall {
+        try unbox(sim, SteelSimulation.self).clearCompiled()
+    }
+}
+
+@_cdecl("steel_sim_get_backend")
+public func steelSimGetBackend(
+    _ sim: OpaquePointer?,
+    _ outBackend: UnsafeMutablePointer<steel_backend>?
+) -> steel_status {
+    steelCall {
+        let simulation = try unbox(sim, SteelSimulation.self)
+        guard let outBackend else { throw SteelCError.invalid("out_backend is null") }
+        outBackend.pointee = simulation.activeBackend
+    }
+}
+
+@_cdecl("steel_sim_last_step_used_compiled")
+public func steelSimLastStepUsedCompiled(
+    _ sim: OpaquePointer?,
+    _ outUsed: UnsafeMutablePointer<Int32>?
+) -> steel_status {
+    steelCall {
+        let simulation = try unbox(sim, SteelSimulation.self)
+        guard let outUsed else { throw SteelCError.invalid("out_used is null") }
+        outUsed.pointee = simulation.lastStepUsedCompiled ? 1 : 0
     }
 }

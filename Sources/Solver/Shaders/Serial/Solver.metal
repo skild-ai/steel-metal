@@ -7183,7 +7183,7 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
 #endif
                            uint2 tid [[thread_position_in_grid]],
                            uint lid [[thread_index_in_threadgroup]]) {
-#if !STEEL_DEVICE_DYNAMICS_SCRATCH && STEEL_BLOCK_DOFS > 16 && STEEL_BLOCK_DOFS <= 64
+#if !STEEL_COMPILED_SPARSE_RESPONSE && !STEEL_DEVICE_DYNAMICS_SCRATCH && STEEL_BLOCK_DOFS > 16 && STEEL_BLOCK_DOFS <= 64
     threadgroup float tgY[32 * BLOCK_DOFS];
     threadgroup float* yBuf = tgY + lid * BLOCK_DOFS;
 #if STEEL_HAS_CLOSURE_DIRECT && !STEEL_RECORD_PULLBACK && !STEEL_FACTOR_ROWS && !STEEL_COUPLED_MODE
@@ -7259,6 +7259,8 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
         // response M^-1 J^T is y = L^-1 z.
 #if STEEL_DEVICE_DYNAMICS_SCRATCH
         device float* y = responseScratch + slotIdx * BLOCK_DOFS;
+#elif STEEL_COMPILED_SPARSE_RESPONSE
+        float y[STEEL_COMPILED_MAX_ART_DOF];
 #elif STEEL_BLOCK_DOFS > 16 && STEEL_BLOCK_DOFS <= 64
         threadgroup float* y = yBuf;
 #else
@@ -7317,7 +7319,12 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
                 if (firstTangent && !prescribed) {
                     const device float* Jnext =
                         rowJ + steel_row_slot(gi + 1, P.worldCount) * ROW_STRIDE + slot * BLOCK_DOFS;
-#if !STEEL_DEVICE_DYNAMICS_SCRATCH && STEEL_BLOCK_DOFS > 16 && STEEL_BLOCK_DOFS <= 64
+#if STEEL_COMPILED_SPARSE_RESPONSE && !STEEL_DEVICE_DYNAMICS_SCRATCH
+                    float yNext[STEEL_COMPILED_MAX_ART_DOF];
+                    for (int k = 0; k < n; k++)
+                        yNext[k] = Jnext[k];
+                    tangentCross += steel_compiled_sparse_backsolve_pair(art, L, y, yNext);
+#elif !STEEL_DEVICE_DYNAMICS_SCRATCH && STEEL_BLOCK_DOFS > 16 && STEEL_BLOCK_DOFS <= 64
                     for (int k = 0; k < n; k++)
                         yNext[k] = Jnext[k];
                     for (int r = n - 1; r >= 0; r--) {
@@ -7360,6 +7367,9 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
             }
         }
 #endif
+#if STEEL_COMPILED_SPARSE_RESPONSE && !STEEL_DEVICE_DYNAMICS_SCRATCH
+        int firstNz = steel_compiled_sparse_backsolve(art, L, y);
+#else
         int firstNz = n;
         for (int r = n - 1; r >= 0; r--) {
             if (y[r] == 0.0f)
@@ -7370,6 +7380,7 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
             for (int k = 0; k < r; k++)
                 y[k] -= L[r * n + k] * yr;
         }
+#endif
 #if STEEL_FACTOR_ROWS
         // At most the two bodies' ancestor chains: the host sizes BLOCK_DOFS
         // for them (SteelMetalSolver.rowBlockDofs). Keep the diagonal formula
@@ -7383,12 +7394,16 @@ kernel void steel_response(constant Params& P [[buffer(0)]],
         }
 #endif
         if (needsPhysicalY) {
+#if STEEL_COMPILED_SPARSE_RESPONSE && !STEEL_DEVICE_DYNAMICS_SCRATCH
+            steel_compiled_sparse_fwsolve(art, L, y, firstNz);
+#else
             for (int r = firstNz; r < n; r++) {
                 float sv = y[r];
                 for (int k = firstNz; k < r; k++)
                     sv -= L[r * n + k] * y[k];
                 y[r] = sv / L[r * n + r];
             }
+#endif
             const device float* Jnext =
                 firstTangent ? (rowJ + steel_row_slot(gi + 1, P.worldCount) * ROW_STRIDE + slot * BLOCK_DOFS) : nullptr;
 #if STEEL_COUPLED_MODE

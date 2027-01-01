@@ -14,9 +14,9 @@ The editor fetches the 29-DOF G1 model and its meshes from Newton Assets at revi
 
 ## Newton
 
-`Sources/Collision/NarrowPhase/CPU/ConvexNarrowPhase.swift` and the generic convex path in
+`Sources/SteelRef/collision/src/convex_narrowphase.cpp` and the generic convex path in
 `Sources/Collision/Shaders/NarrowPhase/SupportMapping.metal` and
-`Sources/Collision/Shaders/NarrowPhase/PackedNarrowPhase.metal` are altered Swift and Metal
+`Sources/Collision/Shaders/NarrowPhase/PackedNarrowPhase.metal` are altered C++ and Metal
 implementations inspired by the support mapping, MPR, GJK simplex, and contact manifold
 implementations in Newton commit `37b75a212112cebc35bdbfb521357b8a2900d6be`, plus centered-box MPR
 support from commit `8e2f385a`:
@@ -28,24 +28,26 @@ support from commit `8e2f385a`:
 - `newton/_src/geometry/collision_convex.py`
 
 `Sources/Collision/Shaders/NarrowPhase/MeshContacts.metal`,
-`Sources/Collision/NarrowPhase/CPU/MeshSDFNarrowPhase.swift`, and the icosahedron reduction normals in
-`Sources/Collision/Upload/CollisionGPUTypes.swift` are altered Metal and Swift implementations
+`Sources/SteelRef/collision/src/mesh_sdf_narrowphase.cpp`, and the icosahedron reduction normals in
+`Sources/Collision/Upload/CollisionGPUTypes.swift` are altered Metal, C++, and Swift implementations
 inspired by Newton's `newton/_src/geometry/sdf_contact.py`, `contact_reduction.py`, and
 `narrow_phase.py`.
 
-`Sources/Solver/Shaders/Shared/GyroscopicVelocity.metal` is a port of `_gyroscopic_velocity`
-in Newton's `newton/_src/solvers/steel/kernels.py`.
+`Sources/Solver/Shaders/Shared/GyroscopicVelocity.metal` and
+`Sources/SteelRef/solver/include/steel_ref/dynamics/free_rotation.hpp` are ports of
+`_gyroscopic_velocity` in Newton's `newton/_src/solvers/steel/kernels.py`.
 
 `Sources/Solver/Dynamics/Articulation/SteelRodMaterial.swift`,
+`Sources/SteelRef/solver/include/steel_ref/dynamics/rod_material.hpp`,
 `Sources/Solver/Shaders/Shared/RodMaterial.metal`, and
 `Sources/Solver/Shaders/Serial/RodTree.metal` are ports of
 `newton/_src/solvers/steel/rod.py` and `newton/_src/solvers/steel/rod_tree.py`
 from Newton commit `0d6555b17` (`skild-ai/newton#58`).
 
 `Sources/Solver/Constraints/ClosureDirect/SteelClosureDirectPlan.swift`,
-`Sources/Solver/Constraints/ClosureDirect/SteelCPUClosureDirect.swift`,
+`Sources/SteelRef/solver/src/closures_and_direct.cpp`,
 `Sources/Solver/Constraints/ClosureDirect/SteelMetalClosureDirect.swift`, and
-`Sources/Solver/Shaders/Serial/ClosureDirect.metal` are Swift and Metal ports of the
+`Sources/Solver/Shaders/Serial/ClosureDirect.metal` are Swift, C++, and Metal ports of the
 sparse direct loop-closure solver (`closure_direct_symbolic.py`, `closure_direct_sparse.py`,
 `closure_direct_sweep.py`) and closure eigenbasis / singular-gap safeguards from Newton
 commit `a43b52fbfac1bfc9d7ab3af41cf7425d0f03540e`.
@@ -64,7 +66,10 @@ specific language governing permissions and limitations under the License.
 ## Jitter Physics 2
 
 Newton's MPR, GJK simplex solver, and multi-contact manifold implementation are
-based on Jitter Physics 2. This Swift implementation preserves that attribution.
+based on Jitter Physics 2. The C++ and Metal implementations in
+`Sources/SteelRef/collision/src/convex_narrowphase.cpp`,
+`Sources/Collision/Shaders/NarrowPhase/SupportMapping.metal`, and
+`Sources/Collision/Shaders/NarrowPhase/PackedNarrowPhase.metal` preserve that attribution.
 
 Copyright (c) Thorben Linneweber.
 
@@ -112,7 +117,7 @@ the following restrictions:
 ## avbd-demo3d
 
 The oriented-box separating-axis test, face clipping and edge-edge contacts in
-`Sources/Collision/NarrowPhase/CPU/AnalyticNarrowPhase.swift` are an altered port of `collide.cpp` in
+`Sources/SteelRef/collision/src/analytic_narrowphase.cpp` are an altered port of `collide.cpp` in
 avbd-demo3d (<https://github.com/savant117/avbd-demo3d>).
 
 MIT License

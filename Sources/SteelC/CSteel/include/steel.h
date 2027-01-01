@@ -102,6 +102,13 @@
  * steel_sim_create_heterogeneous, steel_sim_is_homogeneous, steel_sim_world_offsets,
  * steel_sim_bucket_count, steel_sim_bucket_info, steel_sim_bucket_buffer, and
  * steel_sim_set_bucket_inputs.
+ *
+ * Version 14 (from 13): added selectable execution backends (steel_backend:
+ * STEEL_BACKEND_AUTO, STEEL_BACKEND_METAL, STEEL_BACKEND_CPU) via steel_sim_desc.backend
+ * and steel_sim_get_backend; added one-call kernel auto-compilation API
+ * (steel_compile_mode, steel_compile_strategy, steel_compile_cache_tier,
+ * steel_compile_options, steel_compile_options_init, steel_compile_report,
+ * steel_sim_compile, steel_sim_clear_compiled, steel_sim_last_step_used_compiled).
  * Recompile C clients and check steel_abi_version() before initializing any descriptors.
  */
 #ifndef STEEL_H
@@ -115,7 +122,7 @@ extern "C" {
 #endif
 
 /* See the version history above. */
-#define STEEL_ABI_VERSION 13u
+#define STEEL_ABI_VERSION 14u
 
 typedef int32_t steel_status;
 enum {
@@ -399,6 +406,13 @@ enum { STEEL_FRICTION_PRESET = 0, STEEL_FRICTION_PATCH = 1, STEEL_FRICTION_POINT
 typedef int32_t steel_solve_mode;
 enum { STEEL_SOLVE_SERIAL = 0, STEEL_SOLVE_COLORED = 1 };
 
+typedef int32_t steel_backend;
+enum {
+    STEEL_BACKEND_AUTO  = 0, /* Metal GPU when available, else CPU reference */
+    STEEL_BACKEND_METAL = 1, /* Metal GPU (serial, batched, or colored) */
+    STEEL_BACKEND_CPU   = 2  /* C/C++20 SteelRef CPU reference solver */
+};
+
 typedef struct steel_sim_desc {
     uint32_t struct_size;
     uint32_t worlds;     /* independent replicas of the model */
@@ -450,6 +464,7 @@ typedef struct steel_sim_desc {
        preset's 0, which factors H itself, as Newton does. Finite, >= 0. */
     float mass_matrix_relative_load;
     int32_t pinch_blocks; /* -1 inherits, 0 disables, 1 enables */
+    steel_backend backend; /* STEEL_BACKEND_AUTO (default), METAL, or CPU */
 } steel_sim_desc;
 
 /* Defaults: 1 world, dt 1/240, serial solve mode, auto contact response, default options,
@@ -610,7 +625,8 @@ steel_status steel_sim_step_encoded(steel_sim* sim, uint32_t substeps, uint32_t 
    not read outputs or write inputs: queued steps read the inputs when they
    execute. Per-step inputs therefore go through steel_sim_bind_device_input,
    whose copy is part of the step. Time and substep count advance at once;
-   world failures are reported by the synchronization. */
+   world failures are reported by the synchronization.
+   Only supported on the Metal backend; returns STEEL_ERROR_UNSUPPORTED on CPU. */
 steel_status steel_sim_step_async(steel_sim* sim, uint32_t substeps);
 
 /* Wait for queued steps and report their outcome as steel_sim_step would
@@ -868,6 +884,74 @@ steel_status steel_sim_bucket_buffer(
    stepping skips unified control scatter so writes to per-bucket control buffers are preserved;
    when enabled == 0, non-aliased per-bucket input views are read-only. */
 steel_status steel_sim_set_bucket_inputs(steel_sim* sim, uint8_t enabled);
+
+/* ----------------------------------------------------------- compilation --- */
+
+typedef int32_t steel_compile_mode;
+enum {
+    STEEL_COMPILE_MODE_AUTO           = 0,
+    STEEL_COMPILE_MODE_FULL_STEP      = 1,
+    STEEL_COMPILE_MODE_DYNAMICS_STAGE = 2,
+    STEEL_COMPILE_MODE_DISABLED       = 3
+};
+
+typedef int32_t steel_compile_strategy;
+enum {
+    STEEL_COMPILE_STRATEGY_FALLBACK_GENERAL = 0,
+    STEEL_COMPILE_STRATEGY_FULL_STEP        = 1,
+    STEEL_COMPILE_STRATEGY_DYNAMICS_STAGE   = 2,
+    STEEL_COMPILE_STRATEGY_STAGED_DYNAMICS  = 3,
+    STEEL_COMPILE_STRATEGY_CPU_BAKED        = 4
+};
+
+typedef int32_t steel_compile_cache_tier;
+enum {
+    STEEL_COMPILE_CACHE_NONE    = 0,
+    STEEL_COMPILE_CACHE_MEMORY  = 1,
+    STEEL_COMPILE_CACHE_ARCHIVE = 2,
+    STEEL_COMPILE_CACHE_COLD    = 3
+};
+
+typedef struct steel_compile_options {
+    uint32_t struct_size;
+    steel_compile_mode mode;
+    int32_t verify;             /* nonzero: run differential verification gate (default 1) */
+    float verify_tolerance;     /* max abs error tolerance (default 2e-3f) */
+    uint32_t verify_steps;      /* verification steps (default 2) */
+    int32_t allow_fallback;     /* nonzero: fall back to general backend on verification failure/ineligibility (default 1) */
+    int32_t loop_rolled_pgs;    /* nonzero: roll PGS loop in Metal full-step (default 1) */
+    int32_t schedule_live_range;/* nonzero: live-range register scheduler (default 1) */
+    const char* cache_dir;      /* optional UTF-8 directory path for persistent MTLBinaryArchive cache; NULL = default */
+} steel_compile_options;
+void steel_compile_options_init(steel_compile_options* options);
+
+typedef struct steel_compile_report {
+    uint32_t struct_size;
+    steel_compile_strategy strategy;
+    steel_compile_cache_tier cache_tier;
+    steel_backend backend;
+    uint32_t dofs_per_world;
+    uint32_t world_count;
+    double compile_ms;
+    int32_t verification_passed;
+    float max_error;
+    int32_t injected;
+    int32_t rolled_pgs;
+} steel_compile_report;
+
+/* Trace, compile, verify, and inject specialized solver kernels for `sim`.
+   `options` may be NULL to use defaults from steel_compile_options_init.
+   `out_report` may be NULL if the caller does not need diagnostic details. */
+steel_status steel_sim_compile(steel_sim* sim, const steel_compile_options* options, steel_compile_report* out_report);
+
+/* Remove any compiled kernel hooks and revert `sim` to the general solver. */
+steel_status steel_sim_clear_compiled(steel_sim* sim);
+
+/* Query the resolved active execution backend (STEEL_BACKEND_METAL or STEEL_BACKEND_CPU). */
+steel_status steel_sim_get_backend(const steel_sim* sim, steel_backend* out_backend);
+
+/* Query whether the most recent step executed a compiled/specialized kernel (nonzero = yes). */
+steel_status steel_sim_last_step_used_compiled(const steel_sim* sim, int32_t* out_used);
 
 #ifdef __cplusplus
 }

@@ -1,0 +1,4 @@
+module SteelRefCollision {
+    header "steel_ref_collision.h"
+    export *
+}

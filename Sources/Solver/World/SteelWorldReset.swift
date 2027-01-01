@@ -4,6 +4,8 @@
 import Foundation
 import Metal
 import Scene
+import SteelRefBase
+import SteelRefSolver
 
 // Masked solver-history reset, Newton's `SolverSteel.reset(state, world_mask)`.
 // The caller writes the state of the selected
@@ -105,61 +107,11 @@ extension SteelCPUSolver: SteelMaskedResettableSolver {
     }
 
     func applyHistoryReset(_ mask: SteelWorldResetMask, explicitMask: Bool) {
-        let worlds = mask.selectedWorlds
-        guard !worlds.isEmpty else { return }
-        invalidateMassMatrix(worlds: worlds)
-        frictionPatchHistory = frictionPatchHistory.filter { !worlds.contains($0.key.world) }
-        let rowsPerPair = SteelWarmLayout.rowsPerPair
-        let contactsPerPair = SteelWarmLayout.contactsPerPair
-        func clearPair(_ identity: Int) {
-            for i in identity * rowsPerPair..<(identity + 1) * rowsPerPair { warmLambda[i] = 0 }
-            if !warmContactNormals.isEmpty {
-                for i in identity * contactsPerPair..<(identity + 1) * contactsPerPair { warmContactNormals[i] = .zero }
-            }
+        _ = explicitMask
+        let raw = mask.rawMask.map { UInt8($0 ? 1 : 0) }
+        raw.withUnsafeBufferPointer { p in
+            _ = steel_ref_reset_history_masked(refSolver, p.baseAddress, Int32(raw.count))
         }
-        for p in pairBodyA.indices where worlds.contains(model.pairWorld(pairBodyA[p], pairBodyB[p])) {
-            nativeFeatureSlots[p] = SteelContactFeatureSlots()
-            clearPair(p)
-        }
-        for (key, identity) in externalPairIdentity where worlds.contains(Int(key.world)) {
-            clearPair(identity)
-            externalPairIdentity[key] = nil
-            externalPairKeyByIdentity[identity] = nil
-            externalFeatureSlots[identity] = SteelContactFeatureSlots()
-        }
-        let closureBase = contactPairWarmCapacity * rowsPerPair
-        for w in worlds {
-            constraintOverflow[w] = false
-            for c in Int(model.closureWorldStart[w])..<Int(model.closureWorldStart[w + 1]) {
-                closureBroken[c] = false
-                for i in 0..<6 { warmLambda[closureBase + c * 6 + i] = 0 }
-                if c < dahlClosureInitialized.count {
-                    dahlClosureInitialized[c] = false
-                    dahlClosureStrain[c] = .zero
-                    dahlClosureStress[c] = .zero
-                }
-            }
-            for i in 0..<capacity.maxRowsPerWorld {
-                rows[w].lambda[i] = 0
-                positionLambdaSnapshot[w][i] = 0
-            }
-        }
-        for art in 0..<model.articulationCount where worlds.contains(Int(model.articulationWorld[art])) {
-            if art < carriedValid.count {
-                carriedValid[art] = false
-            }
-            if !dahlJointInitialized.isEmpty {
-                for j in Int(model.articulationJointStart[art])..<Int(model.articulationJointStart[art + 1]) where j < dahlJointInitialized.count {
-                    dahlJointInitialized[j] = false
-                    dahlJointStrain[j] = .zero
-                    dahlJointStress[j] = .zero
-                }
-            }
-        }
-        if mask.includesGlobal {
-            constraintOverflow[model.worldCount] = false
-        }
-        if mask.isAllLocalWorlds { previousWarmDt = nil }
     }
 }
 

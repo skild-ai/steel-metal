@@ -24,39 +24,38 @@ struct SteelCollisionGeometry {
     }
 }
 
-/// The producer and the solver-side maps of one sim's collision scene.
-struct SteelCollisionPipeline {
-    let producer: RigidContactGPUProducer
-    /// Producer body of every Steel body, world-major.
+/// Map collision-scene configuration failures to C invalid-argument errors.
+func mapCollisionProducerError<T>(_ body: () throws -> T) throws -> T {
+    do {
+        return try body()
+    } catch let error as CollisionSceneError {
+        throw SteelCError.invalid("collision shapes: \(error)")
+    } catch let error as CollisionConfigurationError {
+        throw SteelCError.invalid("collision shapes: \(error)")
+    }
+}
+
+/// Shared `PhysicsScene` and identity-map construction used by both Metal (`RigidContactGPUProducer`)
+/// and CPU (`RigidContactCPUProducer`) external collision pipelines.
+struct SteelCollisionSceneData {
+    let scene: PhysicsScene
+    let filter: RigidCollisionFilter
+    let identities: [RigidContactShapeIdentity]
     let bodyTargets: [Int]
-    /// Collider (shape id) -> Steel body of its world, -1 for the ground.
     let contactBodyOfShape: [Int32]
-    let origins: [F3]
-    let sources: [Int]
     let patchLeaves: [SteelContactPatchLeaf]
 
     init(
-        producer: RigidContactGPUProducer, bodyTargets: [Int], contactBodyOfShape: [Int32],
-        patchLeaves: [SteelContactPatchLeaf], origins: [F3], sources: [Int]
+        builder: SteelCollisionGeometry,
+        worlds: Int,
+        dt: Float,
+        margin: Float,
+        linkFriction: [Float]?,
+        name: String
     ) {
-        self.origins = origins; self.sources = sources
-        self.patchLeaves = patchLeaves
-        self.producer = producer
-        self.bodyTargets = bodyTargets
-        self.contactBodyOfShape = contactBodyOfShape
-    }
-
-    /// One scene holds every world: per world one body per link with its
-    /// shapes (shape id = model-wide shape index, world = w), a link never
-    /// colliding with its parent; the ground is shared by all worlds.
-    init(
-        builder: SteelCollisionGeometry, worlds: Int, dt: Float, margin: Float, linkFriction: [Float]?,
-        device: MTLDevice, contactPairBudget: Int? = nil
-    ) throws {
-        origins = Array(repeating: .zero, count: worlds); sources = []
         let links = builder.links, shapes = builder.shapes
         let perWorld = links.count
-        var scene = PhysicsScene(name: "steel-c")
+        var scene = PhysicsScene(name: name)
         scene.settings.dt = dt
         scene.settings.collisionMargin = margin
         // The built-in narrow phase averages both coefficients.
@@ -100,7 +99,8 @@ struct SteelCollisionPipeline {
                         localPosition: position, localRotation: rotation, shape: kind,
                         convexAssetID: nil, collisionGroup: shape.group)
                 }
-                scene.colliders[scene.colliders.count - 1].isInfinitePlane = shape.type == steel_shape_type(STEEL_SHAPE_PLANE)
+                scene.colliders[scene.colliders.count - 1].isInfinitePlane =
+                    shape.type == steel_shape_type(STEEL_SHAPE_PLANE)
                     && shape.size.x == 0 && shape.size.y == 0
                 scene.colliders[scene.colliders.count - 1].contactGap = shape.contactGap
                 scene.colliders[scene.colliders.count - 1].surfaceMargin = shape.surfaceMargin
@@ -130,22 +130,77 @@ struct SteelCollisionPipeline {
                 excludedShapePairs.append(SIMD2(Int32(base + pair.0), Int32(base + pair.1)))
             }
         }
-        let filter = RigidCollisionFilter(excludedShapePairs: excludedShapePairs)
-        do {
-            producer = try RigidContactGPUProducer(scene: scene, device: device, maxPairsPerBody: 32, contactPairBudget: contactPairBudget, filter: filter)
-            try producer.configureRigidContactExport(
-                shapes: identities,
-                worldOrigins: Array(repeating: .zero, count: worlds))
-        } catch let error as CollisionSceneError {
-            throw SteelCError.invalid("collision shapes: \(error)")
-        } catch let error as CollisionConfigurationError {
-            throw SteelCError.invalid("collision shapes: \(error)")
-        }
-        bodyTargets = Array(0..<(worlds * perWorld))
-        contactBodyOfShape = contactBodies
-        patchLeaves = identities.enumerated().compactMap { i, identity in
+        self.scene = scene
+        self.filter = RigidCollisionFilter(excludedShapePairs: excludedShapePairs)
+        self.identities = identities
+        self.bodyTargets = Array(0..<(worlds * perWorld))
+        self.contactBodyOfShape = contactBodies
+        self.patchLeaves = identities.enumerated().compactMap { i, identity in
             guard identity.world <= 0 else { return nil }
             return SteelContactPatchLeaf(scene.colliders[i], in: scene, owner: contactBodies[Int(identity.shape)])
         }
+    }
+
+    static func sceneWithLinkFriction(from binding: RigidContactBinding, linkFriction: [Float]?) -> PhysicsScene {
+        var scene = binding.scene
+        if let linkFriction {
+            var steelOfSceneBody: [Int: Int] = [:]
+            for (steel, body) in binding.bodyTargets.enumerated() { steelOfSceneBody[body] = steel }
+            for c in scene.colliders.indices {
+                if let steel = steelOfSceneBody[scene.colliders[c].body] {
+                    scene.colliders[c].friction = linkFriction[steel]
+                    scene.colliders[c].dynamicFriction = linkFriction[steel]
+                }
+            }
+        }
+        return scene
+    }
+}
+
+/// The producer and the solver-side maps of one sim's collision scene.
+struct SteelCollisionPipeline {
+    let producer: RigidContactGPUProducer
+    /// Producer body of every Steel body, world-major.
+    let bodyTargets: [Int]
+    /// Collider (shape id) -> Steel body of its world, -1 for the ground.
+    let contactBodyOfShape: [Int32]
+    let origins: [F3]
+    let sources: [Int]
+    let patchLeaves: [SteelContactPatchLeaf]
+
+    init(
+        producer: RigidContactGPUProducer, bodyTargets: [Int], contactBodyOfShape: [Int32],
+        patchLeaves: [SteelContactPatchLeaf], origins: [F3], sources: [Int]
+    ) {
+        self.origins = origins; self.sources = sources
+        self.patchLeaves = patchLeaves
+        self.producer = producer
+        self.bodyTargets = bodyTargets
+        self.contactBodyOfShape = contactBodyOfShape
+    }
+
+    /// One scene holds every world: per world one body per link with its
+    /// shapes (shape id = model-wide shape index, world = w), a link never
+    /// colliding with its parent; the ground is shared by all worlds.
+    init(
+        builder: SteelCollisionGeometry, worlds: Int, dt: Float, margin: Float, linkFriction: [Float]?,
+        device: MTLDevice, contactPairBudget: Int? = nil
+    ) throws {
+        let built = SteelCollisionSceneData(
+            builder: builder, worlds: worlds, dt: dt, margin: margin,
+            linkFriction: linkFriction, name: "steel-c")
+        let gpuProducer = try mapCollisionProducerError {
+            let p = try RigidContactGPUProducer(
+                scene: built.scene, device: device, maxPairsPerBody: 32,
+                contactPairBudget: contactPairBudget, filter: built.filter)
+            try p.configureRigidContactExport(
+                shapes: built.identities,
+                worldOrigins: Array(repeating: .zero, count: worlds))
+            return p
+        }
+        self.init(
+            producer: gpuProducer, bodyTargets: built.bodyTargets,
+            contactBodyOfShape: built.contactBodyOfShape, patchLeaves: built.patchLeaves,
+            origins: Array(repeating: .zero, count: worlds), sources: [])
     }
 }

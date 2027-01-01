@@ -89,15 +89,89 @@ public typealias SteelMetalContactStream = Scene.RigidContactMetalStream
 /// so command overhead amortizes across the batch. Numerics mirror
 /// `SteelCPUSolver` (the oracle); parity is enforced by tests.
 public final class SteelMetalSolver {
-    public internal(set) var model: SteelModel { didSet { modelRevision &+= 1 } }
+    public internal(set) var model: SteelModel {
+        didSet {
+            modelRevision &+= 1
+            factorBufferZeroedForCompiled = false
+        }
+    }
+    /// Optional Metal pipeline specialization hooks (fused dynamics / full-step injection).
+    package var specializationHooks: SteelMetalSpecializationHooks? {
+        didSet { factorBufferZeroedForCompiled = false }
+    }
+    /// True when `bL` was zero-filled on the GPU before sparse-`L` compiled dynamics ran and
+    /// has not been overwritten by general dynamics or invalidated since.
+    var factorBufferZeroedForCompiled = false
+    /// True when the most recent `encodeStep` executed an injected `SteelMetalDynamicsEncoder`.
+    public internal(set) var lastStepUsedSpecializedDynamics = false
+    /// True when the most recent substep executed an injected specialized `steel_response` pipeline.
+    public internal(set) var lastStepUsedSpecializedResponse = false
+    /// True when the most recent substep executed an injected specialized `steel_gs_solve` pipeline.
+    public internal(set) var lastStepUsedSpecializedGsSolve = false
+    /// True when the most recent `run(...)` executed an installed `compiledFullStepHook`.
+    public internal(set) var lastRunUsedSpecializedFullStep = false
+    private var specializedConstraintLibraryBuilder: ((String, Int?, Bool?) throws -> MTLLibrary)?
+    private let usesDeviceDynamicsScratch: Bool
+
+    /// True when `bBodySpeed` was allocated with 7 floats/body for predictive speculative contacts.
+    var predictsContactsForDynamics: Bool {
+        predictContactsKernel != nil
+            && bBodySpeed.length >= model.bodyCount * 7 * MemoryLayout<Float>.stride
+    }
+
+    /// Snapshot of runtime state and compiled shader layout for `SolverTools`.
+    package var compilationProfile: SteelMetalCompilationProfile {
+        SteelMetalCompilationProfile(
+            worldLanes: worldLanes,
+            serialWorldDofs: serialWorldDofs,
+            colorGroups: colorGroups,
+            longestFactorRow: longestFactorRow,
+            factorRows: factorRows,
+            closureScratchBytes: closureScratchBytes,
+            maxWorldDofs: maxWorldDofs,
+            usesCompactRows: usesCompactRows,
+            usesDeviceDynamicsScratch: usesDeviceDynamicsScratch,
+            predictsContacts: predictsContactsForDynamics,
+            hasJointFrictionLoad: hasJointFrictionLoad,
+            hasPrescribedMotion: hasPrescribedMotion,
+            hasRodTree: rodTree != nil,
+            hasClosureMotion: bClosureMotion != nil,
+            hadSleepEnabledDuringRun: hadSleepEnabled,
+            hasRecordingTape: recordingTape != nil,
+            hasConstraintSolutionTape: constraintSolutionTape != nil,
+            usesBodyWrenches: readsBodyWrenches,
+            hasNonUniformGravityState: gravityState.usesAuthored || !gravityState.worldOverrides.isEmpty,
+            canBuildSpecializedConstraintLibrary: specializedConstraintLibraryBuilder != nil,
+            maxRowsPerWorld: capacity.maxRowsPerWorld,
+            constraintFamilies: capacity.constraintFamilies)
+    }
+
+    /// Recompile the solver's constraint-stage Metal library with optional sparse-response helpers
+    /// and/or `STEEL_WORLD_LANES` / `STEEL_DEVICE_SOLVE_LAMBDAS` overrides.
+    package func makeSpecializedConstraintLibrary(
+        extraHeader: String = "",
+        worldLanesOverride: Int? = nil,
+        deviceSolveLambdasOverride: Bool? = nil
+    ) throws -> MTLLibrary? {
+        try specializedConstraintLibraryBuilder?(
+            extraHeader, worldLanesOverride, deviceSolveLambdasOverride)
+    }
     /// Counts changes to `model`.
-    private(set) var modelRevision = 0
+    public internal(set) var modelRevision = 0
+    /// Read-only revision token for external compiled-kernel caches and invalidation hooks.
+    public var currentModelRevision: Int { modelRevision }
+    /// Number of built-in dynamic body-body candidate pairs in this solver.
+    public var builtInPairCount: Int { pairCount }
+    /// Optional compiled full-step kernel hook for contact-free batched runs on `SteelMetalSolver`.
+    /// Returning `true` encodes all `steps` in the hook; returning `false` falls back cleanly.
+    public var compiledFullStepHook: ((SteelMetalCompiledFullStepContext) -> Bool)?
     /// Frames of bodies whose mass properties were edited, in the edits' frame (`setBodyMassProperties`).
     var authoredBodyFrames: [Int: SteelAuthoredBodyFrames] = [:]
     public let capacity: SteelCapacity
     public let contactStorage: SteelContactStorage
     var hasJointPositionLimits: Bool
     let hasCompiledVelocityPrescale: Bool
+    let hasJointFrictionLoad: Bool
     let hasCompiledPassiveMaterial, hasCompiledLimitedDrive: Bool
     var usesBodyCorrectionLimits: Bool
     var usesPassiveMaterial: Bool
@@ -620,7 +694,7 @@ public final class SteelMetalSolver {
 
     let maxRows: Int
     /// Where each articulation's factor starts in `bL`.
-    var artLStartHost: [Int] = []
+    package var artLStartHost: [Int] = []
     /// Whether rows are kept in factor coordinates (Z = J L^-1 in `bRowY`, the solve's velocity
     /// w = L qd): the immediate response, unless the linked flow or contact trees, which read the
     /// response M^-1 J^T, are compiled in.
@@ -724,9 +798,9 @@ public final class SteelMetalSolver {
     var bQ, bQd, bControls: MTLBuffer
     // Direct control views may be written again after any upload.
     var readsBodyWrenches = false
-    var bBodyQ, bBodyComWorld, bArtOrigin: MTLBuffer
-    var bJointS, bBodyIs, bQdWork, bVHat, bVOut, bVSnap, bL: MTLBuffer
-    var bBodySpeed: MTLBuffer
+    package var bBodyQ, bBodyComWorld, bArtOrigin: MTLBuffer
+    package var bJointS, bBodyIs, bQdWork, bVHat, bVOut, bVSnap, bL: MTLBuffer
+    package var bBodySpeed: MTLBuffer
     /// Initial world angular velocity and physical angular bias, only for
     /// models whose closure rotors couple distinct articulation metrics.
     var bClosureMotion: MTLBuffer?
@@ -740,6 +814,27 @@ public final class SteelMetalSolver {
     public internal(set) var bodyActive: [Bool]
     let updateSleep, updateSleepTG: MTLComputePipelineState
     private var hadSleepEnabled = false
+    /// True when the solver's runtime state is eligible for a `SteelMetalFullStepEncoder`.
+    var canUseSpecializedFullStep: Bool {
+        recordingTape == nil
+            && constraintSolutionTape == nil
+            && rodTree == nil
+            && !readsBodyWrenches
+            && observables.isEmpty
+            && !hasPrescribedMotion
+            && !options.sleepEnabled
+            && !hadSleepEnabled
+            && !isHeterogeneousWorlds
+            && bCableJoints == nil
+            && !model.hasCableJoints
+            && !model.hasDahlHysteresis
+            && !hasJointFrictionLoad
+            && bClosureMotion == nil
+            && model.kinematicRotations.isEmpty
+            && articulationActive.allSatisfy({ $0 })
+            && bodyActive.allSatisfy({ $0 })
+    }
+
     var bClosureRowStart, bClosureFactors: MTLBuffer
     var bMomentumHistory: MTLBuffer?
     var bPairRowCount, bPairRowOffset: MTLBuffer
@@ -1111,8 +1206,10 @@ public final class SteelMetalSolver {
         let hasClosureRotors = model.closureArmature.contains { $0 > 0 } || model.closureDamping.contains { $0 > 0 } || hasCableClosures
         let dynamicsBlockDofs = rowBlockDofs
         let dynamicsWorldDofs = serialWorldDofs
+        usesDeviceDynamicsScratch = max(dynamicsDofs, dynamicsJoints) > Self.privateDynamicsWidth
         usesBodyCorrectionLimits = model.bodyMotionParameters.contains { $0.z > 0 }
         let hasJointFrictionLoad = model.jointFrictionLoadCoefficient.contains { $0 > 0 }
+        self.hasJointFrictionLoad = hasJointFrictionLoad
         // Eligible 24-64 DOF articulations with a homogeneous tree topology use a
         // sparse SIMD-group-per-articulation factor in shared memory at any batch
         // size. Small batches of chains or heterogeneous trees use the dense threadgroup
@@ -1169,6 +1266,7 @@ public final class SteelMetalSolver {
         let compounds = hasExternalCompoundShapes && options.frictionModel.usesPersistentPatches
         var compileObservations: (() throws -> MTLLibrary)?
         var compileConstraintPullback: ((Bool) throws -> MTLLibrary)?
+        var compileSpecializedConstraint: ((String, Int?, Bool?) throws -> MTLLibrary)?
         let warmClosures = options.closureWarmStart && !model.closureBodyA.isEmpty
         let deferSingleWorldClosures = model.worldCount == 1 && model.closureBodyA.count > 1
         let groupedSet = Set(groupedArticulations)
@@ -1260,8 +1358,10 @@ public final class SteelMetalSolver {
             hasVelocityLimits: hasVelocityLimits, hasLimitedDrive: hasCompiledLimitedDrive, observables: observables,
             coupledFrictionMode: options.frictionModel.coupledMode, factorRows: factorRows,
             worldLanes: worldLanes, colorGroups: colorGroups, deviceSolveLambdas: serialWorldDofs == 0 && cooperativeLambdaBytes == 0,
-            longestFactorRow: longestFactorRow, capture: { compileObservations = $0 }, captureConstraintPullback: { compileConstraintPullback = $0 })
+            longestFactorRow: longestFactorRow, capture: { compileObservations = $0 }, captureConstraintPullback: { compileConstraintPullback = $0 },
+            captureSpecializedConstraint: { compileSpecializedConstraint = $0 })
         self.makeConstraintPullbackLibrary = compileConstraintPullback
+        self.specializedConstraintLibraryBuilder = compileSpecializedConstraint
         observationLibrary = observables.isEmpty ? compileObservations : nil
         // Compile every required compute pipeline in parallel across CPU cores so warm and cold
         // startup overlap XPC/compiler work instead of serializing ~35-45 pipeline creations.
@@ -2274,7 +2374,8 @@ public final class SteelMetalSolver {
         factorRows: Bool = false,
         worldLanes: Int = 32, colorGroups: Int = 1, deviceSolveLambdas: Bool = false,
         longestFactorRow: Int = Int.max, capture: ((@escaping () throws -> MTLLibrary) -> Void)? = nil,
-        captureConstraintPullback: ((@escaping (Bool) throws -> MTLLibrary) -> Void)? = nil
+        captureConstraintPullback: ((@escaping (Bool) throws -> MTLLibrary) -> Void)? = nil,
+        captureSpecializedConstraint: ((@escaping (String, Int?, Bool?) throws -> MTLLibrary) -> Void)? = nil
     ) throws -> MTLLibrary {
         // Compile the production entry point explicitly. Standalone research
         // kernels in the resource bundle have their own function constants
@@ -2367,6 +2468,25 @@ public final class SteelMetalSolver {
                     + source + "\n" + adjoint, options: options)
         }
         captureConstraintPullback?({ physical in try compile(true, withPullback: true, physicalRows: physical) })
+        captureSpecializedConstraint?({ extraHeader, lanesOverride, devLambdasOverride in
+            var patched = source
+            if let lanesOverride, lanesOverride != worldLanes {
+                patched = patched.replacingOccurrences(
+                    of: "#define STEEL_WORLD_LANES \(worldLanes)\n",
+                    with: "#define STEEL_WORLD_LANES \(lanesOverride)\n")
+            }
+            if let devLambdasOverride, devLambdasOverride != deviceSolveLambdas {
+                patched = patched.replacingOccurrences(
+                    of: "#define STEEL_DEVICE_SOLVE_LAMBDAS \(deviceSolveLambdas ? 1 : 0)\n",
+                    with: "#define STEEL_DEVICE_SOLVE_LAMBDAS \(devLambdasOverride ? 1 : 0)\n")
+            }
+            let prefix =
+                (extraHeader.isEmpty ? "" : extraHeader + "\n")
+                + "#define STEEL_FACTOR_ROWS \(factorRows ? 1 : 0)\n"
+                + "#define STEEL_OBSERVE \(!observables.isEmpty ? 1 : 0)\n"
+                + "#define STEEL_RECORD_PULLBACK 0\n"
+            return try SteelShaderResources.library(device: device, source: prefix + patched, options: options)
+        })
         if observables.isEmpty { capture?({ try compile(true) }) }
         return try compile(!observables.isEmpty)
     }
@@ -3517,6 +3637,7 @@ public final class SteelMetalSolver {
         guard model.kinematicRotations.isEmpty || contacts.stream != nil else {
             throw SteelInputError.kinematicContactsRequireExternalStream
         }
+        lastRunUsedSpecializedFullStep = false
         let timing = collectContactPreparationTimings
         let encodeStarted = timing ? Date.timeIntervalSinceReferenceDate : 0
         if steps > 0 {
@@ -3551,21 +3672,60 @@ public final class SteelMetalSolver {
             guard var enc = cmd.makeComputeCommandEncoder() else {
                 throw SteelMetalRunError.commandEncoderUnavailable
             }
-            for step in startStep..<steps {
-                if SteelGPUDebugLabels.enabled {
-                    enc.pushDebugGroup(
-                        "substep \(step + 1)/\(steps)"
-                            + (interval == 1 ? "" : step % interval == 0 ? " · collision" : " · reused contacts"))
+            var ranCompiledFullStep = false
+            if startStep == 0 && steps > 0 && contacts.stream == nil,
+               let fullHook = compiledFullStepHook,
+               canUseSpecializedFullStep,
+               model.closureBodyA.isEmpty,
+               !model.groundEnabled,
+               model.staticShapes.isEmpty,
+               pairCount == 0,
+               !gravityState.usesAuthored,
+               gravityState.worldOverrides.isEmpty
+            {
+                let ctx = SteelMetalCompiledFullStepContext(
+                    encoder: enc,
+                    steps: steps,
+                    dt: dt,
+                    worldCount: model.worldCount,
+                    modelRevision: modelRevision,
+                    gravity: gravityState.uniform,
+                    iterations: options.iterations,
+                    options: options,
+                    bQ: bQ,
+                    bQd: bQd,
+                    bControls: bControls,
+                    bPositionLambda: bPositionLambda,
+                    maxRowsPerWorld: capacity.maxRowsPerWorld)
+                if fullHook(ctx) {
+                    ranCompiledFullStep = true
+                    lastStepUsedSpecializedDynamics = false
+                    lastStepUsedSpecializedResponse = false
+                    lastStepUsedSpecializedGsSolve = false
+                    lastRunUsedSpecializedFullStep = true
+                    factorBufferZeroedForCompiled = false
+                    massFactorTimeStep = nil
+                    stepCounter += steps
+                    simulationTime += Double(steps) * Double(dt)
                 }
-                enc = try encodeStep(
-                    enc, dt: dt,
-                    refreshMass: needsMassRefresh(dt: dt),
-                    contactInterval: interval, reusesContacts: step % interval != 0,
-                    publishesParentWrenches: step == steps - 1, contacts: contacts)
-                if SteelGPUDebugLabels.enabled { enc.popDebugGroup() }
-                massFactorTimeStep = dt
-                stepCounter += 1
-                simulationTime += Double(dt)
+            }
+            if !ranCompiledFullStep {
+                for step in startStep..<steps {
+                    if SteelGPUDebugLabels.enabled {
+                        enc.pushDebugGroup(
+                            "substep \(step + 1)/\(steps)"
+                                + (interval == 1 ? "" : step % interval == 0 ? " · collision" : " · reused contacts"))
+                    }
+                    enc = try encodeStep(
+                        enc, dt: dt,
+                        refreshMass: needsMassRefresh(dt: dt),
+                        contactInterval: interval, reusesContacts: step % interval != 0,
+                        publishesParentWrenches: step == steps - 1, contacts: contacts)
+                    if SteelGPUDebugLabels.enabled { enc.popDebugGroup() }
+                    massFactorTimeStep = dt
+                    stepCounter += 1
+                    simulationTime += Double(dt)
+                }
             }
             enc.endEncoding()
             cmd.commit()
@@ -3576,6 +3736,7 @@ public final class SteelMetalSolver {
                 lastWaitSeconds = Date.timeIntervalSinceReferenceDate - waitStarted
             }
             guard cmd.status == .completed else {
+                factorBufferZeroedForCompiled = false
                 throw SteelMetalRunError.executionFailed(
                     status: Int(cmd.status.rawValue),
                     message: cmd.error?.localizedDescription ?? "unknown Metal error")
@@ -3585,6 +3746,7 @@ public final class SteelMetalSolver {
             let grewRows = growNeeded > mappedRowCapacity && mappedRowCapacity < maxRows
             let grewCompact = usesCompactRows && compactGrowNeeded > mappedCompactYRows && mappedCompactYRows < model.worldCount * maxRows
             if grewRows || grewCompact {
+                factorBufferZeroedForCompiled = false
                 if let firstIdx = sparseGrowFirstStepIndex() {
                     startStep = max(startStep, min(steps, firstIdx - savedStepCounter - 1))
                 }
@@ -3604,7 +3766,7 @@ public final class SteelMetalSolver {
             } else {
                 lastInvalidDeviceContactCount = 0
             }
-            try validateCompletedRun()
+            try validateCompletedRun(checkStateFiniteness: ranCompiledFullStep)
             return
         }
     }
@@ -3630,9 +3792,33 @@ public final class SteelMetalSolver {
         }
     }
 
-    func validateCompletedRun() throws {
+    func validateCompletedRun(checkStateFiniteness: Bool = false) throws {
         try checkTorsionStatus()
         let status = bRunDiagnostics.contents().assumingMemoryBound(to: UInt32.self)
+        if checkStateFiniteness {
+            let qPtr = bQ.contents().assumingMemoryBound(to: Float.self)
+            let qdPtr = bQd.contents().assumingMemoryBound(to: Float.self)
+            for world in 0..<model.worldCount {
+                let q0 = Int(model.worldCoordStart[world])
+                let q1 = Int(model.worldCoordStart[world + 1])
+                let d0 = Int(model.worldDofStart[world])
+                let d1 = Int(model.worldDofStart[world + 1])
+                var nonFinite = false
+                for c in q0..<q1 where !qPtr[c].isFinite {
+                    nonFinite = true
+                    break
+                }
+                if !nonFinite {
+                    for d in d0..<d1 where !qdPtr[d].isFinite {
+                        nonFinite = true
+                        break
+                    }
+                }
+                if nonFinite {
+                    status[world * 4 + 2] = 1
+                }
+            }
+        }
         let usage = (0..<model.worldCount).map { world in
             SteelRowCapacityUsage(
                 capacity: maxRows,
@@ -3696,6 +3882,7 @@ public final class SteelMetalSolver {
         guard model.kinematicRotations.isEmpty || contacts.stream != nil else {
             throw SteelInputError.kinematicContactsRequireExternalStream
         }
+        lastRunUsedSpecializedFullStep = false
         memset(bRunDiagnostics.contents(), 0, bRunDiagnostics.length)
         memset(bInvalidExternalContact.contents(), 0, bInvalidExternalContact.length)
         prepareContactSourceTransition(
@@ -3825,6 +4012,7 @@ public final class SteelMetalSolver {
     /// history. Full state uploads and history resets call this automatically.
     public func invalidateMassMatrix() {
         massFactorTimeStep = nil
+        factorBufferZeroedForCompiled = false
     }
 
     private func massRefreshOrder(_ ids: [UInt32]) throws -> MTLBuffer {
@@ -4051,7 +4239,79 @@ public final class SteelMetalSolver {
             return enc
         }
 
-        // K1 dynamics (fused per-articulation pipeline)
+        // K1 dynamics (fused per-articulation pipeline — or injected specialized dynamics encoder)
+        lastStepUsedSpecializedDynamics = false
+        lastStepUsedSpecializedResponse = false
+        lastStepUsedSpecializedGsSolve = false
+        let canUseSpecializedDynamics =
+            recordingTape == nil
+            && bParentWrenchBodies == nil
+            && bCableJoints == nil
+            && !model.hasCableJoints
+            && !model.hasDahlHysteresis
+            && model.kinematicRotations.isEmpty
+            && bClosureMotion == nil
+            && options.massMatrixInterval <= 1
+            && !hasJointFrictionLoad
+            && !hasPrescribedMotion
+            && !readsBodyWrenches
+            && !options.sleepEnabled
+            && !hadSleepEnabled
+            && !isHeterogeneousWorlds
+            && articulationActive.allSatisfy({ $0 })
+            && bodyActive.allSatisfy({ $0 })
+        var specializedDynamicsHandled = false
+        if canUseSpecializedDynamics,
+           let dynEncoder = specializationHooks?.activeDynamicsEncoder(
+               modelRevision: modelRevision, options: options)
+        {
+            if !factorBufferZeroedForCompiled && (refreshMass || partialRefresh) {
+                var factorFloats = UInt32(bL.length / MemoryLayout<Float>.stride)
+                if factorFloats > 0 {
+                    enc.setBuffer(bL, offset: 0, index: 0)
+                    enc.setBytes(&factorFloats, length: MemoryLayout<UInt32>.stride, index: 1)
+                    dispatch(enc, fillZero, threads: Int(factorFloats))
+                }
+            }
+            let ctx = SteelMetalDynamicsContext(
+                device: device,
+                worldCount: model.worldCount,
+                articulationCount: model.articulationCount,
+                bodyCount: model.bodyCount,
+                coordCount: model.coordCount,
+                dofCount: model.dofCount,
+                dt: dt,
+                gravity: gravityState.uniform,
+                hasWorldGravity: gravityState.modeWord != 0,
+                refreshMass: refreshMass || partialRefresh,
+                partialMassRefresh: partialRefresh,
+                posesPublished: posesPublished,
+                predictsContacts: predictsContactsForDynamics,
+                stepCounter: stepCounter,
+                modelRevision: modelRevision,
+                options: options,
+                q: bQ,
+                qd: bQd,
+                controls: bControls,
+                worldGravity: M("worldGravity"),
+                bodyRadius: M("bodyRadius"),
+                bodyQ: bBodyQ,
+                bodyComWorld: bBodyComWorld,
+                artOrigin: bArtOrigin,
+                jointS: bJointS,
+                qdWork: bQdWork,
+                vHat: bVHat,
+                L: bL,
+                bodySpeed: bBodySpeed,
+                observationTime: bObservationTime)
+            specializedDynamicsHandled = try dynEncoder.encodeDynamics(into: enc, context: ctx)
+            lastStepUsedSpecializedDynamics = specializedDynamicsHandled
+            if specializedDynamicsHandled && (refreshMass || partialRefresh) {
+                factorBufferZeroedForCompiled = true
+            }
+        }
+        if !specializedDynamicsHandled {
+        factorBufferZeroedForCompiled = false
         bindPositionParameters()
         enc.setBuffer(M("topo"), offset: 0, index: 1)
         enc.setBuffer(M("dofParams"), offset: 0, index: 2)
@@ -4177,6 +4437,7 @@ public final class SteelMetalSolver {
                     threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
             }
         }
+        } // end if !specializedDynamicsHandled
         try recordingTape?.capture(dt: dt)
         try splitStage("Steel contacts")
 
@@ -4438,7 +4699,15 @@ public final class SteelMetalSolver {
                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         } else {
             physicalResponse = nil
-            enc.setComputePipelineState(response)
+            if !usesDeviceDynamicsScratch,
+               let specResp = specializationHooks?.activeResponsePipeline(
+                   modelRevision: modelRevision, options: options)
+            {
+                enc.setComputePipelineState(specResp)
+                lastStepUsedSpecializedResponse = true
+            } else {
+                enc.setComputePipelineState(response)
+            }
             enc.dispatchThreadgroups(
                 indirectBuffer: bRowDispatchArgs, indirectBufferOffset: 36,
                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
@@ -4572,8 +4841,8 @@ public final class SteelMetalSolver {
             }
         }
         func dispatchSolve(_ gsSolve: MTLComputePipelineState) {
-            enc.setComputePipelineState(gsSolve)
             if serialWorldDofs > 0 {
+                enc.setComputePipelineState(gsSolve)
                 // World-minor lanes keep their velocity on chip, dof-major (steel_gs_solve).
                 let laneVelocity = packRows != nil && serialWorldDofs <= 64
                 var threads = min(128, gsSolve.maxTotalThreadsPerThreadgroup)
@@ -4597,6 +4866,7 @@ public final class SteelMetalSolver {
             guard worldDofs > 0 else { return }
             let perWorldBytes = Self.alignedFloatBytes(worldDofs)
             if colorGroups > 1 {
+                enc.setComputePipelineState(gsSolve)
                 enc.setThreadgroupMemoryLength(perWorldBytes, index: 0)
                 enc.setThreadgroupMemoryLength(closureScratchBytes, index: 1)
                 if cooperativeLambdaBytes > 0 {
@@ -4607,21 +4877,58 @@ public final class SteelMetalSolver {
                     threadsPerThreadgroup: MTLSize(width: 32 * colorGroups, height: 1, depth: 1))
                 return
             }
-            let perWorldScratch = perWorldBytes + closureScratchBytes + cooperativeLambdaBytes
-            let worldsPerSimd = 32 / worldLanes
-            let availableTG = max(device.maxThreadgroupMemoryLength - gsSolve.staticThreadgroupMemoryLength, 0)
-            let simdGroups = max(1, min(4, availableTG / max(perWorldScratch * worldsPerSimd, 1)))
-            let worldsPerTg = min(simdGroups * worldsPerSimd, max(1, availableTG / max(perWorldScratch, 1)))
+            var activeSolve = gsSolve
+            var activeLanes = worldLanes
+            var activeLambdaBytes = cooperativeLambdaBytes
+            var usingSpecializedGs = false
+            if constraintSolutionTape == nil,
+               let specGs = specializationHooks?.activeGsSolveSpecialization(
+                   modelRevision: modelRevision, options: options)
+            {
+                activeSolve = specGs.pipeline
+                activeLanes = specGs.worldLanes
+                activeLambdaBytes = specGs.cooperativeLambdaBytes
+                usingSpecializedGs = true
+            }
+            func computeSimdGroups(
+                pipeline: MTLComputePipelineState,
+                lanes: Int,
+                lambdaBytes: Int
+            ) -> (simdGroups: Int, worldsPerSimd: Int) {
+                let perWorldScratch = perWorldBytes + closureScratchBytes + lambdaBytes
+                let worldsPerSimd = max(1, 32 / max(lanes, 1))
+                let availableTG = max(device.maxThreadgroupMemoryLength - pipeline.staticThreadgroupMemoryLength, 0)
+                let maxSimdGroupsByThreads = max(pipeline.maxTotalThreadsPerThreadgroup / 32, 0)
+                let maxSimdGroupsByTG = availableTG / max(perWorldScratch * worldsPerSimd, 1)
+                return (min(4, min(maxSimdGroupsByThreads, maxSimdGroupsByTG)), worldsPerSimd)
+            }
+            var (simdGroups, worldsPerSimd) = computeSimdGroups(
+                pipeline: activeSolve, lanes: activeLanes, lambdaBytes: activeLambdaBytes)
+            if simdGroups == 0 && usingSpecializedGs {
+                // Fall back cleanly to default `gsSolve` instead of shrinking below a full SIMD group.
+                activeSolve = gsSolve
+                activeLanes = worldLanes
+                activeLambdaBytes = cooperativeLambdaBytes
+                usingSpecializedGs = false
+                (simdGroups, worldsPerSimd) = computeSimdGroups(
+                    pipeline: activeSolve, lanes: activeLanes, lambdaBytes: activeLambdaBytes)
+            }
+            let finalSimdGroups = max(1, simdGroups)
+            let worldsPerTg = finalSimdGroups * worldsPerSimd
+            if usingSpecializedGs {
+                lastStepUsedSpecializedGsSolve = true
+            }
+            enc.setComputePipelineState(activeSolve)
             enc.setThreadgroupMemoryLength(worldsPerTg * perWorldBytes, index: 0)
             enc.setThreadgroupMemoryLength(
                 worldsPerTg * closureScratchBytes, index: 1)
-            if cooperativeLambdaBytes > 0 {
-                enc.setThreadgroupMemoryLength(worldsPerTg * cooperativeLambdaBytes, index: 2)
+            if activeLambdaBytes > 0 {
+                enc.setThreadgroupMemoryLength(worldsPerTg * activeLambdaBytes, index: 2)
             }
             let tgs = (model.worldCount + worldsPerTg - 1) / worldsPerTg
             enc.dispatchThreadgroups(
                 MTLSize(width: tgs, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: worldLanes * worldsPerTg, height: 1, depth: 1))
+                threadsPerThreadgroup: MTLSize(width: activeLanes * worldsPerTg, height: 1, depth: 1))
         }
         copyDofsInto(bVOut, from: bVHat)
         // Warm start: seed row impulses by contact identity and realize

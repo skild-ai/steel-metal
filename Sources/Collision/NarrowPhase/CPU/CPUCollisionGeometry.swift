@@ -1,48 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
 
-import simd
 import Scene
-
-/// Namespace of the CPU narrow-phase routines (`AnalyticNarrowPhase.swift`).
-enum CPUNarrowPhase {}
-
-/// The pose and analytic shape one narrow-phase routine sees: a collider
-/// placed at its world pose. Owner bodies are passed in the same form; their
-/// `size`/`shape` are then unused.
-struct CollisionProxy {
-    var positionLin: F3
-    var positionAng: Quat
-    /// Full box extents; sphere: x = diameter; capsule: x = cylinder length,
-    /// y = radius.
-    var size: F3
-    var shape: BodyShape
-    /// Linear and angular velocity. For an owner body, the body-origin
-    /// velocity; for a collider proxy, the velocity of the collider centre.
-    var velocityLin: F3 = .zero
-    var velocityAng: F3 = .zero
-
-    init(
-        position: F3, rotation: Quat, size: F3 = .zero, shape: BodyShape = .box,
-        velocity: F3 = .zero, angularVelocity: F3 = .zero
-    ) {
-        positionLin = position
-        positionAng = rotation
-        self.size = size
-        self.shape = shape
-        velocityLin = velocity
-        velocityAng = angularVelocity
-    }
-}
-
-/// One narrow-phase contact before export. `rA`/`rB` follow the anchor
-/// convention of the routine that produced them (see `AnalyticNarrowPhase`).
-struct CPUContactPoint {
-    var featureKey: Int32 = 0
-    var rA: F3 = .zero
-    var rB: F3 = .zero
-    var normalAB: F3?
-}
+import SteelRefBase
+import SteelRefCollision
 
 /// Scene validation failures that make a collision scene unusable.
 public enum CollisionSceneError: Error, Equatable, Sendable, CustomStringConvertible {
@@ -66,114 +27,6 @@ public enum CollisionSceneError: Error, Equatable, Sendable, CustomStringConvert
         case let .invalidAssetGeometry(asset, reason):
             return "convex asset \(asset) is invalid: \(reason)"
         }
-    }
-}
-
-/// CPU collision instance of a scene collider: geometry, local pose and the
-/// local bounds used by the broad phase.
-struct CPUCollider {
-    let index: Int
-    let isInfinitePlane: Bool
-    let body: Int
-    var size: F3
-    var localPosition: F3
-    var localRotation: Quat
-    var shape: BodyShape
-    var convexHullVertices: [F3]
-    var convexAssetID: Int?
-    let meshSDF: MeshSDF?
-    /// The feature edges of a mesh collider (mesh-mesh contacts).
-    let meshEdges: [MeshFeatureEdge]
-    var usesWorldSpaceRoundAnchor: Bool
-    var localBoundsCenter: F3
-    var localBoundsHalf: F3
-    var boundingRadius: Float
-
-    var hasConvexHull: Bool {
-        convexAssetID != nil || !convexHullVertices.isEmpty
-    }
-
-    /// Radius swept around the shape's contact support point or segment.
-    var contactCoreRadius: Float {
-        guard !hasConvexHull, !isInfinitePlane else { return 0 }
-        switch shape {
-        case .sphere: return size.x * 0.5
-        case .capsule: return size.y
-        default: return 0
-        }
-    }
-
-    init(index: Int, collider: SceneCollider, assets: [ConvexHullAsset]) {
-        self.index = index
-        isInfinitePlane = collider.isInfinitePlane
-        body = collider.body
-        size = collider.size
-        localPosition = collider.localPosition
-        localRotation = collider.localRotation.normalized
-        shape = collider.shape
-        convexHullVertices = collider.convexHullVertices
-        convexAssetID = collider.convexAssetID
-        meshSDF = collider.meshSDF
-        meshEdges = collider.meshSDF.map(MeshSDFUpload.featureEdges) ?? []
-        usesWorldSpaceRoundAnchor = collider.usesWorldSpaceRoundAnchor
-
-        if let convexAssetID = collider.convexAssetID {
-            let bounds = assets[convexAssetID].geometryBounds()
-            localBoundsCenter = bounds.center
-            localBoundsHalf = (bounds.max - bounds.min) * 0.5
-            boundingRadius = bounds.radius
-        } else if let first = collider.convexHullVertices.first {
-            var lower = first
-            var upper = first
-            for vertex in collider.convexHullVertices.dropFirst() {
-                lower = simd_min(lower, vertex)
-                upper = simd_max(upper, vertex)
-            }
-            let center = (lower + upper) * 0.5
-            localBoundsCenter = center
-            localBoundsHalf = (upper - lower) * 0.5
-            boundingRadius = collider.convexHullVertices.reduce(Float.zero) {
-                max($0, length($1 - center))
-            }
-        } else {
-            localBoundsCenter = .zero
-            switch collider.shape {
-            case .box:
-                localBoundsHalf = collider.size * 0.5
-                boundingRadius = length(localBoundsHalf)
-            case .sphere:
-                localBoundsHalf = F3(repeating: collider.size.x * 0.5)
-                boundingRadius = collider.size.x * 0.5
-            case .cylinder, .cone, .ellipsoid:
-                localBoundsHalf = collider.shape.curvedBoundsHalf(size: collider.size)
-                boundingRadius = collider.shape.curvedBoundingRadius(size: collider.size)
-            case .capsule:
-                localBoundsHalf = F3(
-                    collider.size.y, collider.size.y,
-                    collider.size.x * 0.5 + collider.size.y)
-                boundingRadius = collider.size.x * 0.5 + collider.size.y
-            }
-        }
-    }
-
-    func worldPose(_ owner: CollisionProxy) -> (position: F3, orientation: Quat) {
-        let orientation = (owner.positionAng * localRotation).normalized
-        let position = owner.positionLin + owner.positionAng.act(localPosition)
-        return (position, orientation)
-    }
-
-    func worldBounds(_ owner: CollisionProxy) -> (min: F3, max: F3) {
-        if isInfinitePlane { return (F3(repeating: -.infinity), F3(repeating: .infinity)) }
-        let pose = worldPose(owner)
-        let center = pose.position + pose.orientation.act(localBoundsCenter)
-        let axisX = simd_abs(pose.orientation.act(F3(1, 0, 0)))
-        let axisY = simd_abs(pose.orientation.act(F3(0, 1, 0)))
-        let axisZ = simd_abs(pose.orientation.act(F3(0, 0, 1)))
-        let half =
-            axisX * localBoundsHalf.x
-            + axisY * localBoundsHalf.y
-            + axisZ * localBoundsHalf.z
-        return (center - half, center + half)
     }
 }
 
@@ -207,5 +60,35 @@ extension PhysicsScene {
                 }
             }
         }
+    }
+}
+
+// MARK: - SteelRef Collision ABI Marshaling Helpers
+
+@inline(__always)
+func toColVec3(_ v: F3) -> steel_ref_vec3 {
+    steel_ref_vec3(x: v.x, y: v.y, z: v.z)
+}
+
+@inline(__always)
+func fromColVec3(_ v: steel_ref_vec3) -> F3 {
+    F3(v.x, v.y, v.z)
+}
+
+@inline(__always)
+func toColQuat(_ q: Quat) -> steel_ref_quat {
+    steel_ref_quat(x: q.imag.x, y: q.imag.y, z: q.imag.z, w: q.real)
+}
+
+@inline(__always)
+func toColTransform(position: F3, orientation: Quat) -> steel_ref_transform {
+    steel_ref_transform(pos: toColVec3(position), rot: toColQuat(orientation))
+}
+
+func steelRefColErrorMessage(_ err: steel_ref_error) -> String {
+    var msg = err.message
+    return withUnsafeBytes(of: &msg) { raw in
+        let len = raw.firstIndex(of: 0) ?? raw.count
+        return String(decoding: raw.prefix(len), as: UTF8.self)
     }
 }

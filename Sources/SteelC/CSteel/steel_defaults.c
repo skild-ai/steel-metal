@@ -74,6 +74,7 @@ void steel_sim_desc_init(steel_sim_desc* desc) {
     desc->speculative_contact_gap_max = NAN;
     desc->mass_matrix_relative_load = NAN;
     desc->pinch_blocks = -1;
+    desc->backend = STEEL_BACKEND_AUTO;
 }
 
 void steel_shape_desc_init(steel_shape_desc* desc) {
@@ -107,4 +108,19 @@ void steel_load_options_init(steel_load_options* options) {
     options->struct_size = (uint32_t)sizeof *options;
     options->scale = 1.0f;
     options->lenient = 0;
+}
+
+void steel_compile_options_init(steel_compile_options* options) {
+    if (!options)
+        return;
+    memset(options, 0, sizeof *options);
+    options->struct_size = (uint32_t)sizeof *options;
+    options->mode = STEEL_COMPILE_MODE_AUTO;
+    options->verify = 1;
+    options->verify_tolerance = 2e-3f;
+    options->verify_steps = 2;
+    options->allow_fallback = 1;
+    options->loop_rolled_pgs = 1;
+    options->schedule_live_range = 1;
+    options->cache_dir = NULL;
 }

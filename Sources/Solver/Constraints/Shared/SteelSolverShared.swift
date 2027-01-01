@@ -3,6 +3,8 @@
 
 import Foundation
 import Scene
+import SteelRefBase
+import SteelRefSolver
 import simd
 
 /// Shared runtime step scalars derived from `SteelOptions` and mutable solver state.
@@ -151,8 +153,16 @@ extension SteelCPUSolver: SteelRuntimeConfigurableSolver {
     }
     func prepareForRuntimeChange() throws {}
     func applyGravityChange(changedWorlds: [Int]) {
+        _ = changedWorlds
         let overrides = gravityState.worldOverrides
-        articulationGravities = overrides.isEmpty ? [] : model.articulationWorld.map { overrides[Int($0)] }
+        if overrides.isEmpty {
+            steel_ref_set_gravity(refSolver, toCRef(gravityState.uniform))
+        } else {
+            let cVecs = overrides.map(toCRef)
+            cVecs.withUnsafeBufferPointer { p in
+                _ = steel_ref_set_world_gravity(refSolver, p.baseAddress, Int32(cVecs.count))
+            }
+        }
     }
 }
 

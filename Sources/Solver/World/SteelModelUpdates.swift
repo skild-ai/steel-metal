@@ -4,6 +4,8 @@
 import Metal
 import simd
 import Scene
+import SteelRefBase
+import SteelRefSolver
 
 /// Optional changes to the two joint attachment frames.
 public struct SteelLinkFrameUpdate: Sendable, Equatable {
@@ -496,54 +498,81 @@ struct SteelCompiledBodyFrame {
 
 extension SteelCPUSolver {
     public func updateLinkFrames(_ bodies: [Int], _ update: SteelLinkFrameUpdate) throws {
-        model = try model.replacingFrames(bodies, update)
-        finishModelEdit(.frames, bodies: bodies)
+        let updated = try model.replacingFrames(bodies, update)
+        let b32 = bodies.map(Int32.init)
+        var pVal = update.parent.map(toCRef) ?? steel_ref_transform()
+        var cVal = update.child.map(toCRef) ?? steel_ref_transform()
+        let rc: Int32 = b32.withUnsafeBufferPointer { pB in
+            withUnsafePointer(to: &pVal) { pP in
+                withUnsafePointer(to: &cVal) { pC in
+                    steel_ref_update_link_frames(
+                        refSolver, pB.baseAddress, Int32(b32.count),
+                        update.parent != nil ? pP : nil,
+                        update.child != nil ? pC : nil)
+                }
+            }
+        }
+        try checkSteelRefStatus(rc, "updateLinkFrames")
+        model = updated
     }
 
     public func updateShapeMaterial(body: Int, slot: Int = 0, world: Int? = nil, friction: Float? = nil, restitution: Float? = nil) throws {
         let worlds = world.map { Set([$0]) } ?? Set(0..<model.worldCount)
-        try model.setBuiltinMaterial(body: body, slot: slot, worlds: worlds, friction: friction, restitution: restitution)
-        let edit = SteelLiveModelEdit.material(model.builtinColliderID(body: body, slot: slot))
-        edit.finish(refreshMass: invalidateMassMatrix, invalidate: { invalidateContactHistory($0, worlds: worlds) }, wake: {})
+        var updated = model
+        try updated.setBuiltinMaterial(body: body, slot: slot, worlds: worlds, friction: friction, restitution: restitution)
+        var fVal = friction ?? 0
+        var rVal = restitution ?? 0
+        let rc: Int32 = withUnsafePointer(to: &fVal) { pF in
+            withUnsafePointer(to: &rVal) { pR in
+                steel_ref_update_shape_material(
+                    refSolver, Int32(body), Int32(slot), Int32(world ?? -1),
+                    friction != nil ? pF : nil,
+                    restitution != nil ? pR : nil)
+            }
+        }
+        try checkSteelRefStatus(rc, "updateShapeMaterial")
+        model = updated
     }
 
     public func updateJointDOFs(_ dofs: [Int], _ update: SteelJointDOFUpdate) throws {
-        model = try model.replacingDOFs(dofs, update)
-        let owners = model.dofJoint
-        finishModelEdit(.joint(update), bodies: dofs.map { Int(model.jointChild[Int(owners[$0])]) })
+        let updated = try model.replacingDOFs(dofs, update)
+        let d32 = dofs.map(Int32.init)
+        var armVal = update.armature ?? 0
+        var keVal = update.stiffness ?? 0
+        var kdVal = update.damping ?? 0
+        var effVal = update.effortLimit ?? 0
+        var fricVal = update.friction ?? 0
+        let rc: Int32 = d32.withUnsafeBufferPointer { pD in
+            withUnsafePointer(to: &armVal) { pArm in
+                withUnsafePointer(to: &keVal) { pKe in
+                    withUnsafePointer(to: &kdVal) { pKd in
+                        withUnsafePointer(to: &effVal) { pEff in
+                            withUnsafePointer(to: &fricVal) { pFric in
+                                steel_ref_update_joint_dofs(
+                                    refSolver, pD.baseAddress, Int32(d32.count),
+                                    update.armature != nil ? pArm : nil,
+                                    update.stiffness != nil ? pKe : nil,
+                                    update.damping != nil ? pKd : nil,
+                                    update.effortLimit != nil ? pEff : nil,
+                                    update.friction != nil ? pFric : nil)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        try checkSteelRefStatus(rc, "updateJointDOFs")
+        model = updated
     }
 
     public func setBodyInertia(_ bodies: [Int], mass: Float, inertia: F3) throws {
-        model = try model.replacingBodyInertia(bodies, mass: mass, inertia: inertia)
-        finishModelEdit(.inertia, bodies: bodies)
-    }
-
-    private func finishModelEdit(_ edit: SteelLiveModelEdit, bodies: [Int]) {
-        let worlds = Set(bodies.map { Int(model.bodyWorld[$0]) })
-        edit.finish(refreshMass: { invalidateMassMatrix(worlds: worlds) }, invalidate: {
-            invalidateContactHistory($0, worlds: worlds)
-        }, wake: {})
-    }
-
-    private func invalidateContactHistory(_ edit: SteelEditedContactHistory, worlds: Set<Int>) {
-        let rows = SteelWarmLayout.rowsPerPair
-        func clearImpulse(_ identity: Int) {
-            for i in identity * rows..<(identity + 1) * rows { warmLambda[i] = 0 }
+        let updated = try model.replacingBodyInertia(bodies, mass: mass, inertia: inertia)
+        let b32 = bodies.map(Int32.init)
+        let rc = b32.withUnsafeBufferPointer { pB in
+            steel_ref_set_body_inertia(refSolver, pB.baseAddress, Int32(b32.count), mass, toCRef(inertia))
         }
-        for p in pairBodyA.indices where worlds.contains(model.pairWorld(pairBodyA[p], pairBodyB[p]))
-            && edit.affects(model.builtInShapeID(body: Int(pairBodyA[p])), model.builtInShapeID(body: Int(pairBodyB[p]))) { clearImpulse(p) }
-        for (key, id) in externalPairIdentity where worlds.contains(Int(key.world))
-            && edit.affects(Int(key.shapeA), Int(key.shapeB), sources: model.contactShapeSources) { clearImpulse(id) }
-        for pair in Array(frictionPatchHistory.keys) where worlds.contains(pair.world) {
-            var history = frictionPatchHistory[pair]!
-            for i in history.records.indices {
-                let shapes = history.records[i].shapes
-                let affects = shapes.map { edit.affects(Int($0.x), Int($0.y), sources: model.contactShapeSources) }
-                    ?? edit.affects(model.builtInShapeID(body: pair.bodyA), model.builtInShapeID(body: pair.bodyB))
-                if affects { history.records[i].tangentImpulse = .zero }
-            }
-            frictionPatchHistory[pair] = history
-        }
+        try checkSteelRefStatus(rc, "setBodyInertia")
+        model = updated
     }
 }
 

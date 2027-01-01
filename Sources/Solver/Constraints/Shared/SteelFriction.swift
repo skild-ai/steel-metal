@@ -4,46 +4,6 @@
 import simd
 import Scene
 
-// A straight kinetic-velocity ray reaches rest during this step. Use a
-// sufficient geometric condition; a turn through ninety degrees is not rest.
-func steelFrictionStopFraction(start: SIMD3<Float>, change: SIMD3<Float>) -> Float? {
-    let square = length_squared(change)
-    guard square > 0 else { return nil }
-    let fraction = -dot(start, change) / square
-    guard fraction >= 0, fraction <= 1 else { return nil }
-    let tolerance = max(1e-6, 32 * Float.ulpOfOne * (length(start) + length(change)))
-    return length(start + fraction * change) <= tolerance ? fraction : nil
-}
-
-func steelFrictionDiskEvent(
-    k00: Float, k11: Float, k01: Float,
-    free: SIMD2<Float>, start: SIMD2<Float>, normal: Float,
-    dynamic: Float, stat: Float
-) -> (impulse: SIMD2<Float>, sticking: Bool)? {
-    guard normal > 0, length_squared(start) > 0 else { return nil }
-    func response(_ p: SIMD2<Float>) -> SIMD2<Float> {
-        SIMD2(k00 * p.x + k01 * p.y, k01 * p.x + k11 * p.y)
-    }
-    let ray = -dynamic * normal * normalize(start), increment = free - start
-    let change = increment + response(ray)
-    guard
-        let fraction = steelFrictionStopFraction(
-            start: SIMD3(start.x, start.y, 0),
-            change: SIMD3(change.x, change.y, 0))
-    else { return nil }
-    let holding = steelFrictionDisk(k00: k00, k11: k11, k01: k01, b: increment, radius: stat * normal)
-    let held = response(holding)
-    let sticks = length(held + increment) <= 2e-5 * (length(held) + length(increment))
-    let remaining = 1 - fraction
-    let rest =
-        sticks
-        ? remaining * holding
-        : steelFrictionDisk(
-            k00: k00, k11: k11, k01: k01,
-            b: remaining * increment, radius: remaining * dynamic * normal)
-    return (fraction * ray + rest, sticks)
-}
-
 /// Conditional maximum-dissipation solve: minimize p.K.p/2 + b.p on
 /// |p| <= radius. K is the symmetric positive-semidefinite tangent response.
 /// A radial projection of -K^-1 b is valid only for an isotropic K.

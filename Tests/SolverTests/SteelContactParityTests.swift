@@ -146,19 +146,41 @@ final class SteelContactParityTests: XCTestCase {
     }
 
     func testCPUReportsMetalContactLawsBeforeStepping() throws {
+        // SteelCPUSolver (backed by SteelRef) supports coupled friction (.bisection) and adhesion,
+        // while rejecting genuinely invalid contact-law combinations before stepping.
         let model = freeBody()
-        var options = SteelOptions()
-        options.frictionModel = .bisection
-        XCTAssertThrowsError(try SteelCPUSolver(model: model, options: options, configuration: .immediate))
-        let solver = SteelCPUSolver(model: model)
-        solver.options = options
+        var bisection = SteelOptions()
+        bisection.frictionModel = .bisection
+        let bisectionSolver = try SteelCPUSolver(model: model, options: bisection, configuration: .immediate)
         var state = SteelState(model: model)
-        XCTAssertThrowsError(try solver.stepChecked(&state, dt: dt))
-        XCTAssertEqual(state.qd, Array(repeating: 0, count: 6))
+        try bisectionSolver.stepChecked(&state, dt: dt)
+        XCTAssertTrue(state.qd.allSatisfy(\.isFinite))
 
         var adhesive = model
         adhesive.groundAdhesion = 2
-        XCTAssertThrowsError(try SteelCPUSolver(model: adhesive, options: SteelOptions(), configuration: .immediate))
+        let adhesiveSolver = try SteelCPUSolver(model: adhesive, options: SteelOptions(), configuration: .immediate)
+        var adhesiveState = SteelState(model: adhesive)
+        try adhesiveSolver.stepChecked(&adhesiveState, dt: dt)
+        XCTAssertTrue(adhesiveState.qd.allSatisfy(\.isFinite))
+
+        // Invalid combinations are rejected both at construction and before stepping on option mutation.
+        var badSurface = SteelOptions()
+        badSurface.contactSurfaceNormalVelocity = true
+        XCTAssertThrowsError(try SteelCPUSolver(model: model, options: badSurface, configuration: .immediate))
+
+        var badAdhesionHertz = SteelOptions()
+        badAdhesionHertz.contactHertz = 30.0
+        XCTAssertThrowsError(try SteelCPUSolver(model: adhesive, options: badAdhesionHertz, configuration: .immediate))
+
+        var badBisectionHertz = SteelOptions()
+        badBisectionHertz.frictionModel = .bisection
+        badBisectionHertz.contactHertz = 30.0
+        XCTAssertThrowsError(try SteelCPUSolver(model: model, options: badBisectionHertz, configuration: .immediate))
+        let solver = SteelCPUSolver(model: model)
+        solver.options = badBisectionHertz
+        var untouched = SteelState(model: model)
+        XCTAssertThrowsError(try solver.stepChecked(&untouched, dt: dt))
+        XCTAssertEqual(untouched.qd, Array(repeating: 0, count: 6))
     }
 
     func testContactLawRejectsIncompatibleSolverSettings() throws {

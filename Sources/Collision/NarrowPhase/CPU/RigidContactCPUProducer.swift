@@ -1,18 +1,18 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Skild AI and the Steel contributors
 // SPDX-License-Identifier: Apache-2.0
 
-import simd
+import Foundation
 import Scene
+import SteelRefBase
+import SteelRefCollision
+import simd
 
 /// CPU producer of the backend-neutral rigid contact stream, and the oracle
 /// for `RigidContactGPUProducer`.
 ///
-/// Callers publish authored-body poses and receive geometry and material
-/// contacts that any impulse backend can consume. A deterministic
-/// sweep-and-prune broad phase keeps the single-world path out of the
-/// quadratic all-pairs loop. Ported from avbd-metal's
-/// `RigidContactCPUProducer`, minus the AVBD CPU solver it borrowed its
-/// collision world from.
+/// Thin Swift adapter over the C++20 `SteelRefCollision` layer
+/// (`steel_ref_col_scene_*` and `steel_ref_col_producer_*`), keeping exact Swift error
+/// types, contact-stream layout, and optional specialization/verifier hooks.
 public final class RigidContactCPUProducer {
     public enum ProducerError: Error, CustomStringConvertible {
         case invalidCapacity(Int)
@@ -46,41 +46,17 @@ public final class RigidContactCPUProducer {
         }
     }
 
-    private struct Proxy {
-        let shapeIndex: Int
-        let collider: SceneCollider
-        let geometry: CPUCollider
-        /// The collider's centre in its body frame and its bounding radius as the Metal producer
-        /// uploads them, which bound the pair's closing speed when contacts are predicted.
-        let predictionCenter: F3
-        let predictionRadius: Float
-    }
-
-    private struct Endpoint {
-        let proxy: Int
-        let minimum: F3
-        let maximum: F3
-    }
-
-    private struct ExportedContact {
-        let record: RigidContactRecord
-        let material: RigidContactMaterial
-    }
-
-    private let largestAuthoredGap: Float
-    private let largestSurfaceMargin: Float
     private let scene: PhysicsScene
-    private var bodyPoses: [Transform]
-    private var bodyVelocities: [(linear: F3, angular: F3)]
-    private var proxies: [Proxy] = []
-    private var policy: CollisionPairPolicy
-    private var layout: ContactExportLayout
+    private let producer: OpaquePointer
     private let dynamicBodies: [Int]
+    private var staticBodiesNeedingInitialVelocity: [Int]
     private var poseSeenGeneration: [UInt32]
     private var poseGeneration: UInt32 = 0
-    private var endpoints: [Endpoint] = []
-    private var exported: [ExportedContact] = []
-    private var contacts: [CPUContactPoint] = []
+
+    private var scratchPoses: [steel_ref_body_pose] = []
+    private var scratchRecords: [steel_ref_contact_record] = []
+    private var scratchMaterials: [steel_ref_contact_material] = []
+    private var scratchDemand: [Int32] = []
 
     /// Contacts each world demanded in the last `detect`, before any capacity
     /// clipping (index = world of the export layout).
@@ -88,32 +64,156 @@ public final class RigidContactCPUProducer {
 
     public init(scene: PhysicsScene, filter: RigidCollisionFilter = RigidCollisionFilter()) throws {
         try scene.validateCollisionGeometry()
-        if let cap = scene.settings.speculativeContactGapMax, !cap.isFinite || cap < 0 { throw ProducerError.invalidMargin(cap) }
-        self.scene = scene
-        largestSurfaceMargin = max(0, scene.colliders.map(\.surfaceMargin).max() ?? 0)
-        largestAuthoredGap = scene.colliders.map { ($0.contactGap ?? scene.settings.collisionMargin / 2) + $0.surfaceMargin }.max() ?? 0
-        policy = try CollisionPairPolicy(scene: scene, filter: filter)
-        layout = .identity(colliderCount: scene.colliders.count)
-        bodyPoses = scene.bodies.map {
-            Transform(position: $0.position, rotation: $0.rotation)
+        if let cap = scene.settings.speculativeContactGapMax, !cap.isFinite || cap < 0 {
+            throw ProducerError.invalidMargin(cap)
         }
-        bodyVelocities = scene.bodies.map { ($0.velocity, $0.angularVelocity) }
-        dynamicBodies = scene.bodies.indices.filter { scene.bodies[$0].isDynamic }
-        poseSeenGeneration = Array(repeating: 0, count: scene.bodies.count)
-        endpoints.reserveCapacity(scene.colliders.count)
-        exported.reserveCapacity(scene.colliders.count * 4)
-        contacts.reserveCapacity(8)
+        let policy = try CollisionPairPolicy(scene: scene, filter: filter)
 
-        let convex = scene.settings.speculativeContactGapMax == nil
-            ? nil : try ConvexGPUUploadBuilder.makeConvexGPUUpload(scene: scene)
-        for (shapeIndex, collider) in scene.colliders.enumerated()
-        where collider.collisionEnabled && policy.participates(shapeIndex) {
-            let geometry = CPUCollider(index: shapeIndex, collider: collider, assets: scene.convexAssets)
-            proxies.append(Proxy(
-                shapeIndex: shapeIndex, collider: collider, geometry: geometry,
-                predictionCenter: convex?.colliderLocalPositions[shapeIndex] ?? collider.localPosition,
-                predictionRadius: convex.map { RigidContactGPUProducer.radius(collider, index: shapeIndex, convex: $0) } ?? 0))
+        guard let cScene = steel_ref_col_scene_create() else {
+            throw CollisionConfigurationError.invalidLayout("failed to allocate SteelRef collision scene")
         }
+        defer { steel_ref_col_scene_destroy(cScene) }
+
+        var settings = steel_ref_col_settings()
+        steel_ref_col_settings_init(&settings)
+        settings.collision_margin =
+            (scene.settings.collisionMargin.isFinite && scene.settings.collisionMargin >= 0)
+            ? scene.settings.collisionMargin : 0
+        settings.dt = scene.settings.dt
+        settings.speculative_contact_gap_max = scene.settings.speculativeContactGapMax ?? -1
+        settings.friction_combine = scene.settings.frictionCombineMode.rawValue
+        settings.restitution_combine = scene.settings.restitutionCombineMode.rawValue
+        _ = steel_ref_col_scene_set_settings(cScene, &settings)
+
+        for body in scene.bodies {
+            _ = steel_ref_col_scene_add_body(
+                cScene,
+                body.isDynamic,
+                toColVec3(body.position),
+                toColQuat(body.rotation))
+        }
+
+        for asset in scene.convexAssets {
+            let packed = asset.vertices.map(toColVec3)
+            _ = packed.withUnsafeBufferPointer { buf in
+                steel_ref_col_scene_add_convex_asset(cScene, buf.baseAddress, buf.count)
+            }
+        }
+
+        for pair in policy.excludedBodyPairs {
+            _ = steel_ref_col_scene_add_excluded_body_pair(cScene, Int32(pair.x), Int32(pair.y))
+        }
+
+        // Marshal each unique MeshSDF once and share the C++ std::shared_ptr<MeshSDFData>.
+        var meshHandles: [ObjectIdentifier: OpaquePointer] = [:]
+        defer {
+            for handle in meshHandles.values {
+                steel_ref_col_mesh_sdf_destroy(handle)
+            }
+        }
+
+        for collider in scene.colliders {
+            var desc = steel_ref_col_collider_desc()
+            steel_ref_col_collider_desc_init(&desc)
+            desc.body = Int32(collider.body)
+            desc.size = toColVec3(collider.size)
+            desc.local_position = toColVec3(collider.localPosition)
+            desc.local_rotation = toColQuat(collider.localRotation)
+            desc.friction = collider.friction
+            desc.dynamic_friction = collider.dynamicFriction
+            desc.restitution = collider.restitution
+            desc.collision_group = collider.collisionGroup
+            desc.collides_with_shared_geometry = collider.collidesWithSharedGeometry
+            desc.collision_enabled = collider.collisionEnabled
+            desc.is_infinite_plane = collider.isInfinitePlane
+            desc.uses_world_space_round_anchor = collider.usesWorldSpaceRoundAnchor
+            desc.surface_margin = collider.surfaceMargin
+            desc.contact_gap = collider.contactGap ?? Float.nan
+            desc.convex_asset_id = Int32(collider.convexAssetID ?? -1)
+
+            if let meshSDF = collider.meshSDF {
+                desc.shape = Int32(STEEL_REF_COL_SHAPE_MESH_SDF.rawValue)
+                let key = ObjectIdentifier(meshSDF)
+                if let existing = meshHandles[key] {
+                    desc.mesh_sdf = existing
+                } else if let created = Self.makeMeshSDFHandle(meshSDF) {
+                    meshHandles[key] = created
+                    desc.mesh_sdf = created
+                } else {
+                    throw CollisionConfigurationError.invalidLayout("failed to marshal MeshSDF collider")
+                }
+            } else if collider.isInfinitePlane {
+                desc.shape = Int32(STEEL_REF_COL_SHAPE_INFINITE_PLANE.rawValue)
+            } else if collider.convexAssetID != nil || !collider.convexHullVertices.isEmpty {
+                desc.shape = Int32(STEEL_REF_COL_SHAPE_CONVEX_HULL.rawValue)
+            } else {
+                desc.shape = Self.mapShapeKind(collider.shape)
+            }
+
+            if !collider.convexHullVertices.isEmpty {
+                let packed = collider.convexHullVertices.map(toColVec3)
+                packed.withUnsafeBufferPointer { buf in
+                    desc.convex_hull_vertices = buf.baseAddress
+                    desc.convex_hull_vertex_count = buf.count
+                    _ = steel_ref_col_scene_add_collider(cScene, &desc)
+                }
+            } else {
+                _ = steel_ref_col_scene_add_collider(cScene, &desc)
+            }
+        }
+
+        let groupRule: Int32
+        let newtonGroups: [Int32]
+        switch filter.groupRule {
+        case .scene:
+            groupRule = Int32(STEEL_REF_COL_GROUP_RULE_SCENE.rawValue)
+            newtonGroups = []
+        case .newton(let groups):
+            groupRule = Int32(STEEL_REF_COL_GROUP_RULE_NEWTON.rawValue)
+            newtonGroups = groups
+        }
+        let excludedShapes = filter.excludedShapePairs.map { steel_ref_col_pair_index(a: $0.x, b: $0.y) }
+
+        var err = steel_ref_error()
+        steel_ref_error_clear(&err)
+        let handle: OpaquePointer? = newtonGroups.withUnsafeBufferPointer { ngBuf in
+            excludedShapes.withUnsafeBufferPointer { exBuf in
+                steel_ref_col_producer_create(
+                    cScene,
+                    groupRule,
+                    ngBuf.baseAddress,
+                    ngBuf.count,
+                    exBuf.baseAddress,
+                    exBuf.count,
+                    nil,
+                    &err)
+            }
+        }
+        guard let handle else {
+            let msg = steelRefColErrorMessage(err)
+            throw CollisionConfigurationError.invalidLayout(msg.isEmpty ? "failed to create SteelRef collision producer" : msg)
+        }
+
+        self.scene = scene
+        self.producer = handle
+        self.dynamicBodies = scene.bodies.indices.filter { scene.bodies[$0].isDynamic }
+        self.staticBodiesNeedingInitialVelocity = scene.bodies.indices.filter { idx in
+            let b = scene.bodies[idx]
+            return !b.isDynamic && (b.velocity != .zero || b.angularVelocity != .zero)
+        }
+        self.poseSeenGeneration = Array(repeating: 0, count: scene.bodies.count)
+        self.scratchPoses.reserveCapacity(scene.bodies.count)
+        self.scratchDemand = [0]
+    }
+
+    deinit {
+        steel_ref_col_producer_destroy(producer)
+    }
+
+    /// Attach or detach a shared `SteelRef` specialization & differential verification registry
+    /// (`steel_ref_registry*`, non-owning).
+    package func setSpecializationRegistry(_ registry: OpaquePointer?) {
+        steel_ref_col_producer_set_registry(producer, registry)
     }
 
     /// A clipped face starts with four corner witnesses. The final count depends on motion.
@@ -122,31 +222,7 @@ public final class RigidContactCPUProducer {
     /// Estimate the initial contact density once during scene compilation. Reuse the
     /// producer's authored transforms, margins and filters without running the narrow phase.
     package func initialManifoldPointEstimate() -> Int {
-        let margin = max(scene.settings.collisionMargin + 2 * largestSurfaceMargin, 2 * largestAuthoredGap,
-            scene.settings.speculativeContactGapMax.map { $0 + 2 * largestSurfaceMargin } ?? 0)
-        let bounds = proxies.enumerated().map { i, proxy in
-            let box = proxy.geometry.worldBounds(owner(proxy.collider.body))
-            return Endpoint(proxy: i, minimum: box.min, maximum: box.max)
-        }.sorted { $0.minimum.x < $1.minimum.x }
-
-        var points = 0
-        for left in bounds.indices {
-            let a = bounds[left], first = proxies[a.proxy]
-            for right in (left + 1)..<bounds.count {
-                let b = bounds[right]
-                if b.minimum.x > a.maximum.x + margin { break }
-                if a.minimum.y > b.maximum.y + margin || b.minimum.y > a.maximum.y + margin
-                    || a.minimum.z > b.maximum.z + margin || b.minimum.z > a.maximum.z + margin { continue }
-                let second = proxies[b.proxy], ownerA = first.collider.body, ownerB = second.collider.body
-                guard ownerA != ownerB, scene.bodies[ownerA].isDynamic || scene.bodies[ownerB].isDynamic,
-                    policy.pairAllowed(colliderA: first.shapeIndex, colliderB: second.shapeIndex, bodyA: ownerA, bodyB: ownerB)
-                else { continue }
-                let round = (first.geometry.shape == .sphere && !first.geometry.hasConvexHull)
-                    || (second.geometry.shape == .sphere && !second.geometry.hasConvexHull)
-                points += round ? 1 : Self.faceManifoldPoints
-            }
-        }
-        return points
+        Int(steel_ref_col_producer_initial_manifold_point_estimate(producer))
     }
 
     /// Map producer colliders to the solver's replica-local shapes and worlds,
@@ -156,16 +232,32 @@ public final class RigidContactCPUProducer {
         shapes: [RigidContactShapeIdentity],
         worldOrigins: [F3]
     ) throws {
-        let layout = try ContactExportLayout(identities: shapes, worldOrigins: worldOrigins, scene: scene)
-        var policy = self.policy
-        policy.worlds = layout.identities.map(\.world)
-        self.layout = layout
-        self.policy = policy
+        // Validate via ContactExportLayout so error types match RigidContactGPUProducer verbatim.
+        _ = try ContactExportLayout(identities: shapes, worldOrigins: worldOrigins, scene: scene)
+
+        let cShapes = shapes.map { steel_ref_col_shape_identity(shape: $0.shape, world: $0.world) }
+        let cOrigins = worldOrigins.map(toColVec3)
+        var err = steel_ref_error()
+        steel_ref_error_clear(&err)
+        let st = cShapes.withUnsafeBufferPointer { sBuf in
+            cOrigins.withUnsafeBufferPointer { oBuf in
+                steel_ref_col_producer_configure_export(
+                    producer,
+                    sBuf.baseAddress,
+                    sBuf.count,
+                    oBuf.baseAddress,
+                    oBuf.count,
+                    &err)
+            }
+        }
+        guard st == Int32(STEEL_REF_OK.rawValue) else {
+            throw CollisionConfigurationError.invalidLayout(steelRefColErrorMessage(err))
+        }
+        scratchDemand = Array(repeating: 0, count: worldOrigins.count)
     }
 
     /// Produce current contacts and bound the next refresh using pair
-    /// clearance and relative surface motion. The bound uses current velocity;
-    /// it is an adaptive discrete-contact policy, not swept collision detection.
+    /// clearance and relative surface motion.
     public func detect(
         poses: BodyPoseStream, capacity: Int, maximumTimeStep: Float,
         margin: Float? = nil
@@ -173,78 +265,146 @@ public final class RigidContactCPUProducer {
         guard maximumTimeStep.isFinite, maximumTimeStep > 0 else {
             throw ProducerError.invalidTimeStep(maximumTimeStep)
         }
-        let stream = try detect(poses: poses, capacity: capacity, margin: margin, predictionHorizon: maximumTimeStep)
-        let contactMargin = margin ?? scene.settings.collisionMargin
-        guard contactMargin > 0 else { return (stream, maximumTimeStep) }
-        var linear = [F3](repeating: .zero, count: scene.bodies.count)
-        var angular = [Float](repeating: 0, count: scene.bodies.count)
-        for pose in poses.records {
-            let speed = length(pose.linearVelocity) + length(pose.angularVelocity)
-            guard speed.isFinite else { throw ProducerError.invalidBodyPose(index: pose.body) }
-            linear[pose.body] = pose.linearVelocity
-            angular[pose.body] = length(pose.angularVelocity)
-        }
-        let rotationSpeed = proxies.map { proxy in
-            angular[proxy.collider.body]
-                * (length(
-                    proxy.geometry.localPosition
-                        + proxy.geometry.localRotation.act(proxy.geometry.localBoundsCenter))
-                    + proxy.geometry.boundingRadius)
-        }
-        let speed = proxies.indices.map { length(linear[proxies[$0].collider.body]) + rotationSpeed[$0] }
-        let maximumSpeed = speed.max() ?? 0
-        var step = maximumTimeStep
-        for left in endpoints.indices {
-            let a = endpoints[left], pa = proxies[a.proxy], bodyA = pa.collider.body
-            let reach = (speed[a.proxy] + maximumSpeed) * maximumTimeStep + contactMargin
-            for right in (left + 1)..<endpoints.count {
-                let b = endpoints[right]
-                if b.minimum.x > a.maximum.x + reach { break }
-                let pb = proxies[b.proxy], bodyB = pb.collider.body
-                if bodyA == bodyB || (!scene.bodies[bodyA].isDynamic && !scene.bodies[bodyB].isDynamic)
-                    || !policy.pairAllowed(
-                        colliderA: pa.shapeIndex, colliderB: pb.shapeIndex,
-                        bodyA: bodyA, bodyB: bodyB)
-                {
-                    continue
+        try validateAndPackPoses(
+            poses, capacity: capacity, margin: margin,
+            predictionHorizon: maximumTimeStep, checkVelocitiesFinite: true)
+        ensureScratchCapacity(capacity)
+
+        var outCount: Int32 = 0
+        var outCandidates: Int32 = 0
+        var outStep: Float = maximumTimeStep
+        var err = steel_ref_error()
+        steel_ref_error_clear(&err)
+
+        let st: Int32 = scratchPoses.withUnsafeBufferPointer { pBuf in
+            if capacity > 0 {
+                return scratchRecords.withUnsafeMutableBufferPointer { rBuf in
+                    scratchMaterials.withUnsafeMutableBufferPointer { mBuf in
+                        steel_ref_col_producer_detect_adaptive(
+                            producer,
+                            pBuf.baseAddress,
+                            Int32(pBuf.count),
+                            Int32(capacity),
+                            maximumTimeStep,
+                            margin ?? Float.nan,
+                            rBuf.baseAddress,
+                            mBuf.baseAddress,
+                            &outCount,
+                            &outCandidates,
+                            &outStep,
+                            &err)
+                    }
                 }
-                let closingBound =
-                    length(linear[bodyA] - linear[bodyB])
-                    + rotationSpeed[a.proxy] + rotationSpeed[b.proxy]
-                guard closingBound > 0 else { continue }
-                let gap = length(simd_max(F3.zero, simd_max(a.minimum - b.maximum, b.minimum - a.maximum)))
-                step = min(step, 0.5 * max(gap, contactMargin) / closingBound)
+            } else {
+                return steel_ref_col_producer_detect_adaptive(
+                    producer,
+                    pBuf.baseAddress,
+                    Int32(pBuf.count),
+                    0,
+                    maximumTimeStep,
+                    margin ?? Float.nan,
+                    nil,
+                    nil,
+                    &outCount,
+                    &outCandidates,
+                    &outStep,
+                    &err)
             }
         }
-        guard step.isFinite, step > 0 else { throw ProducerError.invalidTimeStep(step) }
-        return (stream, step)
+
+        if st != Int32(STEEL_REF_OK.rawValue) {
+            throw mapDetectError(status: st, message: steelRefColErrorMessage(err), timeStep: outStep)
+        }
+        refreshWorldDemand()
+        return (buildCompactStream(count: Int(outCount), candidateCount: Int(outCandidates)), outStep)
     }
 
-    /// Rebuild contacts at the supplied poses. Every dynamic body in the
-    /// authored scene must be present; static bodies keep their authored pose
-    /// unless a record moves them. Witnesses are in owner-body local
-    /// coordinates (static owners: replica-local world coordinates) and
-    /// normals are evaluated in world space for this exact pose.
+    /// Rebuild contacts at the supplied poses via `SteelRefCollision`.
     public func detect(
         poses: BodyPoseStream, capacity: Int,
         margin: Float? = nil, predictionHorizon: Float? = nil
     ) throws -> RigidContactStream {
+        try validateAndPackPoses(
+            poses, capacity: capacity, margin: margin,
+            predictionHorizon: predictionHorizon, checkVelocitiesFinite: false)
+        ensureScratchCapacity(capacity)
+
+        var outCount: Int32 = 0
+        var outCandidates: Int32 = 0
+        var err = steel_ref_error()
+        steel_ref_error_clear(&err)
+
+        let st: Int32 = scratchPoses.withUnsafeBufferPointer { pBuf in
+            if capacity > 0 {
+                return scratchRecords.withUnsafeMutableBufferPointer { rBuf in
+                    scratchMaterials.withUnsafeMutableBufferPointer { mBuf in
+                        steel_ref_col_producer_detect(
+                            producer,
+                            pBuf.baseAddress,
+                            Int32(pBuf.count),
+                            Int32(capacity),
+                            margin ?? Float.nan,
+                            predictionHorizon ?? Float.nan,
+                            rBuf.baseAddress,
+                            mBuf.baseAddress,
+                            &outCount,
+                            &outCandidates,
+                            &err)
+                    }
+                }
+            } else {
+                return steel_ref_col_producer_detect(
+                    producer,
+                    pBuf.baseAddress,
+                    Int32(pBuf.count),
+                    0,
+                    margin ?? Float.nan,
+                    predictionHorizon ?? Float.nan,
+                    nil,
+                    nil,
+                    &outCount,
+                    &outCandidates,
+                    &err)
+            }
+        }
+
+        if st != Int32(STEEL_REF_OK.rawValue) {
+            throw mapDetectError(
+                status: st, message: steelRefColErrorMessage(err),
+                timeStep: predictionHorizon ?? scene.settings.dt)
+        }
+        refreshWorldDemand()
+        return buildCompactStream(count: Int(outCount), candidateCount: Int(outCandidates))
+    }
+
+    // MARK: - Helpers
+
+    private func validateAndPackPoses(
+        _ poses: BodyPoseStream,
+        capacity: Int,
+        margin: Float?,
+        predictionHorizon: Float?,
+        checkVelocitiesFinite: Bool
+    ) throws {
         guard capacity >= 0 else { throw ProducerError.invalidCapacity(capacity) }
         let contactMargin = margin ?? scene.settings.collisionMargin
         guard contactMargin.isFinite, contactMargin >= 0 else {
             throw ProducerError.invalidMargin(contactMargin)
         }
-
-        let cap = scene.settings.speculativeContactGapMax
         let horizon = predictionHorizon ?? scene.settings.dt
-        if cap != nil && (!horizon.isFinite || horizon < 0) { throw ProducerError.invalidTimeStep(horizon) }
-        let broadMargin = max(contactMargin + 2 * largestSurfaceMargin, 2 * largestAuthoredGap,
-            cap.map { $0 + 2 * largestSurfaceMargin } ?? 0)
+        if scene.settings.speculativeContactGapMax != nil && (!horizon.isFinite || horizon < 0) {
+            throw ProducerError.invalidTimeStep(horizon)
+        }
+
         poseGeneration &+= 1
         if poseGeneration == 0 {
             poseSeenGeneration = Array(repeating: 0, count: scene.bodies.count)
             poseGeneration = 1
         }
+
+        scratchPoses.removeAll(keepingCapacity: true)
+        scratchPoses.reserveCapacity(poses.records.count + staticBodiesNeedingInitialVelocity.count)
+
         for record in poses.records {
             guard scene.bodies.indices.contains(record.body) else {
                 throw ProducerError.invalidBodyPose(index: record.body)
@@ -260,176 +420,182 @@ public final class RigidContactCPUProducer {
             else {
                 throw ProducerError.invalidBodyPose(index: record.body)
             }
+            if checkVelocitiesFinite {
+                let speed = length(record.linearVelocity) + length(record.angularVelocity)
+                guard speed.isFinite else {
+                    throw ProducerError.invalidBodyPose(index: record.body)
+                }
+            }
             poseSeenGeneration[record.body] = poseGeneration
-            bodyPoses[record.body] = Transform(position: record.position, rotation: record.rotation.normalized)
-            bodyVelocities[record.body] = (record.linearVelocity, record.angularVelocity)
+            scratchPoses.append(steel_ref_body_pose(
+                body: Int32(record.body),
+                position: toColVec3(record.position),
+                rotation: toColQuat(q),
+                linear_velocity: toColVec3(record.linearVelocity),
+                angular_velocity: toColVec3(record.angularVelocity)))
         }
+
         for body in dynamicBodies where poseSeenGeneration[body] != poseGeneration {
             throw ProducerError.missingBodyPose(index: body)
         }
 
-        endpoints.removeAll(keepingCapacity: true)
-        for (index, proxy) in proxies.enumerated() {
-            let bounds = proxy.geometry.worldBounds(owner(proxy.collider.body))
-            endpoints.append(Endpoint(proxy: index, minimum: bounds.min, maximum: bounds.max))
+        if !staticBodiesNeedingInitialVelocity.isEmpty {
+            for idx in staticBodiesNeedingInitialVelocity where poseSeenGeneration[idx] != poseGeneration {
+                let b = scene.bodies[idx]
+                scratchPoses.append(steel_ref_body_pose(
+                    body: Int32(idx),
+                    position: toColVec3(b.position),
+                    rotation: toColQuat(b.rotation),
+                    linear_velocity: toColVec3(b.velocity),
+                    angular_velocity: toColVec3(b.angularVelocity)))
+            }
+            staticBodiesNeedingInitialVelocity.removeAll()
         }
-        endpoints.sort {
-            $0.minimum.x == $1.minimum.x
-                ? proxies[$0.proxy].shapeIndex < proxies[$1.proxy].shapeIndex
-                : $0.minimum.x < $1.minimum.x
+    }
+
+    private func ensureScratchCapacity(_ capacity: Int) {
+        guard capacity > scratchRecords.count else { return }
+        scratchRecords = Array(repeating: steel_ref_contact_record(), count: capacity)
+        scratchMaterials = Array(repeating: steel_ref_contact_material(), count: capacity)
+    }
+
+    private func refreshWorldDemand() {
+        let worldCount = Int(steel_ref_col_producer_last_world_demand(producer, nil, 0))
+        if scratchDemand.count < worldCount {
+            scratchDemand = Array(repeating: 0, count: worldCount)
         }
+        if worldCount > 0 {
+            scratchDemand.withUnsafeMutableBufferPointer { buf in
+                _ = steel_ref_col_producer_last_world_demand(producer, buf.baseAddress, Int32(worldCount))
+            }
+            lastWorldContactDemand = (0..<worldCount).map { Int(scratchDemand[$0]) }
+        } else {
+            lastWorldContactDemand = []
+        }
+    }
 
-        exported.removeAll(keepingCapacity: true)
-        var basis = (F3.zero, F3.zero, F3.zero)
-        var pairIndex = 0
-
-        for left in endpoints.indices {
-            let endpointA = endpoints[left]
-            for right in endpoints.index(after: left)..<endpoints.endIndex {
-                let endpointB = endpoints[right]
-                if endpointB.minimum.x > endpointA.maximum.x + broadMargin { break }
-                guard endpointA.minimum.y <= endpointB.maximum.y + broadMargin,
-                    endpointB.minimum.y <= endpointA.maximum.y + broadMargin,
-                    endpointA.minimum.z <= endpointB.maximum.z + broadMargin,
-                    endpointB.minimum.z <= endpointA.maximum.z + broadMargin
-                else { continue }
-                let rawA = proxies[endpointA.proxy]
-                let rawB = proxies[endpointB.proxy]
-                let bodyAIndex = rawA.collider.body
-                let bodyBIndex = rawB.collider.body
-                if bodyAIndex == bodyBIndex { continue }
-                if !scene.bodies[bodyAIndex].isDynamic && !scene.bodies[bodyBIndex].isDynamic { continue }
-                guard
-                    policy.pairAllowed(
-                        colliderA: rawA.shapeIndex, colliderB: rawB.shapeIndex,
-                        bodyA: bodyAIndex, bodyB: bodyBIndex)
-                else { continue }
-
-                // Canonical collider order makes contact runs deterministic
-                // independent of sweep ordering.
-                let a = rawA.shapeIndex < rawB.shapeIndex ? rawA : rawB
-                let b = rawA.shapeIndex < rawB.shapeIndex ? rawB : rawA
-                let ownerA = a.collider.body
-                let ownerB = b.collider.body
-                contacts.removeAll(keepingCapacity: true)
-                let baseGap = (a.collider.contactGap ?? contactMargin / 2) + (b.collider.contactGap ?? contactMargin / 2)
-                var reach = baseGap
-                if let cap {
-                    // As the Metal pair margins: the colliders' relative speed plus each one's
-                    // spin times its bounding radius, over the step, capped, at least the gaps.
-                    let poseA = bodyPoses[ownerA], poseB = bodyPoses[ownerB]
-                    let va = bodyVelocities[ownerA], vb = bodyVelocities[ownerB]
-                    let centerA = poseA.position + poseA.rotation.act(a.predictionCenter)
-                    let centerB = poseB.position + poseB.rotation.act(b.predictionCenter)
-                    let velocityA = va.linear + simd_cross(va.angular, centerA - poseA.position)
-                    let velocityB = vb.linear + simd_cross(vb.angular, centerB - poseB.position)
-                    let speed = simd_length(velocityB - velocityA) + simd_length(va.angular) * a.predictionRadius
-                        + simd_length(vb.angular) * b.predictionRadius
-                    reach = max(baseGap, min(cap, speed * horizon)).nextUp
+    private func buildCompactStream(count: Int, candidateCount: Int) -> RigidContactStream {
+        precondition(MemoryLayout<RigidContactRecord>.stride == MemoryLayout<steel_ref_contact_record>.stride)
+        precondition(MemoryLayout<RigidContactMaterial>.stride == MemoryLayout<steel_ref_contact_material>.stride)
+        var stream = RigidContactStream(capacity: count)
+        if count > 0 {
+            stream.records.withUnsafeMutableBytes { dst in
+                scratchRecords.withUnsafeBytes { src in
+                    dst.baseAddress!.copyMemory(
+                        from: src.baseAddress!,
+                        byteCount: count * MemoryLayout<RigidContactRecord>.stride)
                 }
-                let margin = max(0, reach + a.collider.surfaceMargin + b.collider.surfaceMargin)
-                let count: Int
-                if a.geometry.meshSDF != nil || b.geometry.meshSDF != nil {
-                    CPUNarrowPhase.collideMeshSDF(
-                        a.geometry, owner(ownerA), b.geometry, owner(ownerB),
-                        margin: margin, surfaceMargins: a.collider.surfaceMargin + b.collider.surfaceMargin,
-                        assets: scene.convexAssets, contacts: &contacts)
-                    count = contacts.count
-                } else {
-                    switch CPUNarrowPhase.collideColliders(
-                        assets: scene.convexAssets,
-                        bodyA: owner(ownerA), colliderA: a.geometry,
-                        bodyB: owner(ownerB), colliderB: b.geometry,
-                        margin: margin, &contacts, &basis) {
-                    case .success(let value):
-                        count = value
-                    case .failure(let failure):
-                        throw ProducerError.convexQuery(
-                            colliderA: a.shapeIndex, colliderB: b.shapeIndex, failure: failure)
-                    }
-                }
-                guard count > 0 else { continue }
-                let identity = try layout.map(a.shapeIndex, b.shapeIndex, pair: pairIndex)
-                pairIndex += 1
-
-                // Both Coulomb coefficients travel with the contact so an
-                // impulse backend can keep its own static-friction anchors.
-                let friction = scene.settings.frictionCombineMode.combine(
-                    a.collider.dynamicFriction, b.collider.dynamicFriction)
-                let staticFriction = scene.settings.frictionCombineMode.combine(
-                    a.collider.friction, b.collider.friction)
-                let restitution = scene.settings.restitutionCombineMode.combine(
-                    a.collider.restitution, b.collider.restitution)
-                let radiusA = a.geometry.contactCoreRadius, radiusB = b.geometry.contactCoreRadius
-                for contact in contacts.prefix(count) {
-                    let normal = contact.normalAB ?? -basis.0
-                    let normalLengthSquared = simd_length_squared(normal)
-                    guard normalLengthSquared.isFinite, normalLengthSquared > 1e-12 else {
-                        throw ProducerError.invalidContactNormal(shapeA: a.shapeIndex, shapeB: b.shapeIndex)
-                    }
-                    let surfaceA = witnessWorld(contact.rA, proxy: a), surfaceB = witnessWorld(contact.rB, proxy: b)
-                    let worldA = surfaceA + normal * a.collider.surfaceMargin
-                    let worldB = surfaceB - normal * b.collider.surfaceMargin
-                    if cap == nil && simd_dot(normal, worldB - worldA) > baseGap && baseGap + a.collider.surfaceMargin + b.collider.surfaceMargin < 0 { continue }
-                    if let cap {
-                        let va = bodyVelocities[ownerA], vb = bodyVelocities[ownerB]
-                        let velocityA = va.linear + simd_cross(va.angular, surfaceA-bodyPoses[ownerA].position)
-                        let velocityB = vb.linear + simd_cross(vb.angular, surfaceB-bodyPoses[ownerB].position)
-                        let predicted = min(cap, max(0,simd_dot(normal,velocityA-velocityB))*horizon)
-                        if simd_dot(normal,worldB-worldA) > max(baseGap,predicted) { continue }
-                    }
-                    exported.append(
-                        ExportedContact(
-                            record: RigidContactRecord(
-                                shapeA: identity.shapeA, shapeB: identity.shapeB,
-                                worldIndex: identity.world, feature: contact.featureKey,
-                                pointA: witnessStorage(surfaceA - normal * radiusA, owner: ownerA, origin: identity.origin),
-                                thicknessA: radiusA + a.collider.surfaceMargin,
-                                pointB: witnessStorage(surfaceB + normal * radiusB, owner: ownerB, origin: identity.origin),
-                                thicknessB: radiusB + b.collider.surfaceMargin,
-                                normal: normal, friction: friction),
-                            material: RigidContactMaterial(
-                                restitution: restitution,
-                                staticFriction: staticFriction)))
+            }
+            stream.materials.withUnsafeMutableBytes { dst in
+                scratchMaterials.withUnsafeBytes { src in
+                    dst.baseAddress!.copyMemory(
+                        from: src.baseAddress!,
+                        byteCount: count * MemoryLayout<RigidContactMaterial>.stride)
                 }
             }
         }
-
-        exported.sort {
-            let a = $0.record, b = $1.record
-            if a.worldIndex != b.worldIndex { return a.worldIndex < b.worldIndex }
-            if a.shapeA != b.shapeA { return a.shapeA < b.shapeA }
-            if a.shapeB != b.shapeB { return a.shapeB < b.shapeB }
-            return a.feature < b.feature
-        }
-        var demand = [Int](repeating: 0, count: layout.worldOrigins.count)
-        for contact in exported { demand[Int(contact.record.worldIndex)] += 1 }
-        lastWorldContactDemand = demand
-        // CPU consumers need compact arrays, not a worst-case pool. The
-        // caller's cap survives through candidateCount so overflow still
-        // fails loudly at the solver boundary.
-        var stream = RigidContactStream(capacity: min(capacity, exported.count))
-        for contact in exported {
-            stream.append(contact.record, material: contact.material)
-        }
+        stream.count = count
+        stream.candidateCount = candidateCount
         return stream
     }
 
-    private func owner(_ body: Int) -> CollisionProxy {
-        CollisionProxy(
-            position: bodyPoses[body].position, rotation: bodyPoses[body].rotation,
-            velocity: bodyVelocities[body].linear, angularVelocity: bodyVelocities[body].angular)
+    private func mapDetectError(status: Int32, message: String, timeStep: Float) -> Error {
+        switch UInt32(status) {
+        case STEEL_REF_CROSS_WORLD_PAIR.rawValue:
+            return CollisionConfigurationError.crossWorldPair(0)
+        case STEEL_REF_INVALID_LAYOUT.rawValue:
+            return CollisionConfigurationError.invalidLayout(message)
+        case STEEL_REF_INVALID_TIME_STEP.rawValue:
+            return ProducerError.invalidTimeStep(timeStep)
+        case STEEL_REF_INVALID_CONTACT_NORMAL.rawValue:
+            return ProducerError.invalidContactNormal(shapeA: -1, shapeB: -1)
+        case STEEL_REF_CONVEX_QUERY_FAILED.rawValue:
+            return ProducerError.convexQuery(
+                colliderA: -1, colliderB: -1,
+                failure: .nonFiniteComputation(stage: .manifold))
+        default:
+            return CollisionConfigurationError.invalidLayout(message)
+        }
     }
 
-    private func witnessWorld(_ stored: F3, proxy: Proxy) -> F3 {
-        let pose = bodyPoses[proxy.collider.body]
-        return pose.position
-            + (proxy.geometry.usesWorldSpaceRoundAnchor
-                ? stored : pose.rotation.act(stored))
+    private static func mapShapeKind(_ shape: BodyShape) -> Int32 {
+        switch shape {
+        case .box: return Int32(STEEL_REF_COL_SHAPE_BOX.rawValue)
+        case .sphere: return Int32(STEEL_REF_COL_SHAPE_SPHERE.rawValue)
+        case .capsule: return Int32(STEEL_REF_COL_SHAPE_CAPSULE.rawValue)
+        case .cylinder: return Int32(STEEL_REF_COL_SHAPE_CYLINDER.rawValue)
+        case .cone: return Int32(STEEL_REF_COL_SHAPE_CONE.rawValue)
+        case .ellipsoid: return Int32(STEEL_REF_COL_SHAPE_ELLIPSOID.rawValue)
+        }
     }
 
-    private func witnessStorage(_ world: F3, owner: Int, origin: F3) -> F3 {
-        guard scene.bodies[owner].isDynamic else { return world - origin }
-        return bodyPoses[owner].inverse.point(world)
+    private static func makeMeshSDFHandle(_ sdf: MeshSDF) -> OpaquePointer? {
+        let dims: [Int32] = [Int32(sdf.dimensions.x), Int32(sdf.dimensions.y), Int32(sdf.dimensions.z)]
+        let brickDims: [Int32] = [
+            Int32(sdf.sparseGrid.brickDimensions.x),
+            Int32(sdf.sparseGrid.brickDimensions.y),
+            Int32(sdf.sparseGrid.brickDimensions.z),
+        ]
+        let coarseDims: [Int32] = [
+            Int32(sdf.sparseGrid.coarseDimensions.x),
+            Int32(sdf.sparseGrid.coarseDimensions.y),
+            Int32(sdf.sparseGrid.coarseDimensions.z),
+        ]
+        let packedVertices = sdf.vertices.map(toColVec3)
+        var flatTriangles: [UInt32] = []
+        flatTriangles.reserveCapacity(sdf.triangles.count * 3)
+        for tri in sdf.triangles {
+            flatTriangles.append(tri.x)
+            flatTriangles.append(tri.y)
+            flatTriangles.append(tri.z)
+        }
+        let supportIndices = sdf.supportVertexIndices.map { Int32($0) }
+        let packedEdges = sdf.contactEdges.map {
+            steel_ref_col_mesh_feature_edge(v0: toColVec3($0.v0), v1: toColVec3($0.v1), owned: $0.owned)
+        }
+
+        return dims.withUnsafeBufferPointer { dBuf in
+            brickDims.withUnsafeBufferPointer { bdBuf in
+                coarseDims.withUnsafeBufferPointer { cdBuf in
+                    sdf.sparseGrid.coarseDistances.withUnsafeBufferPointer { coarseBuf in
+                        sdf.sparseGrid.brickTable.withUnsafeBufferPointer { tableBuf in
+                            sdf.sparseGrid.brickDistances.withUnsafeBufferPointer { brickBuf in
+                                packedVertices.withUnsafeBufferPointer { vBuf in
+                                    flatTriangles.withUnsafeBufferPointer { tBuf in
+                                        supportIndices.withUnsafeBufferPointer { svBuf in
+                                            packedEdges.withUnsafeBufferPointer { eBuf in
+                                                steel_ref_col_mesh_sdf_create(
+                                                    toColVec3(sdf.center),
+                                                    toColVec3(sdf.size),
+                                                    toColVec3(sdf.origin),
+                                                    sdf.voxelSize,
+                                                    toColVec3(sdf.cellSize),
+                                                    dBuf.baseAddress,
+                                                    bdBuf.baseAddress,
+                                                    cdBuf.baseAddress,
+                                                    coarseBuf.baseAddress,
+                                                    coarseBuf.count,
+                                                    tableBuf.baseAddress,
+                                                    tableBuf.count,
+                                                    brickBuf.baseAddress,
+                                                    brickBuf.count,
+                                                    vBuf.baseAddress,
+                                                    vBuf.count,
+                                                    tBuf.baseAddress,
+                                                    tBuf.count,
+                                                    svBuf.baseAddress,
+                                                    svBuf.count,
+                                                    eBuf.baseAddress,
+                                                    eBuf.count)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

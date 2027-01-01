@@ -50,24 +50,59 @@ final class CollisionShaderLibrary {
     static let pairKernel = "np_collide_pairs"
     static let pairSoloKernel = "np_collide_pairs_solo"
 
-    private struct Key: Hashable {
+    private struct BaseKey: Hashable {
         let device: UInt64
         let contactSlots: Int
         let predictive: Bool
         let meshSDF: Bool
     }
+    private struct Key: Hashable {
+        let base: BaseKey
+        let customNarrowPhase: RigidContactCustomNarrowPhase?
+    }
+    private static let maxCustomCacheEntries = 32
+    private static var baseCache: [BaseKey: [String: MTLComputePipelineState]] = [:]
     private static var cache: [Key: CollisionShaderLibrary] = [:]
+    private static var customCacheOrder: [Key] = []
     private static let lock = NSLock()
 
     static func shared(device: MTLDevice, contactSlots: Int = collisionConvexMaxContacts, predictive: Bool = false,
-                       meshSDF: Bool = false) throws -> CollisionShaderLibrary {
-        let key = Key(device: device.registryID, contactSlots: contactSlots, predictive: predictive, meshSDF: meshSDF)
+                       meshSDF: Bool = false,
+                       customNarrowPhase: RigidContactCustomNarrowPhase? = nil) throws -> CollisionShaderLibrary {
+        let baseKey = BaseKey(device: device.registryID, contactSlots: contactSlots, predictive: predictive,
+                              meshSDF: meshSDF)
+        let key = Key(base: baseKey, customNarrowPhase: customNarrowPhase)
+        lock.lock()
+        let cached = cache[key]
+        if cached != nil && key.customNarrowPhase != nil,
+           let idx = customCacheOrder.firstIndex(of: key)
+        {
+            customCacheOrder.remove(at: idx)
+            customCacheOrder.append(key)
+        }
+        let cachedBase = baseCache[baseKey]
+        lock.unlock()
+        if let cached { return cached }
+        let library = try CollisionShaderLibrary(device: device, contactSlots: contactSlots, predictive: predictive,
+                                                 meshSDF: meshSDF, customNarrowPhase: customNarrowPhase,
+                                                 reusedBasePipelines: cachedBase)
         lock.lock()
         defer { lock.unlock() }
-        if let library = cache[key] { return library }
-        let library = try CollisionShaderLibrary(device: device, contactSlots: contactSlots, predictive: predictive,
-                                                 meshSDF: meshSDF)
+        if let existing = cache[key] { return existing }
+        if baseCache[baseKey] == nil {
+            var baseOnly = library.pipelines
+            baseOnly.removeValue(forKey: Self.pairKernel)
+            baseOnly.removeValue(forKey: Self.pairSoloKernel)
+            baseCache[baseKey] = baseOnly
+        }
         cache[key] = library
+        if key.customNarrowPhase != nil {
+            customCacheOrder.append(key)
+            while customCacheOrder.count > maxCustomCacheEntries {
+                let evicted = customCacheOrder.removeFirst()
+                cache.removeValue(forKey: evicted)
+            }
+        }
         return library
     }
 
@@ -78,7 +113,9 @@ final class CollisionShaderLibrary {
         return pipeline
     }
 
-    private init(device: MTLDevice, contactSlots: Int, predictive: Bool, meshSDF: Bool) throws {
+    private init(device: MTLDevice, contactSlots: Int, predictive: Bool, meshSDF: Bool,
+                 customNarrowPhase: RigidContactCustomNarrowPhase?,
+                 reusedBasePipelines: [String: MTLComputePipelineState]?) throws {
         var prefix = "#include <metal_stdlib>\nusing namespace metal;\n"
         prefix += meshContactLayoutDefines(capacity: contactSlots)
         if predictive { prefix += "#define NPC_PREDICT 1\n" }
@@ -88,10 +125,24 @@ final class CollisionShaderLibrary {
         func text(_ files: [URL]) throws -> String {
             try files.map { url in
                 // One include at the top is enough; each file keeps its own so it reads standalone.
-                (url.lastPathComponent == "MeshContacts.metal" ? meshReductionNormalsMetal : "")
+                var body = (url.lastPathComponent == "MeshContacts.metal" ? meshReductionNormalsMetal : "")
                     + (try String(contentsOf: url, encoding: .utf8)
                         .replacingOccurrences(of: "#include <metal_stdlib>", with: "")
                         .replacingOccurrences(of: "using namespace metal;", with: "")) + "\n"
+                if url.lastPathComponent == "PairNarrowPhase.metal", let custom = customNarrowPhase {
+                    let marker = "// STEEL_CUSTOM_NARROWPHASE_INJECT"
+                    guard body.contains(marker) else {
+                        throw RigidContactGPUProducer.ProducerError.shaderCompile(
+                            "PairNarrowPhase.metal is missing custom narrow-phase injection marker")
+                    }
+                    let safeID = custom.id
+                        .replacingOccurrences(of: "\r", with: " ")
+                        .replacingOccurrences(of: "\n", with: " ")
+                    body = body.replacingOccurrences(
+                        of: marker,
+                        with: "\n// Custom narrow-phase specialization: \(safeID)\n\(custom.metalSource)\n")
+                }
+                return body
             }.joined()
         }
         // A shader bundle out of step with these Swift mirrors fails here,
@@ -103,26 +154,10 @@ final class CollisionShaderLibrary {
             static_assert(CTR_TOTAL == \(CollisionCounters.total), "counter layout");
 
             """
-        let base = prefix + (meshSDF ? "#define HAS_CURVED 1u\n" : "") + (try text(urls.filter {
-            (meshSDF || !Self.meshSourceFiles.contains($0.lastPathComponent))
-                // The mesh query runs the shared narrow phase on mesh triangles.
-                        && $0.lastPathComponent != "PortalDifferential.metal"
-                        && (meshSDF ? $0.lastPathComponent != "PairNarrowPhase.metal"
-                            : !Self.pairSourceFiles.contains($0.lastPathComponent))
-                // The mesh contacts use the support maps; otherwise they live in the pair library only.
-                && (meshSDF || $0.lastPathComponent != "SupportMapping.metal")
-        })) + layout + """
-            static_assert(sizeof(BroadphaseItem) == \(MemoryLayout<BroadphaseItemGPU>.stride), "BroadphaseItem layout");
-            static_assert(sizeof(ColliderBVHNodeGPU) == \(MemoryLayout<ColliderBVHNodeGPU>.stride), "BVH node layout");
-            #if NP_ENABLE_MESH_SDF
-            static_assert(sizeof(MeshSDFCollider) == \(MemoryLayout<MeshSDFColliderGPU>.stride), "MeshSDFCollider layout");
-            #endif
-            static_assert(HIERARCHY_MAX_LEAVES == \(RigidBroadphaseHierarchy.maxLeavesPerProxy)u, "leaves per proxy");
-
-            """
+        let customDefine = customNarrowPhase != nil ? "#define STEEL_HAS_CUSTOM_NARROWPHASE 1\n" : ""
         // Keep the colored step's GJK contract (ColoredShaders.function) while allowing
         // cold recovery routines (NPC_COLD) to stay out-of-line so binaries stay compact.
-        let pairs = prefix + "#define HAS_CURVED 1u\n#define HAS_VERT_ADJ 1u\n#define NPC_GJK_PROVEN_SEPARATION 0\n"
+        let pairs = prefix + customDefine + "#define HAS_CURVED 1u\n#define HAS_VERT_ADJ 1u\n#define NPC_GJK_PROVEN_SEPARATION 0\n"
             + (try text(Self.pairLibraryFiles.compactMap { name in urls.first { $0.lastPathComponent == name } }))
             + layout
         let options = MTLCompileOptions()
@@ -132,25 +167,62 @@ final class CollisionShaderLibrary {
         } else {
             options.fastMathEnabled = true
         }
-        // Both libraries compile at once, then every kernel's pipeline.
-        let libraries: [MTLLibrary]
-        do {
-            libraries = try concurrentMap(2) { try device.makeLibrary(source: $0 == 0 ? base : pairs, options: options) }
-        } catch {
-            throw RigidContactGPUProducer.ProducerError.shaderCompile("\(error)")
-        }
-        pairsLibrary = libraries[1]
-        let kernels = (meshSDF ? Self.kernelNames.union(["np_collide_mesh_sdf"]) : Self.kernelNames).sorted()
-        let jobs = kernels.map { (library: libraries[0], name: $0) }
-            + [(library: libraries[1], name: Self.pairKernel), (library: libraries[1], name: Self.pairSoloKernel)]
-        let built = try concurrentMap(jobs.count) { index -> MTLComputePipelineState in
-            guard let function = jobs[index].library.makeFunction(name: jobs[index].name) else {
-                throw RigidContactGPUProducer.ProducerError.kernelMissing(jobs[index].name)
+        var pipelines: [String: MTLComputePipelineState]
+        let pairLib: MTLLibrary
+        if let reusedBasePipelines {
+            do {
+                pairLib = try device.makeLibrary(source: pairs, options: options)
+            } catch {
+                throw RigidContactGPUProducer.ProducerError.shaderCompile("\(error)")
             }
-            return try device.makeLabeledPipeline(function)
+            pipelines = reusedBasePipelines
+            let pairJobs = [Self.pairKernel, Self.pairSoloKernel]
+            let built = try concurrentMap(pairJobs.count) { index -> MTLComputePipelineState in
+                guard let function = pairLib.makeFunction(name: pairJobs[index]) else {
+                    throw RigidContactGPUProducer.ProducerError.kernelMissing(pairJobs[index])
+                }
+                return try device.makeLabeledPipeline(function)
+            }
+            for (name, pipeline) in zip(pairJobs, built) { pipelines[name] = pipeline }
+        } else {
+            let base = prefix + (meshSDF ? "#define HAS_CURVED 1u\n" : "") + (try text(urls.filter {
+                (meshSDF || !Self.meshSourceFiles.contains($0.lastPathComponent))
+                    // The mesh query runs the shared narrow phase on mesh triangles.
+                            && $0.lastPathComponent != "PortalDifferential.metal"
+                            && (meshSDF ? $0.lastPathComponent != "PairNarrowPhase.metal"
+                                : !Self.pairSourceFiles.contains($0.lastPathComponent))
+                    // The mesh contacts use the support maps; otherwise they live in the pair library only.
+                    && (meshSDF || $0.lastPathComponent != "SupportMapping.metal")
+            })) + layout + """
+                static_assert(sizeof(BroadphaseItem) == \(MemoryLayout<BroadphaseItemGPU>.stride), "BroadphaseItem layout");
+                static_assert(sizeof(ColliderBVHNodeGPU) == \(MemoryLayout<ColliderBVHNodeGPU>.stride), "BVH node layout");
+                #if NP_ENABLE_MESH_SDF
+                static_assert(sizeof(MeshSDFCollider) == \(MemoryLayout<MeshSDFColliderGPU>.stride), "MeshSDFCollider layout");
+                #endif
+                static_assert(HIERARCHY_MAX_LEAVES == \(RigidBroadphaseHierarchy.maxLeavesPerProxy)u, "leaves per proxy");
+
+                """
+            // Both libraries compile at once, then every kernel's pipeline.
+            let libraries: [MTLLibrary]
+            do {
+                libraries = try concurrentMap(2) { try device.makeLibrary(source: $0 == 0 ? base : pairs, options: options) }
+            } catch {
+                throw RigidContactGPUProducer.ProducerError.shaderCompile("\(error)")
+            }
+            pairLib = libraries[1]
+            let kernels = (meshSDF ? Self.kernelNames.union(["np_collide_mesh_sdf"]) : Self.kernelNames).sorted()
+            let jobs = kernels.map { (library: libraries[0], name: $0) }
+                + [(library: libraries[1], name: Self.pairKernel), (library: libraries[1], name: Self.pairSoloKernel)]
+            let built = try concurrentMap(jobs.count) { index -> MTLComputePipelineState in
+                guard let function = jobs[index].library.makeFunction(name: jobs[index].name) else {
+                    throw RigidContactGPUProducer.ProducerError.kernelMissing(jobs[index].name)
+                }
+                return try device.makeLabeledPipeline(function)
+            }
+            pipelines = [:]
+            for (job, pipeline) in zip(jobs, built) { pipelines[job.name] = pipeline }
         }
-        var pipelines: [String: MTLComputePipelineState] = [:]
-        for (job, pipeline) in zip(jobs, built) { pipelines[job.name] = pipeline }
+        pairsLibrary = pairLib
         self.pipelines = pipelines
     }
 

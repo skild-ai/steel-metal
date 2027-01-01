@@ -3,6 +3,8 @@
 
 import Foundation
 import Scene
+import SteelRefBase
+import SteelRefSolver
 import simd
 
 /// Pre-allocated slot pool for zero-allocation runtime spawning and recycling of
@@ -164,29 +166,13 @@ extension SteelCPUSolver {
         precondition(
             active.count == model.articulationCount,
             "setArticulationActivity requires one Bool per articulation (\(model.articulationCount)), got \(active.count)")
-        var changedBodies = Set<Int>()
-        var changedWorlds = Set<Int>()
-        for art in 0..<model.articulationCount {
-            let want = active[art]
-            let prev = articulationActive[art]
-            articulationActive[art] = want
-            let jStart = Int(model.articulationJointStart[art])
-            let jEnd = Int(model.articulationJointStart[art + 1])
-            for j in jStart..<jEnd {
-                let child = Int(model.jointChild[j])
-                if bodyActive[child] != want {
-                    bodyActive[child] = want
-                    changedBodies.insert(child)
-                }
-            }
-            if prev != want {
-                changedWorlds.insert(Int(model.articulationWorld[art]))
-                if !carriedValid.isEmpty {
-                    carriedValid[art] = false
-                }
-            }
+        let raw = active.map { UInt8($0 ? 1 : 0) }
+        let rc = raw.withUnsafeBufferPointer { p in
+            steel_ref_set_art_activity(refSolver, p.baseAddress, Int32(raw.count))
         }
-        finishActivityChange(changedBodies: changedBodies, changedWorlds: changedWorlds)
+        guard rc == Int32(STEEL_REF_OK.rawValue) else {
+            throw SteelConfigurationError.unsupported("setArticulationActivity failed (status \(rc))")
+        }
     }
 
     /// Activate or deactivate a single articulation at runtime.
@@ -195,26 +181,10 @@ extension SteelCPUSolver {
         precondition(
             (0..<model.articulationCount).contains(index),
             "articulation index \(index) out of range 0..<\(model.articulationCount)")
-        var changedBodies = Set<Int>()
-        var changedWorlds = Set<Int>()
-        let prev = articulationActive[index]
-        articulationActive[index] = active
-        let jStart = Int(model.articulationJointStart[index])
-        let jEnd = Int(model.articulationJointStart[index + 1])
-        for j in jStart..<jEnd {
-            let child = Int(model.jointChild[j])
-            if bodyActive[child] != active {
-                bodyActive[child] = active
-                changedBodies.insert(child)
-            }
+        let rc = steel_ref_set_art_active(refSolver, Int32(index), active)
+        guard rc == Int32(STEEL_REF_OK.rawValue) else {
+            throw SteelConfigurationError.unsupported("setArticulationActive failed (status \(rc))")
         }
-        if prev != active {
-            changedWorlds.insert(Int(model.articulationWorld[index]))
-            if !carriedValid.isEmpty {
-                carriedValid[index] = false
-            }
-        }
-        finishActivityChange(changedBodies: changedBodies, changedWorlds: changedWorlds)
     }
 
     /// Activate or deactivate a single standalone free body at runtime.
@@ -225,82 +195,26 @@ extension SteelCPUSolver {
         precondition(
             (0..<model.bodyCount).contains(body),
             "body index \(body) out of range 0..<\(model.bodyCount)")
-        let joint = jointOfBody(body)
-        let art = Int(model.jointArticulation[joint])
-        let jStart = Int(model.articulationJointStart[art])
-        let jEnd = Int(model.articulationJointStart[art + 1])
-        guard jEnd - jStart == 1, model.jointType[jStart] == SteelJointType.free.rawValue else {
+        let rc = steel_ref_set_body_active(refSolver, Int32(body), active)
+        guard rc == Int32(STEEL_REF_OK.rawValue) else {
             throw SteelConfigurationError.unsupported(
                 "setBodyActive only supports standalone free bodies; use setArticulationActive for articulated links")
         }
-        let prevBody = bodyActive[body]
-        bodyActive[body] = active
-        let prevArt = articulationActive[art]
-        articulationActive[art] = active
-        var changedBodies = Set<Int>()
-        var changedWorlds = Set<Int>()
-        if prevBody != active { changedBodies.insert(body) }
-        if prevArt != active {
-            changedWorlds.insert(Int(model.articulationWorld[art]))
-            if !carriedValid.isEmpty {
-                carriedValid[art] = false
-            }
-        }
-        finishActivityChange(changedBodies: changedBodies, changedWorlds: changedWorlds)
     }
 
-    private func finishActivityChange(changedBodies: Set<Int>, changedWorlds: Set<Int>) {
-        guard !changedBodies.isEmpty || !changedWorlds.isEmpty else { return }
-        if !changedWorlds.isEmpty {
-            invalidateMassMatrix(worlds: changedWorlds)
+    /// Whole-world activation mask for failure isolation and auto-reset. Unlike per-articulation
+    /// activation, suspending an entire world is safe on models with mimic constraints or closures
+    /// because all coupled endpoints within a world transition together.
+    package func setWorldActive(_ active: [Bool]) throws {
+        precondition(
+            active.count == model.worldCount,
+            "setWorldActive requires one Bool per world (\(model.worldCount)), got \(active.count)")
+        let raw = active.map { UInt8($0 ? 1 : 0) }
+        let rc = raw.withUnsafeBufferPointer { p in
+            steel_ref_set_world_active(refSolver, p.baseAddress, Int32(raw.count))
         }
-        guard !changedBodies.isEmpty else { return }
-        // Clear stale built-in pair warm starts and feature slots for affected bodies.
-        for pair in 0..<pairBodyA.count {
-            let a = Int(pairBodyA[pair])
-            let b = Int(pairBodyB[pair])
-            if changedBodies.contains(a) || (b >= 0 && changedBodies.contains(b)) {
-                nativeFeatureSlots[pair] = SteelContactFeatureSlots()
-                let base = pair * SteelWarmLayout.rowsPerPair
-                for k in 0..<SteelWarmLayout.rowsPerPair where base + k < warmLambda.count {
-                    warmLambda[base + k] = 0
-                }
-                if !warmContactNormals.isEmpty {
-                    let nBase = pair * SteelWarmLayout.contactsPerPair
-                    for k in 0..<SteelWarmLayout.contactsPerPair where nBase + k < warmContactNormals.count {
-                        warmContactNormals[nBase + k] = .zero
-                    }
-                }
-            }
-        }
-        // Clear stale external pair warm starts involving affected bodies.
-        if !externalPairIdentity.isEmpty && !model.contactBodyOfShape.isEmpty {
-            let bodiesPerWorld = model.contactBodyOfShapeIsGlobal ? 0 : model.bodyCount / max(model.worldCount, 1)
-            let bodyOfShape = model.contactBodyOfShape
-            func shapeTouches(_ shape: Int32, world: Int) -> Bool {
-                let s = Int(shape)
-                guard s >= 0, bodyOfShape.indices.contains(s) else { return false }
-                let local = bodyOfShape[s]
-                return local >= 0 && changedBodies.contains(Int(local) + world * bodiesPerWorld)
-            }
-            for (key, id) in externalPairIdentity {
-                let w = Int(key.world)
-                if shapeTouches(key.shapeA, world: w) || shapeTouches(key.shapeB, world: w) {
-                    let base = id * SteelWarmLayout.rowsPerPair
-                    for k in 0..<SteelWarmLayout.rowsPerPair where base + k < warmLambda.count {
-                        warmLambda[base + k] = 0
-                    }
-                    if id < externalFeatureSlots.count {
-                        externalFeatureSlots[id] = SteelContactFeatureSlots()
-                    }
-                }
-            }
-        }
-        // Clear friction patch history involving affected bodies.
-        if !frictionPatchHistory.isEmpty {
-            frictionPatchHistory = frictionPatchHistory.filter { key, _ in
-                !changedBodies.contains(Int(key.bodyA)) && !changedBodies.contains(Int(key.bodyB))
-            }
+        guard rc == Int32(STEEL_REF_OK.rawValue) else {
+            throw SteelConfigurationError.unsupported("setWorldActive failed (status \(rc))")
         }
     }
 }

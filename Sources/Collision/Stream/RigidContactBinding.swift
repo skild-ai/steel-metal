@@ -171,13 +171,15 @@ public struct RigidContactBinding {
     public func makeGPUProducer(
         maxPairsPerBody: Int = Self.defaultMaxPairsPerBody, maxContactPairsPerBody: Int = 12,
         contactPairBudget: Int? = nil, device: MTLDevice? = nil, broadPhase: RigidBroadPhase = .automatic,
-        reuseStationaryContacts: Bool = false
+        reuseStationaryContacts: Bool = false,
+        customNarrowPhase: RigidContactCustomNarrowPhase? = nil
     ) throws -> RigidContactGPUProducer {
         try makeGPUProducer(
             maxPairsPerBody: maxPairsPerBody, maxContactPairsPerBody: maxContactPairsPerBody,
             contactPairBudget: contactPairBudget, device: device, broadPhase: broadPhase,
             reuseStationaryContacts: reuseStationaryContacts,
-            sharedQueue: nil, sharedSparseContext: nil, sharedAssets: nil)
+            sharedQueue: nil, sharedSparseContext: nil, sharedAssets: nil,
+            customNarrowPhase: customNarrowPhase)
     }
 
     /// Package overload accepting shared queue, Metal 4 sparse context, and deduplicated geometry assets.
@@ -186,14 +188,16 @@ public struct RigidContactBinding {
         contactPairBudget: Int? = nil, device: MTLDevice? = nil, broadPhase: RigidBroadPhase = .automatic,
         reuseStationaryContacts: Bool = false,
         sharedQueue: MTLCommandQueue?, sharedSparseContext: AnyObject?,
-        sharedAssets: RigidContactGPUProducer.SharedAssetsBinding?
+        sharedAssets: RigidContactGPUProducer.SharedAssetsBinding?,
+        customNarrowPhase: RigidContactCustomNarrowPhase? = nil
     ) throws -> RigidContactGPUProducer {
         let layout = try identities.map { try ContactExportLayout(identities: $0, worldOrigins: worldOrigins, scene: scene) }
         let producer = try RigidContactGPUProducer(
             scene: scene, device: device, maxPairsPerBody: maxPairsPerBody,
             maxContactPairsPerBody: maxContactPairsPerBody, contactPairBudget: contactPairBudget, filter: filter,
             exportLayout: layout, reuseStationaryContacts: reuseStationaryContacts,
-            sharedQueue: sharedQueue, sharedSparseContext: sharedSparseContext, sharedAssets: sharedAssets)
+            sharedQueue: sharedQueue, sharedSparseContext: sharedSparseContext, sharedAssets: sharedAssets,
+            customNarrowPhase: customNarrowPhase)
         if let layout {
             try producer.configureRigidContactExport(shapes: layout.identities, worldOrigins: layout.worldOrigins, broadPhase: broadPhase)
         } else if broadPhase == .precomputed {

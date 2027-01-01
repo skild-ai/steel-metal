@@ -160,7 +160,10 @@ inline void npFinalizePairManifold(thread const SerialPairScene& found, thread c
                       colliderFriction, P, nullptr, portalSlot);
 }
 
-// One thread per pair (32 threads/threadgroup) for primitive-only pairs (no convex hulls, no mesh SDFs).
+// STEEL_CUSTOM_NARROWPHASE_INJECT
+
+// One thread per pair (32 threads/threadgroup) for primitive-only pairs (no convex hulls, no mesh SDFs)
+// and any pairs claimed by an injected `RigidContactCustomNarrowPhase`.
 // Halves TG SRAM footprint to 16 KB (2+ threadgroups resident per GPU core) and avoids wasting 31/32 lanes.
 kernel void np_collide_pairs_solo(
     device const float4* posLin [[buffer(0)]], device const float4* posAng [[buffer(1)]],
@@ -188,7 +191,12 @@ kernel void np_collide_pairs_solo(
     if (stA == SHAPE_MESH_SDF || stB == SHAPE_MESH_SDF) {
         return;
     }
-    const bool soloPair = (stA != SHAPE_HULL && stB != SHAPE_HULL) || stA == SHAPE_PLANE || stB == SHAPE_PLANE;
+#if STEEL_HAS_CUSTOM_NARROWPHASE
+    const bool customPair = steel_custom_is_pair(pair, stA, stB, records, colliderHulls, hulls);
+#else
+    constexpr bool customPair = false;
+#endif
+    const bool soloPair = customPair || (stA != SHAPE_HULL && stB != SHAPE_HULL) || stA == SHAPE_PLANE || stB == SHAPE_PLANE;
     if (!soloPair) {
         return;
     }
@@ -238,8 +246,18 @@ kernel void np_collide_pairs_solo(
                                                     nullptr,
                                                     nullptr,
                                                     ManifoldJob{}};
+#if STEEL_HAS_CUSTOM_NARROWPHASE
+    uint portalSlot = 0;
+    if (customPair) {
+        steel_custom_collide_pair(narrow.scene, pair, stA, stB, p, records, colliderHulls, hulls, vertices);
+    } else {
+        narrow.collide(gid, 0u);
+        portalSlot = narrow.job.pending ? narrow.run_manifold() : 0;
+    }
+#else
     narrow.collide(gid, 0u);
     const uint portalSlot = narrow.job.pending ? narrow.run_manifold() : 0;
+#endif
     npFinalizePairManifold(narrow.scene, p, margins, gid, portalSlot, shapeType, colliderFriction, velAng, counters,
                            manifolds, manifoldOfPair, manifoldCapacity, P);
 }
@@ -275,7 +293,12 @@ kernel void np_collide_pairs(
     for (uint gid = group; gid < pairCount; gid += max(groups, 1u)) {
         const uint2 pair = pairs[gid];
         const uint stA = shapeType[pair.x] & SHAPE_KIND_MASK, stB = shapeType[pair.y] & SHAPE_KIND_MASK;
-        const bool soloPair = (stA != SHAPE_HULL && stB != SHAPE_HULL) || stA == SHAPE_PLANE || stB == SHAPE_PLANE;
+#if STEEL_HAS_CUSTOM_NARROWPHASE
+        const bool customPair = steel_custom_is_pair(pair, stA, stB, records, colliderHulls, hulls);
+#else
+        constexpr bool customPair = false;
+#endif
+        const bool soloPair = customPair || (stA != SHAPE_HULL && stB != SHAPE_HULL) || stA == SHAPE_PLANE || stB == SHAPE_PLANE;
         if (stA == SHAPE_MESH_SDF || stB == SHAPE_MESH_SDF || soloPair) {
             continue;
         }

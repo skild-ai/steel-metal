@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .errors import raise_for_status
 
-ABI_VERSION = 13
+ABI_VERSION = 14
 
 
 class BackwardRecordFlag(IntFlag):
@@ -192,6 +192,37 @@ class SimDesc(ctypes.Structure):
         ("collision_pair_budget", ctypes.c_uint32),
         ("mass_matrix_relative_load", ctypes.c_float),
         ("pinch_blocks", ctypes.c_int32),
+        ("backend", ctypes.c_int32),
+    ]
+
+
+class CompileOptions(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("mode", ctypes.c_int32),
+        ("verify", ctypes.c_int32),
+        ("verify_tolerance", ctypes.c_float),
+        ("verify_steps", ctypes.c_uint32),
+        ("allow_fallback", ctypes.c_int32),
+        ("loop_rolled_pgs", ctypes.c_int32),
+        ("schedule_live_range", ctypes.c_int32),
+        ("cache_dir", ctypes.c_char_p),
+    ]
+
+
+class CompileReportStruct(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("strategy", ctypes.c_int32),
+        ("cache_tier", ctypes.c_int32),
+        ("backend", ctypes.c_int32),
+        ("dofs_per_world", ctypes.c_uint32),
+        ("world_count", ctypes.c_uint32),
+        ("compile_ms", ctypes.c_double),
+        ("verification_passed", ctypes.c_int32),
+        ("max_error", ctypes.c_float),
+        ("injected", ctypes.c_int32),
+        ("rolled_pgs", ctypes.c_int32),
     ]
 
 
@@ -266,6 +297,11 @@ class BucketInfo(ctypes.Structure):
 
 JOINT = {"prismatic": 0, "revolute": 1, "fixed": 2, "free": 3, "ball": 4, "d6": 5, "cable": 6}
 SOLVE_MODE = {"serial": 0, "colored": 1}
+BACKEND = {"auto": 0, "metal": 1, "cpu": 2}
+BACKEND_NAMES = {0: "auto", 1: "metal", 2: "cpu"}
+COMPILE_MODE = {"auto": 0, "full_step": 1, "dynamics": 2, "disabled": 3}
+COMPILE_STRATEGY_NAMES = {0: "fallback", 1: "full_step", 2: "dynamics", 3: "staged_dynamics", 4: "cpu_baked"}
+COMPILE_CACHE_TIER_NAMES = {0: "none", 1: "memory", 2: "archive", 3: "cold"}
 SHAPE = {"plane": 9, "none": 0, "sphere": 1, "box": 2, "capsule": 3, "convex_hull": 5, "cylinder": 6, "cone": 7, "ellipsoid": 8}
 JOINT_NAMES = {code: name for name, code in JOINT.items()}
 CONTACTS = {"auto": 0, "built-in": 1, "pipeline": 2}
@@ -387,6 +423,11 @@ def _load() -> ctypes.CDLL:
         "steel_model_set_free_armature": ([vp, ctypes.c_int32, P(ctypes.c_float)], st),
         "steel_sim_check_constraint_capacity": ([vp], st),
         "steel_sim_constraint_overflow": ([vp, P(ctypes.c_uint32), ctypes.c_uint32], st),
+        "steel_compile_options_init": ([P(CompileOptions)], None),
+        "steel_sim_compile": ([vp, P(CompileOptions), P(CompileReportStruct)], st),
+        "steel_sim_clear_compiled": ([vp], st),
+        "steel_sim_get_backend": ([vp, P(ctypes.c_int32)], st),
+        "steel_sim_last_step_used_compiled": ([vp, P(ctypes.c_int32)], st),
     })
     # Optional ABI 10 extension. Older libraries can still use the original constructor.
     if hasattr(lib, "steel_sim_create_with_closure_warmstart"):
