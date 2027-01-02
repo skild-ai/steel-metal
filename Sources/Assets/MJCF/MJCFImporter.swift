@@ -16,7 +16,8 @@ import Solver
 ///
 /// Mapped (the common subset): `<include>`, `<compiler>` angle/eulerseq/meshdir/assetdir/
 /// autolimits/inertiafromgeom, `<option>` timestep and gravity, `<default>` classes and
-/// `childclass`, the `<worldbody>` tree, `<inertial>` (diaginertia, fullinertia), inertia from
+/// `childclass`, the `<worldbody>` tree, body `gravcomp` up to 1 (gravity on the body scaled by
+/// `1 - gravcomp`), `<inertial>` (diaginertia, fullinertia), inertia from
 /// geoms when absent (density or mass, meshes by their convex hull), joints `hinge`, `slide`,
 /// `ball`, `free` / `<freejoint>` (range, limited, damping, armature, stiffness, springref, ref),
 /// several joints in one body as a chain through massless frames, geoms `plane`, `sphere`,
@@ -25,6 +26,9 @@ import Solver
 /// actuators `motor`, `position`, `velocity` on joints, `<equality>` `connect` and `weld` between
 /// bodies (loop closures), `<contact><exclude>`. Parent and child bodies never collide (MuJoCo's
 /// default filter). Everything else is listed in the report.
+///
+/// The colored solver with the propagation response only turns a body's gravity on or off, so it
+/// refuses a `gravcomp` between 0 and 1.
 public struct MJCFImporter {
     public struct Options: Sendable {
         public enum Base: Sendable, Equatable {

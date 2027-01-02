@@ -222,7 +222,16 @@ struct MJCFBuilder {
                 parts.append(part)
             }
         }
-        let body = try bodyMass(e, name: name, geoms: parts, path: path)
+        var body = try bodyMass(e, name: name, geoms: parts, path: path)
+        if let gravcomp = try a.number("gravcomp"), gravcomp != 0 {
+            // MuJoCo pushes the body up at its centre of mass with gravcomp times its weight:
+            // gravity scaled by 1 - gravcomp. A scale below zero (buoyancy) has no counterpart.
+            if gravcomp <= 1 {
+                body.gravityScale = 1 - gravcomp
+            } else {
+                report.ignore(path, "gravcomp", "gravity compensation above 1 (a net upward force) is not applied")
+            }
+        }
         let joints = e.children.filter { $0.name == "joint" || $0.name == "freejoint" }
         let (index, welded) = try addJoints(
             joints, body: body, parent: parent, local: local, pose: pose, childclass: childclass, path: path)

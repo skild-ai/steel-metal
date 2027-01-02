@@ -93,6 +93,42 @@ final class MJCFImporterTests: XCTestCase {
         XCTAssertEqual(bodies[0].position, origins[0].pose.position)
     }
 
+    /// `gravcomp` pushes a body up at its centre of mass with that fraction of its weight, so the
+    /// body moves under gravity scaled by `1 - gravcomp`. The heights and speeds are MuJoCo
+    /// 4.2.0's for the same bodies after 100 steps of 2 ms.
+    func testBodyGravcompScalesGravityOnTheBody() throws {
+        let ball = #"<freejoint/><geom type="sphere" size=".1"/>"#
+        let xml = """
+            <mujoco><worldbody>
+              <body name="held" pos="0 0 1" gravcomp="1">\(ball)</body>
+              <body name="half" pos="1 0 1" gravcomp="0.5">\(ball)</body>
+              <body name="plain" pos="2 0 1">\(ball)</body>
+              <body name="arm" pos="3 0 1" gravcomp="1">
+                <joint type="hinge" axis="0 1 0"/><geom type="capsule" fromto="0 0 0 .3 0 0" size=".02"/>
+              </body>
+              <body name="buoyant" pos="4 0 1" gravcomp="2">\(ball)</body>
+            </worldbody></mujoco>
+            """
+        let asset = try MJCFImporter().load(xml: Data(xml.utf8), base: fixtures)
+        XCTAssertEqual(asset.scene.bodies.map(\.gravityScale), [0, 0.5, nil, 0, nil])
+        // A net upward force has no counterpart: it is reported, and only it.
+        let ignored = asset.report.ignored.filter { $0.attribute == "gravcomp" }
+        XCTAssertEqual(ignored.count, 1)
+        XCTAssertTrue(ignored.first?.element.contains("buoyant") ?? false)
+
+        let scene = try SceneCompiler.compile(asset.scene)
+        let solver = SteelCPUSolver(model: scene.model, options: scene.options, capacity: scene.capacity)
+        var state = scene.initialState
+        for _ in 0..<100 { try solver.stepChecked(&state, dt: 0.002) }
+        let bodies = scene.bodyStates(solver.worldBodyStates(state))
+        for (body, height, speed) in [(0, 1, 0), (1, 0.90092, -0.981), (2, 0.80184, -1.962)] as [(Int, Float, Float)] {
+            XCTAssertEqual(bodies[body].position.z, height, accuracy: 1e-4, asset.scene.bodies[body].name)
+            XCTAssertEqual(bodies[body].linearVelocity.z, speed, accuracy: 1e-4, asset.scene.bodies[body].name)
+        }
+        // The compensated arm stays level instead of swinging down (0.916 rad without gravcomp).
+        XCTAssertEqual(abs(bodies[3].rotation.real), 1, accuracy: 1e-6)
+    }
+
     func testPositionActuatorControlRangeShiftsByGearTimesRef() throws {
         let xml = """
             <mujoco>
