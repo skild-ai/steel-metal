@@ -227,6 +227,69 @@ final class ProducerParityTests: XCTestCase {
         }
     }
 
+    /// A capsule penetrating the flat cap of a thin wide cylinder (like a bowl bottom) near its
+    /// center-to-center plane must escape vertically along the cap normal, not sideways out the rim,
+    /// on both the Metal and CPU collision producers.
+    func testCapsulePenetratingFlatCylinderCapReturnsAxialNormalNotRimRaycast() throws {
+        try CollisionTestSupport.requireMetal()
+        let capsuleTilt = CollisionTestSupport.rotation(.pi / 2, F3(0, 1, 0))
+        // Test both deep penetration (z = 10 mm, capsule centerline inside the cylinder -> certified
+        // cap witness, 5.36 mm depth) and shallow penetration (z = 14 mm, centerline above the cap ->
+        // analytic round-cylinder witness, 1.36 mm depth), in both collider orders.
+        let cases: [(z: Float, depth: Float, label: String)] = [
+            (0.010, 0.00536, "z=10mm (centerline inside cap)"),
+            (0.014, 0.00136, "z=14mm (centerline outside cap)"),
+        ]
+        for (z, expectedDepth, label) in cases {
+            for reversed in [false, true] {
+                var scene = PhysicsScene(name: "flat_cylinder_capsule_\(label)\(reversed ? "_rev" : "")")
+                scene.settings.collisionMargin = 0.0004
+                func addDisc() {
+                    _ = scene.addBody(
+                        size: F3(0.073, 0.006, 0), density: 0, friction: 0.35,
+                        position: F3(0, 0, 0.006), rotation: CollisionTestSupport.identity,
+                        shape: .cylinder)
+                }
+                func addCapsule() {
+                    _ = scene.addBody(
+                        size: F3(0.01584, 0.00336, 0), density: 500, friction: 0.35,
+                        position: F3(0.045, 0, z), rotation: capsuleTilt,
+                        shape: .capsule)
+                }
+                if reversed {
+                    addCapsule()
+                    addDisc()
+                } else {
+                    addDisc()
+                    addCapsule()
+                }
+
+                let cpu = CollisionTestSupport.world(try CollisionTestSupport.cpuContacts(scene), scene: scene)
+                let gpu = CollisionTestSupport.world(try CollisionTestSupport.gpuContacts(scene), scene: scene)
+                let expectedNormalZ: Float = reversed ? -1 : 1
+                for (producer, contacts) in [("cpu", cpu), ("gpu", gpu)] {
+                    XCTAssertFalse(contacts.isEmpty, "\(producer) \(label) rev=\(reversed) must produce contacts")
+                    for c in contacts {
+                        XCTAssertGreaterThan(
+                            c.normal.z * expectedNormalZ, 0.99,
+                            "\(producer) \(label) rev=\(reversed): expected axial cap normal (\(expectedNormalZ)Z), got \(c.normal)")
+                        XCTAssertEqual(
+                            c.depth, expectedDepth, accuracy: 1e-3,
+                            "\(producer) \(label) rev=\(reversed): expected \(expectedDepth) m depth, got \(c.depth)")
+                    }
+                }
+                let cpuDeepest = try XCTUnwrap(cpu.max(by: { $0.depth < $1.depth }))
+                let gpuDeepest = try XCTUnwrap(gpu.max(by: { $0.depth < $1.depth }))
+                XCTAssertGreaterThan(
+                    dot(cpuDeepest.normal, gpuDeepest.normal), 0.99,
+                    "\(label) rev=\(reversed): CPU normal \(cpuDeepest.normal) vs GPU normal \(gpuDeepest.normal)")
+                XCTAssertEqual(
+                    cpuDeepest.depth, gpuDeepest.depth, accuracy: 2e-4,
+                    "\(label) rev=\(reversed): CPU depth \(cpuDeepest.depth) vs GPU depth \(gpuDeepest.depth)")
+            }
+        }
+    }
+
     /// Offset colliders and several colliders per body (a compound "dumbbell"
     /// of two offset boxes) against the ground, on both producers.
     func testCompoundOffsetCollidersMatch() throws {

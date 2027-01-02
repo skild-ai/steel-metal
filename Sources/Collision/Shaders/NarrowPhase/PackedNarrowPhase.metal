@@ -1655,7 +1655,8 @@ struct PackedNarrowPhase {
         device const uint2* ranges = scene.query_ranges();
         device const float4* vertices = scene.query_vertices();
         NPCResult w;
-        const bool analytic = (shapeA.kind == SHAPE_SPHERE || shapeB.kind == SHAPE_SPHERE)
+        const bool analytic = (shapeA.kind == SHAPE_SPHERE || shapeB.kind == SHAPE_SPHERE ||
+                               shapeA.kind == SHAPE_CAPSULE || shapeB.kind == SHAPE_CAPSULE)
             && npcRoundCylinderWitness(shapeA, shapeB, ranges, vertices, w);
         if (!analytic) w = npcMPR(shapeA, shapeB, ranges, vertices);
         if (!analytic && !npcCorrectedMPRIsConsistent(w)) {
@@ -1673,6 +1674,12 @@ struct PackedNarrowPhase {
                         return;
                     }
                 }
+            }
+        }
+        if (!analytic && w.valid && w.overlap) {
+            const NPCResult capW = npcCylinderPenetrationWitness(shapeA, shapeB, ranges, vertices);
+            if (capW.valid && capW.signedDistance > w.signedDistance) {
+                w = capW;
             }
         }
         if (w.valid && w.signedDistance <= reach) {

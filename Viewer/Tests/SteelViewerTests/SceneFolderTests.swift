@@ -147,6 +147,39 @@ final class SceneFolderTests: XCTestCase {
             ).controller)
     }
 
+    func testOncePerFrameControlCadenceStaysOncePerFrameAfterSubstepChange() throws {
+        final class RecordingPolicy: Controller {
+            var requiresPerSubstepState: Bool { true }
+            var calls: [ControlTime] = []
+            func control(_ time: ControlTime, state: ControlState, commands: ControlCommands) {
+                calls.append(time)
+            }
+        }
+        var content = try Fixtures.folder(Fixtures.sceneIO("synthetic_driven"))
+        let recorder = RecordingPolicy()
+        content.substeps = 4
+        content.frameDt = 1.0 / 60.0
+        content.controlCadence = .oncePerFrame
+        content.controller = recorder
+
+        let session = try SimulationSession(content: content, backend: .cpu)
+        // Frame 0 at 4 substeps: 1 evaluation at midpoint 8.333 ms.
+        try session.step()
+        XCTAssertEqual(recorder.calls.count, 1)
+        XCTAssertEqual(recorder.calls[0].midpoint, 0.5 / 60.0, accuracy: 1e-6)
+        XCTAssertEqual(recorder.calls[0].period, 1.0 / 60.0, accuracy: 1e-6)
+
+        // Change substeps from 4 to 8 via session.apply: frame 1 must still have 1 evaluation
+        // at the 25 ms frame midpoint (not 2 calls at 20.83 ms and 29.17 ms).
+        var updated = session.settings
+        updated.substeps = 8
+        try session.apply(updated)
+        try session.step()
+        XCTAssertEqual(recorder.calls.count, 2)
+        XCTAssertEqual(recorder.calls[1].midpoint, 1.5 / 60.0, accuracy: 1e-6)
+        XCTAssertEqual(recorder.calls[1].period, 1.0 / 60.0, accuracy: 1e-6)
+    }
+
     func testSceneFolderRunsRagdollWithD6Joints() throws {
         let content = try Fixtures.folder(Fixtures.sceneIO("ragdoll"))
         let model = try XCTUnwrap(content.model)

@@ -176,7 +176,7 @@ public final class JumpRopePolicyController: Controller {
         self.hiddenScratch = [Float](repeating: 0, count: h)
     }
 
-    public var requiresPerSubstepState: Bool { false }
+    public var requiresPerSubstepState: Bool { true }
 
     public func prepare(for layout: ControlLayout) throws {
         try layout.validate(dofs: armDofs + gripperDofs + duckDofs, for: "jump_rope_policy")

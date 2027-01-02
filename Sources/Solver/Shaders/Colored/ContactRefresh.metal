@@ -132,9 +132,12 @@ static inline uint choose_palette(threadgroup atomic_uint* bodies_carrying) {
 }
 
 // The batch of a contact that finds no exact color: the palette always leaves room for the
-// batches before the tail (choose_palette).
-static inline uint overflow_color(uint exact, uint contact) {
-    return exact <= tail_color - NBATCH ? exact + contact % NBATCH : tail_color;
+// batches before the tail (choose_palette). Hash the run head so distinct shape pairs spread
+// across batches while consecutive contacts of one run take distinct batches.
+static inline uint overflow_color(uint exact, uint first, uint contact) {
+    if (exact > tail_color - NBATCH) { return tail_color; }
+    const uint start = hash(first) % NBATCH;
+    return exact + (start + (contact - first)) % NBATCH;
 }
 
 // What a detection does to the candidates, as loops over every `stride`-th candidate or body from
@@ -287,7 +290,7 @@ struct Refresh {
         const uint end = publish ? bound : run_end(first, bound);
         for (uint c = first; c < end; ++c) {
             const uint next = saturated ? uint(NCOL) : first_free_color(body_colors, a, b, exact);
-            const uint color = next != NCOL ? next : overflow_color(exact, c);
+            const uint color = next != NCOL ? next : overflow_color(exact, first, c);
             if (publish) { candidates[1u + c * candidate_records + 5u].w = float(color); }
             else         { work[c].w = color; }
         }

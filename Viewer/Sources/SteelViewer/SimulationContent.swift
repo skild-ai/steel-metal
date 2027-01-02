@@ -8,6 +8,30 @@ import Solver
 import Scene
 import SteelViewerRender
 
+/// How often a session invokes its controller within a frame.
+public enum ControlCadence: Equatable, Sendable {
+    /// Once per frame, regardless of the active substep count (`period = frameDt`).
+    case oncePerFrame
+    /// Every `n` solver substeps (`settings.substeps` must be a positive multiple of `n`).
+    case everySubsteps(Int)
+
+    /// Effective substep interval for a frame running `activeSubsteps` solver substeps.
+    public func interval(forSubsteps activeSubsteps: Int) -> Int {
+        switch self {
+        case .oncePerFrame: return max(activeSubsteps, 1)
+        case .everySubsteps(let n): return n
+        }
+    }
+
+    /// The substep stride that `SimulationSettings.substeps` must be a multiple of.
+    public var substepMultiple: Int {
+        switch self {
+        case .oncePerFrame: return 1
+        case .everySubsteps(let n): return max(n, 1)
+        }
+    }
+}
+
 /// Everything a `SimulationSession` needs to simulate and draw one scene, loaded for one solve
 /// mode: where its solver comes from, its initial state, solver settings, timing, the controller
 /// and the visuals. The session asks it for a solver and never looks at which one it got.
@@ -36,9 +60,13 @@ public struct SimulationContent {
     public var frameDt: Float
     /// Solver substeps per frame.
     public var substeps: Int
-    /// Solver substeps per control step; divides `substeps`. The controller runs every
-    /// `controlSubsteps` substeps, and the solver holds its commands in between.
-    public var controlSubsteps: Int
+    /// How often the controller runs within a frame.
+    public var controlCadence: ControlCadence
+    /// Solver substeps per control step at the loaded substep count.
+    public var controlSubsteps: Int {
+        get { controlCadence.interval(forSubsteps: substeps) }
+        set { controlCadence = .everySubsteps(newValue) }
+    }
     public var controller: Controller?
     /// Maps authored bodies to solver bodies for picking an object in an imported description.
     package var solverBodyOfDescriptionBody: [Int] = []
@@ -110,6 +138,7 @@ public struct SimulationContent {
     public init(
         name: String, model: SteelModel, initialState: SteelState, options: SteelOptions,
         capacity: SteelCapacity, frameDt: Float, substeps: Int, controlSubsteps: Int,
+        controlCadence: ControlCadence? = nil,
         controller: Controller?, visuals: VisualScene, draggable: DragPolicy = .all, notes: [String],
         contacts: RigidContactBinding? = nil, mode: SteelSolveMode = .serial
     ) {
@@ -124,7 +153,7 @@ public struct SimulationContent {
         self.capacity = capacity
         self.frameDt = frameDt
         self.substeps = substeps
-        self.controlSubsteps = controlSubsteps
+        self.controlCadence = controlCadence ?? .everySubsteps(controlSubsteps)
         self.controller = controller
         self.visuals = visuals
         self.draggable = draggable
@@ -148,11 +177,12 @@ public struct SimulationContent {
         options.contactHertz = scene.options.compliance ? nil : scene.options.contactHertz.map(Float.init)
         options.contactDampingRatio = Float(scene.options.contactDampingRatio)
         options.scaleSaturatedDrives = scene.options.scaleSaturatedDrives
+        options.nesterovMomentum = scene.options.momentum
         capacity = SteelCapacity()
         frameDt = Float(1 / scene.framesPerSecond)
         substeps = scene.substeps
         // No controller runs on the host: any substep count goes.
-        controlSubsteps = 1
+        controlCadence = .everySubsteps(1)
         controller = nil
         self.visuals = visuals
         self.collisionVisuals = collisionVisuals
@@ -228,7 +258,9 @@ public struct SimulationContent {
                 guard settings.backend == .metal, let device = MTLCreateSystemDefaultDevice() else {
                     throw ViewerError.invalidArgument("the colored step runs on Metal, not on \(settings.backend)")
                 }
-                let solver = try ColoredSolver(scene: ColoredScenePacker.pack(scene), device: device)
+                var packedInput = scene
+                packedInput.options.momentum = settings.nesterovMomentum
+                let solver = try ColoredSolver(scene: ColoredScenePacker.pack(packedInput), device: device)
                 solver.detectsContactsEverySubstep = detectsContactsEverySubstep
                 guard solver.setOptions(settings.options(loaded: options)) else {
                     throw ViewerError.invalidArgument(

@@ -19,6 +19,7 @@ extension SimulationContent {
         extraNotes: [String] = [], draggable: DragPolicy = .all,
         textures: [String: VisualTexture] = [:],
         controlSubsteps: Int? = nil,
+        controlCadence: ControlCadence? = nil,
         controller: ((CompiledScene) throws -> Controller?)? = nil
     ) throws -> SimulationContent {
         do {
@@ -29,11 +30,16 @@ extension SimulationContent {
             if compiled.contactSource == .producer {
                 notes.insert("contacts from SteelCollision's producer, fresh every substep", at: 0)
             }
+            let cadence: ControlCadence =
+                control == nil
+                ? .oncePerFrame
+                : (controlCadence ?? controlSubsteps.map { .everySubsteps($0) } ?? .oncePerFrame)
             var content = SimulationContent(
                 name: name ?? d.name, model: compiled.model, initialState: compiled.initialState,
                 options: compiled.options, capacity: compiled.capacity,
                 frameDt: Float(compiled.dt) * Float(compiled.substeps), substeps: compiled.substeps,
-                controlSubsteps: control == nil ? compiled.substeps : (controlSubsteps ?? compiled.substeps),
+                controlSubsteps: cadence.interval(forSubsteps: compiled.substeps),
+                controlCadence: cadence,
                 controller: control,
                 visuals: VisualScene(description: replicated, compiled: compiled, textures: textures),
                 draggable: draggable, notes: notes, contacts: compiled.contacts, mode: compiled.solveMode)

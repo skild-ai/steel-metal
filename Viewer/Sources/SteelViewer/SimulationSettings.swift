@@ -34,6 +34,8 @@ public struct SimulationSettings: Equatable, Sendable {
     public var contactHertz: Float
     /// Contact impedance damping ratio (1 = critically damped).
     public var contactDampingRatio: Float
+    /// Nesterov momentum acceleration on contact rows (`nesterov_momentum`).
+    public var nesterovMomentum: Bool
 
     /// The content's own settings, in the mode it was loaded for, on `backend`.
     public init(content: SimulationContent, backend: SteelBackend) {
@@ -47,12 +49,13 @@ public struct SimulationSettings: Equatable, Sendable {
         gravityScale = 1
         contactHertz = content.options.contactHertz ?? 0
         contactDampingRatio = content.options.contactDampingRatio
+        nesterovMomentum = content.options.nesterovMomentum
     }
 
     public init(
         substeps: Int, iterations: Int, velocityIterations: Int, mode: SteelSolveMode = .serial, backend: SteelBackend,
         articulatedContactResponse: SteelArticulatedContactResponse, preset: Preset = .loaded, gravityScale: Float = 1,
-        contactHertz: Float = 0, contactDampingRatio: Float = 1
+        contactHertz: Float = 0, contactDampingRatio: Float = 1, nesterovMomentum: Bool = false
     ) {
         self.substeps = substeps
         self.iterations = iterations
@@ -64,6 +67,7 @@ public struct SimulationSettings: Equatable, Sendable {
         self.gravityScale = gravityScale
         self.contactHertz = contactHertz
         self.contactDampingRatio = contactDampingRatio
+        self.nesterovMomentum = nesterovMomentum
     }
 
     /// What steps the scene, for the status line.
@@ -81,10 +85,15 @@ public struct SimulationSettings: Equatable, Sendable {
         Array(stride(from: max(controlSubsteps, 1), through: substepRange.upperBound, by: max(controlSubsteps, 1)))
     }
 
+    public static func substepChoices(controlCadence: ControlCadence) -> [Int] {
+        substepChoices(controlSubsteps: controlCadence.substepMultiple)
+    }
+
     /// Whether going from `old` to these settings needs a new solver.
     public func rebuildsSolver(from old: SimulationSettings) -> Bool {
         mode != old.mode || backend != old.backend || articulatedContactResponse != old.articulatedContactResponse
             || preset != old.preset || gravityScale != old.gravityScale
+            || nesterovMomentum != old.nesterovMomentum
     }
 
     /// The solver options: the preset's, with these iteration counts and contact impedance settings.
@@ -94,6 +103,7 @@ public struct SimulationSettings: Equatable, Sendable {
         options.velocityIterations = velocityIterations
         options.contactHertz = contactHertz > 0 ? contactHertz : nil
         options.contactDampingRatio = contactDampingRatio
+        options.nesterovMomentum = nesterovMomentum
         return options
     }
 
@@ -124,5 +134,9 @@ public struct SimulationSettings: Equatable, Sendable {
         guard contactDampingRatio.isFinite, contactDampingRatio >= 0 else {
             throw ViewerError.invalidArgument("contact damping ratio must be finite and nonnegative")
         }
+    }
+
+    public func validate(controlCadence: ControlCadence) throws {
+        try validate(controlSubsteps: controlCadence.substepMultiple)
     }
 }

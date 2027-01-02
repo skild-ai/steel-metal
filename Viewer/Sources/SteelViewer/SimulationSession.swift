@@ -39,6 +39,8 @@ public final class SimulationSession {
     public private(set) var lastApplied: String?
 
     private var solver: any SteelSolving
+    /// Exposed to tests for verifying solver configuration after creation and rebuilds.
+    var activeSolver: any SteelSolving { solver }
     public private(set) var frictionOverrides: [ContactObject: Float] = [:]
 
     /// Per-object editing requires independent material storage for the displayed world.
@@ -82,10 +84,11 @@ public final class SimulationSession {
         state = content.initialState
         capacity = content.capacity
         settings = SimulationSettings(content: content, backend: backend)
-        guard content.substeps >= 1, content.controlSubsteps >= 1, content.substeps % content.controlSubsteps == 0
+        let initialControlSubsteps = content.controlCadence.interval(forSubsteps: content.substeps)
+        guard content.substeps >= 1, initialControlSubsteps >= 1, content.substeps % initialControlSubsteps == 0
         else {
             throw ViewerError.invalidArgument(
-                "substeps (\(content.substeps)) must be a positive multiple of the control substeps (\(content.controlSubsteps))"
+                "substeps (\(content.substeps)) must be a positive multiple of the control substeps (\(initialControlSubsteps))"
             )
         }
         do {
@@ -225,7 +228,7 @@ public final class SimulationSession {
     /// previous settings and solver stay in effect.
     public func apply(_ new: SimulationSettings) throws {
         guard new != settings else { return }
-        try new.validate(controlSubsteps: content.controlSubsteps)
+        try new.validate(controlCadence: content.controlCadence)
         guard new.mode == content.mode, content.runs(on: new.backend) else {
             throw ViewerError.invalidArgument(
                 "\(name) was loaded for the \(content.mode) mode on \(content.mode == .colored ? "Metal" : "either backend"); load it again to change that"
@@ -270,6 +273,7 @@ public final class SimulationSession {
         var gpuSeconds: Double?
         var done = 0
         let substeps = settings.substeps, solverDt = self.solverDt
+        let activeControlSubsteps = content.controlCadence.interval(forSubsteps: substeps)
         // A solver that pulls bodies itself takes the spring once a frame; for the others the
         // session turns it into joint forces every substep.
         let pulledBySolver = solver.setPull(
@@ -286,7 +290,7 @@ public final class SimulationSession {
             if let controller = content.controller {
                 try advanceBatchedFrame(
                     substeps: substeps, dt: solverDt, controller: controller,
-                    controlSubsteps: content.controlSubsteps, initialControlsChanged: removedSpring)
+                    controlSubsteps: activeControlSubsteps, initialControlsChanged: removedSpring)
             } else {
                 if removedSpring {
                     do { try solver.uploadControls(state) } catch { throw stop("frame \(frame): \(error)") }
@@ -303,11 +307,11 @@ public final class SimulationSession {
                     spring != nil && !pulledBySolver
                     ? 1
                     : (content.controller != nil || armActive)
-                        ? content.controlSubsteps - done % content.controlSubsteps
+                        ? activeControlSubsteps - done % activeControlSubsteps
                         : substeps - done
                 var controlsChanged = removeSpringForces()
-                if done % content.controlSubsteps == 0 {
-                    let controlPeriod = Double(content.controlSubsteps) * Double(solverDt)
+                if done % activeControlSubsteps == 0 {
+                    let controlPeriod = Double(activeControlSubsteps) * Double(solverDt)
                     if let controller = content.controller {
                         controller.control(
                             ControlTime(

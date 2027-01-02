@@ -434,8 +434,8 @@ NPC_COLD NPCResult npcCylinderPenetrationWitness(thread const NPCShape& a,
                                                device const float4* vertices) {
     NPCResult out;
     out.valid = false;
-    const bool capA = a.kind == SHAPE_CYLINDER && a.dimensions.z == 0 && b.kind == SHAPE_HULL;
-    const bool capB = b.kind == SHAPE_CYLINDER && b.dimensions.z == 0 && a.kind == SHAPE_HULL;
+    const bool capA = a.kind == SHAPE_CYLINDER && a.dimensions.z == 0 && b.kind != SHAPE_PLANE && b.kind != SHAPE_CYLINDER;
+    const bool capB = b.kind == SHAPE_CYLINDER && b.dimensions.z == 0 && a.kind != SHAPE_PLANE && a.kind != SHAPE_CYLINDER;
     if (!capA && !capB) return out;
     NPCShape cap = capA ? a : b, hull = capA ? b : a, localCap, localHull;
     float3 origin;

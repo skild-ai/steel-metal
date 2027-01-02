@@ -214,4 +214,6 @@ public struct ColoredPackedScene: Sendable {
     public var bodyCount: Int { Int(constants["NB"] ?? 0) }
     /// Collision shapes, the ground among them.
     public var shapeCount: Int { Int(constants["NS"] ?? 0) }
+    /// Whether Nesterov momentum acceleration is enabled on contact rows (`NEST == 1`).
+    public var nesterovMomentum: Bool { (constants["NEST"] ?? 0) != 0 }
 }

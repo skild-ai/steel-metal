@@ -426,4 +426,95 @@ final class ColoredSolverTests: XCTestCase {
         XCTAssertTrue(poses(solver).allSatisfy(\.isFinite))
         XCTAssertLessThan(spikeFrames, 50, "toy_well rope should not exhibit frequent energy spikes after lifting")
     }
+
+    /// Serial (SteelResidentSolver + RigidContactGPUProducer) and Colored (ColoredSolver) must both
+    /// hold capsules cleanly on top of a thin wide flat cylinder disc under Hertz contact impedance,
+    /// with zero tunneling or sideways ejection and matching resting heights.
+    func testSerialAndColoredAgreeOnCapsulesDroppingOntoFlatCylinder() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        var desc = SceneDescription(name: "flat_cylinder_parity")
+        desc.gravity = SIMD3<Double>(0, 0, -9.81)
+        desc.timing = SceneDescription.Timing(frameDuration: 1.0 / 60.0, substeps: 3)
+        desc.solver.options.iterations = 8
+        desc.solver.options.contactWarmStart = true
+        desc.solver.options.contactHertz = 90
+        desc.solver.options.contactDampingRatio = 6
+        desc.solver.options.frictionModel = .point
+
+        // Ground plane + static flat cylinder disc (radius 73 mm, half-height 6 mm, top at z = 12 mm).
+        var ground = SceneDescription.Shape(body: nil, geometry: .plane)
+        ground.material.friction = 0.35
+        desc.shapes.append(ground)
+        var discShape = SceneDescription.Shape(
+            body: nil,
+            pose: ScenePose(position: SIMD3<Double>(0, 0, 0.006)),
+            geometry: .cylinder(radius: 0.073, halfLength: 0.006))
+        discShape.material.friction = 0.35
+        discShape.gap = 0.00015
+        desc.shapes.append(discShape)
+
+        let capsuleCount = 8
+        let horizontal = simd_quatd(angle: .pi / 2, axis: SIMD3<Double>(0, 1, 0))
+        for i in 0..<capsuleCount {
+            let angle = Double(i) * (2.0 * .pi / Double(capsuleCount))
+            let r = 0.025 + 0.004 * Double(i % 4)
+            let z = 0.04 + 0.015 * Double(i)
+            let body = SceneDescription.Body(
+                name: "cap_\(i)", mass: 0.002,
+                inertia: [1e-7, 0, 0, 0, 1e-7, 0, 0, 0, 1e-7])
+            let bodyIdx = desc.bodies.count
+            desc.bodies.append(body)
+            var joint = SceneDescription.Joint(name: "free_\(i)", kind: .free, parent: nil, child: bodyIdx)
+            joint.parentFrame = ScenePose(
+                position: SIMD3<Double>(r * cos(angle), r * sin(angle), z),
+                rotation: horizontal)
+            desc.joints.append(joint)
+            var shape = SceneDescription.Shape(
+                body: bodyIdx,
+                geometry: .capsule(radius: 0.00336, halfLength: 0.00792))
+            shape.material.friction = 0.35
+            shape.gap = 0.00025
+            desc.shapes.append(shape)
+        }
+
+        // 1. Serial mode (SteelResidentSolver + RigidContactGPUProducer)
+        let compiled = try SceneCompiler.compile(
+            desc, options: SceneCompileOptions(lenient: true, contacts: .producer))
+        let contacts = try XCTUnwrap(compiled.contacts)
+        let producer = try contacts.makeGPUProducer(device: device)
+        var serialState = compiled.initialState
+        let resident = try SteelResidentSolver(
+            model: compiled.model, initialState: serialState, producer: producer,
+            bodyTargets: contacts.bodyTargets, worldOrigins: contacts.worldOrigins,
+            options: compiled.options, capacity: compiled.capacity,
+            articulatedContactResponse: compiled.articulatedContactResponse)
+        resident.contactCadence = .everySubstep
+        try resident.setLinkFrames(compiled.principalRotation)
+        let kin = SteelCPUSolver(model: compiled.model)
+        let dt = Float(compiled.dt)
+        for _ in 0..<90 {
+            try resident.run(steps: compiled.substeps, dt: dt)
+        }
+        try resident.download(into: &serialState)
+        let serialPoses = compiled.bodyStates(kin.worldBodyStates(serialState))
+
+        // 2. Colored mode (ColoredSolver, per-substep detection)
+        let coloredInput = try SceneCompiler.coloredInput(desc)
+        let colored = try ColoredSolver(
+            scene: try ColoredScenePacker.pack(coloredInput), device: device, keepsGPUWarm: false)
+        colored.detectsContactsEverySubstep = true
+        try step(colored, frames: 90)
+        let coloredPoses = poses(colored)
+
+        for i in 0..<capsuleCount {
+            let sp = serialPoses[i].position
+            let cp = SIMD3<Float>(coloredPoses[8 * i], coloredPoses[8 * i + 1], coloredPoses[8 * i + 2])
+            let sr = hypot(sp.x, sp.y), cr = hypot(cp.x, cp.y)
+            XCTAssertGreaterThan(sp.z, 0.013, "Serial capsule \(i) tunneled through flat cylinder: z=\(sp.z), r=\(sr)")
+            XCTAssertLessThan(sr, 0.070, "Serial capsule \(i) ejected sideways off flat cylinder: r=\(sr), z=\(sp.z)")
+            XCTAssertGreaterThan(cp.z, 0.013, "Colored capsule \(i) tunneled through flat cylinder: z=\(cp.z), r=\(cr)")
+            XCTAssertLessThan(cr, 0.070, "Colored capsule \(i) ejected sideways off flat cylinder: r=\(cr), z=\(cp.z)")
+            XCTAssertEqual(sp.z, cp.z, accuracy: 2e-3, "Serial vs Colored resting height mismatch on capsule \(i)")
+        }
+    }
 }

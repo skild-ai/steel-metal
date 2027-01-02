@@ -6,7 +6,7 @@ import MetalSimRenderer
 import Scene
 import Solver
 import simd
-import SteelViewer
+@testable import SteelViewer
 import SteelViewerRender
 import XCTest
 
@@ -33,6 +33,63 @@ final class ColoredSessionTests: XCTestCase {
         let session = try SimulationSession(content: loaded, backend: .metal)
         try session.step(frames: 3)
         XCTAssertTrue(session.bodyPoses().allSatisfy { $0.position.z.isFinite })
+    }
+
+    func testColoredPackedScenePreservesAuthoredNesterovMomentumAndRebuildsOnToggle() throws {
+        for authored in [true, false] {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("nesterov-\(authored)-\(UUID().uuidString)")
+            let folder = root.appendingPathComponent("synthetic_driven")
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            try FileManager.default.copyItem(at: Fixtures.sceneIO("synthetic_driven"), to: folder)
+            try FileManager.default.copyItem(
+                at: Fixtures.sceneIO("shared"), to: root.appendingPathComponent("shared"))
+
+            let url = folder.appendingPathComponent("scene.json")
+            var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+            var solverJSON = (json["solver"] as? [String: Any]) ?? [:]
+            solverJSON["solve_mode"] = "colored"
+            solverJSON["nesterov_momentum"] = authored
+            json["solver"] = solverJSON
+            try JSONSerialization.data(withJSONObject: json).write(to: url)
+
+            let loaded = try content(folder)
+            XCTAssertEqual(loaded.mode, .colored)
+            guard case .scene(let input) = loaded.source else {
+                return XCTFail("expected packed colored scene source for synthetic_driven")
+            }
+            XCTAssertEqual(input.options.momentum, authored, "authored=\(authored)")
+            XCTAssertEqual(loaded.options.nesterovMomentum, authored, "authored=\(authored)")
+
+            let session = try SimulationSession(content: loaded, backend: .metal)
+            XCTAssertEqual(session.settings.nesterovMomentum, authored, "authored=\(authored)")
+            let initialSolver = try XCTUnwrap(session.activeSolver as? ColoredSolver)
+            XCTAssertEqual(initialSolver.scene.nesterovMomentum, authored, "authored=\(authored)")
+            try session.step(frames: 2)
+            XCTAssertEqual(session.frame, 2)
+            XCTAssertTrue(session.bodyPoses().allSatisfy { $0.position.z.isFinite })
+
+            // Toggle Nesterov momentum and verify session.apply rebuilds ColoredSolver with the new NEST flag.
+            var toggled = session.settings
+            toggled.nesterovMomentum = !authored
+            try session.apply(toggled)
+            XCTAssertEqual(session.settings.nesterovMomentum, !authored, "authored=\(authored) toggled")
+            XCTAssertEqual(session.frame, 0, "rebuilding a packed colored scene restarts from frame 0")
+            let rebuiltSolver = try XCTUnwrap(session.activeSolver as? ColoredSolver)
+            XCTAssertEqual(rebuiltSolver.scene.nesterovMomentum, !authored, "authored=\(authored) toggled")
+            try session.step(frames: 2)
+            XCTAssertEqual(session.frame, 2)
+            XCTAssertTrue(session.bodyPoses().allSatisfy { $0.position.z.isFinite })
+
+            // Toggle back to the authored value and verify it rebuilds again.
+            toggled.nesterovMomentum = authored
+            try session.apply(toggled)
+            XCTAssertEqual(session.settings.nesterovMomentum, authored, "authored=\(authored) restored")
+            XCTAssertEqual(session.frame, 0)
+            let restoredSolver = try XCTUnwrap(session.activeSolver as? ColoredSolver)
+            XCTAssertEqual(restoredSolver.scene.nesterovMomentum, authored, "authored=\(authored) restored")
+        }
     }
 
     func testObjectFrictionChangesAnActiveSlideAndSurvivesReset() throws {

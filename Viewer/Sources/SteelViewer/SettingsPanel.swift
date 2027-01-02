@@ -41,7 +41,7 @@ struct SettingsPanel: View {
     private var solver: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Solver").font(.headline)
-            let choices = SimulationSettings.substepChoices(controlSubsteps: model.content.controlSubsteps)
+            let choices = SimulationSettings.substepChoices(controlCadence: model.content.controlCadence)
             Stepper(
                 value: Binding(
                     get: { model.settings.substeps },
@@ -134,6 +134,13 @@ struct SettingsPanel: View {
                     Text(String(format: "%.2f", model.settings.contactDampingRatio)).monospacedDigit().frame(
                         width: 44, alignment: .trailing)
                 }
+            }
+            if model.settings.mode == .colored || model.settings.articulatedContactResponse == .immediate {
+                Toggle(
+                    "Nesterov momentum",
+                    isOn: Binding(
+                        get: { model.settings.nesterovMomentum },
+                        set: { value in model.change { $0.nesterovMomentum = value } }))
             }
             if let error = model.settingsError {
                 Text("Couldn’t apply settings: \(error)").font(.caption).foregroundStyle(.red)

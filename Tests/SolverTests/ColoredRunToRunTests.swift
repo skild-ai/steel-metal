@@ -464,4 +464,120 @@ final class ColoredRunToRunTests: XCTestCase {
         input.options.maxContacts = (1 << 26) + 1
         XCTAssertThrowsError(try ColoredScenePacker.pack(input))
     }
+
+    /// Saturated overflow runs whose heads sit at stride 8 (multiples of `Capacity.batches`) must
+    /// mix higher bits of the run head so starting batches spread across all 8 batches rather than
+    /// collapsing onto batch 0, while consecutive contacts inside each run still step across
+    /// distinct consecutive batches and runs repeat bit for bit.
+    func testOverflowBatchHashSpreadsStrideEightSaturatedRunsAcrossBatches() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let batches = ColoredScenePacker.Capacity.batches
+        XCTAssertEqual(batches, 8)
+
+        // Body 0 is a heavy tray resting on the ground (4 contacts (-1, 0) at slots 0..3).
+        // Each light box k = 1..64 sits between the tray and a static ceiling slab (body -1),
+        // giving 4 ceiling contacts (-1, k) followed by 4 tray contacts (0, k) in sorted body-pair
+        // order. Every tray-box run (0, k) therefore starts at contact index 8 * k (exact stride 8).
+        // With 65 active bodies (> 50) and 64 boxes of degree 8, choose_palette picks exact = 8 and
+        // overflows almost all 64 tray-box runs onto the saturated tray's 8 overflow batches.
+        let tray = SteelBody(mass: 10, inertia: F3(repeating: 2), shape: .box(F3(5, 5, 0.0505)), friction: 0.6)
+        let box = SteelBody(mass: 0.05, inertia: F3(repeating: 0.0001), shape: .box(F3(0.05, 0.05, 0.05)), friction: 0.6)
+        var articulations = [SteelArticulation(bodies: [tray], joints: [
+            SteelJoint(type: .free, parent: -1, child: 0,
+                       parentAnchor: Transform(position: F3(0, 0, 0.05), rotation: identity), armature: 0)
+        ])]
+        let boxCount = 64
+        for k in 0..<boxCount {
+            let x = (Float(k % 8) - 3.5) * 0.25
+            let y = (Float(k / 8) - 3.5) * 0.25
+            articulations.append(SteelArticulation(bodies: [box], joints: [
+                SteelJoint(type: .free, parent: -1, child: 0,
+                           parentAnchor: Transform(position: F3(x, y, 0.15), rotation: identity), armature: 0)
+            ]))
+        }
+        var model = SteelModel(articulations: articulations, worlds: 1, gravity: F3(0, 0, -9.81))
+        model.groundEnabled = true
+        model.staticShapes = [.box(F3(5, 5, 0.05))]
+        model.staticPoses = [Transform(position: F3(0, 0, 0.2495), rotation: identity)]
+        model.staticFriction = [0.6]
+        model.staticRestitution = [0]
+
+        var options = SteelOptions()
+        options.iterations = 4
+        options.velocityIterations = 0
+        options.contactWarmStart = false
+        let input = try ColoredSceneInput(
+            name: "stride-8 overflow distribution", model: model, state: SteelState(model: model),
+            options: options, frameDuration: 1.0 / 120, substeps: 1)
+        let scene = try ColoredScenePacker.pack(input)
+
+        var runColors: [[[Int]]] = []
+        var runPoses: [[UInt32]] = []
+        for _ in 0..<2 {
+            let solver = try ColoredSolver(scene: scene, device: device, keepsGPUWarm: false)
+            solver.detectsContactsEverySubstep = true
+            try advance(solver, 1)
+            try solver.checkCapacity()
+
+            let (pairs, exact) = solver.contactBodies()
+            let colors = solver.propagationContactColors()
+            let tail = solver.tailColor()
+            runColors.append(colors)
+            runPoses.append(solver.bodyPoses(world: 0).map(\.bitPattern))
+
+            XCTAssertEqual(exact, 8, "65 active bodies with degree-8 boxes should pick an 8-color exact palette")
+            var colorOf = [Int: Int]()
+            for (color, contacts) in colors.enumerated() {
+                for c in contacts { colorOf[c] = color }
+            }
+
+            var strideEightHeads: [Int] = []
+            var headBatchCounts = [Int](repeating: 0, count: batches)
+            var contactBatchCounts = [Int](repeating: 0, count: batches)
+            var idx = 0
+            while idx < pairs.count {
+                let pair = pairs[idx]
+                var end = idx + 1
+                while end < pairs.count && pairs[end] == pair { end += 1 }
+                defer { idx = end }
+
+                guard pair.x == 0 && pair.y > 0 else { continue }
+                XCTAssertEqual(end - idx, 4, "box \(pair.y) on tray must emit a 4-contact face run")
+                XCTAssertEqual(idx % batches, 0, "run head for tray-box \(pair.y) must sit at stride 8 (got \(idx))")
+                guard let headColor = colorOf[idx], headColor >= exact, headColor < tail else { continue }
+                let startBatch = headColor - exact
+                XCTAssertTrue((0..<batches).contains(startBatch))
+                strideEightHeads.append(idx)
+                headBatchCounts[startBatch] += 1
+                for offset in 0..<(end - idx) {
+                    let cColor = try XCTUnwrap(colorOf[idx + offset])
+                    let expectedBatch = (startBatch + offset) % batches
+                    XCTAssertEqual(
+                        cColor, exact + expectedBatch,
+                        "within-run contact \(idx + offset) (head \(idx)) must advance to consecutive batch \(expectedBatch)")
+                    contactBatchCounts[expectedBatch] += 1
+                }
+            }
+
+            XCTAssertGreaterThanOrEqual(
+                strideEightHeads.count, 60,
+                "expected >= 60 saturated stride-8 tray-box runs in overflow batches, got \(strideEightHeads.count)")
+            let exactStrideEightSteps = zip(strideEightHeads, strideEightHeads.dropFirst()).filter { $1 - $0 == batches }.count
+            XCTAssertGreaterThanOrEqual(exactStrideEightSteps, 55, "overflow runs must step at stride 8")
+            for batch in 0..<batches {
+                XCTAssertGreaterThan(
+                    headBatchCounts[batch], 0,
+                    "batch \(batch) received zero stride-8 run heads: \(headBatchCounts)")
+                XCTAssertGreaterThan(
+                    contactBatchCounts[batch], 0,
+                    "batch \(batch) received zero overflow contacts: \(contactBatchCounts)")
+            }
+            let totalOverflowContacts = contactBatchCounts.reduce(0, +)
+            XCTAssertGreaterThanOrEqual(
+                contactBatchCounts.min() ?? 0, totalOverflowContacts / (2 * batches),
+                "overflow contact distribution across batches is too skewed: \(contactBatchCounts)")
+        }
+        XCTAssertEqual(runColors[0], runColors[1], "colored batch assignment must repeat identically")
+        XCTAssertEqual(runPoses[0], runPoses[1], "stride-8 overflow scene must repeat bit for bit")
+    }
 }

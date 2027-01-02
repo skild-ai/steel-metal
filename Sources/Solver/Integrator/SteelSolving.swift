@@ -349,6 +349,7 @@ private final class ResidentStepper: SteelSolving {
                 model: model, initialState: state, producer: try contacts.makeGPUProducer(),
                 bodyTargets: contacts.bodyTargets, worldOrigins: contacts.worldOrigins, options: options,
                 capacity: capacity, configuration: configuration)
+            solver.contactCadence = .everySubstep
         } else {
             solver = try SteelResidentSolver(
                 model: model, initialState: state, options: options, capacity: capacity,

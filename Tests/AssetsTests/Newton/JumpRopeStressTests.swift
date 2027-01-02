@@ -49,6 +49,7 @@ final class JumpRopeStressTests: XCTestCase {
         let controller = try XCTUnwrap(
             try JumpRopePolicyController.load(scene, compiled: compiled),
             "Expected JumpRopePolicyController for franka_duck_jump_rope")
+        XCTAssertTrue(controller.requiresPerSubstepState, "closed-loop MLP policy reads live state")
         return (scene, compiled, controller)
     }
 
