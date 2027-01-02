@@ -154,6 +154,7 @@ func runColoredBench(
     for (index, folder) in folders.enumerated() {
         do {
             let source = try (index == 0 ? firstScene : nil) ?? SteelScene.load(from: URL(fileURLWithPath: folder))
+            try refuseDriveCycle(source)
             var input = try ColoredSceneInput(newtonScene: source, responseOverride: responseOverride)
             for issue in input.issues { FileHandle.standardError.write(Data("note: \(issue)\n".utf8)) }
             if let reduction { input.options.contactReductionPolicy = reduction }

@@ -544,6 +544,7 @@ private func loadWebGPUSceneSpec(
     randomizeL1: Bool
 ) throws -> HeteroTemplateSpec {
     let scene = try SteelScene.load(from: url)
+    try refuseDriveCycle(scene)
     var desc = try NewtonSceneConversion.description(of: scene, lenient: true, acceptsColoredSolveMode: true).description
     if desc.worldCount > 1 { desc = try desc.localWorld(0) }
     desc.timing.substeps = substeps

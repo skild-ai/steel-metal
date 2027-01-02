@@ -226,10 +226,21 @@ struct Workload {
     var task: (coordinate: Int, target: SIMD3<Float>)?
 }
 
+/// Refuses a scene whose `drive_cycle` the bench would ignore. The viewer samples a drive_cycle
+/// every substep; no mode of this bench does, so each would time a different motion.
+func refuseDriveCycle(_ scene: SteelScene) throws {
+    guard scene.document.control?["type"]?.stringValue == "drive_cycle" else { return }
+    throw ControlError.invalid(
+        controller: "drive_cycle",
+        "steel-bench does not run this control (the viewer samples it every substep), so it would time "
+            + "a different motion; remove `control` from scene.json to time the scene undriven")
+}
+
 func load() throws -> Workload {
     let url = URL(fileURLWithPath: target)
     // The viewer's Newton folder path (NewtonSceneFolderLoader + SimulationContent.description).
     let scene = try prefetchedScene ?? SteelScene.load(from: url)
+    try refuseDriveCycle(scene)
     let converted = try NewtonSceneConversion.description(of: scene, lenient: true, acceptsColoredSolveMode: true)
     var description = converted.description
     description.solver.solveMode = mode
