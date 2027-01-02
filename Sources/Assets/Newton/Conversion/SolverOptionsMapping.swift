@@ -31,8 +31,17 @@ extension SteelScene {
     /// Response when a tool opens this folder in colored mode. An explicit
     /// `articulated_contact_response` takes precedence over the mode default.
     public var coloredResponse: SteelArticulatedContactResponse {
+        coloredResponse(preferPropagation: false)
+    }
+
+    /// Response when a tool opens this folder in colored mode.
+    ///
+    /// When `preferPropagation` is `true` (used by the gallery to match the WebGPU viewer),
+    /// an authored `articulated_contact_response` only overrides the propagation default when
+    /// the scene also authored `solve_mode: "colored"`.
+    public func coloredResponse(preferPropagation: Bool) -> SteelArticulatedContactResponse {
         let selectors = solver.newtonSelectors
-        if solver.hasExplicitResponse {
+        if solver.hasExplicitResponse && (!preferPropagation || selectors.mode == "colored") {
             return selectors.response == "immediate" ? .immediate : .propagation
         }
         return requiresImmediateClosures ? .immediate : .propagation
@@ -60,9 +69,10 @@ extension SteelScene {
                 "contact_torsion_device=false requests host torsion grouping; Metal implements device grouping only"))
         }
         guard propagation else { return }
-        // Native scene folders without Newton solver selectors use Metal device grouping intrinsically.
-        let newtonSelector = solver.raw["articulated_contact_response"] != nil || solver.raw["solve_mode"] != nil
-        if newtonSelector && solver.bool(key) != true {
+        // Native scene folders without a Newton propagation selector use Metal device grouping intrinsically.
+        let hasNewtonSelector = solver.raw["articulated_contact_response"] != nil || solver.raw["solve_mode"] != nil
+        let newtonPropagation = hasNewtonSelector && solver.newtonSelectors.response == "propagation"
+        if newtonPropagation && solver.bool(key) != true {
             throw SceneCompileError.unsupported(.init(.solverOption, "solver." + key,
                 "articulated propagation torsion requires contact_torsion_device=true"))
         }

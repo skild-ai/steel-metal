@@ -29,7 +29,9 @@ enum NewtonSceneFolderLoader {
             }
             let images = try textures(of: scene, folder: scene.folder)
             var content: SimulationContent
-            if mode == .colored && scene.coloredResponse == .propagation {
+            if mode == .colored
+                && scene.coloredResponse(preferPropagation: request.preferColoredPropagation) == .propagation
+            {
                 guard request.worlds == 1 else {
                     throw ViewerError.invalidArgument("colored propagation requires one world")
                 }
@@ -56,7 +58,7 @@ enum NewtonSceneFolderLoader {
     ) throws -> SimulationContent {
         var notes = notes
         let controlType = scene.document.control?["type"]?.stringValue
-        let knownControl = controlType == "drive_cycle" || controlType == "crank" || controlType == "plectoneme" || controlType == "jump_rope_policy"
+        let knownControl = controlType == "drive_cycle" || controlType == "crank" || controlType == "plectoneme" || controlType == "jump_rope_policy" || controlType == "fader"
         if let control = scene.document.control, control != .null, !knownControl {
             notes.append("the scene's demo controller (`control`) is not supported and does not run")
         }
@@ -81,6 +83,9 @@ enum NewtonSceneFolderLoader {
                 if controlType == "jump_rope_policy" {
                     return try JumpRopePolicyController.load(scene, compiled: compiled)
                 }
+                if controlType == "fader" {
+                    return try FaderController.load(scene, compiled: compiled)
+                }
                 return try BakedTargetPlayback(scene: scene, compiled: compiled)
             } : nil)
     }
@@ -99,7 +104,10 @@ enum NewtonSceneFolderLoader {
         var input = try ColoredSceneInput(newtonScene: scene)
         notes += input.issues.map(\.description)
         // Without its controller the scene's drives hold the targets it starts with.
-        if !request.runsController { input.bakedTargets = nil }
+        if !request.runsController {
+            input.bakedTargets = nil
+            input.control = nil
+        }
         // Rebuild contacts at every substep during playback of exported scenes.
         var content = SimulationContent(
             name: scene.folder.lastPathComponent, scene: input, visuals: visuals, collisionVisuals: collisionVisuals, notes: notes,

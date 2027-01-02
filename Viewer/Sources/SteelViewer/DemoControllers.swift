@@ -158,3 +158,77 @@ final class PlectonemeController: Controller {
         }
     }
 }
+
+/// Fader-to-wheel velocity controller (matches `Prepare.metal` `CTRL_KIND == 1` / `pelican_bicycle`):
+/// plays back baked arm targets when present and drives `wheel_v` proportionally to `fader_q / travel`.
+final class FaderController: Controller {
+    let faderCoordinate: Int
+    let wheelDof: Int
+    let travel: Float
+    let maxSpeed: Float
+    let baked: BakedTargetPlayback?
+
+    private struct Config: Decodable {
+        let faderQ: Int
+        let wheelV: Int
+        let travel: Double
+        let maxSpeed: Double
+
+        enum CodingKeys: String, CodingKey {
+            case faderQ = "fader_q"
+            case wheelV = "wheel_v"
+            case travel
+            case maxSpeed = "max_speed"
+        }
+    }
+
+    init(faderCoordinate: Int, wheelDof: Int, travel: Float, maxSpeed: Float, baked: BakedTargetPlayback?) {
+        self.faderCoordinate = faderCoordinate
+        self.wheelDof = wheelDof
+        self.travel = travel
+        self.maxSpeed = maxSpeed
+        self.baked = baked
+    }
+
+    static func load(_ scene: SteelScene, compiled: CompiledScene) throws -> FaderController? {
+        guard let control = scene.document.control, control["type"]?.stringValue == "fader" else { return nil }
+        let cfg = try JSONDecoder().decode(Config.self, from: JSONEncoder().encode(control))
+        guard compiled.steelCoordOfSceneCoord.indices.contains(cfg.faderQ),
+              compiled.steelDofOfSceneDof.indices.contains(cfg.wheelV)
+        else { throw ViewerError.load("fader controller indices (fader_q=\(cfg.faderQ), wheel_v=\(cfg.wheelV)) out of range") }
+        let steelQ = compiled.steelCoordOfSceneCoord[cfg.faderQ]
+        let steelDof = compiled.steelDofOfSceneDof[cfg.wheelV]
+        let travel = Float(cfg.travel), maxSpeed = Float(cfg.maxSpeed)
+        guard travel.isNormal, travel > 0, maxSpeed.isFinite else {
+            throw ViewerError.load("fader controller requires positive normal Float travel and finite Float max_speed")
+        }
+        guard steelQ >= 0, steelDof >= 0 else {
+            throw ViewerError.load("fader controller target (fader_q=\(cfg.faderQ), wheel_v=\(cfg.wheelV)) is not a tree coordinate")
+        }
+        let baked = scene.targets.isEmpty ? nil : try BakedTargetPlayback(scene: scene, compiled: compiled)
+        return FaderController(
+            faderCoordinate: steelQ,
+            wheelDof: steelDof,
+            travel: travel,
+            maxSpeed: maxSpeed,
+            baked: baked
+        )
+    }
+
+    func prepare(for layout: ControlLayout) throws {
+        try baked?.prepare(for: layout)
+        try layout.validate(dofs: [wheelDof], for: "fader")
+        guard (0..<layout.coordinatesPerWorld).contains(faderCoordinate) else {
+            throw ControlError.invalid(controller: "fader", "coordinate \(faderCoordinate) out of range")
+        }
+    }
+
+    func control(_ time: ControlTime, state: ControlState, commands: ControlCommands) {
+        baked?.control(time, state: state, commands: commands)
+        for world in 0..<commands.layout.worlds {
+            let q = state.q(world: world, coordinate: faderCoordinate)
+            let ratio = travel > 0 ? min(max(q / travel, 0), 1) : 0
+            commands.setTargetVelocity(maxSpeed * ratio, world: world, dof: wheelDof)
+        }
+    }
+}

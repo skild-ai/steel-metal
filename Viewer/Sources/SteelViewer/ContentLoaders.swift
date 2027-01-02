@@ -17,6 +17,9 @@ public struct ContentLoadRequest: Sendable {
     public var base: Base = .asAuthored
     /// Run the content's own controller (baked targets of a scene folder), if it has one.
     public var runsController = true
+    /// Prefer colored propagation over an authored immediate response when opening a non-colored
+    /// scene folder in colored mode (explicit gallery override matching the WebGPU gallery).
+    public var preferColoredPropagation = false
 
     public init(url: URL) { self.url = url }
 }

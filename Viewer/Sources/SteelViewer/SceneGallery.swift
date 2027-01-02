@@ -44,7 +44,9 @@ public final class SceneGallery: ObservableObject {
             throw ViewerError.invalidArgument("no loader for scene folders")
         }
         try self.init(index: index, viewer: viewer, loadEntry: { entry in
-            try loader.content(ContentLoadRequest(url: index.folder(of: entry)), mode: entry.solveMode)
+            var request = ContentLoadRequest(url: index.folder(of: entry))
+            request.preferColoredPropagation = true
+            return try loader.content(request, mode: entry.solveMode)
         })
     }
 
