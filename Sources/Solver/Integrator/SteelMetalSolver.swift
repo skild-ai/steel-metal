@@ -4149,7 +4149,8 @@ public final class SteelMetalSolver {
                 enc.setBuffer(M("sparseMassPlan"), offset: 0, index: 29)
                 if massFactor.sparseGroups.count > 1 {
                     for (gi, g) in massFactor.sparseGroups.enumerated() {
-                        let slice = partialSparseSlices?[gi] ?? (g.orderOffset, g.articulations.count)
+                        let slice =
+                            partialSparseSlices?[gi] ?? (orderOffset: g.orderOffset, count: g.articulations.count)
                         guard slice.count > 0 else { continue }
                         var dispatchParams = SparseMassDispatchParams(
                             groupCount: UInt32(slice.count),
