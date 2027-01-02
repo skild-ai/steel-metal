@@ -177,7 +177,7 @@ final class ColoredSessionTests: XCTestCase {
 
     @MainActor
     func testAColoredSceneRendersAndMoves() throws {
-        let capture = HeadlessCapture(
+        let capture = try HeadlessCapture(
             stage: try ViewerStage.session(
                 try content(Fixtures.sceneIO("ragdoll")), backend: .metal, playing: false),
             width: 480, height: 300)
@@ -222,7 +222,7 @@ final class ColoredSessionTests: XCTestCase {
         let size = CGSize(width: width, height: height)
         let stage = try ViewerStage.session(
             try content(Fixtures.sceneIO("kinematic")), backend: .metal, playing: false)
-        let capture = HeadlessCapture(stage: stage, width: width, height: height)
+        let capture = try HeadlessCapture(stage: stage, width: width, height: height)
         let player = stage.player
         XCTAssertTrue(player.status.canPull)
         func ray(_ x: Int, _ y: Int) -> PointerRay { stage.renderer.pointerRay(at: CGPoint(x: x, y: y), in: size) }

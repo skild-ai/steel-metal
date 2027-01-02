@@ -21,7 +21,7 @@ extension Fixtures {
     /// A headless render of `content` is not blank and changes after `frames` frames.
     @MainActor
     static func assertRenderChanges(_ content: SimulationContent, frames: Int) throws {
-        let capture = HeadlessCapture(
+        let capture = try HeadlessCapture(
             stage: try ViewerStage.session(content, backend: .metal, playing: false),
             width: 480, height: 300)
         let first = try capture.render()

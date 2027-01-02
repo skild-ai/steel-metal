@@ -210,4 +210,106 @@ final class HUDAndCameraTests: XCTestCase {
         XCTAssertEqual(pinch.pixels, -100 * log(1.1), accuracy: 1e-4, "spreading the fingers zooms in")
         XCTAssertEqual(pinch.dollyPixels, -1000 * log(1.1), accuracy: 1e-3, "OrbitControls multiplies a pinch by 10")
     }
+
+    func testRenderQualityHQOptionsAndEnvironment() throws {
+        var options = GPUSimRenderOptions()
+        let parsed = try RenderQuality.fromEnvironment([
+            "STEEL_VIEWER_RENDER":
+                "mode=hq,denoiser=oidn,bounces=4,transmission=8,diffuse_samples=2,shadow_samples=3,reflection_samples=2,hq_scale=0.5,ground=0"
+        ])
+        XCTAssertEqual(parsed.mode, .hq)
+        XCTAssertEqual(parsed.hqDenoiser, .oidn)
+        XCTAssertEqual(parsed.hqDiffuseBounces, 4)
+        XCTAssertEqual(parsed.hqTransmissionBounces, 8)
+        XCTAssertEqual(parsed.hqDiffuseSamples, 2)
+        XCTAssertEqual(parsed.hqShadowSamples, 3)
+        XCTAssertEqual(parsed.hqReflectionSamples, 2)
+        XCTAssertEqual(parsed.hqReconstructionScale, 0.5, accuracy: 1e-6)
+        XCTAssertFalse(parsed.groundPlane)
+        XCTAssertTrue(parsed.summary.contains("HQ ray tracing"))
+        XCTAssertTrue(parsed.summary.contains("OIDN 3"))
+        XCTAssertTrue(parsed.summary.contains("4 diffuse bounces"))
+        // When OIDN 3 is requested but the renderer fell back to MetalFX, the HUD reflects MetalFX.
+        let fallbackSummary = parsed.summary(activeDenoiser: .metalFX)
+        XCTAssertTrue(fallbackSummary.contains("MetalFX"), fallbackSummary)
+        XCTAssertFalse(fallbackSummary.contains("OIDN 3"), fallbackSummary)
+        XCTAssertTrue(parsed.summary(activeDenoiser: .oidn3).contains("OIDN 3"))
+
+        parsed.apply(to: &options, sceneHasGround: true)
+        XCTAssertEqual(options.lightingMode, .qualityBeta)
+        XCTAssertTrue(options.rayTracingDenoising)
+        XCTAssertEqual(options.denoiser, .oidn3)
+        XCTAssertEqual(options.rayTracingQuality.diffuseBounces, 4)
+        XCTAssertEqual(options.rayTracingQuality.transmissionInterfaces, 8)
+        XCTAssertEqual(options.rayTracingQuality.diffuseSamples, 2)
+        XCTAssertEqual(options.rayTracingQuality.shadowSamples, 3)
+        XCTAssertEqual(options.rayTracingQuality.reflectionSamples, 2)
+        XCTAssertEqual(options.reconstructionScale, 0.5, accuracy: 1e-6)
+        XCTAssertFalse(options.showsGroundPlane)
+
+        var offQuality = parsed
+        offQuality.hqDenoiser = .off
+        offQuality.apply(to: &options, sceneHasGround: true)
+        XCTAssertFalse(options.rayTracingDenoising)
+        XCTAssertEqual(options.reconstructionScale, 1.0, accuracy: 1e-6)
+
+        var metalFXQuality = parsed
+        metalFXQuality.hqDenoiser = .metalFX
+        metalFXQuality.apply(to: &options, sceneHasGround: true)
+        XCTAssertTrue(options.rayTracingDenoising)
+        XCTAssertEqual(options.denoiser, .metalFX)
+        XCTAssertEqual(options.reconstructionScale, 0.5, accuracy: 1e-6)
+
+        // Finite extreme numbers clamp safely in Double before Int conversion instead of trapping.
+        let extremeHigh = try RenderQuality.fromEnvironment([
+            "STEEL_VIEWER_RENDER":
+                "mode=hq,bounces=1e40,transmission=1e40,diffuse_samples=1e40,shadow_samples=1e40,reflection_samples=1e40,scale=1e40,hq_scale=1e40"
+        ])
+        XCTAssertEqual(extremeHigh.hqDiffuseBounces, RenderQuality.hqDiffuseBounceRange.upperBound)
+        XCTAssertEqual(extremeHigh.hqTransmissionBounces, RenderQuality.hqTransmissionBounceRange.upperBound)
+        XCTAssertEqual(extremeHigh.hqDiffuseSamples, RenderQuality.hqDiffuseSampleRange.upperBound)
+        XCTAssertEqual(extremeHigh.hqShadowSamples, RenderQuality.hqSampleRange.upperBound)
+        XCTAssertEqual(extremeHigh.hqReflectionSamples, RenderQuality.hqSampleRange.upperBound)
+        XCTAssertEqual(extremeHigh.resolutionScale, RenderQuality.resolutionScales.upperBound, accuracy: 1e-6)
+        XCTAssertEqual(extremeHigh.hqReconstructionScale, RenderQuality.hqReconstructionScales.upperBound, accuracy: 1e-6)
+
+        let extremeLow = try RenderQuality.fromEnvironment([
+            "STEEL_VIEWER_RENDER":
+                "mode=hq,bounces=-1e40,transmission=-1e40,diffuse_samples=-1e40,shadow_samples=-1e40,reflection_samples=-1e40,scale=-1e40,hq_scale=-1e40"
+        ])
+        XCTAssertEqual(extremeLow.hqDiffuseBounces, RenderQuality.hqDiffuseBounceRange.lowerBound)
+        XCTAssertEqual(extremeLow.hqTransmissionBounces, 0)
+        XCTAssertEqual(extremeLow.hqDiffuseSamples, RenderQuality.hqDiffuseSampleRange.lowerBound)
+        XCTAssertEqual(extremeLow.hqShadowSamples, RenderQuality.hqSampleRange.lowerBound)
+        XCTAssertEqual(extremeLow.hqReflectionSamples, RenderQuality.hqSampleRange.lowerBound)
+        XCTAssertEqual(extremeLow.resolutionScale, RenderQuality.resolutionScales.lowerBound, accuracy: 1e-6)
+        XCTAssertEqual(extremeLow.hqReconstructionScale, RenderQuality.hqReconstructionScales.lowerBound, accuracy: 1e-6)
+
+        // Nonfinite numbers fail closed with the offending key and value.
+        for bad in [
+            "bounces=nan", "bounces=inf", "transmission=-inf",
+            "diffuse_samples=nan", "shadow_samples=inf", "reflection_samples=nan",
+            "scale=nan", "hq_scale=inf",
+        ] {
+            let parts = bad.split(separator: "=").map(String.init)
+            XCTAssertThrowsError(try RenderQuality.fromEnvironment(["STEEL_VIEWER_RENDER": bad])) { error in
+                let msg = "\(error)"
+                XCTAssertTrue(msg.contains(parts[0]), "expected key \(parts[0]) in error: \(msg)")
+                XCTAssertTrue(msg.contains(parts[1]), "expected value \(parts[1]) in error: \(msg)")
+            }
+        }
+
+        // Explicit sub-native hq_scale is rejected when denoising is off, while 1.0 or omitted is allowed.
+        XCTAssertThrowsError(try RenderQuality.fromEnvironment([
+            "STEEL_VIEWER_RENDER": "mode=hq,denoiser=off,hq_scale=0.5"
+        ])) { error in
+            XCTAssertTrue("\(error)".contains("hq_scale=0.5"))
+        }
+        XCTAssertNoThrow(try RenderQuality.fromEnvironment([
+            "STEEL_VIEWER_RENDER": "mode=hq,denoiser=off"
+        ]))
+        XCTAssertNoThrow(try RenderQuality.fromEnvironment([
+            "STEEL_VIEWER_RENDER": "mode=hq,denoiser=off,hq_scale=1.0"
+        ]))
+    }
 }

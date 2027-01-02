@@ -74,7 +74,7 @@ func runStage(_ stage: ViewerStage, arguments: ViewerArguments, name: String, ba
                     fieldOfView: scene.camera.fieldOfView)
             ).apply(to: stage.renderer)
         }
-        let capture = HeadlessCapture(stage: stage, width: headless.width, height: headless.height)
+        let capture = try HeadlessCapture(stage: stage, width: headless.width, height: headless.height)
         let files = try capture.capture(frames: headless.frames, to: headless.output)
         let status = stage.player.status
         print(

@@ -17,11 +17,21 @@ public final class HeadlessCapture {
     public let stage: ViewerStage
     private let headless: GPUSimHeadlessRenderer
 
-    public init(stage: ViewerStage, width: Int = 1280, height: Int = 720) {
+    public init(
+        stage: ViewerStage, width: Int = 1280, height: Int = 720,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws {
         precondition(width > 0 && height > 0)
         self.stage = stage
         stage.player.isPlaying = false
-        stage.quality = RenderQuality.fromEnvironment(base: .reference)
+        let quality = try RenderQuality.fromEnvironment(environment, base: .reference)
+        if quality.mode == .hq && !stage.supportsHQ {
+            throw ViewerError.rendering(
+                stage.deviceSupportsHQ
+                    ? "HQ ray tracing is not supported for this scene"
+                    : "HQ ray tracing is not supported on this GPU")
+        }
+        stage.quality = quality
         headless = GPUSimHeadlessRenderer(renderer: stage.renderer, width: width, height: height)
     }
 

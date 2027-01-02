@@ -187,9 +187,9 @@ final class GalleryThumbnailsTests: XCTestCase {
         let url = Fixtures.sceneIO("ragdoll")
         for mode in [SteelSolveMode.serial, .colored] {
             let content = try loader.content(ContentLoadRequest(url: url), mode: mode)
-            let previewCapture = HeadlessCapture(
+            let previewCapture = try HeadlessCapture(
                 stage: try ViewerStage.preview(of: content), width: 240, height: 150)
-            let sessionCapture = HeadlessCapture(
+            let sessionCapture = try HeadlessCapture(
                 stage: try ViewerStage.session(content, backend: .metal, playing: false), width: 240, height: 150)
             let previewFrame = try previewCapture.render()
             let sessionFrame = try sessionCapture.render()

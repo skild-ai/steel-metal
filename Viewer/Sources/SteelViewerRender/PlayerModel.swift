@@ -53,7 +53,7 @@ public final class PlayerModel: ObservableObject {
     func refresh() {
         var current = player.status
         current.renderMilliseconds = stage.renderMilliseconds
-        current.renderPath = stage.quality.summary
+        current.renderPath = stage.quality.summary(activeDenoiser: stage.renderer.activeDenoiser)
         if current != status { status = current }
     }
 }

@@ -183,6 +183,21 @@ struct SettingsPanel: View {
     private var rendering: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Rendering").font(.headline)
+            Picker("Mode", selection: $model.quality.mode) {
+                Text("Fast").tag(RenderQuality.Mode.fast)
+                Text("HQ").tag(RenderQuality.Mode.hq)
+            }
+            .pickerStyle(.segmented)
+            .disabled(!model.stage.supportsHQ)
+            if !model.stage.supportsHQ {
+                Text(
+                    model.stage.deviceSupportsHQ
+                        ? "HQ ray tracing is only supported for single-world scenes."
+                        : "HQ ray tracing is not supported on this GPU."
+                )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             if model.content.collisionVisuals != nil {
                 Toggle(
                     "Show collision shapes",
@@ -196,10 +211,74 @@ struct SettingsPanel: View {
                 Text("100%").tag(1.0)
             }
             .pickerStyle(.segmented)
-            Toggle("Edge antialiasing", isOn: $model.quality.edgeAntialiasing)
             Toggle("Ground plane", isOn: $model.quality.groundPlane)
-            Toggle("Ambient occlusion", isOn: $model.quality.ambientOcclusion)
-            Toggle("Contact shadows", isOn: $model.quality.contactShadows)
+            if model.quality.mode == .hq {
+                Divider()
+                Picker("Denoiser", selection: $model.quality.hqDenoiser) {
+                    Text("Off").tag(RenderQuality.HQDenoiser.off)
+                    Text("MetalFX").tag(RenderQuality.HQDenoiser.metalFX)
+                    Text("OIDN").tag(RenderQuality.HQDenoiser.oidn)
+                }
+                .pickerStyle(.segmented)
+                if model.quality.hqDenoiser == .oidn && !model.stage.supportsOIDN3 {
+                    Text("OIDN 3 is unavailable on this GPU; using MetalFX.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Stepper(
+                    value: $model.quality.hqDiffuseBounces,
+                    in: RenderQuality.hqDiffuseBounceRange
+                ) {
+                    Text("Diffuse bounces: \(model.quality.hqDiffuseBounces)")
+                }
+                Stepper(
+                    value: $model.quality.hqTransmissionBounces,
+                    in: RenderQuality.hqTransmissionBounceRange,
+                    step: 2
+                ) {
+                    Text("Transmission bounces: \(model.quality.hqTransmissionBounces == 0 ? "off" : "\(model.quality.hqTransmissionBounces)")")
+                }
+                Stepper(
+                    value: $model.quality.hqDiffuseSamples,
+                    in: RenderQuality.hqDiffuseSampleRange
+                ) {
+                    Text("Diffuse samples: \(model.quality.hqDiffuseSamples == 0 ? "auto" : "\(model.quality.hqDiffuseSamples)")")
+                }
+                Stepper(
+                    value: $model.quality.hqShadowSamples,
+                    in: RenderQuality.hqSampleRange
+                ) {
+                    Text("Shadow samples: \(model.quality.hqShadowSamples)")
+                }
+                Stepper(
+                    value: $model.quality.hqReflectionSamples,
+                    in: RenderQuality.hqSampleRange
+                ) {
+                    Text("Reflection samples: \(model.quality.hqReflectionSamples)")
+                }
+                Picker(
+                    "Trace scale",
+                    selection: Binding(
+                        get: { model.quality.hqDenoiser == .off ? 1.0 : model.quality.hqReconstructionScale },
+                        set: { model.quality.hqReconstructionScale = $0 }
+                    )
+                ) {
+                    Text("50%").tag(0.5)
+                    Text("67%").tag(0.67)
+                    Text("100%").tag(1.0)
+                }
+                .pickerStyle(.segmented)
+                .disabled(model.quality.hqDenoiser == .off)
+                if model.quality.hqDenoiser == .off {
+                    Text("Native resolution (100%) is required with denoising off.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Toggle("Edge antialiasing", isOn: $model.quality.edgeAntialiasing)
+                Toggle("Ambient occlusion", isOn: $model.quality.ambientOcclusion)
+                Toggle("Contact shadows", isOn: $model.quality.contactShadows)
+            }
         }
     }
 

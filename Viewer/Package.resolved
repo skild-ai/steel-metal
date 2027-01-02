@@ -1,5 +1,5 @@
 {
-  "originHash" : "23219cdde979b0a1819b9d669548222446da369da4a894dacf0fed65c00e1f74",
+  "originHash" : "b86134255e31c16232e91b88011812d3db05cabd4e4f72b2cc0d56b58c9798bd",
   "pins" : [
     {
       "identity" : "metal-sim-renderer",
@@ -7,7 +7,7 @@
       "location" : "https://github.com/LuckyIYI/metal-sim-renderer.git",
       "state" : {
         "branch" : "main",
-        "revision" : "a80d38a2fd9d1d02ecf38f88950697fb6097a45d"
+        "revision" : "59462a24e634e60c1017b0b1c15f45df41e7dc83"
       }
     }
   ],

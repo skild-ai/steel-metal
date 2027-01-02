@@ -17,18 +17,39 @@ public final class ViewerStage: ObservableObject, GPUSimRendererSource {
 
     /// The images every scene this stage draws may use (the renderer's material library).
     public let textures: SceneTextures
+    /// Whether this GPU supports HQ ray tracing (`metal-sim-renderer` `qualityBeta`).
+    public let deviceSupportsHQ: Bool
+    /// Whether both this GPU and the active scene support HQ ray tracing.
+    @Published public private(set) var supportsHQ: Bool
+    /// Whether this GPU supports Open Image Denoise 3 in HQ mode.
+    public let supportsOIDN3: Bool
 
-    /// Creates a Fast (raster) renderer for the player's scene, with its textures, and points the
+    /// Creates a renderer for the player's scene, with its textures, and points the
     /// camera at the scene's default view.
-    public init(player: Player, device: MTLDevice) throws {
+    public init(
+        player: Player, device: MTLDevice,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws {
         self.player = player
         textures = player.renderScene.textures
+        let gpuHQ = GPUSimRenderer.supportsHQ(device: device)
+        deviceSupportsHQ = gpuHQ
+        let sceneHQ = player.renderableScene.renderSupportsRayTracing
+        supportsHQ = gpuHQ && sceneHQ
+        supportsOIDN3 = GPUSimRenderer.supportsOIDN3(device: device)
+        let initialQuality = try RenderQuality.fromEnvironment(environment)
+        if initialQuality.mode == .hq && !(gpuHQ && sceneHQ) {
+            throw ViewerError.rendering(
+                gpuHQ
+                    ? "HQ ray tracing is not supported for this scene"
+                    : "HQ ray tracing is not supported on this GPU")
+        }
         do {
             renderer = try GPUSimRenderer(device: device, scene: nil, materials: textures.library)
         } catch {
             throw ViewerError.rendering("cannot create the renderer: \(error)")
         }
-        quality = RenderQuality.fromEnvironment()
+        quality = initialQuality
         rendererOptions = GPUSimRenderOptions(showsGroundPlane: player.renderScene.visuals.showsGround)
         quality.apply(to: &rendererOptions, sceneHasGround: player.renderScene.visuals.showsGround)
         renderer.source = self
@@ -37,9 +58,12 @@ public final class ViewerStage: ObservableObject, GPUSimRendererSource {
     }
 
     public var rendererOptions: GPUSimRenderOptions
-    /// The Fast path's switches; the window's view reads `resolutionScale`.
+    /// The Fast/HQ render switches; the window's view reads `resolutionScale`.
     public var quality: RenderQuality {
         didSet {
+            if quality.mode == .hq && !supportsHQ {
+                quality.mode = .fast
+            }
             quality.apply(to: &rendererOptions, sceneHasGround: player.renderScene.visuals.showsGround)
             if quality.resolutionScale != oldValue.resolutionScale { resolutionDidChange?() }
         }
@@ -83,8 +107,13 @@ public final class ViewerStage: ObservableObject, GPUSimRendererSource {
         refreshSceneOptions()
     }
 
-    /// Reapplies ground visibility after the player changes its drawing.
+    /// Reapplies scene-dependent options and HQ support after the player changes its drawing.
     public func refreshSceneOptions() {
+        let canUseHQ = deviceSupportsHQ && player.renderableScene.renderSupportsRayTracing
+        if supportsHQ != canUseHQ { supportsHQ = canUseHQ }
+        if quality.mode == .hq && !supportsHQ {
+            quality.mode = .fast
+        }
         quality.apply(to: &rendererOptions, sceneHasGround: player.renderScene.visuals.showsGround)
     }
 

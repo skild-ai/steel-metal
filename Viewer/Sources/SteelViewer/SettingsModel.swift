@@ -21,7 +21,12 @@ public final class SettingsModel: ObservableObject {
     @Published public private(set) var lastApplied: String?
     @Published public private(set) var reloadError: String?
     @Published public var quality: RenderQuality {
-        didSet { if quality != oldValue { stage.quality = quality } }
+        didSet {
+            if quality != oldValue {
+                stage.quality = quality
+                if stage.quality != quality { quality = stage.quality }
+            }
+        }
     }
     @Published public private(set) var choices: ContentChoices
     @Published public private(set) var drawsCollision = false
@@ -93,6 +98,7 @@ public final class SettingsModel: ObservableObject {
         do {
             try player.showCollisionShapes(on)
             stage.refreshSceneOptions()
+            if quality != stage.quality { quality = stage.quality }
             drawsCollision = on
             reloadError = nil
         } catch {
@@ -117,6 +123,7 @@ public final class SettingsModel: ObservableObject {
                 content, settings: next, playing: current.isPlaying,
                 speed: current.speed, textures: stage.textures, drawsCollision: collision)
             try stage.replace(player: player)
+            if quality != stage.quality { quality = stage.quality }
             selectedObject = nil
             frictionOverrides = player.snapshot.frictionOverrides
             settings = next

@@ -3,6 +3,7 @@
 
 import Solver
 import ImageIO
+import Metal
 import MetalSimRenderer
 import simd
 import Scene
@@ -17,7 +18,7 @@ final class HeadlessRenderTests: XCTestCase {
     static let width = 480, height = 300
 
     func capture(_ content: SimulationContent, backend: SteelBackend = .metal) throws -> HeadlessCapture {
-        HeadlessCapture(
+        try HeadlessCapture(
             stage: try ViewerStage.session(content, backend: backend, playing: false),
             width: Self.width, height: Self.height)
     }
@@ -167,5 +168,54 @@ final class HeadlessRenderTests: XCTestCase {
         XCTAssertLessThan(
             simd_distance(session.spring?.target ?? .zero, SIMD3(0, -0.1, -0.5)), 1e-5,
             "the spring works in the simulation frame")
+    }
+
+    /// Multi-world pose scenes only support Fast rendering: `supportsHQ` must be false, `mode=hq`
+    /// overrides must be rejected before drawing, and attempting HQ must leave Fast rendering usable.
+    func testTwoWorldSceneDisablesHQAndKeepsFastUsable() throws {
+        let twoWorlds = Fixtures.probe(start: F3(0, 0, 0.6), worlds: 2)
+        let stage = try ViewerStage.session(twoWorlds, backend: .cpu, playing: false)
+        XCTAssertFalse(stage.supportsHQ, "multi-world pose scenes do not support HQ ray tracing")
+
+        XCTAssertThrowsError(
+            try HeadlessCapture(
+                stage: stage, width: Self.width, height: Self.height,
+                environment: ["STEEL_VIEWER_RENDER": "mode=hq"]),
+            "mode=hq override must be rejected before drawing on unsupported scenes"
+        )
+
+        let capture = try HeadlessCapture(
+            stage: stage, width: Self.width, height: Self.height, environment: [:])
+        _ = try capture.render()
+        XCTAssertNil(stage.rendererError)
+
+        // Switching to HQ on an unsupported scene is clamped back to Fast so the renderer is never poisoned.
+        stage.quality.mode = .hq
+        XCTAssertEqual(stage.quality.mode, .fast)
+        XCTAssertEqual(stage.rendererOptions.lightingMode, .lightweight)
+        _ = try capture.render()
+        XCTAssertNil(stage.rendererError)
+
+        // Switching a single-world HQ stage to a two-world player rechecks supportsHQ and drops back to Fast.
+        let oneWorld = Fixtures.probe(start: F3(0, 0, 0.6), worlds: 1)
+        let singleStage = try ViewerStage.session(oneWorld, backend: .cpu, playing: false)
+        if singleStage.supportsHQ {
+            singleStage.quality.mode = .hq
+            XCTAssertEqual(singleStage.quality.mode, .hq)
+        }
+        let twoWorldSession = try SimulationSession(content: twoWorlds, backend: .cpu)
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let twoWorldRenderScene = try RenderScene(
+            device: device, visuals: twoWorlds.visuals, worlds: twoWorlds.worlds,
+            poses: twoWorlds.initialBodyPoses(), textures: singleStage.textures)
+        let twoWorldPlayer = SessionPlayer(
+            session: twoWorldSession, renderScene: twoWorldRenderScene, playing: false)
+        try singleStage.replace(player: twoWorldPlayer)
+        XCTAssertFalse(singleStage.supportsHQ)
+        XCTAssertEqual(singleStage.quality.mode, .fast)
+        let afterSwitch = try HeadlessCapture(
+            stage: singleStage, width: Self.width, height: Self.height, environment: [:])
+        _ = try afterSwitch.render()
+        XCTAssertNil(singleStage.rendererError)
     }
 }

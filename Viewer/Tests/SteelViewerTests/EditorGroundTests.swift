@@ -13,7 +13,7 @@ final class EditorGroundTests: XCTestCase {
             XCTAssertEqual(stage.player.renderScene.visuals.bodiesPerWorld, 0)
             XCTAssertTrue(stage.player.renderScene.visuals.showsGround)
 
-            let capture = HeadlessCapture(stage: stage, width: 320, height: 200)
+            let capture = try HeadlessCapture(stage: stage, width: 320, height: 200)
             stage.quality.groundPlane = true
             let ground = try capture.render()
             stage.quality.groundPlane = false
