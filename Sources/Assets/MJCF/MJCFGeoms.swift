@@ -36,7 +36,9 @@ extension MJCFBuilder {
         if let ft = try a.numbers("fromto", count: 6) {
             let p0 = SIMD3(ft[0], ft[1], ft[2]), p1 = SIMD3(ft[3], ft[4], ft[5])
             guard simd_length(p1 - p0) > 0 else { throw a.invalid("fromto", "the two points coincide") }
-            pose = ScenePose(position: 0.5 * (p0 + p1), rotation: Rotations.zAxis(onto: p1 - p0))
+            // MuJoCo turns the frame's +Z from the second point towards the first. Only a box shows
+            // which way: the turn about the axis decides where its square section's corners are.
+            pose = ScenePose(position: 0.5 * (p0 + p1), rotation: Rotations.zAxis(onto: p0 - p1))
             length = 0.5 * simd_length(p1 - p0)
         }
         func size(_ n: Int) throws -> [Double] {
@@ -62,6 +64,10 @@ extension MJCFBuilder {
             let s = try size(3)
             return GeomShape(geometry: .box(halfExtents: SIMD3(s[0], s[1], s[2])), pose: pose, mesh: nil)
         case "ellipsoid":
+            if let length {
+                let r = try size(1)[0]
+                return GeomShape(geometry: .ellipsoid(radii: SIMD3(r, r, length)), pose: pose, mesh: nil)
+            }
             let s = try size(3)
             return GeomShape(geometry: .ellipsoid(radii: SIMD3(s[0], s[1], s[2])), pose: pose, mesh: nil)
         case "mesh":

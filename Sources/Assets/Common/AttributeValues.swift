@@ -84,11 +84,13 @@ enum Rotations {
         return q.normalized
     }
 
-    /// The rotation taking +Z onto `direction` (shortest arc).
+    /// The rotation taking +Z onto `direction` (shortest arc). Only straight down leaves its axis
+    /// open; that turns about X, as in MuJoCo.
     static func zAxis(onto direction: SIMD3<Double>) -> simd_quatd {
         let d = simd_normalize(direction)
-        let z = SIMD3<Double>(0, 0, 1)
-        if simd_dot(z, d) < -1 + 1e-12 { return simd_quatd(angle: .pi, axis: SIMD3(1, 0, 0)) }
-        return simd_quatd(from: z, to: d)
+        let axis = SIMD3(-d.y, d.x, 0)  // z × d
+        let sine = simd_length(axis)
+        guard sine > 0 else { return simd_quatd(angle: d.z < 0 ? .pi : 0, axis: SIMD3(1, 0, 0)) }
+        return simd_quatd(angle: atan2(sine, d.z), axis: axis / sine)
     }
 }

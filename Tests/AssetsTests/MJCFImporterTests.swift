@@ -195,6 +195,64 @@ final class MJCFImporterTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(compiled.model.closureEnabled.first))
     }
 
+    /// `fromto` on a box and an ellipsoid: the first size is the half width across the axis, the
+    /// half length comes from the two points, and the frame is the one MuJoCo 4.2.0 compiles
+    /// (`geom_quat` below, +Z from the second point towards the first).
+    func testFromtoBoxAndEllipsoidTakeMuJoCosFrameAndSizes() throws {
+        let halfLength = 0.5 * (0.3 * 0.3 + 0.1 * 0.1 + 0.2 * 0.2).squareRoot()
+        let mujocoQuat = simd_quatd(ix: 0.27699481, iy: -0.83098443, iz: 0, r: 0.48243006)
+        let geoms = [
+            #"type="box" size="0.05""#, #"type="ellipsoid" size="0.05""#, #"type="ellipsoid" size="0.05 0.02 0.01""#,
+        ]
+        for geom in geoms {
+            let xml = """
+                <mujoco><worldbody><body name="b"><freejoint/>
+                  <geom name="g" fromto="0 0 0 0.3 0.1 0.2" \(geom)/>
+                </body></worldbody></mujoco>
+                """
+            let scene: SceneDescription
+            do { scene = try MJCFImporter().load(xml: Data(xml.utf8), base: fixtures).scene } catch {
+                XCTFail("\(geom): \(error)")
+                continue
+            }
+            let shape = try XCTUnwrap(scene.shapes.first { $0.name == "g" })
+            XCTAssertLessThan(simd_length(shape.pose.position - SIMD3(0.15, 0.05, 0.1)), 1e-12, geom)
+            XCTAssertEqual(abs(simd_dot(shape.pose.rotation.vector, mujocoQuat.vector)), 1, accuracy: 1e-7, geom)
+            let size: SIMD3<Double>
+            switch shape.geometry {
+            case .box(let halfExtents): size = halfExtents
+            case .ellipsoid(let radii): size = radii
+            default: return XCTFail("\(geom): \(shape.geometry.name)")
+            }
+            XCTAssertLessThan(simd_length(size - SIMD3(0.05, 0.05, halfLength)), 1e-12, "\(geom): \(size)")
+        }
+    }
+
+    /// A box a millionth off vertical still turns its square section the way MuJoCo 4.2.0 does
+    /// (`geom_quat`, w x y z), with +Z close to straight down or up. Exactly straight down turns
+    /// about X.
+    func testNearlyVerticalBoxKeepsMuJoCosAzimuth() throws {
+        let down = simd_quatd(ix: 3.71390676e-01, iy: -9.28476691e-01, iz: 0, r: 5.38516481e-07)
+        let cases: [(frame: String, quat: simd_quatd)] = [
+            (#"size="0.05" fromto="0 0 0 1e-6 4e-7 1""#, down),
+            (#"size="0.05 0.05 0.5" zaxis="-1e-6 -4e-7 -1""#, down),
+            (#"size="0.05" fromto="0 0 0 1e-6 4e-7 -1""#, simd_quatd(ix: 2e-07, iy: -5e-07, iz: 0, r: 1)),
+            (#"size="0.05" fromto="0 0 0 0 0 1""#, simd_quatd(ix: 1, iy: 0, iz: 0, r: 0)),
+            (#"size="0.05" fromto="0 0 0 0 0 -1""#, simd_quatd(ix: 0, iy: 0, iz: 0, r: 1)),
+        ]
+        for (frame, quat) in cases {
+            let xml = """
+                <mujoco><worldbody><body name="b"><freejoint/>
+                  <geom name="g" type="box" \(frame)/>
+                </body></worldbody></mujoco>
+                """
+            let scene = try MJCFImporter().load(xml: Data(xml.utf8), base: fixtures).scene
+            let rotation = try XCTUnwrap(scene.shapes.first { $0.name == "g" }).pose.rotation
+            let corner = SIMD3(0.05, 0.05, 0.5)
+            XCTAssertLessThan(simd_length(rotation.act(corner) - quat.normalized.act(corner)), 1e-8, frame)
+        }
+    }
+
     func testUnconvertedActiveEqualityIsLeftDisabledLenientlyAndRejectedStrictly() throws {
         let xml = """
         <mujoco><worldbody><body name="arm"><joint name="hinge" type="hinge"/><geom type="sphere" size=".1"/>
